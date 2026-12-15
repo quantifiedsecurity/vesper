@@ -14,30 +14,21 @@ use std::{
 pub(crate) const JOURNAL_VERSION: u32 = 1;
 static NEXT_SIMULATOR: AtomicU64 = AtomicU64::new(1);
 
-// This file is the API both builds share. The package vesper-simpulse (the
-// only build outside the compiler) schedules in the Vesper port in vesper/:
-// its build script sets cfg(vesper_port). The frozen seed copy that the
-// compiler links (vesper-simpulse-seed) includes this file from
-// seed/src/lib.rs, whose `Simulator` is the Rust implementation in
-// seed/src/reference.rs. See "Crates the compiler links" in
+// The package vesper-simpulse schedules in the Vesper port in vesper/: its
+// build script links the port object. See "Crates the compiler links" in
 // docs/maintenance/porting-a-crate.md.
-#[cfg(vesper_port)]
 #[allow(clippy::all, dead_code)]
 #[rustfmt::skip]
 #[path = "../port/binding.rs"]
 mod binding;
-#[cfg(vesper_port)]
 mod ported;
-#[cfg(vesper_port)]
 pub use binding::{Dispatch, Workers};
-#[cfg(vesper_port)]
 pub use ported::Simulator;
 
-/// Which build this is: `"vesper"` for the port, `"rust"` for the seed.
-pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
+/// Which build this is: always `"vesper"`; the Rust seed copy is gone.
+pub const IMPLEMENTATION: &str = "vesper";
 
 /// Allocations the Vesper library holds now (leak tests only).
-#[cfg(vesper_port)]
 #[doc(hidden)]
 pub fn port_live_allocations() -> i64 {
     binding::live_allocations()

@@ -42,17 +42,9 @@ fn fold_source_query() -> QueryDto {
     )
 }
 
-/// A fixture path relative to the crate directory. The seed package
-/// (`seed/`, the compiler's Rust copy) runs these tests from its own
-/// directory, so its fixtures are one level up.
+/// A fixture path relative to the crate directory.
 fn fixture(path: &str) -> std::path::PathBuf {
-    let here = std::path::Path::new(path);
-    let up = std::path::Path::new("..").join(path);
-    if !here.exists() && up.exists() {
-        up
-    } else {
-        here.to_path_buf()
-    }
+    std::path::PathBuf::from(path)
 }
 
 fn check_fixture(path: &str, actual: &str) {

@@ -1,7 +1,6 @@
-//! A long seeded workload over every transition: the Rust build and the
-//! Vesper port must produce the same outcomes, errors included, and the same
-//! journal bytes (the digests below come from the Rust build), and the
-//! journal must replay.
+//! A long seeded workload over every transition: the Vesper port must produce
+//! the same outcomes, errors included, and the same journal bytes as the
+//! recorded Rust build (the digests below), and the journal must replay.
 #[path = "../workload/mod.rs"]
 mod workload;
 use vesper_simpulse::{Journal, Simulator};
@@ -38,7 +37,7 @@ fn mixed_workload_outcomes_and_journal_bytes_match_the_rust_build() {
     assert_eq!(got, EXPECTED);
 }
 
-// Recorded from the Rust build (vesper-simpulse-seed).
+// Recorded from the former Rust build (vesper-simpulse-seed).
 const EXPECTED: [(u64, u64, usize); 3] = [
     (4086547412011094588, 5805743941590931853, 9660),
     (17362088469668394175, 3297338991213011535, 16309),

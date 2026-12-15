@@ -140,8 +140,5 @@ pub fn check_derivation(
     env: &Env,
     d: &Derivation,
 ) -> Result<(), DerivationError> {
-    #[cfg(vesper_port)]
-    return crate::port::check_derivation(program, env, d);
-    #[cfg(not(vesper_port))]
-    crate::engine::derivation::check_derivation(program, env, d)
+    crate::port::check_derivation(program, env, d)
 }

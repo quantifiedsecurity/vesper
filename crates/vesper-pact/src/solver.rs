@@ -191,12 +191,8 @@ pub struct SolverStats {
 
 /// The tabled trait solver over one program.
 pub struct Solver<'p> {
-    #[cfg(vesper_port)]
     port: crate::port::PortSolver,
-    #[cfg(vesper_port)]
     program: std::marker::PhantomData<&'p Program>,
-    #[cfg(not(vesper_port))]
-    rust: crate::engine::solve::RustSolver<'p>,
 }
 
 impl<'p> Solver<'p> {
@@ -206,36 +202,23 @@ impl<'p> Solver<'p> {
 
     pub fn with_config(program: &'p Program, config: SolverConfig) -> Self {
         Solver {
-            #[cfg(vesper_port)]
             port: crate::port::PortSolver::new(program, config),
-            #[cfg(vesper_port)]
             program: std::marker::PhantomData,
-            #[cfg(not(vesper_port))]
-            rust: crate::engine::solve::RustSolver::new(program, config),
         }
     }
 
     pub fn stats(&self) -> SolverStats {
-        #[cfg(vesper_port)]
-        return self.port.stats();
-        #[cfg(not(vesper_port))]
-        self.rust.stats()
+        self.port.stats()
     }
 
     /// Number of tabled canonical answers.
     pub fn table_len(&self) -> usize {
-        #[cfg(vesper_port)]
-        return self.port.table_len();
-        #[cfg(not(vesper_port))]
-        self.rust.table_len()
+        self.port.table_len()
     }
 
     /// Solves one query. Invalid queries are rejected with sorted diagnostics.
     pub fn solve(&mut self, query: &QueryDto) -> Result<Outcome, Vec<Diagnostic>> {
-        #[cfg(vesper_port)]
-        return self.port.solve(query);
-        #[cfg(not(vesper_port))]
-        self.rust.solve(query)
+        self.port.solve(query)
     }
 }
 

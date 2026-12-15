@@ -1,6 +1,5 @@
 //! The port-backed package links the Vesper kernel, and a dropped simulator,
 //! recording or replaying, gives back every allocation the kernel made.
-//! (Port package only: the seed copy does not list this test.)
 #[path = "../workload/mod.rs"]
 mod workload;
 use vesper_simpulse::{IMPLEMENTATION, Journal, Simulator, port_live_allocations};

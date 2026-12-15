@@ -45,25 +45,18 @@ pub use program::*;
 pub use solver::*;
 pub use term::*;
 
-// This file is the API both builds share. The package vesper-pact (the only
-// build outside the compiler) validates, solves, checks coherence,
-// canonicalizes and checks derivations in the Vesper port in vesper/: its
-// build script sets cfg(vesper_port). The frozen seed copy that the compiler
-// links (vesper-pact-seed) includes this file from seed/src/lib.rs, whose
-// `engine` module is the Rust implementation (seed/src/engine). See "Crates
-// the compiler links" in docs/maintenance/porting-a-crate.md. The binding is
-// generated and committed, but kept outside src/ so formatters, which check
-// every file under src/, never reflow it (see the porting recipe).
-#[cfg(vesper_port)]
+// The package validates, solves, checks coherence, canonicalizes and checks
+// derivations in the Vesper port in vesper/: its build script links the port
+// object (see "Crates the compiler links" in
+// docs/maintenance/porting-a-crate.md). The binding is generated and
+// committed, but kept outside src/ so formatters, which check every file
+// under src/, never reflow it (see the porting recipe).
 #[allow(unsafe_code)]
 #[rustfmt::skip]
 #[path = "../port/binding.rs"]
 mod port_binding;
-#[cfg(vesper_port)]
 mod port;
-#[cfg(vesper_port)]
 pub use port::live_allocations;
 
-/// Which build this is: `"vesper"` for the package `vesper-pact`, `"rust"`
-/// for the seed copy `vesper-pact-seed` that the compiler links.
-pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
+/// Which build this is: always `"vesper"`; the Rust seed copy is gone.
+pub const IMPLEMENTATION: &str = "vesper";

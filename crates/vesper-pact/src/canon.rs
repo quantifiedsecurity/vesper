@@ -18,8 +18,5 @@ pub struct CanonicalGoal {
 pub fn canonicalize_query(
     query: &crate::program::QueryDto,
 ) -> Result<(Env, CanonicalGoal), DuplicateLabel> {
-    #[cfg(vesper_port)]
-    return crate::port::canonicalize_query(query);
-    #[cfg(not(vesper_port))]
-    crate::engine::canon::canonicalize_query(query)
+    crate::port::canonicalize_query(query)
 }

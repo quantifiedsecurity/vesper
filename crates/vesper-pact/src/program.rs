@@ -135,7 +135,6 @@ pub struct Program {
     dto: ProgramDto,
     impls_by_trait: Vec<Vec<ImplId>>,
     /// The program's input words for the Vesper port (`crate::port`).
-    #[cfg(vesper_port)]
     words: Vec<u64>,
 }
 
@@ -143,7 +142,6 @@ impl Program {
     /// Validates ids, arities, variable scoping and fragment restrictions.
     /// Diagnostics are sorted and deterministic.
     pub fn new(dto: ProgramDto) -> Result<Program, Vec<Diagnostic>> {
-        #[cfg(vesper_port)]
         let words = {
             let words = crate::port::program_words(&dto);
             let diags = crate::port::validate_program(&words);
@@ -152,8 +150,6 @@ impl Program {
             }
             words
         };
-        #[cfg(not(vesper_port))]
-        crate::engine::validate::validate_program(&dto)?;
         let mut impls_by_trait = vec![Vec::new(); dto.traits.len()];
         for i in &dto.impls {
             impls_by_trait[i.decl.trait_ref.trait_id.index()].push(i.id);
@@ -161,11 +157,9 @@ impl Program {
         Ok(Program {
             dto,
             impls_by_trait,
-            #[cfg(vesper_port)]
             words,
         })
     }
-    #[cfg(vesper_port)]
     pub(crate) fn port_words(&self) -> &[u64] {
         &self.words
     }
@@ -249,8 +243,5 @@ impl QueryDto {
 
 /// Validates a query against a program.
 pub fn validate_query(program: &Program, q: &QueryDto) -> Result<(), Vec<Diagnostic>> {
-    #[cfg(vesper_port)]
-    return crate::port::validate_query(program, q);
-    #[cfg(not(vesper_port))]
-    crate::engine::validate::validate_query(program, q)
+    crate::port::validate_query(program, q)
 }
