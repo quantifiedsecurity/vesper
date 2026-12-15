@@ -3,7 +3,7 @@
 // timezone or locale participates in signature verification.
 use self::{
     BYTE_SPACE, BYTE_ZERO, BYTE_NINE, BYTE_DASH, BYTE_DOT, BYTE_COLON, BYTE_UPPER_Z, BYTE_LOWER_Z,
-    BYTE_LOWER_T, BYTE_PLUS, CASE_DIFF, EXP_NANO_DIGITS, tuf_expires_precision
+    BYTE_LOWER_T, BYTE_PLUS, BYTE_COMMA, CASE_DIFF, EXP_NANO_DIGITS, tuf_expires_precision
 };
 
 const YEAR_END: u64 = 4;
@@ -42,7 +42,7 @@ pub const INSTANT_WORDS: u64 = 2;
 // The signature-only entry points omit the clock. Repository verification
 // supplies a parsed clock and rejects equality at nanosecond precision.
 pub fn unexpired(in raw: Slice[u8], in now: ChunkSeq[u64]) -> bool {
-    if now.is_empty() {
+    if now.try_get(0) == Option::None {
         return true;
     }
     let mut expiry = ChunkSeq::with_capacity[u64](INSTANT_WORDS);
@@ -190,31 +190,70 @@ fn month_days(year: u64, month: u64) -> u64 {
     }
 }
 
+// Only the public root reader accepts Temporal basic dates, abbreviated
+// times and compact offsets. Signed repository checks require RFC 3339.
+const MAX_TIME_LEN: u64 = TIME_END + 1 + EXP_NANO_DIGITS + OFFSET_LEN;
+const BASIC_MONTH_AT: u64 = YEAR_END;
+const BASIC_DAY_AT: u64 = BASIC_MONTH_AT + TWO_DIGITS;
+const BASIC_DATE_END: u64 = BASIC_DAY_AT + TWO_DIGITS;
+
+fn starts_number(in raw: Slice[u8], at: u64) -> bool {
+    let b = byte(in raw, at);
+    b >= BYTE_ZERO && b <= BYTE_NINE
+}
+
+pub fn root_time(in raw: Slice[u8], inout instant: Slice[u64]) -> bool {
+    read_time(in raw, inout instant, true)
+}
+
 pub fn parse_time(in raw: Slice[u8], inout instant: Slice[u64]) -> bool {
+    read_time(in raw, inout instant, false)
+}
+
+fn read_time(in raw: Slice[u8], inout instant: Slice[u64], public_root: bool) -> bool {
     let end = raw.len();
-    if instant.len() != INSTANT_WORDS
-        || end <= TIME_END
-        || end > TIME_END +% 1 +% EXP_NANO_DIGITS +% OFFSET_LEN
-    {
+    if instant.len() != INSTANT_WORDS || end > MAX_TIME_LEN {
         return false;
     }
-    let separator = byte(in raw, DATE_END);
-    if byte(in raw, YEAR_END) != BYTE_DASH
-        || byte(in raw, DAY_AT -% 1) != BYTE_DASH
+    let basic = public_root && byte(in raw, YEAR_END) != BYTE_DASH;
+    let split = if basic { BASIC_DATE_END } else { DATE_END };
+    let separator = byte(in raw, split);
+    if (!basic && (byte(in raw, YEAR_END) != BYTE_DASH || byte(in raw, DAY_AT -% 1) != BYTE_DASH))
         || (separator != BYTE_SPACE
             && separator != BYTE_LOWER_T
             && separator != BYTE_LOWER_T -% CASE_DIFF)
-        || byte(in raw, MINUTE_AT -% 1) != BYTE_COLON
-        || byte(in raw, SECOND_AT -% 1) != BYTE_COLON
     {
         return false;
     }
     let year = digits(in raw, 0, YEAR_END);
-    let month = digits(in raw, MONTH_AT, DAY_AT -% 1);
-    let day = digits(in raw, DAY_AT, DATE_END);
-    let hour = digits(in raw, HOUR_AT, MINUTE_AT -% 1);
-    let minute = digits(in raw, MINUTE_AT, SECOND_AT -% 1);
-    let second = digits(in raw, SECOND_AT, TIME_END);
+    let month_at = if basic { BASIC_MONTH_AT } else { MONTH_AT };
+    let month = digits(in raw, month_at, month_at +% TWO_DIGITS);
+    let day = digits(in raw, split -% TWO_DIGITS, split);
+    let hour_at = split +% 1;
+    let mut pos = hour_at +% TWO_DIGITS;
+    let hour = digits(in raw, hour_at, pos);
+    let colon = byte(in raw, pos) == BYTE_COLON;
+    let mut minute: u64 = 0;
+    let mut second: u64 = 0;
+    let mut has_seconds = false;
+    if colon || (public_root && starts_number(in raw, pos)) {
+        if colon {
+            pos = pos +% 1;
+        }
+        minute = digits(in raw, pos, pos +% TWO_DIGITS);
+        pos = pos +% TWO_DIGITS;
+        if (colon && byte(in raw, pos) == BYTE_COLON) || (!colon && starts_number(in raw, pos)) {
+            if colon {
+                pos = pos +% 1;
+            }
+            second = digits(in raw, pos, pos +% TWO_DIGITS);
+            pos = pos +% TWO_DIGITS;
+            has_seconds = true;
+        }
+    }
+    if !public_root && !has_seconds {
+        return false;
+    }
     if year == INVALID_DIGITS
         || month == 0
         || month > MONTHS
@@ -226,9 +265,10 @@ pub fn parse_time(in raw: Slice[u8], inout instant: Slice[u64]) -> bool {
     {
         return false;
     }
-    let mut pos = TIME_END;
     let mut nanos: u64 = 0;
-    if byte(in raw, pos) == BYTE_DOT {
+    if has_seconds
+        && (byte(in raw, pos) == BYTE_DOT || (public_root && byte(in raw, pos) == BYTE_COMMA))
+    {
         pos = pos +% 1;
         let start = pos;
         loop {
@@ -258,14 +298,18 @@ pub fn parse_time(in raw: Slice[u8], inout instant: Slice[u64]) -> bool {
         }
     } else {
         let middle = pos +% OFFSET_SEPARATOR;
-        if (zone != BYTE_PLUS && zone != BYTE_DASH)
-            || end -% pos != OFFSET_LEN
-            || byte(in raw, middle) != BYTE_COLON
-        {
+        if zone != BYTE_PLUS && zone != BYTE_DASH {
             return false;
         }
         let hours = digits(in raw, pos +% 1, middle);
-        let minutes = digits(in raw, middle +% 1, end);
+        let mut minutes: u64 = 0;
+        if end == middle +% 1 +% TWO_DIGITS && byte(in raw, middle) == BYTE_COLON {
+            minutes = digits(in raw, middle +% 1, end);
+        } else if public_root && end == middle +% TWO_DIGITS {
+            minutes = digits(in raw, middle, end);
+        } else if !public_root || end != middle {
+            return false;
+        }
         if hours >= HOURS_PER_DAY || minutes >= MINUTES_PER_HOUR {
             return false;
         }

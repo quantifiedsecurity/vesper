@@ -14,9 +14,16 @@ Rust adapts the authenticated custom metadata to the public API.
 
 The fetch planner and checkpoint version queries share a Vesper root
 reader. It validates the complete document before returning the version,
-consistent snapshot flag and expiry text. The host still checks expiry
-syntax with Jiff for compatibility with the public root reader. Reading
-these fields alone does not authenticate the root.
+consistent snapshot flag and expiry text. Reading these fields alone
+does not authenticate the root.
+
+With `vesper-root-time`, the public root reader and version queries first
+parse expiry in Vesper. They support four-digit extended and basic dates,
+hour-only or minute-precision times, optional seconds with up to nine
+fractional digits, and compact or colon-separated offsets. Signed repository
+checks retain the stricter RFC 3339 grammar. The default reader still uses
+Jiff. The opt-in path retains Jiff for the public timestamp type, unsupported
+extensions such as bracketed annotations, and the original error messages.
 
 When a target path needs authorization, Vesper returns the signed metadata
 checkpoint and path from one verification pass. A rejected path can still

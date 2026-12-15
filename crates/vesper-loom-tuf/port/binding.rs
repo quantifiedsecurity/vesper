@@ -758,6 +758,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_resume_root(bootstrap: i64, clock: *mut u64, repository: *mut u64, previous: *mut u64, limits: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_root_header(result: *mut u64, doc: i64) -> i64;
     fn vesper_loom_tuf_tuf_root_step(current: i64, next: i64) -> i64;
+    fn vesper_loom_tuf_tuf_root_time(raw: *mut u64, instant: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_safe_component(part: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_scope_matches(target: *mut u64, pattern: *mut u64, hash_prefix: i64) -> i64;
     fn vesper_loom_tuf_tuf_sha256_hex(data: i64) -> i64;
@@ -1213,6 +1214,15 @@ pub fn tuf_root_step(current: &[u8], next: &[u8]) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_seq(current, |seq_current| vesper_port_abi::with_seq(next, |seq_next| unsafe { vesper_loom_tuf_tuf_root_step(seq_current as i64, seq_next as i64) }));
     raw != 0
+}
+
+/// Calls `tuf_root_time` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_root_time`).
+pub fn tuf_root_time(raw: &[u8], instant: &mut [u64]) -> bool {
+    // SAFETY: `vesper_loom_tuf_tuf_root_time` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = vesper_port_abi::with_slice(raw, |view_raw| vesper_port_abi::with_slice_mut(instant, |view_instant| unsafe { vesper_loom_tuf_tuf_root_time(view_raw, view_instant) }));
+    raw_ != 0
 }
 
 /// Calls `tuf_safe_component` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_safe_component`).

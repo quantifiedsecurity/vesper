@@ -720,7 +720,22 @@ const ROLE_TARGETS: u64 = 3;
 const ROLE_TIMESTAMP: u64 = 4;
 const ROLE_DELEGATED_TARGETS: u64 = 5;
 
+#[cfg(any(test, feature = "vesper-root-time"))]
+fn vesper_root_time(text: &str) -> Option<jiff::Timestamp> {
+    let mut instant = [0; 2];
+    if !binding::tuf_root_time(text.as_bytes(), &mut instant) {
+        return None;
+    }
+    let [seconds, nanos] = instant;
+    jiff::Timestamp::new(seconds as i64, i32::try_from(nanos).ok()?).ok()
+}
+
 fn parse_root_expiry(text: &str) -> Result<jiff::Timestamp, TufError> {
+    #[cfg(feature = "vesper-root-time")]
+    if let Some(instant) = vesper_root_time(text) {
+        return Ok(instant);
+    }
+    // Preserve the public diagnostic and Temporal extensions such as annotations.
     text.parse()
         .map_err(|e| TufError(format!("invalid root expiry: {e}")))
 }
@@ -731,7 +746,7 @@ fn parse_root_version(doc: &[u8]) -> Result<u64, TufError> {
     if view.version() == 0 {
         return fail("invalid root");
     }
-    // Retain the full reader's timestamp errors until the Jiff compatibility gate passes.
+    // Use the same timestamp contract and errors as the full root reader.
     parse_root_expiry(
         std::str::from_utf8(view.expires().as_slice())
             .map_err(|_| TufError("invalid root".into()))?,
@@ -3013,6 +3028,110 @@ mod tests {
         }
         let [seconds, nanos] = instant;
         jiff::Timestamp::new(seconds as i64, i32::try_from(nanos).ok()?).ok()
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_public_root_time() {
+        const ITERATIONS: usize = 5000;
+        const SAMPLES: usize = 15;
+        let inputs = [
+            "2030-01-02T03:04:05Z",
+            "1969-12-31T23:59:59.123456789-08:30",
+            "20000229T1230+0530",
+            "2024-02-29T12Z",
+        ];
+        for text in inputs {
+            assert_eq!(vesper_root_time(text).unwrap(), text.parse().unwrap());
+        }
+        let measure = |parse: fn(&str) -> Option<jiff::Timestamp>| {
+            let start = std::time::Instant::now();
+            for _ in 0..ITERATIONS {
+                for text in inputs {
+                    std::hint::black_box(parse(std::hint::black_box(text)).unwrap());
+                }
+            }
+            start.elapsed().as_secs_f64()
+        };
+        let mut ratios = [0.0; SAMPLES];
+        for ratio in &mut ratios {
+            let a = measure(vesper_root_time);
+            let b = measure(|s| s.parse().ok());
+            let b2 = measure(|s| s.parse().ok());
+            let a2 = measure(vesper_root_time);
+            *ratio = (a + a2) / (b + b2);
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "tuf::public_root_time Vesper/Jiff {:.3}x",
+            ratios[SAMPLES / 2]
+        );
+    }
+
+    #[test]
+    fn public_root_time_matches_jiff_without_extending_signed_metadata() {
+        for date in [
+            "1969-12-31",
+            "19691231",
+            "20000229",
+            "19000229",
+            "2024-04-31",
+            "00000101",
+            "99991231",
+        ] {
+            for sep in ["T", "t", " ", "_"] {
+                for clock in [
+                    "00",
+                    "23:59",
+                    "2359",
+                    "23:59:59",
+                    "235959",
+                    "235960,9",
+                    "12:00:00.000000001",
+                    "235959.999999999",
+                    "23:59:59,0000000000",
+                    "24",
+                    "23:60",
+                    "23:5900",
+                    "2359:00",
+                    "12:00.1",
+                    "12:",
+                    "123",
+                    "",
+                ] {
+                    for zone in [
+                        "Z", "z", "+01", "-00", "+0530", "-08:30", "+23:59", "+01:60", "+01:",
+                        "Zx", "",
+                    ] {
+                        let text = format!("{date}{sep}{clock}{zone}");
+                        assert_eq!(
+                            vesper_root_time(&text),
+                            text.parse::<jiff::Timestamp>().ok(),
+                            "{text}"
+                        );
+                    }
+                }
+            }
+        }
+        for text in [
+            "20240101T12Z",
+            "2024-01-01T123045,25+01",
+            "2024-01-01T12:30+0530",
+        ] {
+            assert!(vesper_root_time(text).is_some(), "{text}");
+            assert!(parse_time(text).is_none(), "{text}");
+        }
+        for text in [
+            "2024-01-01T00:00:00Z[UTC]",
+            "2024-01-01T00:00:00+01:02:03",
+            "invalid",
+            "",
+        ] {
+            let expected = text
+                .parse::<jiff::Timestamp>()
+                .map_err(|e| format!("invalid root expiry: {e}"));
+            assert_eq!(parse_root_expiry(text).map_err(|e| e.0), expected, "{text}");
+        }
     }
 
     #[test]
