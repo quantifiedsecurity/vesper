@@ -31,8 +31,7 @@ const ERR_UNSUPPORTED_STAGE: u64 = 104;
 const ERR_DUPLICATE_ENTRY: u64 = 105;
 
 const FRAME_OK: u64 = 0;
-const FRAME_BAD_MAGIC: u64 = 1;
-const FRAME_TRUNCATED: u64 = 2;
+
 const FRAME_EMPTY: u64 = 3;
 
 pub(crate) fn validate_request(source: &str, entries: &[&str]) -> Result<(), Error> {
@@ -49,6 +48,17 @@ pub(crate) fn validate_request(source: &str, entries: &[&str]) -> Result<(), Err
         REQ_BAD_ENTRY_COUNT => Err(Error::Request("invalid shader entry count")),
         _ => Err(Error::Request("invalid or repeated shader entry")),
     }
+}
+
+pub(crate) fn accepts_reflected_stage(stage: &str, reported: Option<&serde_json::Value>) -> bool {
+    binding::accepts_reflected_stage(
+        stage.as_bytes(),
+        reported
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .as_bytes(),
+        reported.is_some(),
+    )
 }
 
 pub(crate) fn check_spirv(bytes: &[u8], entry: &str) -> Result<&'static str, Error> {
@@ -74,17 +84,48 @@ pub(crate) fn check_spirv(bytes: &[u8], entry: &str) -> Result<&'static str, Err
     }
 }
 
-pub(crate) fn check_bundle_framing(
-    data: &[u8],
-    target_count: usize,
-    entry_count: usize,
-) -> Result<(), Error> {
-    match binding::check_bundle_framing(data, target_count as u64, entry_count as u64) {
-        FRAME_OK => Ok(()),
-        FRAME_BAD_MAGIC => Err(Error::Artifact("unknown Slang protocol")),
-        FRAME_TRUNCATED => Err(Error::Artifact("truncated Slang artifact")),
+pub(crate) fn bundle_body(data: &[u8]) -> Result<&[u8], Error> {
+    match binding::bundle_header(data) {
+        0 => Err(Error::Artifact("unknown Slang protocol")),
+        start => data
+            .get(start as usize..)
+            .ok_or(Error::Artifact("truncated Slang artifact")),
+    }
+}
+
+#[test]
+fn whole_bundle_rejects_wrapping_counts_and_incomplete_records() {
+    let mut data = b"IGNIS01\0".to_vec();
+    assert_ne!(binding::check_bundle_framing(&data, 1, u64::MAX), FRAME_OK);
+    assert_ne!(binding::check_bundle_framing(&data, 1 << 63, 1), FRAME_OK);
+    assert_ne!(binding::bundle_blob(&data, u64::MAX).status, FRAME_OK);
+    for _ in 0..3 {
+        for _ in 0..3 {
+            assert_ne!(binding::check_bundle_framing(&data, 3, 2), FRAME_OK);
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.push(1);
+        }
+    }
+    assert_eq!(binding::check_bundle_framing(&data, 3, 2), FRAME_OK);
+    data.push(0);
+    assert_ne!(binding::check_bundle_framing(&data, 3, 2), FRAME_OK);
+}
+
+pub(crate) fn blob<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+    let part = binding::bundle_blob(data, 0);
+    match part.status {
+        FRAME_OK => {
+            let (prefix, rest) = data
+                .split_at_checked(part.end as usize)
+                .ok_or(Error::Artifact("truncated Slang artifact"))?;
+            let bytes = prefix
+                .get(part.start as usize..)
+                .ok_or(Error::Artifact("truncated Slang artifact"))?;
+            *data = rest;
+            Ok(bytes)
+        }
         FRAME_EMPTY => Err(Error::Artifact("empty Slang artifact")),
-        _ => Err(Error::Artifact("trailing Slang bytes")),
+        _ => Err(Error::Artifact("truncated Slang artifact")),
     }
 }
 

@@ -16,6 +16,7 @@
 extern "C" {
 int __syscall_chmod(intptr_t, int) { return -EPERM; }
 int __syscall_dup3(int, int, int) { return -EPERM; }
+int __syscall_pipe(intptr_t) { return -EPERM; }
 int __syscall_pipe2(intptr_t, int) { return -EPERM; }
 int __syscall_getdents64(int, intptr_t, size_t) { return -EPERM; }
 int __syscall_getcwd(intptr_t, size_t) { return -EPERM; }

@@ -5,6 +5,22 @@
 
 use vesper_port_abi::Abi;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlobRange { pub status: u64, pub start: u64, pub end: u64 }
+
+impl Abi for BlobRange {
+    const WORDS: usize = 3;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.status, &mut out[0..]);
+        Abi::put(&self.start, &mut out[1..]);
+        Abi::put(&self.end, &mut out[2..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        BlobRange { status: Abi::get(&words[0..]), start: Abi::get(&words[1..]), end: Abi::get(&words[2..]) }
+    }
+}
+
+const _: () = assert!(<BlobRange as Abi>::WORDS == 3);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
@@ -12,6 +28,9 @@ unsafe extern "C" {
     fn vesper_ignis_shader_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_ignis_shader_seq_free(seq: i64) -> i64;
     fn vesper_ignis_shader_live_allocations() -> i64;
+    fn vesper_ignis_shader_accepts_reflected_stage(expected: *mut u64, reported: *mut u64, present: i64) -> i64;
+    fn vesper_ignis_shader_bundle_blob(result: *mut u64, data: *mut u64, pos: i64) -> i64;
+    fn vesper_ignis_shader_bundle_header(data: *mut u64) -> i64;
     fn vesper_ignis_shader_check_bundle_framing(data: *mut u64, target_count: i64, entry_count: i64) -> i64;
     fn vesper_ignis_shader_check_spirv(bytes: *mut u64, entry: *mut u64) -> i64;
     fn vesper_ignis_shader_validate_request(source: *mut u64, entries_packed: *mut u64, entry_count: i64) -> i64;
@@ -28,6 +47,34 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_ignis_shader_live_allocations() }
+}
+
+/// Calls `accepts_reflected_stage` of the Vesper library `ignis_shader` (`vesper_ignis_shader_accepts_reflected_stage`).
+pub fn accepts_reflected_stage(expected: &[u8], reported: &[u8], present: bool) -> bool {
+    // SAFETY: `vesper_ignis_shader_accepts_reflected_stage` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(expected, |view_expected| vesper_port_abi::with_slice(reported, |view_reported| unsafe { vesper_ignis_shader_accepts_reflected_stage(view_expected, view_reported, present as i64) }));
+    raw != 0
+}
+
+/// Calls `bundle_blob` of the Vesper library `ignis_shader` (`vesper_ignis_shader_bundle_blob`).
+pub fn bundle_blob(data: &[u8], pos: u64) -> BlobRange {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_ignis_shader_bundle_blob` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(data, |view_data| unsafe { vesper_ignis_shader_bundle_blob(result.as_mut_ptr(), view_data, pos as i64) });
+    <BlobRange as Abi>::get(&result[0..])
+}
+
+/// Calls `bundle_header` of the Vesper library `ignis_shader` (`vesper_ignis_shader_bundle_header`).
+pub fn bundle_header(data: &[u8]) -> u64 {
+    // SAFETY: `vesper_ignis_shader_bundle_header` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(data, |view_data| unsafe { vesper_ignis_shader_bundle_header(view_data) });
+    raw as u64
 }
 
 /// Calls `check_bundle_framing` of the Vesper library `ignis_shader` (`vesper_ignis_shader_check_bundle_framing`).

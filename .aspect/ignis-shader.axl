@@ -7,6 +7,8 @@ _ARCHIVE = "slang-" + _VERSION + "-wasm-libs.zip"
 _SHA256 = "a73e1ce4c13b1b10154d8e8ced6df4d26035753a2e2aa752d4d315d26c4160a6"
 _STACK_BYTES = 8388608
 _INITIAL_BYTES = 67108864
+_GUEST_DIR = "/target/ignis"
+_GUEST = "/slang-2026.wasm"
 _LIBS = ["slang-compiler", "compiler-core", "core", "cmark-gfm", "lz4", "miniz"]
 _FEATURES = [
     "exception-handling",
@@ -20,7 +22,7 @@ _FEATURES = [
 
 def _build(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
-    dest = root + "/target/ignis"
+    dest = root + _GUEST_DIR
     ctx.std.fs.create_dir_all(dest)
     stage = ctx.std.fs.mkdtemp(parent = dest, prefix = ".guest-")
     ctx.defer(lambda: ctx.std.fs.remove_dir_all(stage))
@@ -37,7 +39,6 @@ def _build(ctx: TaskContext) -> int:
     emxx = ctx.std.env.var("EMXX") or "em++"
     wasm_opt = ctx.std.env.var("WASM_OPT") or "wasm-opt"
     intermediate = stage + "/legacy.wasm"
-    guest = "/slang-2026.wasm"
     check(ctx, emxx, [
         "-std=c++17",
         "-Os",
@@ -56,10 +57,10 @@ def _build(ctx: TaskContext) -> int:
     check(ctx, wasm_opt, [intermediate] + ["--enable-" + feature for feature in _FEATURES] + [
         "--translate-to-exnref",
         "-o",
-        stage + guest,
+        stage + _GUEST,
     ], root)
-    ctx.std.fs.rename(stage + guest, dest + guest)
-    ctx.std.io.stdout.write(dest + guest + "\n")
+    ctx.std.fs.rename(stage + _GUEST, dest + _GUEST)
+    ctx.std.io.stdout.write(dest + _GUEST + "\n")
     return 0
 
 ignis_slang = task(
@@ -67,4 +68,20 @@ ignis_slang = task(
     group = ["crate", "ignis"],
     summary = "Build the pinned WASI Slang compiler for Ignis",
     implementation = _build,
+)
+
+def _test_slang(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    _build(ctx)
+    env = {"VESPER_IGNIS_SLANG_WASM": root + _GUEST_DIR + _GUEST}
+    tests = ["+1.100.0", "test", "--locked", "-p", "vesper-ignis-shader", "--lib", "--test", "compile"]
+    check(ctx, "cargo", tests, root, env)
+    check(ctx, "cargo", tests + ["--features", "vesper-port"], root, env)
+    return 0
+
+test_slang = task(
+    kind = "test-slang",
+    group = ["acceptance"],
+    summary = "Build Slang and exercise the Rust and Vesper shader readers against the same guest",
+    implementation = _test_slang,
 )

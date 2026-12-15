@@ -24,10 +24,17 @@ Wasmtime. To build offline, point `VESPER_IGNIS_SLANG_SDK` at that zip.
 The output is `target/ignis/slang-2026.wasm`. Retain upstream licensing
 and third-party notices when redistributing a compiled guest.
 
-Run the SDK test with the built guest, from the repository root.
+Run `aspect acceptance test-slang` to rebuild the pinned guest and test
+both the Rust and Vesper artifact readers against it. Set
+`VESPER_PORT_COMPILER` to the standalone compiler to test its generated
+code. The task passes an absolute guest path so the SDK test cannot
+silently skip for a missing environment variable.
+
+To run only the default reader with an existing guest from the repository
+root, use an absolute path because Cargo runs the test in the crate directory.
 
 ```
-env VESPER_IGNIS_SLANG_WASM=target/ignis/slang-2026.wasm cargo +1.100.0 test --locked -p vesper-ignis-shader
+env VESPER_IGNIS_SLANG_WASM=/path/to/vesper/target/ignis/slang-2026.wasm cargo +1.100.0 test --locked -p vesper-ignis-shader
 ```
 
 ## Calling the compiler
