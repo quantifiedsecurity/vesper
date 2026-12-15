@@ -22,8 +22,8 @@ pub struct BenchContract {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
-    InputLimit,
-    Syntax,
+    AttributeTooLong,
+    AttributeSyntax,
     UnknownField,
     DuplicateField,
     NumberOverflow,

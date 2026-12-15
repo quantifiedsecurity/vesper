@@ -14,7 +14,7 @@ pub enum PairedDifferenceError {
     TooManySamples,
     NonIntegral { index: usize },
     OutOfRange { index: usize },
-    AllocationFailed,
+    OutOfMemory,
 }
 impl fmt::Display for PairedDifferenceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

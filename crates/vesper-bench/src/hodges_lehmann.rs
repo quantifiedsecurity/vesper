@@ -18,7 +18,7 @@ pub enum HodgesLehmannError {
     ZeroDifference,
     TiedAbsoluteDifferences,
     TiedWalshAverages,
-    AllocationFailed,
+    OutOfMemory,
 }
 impl fmt::Display for HodgesLehmannError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

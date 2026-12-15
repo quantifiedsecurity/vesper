@@ -13,7 +13,7 @@ pub const MAX_SIGNED_RANK_CONFIDENCE_PAIRS: usize = 32;
 pub enum SignedRankConfidenceError {
     EmptyEvidence,
     TooManyPairs,
-    AllocationFailed,
+    OutOfMemory,
 }
 impl fmt::Display for SignedRankConfidenceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

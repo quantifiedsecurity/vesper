@@ -49,7 +49,7 @@ fn malformed_unknown_duplicate_and_overflow_fail_closed() {
     ] {
         assert_eq!(
             parse_attribute(input).unwrap_err().kind,
-            ErrorKind::Syntax,
+            ErrorKind::AttributeSyntax,
             "{input}"
         );
     }
@@ -77,6 +77,6 @@ fn malformed_unknown_duplicate_and_overflow_fail_closed() {
     );
     assert_eq!(
         parse_attribute(&" ".repeat(4097)).unwrap_err().kind,
-        ErrorKind::InputLimit
+        ErrorKind::AttributeTooLong
     );
 }

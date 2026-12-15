@@ -106,10 +106,10 @@ impl Abi for crate::port::ErrorKind {
     const WORDS: usize = 1;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::port::ErrorKind::InputLimit => {
+            crate::port::ErrorKind::AttributeTooLong => {
                 out[0] = 0;
             }
-            crate::port::ErrorKind::Syntax => {
+            crate::port::ErrorKind::AttributeSyntax => {
                 out[0] = 1;
             }
             crate::port::ErrorKind::UnknownField => {
@@ -125,8 +125,8 @@ impl Abi for crate::port::ErrorKind {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::port::ErrorKind::InputLimit,
-            1 => crate::port::ErrorKind::Syntax,
+            0 => crate::port::ErrorKind::AttributeTooLong,
+            1 => crate::port::ErrorKind::AttributeSyntax,
             2 => crate::port::ErrorKind::UnknownField,
             3 => crate::port::ErrorKind::DuplicateField,
             4 => crate::port::ErrorKind::NumberOverflow,
@@ -323,7 +323,7 @@ impl Abi for crate::port::HodgesLehmannError {
             crate::port::HodgesLehmannError::TiedWalshAverages => {
                 out[0] = 4;
             }
-            crate::port::HodgesLehmannError::AllocationFailed => {
+            crate::port::HodgesLehmannError::OutOfMemory => {
                 out[0] = 5;
             }
         }
@@ -335,7 +335,7 @@ impl Abi for crate::port::HodgesLehmannError {
             2 => crate::port::HodgesLehmannError::ZeroDifference,
             3 => crate::port::HodgesLehmannError::TiedAbsoluteDifferences,
             4 => crate::port::HodgesLehmannError::TiedWalshAverages,
-            5 => crate::port::HodgesLehmannError::AllocationFailed,
+            5 => crate::port::HodgesLehmannError::OutOfMemory,
             tag => panic!("invalid HodgesLehmannError tag {tag} from Vesper"),
         }
     }
@@ -419,7 +419,7 @@ impl Abi for crate::port::PairedDifferenceError {
                 out[0] = 3;
                 Abi::put(f0, &mut out[1..]);
             }
-            crate::port::PairedDifferenceError::AllocationFailed => {
+            crate::port::PairedDifferenceError::OutOfMemory => {
                 out[0] = 4;
             }
         }
@@ -430,7 +430,7 @@ impl Abi for crate::port::PairedDifferenceError {
             1 => crate::port::PairedDifferenceError::TooManySamples,
             2 => crate::port::PairedDifferenceError::NonIntegral { index: Abi::get(&words[1..]) },
             3 => crate::port::PairedDifferenceError::OutOfRange { index: Abi::get(&words[1..]) },
-            4 => crate::port::PairedDifferenceError::AllocationFailed,
+            4 => crate::port::PairedDifferenceError::OutOfMemory,
             tag => panic!("invalid PairedDifferenceError tag {tag} from Vesper"),
         }
     }
@@ -480,7 +480,7 @@ impl Abi for crate::port::PortError {
             crate::port::PortError::ArithmeticOverflow => {
                 out[0] = 2;
             }
-            crate::port::PortError::AllocationFailed => {
+            crate::port::PortError::OutOfMemory => {
                 out[0] = 3;
             }
             crate::port::PortError::ClockOverflow => {
@@ -514,7 +514,7 @@ impl Abi for crate::port::PortError {
             0 => crate::port::PortError::InvalidConfig { code: Abi::get(&words[1..]) },
             1 => crate::port::PortError::Limit { code: Abi::get(&words[1..]) },
             2 => crate::port::PortError::ArithmeticOverflow,
-            3 => crate::port::PortError::AllocationFailed,
+            3 => crate::port::PortError::OutOfMemory,
             4 => crate::port::PortError::ClockOverflow,
             5 => crate::port::PortError::ZeroDuration,
             6 => crate::port::PortError::EmptyEvidence,
@@ -567,7 +567,7 @@ impl Abi for crate::port::SignedRankConfidenceError {
             crate::port::SignedRankConfidenceError::TooManyPairs => {
                 out[0] = 1;
             }
-            crate::port::SignedRankConfidenceError::AllocationFailed => {
+            crate::port::SignedRankConfidenceError::OutOfMemory => {
                 out[0] = 2;
             }
         }
@@ -576,7 +576,7 @@ impl Abi for crate::port::SignedRankConfidenceError {
         match words[0] {
             0 => crate::port::SignedRankConfidenceError::EmptyEvidence,
             1 => crate::port::SignedRankConfidenceError::TooManyPairs,
-            2 => crate::port::SignedRankConfidenceError::AllocationFailed,
+            2 => crate::port::SignedRankConfidenceError::OutOfMemory,
             tag => panic!("invalid SignedRankConfidenceError tag {tag} from Vesper"),
         }
     }

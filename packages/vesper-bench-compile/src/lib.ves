@@ -9,6 +9,7 @@
 use @vesper/bench-kernel::{
     KernelError, ReturnKind, Scalar, Width, WordKind, invoke, load_linked, unload
 };
+use @vesper/serde::dragon::{Shortest, put_shortest, shortest, shortest_f32, shortest_len};
 use @vesper/tool-answer::{
     Span, as_string, as_u64, element_count, first_element, is_object, is_string, member,
     next_element
@@ -91,11 +92,16 @@ const TRUE_TEXT: Str = "true";
 const FALSE_TEXT: Str = "false";
 const MINUS: u8 = 45;
 const SPACE: u8 = 32;
-// A float result is displayed by Rust's shortest round-trip printing, which
-// the Vesper port has only inside @vesper/serde (whose enum variants clash
-// with @vesper/bench's); until it is split out a float kernel is not
-// cross-checked.
-const FLOAT_RESULT: Str = "the Vesper port of bench does not display float results yet (#7828)";
+// IEEE 754 fields of the two float widths, for `float_text`.
+const F64_SIGN: u64 = 9223372036854775808;
+const F64_EXPONENT: u64 = 9218868437227405312;
+const F64_FRACTION: u64 = 4503599627370495;
+const F32_SIGN: u64 = 2147483648;
+const F32_EXPONENT: u64 = 2139095040;
+const F32_FRACTION: u64 = 8388607;
+const NOT_A_NUMBER: Str = "NaN";
+const INFINITY: Str = "inf";
+const NEGATIVE_INFINITY: Str = "-inf";
 
 // A compiled arm: the compiler's answer (one JSON document), the entry it
 // names and the source's BLAKE3 digest. The kernel library is not loaded yet.
@@ -534,6 +540,36 @@ fn remove_best_effort(in path: Slice[u8]) eff [Ffi[StdFs]] {
     }
 }
 
+// Rust's `{}` of a float with bit pattern `bits` (fields `sign`, `exponent`,
+// `fraction`) and shortest digits `digits`: `NaN`, `inf`, `-inf`, or the
+// shortest round-trip decimal without an exponent (the evaluator's display).
+fn float_text(
+    inout o: ChunkSeq[u8],
+    bits: u64,
+    sign: u64,
+    exponent: u64,
+    fraction: u64,
+    digits: Shortest
+) {
+    if (bits & exponent) == exponent {
+        if (bits & fraction) != 0 {
+            put(inout o, in NOT_A_NUMBER);
+        } else if (bits & sign) != 0 {
+            put(inout o, in NEGATIVE_INFINITY);
+        } else {
+            put(inout o, in INFINITY);
+        }
+        return;
+    }
+    let len = shortest_len(digits);
+    let mut text: ChunkSeq[u8] = ChunkSeq::with_capacity(len);
+    for _i in 0..len {
+        text.push(0);
+    }
+    put_shortest(inout text.as_slice_mut(), 0, digits);
+    o.extend(in text.as_slice());
+}
+
 // A scalar as the evaluator displays the same value (`Scalar`'s Display).
 fn display(in value: Scalar, inout o: ChunkSeq[u8]) {
     match value {
@@ -546,8 +582,20 @@ fn display(in value: Scalar, inout o: ChunkSeq[u8]) {
             }
         },
         Scalar::UInt(n) => push_decimal(inout o, n),
-        Scalar::Float(_) => (),
-        Scalar::Float32(_) => (),
+        Scalar::Float(v) => {
+            float_text(
+                inout o,
+                to_bits_f64(v),
+                F64_SIGN,
+                F64_EXPONENT,
+                F64_FRACTION,
+                shortest(to_bits_f64(v))
+            )
+        },
+        Scalar::Float32(v) => {
+            let bits = wrapping_u64(to_bits_f32(v));
+            float_text(inout o, bits, F32_SIGN, F32_EXPONENT, F32_FRACTION, shortest_f32(bits))
+        },
         Scalar::Flag(b) => {
             if b {
                 put(inout o, in TRUE_TEXT);
@@ -606,16 +654,6 @@ pub fn native_result(
     let _closed = unload(sink kernel);
     match called {
         Result::Ok(scalar) => match scalar {
-            Scalar::Float(_) => {
-                message.clear();
-                put(inout message, in FLOAT_RESULT);
-                false
-            },
-            Scalar::Float32(_) => {
-                message.clear();
-                put(inout message, in FLOAT_RESULT);
-                false
-            },
             _ => {
                 display(in scalar, inout value);
                 true
