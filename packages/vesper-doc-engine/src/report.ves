@@ -10,6 +10,8 @@ use @vesper/ast::{
     TYPE_ROW, FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE
 };
 use @vesper/ast::{ExprNode, GenericNode, ImplNode};
+use @vesper/ast::{TYPE_PART_I_EXPR, LIT_INT, lit_at, BOUNDED_EFFECT_GRADE_NAME};
+use @vesper/check-data::types::{TyPass};
 use @vesper/proof-audit::strs::{Strs, count, get, push, strs_new};
 use self::proofs::badge;
 use self::states::Graph;
@@ -24,7 +26,8 @@ use self::types::{named_adt};
 use self::heatmap::{put_type_heatmaps};
 use self::walk::{adt_node, variant_node};
 use @vesper/front::diag::diags_new;
-use @vesper/front::lex::lex_raw;
+use @vesper/front::lex::{lex_raw, trivia_kind};
+use @vesper/front::kinds::{k_le};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/check-collect::{
     name_text, Collected, checked_collected_of, closed_type_mode, signature_mode, entry_at,
@@ -232,6 +235,14 @@ fn has_marker(in a: Ast, in source: Slice[u8], in t: Tokens) -> bool {
             if imported {
                 continue;
             }
+            // A checked upper bound may contain trivia between @ and <=.
+            let mut next = i +% 1;
+            while next < t.kind.len() && trivia_kind(t.kind.try_get(next).unwrap_or(0)) {
+                next = next +% 1;
+            }
+            if t.kind.try_get(next).unwrap_or(0) == k_le() {
+                continue;
+            }
             let rest = source[start..source.len()];
             if starts_with(in rest, in COPY_ARROW)
                 || starts_with(in rest, in AFFINE_ARROW)
@@ -334,53 +345,68 @@ fn valid_type(in a: Ast, t: u32) -> bool {
     type_nodes(in a, t, 0) <= MAX_MODULE_TYPE_NODES
 }
 
+// Only a closed unsigned literal has a numeric rendering. Never interpret
+// the expression index as a symbol or a type argument list.
+fn bound_literal(in a: Ast, t: u32) -> Option[u64] {
+    let operand = type_at(in a, t);
+    if operand.kind != TYPE_PART_I_EXPR {
+        return Option::None;
+    }
+    let x = expr_at(in a, operand.a);
+    if x.kind != EX_LITERAL {
+        return Option::None;
+    }
+    let n = lit_at(in a, x.a);
+    if n.kind != LIT_INT || n.neg || n.hi != 0 {
+        return Option::None;
+    }
+    Option::Some(n.bits)
+}
+
 // The nodes of a type, or more than `MAX_MODULE_TYPE_NODES` when it nests
 // past `MAX_TYPE_DEPTH`.
 fn type_nodes(in a: Ast, t: u32, depth: u64) -> u64 {
     if depth > MAX_TYPE_DEPTH {
-        return wrapping_add(MAX_MODULE_TYPE_NODES, 1);
+        return MAX_MODULE_TYPE_NODES +% 1;
     }
     let n = type_at(in a, t);
     let mut count: u64 = 1;
     // Function b is a result type id, not an argument-list id. Include
     // its children even when search only records the generic as unsupported.
     if n.kind == TYPE_FUNCTION {
-        let next = wrapping_add(depth, 1);
+        let next = depth +% 1;
         let params = list_len(in a, n.a) / FUNCTION_PARAM_WORDS;
         let row = effects_node(in a, n.c);
         if params > MAX_PARAMETERS || list_len(in a, row.instances) > MAX_SEARCH_EFFECTS {
-            return wrapping_add(MAX_MODULE_TYPE_NODES, 1);
+            return MAX_MODULE_TYPE_NODES +% 1;
         }
         for j in 0..list_len(in a, row.instances) {
             let effect = effect_node(in a, list_at(in a, row.instances, j));
             for k in 0..list_len(in a, effect.args) {
-                count = wrapping_add(count, type_nodes(in a, list_at(in a, effect.args, k), next));
+                count = count +% type_nodes(in a, list_at(in a, effect.args, k), next);
                 if count > MAX_MODULE_TYPE_NODES {
                     return count;
                 }
             }
         }
         for i in 0..params {
-            let k = wrapping_add(wrapping_mul(i, FUNCTION_PARAM_WORDS), FUNCTION_PARAM_TYPE);
-            count = wrapping_add(count, type_nodes(in a, list_at(in a, n.a, k), next));
+            let k = i *% FUNCTION_PARAM_WORDS +% FUNCTION_PARAM_TYPE;
+            count = count +% type_nodes(in a, list_at(in a, n.a, k), next);
             if count > MAX_MODULE_TYPE_NODES {
                 return count;
             }
         }
-        return wrapping_add(count, type_nodes(in a, n.b, next));
+        return count +% type_nodes(in a, n.b, next);
     }
-    if n.kind == TYPE_ROW {
+    if n.kind == TYPE_ROW || bound_literal(in a, t).is_some() {
         return count;
     }
     if n.kind != TYPE_TUPLE && n.kind != TYPE_NAMED {
-        return wrapping_add(MAX_MODULE_TYPE_NODES, 1);
+        return MAX_MODULE_TYPE_NODES +% 1;
     }
     let items = if n.kind == TYPE_TUPLE { n.a } else { n.b };
     for i in 0..list_len(in a, items) {
-        count = wrapping_add(
-            count,
-            type_nodes(in a, list_at(in a, items, i), wrapping_add(depth, 1))
-        );
+        count = count +% type_nodes(in a, list_at(in a, items, i), depth +% 1);
         if count > MAX_MODULE_TYPE_NODES {
             return count;
         }
@@ -429,6 +455,9 @@ pub fn mode_text(mode: u8) -> Str {
 }
 
 pub fn pass_text(pass: u8) -> Str {
+    if pass == TyPass::Escrow {
+        return "Escrow";
+    }
     if pass == PASS_IN {
         return "In";
     }
@@ -443,6 +472,9 @@ pub fn pass_text(pass: u8) -> Str {
 
 // The `in`, `inout` or `sink` keyword of a signature.
 pub fn pass_keyword(pass: u8) -> Str {
+    if pass == TyPass::Escrow {
+        return "escrow";
+    }
     if pass == PASS_IN {
         return "in";
     }
@@ -559,6 +591,20 @@ pub fn effect_texts(in a: Ast, id: u32, labels: bool) -> ChunkSeq[u8] {
             put(inout text, in ":");
         }
         text.extend(in name.as_bytes());
+        if list_len(in a, e.args) == 1 {
+            let grade = type_at(in a, list_at(in a, e.args, 0));
+            if grade.kind == TYPE_NAMED
+                && path_is(in name_text(in a, grade.a).as_bytes(), in BOUNDED_EFFECT_GRADE_NAME)
+                && list_len(in a, grade.b) == 1
+            {
+                if let Option::Some(limit) = bound_literal(in a, list_at(in a, grade.b, 0)) {
+                    put(inout text, in " @<= ");
+                    put_number(inout text, limit);
+                    set_add(inout set, in text.as_slice());
+                    continue;
+                }
+            }
+        }
         if list_len(in a, e.args) != 0 {
             text.push(JSON_OPEN_BRACKET);
             for j in 0..list_len(in a, e.args) {
@@ -647,7 +693,7 @@ fn plain_function(in a: Ast, id: u32, op: bool, receiver: u32, search: bool) -> 
         {
             return false;
         }
-        if p.pass > (if search { PASS_OUT } else { PASS_SINK }) {
+        if p.pass != TyPass::Escrow && p.pass > (if search { PASS_OUT } else { PASS_SINK }) {
             return false;
         }
         for k in 0..list_len(in a, p.projection_passes) {
@@ -846,6 +892,8 @@ fn fn_name(in a: Ast, id: u32) -> String {
     name_text(in a, f.name)
 }
 
+const REAP_PREFIX: Str = "$reap$";
+
 // The function nodes in name order (the `BTreeMap` of the checked world).
 fn sorted_functions(in a: Ast) -> ChunkSeq[u32] {
     let mut order: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -855,27 +903,32 @@ fn sorted_functions(in a: Ast) -> ChunkSeq[u32] {
             continue;
         }
         let name = fn_name(in a, item.node);
+        // A reaper belongs to its owning type. Its synthetic symbol is not
+        // a source-level function or a valid intra-doc link target.
+        if starts_with(in name.as_bytes(), in REAP_PREFIX) {
+            continue;
+        }
         let mut at = order.len();
         loop {
             if at == 0 {
                 break;
             }
-            let before = fn_name(in a, order.try_get(wrapping_sub(at, 1)).unwrap_or(none()));
+            let before = fn_name(in a, order.try_get(at -% 1).unwrap_or(none()));
             if !bytes_less(in name.as_bytes(), in before.as_bytes()) {
                 break;
             }
-            at = wrapping_sub(at, 1);
+            at = at -% 1;
         }
         order.push(item.node);
         // Shift the tail one place up, then drop the node in at `at`.
-        let mut k = wrapping_sub(order.len(), 1);
+        let mut k = order.len() -% 1;
         loop {
             if k <= at {
                 break;
             }
-            let prev = order.try_get(wrapping_sub(k, 1)).unwrap_or(none());
+            let prev = order.try_get(k -% 1).unwrap_or(none());
             let _ = order.try_set(k, prev);
-            k = wrapping_sub(k, 1);
+            k = k -% 1;
         }
         let _ = order.try_set(at, item.node);
     }
@@ -890,6 +943,12 @@ pub fn put_type_json(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
 }
 
 fn put_result_json(inout o: ChunkSeq[u8], in a: Ast, t: u32, closure: u32, canonical: bool) {
+    if let Option::Some(limit) = bound_literal(in a, t) {
+        put(inout o, in "{\"IntLiteral\":");
+        put_number(inout o, limit);
+        put(inout o, in "}");
+        return;
+    }
     if canonical && unit_type(in a, t) {
         put(inout o, in "{\"Tuple\":[]}");
         return;
@@ -911,12 +970,12 @@ fn put_result_json(inout o: ChunkSeq[u8], in a: Ast, t: u32, closure: u32, canon
             put_result_json(
                 inout o,
                 in a,
-                list_at(in a, n.a, wrapping_add(i, FUNCTION_PARAM_TYPE)),
+                list_at(in a, n.a, i +% FUNCTION_PARAM_TYPE),
                 none(),
                 canonical
             );
             put(inout o, in "]");
-            i = wrapping_add(i, FUNCTION_PARAM_WORDS);
+            i = i +% FUNCTION_PARAM_WORDS;
         }
         put(inout o, in "],\"result\":");
         put_result_json(inout o, in a, n.b, none(), canonical);
@@ -1005,6 +1064,10 @@ pub fn put_index_type(inout o: ChunkSeq[u8], in a: Ast, gens: u32, t: u32) {
 
 // `type_text` of hoogle.rs.
 pub fn put_type_text(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
+    if let Option::Some(limit) = bound_literal(in a, t) {
+        put_number(inout o, limit);
+        return;
+    }
     if unit_type(in a, t) {
         put(inout o, in "()");
         return;
@@ -1317,6 +1380,9 @@ fn declared_pass(in a: Ast, in w: Walk, callee: u32, k: u64) -> u8 {
 }
 
 fn arg_ctx(pass: u8) -> u8 {
+    if pass == TyPass::Escrow {
+        return CTX_ARG_INOUT;
+    }
     if pass == PASS_IN {
         return CTX_ARG_IN;
     }

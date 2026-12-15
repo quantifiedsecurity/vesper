@@ -1,0 +1,53 @@
+"""Exercise standalone continuation workers with real Linux io_uring."""
+
+load("./lib/process.axl", "capture", "check", "scratch_dir")
+
+_CLI = "bazel-bin/vesper-cli.wasm"
+_THREADS = 2
+_EXAMPLES = ["continuation_fission", "continuation_fission_batch", "continuation_fission_record"]
+_EXPECTED_MAIN = "42"
+
+def _check_components(ctx, root, wasmtime):
+    work = scratch_dir(ctx, "vesper-fission-")
+    for example in _EXAMPLES:
+        component = example + ".wasm"
+        check(ctx, wasmtime, [
+            "run", "--dir", ".::.", "--dir", work + "::/out",
+            "--env", "VESPER_BUILD_UI=simple", "--argv0", "vesper", _CLI,
+            "build", "examples/" + example + ".ves", "--target", "wasm32-wasip2",
+            "-o", "/out/" + component,
+        ], root)
+        answer = capture(ctx, wasmtime, [
+            "run", "--invoke", "main()", work + "/" + component,
+        ], root).strip()
+        if answer != _EXPECTED_MAIN:
+            fail("%s returned %s, expected %s" % (example, answer, _EXPECTED_MAIN))
+
+def _run(ctx):
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
+        fail("Continuation hardware tests require Linux x86-64")
+    root = ctx.std.env.aspect_root_dir()
+    solver = ctx.std.env.var("BITWUZLA") or ctx.std.process.which("bitwuzla")
+    if not solver:
+        fail("Set BITWUZLA to a Bitwuzla executable or install it on PATH")
+    check(ctx, solver, ["--version"], root)
+    check(ctx, "cc", ["--version"], root)
+    wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    check(ctx, "bazel", ["build", "//:cli_wasm", "--remote_download_toplevel"], root)
+    _check_components(ctx, root, wasmtime)
+    check(ctx, "cargo", [
+        "test", "--locked", "-p", "vesper", "--test", "continuation_fission",
+        "--", "--include-ignored", "--nocapture", "--test-threads=%d" % _THREADS,
+    ], root, {
+        "BITWUZLA": solver,
+        "VESPER_PORT_WASMTIME": wasmtime,
+        "VESPER_STAGE2_CLI": root + "/" + _CLI,
+    })
+    return 0
+
+hardware = task(
+    kind = "test-fission-hardware",
+    group = ["acceptance"],
+    summary = "Test Stage 2 workers with io_uring cancellation and direct reads",
+    implementation = _run,
+)

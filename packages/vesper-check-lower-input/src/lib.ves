@@ -57,7 +57,8 @@ use @vesper/check-collect::{
     Collected, checked_collected, checked_collected_of, has_generator, lexical_regions_only,
     name_text, region_active, typing_declined_why
 };
-use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
+use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new, op_index};
+use @vesper/ast::{StmtNode};
 use @vesper/check-core-typing::str_results::{StrResults, str_results};
 use @vesper/check-core-typing::handlers::{handler_row};
 use @vesper/check-core-typing::moves::{moves_end, moves_exact, moves_len, moves_names, moves_start};
@@ -468,6 +469,47 @@ pub fn optimizer_types_pact(in m: InjectedModule) -> Option[OptimizerTypes] {
     let mut scratch = String::new();
     let ast = ast_clone_in_heap(in m.module, inout scratch);
     optimizer_rows(inout t.ck.ctx, sink ast, 0, NO_SPAN_LIMIT)
+}
+
+// A handled operation can lack an ordinary call-result span. A monomorphic
+// operation has a single declared result, even across suspension. Generic
+// calls still need the instantiated type from the expression table.
+fn annotate_operation_results(in ck: Ck, inout ast: Ast) {
+    for i in 0..ast.stmts.len() {
+        let mut st = match ast.stmts.at(i) {
+            Option::Some(st) => st,
+            Option::None => continue,
+        };
+        if st.kind != AST_STMT_LET || type_at(in ast, st.ty).kind != AST_TYPE_INFER {
+            continue;
+        }
+        let call = expr_at(in ast, st.value);
+        if call.kind != AST_EXPR_CALL {
+            continue;
+        }
+        let callee = expr_at(in ast, call.a);
+        if callee.kind != AST_EXPR_NAME {
+            continue;
+        }
+        let name = name_text(in ast, callee.a);
+        let symbol = ck.ctx.names.lookup(in name.as_bytes());
+        if symbol == none() {
+            continue;
+        }
+        let op = op_index(in ck, symbol);
+        if op == none() {
+            continue;
+        }
+        let sig = ck.fsig(op);
+        if sig.generic_count != 0 {
+            continue;
+        }
+        let spelled = ast_type(in ck.ctx, inout ast, sig.result);
+        if spelled != none() {
+            st.ty = spelled;
+            let _ = ast.stmts.set(idx_from_raw[StmtNode](wrapping_u32(i)), st);
+        }
+    }
 }
 
 fn lean_lower_words_typed(inout t: Typed) -> ChunkSeq[u64] {
@@ -3365,7 +3407,9 @@ fn optimizer_types_kind(
     } else {
         typed_of_kind(in source, in ast, generators, inout code)?
     };
-    optimizer_rows(inout t.ck.ctx, sink ast, 0, NO_SPAN_LIMIT)
+    let mut result = optimizer_rows(inout t.ck.ctx, sink ast, 0, NO_SPAN_LIMIT)?;
+    annotate_operation_results(in t.ck, inout result.ast);
+    Option::Some(result)
 }
 
 // `expression_type_rows`' tags: a type the rows do not spell, a named type

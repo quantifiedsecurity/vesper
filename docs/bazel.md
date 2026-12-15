@@ -61,6 +61,16 @@ Tests that run Lean use `VESPER_LEAN` when it is set; give it the real binary
 (`VESPER_LEAN=$(elan which lean) bazel test //...`), because Bazel runs tests
 with a temporary `HOME` where the elan proxy cannot find its toolchains.
 
+### Continuation workers on real hardware
+
+On Linux x86-64 with io_uring enabled, run
+`aspect acceptance test-fission-hardware`. The checkout filesystem must
+support `O_TMPFILE` and `O_DIRECT`. Install `cc` on PATH. Put Bitwuzla
+on PATH or set `BITWUZLA` to its absolute path. The task builds the standalone
+CLI, compiles all three continuation examples to Wasm components and checks
+that each returns 42. It then runs the continuation-fission suite, including
+the opt-in tests for blocked-read cancellation and direct reads.
+
 ### Profiling the standalone semantic checker
 
 On Linux with GNU `nm` and `cmp`, run
