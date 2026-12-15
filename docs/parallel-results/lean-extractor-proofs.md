@@ -94,21 +94,28 @@ also traces a directly stored Copy parameter through a generator frame.
 
 ## From extracted functions to native instructions
 
-`extracted_word_operations_refine_aarch64_exports` compiles the production
-`inc` and `saturating_add_u64` declarations and three mutable-state exports.
-The [scalar decoder](../../tests/fixtures/lean_extract/aarch64.proofs.lean)
+The Logos sweep (`.aspect/logos-sweep.axl`, `_extract_aarch64_exports`)
+compiles the production `inc` and `saturating_add_u64` declarations and
+three mutable-state exports as an AArch64 library with the shipped
+`vesper build --lib`, reads the five exported instruction lists from the
+object (`.aspect/lib/elf-exports.axl`) and emits them as `def <name>_code`
+beside the extracted model. The
+[scalar decoder](../../tests/fixtures/lean_extract/aarch64.proofs.lean)
 checks the result for arbitrary input words, scratch registers and carry.
 The [memory decoder](../../tests/fixtures/lean_extract/state_exports.proofs.lean)
 models a single valid aligned word exclusively borrowed at the incoming X0.
 For `replace`, `add_if` and `guarded`, the observable pair is the return
 register and the final word. The decoder checks the base on every access.
 The guarded source call is inlined. Lean refutes a changed addition, a
-lost store and a reversed guard.
+lost store and a reversed guard. The decoders match the instruction
+selection of the current Stage 2 backend: a change in the emitted words
+fails the replay until the decoder is updated to the new selection.
 
-With `ld.lld` on PATH the test links an executable ELF with no unresolved
-imports, drops unused runtime sections, rejects dynamic relocations and
-checks the five exported instruction lists against the object. Without LLD
-these five checks use the relocatable object only. The separate
+With `ld.lld` beside `lean` the sweep links an executable ELF with no
+unresolved imports, drops unused runtime sections and requires the same
+five instruction lists in it as in the object. Without LLD the lists are read
+from the relocatable object only. The reader rejects any export whose code
+carries a relocation. The separate
 `linked_recursive_call_restores_the_stack_and_refines_advance` test requires
 LLD because the object contains an unresolved CALL26 relocation.
 The [call semantics](../../tests/fixtures/lean_extract/advance_native.proofs.lean)

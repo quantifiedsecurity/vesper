@@ -1,0 +1,101 @@
+"""Read exported function code from a 64-bit little-endian ELF file."""
+
+load("./binary-fixture.axl", "read_le")
+
+ELF_MAGIC = [127, 69, 76, 70]
+ELF_CLASS_64 = 2
+ELF_MACHINE_AARCH64 = 183
+ELF_TYPE_RELOCATABLE = 1
+
+# Elf64_Half, Elf64_Word, and Elf64_Addr, Elf64_Off and Elf64_Xword widths.
+_HALF = 2
+_WORD = 4
+_XWORD = 8
+
+_CLASS_OFFSET = 4
+_TYPE_OFFSET = 16
+_MACHINE_OFFSET = 18
+_SECTION_TABLE_OFFSET = 40
+_SECTION_ENTRY_SIZE_OFFSET = 58
+_SECTION_COUNT_OFFSET = 60
+_SECTION_TYPE = 4
+_SECTION_ADDRESS = 16
+_SECTION_FILE_OFFSET = 24
+_SECTION_SIZE = 32
+_SECTION_LINK = 40
+_SECTION_INFO = 44
+_SECTION_SYMBOLS = 2
+_SECTION_RELOCATIONS = 4
+_SYMBOL_SIZE = 24
+_SYMBOL_SECTION = 6
+_SYMBOL_VALUE = 8
+_SYMBOL_BYTES = 16
+_RELOCATION_SIZE = 24
+_INSTRUCTION_BYTES = _WORD
+_FIRST_REAL_SECTION = 1
+_FIRST_RESERVED_SECTION = 65280
+
+def _section(data, base):
+    return struct(
+        kind = read_le(data, base + _SECTION_TYPE, _WORD),
+        address = read_le(data, base + _SECTION_ADDRESS, _XWORD),
+        offset = read_le(data, base + _SECTION_FILE_OFFSET, _XWORD),
+        size = read_le(data, base + _SECTION_SIZE, _XWORD),
+        link = read_le(data, base + _SECTION_LINK, _WORD),
+        info = read_le(data, base + _SECTION_INFO, _WORD),
+    )
+
+def _name(data, table, start):
+    end = table.offset + start
+    first = end
+    for _ in range(table.size):
+        if data[end] == 0:
+            break
+        end += 1
+    return str(data[first:end])
+
+def aarch64_exports(data, names):
+    """Return the instruction words of each named AArch64 function symbol.
+
+    `data` is a relocatable object or a linked executable. A function whose
+    range carries a relocation is rejected, because its words are not final
+    until a linker patches them. Every name must be defined exactly once.
+    """
+    if len(data) < _SECTION_COUNT_OFFSET + _HALF or [data[index] for index in range(len(ELF_MAGIC))] != ELF_MAGIC:
+        fail("expected an ELF file")
+    if data[_CLASS_OFFSET] != ELF_CLASS_64 or read_le(data, _MACHINE_OFFSET, _HALF) != ELF_MACHINE_AARCH64:
+        fail("expected a 64-bit AArch64 ELF file")
+    relocatable = read_le(data, _TYPE_OFFSET, _HALF) == ELF_TYPE_RELOCATABLE
+    table = read_le(data, _SECTION_TABLE_OFFSET, _XWORD)
+    stride = read_le(data, _SECTION_ENTRY_SIZE_OFFSET, _HALF)
+    sections = [_section(data, table + index * stride) for index in range(read_le(data, _SECTION_COUNT_OFFSET, _HALF))]
+    words = {}
+    for symbols in [section for section in sections if section.kind == _SECTION_SYMBOLS]:
+        strings = sections[symbols.link]
+        for index in range(symbols.size // _SYMBOL_SIZE):
+            base = symbols.offset + index * _SYMBOL_SIZE
+            name = _name(data, strings, read_le(data, base, _WORD))
+            home = read_le(data, base + _SYMBOL_SECTION, _HALF)
+            if name not in names or home < _FIRST_REAL_SECTION or home >= _FIRST_RESERVED_SECTION:
+                continue
+            if name in words:
+                fail("symbol defined twice: " + name)
+            code = sections[home]
+            start = read_le(data, base + _SYMBOL_VALUE, _XWORD)
+            size = read_le(data, base + _SYMBOL_BYTES, _XWORD)
+            if size == 0 or size % _INSTRUCTION_BYTES:
+                fail("symbol has no whole instructions: " + name)
+            if relocatable:
+                for relocations in [section for section in sections if section.kind == _SECTION_RELOCATIONS and section.info == home]:
+                    for entry in range(relocations.size // _RELOCATION_SIZE):
+                        at = read_le(data, relocations.offset + entry * _RELOCATION_SIZE, _XWORD)
+                        if start <= at and at < start + size:
+                            fail("symbol needs a linker fixup, so its words are not final: " + name)
+            else:
+                start -= code.address
+            first = code.offset + start
+            words[name] = [read_le(data, first + step, _INSTRUCTION_BYTES) for step in range(0, size, _INSTRUCTION_BYTES)]
+    missing = [name for name in names if name not in words]
+    if missing:
+        fail("symbols not defined: " + ", ".join(missing))
+    return words

@@ -2,6 +2,8 @@
 
 load("@std//time.axl", "monotonic_ns", "sleep_iter")
 load("./expanded-verifier-coverage.axl", "CHECKER_PASS_HELPERS", "CURSOR_LITERAL_KINDS", "CURSOR_PRIMITIVE_WORDS")
+load("./lib/binary-fixture.axl", "write_bytes")
+load("./lib/elf-exports.axl", "aarch64_exports")
 load("./lib/flip-statistics.axl", "natural")
 load("./lib/kernel-wire-differential.axl", "BOUNDS_MODEL", "RECEIPT_SOURCES", "receipt_source")
 load("./lib/lean-modules.axl", _modules = "lean_modules", _topological = "lean_order")
@@ -119,17 +121,30 @@ def _seconds(start):
 def _parent(path):
     return path.rsplit("/", 1)[0] or "/"
 
-def _command(ctx, cwd, argv, env):
-    # Use the packaged Stage 2 CLI directly when supplied as a local
-    # precompiled component. Extraction reads just the source directory.
-    if argv[0].endswith(".cwasm") and argv[1:2] == ["emit"]:
+def _wasmtime_argv(runtime, cwd, argv):
+    # A precompiled Stage 2 component runs under Wasmtime. `emit` reads one
+    # source directory; `build` also writes its object and interface beside the
+    # unit, so that directory is mapped at its own path.
+    if argv[1:2] == ["emit"]:
         _require(len(argv) == 5 and argv[3] == "--emit", "unexpected extractor invocation")
         source = root_path(cwd, argv[2])
-        runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
-        argv = [
+        return [
             runtime, "run", "--allow-precompiled", "--dir", _parent(source) + "::.",
             "--argv0", "vesper", argv[0], "emit", source.rsplit("/", 1)[-1],
         ] + argv[3:]
+    if argv[1:2] == ["build"]:
+        _require("-o" in argv and "--interface" in argv, "unexpected native build invocation")
+        directories = {_parent(root_path(cwd, argv[argv.index(flag) + 1])): True for flag in ["-o", "--interface"]}
+        _require(len(directories) == 1, "the object and interface must share a directory")
+        directory = list(directories)[0]
+        return [runtime, "run", "--allow-precompiled", "--dir", directory + "::" + directory, "--argv0", "vesper", argv[0]] + argv[1:]
+    return argv
+
+def _command(ctx, cwd, argv, env):
+    # Use the packaged Stage 2 CLI directly when supplied as a local
+    # precompiled component.
+    if argv[0].endswith(".cwasm"):
+        argv = _wasmtime_argv(ctx.std.env.var("WASMTIME_BIN") or "wasmtime", cwd, argv)
     child = ctx.std.process.command(argv[0]).args(argv[1:]).current_dir(cwd)
     for key, value in env.items():
         child.env(key, value)
@@ -195,11 +210,22 @@ _UNANSWERED = {}
 _NOT_YET = "not yet in the Rust-free vesper"
 
 # Fixtures whose proofs are not a standalone module: they take the exported
-# instruction lists of a native build as inputs, which the Rust test that
-# supplied them (`extracted_word_operations_refine_aarch64_exports`) provided
-# until it was deleted with the Rust compiler (#7751). The sweep therefore
-# leaves state_exports.proofs.lean unreplayed, and says so when it skips it.
+# instruction lists of a native build as inputs. The loop over the fixtures
+# leaves them out, and `_extract_aarch64_exports` replays them against the
+# code of the aarch64 object it builds. The Rust test that supplied the lists
+# (`extracted_word_operations_refine_aarch64_exports`) was deleted with the
+# Rust compiler (#7751).
 _NATIVE_CODE_PROOFS = ["state_exports"]
+_AARCH64_TARGET = "aarch64-unknown-linux-gnu"
+_AARCH64_LIBRARY = "refinement"
+_AARCH64_SYMBOL_PREFIX = "vesper_" + _AARCH64_LIBRARY + "_"
+_AARCH64_MODULE = "Aarch64Exports"
+_AARCH64_STATE_FIXTURE = "tests/fixtures/lean_extract/state_exports"
+_AARCH64_SCALAR_PROOF = "tests/fixtures/lean_extract/aarch64.proofs.lean"
+_AARCH64_MAIN = "fn main() -> u64 { saturating_add_u64(inc(40), 1) }\n"
+_AARCH64_SCALAR_HEADERS = [(_CLIF_CAST_SOURCE, "pub fn inc(x: u64) -> u64 {"), (_SATURATING_SOURCE, "pub fn saturating_add_u64(a: u64, b: u64) -> u64 {")]
+_AARCH64_EXPORTS = ["inc", "saturating_add_u64", "add_if", "replace", "guarded"]
+_LLD = "ld.lld"
 
 def _emit_lean(ctx, cwd, compiler, source):
     child = _command(ctx, cwd, [compiler, "emit", source, "--emit", "lean"], {}).stdin("null").stdout("piped").stderr("piped").spawn().wait_with_output()
@@ -306,6 +332,51 @@ def _extract_cursor_record(ctx, repository, compiler, destination, package):
     proof = ctx.std.fs.read_to_string(repository + "/" + _CURSOR_RECORD_PROOF)
     ctx.std.fs.write(package + "/CursorRecord.lean", "\n".join([extracted, proof]))
 
+_HEX_DIGITS = "0123456789abcdef"
+_WORD_NIBBLES = 8
+_NIBBLE_BITS = 4
+_NIBBLE_MASK = (1 << _NIBBLE_BITS) - 1
+
+def _word_hex(word):
+    return "0x" + "".join([_HEX_DIGITS[(word >> (_NIBBLE_BITS * place)) & _NIBBLE_MASK] for place in range(_WORD_NIBBLES - 1, -1, -1)])
+
+def _linker(ctx, lean):
+    # The Lean toolchain ships LLD beside `lean`. Without it the exports are
+    # checked on the relocatable object alone, as the deleted Rust test did.
+    lld = _parent(lean) + "/" + _LLD
+    if ctx.std.fs.exists(lld):
+        return lld
+    _log(ctx, "no " + _LLD + " beside lean: the AArch64 exports are read from the object only")
+    return None
+
+def _aarch64_code_defs(words):
+    return "".join(["def %s_code : List UInt32 := [%s]\n" % (name, ", ".join([_word_hex(word) for word in words[name]])) for name in _AARCH64_EXPORTS])
+
+def _extract_aarch64_exports(ctx, repository, compiler, destination, package, lld, build):
+    # Compile the production declarations and the state fixture as an AArch64
+    # library, read the exported instruction words, and give them to the
+    # decoder proofs next to the extracted model of the same source.
+    declarations = []
+    for path, header in _AARCH64_SCALAR_HEADERS:
+        declarations.append(_production_definition(ctx.std.fs.read_to_string(repository + "/" + path), header))
+    declarations.append(ctx.std.fs.read_to_string(repository + "/" + _AARCH64_STATE_FIXTURE + ".ves"))
+    unit = destination + "/aarch64_exports_input.ves"
+    ctx.std.fs.write(unit, "\n".join(declarations) + "\n" + _AARCH64_MAIN)
+    names = [_AARCH64_SYMBOL_PREFIX + name for name in _AARCH64_EXPORTS]
+    obj = destination + "/aarch64_exports.o"
+    build(ctx, repository, [compiler, "build", unit, "--lib", "--lib-name", _AARCH64_LIBRARY, "--target", _AARCH64_TARGET, "-o", obj, "--interface", destination + "/aarch64_exports.json"])
+    words = aarch64_exports(ctx.std.fs.open(obj).read(), names)
+    if lld:
+        # Linking adds no code the object lacks: the executable has no
+        # unresolved import, and its exports hold the same words.
+        elf = destination + "/aarch64_exports.elf"
+        _run(ctx, repository, [lld, "-o", elf, "--gc-sections", "--no-undefined", "--entry", names[0]] + ["--undefined=" + name for name in names[1:]] + [obj])
+        _require(aarch64_exports(ctx.std.fs.open(elf).read(), names) == words, "the linked exports differ from the object's code")
+    words = {name: words[_AARCH64_SYMBOL_PREFIX + name] for name in _AARCH64_EXPORTS}
+    extracted = _run(ctx, repository, [compiler, "emit", unit, "--emit", "lean"])
+    proofs = [ctx.std.fs.read_to_string(repository + "/" + path) for path in [_AARCH64_SCALAR_PROOF, _AARCH64_STATE_FIXTURE + ".proofs.lean"]]
+    ctx.std.fs.write(package + "/" + _AARCH64_MODULE + ".lean", "\n".join([extracted, _aarch64_code_defs(words)] + proofs))
+
 # Only use this for proof-audit. The sealed Logos sweep still compiles the
 # full executable modules and replays all their eligible declarations.
 # Both Lean printers emit one line per generated function. As in
@@ -389,7 +460,7 @@ def _input_module(model, ir, functions):
         "",
     ])
 
-def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, run_copy = _run, proof_projection = False):
+def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, run_copy = _run, proof_projection = False, lld = None, build = _run):
     fixtures = repository + "/tests/fixtures/lean_extract"
     package = destination + "/VesperExtracted"
     ctx.std.fs.create_dir_all(package)
@@ -403,7 +474,7 @@ def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, r
         if not ctx.std.fs.exists(proofs) or not ctx.std.fs.metadata(proofs).is_file:
             continue
         if name in _NATIVE_CODE_PROOFS:
-            _log(ctx, "skipping " + name + ": its proofs need native code lists, not an emitted model")
+            _log(ctx, "skipping " + name + " here: _extract_aarch64_exports replays it against native code")
             continue
         answer = _emit_lean(ctx, repository, compiler, path + ".ves")
         if name in unanswered:
@@ -455,6 +526,7 @@ def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, r
     _extract_clif_stores(ctx, repository, compiler, destination, package)
     _extract_cursor_digest(ctx, repository, compiler, destination, package)
     _extract_cursor_record(ctx, repository, compiler, destination, package)
+    _extract_aarch64_exports(ctx, repository, compiler, destination, package, lld, build)
     return _modules(ctx, destination)
 
 def _compile(ctx, repository, lean, work, env, jobs, extracted):
@@ -499,7 +571,7 @@ def _compile(ctx, repository, lean, work, env, jobs, extracted):
 
 def compile_model_sources(ctx, repository, lean, work, compiler, jobs):
     """Compile models and the total proof projection of fresh fixture inputs."""
-    extracted = _extract(ctx, repository, compiler, work + "/extracted", proof_projection = True) if compiler else {}
+    extracted = _extract(ctx, repository, compiler, work + "/extracted", proof_projection = True, lld = _linker(ctx, lean)) if compiler else {}
     env = {"LEAN_PATH": work + "/olean"}
     return _compile(ctx, repository, lean, work, env, jobs, extracted)
 
@@ -694,7 +766,7 @@ def sweep(ctx, repository, root, driver, lean, report_path, vesper = None, work 
         work = scratch_dir(ctx, "logos-sweep-")
     started = monotonic_ns()
     _log(ctx, "compiling lean/ models")
-    extracted = _extract(ctx, repository, root_path(cwd, vesper), work + "/extracted") if vesper else {}
+    extracted = _extract(ctx, repository, root_path(cwd, vesper), work + "/extracted", lld = _linker(ctx, lean)) if vesper else {}
     sweep_env = dict(env, LEAN_PATH = work + "/olean")
     order = _compile(ctx, repository, lean, work, sweep_env, jobs, extracted)
     compile_seconds = _seconds(started)
@@ -764,6 +836,59 @@ logos_sweep = task(
 def _test_error(call, fragment, *argv):
     error, _ = catch(call, *argv)
     _require(error != None and fragment in str(error), "expected error containing " + fragment)
+
+def _le_list(value, width):
+    return [(value >> (8 * index)) & 255 for index in range(width)]
+
+def _test_object(functions, fixup = None):
+    """A relocatable AArch64 ELF holding `functions` ((name, words) pairs) in .text."""
+    text, strings, symbols = [], [0], [0] * 24
+    for name, words in functions:
+        symbols += _le_list(len(strings), 4) + [18, 0] + _le_list(1, 2) + _le_list(len(text), 8) + _le_list(4 * len(words), 8)
+        strings += [ord(char) for char in name.elems()] + [0]
+        for word in words:
+            text += _le_list(word, 4)
+    relocations = _le_list(fixup, 8) + _le_list(0, 16) if fixup != None else []
+    layout = [("text", text), ("symbols", symbols), ("strings", strings), ("relocations", relocations)]
+    offsets, position = {}, 64
+    for name, data in layout:
+        offsets[name] = position
+        position += len(data)
+    table = position
+    def header(kind, name, link = 0, info = 0, entry = 0):
+        return _le_list(0, 4) + _le_list(kind, 4) + _le_list(0, 8) + _le_list(0, 8) + _le_list(offsets[name], 8) + _le_list(len(dict(layout)[name]), 8) + _le_list(link, 4) + _le_list(info, 4) + _le_list(0, 8) + _le_list(entry, 8)
+    sections = [[0] * 64, header(1, "text"), header(2, "symbols", 3, 1, 24), header(3, "strings")]
+    if fixup != None:
+        sections.append(header(4, "relocations", 2, 1, 24))
+    ident = [127, 69, 76, 70, 2, 1, 1] + [0] * 9
+    elf = ident + _le_list(1, 2) + _le_list(183, 2) + _le_list(1, 4) + _le_list(0, 8) + _le_list(0, 8) + _le_list(table, 8)
+    elf += _le_list(0, 4) + _le_list(64, 2) + _le_list(0, 2) + _le_list(0, 2) + _le_list(64, 2) + _le_list(len(sections), 2) + _le_list(0, 2)
+    for _, data in layout:
+        elf += data
+    for section in sections:
+        elf += section
+    return bytes(elf)
+
+def _test_wasmtime(ctx):
+    cwd = "/work"
+    build = ["/c/vesper.cwasm", "build", "/w/in.ves", "--lib", "-o", "/w/out.o", "--interface", "/w/out.json"]
+    wrapped = _wasmtime_argv("wt", cwd, build)
+    _require(wrapped[:7] == ["wt", "run", "--allow-precompiled", "--dir", "/w::/w", "--argv0", "vesper"] and wrapped[7:] == build,
+             "a precompiled build maps the output directory at its own path")
+    _test_error(_wasmtime_argv, "share a directory", "wt", cwd, build[:-1] + ["/v/out.json"])
+    _require(_wasmtime_argv("wt", cwd, ["/c/vesper.cwasm", "emit", "/w/in.ves", "--emit", "lean"])[3:5] == ["--dir", "/w::."],
+             "a precompiled emit keeps its source directory")
+    _require(_wasmtime_argv("wt", cwd, ["/c/vesper.cwasm", "check"]) == ["/c/vesper.cwasm", "check"], "other commands pass through")
+
+def _test_exports(ctx):
+    scalar = [("inc", [2432829440, 3596551104]), ("add", [1, 2, 3])]
+    words = aarch64_exports(_test_object(scalar), ["inc", "add"])
+    _require(words == {"inc": [2432829440, 3596551104], "add": [1, 2, 3]}, "read the words of both functions")
+    _test_error(aarch64_exports, "not defined", _test_object(scalar), ["inc", "missing"])
+    _test_error(aarch64_exports, "linker fixup", _test_object(scalar, 4), ["inc"])
+    _test_error(aarch64_exports, "expected an ELF file", bytes([0] * 64), ["inc"])
+    _require(aarch64_exports(_test_object(scalar, 8), ["inc"]) == {"inc": [2432829440, 3596551104]}, "a fixup outside the symbol does not matter")
+    _test_error(aarch64_exports, "linker fixup", _test_object(scalar, 8), ["add"])
 
 # `_extract` reads the ticket sources by their full path: `read_dir` yields
 # bare file names, which would resolve against the task's own directory.
@@ -843,7 +968,8 @@ def «entry$contract» : Prop := «entry$fuel» = 1
     clif_store_records = [header + "\n    field: u64\n}\n" for header in _CLIF_STORE_RECORD_HEADERS]
     clif_stores = ["    " + header + "\n        0\n    }\n" for header in _CLIF_STORE_HEADERS]
     clif_constants = ["const " + name + ": u64 = 0;\n" for name in _CLIF_SENTINEL_NAMES]
-    ctx.std.fs.write(clif_source, source + "\n".join(clif_casts + clif_constructors + clif_records + clif_store_records + clif_stores))
+    clif_inc = "pub fn inc(x: u64) -> u64 {\n    x\n}\n"
+    ctx.std.fs.write(clif_source, source + clif_inc + "\n".join(clif_casts + clif_constructors + clif_records + clif_store_records + clif_stores))
     ctx.std.fs.write(repository + "/" + _CLIF_CODES, "".join(["pub " + line for line in clif_constants]))
     ctx.std.fs.write(repository + "/" + _CLIF_CAST_PROOF, "-- CLIF cast proofs\n")
     ctx.std.fs.write(repository + "/" + _CLIF_CONSTRUCTOR_PROOF, "-- CLIF constructor proofs\n")
@@ -872,11 +998,23 @@ def «entry$contract» : Prop := «entry$fuel» = 1
     ctx.std.fs.write(btree_source, "".join([header + "\n    0\n}\n" for header in [_BTREE_LEAF_ENTRY_HEADER, _BTREE_AT_HEADER, _BTREE_LEAF_COPY_HEADER]]))
     ctx.std.fs.write(repository + "/" + _BTREE_LEAF_ENTRY_PROOF, "-- leaf entry proofs\n")
     ctx.std.fs.write(repository + "/" + _BTREE_LEAF_COPY_PROOF, "-- leaf copy proofs\n")
+    saturating_source = repository + "/" + _SATURATING_SOURCE
+    ctx.std.fs.create_dir_all(_parent(saturating_source))
+    ctx.std.fs.write(saturating_source, source + "pub fn saturating_add_u64(a: u64, b: u64) -> u64 {\n    a\n}\n")
+    ctx.std.fs.write(repository + "/" + _AARCH64_SCALAR_PROOF, "-- scalar decoder proofs\n")
+    ctx.std.fs.write(fixtures + "/state_exports.ves", "pub fn add_if(inout x: u64, y: u64) -> u64 {\n    x\n}\n")
+    exports = [(_AARCH64_SYMBOL_PREFIX + name, [index + 1, 0xd65f03c0]) for index, name in enumerate(_AARCH64_EXPORTS)]
+    built = []
+    def build_native(ctx, cwd, argv):
+        built.append(argv)
+        write_bytes(ctx, argv[argv.index("-o") + 1], _test_object(exports))
+        return ""
     # `echo` stands in for the compiler: its Lean output is its arguments.
     raw_copy = _BTREE_COPY_EXECUTABLE + "omitted executable" + _BTREE_COPY_ENTRY + "omitted entry" + _BTREE_COPY_COMPANION + "kept companion\nend"
-    modules = _extract(ctx, repository, "/bin/echo", repository + "/extracted", {}, lambda ctx, cwd, argv: raw_copy)
+    modules = _extract(ctx, repository, "/bin/echo", repository + "/extracted", {}, lambda ctx, cwd, argv: raw_copy, build = build_native)
     _require(sorted(modules.keys()) == [
         BOUNDS_MODEL,
+        "VesperExtracted.Aarch64Exports",
         "VesperExtracted.BTreeLeafCopy",
         "VesperExtracted.BTreeLeafEntry",
         "VesperExtracted.CheckedShift",
@@ -902,6 +1040,12 @@ def «entry$contract» : Prop := «entry$fuel» = 1
         "VesperExtracted.WordArithmeticCorrespondence",
         "VesperExtracted.WordArithmeticInput",
     ], "proved fixtures and checked production modules are extracted")
+    _require(len(built) == 1 and built[0][1] == "build" and "--lib" in built[0] and _AARCH64_TARGET in built[0], "the exports come from an AArch64 library build")
+    aarch64 = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/Aarch64Exports.lean")
+    _require("def inc_code : List UInt32 := [0x00000001, 0xd65f03c0]" in aarch64 and "def guarded_code : List UInt32 := [0x00000005, 0xd65f03c0]" in aarch64,
+             "the decoder proofs receive each export's words")
+    _require(aarch64.index("def guarded_code") < aarch64.index("-- scalar decoder proofs") and aarch64.index("-- scalar decoder proofs") < aarch64.index("-- needs native code lists"),
+             "the code lists precede both decoder proofs")
     leaf_copy = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/BTreeLeafCopy.lean")
     _require("noncomputable def «copy_leaf_range$fuel» kept companion" in leaf_copy and "omitted executable" not in leaf_copy,
              "the audited leaf copy retains the emitted fuel companion")
@@ -1036,6 +1180,8 @@ def _test(ctx):
     _require(not coverage.problems and coverage.batches[0]["attempts"] == 2, "expected decline remains explicit in the report")
     _require(len(_coverage(ctx, replay, [["A"]], ["A"], {}).problems) == 1, "unexpected decline prevents complete status")
     _require(len(_coverage(ctx, replay, [["A"]], ["A"], dict(expected, Other = "old")).problems) == 1, "stale decline prevents complete status")
+    _test_wasmtime(ctx)
+    _test_exports(ctx)
     _test_extract(ctx)
     ctx.std.io.stdout.write("Passed Logos ordering, retry, coverage control and receipt fixtures\n")
     return 0
