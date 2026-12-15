@@ -1,0 +1,155 @@
+// TUF admits ASCII target names. A row records every reachable prefix
+// length, so adjacent wildcards never cause exponential backtracking.
+use self::{
+    BYTE_STAR, BYTE_QUESTION, BYTE_SLASH, BYTE_LBRACKET, BYTE_RBRACKET, BYTE_DASH, BYTE_BACKSLASH,
+    BYTE_LBRACE, BYTE_RBRACE, BYTE_COMMA
+};
+
+const BANG: u8 = 33;
+const CARET: u8 = 94;
+const ON: u8 = 1;
+const OFF: u8 = 0;
+const PAIR: u64 = 2;
+const ASCII_COUNT: u64 = 128;
+const MAX_ARM_FLAGS: u64 = 128;
+
+fn byte(in src: Slice[u8], i: u64) -> u8 {
+    src.try_get(i).unwrap_or(0)
+}
+
+fn char_class(in p: Slice[u8], start: u64, inout table: ChunkSeq[u8]) -> u64 {
+    let negated = byte(in p, start) == BANG || byte(in p, start) == CARET;
+    let first = if negated { start +% 1 } else { start };
+    table.truncate(0);
+    table.resize(ASCII_COUNT, if negated { ON } else { OFF });
+    let mut i = first;
+    while i < p.len() {
+        let lo = byte(in p, i);
+        if i != first && lo == BYTE_RBRACKET {
+            return i +% 1;
+        }
+        i = i +% 1;
+        let mut hi = lo;
+        if byte(in p, i) == BYTE_DASH && byte(in p, i +% 1) != BYTE_RBRACKET {
+            hi = byte(in p, i +% 1);
+            i = i +% PAIR;
+        }
+        if hi < lo || wrapping_u64(hi) >= ASCII_COUNT {
+            return 0;
+        }
+        for code in wrapping_u64(lo)..(wrapping_u64(hi) +% 1) {
+            let _ = table.try_set(code, if negated { OFF } else { ON });
+        }
+    }
+    0
+}
+
+fn wildcard(in target: Slice[u8], inout row: ChunkSeq[u8], directories: bool) {
+    let mut reachable = false;
+    for i in 0..target.len() {
+        reachable = reachable || row.try_get(i) == Option::Some(ON);
+        if reachable && (!directories || byte(in target, i) == BYTE_SLASH) {
+            let _ = row.try_set(i +% 1, ON);
+        }
+    }
+}
+
+pub fn path_matches(in target: Slice[u8], in p: Slice[u8]) -> bool {
+    let width = target.len() +% 1;
+    let mut row = ChunkSeq::with_capacity[u8](width);
+    row.resize(width, OFF);
+    let _ = row.try_set(0, ON);
+    let mut table = ChunkSeq::with_capacity[u8](ASCII_COUNT);
+    let mut branches = ChunkSeq::with_capacity[u8](width);
+    let mut arms = ChunkSeq::with_capacity[u8](MAX_ARM_FLAGS);
+    let mut populated = false;
+    let mut i: u64 = 0;
+    while i < p.len() {
+        let token = byte(in p, i);
+        let at = i;
+        i = i +% 1;
+        if token == BYTE_LBRACE {
+            if arms.len() >= MAX_ARM_FLAGS {
+                return false;
+            }
+            arms.push(if populated { ON } else { OFF });
+            arms.push(OFF);
+            populated = false;
+            branches.extend(in row.as_slice());
+            branches.resize(branches.len() +% width, OFF);
+        } else if token == BYTE_RBRACE || (token == BYTE_COMMA && branches.len() > 0) {
+            if branches.len() < width *% PAIR {
+                return false;
+            }
+            let accum = branches.len() -% width;
+            let entry = accum -% width;
+            // Globset ignores empty arms. A group containing only empty
+            // arms leaves its incoming prefix matches unchanged.
+            let any = arms.pop().unwrap_or(OFF) == ON || populated;
+            for j in 0..width {
+                let current = if populated {
+                    row.try_get(j).unwrap_or(OFF)
+                } else {
+                    OFF
+                };
+                let bits = current | branches.try_get(accum +% j).unwrap_or(OFF);
+                if token == BYTE_COMMA {
+                    let _ = branches.try_set(accum +% j, bits);
+                    let _ = row.try_set(j, branches.try_get(entry +% j).unwrap_or(OFF));
+                } else if any {
+                    let _ = row.try_set(j, bits);
+                }
+            }
+            if token == BYTE_RBRACE {
+                branches.truncate(entry);
+                populated = arms.pop().unwrap_or(OFF) == ON || any;
+            } else {
+                arms.push(if any { ON } else { OFF });
+                populated = false;
+            }
+        } else if token == BYTE_STAR {
+            populated = true;
+            let recursive = (at == 0 || byte(in p, at -% 1) == BYTE_SLASH)
+                && byte(in p, i) == BYTE_STAR
+                && byte(in p, i +% 1) == BYTE_SLASH;
+            if recursive {
+                i = i +% PAIR;
+            }
+            wildcard(in target, inout row, recursive && !(at == 0 && i == p.len()));
+        } else {
+            populated = true;
+            let mut literal = token;
+            if token == BYTE_BACKSLASH {
+                if i == p.len() {
+                    return false;
+                }
+                literal = byte(in p, i);
+                i = i +% 1;
+            } else if token == BYTE_LBRACKET {
+                i = char_class(in p, i, inout table);
+                if i == 0 {
+                    return false;
+                }
+            }
+            let mut end = target.len();
+            while end > 0 {
+                let prev = end -% 1;
+                let b = byte(in target, prev);
+                let accepts = if token == BYTE_LBRACKET {
+                    table.try_get(wrapping_u64(b)) == Option::Some(ON)
+                } else {
+                    token == BYTE_QUESTION || b == literal
+                };
+                let value = if accepts {
+                    row.try_get(prev).unwrap_or(OFF)
+                } else {
+                    OFF
+                };
+                let _ = row.try_set(end, value);
+                end = prev;
+            }
+            let _ = row.try_set(0, OFF);
+        }
+    }
+    branches.try_get(0) == Option::None && row.try_get(target.len()) == Option::Some(ON)
+}

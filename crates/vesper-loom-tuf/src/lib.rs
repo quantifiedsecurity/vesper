@@ -140,6 +140,7 @@ pub struct Checkpoint {
     checksum: String,
 }
 
+#[cfg(test)]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckpointWire {
@@ -177,7 +178,6 @@ const CK_OUT_LEN: usize = 13;
 
 const CK_ERR_OK: u64 = 0;
 const CK_ERR_CAPACITY: u64 = 2;
-const CK_ERR_ESCAPE: u64 = 3;
 
 const CK_STACK_ROOTS_FLAT: usize = 8192;
 const CK_STACK_ROOTS_MAX: usize = 16;
@@ -191,6 +191,16 @@ impl Checkpoint {
         if bytes.len() > limits.checkpoint_bytes {
             return fail("checkpoint exceeds limit");
         }
+        let mut decoded = Vec::new();
+        let mut scan = Vec::new();
+        let (source, strings) = if bytes.contains(&b'\\') {
+            if !binding::tuf_checkpoint_strings(bytes, &mut decoded, &mut scan) {
+                return fail("invalid checkpoint: malformed string");
+            }
+            (scan.as_slice(), decoded.as_slice())
+        } else {
+            (bytes, bytes)
+        };
         let mut out = [0u64; CK_OUT_LEN];
         let mut stack_roots = [0u8; CK_STACK_ROOTS_FLAT];
         let mut stack_root_lens = [0u64; CK_STACK_ROOTS_MAX];
@@ -203,7 +213,7 @@ impl Checkpoint {
         let mut heap_role_vers = Vec::new();
 
         let rc = binding::tuf_parse_checkpoint_json(
-            bytes,
+            source,
             &mut out,
             &mut stack_roots,
             &mut stack_root_lens,
@@ -220,7 +230,7 @@ impl Checkpoint {
                 heap_role_spans.resize(role_cap * CK_ROLE_SPAN_WORDS, 0);
                 heap_role_vers.resize(role_cap, 0);
                 let retry_rc = binding::tuf_parse_checkpoint_json(
-                    bytes,
+                    source,
                     &mut out,
                     &mut heap_roots,
                     &mut heap_root_lens,
@@ -235,14 +245,6 @@ impl Checkpoint {
                         heap_role_vers.as_slice(),
                     );
                 }
-                if retry_rc == CK_ERR_ESCAPE {
-                    let wire: CheckpointWire = serde_json::from_slice(bytes)
-                        .map_err(|e| TufError(format!("invalid checkpoint: {e}")))?;
-                    return Ok(Self {
-                        state: wire.state,
-                        checksum: wire.checksum,
-                    });
-                }
                 if retry_rc != CK_ERR_CAPACITY {
                     return Err(TufError("invalid checkpoint: malformed JSON".into()));
                 }
@@ -250,13 +252,6 @@ impl Checkpoint {
                 rcnt_cap *= SPILL_GROWTH;
                 role_cap *= SPILL_GROWTH;
             }
-        } else if rc == CK_ERR_ESCAPE {
-            let wire: CheckpointWire = serde_json::from_slice(bytes)
-                .map_err(|e| TufError(format!("invalid checkpoint: {e}")))?;
-            return Ok(Self {
-                state: wire.state,
-                checksum: wire.checksum,
-            });
         } else if rc == CK_ERR_OK {
             (
                 stack_roots.as_slice(),
@@ -269,7 +264,7 @@ impl Checkpoint {
         };
 
         let span_str = |s: u64, e: u64| -> Result<String, TufError> {
-            std::str::from_utf8(&bytes[s as usize..e as usize])
+            std::str::from_utf8(&strings[s as usize..e as usize])
                 .map(str::to_owned)
                 .map_err(|err| TufError(format!("invalid checkpoint: {err}")))
         };
@@ -308,20 +303,13 @@ impl Checkpoint {
         })
     }
     pub fn to_json(&self) -> Result<Vec<u8>, TufError> {
-        let mut roots_flat = Vec::new();
-        let mut root_lens = Vec::with_capacity(self.state.roots.len());
-        for root in &self.state.roots {
-            roots_flat.extend_from_slice(root);
-            root_lens.push(root.len() as u64);
-        }
-        let mut role_names_flat = Vec::new();
-        let mut role_name_lens = Vec::with_capacity(self.state.role_versions.len());
-        let mut role_versions = Vec::with_capacity(self.state.role_versions.len());
-        for (name, &ver) in &self.state.role_versions {
-            role_names_flat.extend_from_slice(name.as_bytes());
-            role_name_lens.push(name.len() as u64);
-            role_versions.push(ver);
-        }
+        let CheckpointColumns {
+            roots_flat,
+            root_lens,
+            role_names_flat,
+            role_name_lens,
+            role_versions,
+        } = CheckpointColumns::from(&self.state);
         Ok(binding::tuf_encode_checkpoint_json(
             u64::from(self.state.schema_version),
             self.state.timestamp_version,
@@ -396,21 +384,49 @@ fn fail<T>(s: impl Into<String>) -> Result<T, TufError> {
 fn hash(bytes: &[u8]) -> String {
     String::from_utf8(binding::tuf_sha256_hex(bytes)).unwrap_or_default()
 }
+// Shared ABI packing for the checkpoint codec, checksum and durable progress.
+struct CheckpointColumns {
+    roots_flat: Vec<u8>,
+    root_lens: Vec<u64>,
+    role_names_flat: Vec<u8>,
+    role_name_lens: Vec<u64>,
+    role_versions: Vec<u64>,
+}
+
+impl From<&State> for CheckpointColumns {
+    fn from(state: &State) -> Self {
+        let mut roots_flat = Vec::new();
+        let mut root_lens = Vec::with_capacity(state.roots.len());
+        for root in &state.roots {
+            roots_flat.extend_from_slice(root);
+            root_lens.push(root.len() as u64);
+        }
+        let mut role_names_flat = Vec::new();
+        let mut role_name_lens = Vec::with_capacity(state.role_versions.len());
+        let mut role_versions = Vec::with_capacity(state.role_versions.len());
+        for (name, &ver) in &state.role_versions {
+            role_names_flat.extend_from_slice(name.as_bytes());
+            role_name_lens.push(name.len() as u64);
+            role_versions.push(ver);
+        }
+        Self {
+            roots_flat,
+            root_lens,
+            role_names_flat,
+            role_name_lens,
+            role_versions,
+        }
+    }
+}
+
 fn state_checksum(state: &State) -> Result<String, TufError> {
-    let mut roots_flat = Vec::new();
-    let mut root_lens = Vec::with_capacity(state.roots.len());
-    for root in &state.roots {
-        roots_flat.extend_from_slice(root);
-        root_lens.push(root.len() as u64);
-    }
-    let mut role_names_flat = Vec::new();
-    let mut role_name_lens = Vec::with_capacity(state.role_versions.len());
-    let mut role_versions = Vec::with_capacity(state.role_versions.len());
-    for (name, &ver) in &state.role_versions {
-        role_names_flat.extend_from_slice(name.as_bytes());
-        role_name_lens.push(name.len() as u64);
-        role_versions.push(ver);
-    }
+    let CheckpointColumns {
+        roots_flat,
+        root_lens,
+        role_names_flat,
+        role_name_lens,
+        role_versions,
+    } = CheckpointColumns::from(state);
     let digest = binding::tuf_state_checksum(
         u64::from(state.schema_version),
         state.timestamp_version,
@@ -2493,6 +2509,171 @@ mod tests {
     use tough::schema::DelegatedRole;
 
     #[test]
+    fn escaped_checkpoint_strings_match_serde_across_stack_and_spill() {
+        for count in [1, CK_STACK_ROLES_MAX + 1] {
+            let roles = (0..count)
+                .map(|i| format!(r#""role\u002f{i}\t\\\"":{i}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            let wire = format!(
+                r#"{{"st\u0061te":{{"schema_version":1,"repository_id":"\ud83d\ude80\u0000","bootstrap_sha256":"abc","roots":[[1,2]],"timestamp_version":1,"snapshot_version":1,"role_versions":{{{roles}}},"verified_at":"test"}},"checksum":"abc\n"}}"#
+            );
+            let oracle: CheckpointWire = serde_json::from_str(&wire).unwrap();
+            let actual = Checkpoint::from_json(wire.as_bytes(), &Limits::default()).unwrap();
+            assert_eq!(actual.checksum, oracle.checksum);
+            assert_eq!(
+                serde_json::to_value(actual.state).unwrap(),
+                serde_json::to_value(oracle.state).unwrap()
+            );
+            for bad in [r#"\ud800"#, r#"\udc00"#, r#"\q"#, r#"\u00"#] {
+                let malformed = wire.replace(r#"\ud83d\ude80"#, bad);
+                assert!(Checkpoint::from_json(malformed.as_bytes(), &Limits::default()).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn delegation_scopes_match_tough() {
+        use tough::schema::Delegations;
+        let compare = |name: &str, pattern: &str, prefix: bool| {
+            let field = if prefix {
+                "path_hash_prefixes"
+            } else {
+                "paths"
+            };
+            let role: DelegatedRole = serde_json::from_value(serde_json::json!({
+                "name":"packages","keyids":[],"threshold":1,
+                (field):[pattern],"terminating":false
+            }))
+            .unwrap();
+            let mut delegations = Delegations::new();
+            delegations.roles.push(role);
+            let expected = delegations.target_is_delegated(&TargetName::new(name).unwrap());
+            assert_eq!(
+                binding::tuf_scope_matches(name, pattern.as_bytes(), prefix),
+                expected,
+                "name={name:?}, pattern={pattern:?}, prefix={prefix}"
+            );
+        };
+        for name in [
+            "file",
+            "pkg/file",
+            "pkg/a/file",
+            "pkg/aa/b/file",
+            "pkg/z.tar",
+            "pkg/a.tar",
+            "src/z.tar",
+            "src/12.tar",
+            "file-1",
+            "file-0",
+            "a+b",
+        ] {
+            for pattern in [
+                "*",
+                "**",
+                "**/",
+                "**/file",
+                "pkg/*",
+                "pkg/?",
+                "pkg/*/file",
+                "pkg/**/file",
+                "pkg/**",
+                "pkg/[a-z].tar",
+                "pkg/[!a-c].tar",
+                "pkg/[^x].tar",
+                "{pkg,src}/*.tar",
+                "{pkg,{src,lib}}/{a,z}.tar",
+                "file-[1-9]",
+                "file-?",
+                "file{,-1}",
+                "{pkg/,}file",
+                "file{,}",
+                "src/[0-9][0-9].tar",
+                "a+b",
+                "a\\+b",
+                "file",
+                "other",
+                "*/*",
+                "*?*?*",
+            ] {
+                compare(name, pattern, false);
+            }
+            let digest = sha256_hex(name.as_bytes());
+            for size in 1..=digest.len() {
+                compare(name, &digest[..size], true);
+                compare(name, &digest[..size].to_ascii_uppercase(), true);
+            }
+        }
+    }
+
+    #[test]
+    fn delegation_search_matches_tough_for_nested_scopes_and_termination() {
+        const ROLES: usize = 4;
+        const EDGES: usize = ROLES - 1;
+        // Root delegates to A then B. A delegates to C. A terminating
+        // miss in C must also prevent searching B at the root.
+        let children: [&[usize]; ROLES] = [&[1, 2], &[3], &[], &[]];
+        let name = TargetName::new("pkg/file").unwrap();
+        let expiry = "2999-01-01T00:00:00Z".parse().unwrap();
+        for present in 0..1usize << ROLES {
+            for scopes in 0..1usize << EDGES {
+                for stops in 0..1usize << EDGES {
+                    let mut nodes = Vec::new();
+                    let mut graph = Vec::new();
+                    for (index, edges) in children.iter().enumerate() {
+                        let mut node = Targets::new("1.0.0".into(), NonZeroU64::MIN, expiry);
+                        let mut slot = 0;
+                        if present & (1 << index) != 0 {
+                            slot = index as u64 + 1;
+                            node.add_target(
+                                name.clone(),
+                                serde_json::from_value(serde_json::json!({
+                                    "length": slot, "hashes": {"sha256":"00".repeat(32)}
+                                }))
+                                .unwrap(),
+                            );
+                        }
+                        graph.extend([slot, edges.len() as u64]);
+                        for &child in *edges {
+                            let bit = 1 << (child - 1);
+                            let matches = scopes & bit != 0;
+                            let terminating = stops & bit != 0;
+                            let scope = if matches { "pkg/*" } else { "other/*" };
+                            let selected =
+                                binding::tuf_scope_matches("pkg/file", scope.as_bytes(), false);
+                            graph.extend([child as u64, selected as u64, terminating as u64]);
+                            let role: DelegatedRole = serde_json::from_value(serde_json::json!({
+                                "name":child.to_string(),"keyids":[],"threshold":1,
+                                "paths":[scope],"terminating":terminating
+                            }))
+                            .unwrap();
+                            node.delegations.as_mut().unwrap().roles.push(role);
+                        }
+                        nodes.push(Some(node));
+                    }
+                    for (index, edges) in children.iter().enumerate().rev() {
+                        for (edge, &child) in edges.iter().enumerate() {
+                            let signed = nodes[child].take().unwrap();
+                            let parent = nodes[index].as_mut().unwrap();
+                            parent.delegations.as_mut().unwrap().roles[edge].targets =
+                                Some(Signed {
+                                    signed,
+                                    signatures: vec![],
+                                });
+                        }
+                    }
+                    let expected = nodes[0]
+                        .as_ref()
+                        .unwrap()
+                        .find_target(&name, false)
+                        .map_or(0, |target| target.length);
+                    assert_eq!(binding::tuf_find_target(&graph), expected, "{graph:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn expiry_recheck_detects_delegation_expiring_after_initial_metadata_verification() {
         let expiry: jiff::Timestamp = "2030-01-01T00:00:00Z".parse().unwrap();
         let mut top = Targets::new(
@@ -2822,6 +3003,18 @@ mod tests {
 
     #[test]
     fn rfc3339_matches_jiff_across_gregorian_cycle_and_offsets() {
+        let compare = |text: &str| {
+            let expected = text.parse::<jiff::Timestamp>().ok();
+            assert_eq!(parse_time(text), expected, "{text}");
+            assert_eq!(
+                binding::tuf_canonical_time(text.as_bytes()),
+                expected
+                    .map(expires_text_reference)
+                    .unwrap_or_default()
+                    .as_bytes(),
+                "{text}"
+            );
+        };
         for year in 1800..=2200 {
             for day in ["01-01", "02-28", "02-29", "03-01", "12-31"] {
                 for time in [
@@ -2832,14 +3025,18 @@ mod tests {
                     "T23:59:60.9Z",
                 ] {
                     let text = format!("{year}-{day}{time}");
-                    assert_eq!(parse_time(&text), text.parse().ok(), "{text}");
+                    compare(&text);
                 }
             }
         }
         for text in [
             "0000-01-01T00:00:00Z",
             "9999-12-31T23:59:59Z",
+            "9999-12-30T22:00:00.999999999Z",
+            "9999-12-30T22:00:01Z",
             "1969-12-31T23:59:59.999999999Z",
+            "2000-03-01T00:15:00.012300000+01:00",
+            "1999-12-31T23:59:59.000001-08:00",
             "2024-01-00T00:00:00Z",
             "2024-13-01T00:00:00Z",
             "2024-04-31T00:00:00Z",
@@ -2852,7 +3049,7 @@ mod tests {
             "2024-01-01T00:00:00",
             "2024-01-01T00:00:00Zjunk",
         ] {
-            assert_eq!(parse_time(text), text.parse().ok(), "{text}");
+            compare(text);
         }
     }
 

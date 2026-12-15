@@ -107,16 +107,28 @@ pub fn start_update(
     store: CheckpointStore,
     request: UpdateRequest,
 ) -> Result<UpdateHandle, StartError> {
-    start_with_spawn(store, request, |job| {
-        thread::Builder::new()
-            .name("vesper-tuf-update".into())
-            .spawn(job)
-    })
+    start_with_spawn(store, request, run_owned, spawn_worker)
+}
+
+/// Uses the Vesper verifier in the same bounded worker and locked store
+/// as `start_update`. No Tokio runtime or Tough repository is created.
+pub fn start_update_direct(
+    store: CheckpointStore,
+    request: UpdateRequest,
+) -> Result<UpdateHandle, StartError> {
+    start_with_spawn(store, request, run_direct, spawn_worker)
+}
+
+fn spawn_worker(job: Job) -> std::io::Result<JoinHandle<Result<VerifiedUpdate, TufError>>> {
+    thread::Builder::new()
+        .name("vesper-tuf-update".into())
+        .spawn(job)
 }
 
 fn start_with_spawn(
     store: CheckpointStore,
     request: UpdateRequest,
+    run: fn(CheckpointStore, UpdateRequest) -> Result<VerifiedUpdate, TufError>,
     spawn: impl FnOnce(Job) -> std::io::Result<JoinHandle<Result<VerifiedUpdate, TufError>>>,
 ) -> Result<UpdateHandle, StartError> {
     let admission = match Admission::acquire() {
@@ -133,7 +145,7 @@ fn start_with_spawn(
             .unwrap_or_else(|error| error.into_inner())
             .take()
             .expect("owned startup payload");
-        run_owned(store, request)
+        run(store, request)
     });
     match spawn(job) {
         Ok(worker) => Ok(UpdateHandle { worker }),
@@ -156,7 +168,9 @@ struct Failure {
     message: Option<String>,
     commit_failed: bool,
 }
+type ProgressCheck = fn(&crate::State, &crate::State) -> Result<bool, TufError>;
 struct DurableSink {
+    check: ProgressCheck,
     store: Mutex<CheckpointStore>,
     limits: Limits,
     failure: Mutex<Failure>,
@@ -164,8 +178,16 @@ struct DurableSink {
 }
 impl DurableSink {
     fn new(store: CheckpointStore, limits: Limits) -> Result<Self, TufError> {
+        Self::with_check(store, limits, rust_progress)
+    }
+    fn with_check(
+        store: CheckpointStore,
+        limits: Limits,
+        check: ProgressCheck,
+    ) -> Result<Self, TufError> {
         let committed = store.load_checkpoint(&limits)?;
         Ok(Self {
+            check,
             store: Mutex::new(store),
             limits,
             failure: Mutex::new(Failure::default()),
@@ -173,6 +195,75 @@ impl DurableSink {
         })
     }
 }
+
+// The Vesper timestamp ABI stores signed epoch seconds as bits, followed by
+// nonnegative nanoseconds. Compare signed seconds even for pre-epoch dates.
+fn checkpoint_time(text: &str) -> Option<(i64, u64)> {
+    const INSTANT_WORDS: usize = 2;
+    let mut instant = [0; INSTANT_WORDS];
+    if !crate::binding::tuf_parse_time(text.as_bytes(), &mut instant) {
+        return None;
+    }
+    let [seconds, nanos] = instant;
+    Some((seconds as i64, nanos))
+}
+
+fn rust_progress(older: &crate::State, newer: &crate::State) -> Result<bool, TufError> {
+    let old_time = checkpoint_time(&older.verified_at)
+        .ok_or_else(|| TufError("invalid committed time".into()))?;
+    let new_time = checkpoint_time(&newer.verified_at)
+        .ok_or_else(|| TufError("invalid candidate time".into()))?;
+    Ok(newer.repository_id == older.repository_id
+        && newer.bootstrap_sha256 == older.bootstrap_sha256
+        && newer.roots.starts_with(&older.roots)
+        && newer.timestamp_version >= older.timestamp_version
+        && newer.snapshot_version >= older.snapshot_version
+        && new_time >= old_time
+        && older.role_versions.iter().all(|(role, floor)| {
+            newer
+                .role_versions
+                .get(role)
+                .is_some_and(|version| version >= floor)
+        }))
+}
+
+fn vesper_progress(older: &crate::State, newer: &crate::State) -> Result<bool, TufError> {
+    const ADVANCE_OK: u64 = 0;
+    const ADVANCE_REGRESSION: u64 = 1;
+    const BAD_COMMITTED_CLOCK: u64 = 2;
+    const BAD_CANDIDATE_CLOCK: u64 = 3;
+    let prior = crate::CheckpointColumns::from(older);
+    let next = crate::CheckpointColumns::from(newer);
+    match crate::binding::tuf_check_progress(
+        older.timestamp_version,
+        older.snapshot_version,
+        older.repository_id.as_bytes(),
+        older.bootstrap_sha256.as_bytes(),
+        older.verified_at.as_bytes(),
+        &prior.roots_flat,
+        &prior.root_lens,
+        &prior.role_names_flat,
+        &prior.role_name_lens,
+        &prior.role_versions,
+        newer.timestamp_version,
+        newer.snapshot_version,
+        newer.repository_id.as_bytes(),
+        newer.bootstrap_sha256.as_bytes(),
+        newer.verified_at.as_bytes(),
+        &next.roots_flat,
+        &next.root_lens,
+        &next.role_names_flat,
+        &next.role_name_lens,
+        &next.role_versions,
+    ) {
+        ADVANCE_OK => Ok(true),
+        ADVANCE_REGRESSION => Ok(false),
+        BAD_COMMITTED_CLOCK => crate::fail("invalid committed time"),
+        BAD_CANDIDATE_CLOCK => crate::fail("invalid candidate time"),
+        _ => crate::fail("unexpected progress verdict"),
+    }
+}
+
 impl ProgressSink for DurableSink {
     fn commit(&self, checkpoint: &Checkpoint) -> Result<(), TufError> {
         {
@@ -196,27 +287,7 @@ impl ProgressSink for DurableSink {
         if let Some(prior) = committed.as_ref() {
             let newer = &checkpoint.state;
             let older = &prior.state;
-            let old_time: jiff::Timestamp = older
-                .verified_at
-                .parse()
-                .map_err(|_| TufError("invalid committed time".into()))?;
-            let new_time: jiff::Timestamp = newer
-                .verified_at
-                .parse()
-                .map_err(|_| TufError("invalid candidate time".into()))?;
-            if newer.repository_id != older.repository_id
-                || newer.bootstrap_sha256 != older.bootstrap_sha256
-                || !newer.roots.starts_with(&older.roots)
-                || newer.timestamp_version < older.timestamp_version
-                || newer.snapshot_version < older.snapshot_version
-                || new_time < old_time
-                || older.role_versions.iter().any(|(role, floor)| {
-                    newer
-                        .role_versions
-                        .get(role)
-                        .is_none_or(|version| version < floor)
-                })
-            {
+            if !(self.check)(older, newer)? {
                 let error = TufError(
                     "checkpoint would regress committed root, versions, identity, or time".into(),
                 );
@@ -261,6 +332,32 @@ impl ProgressSink for DurableSink {
             .message
             .clone()
     }
+}
+
+/// Blocking Vesper network update under an exclusive store lock. The store
+/// supplies the rollback floors. Caller-supplied checkpoints are rejected.
+/// Each authenticated root, timestamp and snapshot is synced before another
+/// request. A failed write stops the update without releasing target bytes.
+pub fn update_network_direct(
+    store: CheckpointStore,
+    mut request: crate::network::NetworkRequest,
+) -> Result<VerifiedUpdate, TufError> {
+    if request.previous.is_some() {
+        return crate::fail("durable network update requires store-owned progress");
+    }
+    request.previous = store.load_checkpoint(&request.limits)?;
+    let sink = DurableSink::with_check(store, request.limits.clone(), vesper_progress)?;
+    let update = crate::network::vesper::direct_update(&request, &mut None, Some(&sink))?;
+    sink.commit(&update.checkpoint)?;
+    Ok(update)
+}
+
+fn run_direct(store: CheckpointStore, request: UpdateRequest) -> Result<VerifiedUpdate, TufError> {
+    let previous = store.load_checkpoint(&request.limits)?;
+    let sink = DurableSink::with_check(store, request.limits.clone(), vesper_progress)?;
+    let attempt =
+        crate::network::vesper::verify_local_with_sink(&request.local(previous), Some(&sink));
+    finish_attempt(attempt, &sink)
 }
 
 fn run_owned(store: CheckpointStore, request: UpdateRequest) -> Result<VerifiedUpdate, TufError> {
@@ -499,8 +596,28 @@ mod tests {
         .unwrap()
     }
 
+    type TestAttempt =
+        fn(&Repo, Arc<RecordingSink>, Option<Checkpoint>) -> Result<VerifiedUpdate, TufError>;
+    fn direct_attempt(
+        repo: &Repo,
+        sink: Arc<RecordingSink>,
+        previous: Option<Checkpoint>,
+    ) -> Result<VerifiedUpdate, TufError> {
+        let result = crate::network::vesper::verify_local_with_sink(
+            &repo.request().local(previous),
+            Some(sink.as_ref()),
+        );
+        finish_attempt(result, sink.as_ref())
+    }
     #[test]
     fn signed_stages_are_synced_before_subsequent_backend_reads() {
+        check_signed_stages_are_synced_before_subsequent_backend_reads(attempt);
+    }
+    #[test]
+    fn direct_signed_stages_are_synced_before_subsequent_backend_reads() {
+        check_signed_stages_are_synced_before_subsequent_backend_reads(direct_attempt);
+    }
+    fn check_signed_stages_are_synced_before_subsequent_backend_reads(attempt: TestAttempt) {
         let _serial = SERIAL.lock().unwrap();
         let repo = Repo::new(2, true, 2);
         let root = tempfile::tempdir().unwrap();
@@ -535,6 +652,13 @@ mod tests {
 
     #[test]
     fn commit_failure_latches_despite_tough_swallowing_root_fetch_errors() {
+        check_root_commit_failure(attempt);
+    }
+    #[test]
+    fn direct_root_commit_failure_blocks_next_read() {
+        check_root_commit_failure(direct_attempt);
+    }
+    fn check_root_commit_failure(attempt: TestAttempt) {
         let _serial = SERIAL.lock().unwrap();
         let repo = Repo::new(2, true, 2);
         let root = tempfile::tempdir().unwrap();
@@ -558,6 +682,13 @@ mod tests {
 
     #[test]
     fn final_commit_failure_never_returns_verified_target_bytes() {
+        check_final_commit_failure_never_returns_verified_target_bytes(attempt);
+    }
+    #[test]
+    fn direct_final_commit_failure_never_returns_verified_target_bytes() {
+        check_final_commit_failure_never_returns_verified_target_bytes(direct_attempt);
+    }
+    fn check_final_commit_failure_never_returns_verified_target_bytes(attempt: TestAttempt) {
         let _serial = SERIAL.lock().unwrap();
         let repo = Repo::new(2, true, 2);
         let root = tempfile::tempdir().unwrap();
@@ -605,6 +736,71 @@ mod tests {
                     .iter()
                     .any(|(name, _)| name.ends_with("/timestamp.json"))
             );
+        }
+    }
+
+    #[test]
+    fn checkpoint_clock_orders_offsets_and_fractional_times_across_epoch() {
+        let epoch = checkpoint_time("1970-01-01T00:00:00Z").unwrap();
+        assert_eq!(epoch, checkpoint_time("1970-01-01T01:00:00+01:00").unwrap());
+        assert!(checkpoint_time("1969-12-31T23:59:59.999999999Z").unwrap() < epoch);
+        assert!(checkpoint_time("1970-01-01T00:00:00.000000001Z").unwrap() > epoch);
+        assert!(checkpoint_time("invalid").is_none());
+    }
+
+    #[test]
+    fn progress_matches_the_prior_store_gate() {
+        let mut old = Repo::new(1, false, 1).checkpoint().state;
+        old.verified_at = "1970-01-01T00:00:00Z".into();
+        old.roots = vec![vec![1], vec![2, 3]];
+        old.timestamp_version = 2;
+        old.snapshot_version = 2;
+        old.role_versions = BTreeMap::from([("a".into(), 1), ("ab".into(), 2), ("é".into(), 3)]);
+        let compare = |prior: &crate::State, next: &crate::State| {
+            assert_eq!(
+                vesper_progress(prior, next).map_err(|e| e.to_string()),
+                rust_progress(prior, next).map_err(|e| e.to_string()),
+                "{prior:?} -> {next:?}"
+            );
+        };
+        for time in [
+            "1969-12-31T23:59:59.999999999Z",
+            "1970-01-01T01:00:00+01:00",
+            "1970-01-01T00:00:00.000000001Z",
+            "invalid",
+        ] {
+            let mut next = old.clone();
+            next.verified_at = time.into();
+            compare(&old, &next);
+            compare(&next, &old);
+        }
+        for modify in [
+            (|s: &mut crate::State| s.repository_id.push('x')) as fn(&mut crate::State),
+            |s| s.bootstrap_sha256.push('x'),
+            |s| s.roots = vec![vec![1, 2], vec![3]],
+            |s| s.roots[0][0] = 7,
+            |s| s.roots.truncate(1),
+            |s| s.roots.push(vec![4]),
+            |s| s.timestamp_version -= 1,
+            |s| s.snapshot_version -= 1,
+        ] {
+            let mut next = old.clone();
+            modify(&mut next);
+            compare(&old, &next);
+        }
+        const ROLES: [&str; 6] = ["0", "a", "aa", "ab", "é", "中"];
+        for mask in 0..(1 << ROLES.len()) {
+            for version in [1, 2, 3, u64::MAX] {
+                let mut next = old.clone();
+                next.role_versions = ROLES
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, name)| (name.to_string(), version))
+                    .collect();
+                compare(&old, &next);
+                compare(&next, &old);
+            }
         }
     }
 
@@ -753,7 +949,7 @@ mod tests {
         );
         assert!(CheckpointStore::open(&path).is_err());
         drop(permits);
-        let error = start_with_spawn(error.store, repo.request(), |job| {
+        let error = start_with_spawn(error.store, repo.request(), run_owned, |job| {
             drop(job);
             Err(std::io::Error::other("injected spawn failure"))
         })
@@ -780,6 +976,13 @@ mod tests {
 
     #[test]
     fn dropped_handle_detaches_worker_which_persists_and_releases_lock() {
+        exercise_drop(run_owned);
+    }
+    #[test]
+    fn dropped_direct_handle_persists_and_releases_lock() {
+        exercise_drop(run_direct);
+    }
+    fn exercise_drop(run: fn(CheckpointStore, UpdateRequest) -> Result<VerifiedUpdate, TufError>) {
         let _serial = SERIAL.lock().unwrap();
         let repo = Repo::new(2, true, 2);
         let root = tempfile::tempdir().unwrap();
@@ -787,7 +990,7 @@ mod tests {
         let owned = CheckpointStore::create(&path).unwrap();
         let barrier = Arc::new(Barrier::new(2));
         let worker_barrier = barrier.clone();
-        let handle = start_with_spawn(owned, repo.request(), move |job| {
+        let handle = start_with_spawn(owned, repo.request(), run, move |job| {
             Ok(thread::spawn(move || {
                 worker_barrier.wait();
                 job()
@@ -830,7 +1033,7 @@ mod tests {
         let repo = Repo::new(1, false, 1);
         let root = tempfile::tempdir().unwrap();
         let owned = CheckpointStore::create(root.path().join("state")).unwrap();
-        let handle = start_with_spawn(owned, repo.request(), |job| {
+        let handle = start_with_spawn(owned, repo.request(), run_owned, |job| {
             Ok(thread::spawn(move || {
                 drop(job);
                 panic!("injected worker panic")

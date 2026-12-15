@@ -14,12 +14,12 @@ const SNAPSHOT: u64 = 3;
 const ROLE: u64 = 4;
 const ARTIFACT: u64 = 5;
 
-const REQUEST_METADATA: u64 = 1;
+pub const REQUEST_METADATA: u64 = 1;
 const REQUEST_TARGET: u64 = 2;
-const INVALID: u64 = 3;
+pub const INVALID: u64 = 3;
 const EXHAUSTED: u64 = 4;
 const REQUIRED: u64 = 5;
-const RESOLVE_TARGET: u64 = 6;
+pub const RESOLVE_TARGET: u64 = 6;
 
 const EXPIRES_LEN: u64 = 1;
 const PAYLOAD_LEN: u64 = 2;
@@ -156,14 +156,18 @@ fn metadata(
         if same(in data.blob[at..end], in TARGETS_FILE) {
             targets = true;
         }
-        // Percent encoding produces a single flat, NUL-free filename even
-        // for roles containing slashes. The staging sink refuses collisions.
-        if plan.consistent {
-            prefix(inout pending, word(in data.nums.as_slice(), slot +% META_VERSION));
+        // Root updates were already requested by version. A snapshot
+        // entry cannot choose a root or require a second download.
+        if !same(in data.blob[at..end], in ROOT_FILE) {
+            // Percent encoding produces a single flat, NUL-free filename even
+            // for roles containing slashes. The staging sink refuses collisions.
+            if plan.consistent {
+                prefix(inout pending, word(in data.nums.as_slice(), slot +% META_VERSION));
+            }
+            let name = tuf_percent_encode_role(in data.blob[at..end]);
+            pending.extend(in name.as_slice());
+            pending.push(NAME_END);
         }
-        let name = tuf_percent_encode_role(in data.blob[at..end]);
-        pending.extend(in name.as_slice());
-        pending.push(NAME_END);
         at = end +% word(in data.nums.as_slice(), slot +% META_HASH_LEN);
     }
     if !targets {
@@ -185,6 +189,111 @@ pub fn consistent_target(in target: Str, in digest: Slice[u8]) -> ChunkSeq[u8] {
     path.push(BYTE_DOT);
     path.extend(in target.as_bytes());
     path
+}
+
+// Record a response only after the fetch plan has accepted its size. Keep
+// root updates separate from the bootstrap, which the caller already owns.
+pub fn record_response(
+    phase: u64,
+    in doc: ChunkSeq[u8],
+    missing: bool,
+    inout checkpoint_due: bool,
+    inout updates: ChunkSeq[u8],
+    inout update_ends: ChunkSeq[u64],
+    inout stamp: ChunkSeq[u8],
+    inout snapshot: ChunkSeq[u8],
+    inout roles: ChunkSeq[u8],
+    inout role_ends: ChunkSeq[u64]
+) -> bool {
+    if missing {
+        return phase == ROOT;
+    }
+    if phase == START {
+        return true;
+    }
+    if doc.is_empty() {
+        return false;
+    }
+    if phase == ROOT {
+        updates.extend(in doc.as_slice());
+        update_ends.push(updates.len());
+    } else if phase == TIMESTAMP {
+        stamp.extend(in doc.as_slice());
+    } else if phase == SNAPSHOT {
+        snapshot.extend(in doc.as_slice());
+    } else if phase == ROLE {
+        roles.extend(in doc.as_slice());
+        role_ends.push(roles.len());
+    } else {
+        return false;
+    }
+    // Delegated roles share the snapshot's checkpoint. Only accepted root
+    // updates, timestamps and snapshots advance the durable prefix.
+    checkpoint_due = phase != ROLE;
+    true
+}
+
+// Responses follow the signed snapshot's entry order. The search arena
+// starts with targets and uses unescaped role names, even for consistent
+// snapshots. Auxiliary root metadata is never a delegation.
+pub fn order_roles(
+    in snapshot: ChunkSeq[u8],
+    in roles: Slice[u8],
+    in ends: Slice[u64],
+    inout names: ChunkSeq[u8],
+    inout name_ends: ChunkSeq[u64],
+    inout docs: ChunkSeq[u8],
+    inout doc_ends: ChunkSeq[u64]
+) -> bool {
+    let mut data = fields(META_HEAD_WORDS, snapshot.len());
+    if tuf_parse_meta_role(in snapshot, inout data.nums, inout data.blob) != META_OK {
+        return false;
+    }
+    let count = word(in data.nums.as_slice(), ENTRY_COUNT);
+    let suffix = JSON_SUFFIX.as_bytes();
+    let mut top_first = true;
+    loop {
+        let mut at = word(in data.nums.as_slice(), EXPIRES_LEN)
+            +% word(in data.nums.as_slice(), PAYLOAD_LEN);
+        let mut start: u64 = 0;
+        let mut response: u64 = 0;
+        for i in 0..count {
+            let slot = META_HEAD_WORDS +% i *% META_ENTRY_WORDS;
+            let len = word(in data.nums.as_slice(), slot);
+            let end = at +% len;
+            if len <= suffix.len()
+                || !same(in data.blob[end -% suffix.len()..end], in JSON_SUFFIX)
+            {
+                return false;
+            }
+            if !same(in data.blob[at..end], in ROOT_FILE) {
+                let stop = word(in ends, response);
+                if stop <= start || stop > roles.len() {
+                    return false;
+                }
+                if same(in data.blob[at..end], in TARGETS_FILE) == top_first {
+                    names.extend(in data.blob[at..end -% suffix.len()]);
+                    name_ends.push(names.len());
+                    docs.extend(in roles[start..stop]);
+                    doc_ends.push(docs.len());
+                }
+                start = stop;
+                response = response +% 1;
+            }
+            at = end +% word(in data.nums.as_slice(), slot +% META_HASH_LEN);
+        }
+        if response != ends.len() || start != roles.len() || name_ends.is_empty() {
+            return false;
+        }
+        if !top_first {
+            return true;
+        }
+        top_first = false;
+    }
+}
+
+pub fn ready_for_target(action: u64) -> bool {
+    action == REQUEST_TARGET || action == RESOLVE_TARGET
 }
 
 pub fn fetch_next(
