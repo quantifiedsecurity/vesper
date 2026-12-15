@@ -19,6 +19,12 @@ const CAT: Str = "cat-file";
 const SIZE: Str = "-s";
 const SHOW: Str = "blob";
 const MAX_REV: u64 = 256;
+const SLASH: u8 = 47;
+// Test data: a message longer than the 512 characters kept, and a commit ID
+// whose eighth character is `g`.
+const LONG_MESSAGE_BYTES: u64 = 600;
+const NOT_HEX_AT: u64 = 7;
+const NOT_HEX_BYTE: u8 = 103;
 const MAX_TEXT: u64 = 4096;
 const MAX_ERROR_CHARS: u64 = 512;
 const SHA1_WIDTH: u64 = 40;
@@ -265,7 +271,15 @@ fn relative(in file: Slice[u8], in root: Slice[u8], inout path: ChunkSeq[u8]) ->
         }
         start = wrapping_add(start, 1);
     }
+    // Git names a work-tree path with `/` whatever the platform separator.
+    let sep = cfs_sep();
+    let first = path.len();
     path.extend(in file[start..file.len()]);
+    for i in first..path.len() {
+        if path.try_get(i) == Option::Some(sep) {
+            path.try_set(i, SLASH);
+        }
+    }
     true
 }
 
@@ -295,7 +309,16 @@ pub fn load(
         msg.extend(in "candidate has no parent directory".as_bytes());
         return Option::None;
     }
-    let dir = file[0..parent];
+    // The parent without its trailing separator, as `Path::parent` answers;
+    // a root keeps its own: `/`, and a drive root such as `\\?\C:\`.
+    let mut end = parent;
+    if end > 1 {
+        let last = wrapping_sub(end, 1);
+        if byte_at(in file.as_slice(), wrapping_sub(last, 1)) != COLON {
+            end = last;
+        }
+    }
+    let dir = file[0..end];
     let mut spec = ChunkSeq::new[u8]();
     spec.extend(in rev.as_bytes());
     spec.extend(in "^{commit}".as_bytes());
@@ -350,4 +373,167 @@ pub fn load(
         return Option::None;
     }
     Option::Some(b)
+}
+
+// The rules the command checks before and after it asks git, one per name
+// (the tests below run them; so does an executable, through `check_rules`).
+fn rule_revisions_the_rust_command_accepts() -> bool {
+    valid_rev(in "main")
+        && valid_rev(in "HEAD~2")
+        && valid_rev(in "v1.0^{commit}")
+        && valid_rev(in "feature/ünï-ß")
+        && valid_rev(in "abc\u{180e}def")
+}
+
+fn rule_revisions_the_rust_command_refuses() -> bool {
+    !valid_rev(in "")
+        && !valid_rev(in "-x")
+        && !valid_rev(in "--output=x")
+        && !valid_rev(in "a:b")
+        && !valid_rev(in "a b")
+        && !valid_rev(in "a\tb")
+        && !valid_rev(in "a\nb")
+        && !valid_rev(in "a\u{7}b")
+        && !valid_rev(in "a\u{7f}b")
+        && !valid_rev(in "a\u{85}b")
+        && !valid_rev(in "a\u{a0}b")
+        && !valid_rev(in "a\u{2003}b")
+        && !valid_rev(in "a\u{3000}b")
+}
+
+fn rule_revision_length_limit() -> bool {
+    let mut longest = ChunkSeq::new[u8]();
+    let mut over = ChunkSeq::new[u8]();
+    for _i in 0..MAX_REV {
+        longest.push(LOWER_A);
+        over.push(LOWER_A);
+    }
+    over.push(LOWER_A);
+    let ok = match String::from_utf8(in longest.as_slice()) {
+        Option::Some(t) => valid_rev(in t.as_str()),
+        Option::None => false,
+    };
+    let refused = match String::from_utf8(in over.as_slice()) {
+        Option::Some(t) => !valid_rev(in t.as_str()),
+        Option::None => false,
+    };
+    ok && refused
+}
+
+fn rule_commit_ids_are_full_and_lowercased() -> bool {
+    let mut sha1 = ChunkSeq::new[u8]();
+    sha1.extend(in "ABCDEF0123456789abcdef0123456789ABCDEF01".as_bytes());
+    let mut sha256 = ChunkSeq::new[u8]();
+    for _i in 0..SHA256_WIDTH {
+        sha256.push(UPPER_F);
+    }
+    let mut short = ChunkSeq::new[u8]();
+    short.extend(in "abc".as_bytes());
+    let mut not_hex = ChunkSeq::new[u8]();
+    for _i in 0..SHA1_WIDTH {
+        not_hex.push(LOWER_A);
+    }
+    not_hex.try_set(NOT_HEX_AT, NOT_HEX_BYTE);
+    normalize(inout sha1)
+        && sha1.as_slice().eq(in "abcdef0123456789abcdef0123456789abcdef01".as_bytes())
+        && normalize(inout sha256)
+        && sha256.try_get(0) == Option::Some(LOWER_F)
+        && !normalize(inout short)
+        && !normalize(inout not_hex)
+}
+
+fn rule_work_tree_paths_are_whole_components() -> bool {
+    let sep = cfs_sep();
+    let mut root = ChunkSeq::new[u8]();
+    root.extend(in "/work/tree".as_bytes());
+    let mut file = ChunkSeq::new[u8]();
+    file.extend(in root.as_slice());
+    file.push(sep);
+    file.extend(in "src".as_bytes());
+    file.push(sep);
+    file.extend(in "k.ves".as_bytes());
+    let mut sibling = ChunkSeq::new[u8]();
+    sibling.extend(in "/work/tree-other".as_bytes());
+    sibling.push(sep);
+    sibling.extend(in "k.ves".as_bytes());
+    let mut inside = ChunkSeq::new[u8]();
+    let mut outside = ChunkSeq::new[u8]();
+    let mut same = ChunkSeq::new[u8]();
+    relative(in file.as_slice(), in root.as_slice(), inout inside)
+        && inside.as_slice().eq(in "src/k.ves".as_bytes())
+        && !relative(in sibling.as_slice(), in root.as_slice(), inout outside)
+        && !relative(in root.as_slice(), in root.as_slice(), inout same)
+}
+
+fn rule_messages_keep_512_characters_after_trimming() -> bool {
+    let mut raw = ChunkSeq::new[u8]();
+    raw.extend(in "  \t".as_bytes());
+    for _i in 0..LONG_MESSAGE_BYTES {
+        raw.push(LOWER_A);
+    }
+    raw.extend(in "  \n".as_bytes());
+    let mut kept = ChunkSeq::new[u8]();
+    trimmed(in raw.as_slice(), MAX_ERROR_CHARS, inout kept);
+    let mut padded = ChunkSeq::new[u8]();
+    padded.extend(in " \n ok \n\t".as_bytes());
+    let mut text = ChunkSeq::new[u8]();
+    trimmed(in padded.as_slice(), MAX_TEXT, inout text);
+    kept.len() == MAX_ERROR_CHARS && text.as_slice().eq(in "ok".as_bytes())
+}
+
+// Every rule in turn: the names of the ones that fail are appended to
+// `report`, one per line.
+pub fn check_rules(inout report: ChunkSeq[u8]) -> bool {
+    let mut all = true;
+    if !rule_revisions_the_rust_command_accepts() {
+        report.extend(in "revisions the Rust command accepts\n".as_bytes());
+        all = false;
+    }
+    if !rule_revisions_the_rust_command_refuses() {
+        report.extend(in "revisions the Rust command refuses\n".as_bytes());
+        all = false;
+    }
+    if !rule_revision_length_limit() {
+        report.extend(in "revision length limit\n".as_bytes());
+        all = false;
+    }
+    if !rule_commit_ids_are_full_and_lowercased() {
+        report.extend(in "commit ids are full and lowercased\n".as_bytes());
+        all = false;
+    }
+    if !rule_work_tree_paths_are_whole_components() {
+        report.extend(in "work-tree paths are whole components\n".as_bytes());
+        all = false;
+    }
+    if !rule_messages_keep_512_characters_after_trimming() {
+        report.extend(in "messages keep 512 characters after trimming\n".as_bytes());
+        all = false;
+    }
+    all
+}
+
+test {
+    fn test_revisions_the_rust_command_accepts() -> bool {
+        rule_revisions_the_rust_command_accepts()
+    }
+
+    fn test_revisions_the_rust_command_refuses() -> bool {
+        rule_revisions_the_rust_command_refuses()
+    }
+
+    fn test_revision_length_limit() -> bool {
+        rule_revision_length_limit()
+    }
+
+    fn test_commit_ids_are_full_and_lowercased() -> bool {
+        rule_commit_ids_are_full_and_lowercased()
+    }
+
+    fn test_work_tree_paths_are_whole_components() -> bool {
+        rule_work_tree_paths_are_whole_components()
+    }
+
+    fn test_messages_keep_512_characters_after_trimming() -> bool {
+        rule_messages_keep_512_characters_after_trimming()
+    }
 }
