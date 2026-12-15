@@ -647,213 +647,181 @@ struct View<'a> {
     text: &'a str,
     slot: Option<u32>,
 }
-struct Parser<'a, 'b> {
-    tokens: &'a [View<'a>],
-    pos: usize,
-    depth: usize,
-    max: usize,
-    budget: &'b mut TypedBudget,
-}
-impl Parser<'_, '_> {
-    fn text(&self) -> Option<&str> {
-        self.tokens.get(self.pos).map(|t| t.text)
-    }
-    fn eat(&mut self, s: &str) -> bool {
-        if self.text() == Some(s) {
-            self.pos += 1;
-            true
-        } else {
-            false
+/// Bytes the parser reserves from the metadata budget per tuple element: the
+/// parser's node, the shape, the lexical term and the four structural fences.
+/// The Vesper parser charges these sizes (the Rust ones, so the budget is the
+/// one the Rust parser enforced).
+const TUPLE_ELEMENT_BYTES: usize = std::mem::size_of::<Node>()
+    + std::mem::size_of::<ExprShape>()
+    + std::mem::size_of::<crate::syntax::Term>()
+    + 4 * std::mem::size_of::<Sem>();
+/// Bytes of work charged per value moved when a tuple's vector grows.
+const TUPLE_NODE_BYTES: usize = std::mem::size_of::<Node>();
+
+fn parse_kind(t: &View<'_>) -> u64 {
+    use crate::port::*;
+    match t.kind {
+        None => PARSE_KIND_SLOT,
+        Some(TokenKind::Ident) => PARSE_KIND_IDENT,
+        Some(TokenKind::Int) => PARSE_KIND_INT,
+        Some(TokenKind::Str) => PARSE_KIND_STR,
+        Some(TokenKind::Open(Delim::Paren)) => PARSE_KIND_OPEN_PAREN,
+        Some(TokenKind::Close(Delim::Paren)) => PARSE_KIND_CLOSE_PAREN,
+        Some(TokenKind::Open(Delim::Brace)) => PARSE_KIND_OPEN_BRACE,
+        Some(TokenKind::Close(Delim::Brace)) => PARSE_KIND_CLOSE_BRACE,
+        Some(TokenKind::Punct) => PARSE_KIND_PUNCT,
+        // No lexer class maps to a bracket; the parser sees it as a token it
+        // cannot start or continue an expression with.
+        Some(TokenKind::Open(Delim::Bracket) | TokenKind::Close(Delim::Bracket)) => {
+            PARSE_KIND_OTHER
         }
-    }
-    fn expect(&mut self, s: &str) -> Result<usize, TypedError> {
-        let i = self.pos;
-        if self.eat(s) {
-            Ok(i)
-        } else {
-            Err(TypedError::Category)
-        }
-    }
-    fn ident(&mut self) -> Result<usize, TypedError> {
-        let i = self.pos;
-        let t = self.tokens.get(i).ok_or(TypedError::Category)?;
-        if t.kind != Some(TokenKind::Ident)
-            || matches!(t.text, "let" | "true" | "false" | "handle" | "with")
-        {
-            return Err(TypedError::Category);
-        }
-        self.pos += 1;
-        Ok(i)
-    }
-    fn expr(&mut self) -> Result<Node, TypedError> {
-        if self.depth >= self.max {
-            return Err(TypedError::Budget("depth"));
-        }
-        self.depth += 1;
-        let result = self.inner();
-        self.depth -= 1;
-        result
-    }
-    fn inner(&mut self) -> Result<Node, TypedError> {
-        let mut node = if let Some(slot) = self.tokens.get(self.pos).and_then(|t| t.slot) {
-            self.pos += 1;
-            Node::Slot(slot)
-        } else {
-            match self.tokens.get(self.pos).map(|t| t.kind) {
-                Some(Some(TokenKind::Int | TokenKind::Str)) => {
-                    let i = self.pos;
-                    self.pos += 1;
-                    Node::Lit(i)
-                }
-                Some(Some(TokenKind::Ident)) if matches!(self.text(), Some("true" | "false")) => {
-                    let i = self.pos;
-                    self.pos += 1;
-                    Node::Lit(i)
-                }
-                Some(Some(TokenKind::Open(Delim::Paren))) => self.paren()?,
-                Some(Some(TokenKind::Open(Delim::Brace))) => return self.block(),
-                _ => {
-                    let mut path = vec![self.ident()?];
-                    while self.eat("::") {
-                        path.push(self.ident()?)
-                    }
-                    Node::Ref(path)
-                }
-            }
-        };
-        let mut calls = 0;
-        while self.eat("(") {
-            calls += 1;
-            if self.depth + calls >= self.max {
-                return Err(TypedError::Budget("depth"));
-            }
-            let open = self.pos - 1;
-            let mut args = Vec::new();
-            if self.text() != Some(")") {
-                loop {
-                    args.push(self.expr()?);
-                    if !self.eat(",") {
-                        break;
-                    }
-                }
-            }
-            let close = self.expect(")")?;
-            node = Node::Call {
-                callee: Box::new(node),
-                open,
-                close,
-                args,
-            };
-        }
-        Ok(node)
-    }
-    fn block(&mut self) -> Result<Node, TypedError> {
-        let open = self.expect("{")?;
-        let mut statements = Vec::new();
-        let mut tail = None;
-        while self.text() != Some("}") {
-            if statements.len() >= self.max {
-                return Err(TypedError::Budget("depth"));
-            }
-            if self.eat("let") {
-                let binder = self.ident()?;
-                self.expect("=")?;
-                let value = self.expr()?;
-                self.expect(";")?;
-                statements.push(Stmt::Let { binder, value });
-            } else {
-                let e = self.expr()?;
-                if self.eat(";") {
-                    statements.push(Stmt::Expr(e));
-                } else {
-                    tail = Some(Box::new(e));
-                    break;
-                }
-            }
-        }
-        let close = self.expect("}")?;
-        Ok(Node::Block {
-            open,
-            close,
-            statements,
-            tail,
-        })
-    }
-    fn tuple_push(&mut self, values: &mut Vec<Node>, value: Node) -> Result<(), TypedError> {
-        if values.len() == values.capacity() {
-            let capacity = values
-                .capacity()
-                .max(1)
-                .checked_mul(2)
-                .ok_or(TypedError::Budget("metadata"))?;
-            // Reserve the tuple's parser/shape/lexical vectors and structural
-            // fences before allocating. Child subtrees retain their own costs.
-            let element_bytes = std::mem::size_of::<Node>()
-                + std::mem::size_of::<ExprShape>()
-                + std::mem::size_of::<crate::syntax::Term>()
-                + 4 * std::mem::size_of::<Sem>();
-            self.budget.metadata(
-                (capacity - values.capacity())
-                    .checked_mul(element_bytes)
-                    .ok_or(TypedError::Budget("metadata"))?,
-            )?;
-            self.budget.charge_work(
-                values
-                    .len()
-                    .checked_mul(std::mem::size_of::<Node>())
-                    .ok_or(TypedError::Budget("work"))?,
-            )?;
-            values
-                .try_reserve_exact(capacity - values.len())
-                .map_err(|_| TypedError::Budget("allocation"))?;
-        }
-        values.push(value);
-        Ok(())
-    }
-    fn paren(&mut self) -> Result<Node, TypedError> {
-        let open = self.expect("(")?;
-        if self.text() == Some(")") {
-            return Ok(Node::Tuple {
-                open,
-                close: self.expect(")")?,
-                values: Vec::new(),
-            });
-        }
-        let first = self.expr()?;
-        if !self.eat(",") {
-            self.expect(")")?;
-            return Ok(first); // Grouping never creates a tuple node.
-        }
-        let mut values = Vec::new();
-        self.tuple_push(&mut values, first)?;
-        while self.text() != Some(")") {
-            let value = self.expr()?;
-            self.tuple_push(&mut values, value)?;
-            if !self.eat(",") {
-                break;
-            }
-        }
-        Ok(Node::Tuple {
-            open,
-            close: self.expect(")")?,
-            values,
-        })
     }
 }
-fn parse(tokens: &[View<'_>], budget: &mut TypedBudget) -> Result<Node, TypedError> {
-    budget.parse(tokens.len())?;
-    let mut p = Parser {
-        tokens,
-        pos: 0,
-        depth: 0,
-        max: budget.limits.max_depth,
-        budget,
+
+/// Rebuilds the tree from the parser's post-order rows.
+fn decode(rows: &[u64]) -> Result<Node, TypedError> {
+    use crate::port::*;
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut statements: Vec<Stmt> = Vec::new();
+    let mut at = 0;
+    let word = |i: usize| {
+        rows.get(i)
+            .map(|w| *w as usize)
+            .ok_or(TypedError::Structural)
     };
-    let n = p.expr()?;
-    if p.pos != tokens.len() {
-        return Err(TypedError::Category);
+    let pop = |nodes: &mut Vec<Node>| nodes.pop().ok_or(TypedError::Structural);
+    while at < rows.len() {
+        let tag = rows[at];
+        at += 1;
+        match tag {
+            PARSE_ROW_REF => {
+                let count = word(at + PARSE_REF_COUNT)?;
+                let tokens = (0..count)
+                    .map(|i| word(at + PARSE_REF_TOKENS + i))
+                    .collect::<Result<_, _>>()?;
+                at += PARSE_REF_TOKENS + count;
+                nodes.push(Node::Ref(tokens));
+            }
+            PARSE_ROW_LIT => {
+                nodes.push(Node::Lit(word(at + PARSE_ATOM_TOKEN)?));
+                at += PARSE_ATOM_WORDS;
+            }
+            PARSE_ROW_SLOT => {
+                nodes.push(Node::Slot(word(at + PARSE_ATOM_TOKEN)? as u32));
+                at += PARSE_ATOM_WORDS;
+            }
+            PARSE_ROW_TUPLE => {
+                let open = word(at + PARSE_LIST_OPEN)?;
+                let close = word(at + PARSE_LIST_CLOSE)?;
+                let count = word(at + PARSE_LIST_COUNT)?;
+                at += PARSE_LIST_WORDS;
+                let values = nodes.split_off(
+                    nodes
+                        .len()
+                        .checked_sub(count)
+                        .ok_or(TypedError::Structural)?,
+                );
+                nodes.push(Node::Tuple {
+                    open,
+                    close,
+                    values,
+                });
+            }
+            PARSE_ROW_CALL => {
+                let open = word(at + PARSE_LIST_OPEN)?;
+                let close = word(at + PARSE_LIST_CLOSE)?;
+                let count = word(at + PARSE_LIST_COUNT)?;
+                at += PARSE_LIST_WORDS;
+                let args = nodes.split_off(
+                    nodes
+                        .len()
+                        .checked_sub(count)
+                        .ok_or(TypedError::Structural)?,
+                );
+                let callee = Box::new(pop(&mut nodes)?);
+                nodes.push(Node::Call {
+                    callee,
+                    open,
+                    close,
+                    args,
+                });
+            }
+            PARSE_ROW_LET => {
+                let binder = word(at + PARSE_ATOM_TOKEN)?;
+                at += PARSE_ATOM_WORDS;
+                statements.push(Stmt::Let {
+                    binder,
+                    value: pop(&mut nodes)?,
+                });
+            }
+            PARSE_ROW_EXPR => statements.push(Stmt::Expr(pop(&mut nodes)?)),
+            PARSE_ROW_BLOCK => {
+                let open = word(at + PARSE_BLOCK_OPEN)?;
+                let close = word(at + PARSE_BLOCK_CLOSE)?;
+                let count = word(at + PARSE_BLOCK_COUNT)?;
+                let has_tail = word(at + PARSE_BLOCK_TAIL)?;
+                at += PARSE_BLOCK_WORDS;
+                let tail = if has_tail == 0 {
+                    None
+                } else {
+                    Some(Box::new(pop(&mut nodes)?))
+                };
+                let statements = statements.split_off(
+                    statements
+                        .len()
+                        .checked_sub(count)
+                        .ok_or(TypedError::Structural)?,
+                );
+                nodes.push(Node::Block {
+                    open,
+                    close,
+                    statements,
+                    tail,
+                });
+            }
+            _ => return Err(TypedError::Structural),
+        }
     }
-    Ok(n)
+    match (nodes.pop(), nodes.is_empty() && statements.is_empty()) {
+        (Some(node), true) => Ok(node),
+        _ => Err(TypedError::Structural),
+    }
+}
+
+fn parse(tokens: &[View<'_>], budget: &mut TypedBudget) -> Result<Node, TypedError> {
+    use crate::port::*;
+    budget.parse(tokens.len())?;
+    let mut words = Vec::with_capacity(tokens.len() * PARSE_TOKEN_WORDS);
+    let mut text = Vec::new();
+    for t in tokens {
+        words.extend([
+            parse_kind(t),
+            u64::from(t.slot.unwrap_or(0)),
+            text.len() as u64,
+            t.text.len() as u64,
+        ]);
+        text.extend_from_slice(t.text.as_bytes());
+    }
+    let parsed = typed_parse(
+        &words,
+        &text,
+        budget.limits.max_depth,
+        budget.remaining,
+        budget.metadata_used,
+        budget.limits.max_metadata_bytes,
+        TUPLE_ELEMENT_BYTES,
+        TUPLE_NODE_BYTES,
+    );
+    budget.remaining = parsed.remaining;
+    budget.metadata_used = parsed.metadata_used;
+    match parsed.status {
+        PARSE_OK => decode(&parsed.rows),
+        PARSE_CATEGORY => Err(TypedError::Category),
+        PARSE_DEPTH => Err(TypedError::Budget("depth")),
+        PARSE_METADATA => Err(TypedError::Budget("metadata")),
+        PARSE_WORK => Err(TypedError::Budget("work")),
+        _ => Err(TypedError::Structural),
+    }
 }
 fn shape(node: Node) -> Result<ExprShape, TypedError> {
     Ok(match node {
@@ -2287,6 +2255,141 @@ mod port_tests {
             let recorded = u64::from_str_radix(case["digest"].as_str().unwrap(), 16).unwrap();
             let expected = if status == 0 { recorded } else { DIGEST_BASIS };
             assert_eq!(digest, expected, "{case}");
+        }
+    }
+
+    fn parse_kind_of(t: &str) -> (Option<TokenKind>, Option<u32>) {
+        if let Some(n) = t.strip_prefix('@') {
+            return (None, Some(n.parse().unwrap()));
+        }
+        let k = match t {
+            "(" => TokenKind::Open(Delim::Paren),
+            ")" => TokenKind::Close(Delim::Paren),
+            "{" => TokenKind::Open(Delim::Brace),
+            "}" => TokenKind::Close(Delim::Brace),
+            "," | ";" | "=" | "::" => TokenKind::Punct,
+            _ if t.starts_with('"') => TokenKind::Str,
+            _ if t.as_bytes()[0].is_ascii_digit() => TokenKind::Int,
+            _ => TokenKind::Ident,
+        };
+        (Some(k), None)
+    }
+
+    fn parse_render(n: &Node, out: &mut String) {
+        match n {
+            Node::Ref(p) => out.push_str(&format!("r{:?}", p)),
+            Node::Lit(i) => out.push_str(&format!("l{i}")),
+            Node::Slot(s) => out.push_str(&format!("s{s}")),
+            Node::Tuple {
+                open,
+                close,
+                values,
+            } => {
+                out.push_str(&format!("t{open}:{close}["));
+                for v in values {
+                    parse_render(v, out);
+                    out.push(' ');
+                }
+                out.push(']');
+            }
+            Node::Call {
+                callee,
+                open,
+                close,
+                args,
+            } => {
+                out.push_str(&format!("c{open}:{close}<"));
+                parse_render(callee, out);
+                out.push_str(">[");
+                for v in args {
+                    parse_render(v, out);
+                    out.push(' ');
+                }
+                out.push(']');
+            }
+            Node::Block {
+                open,
+                close,
+                statements,
+                tail,
+            } => {
+                out.push_str(&format!("b{open}:{close}["));
+                for s in statements {
+                    match s {
+                        Stmt::Let { binder, value } => {
+                            out.push_str(&format!("L{binder}="));
+                            parse_render(value, out);
+                        }
+                        Stmt::Expr(e) => {
+                            out.push('E');
+                            parse_render(e, out);
+                        }
+                    }
+                    out.push(' ');
+                }
+                out.push(']');
+                if let Some(t) = tail {
+                    out.push('{');
+                    parse_render(t, out);
+                    out.push('}');
+                }
+            }
+        }
+    }
+
+    /// The spelling of a recorded token list: `@N` is input slot N.
+    fn parse_view(t: &str) -> View<'_> {
+        let (kind, slot) = parse_kind_of(t);
+        View {
+            kind,
+            text: if slot.is_some() { "" } else { t },
+            slot,
+        }
+    }
+
+    /// The Vesper parser answers exactly what the Rust parser of
+    /// `typed_quote.rs` answered when port/typed_parse.json was recorded
+    /// (main 13e45151): the outcome, the tree, and the work and metadata
+    /// left over, for 2,551 token lists (grammar-generated, mutated, and
+    /// deep, wide and tuple-growth inputs at several limits).
+    #[test]
+    fn typed_parse_matches_the_recorded_rust_parser() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../port/typed_parse.json")).unwrap();
+        assert!(cases.len() > 2000);
+        for case in &cases {
+            let tokens: Vec<&str> = case["tokens"]
+                .as_str()
+                .unwrap()
+                .split(' ')
+                .filter(|t| !t.is_empty())
+                .collect();
+            let views: Vec<View> = tokens.iter().map(|t| parse_view(t)).collect();
+            let number = |k: &str| case[k].as_u64().unwrap() as usize;
+            let limits = TypedLimits {
+                max_depth: number("max_depth"),
+                max_work: number("work"),
+                max_metadata_bytes: number("metadata"),
+                ..TypedLimits::HARD
+            };
+            let mut budget = TypedBudget {
+                limits,
+                remaining: number("work"),
+                metadata_used: number("used"),
+                scopes_used: 0,
+            };
+            let (status, tree) = match parse(&views, &mut budget) {
+                Ok(node) => {
+                    let mut tree = String::new();
+                    parse_render(&node, &mut tree);
+                    ("ok".to_string(), tree)
+                }
+                Err(e) => (format!("{e:?}"), String::new()),
+            };
+            assert_eq!(status, case["status"].as_str().unwrap(), "{case}");
+            assert_eq!(tree, case["tree"].as_str().unwrap(), "{case}");
+            assert_eq!(budget.remaining, number("remaining"), "{case}");
+            assert_eq!(budget.metadata_used, number("metadata_used"), "{case}");
         }
     }
 

@@ -1423,6 +1423,96 @@ pub(crate) fn typed_lex(
     )
 }
 
+// The answer of `fg_typed_parse` (vesper/src/typed_parse.ves): the head
+// `[status, remaining, metadata_used]`, then the tree in post-order.
+const TYPED_PARSE_HEAD: usize = 3;
+const TYPED_PARSE_STATUS: usize = 0;
+const TYPED_PARSE_REMAINING: usize = 1;
+const TYPED_PARSE_METADATA_USED: usize = 2;
+/// The words of one token row handed to the parser: kind, slot, start, length.
+pub(crate) const PARSE_TOKEN_WORDS: usize = 4;
+pub(crate) const PARSE_KIND_SLOT: u64 = 0;
+pub(crate) const PARSE_KIND_IDENT: u64 = 1;
+pub(crate) const PARSE_KIND_INT: u64 = 2;
+pub(crate) const PARSE_KIND_STR: u64 = 3;
+pub(crate) const PARSE_KIND_OPEN_PAREN: u64 = 4;
+pub(crate) const PARSE_KIND_CLOSE_PAREN: u64 = 5;
+pub(crate) const PARSE_KIND_OPEN_BRACE: u64 = 6;
+pub(crate) const PARSE_KIND_CLOSE_BRACE: u64 = 7;
+pub(crate) const PARSE_KIND_PUNCT: u64 = 8;
+pub(crate) const PARSE_KIND_OTHER: u64 = 9;
+pub(crate) const PARSE_OK: u64 = 0;
+pub(crate) const PARSE_CATEGORY: u64 = 1;
+pub(crate) const PARSE_DEPTH: u64 = 2;
+pub(crate) const PARSE_METADATA: u64 = 3;
+pub(crate) const PARSE_WORK: u64 = 4;
+pub(crate) const PARSE_ROW_REF: u64 = 1;
+pub(crate) const PARSE_ROW_LIT: u64 = 2;
+pub(crate) const PARSE_ROW_SLOT: u64 = 3;
+pub(crate) const PARSE_ROW_TUPLE: u64 = 4;
+pub(crate) const PARSE_ROW_CALL: u64 = 5;
+pub(crate) const PARSE_ROW_BLOCK: u64 = 6;
+pub(crate) const PARSE_ROW_LET: u64 = 7;
+pub(crate) const PARSE_ROW_EXPR: u64 = 8;
+// The payload of each row, after its tag: the offset of every word and the
+// number of words (a `Ref` is its token count, then that many tokens).
+pub(crate) const PARSE_REF_COUNT: usize = 0;
+pub(crate) const PARSE_REF_TOKENS: usize = 1;
+pub(crate) const PARSE_ATOM_TOKEN: usize = 0;
+pub(crate) const PARSE_ATOM_WORDS: usize = 1;
+pub(crate) const PARSE_LIST_OPEN: usize = 0;
+pub(crate) const PARSE_LIST_CLOSE: usize = 1;
+pub(crate) const PARSE_LIST_COUNT: usize = 2;
+pub(crate) const PARSE_LIST_WORDS: usize = 3;
+pub(crate) const PARSE_BLOCK_OPEN: usize = 0;
+pub(crate) const PARSE_BLOCK_CLOSE: usize = 1;
+pub(crate) const PARSE_BLOCK_COUNT: usize = 2;
+pub(crate) const PARSE_BLOCK_TAIL: usize = 3;
+pub(crate) const PARSE_BLOCK_WORDS: usize = 4;
+
+/// What the Vesper parser answered for one typed Expr token stream.
+pub(crate) struct TypedParsed {
+    /// One of the `PARSE_*` outcomes.
+    pub(crate) status: u64,
+    /// The work left, whatever the outcome.
+    pub(crate) remaining: usize,
+    /// The metadata bytes charged, whatever the outcome.
+    pub(crate) metadata_used: usize,
+    /// The tree in post-order, empty unless the outcome is `PARSE_OK`.
+    pub(crate) rows: Vec<u64>,
+}
+
+/// The parser of `typed_quote::parse`: `tokens` is one row of
+/// `PARSE_TOKEN_WORDS` words per token, `text` their spellings.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn typed_parse(
+    tokens: &[u64],
+    text: &[u8],
+    max_depth: usize,
+    remaining: usize,
+    metadata_used: usize,
+    max_metadata: usize,
+    element_bytes: usize,
+    node_bytes: usize,
+) -> TypedParsed {
+    let raw = binding::fg_typed_parse(
+        tokens,
+        text,
+        max_depth as u64,
+        remaining as u64,
+        metadata_used as u64,
+        max_metadata as u64,
+        element_bytes as u64,
+        node_bytes as u64,
+    );
+    TypedParsed {
+        status: raw[TYPED_PARSE_STATUS],
+        remaining: u(raw[TYPED_PARSE_REMAINING]),
+        metadata_used: u(raw[TYPED_PARSE_METADATA_USED]),
+        rows: raw[TYPED_PARSE_HEAD..].to_vec(),
+    }
+}
+
 /// Whether the string-literal token `text` decodes.
 pub(crate) fn typed_string_ok(text: &str) -> bool {
     binding::fg_typed_string_ok(text.as_bytes())
