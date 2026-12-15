@@ -1,0 +1,622 @@
+// The compiler half of `vesper-bench`: `vesper tool-facts bench` compiles a
+// source into a kernel library and answers with its evaluator steps and
+// listings; the library is loaded through @vesper/bench-kernel
+// (crates/vesper-tools/src/bench.rs `SourceCase`/`Compiled`, native_kernel.rs).
+//
+// The answer is read with @vesper/tool-answer, not @vesper/tool-facts: that
+// package's tree comes with @vesper/serde, whose variant names clash with
+// @vesper/bench's.
+use @vesper/bench-kernel::{
+    KernelError, ReturnKind, Scalar, Width, WordKind, invoke, load_linked, unload
+};
+use @vesper/tool-answer::{
+    Span, as_string, as_u64, element_count, first_element, is_object, is_string, member,
+    next_element
+};
+use @vesper/tool-compiler::run_facts_about;
+use @vesper/tool-kit::{Arguments, push_decimal, same};
+use @vesper-std/fs::{IoError, remove_file};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+
+// The compiler service bench asks for (`KIND` in src/tool_facts_bench.rs).
+const BENCH_FACTS: Str = "bench";
+const ENTRY_OPTION: Str = "--entry";
+const STEPS_OPTION: Str = "--steps";
+const ASM_OPTION: Str = "--asm";
+// The limit on a bench source.
+const MAX_SOURCE_BYTES: u64 = 262144;
+const TOO_LARGE: Str = "bench source exceeds 256 KiB";
+
+// The schema of an answer and its failure field (`FACTS_SCHEMA` and
+// `ERROR_FIELD` of crates/vesper-tools/src/compiler.rs).
+const FACTS_SCHEMA: Str = "vesper.tool-facts/1";
+const SCHEMA_FIELD: Str = "schema";
+const ERROR_FIELD: Str = "error";
+const FACTS_PREFIX: Str = "tool-facts bench";
+const INVALID_ANSWER: Str = ": invalid answer: expected value at line 1 column 1";
+const OTHER_SCHEMA: Str = ": the compiler answered another schema; use a matching vesper";
+const IMAGE_ELSEWHERE: Str = ": the compiler's kernel library is not beside its answer; use a matching vesper";
+// The suffix the compiler gives the kernel library's path after the answer's
+// (packages/vesper-cli/src/tool_facts_bench.ves `IMAGE_SUFFIX`).
+const IMAGE_SUFFIX: Str = ".kernel.so";
+
+// The members of the answer.
+const BATCH_FIELD: Str = "batch";
+const ENTRIES_FIELD: Str = "entries";
+const NAME_FIELD: Str = "name";
+const RESULT_FIELD: Str = "result";
+const IMAGE_FIELD: Str = "image";
+const PATH_FIELD: Str = "path";
+const SYMBOL_FIELD: Str = "symbol";
+const STEPS_FIELD: Str = "steps";
+const OK_FIELD: Str = "ok";
+const VALUE_FIELD: Str = "value";
+const SIGNED_FIELD: Str = "signed";
+const UNSIGNED_FIELD: Str = "unsigned";
+const STATS_FIELD: Str = "stats";
+// The batch statistics the report carries (`kernel_stats`).
+const STATS_MODULES: Str = "modules";
+const STATS_COMPILATIONS: Str = "compilations";
+const STATS_DEFINED: Str = "defined_functions";
+const STATS_ENTRIES: Str = "entries";
+const STATS_MAX_WORK: Str = "max_entry_work";
+// The result spellings of an entry.
+const RESULT_F64: Str = "f64";
+const RESULT_F32: Str = "f32";
+const RESULT_BOOL: Str = "bool";
+const RESULT_UNIT: Str = "unit";
+// The bit widths an integer result may have.
+const BITS_8: u64 = 8;
+const BITS_16: u64 = 16;
+const BITS_32: u64 = 32;
+const BITS_64: u64 = 64;
+
+const NO_STEPS: Str = "the compiler reported no evaluator steps";
+const NO_VALUE: Str = "the compiler reported no evaluator result";
+const NO_ANSWER: Str = "the compiler did not answer; use a matching vesper";
+const MALFORMED_OPEN: Str = "the compiler's native batch is malformed (";
+const MALFORMED_CLOSE: Str = "); use a matching vesper";
+const UNKNOWN_ENTRY: Str = "unknown native batch entry";
+const NOT_LOADED: Str = ": the compiler's kernel library did not load";
+const RUN_LIMIT: Str = "native batch run limit";
+const NONCANONICAL_SIGNED: Str = "noncanonical native signed result";
+const NONCANONICAL_UNSIGNED: Str = "noncanonical native unsigned result";
+const NONCANONICAL_BOOL: Str = "noncanonical native bool result";
+const NONCANONICAL_UNIT: Str = "noncanonical native Unit result";
+const UNIT_TEXT: Str = "()";
+const TRUE_TEXT: Str = "true";
+const FALSE_TEXT: Str = "false";
+const MINUS: u8 = 45;
+const SPACE: u8 = 32;
+// A float result is displayed by Rust's shortest round-trip printing, which
+// the Vesper port has only inside @vesper/serde (whose enum variants clash
+// with @vesper/bench's); until it is split out a float kernel is not
+// cross-checked.
+const FLOAT_RESULT: Str = "the Vesper port of bench does not display float results yet (#7828)";
+
+// A compiled arm: the compiler's answer (one JSON document), the entry it
+// names and the source's BLAKE3 digest. The kernel library is not loaded yet.
+pub struct Compiled {
+    pub answer: ChunkSeq[u8],
+    pub entry: ChunkSeq[u8],
+    pub source_id: ChunkSeq[u8]
+}
+
+fn put(inout o: ChunkSeq[u8], in text: Str) {
+    o.extend(in text.as_bytes());
+}
+
+fn malformed(in what: Str, inout message: ChunkSeq[u8]) {
+    message.clear();
+    put(inout message, in MALFORMED_OPEN);
+    put(inout message, in what);
+    put(inout message, in MALFORMED_CLOSE);
+}
+
+fn option_text(in name: Str, in text: Slice[u8], inout options: Arguments) {
+    options.bytes.extend(in name.as_bytes());
+    options.ends.push(options.bytes.len());
+    options.bytes.extend(in text);
+    options.ends.push(options.bytes.len());
+}
+
+fn facts_failure(in why: Str, inout message: ChunkSeq[u8]) {
+    message.clear();
+    put(inout message, in FACTS_PREFIX);
+    put(inout message, in why);
+}
+
+// ------------------------------------------------------------- the answer
+
+// The value of member `key` inside the value `s` of `t`, as a span of `t`.
+fn inside(in t: Slice[u8], s: Span, in key: Str) -> Option[Span] {
+    match member(in t[s.start..s.end], in key) {
+        Option::Some(r) => {
+            Option::Some(Span {
+                start: wrapping_add(s.start, r.start),
+                end: wrapping_add(s.start, r.end)
+            })
+        },
+        Option::None => Option::None,
+    }
+}
+
+// The same through two members.
+fn inside2(in t: Slice[u8], s: Span, in first: Str, in second: Str) -> Option[Span] {
+    match inside(in t, s, in first) {
+        Option::Some(mid) => inside(in t, mid, in second),
+        Option::None => Option::None,
+    }
+}
+
+fn top(in t: Slice[u8], in key: Str) -> Option[Span] {
+    member(in t, in key)
+}
+
+// The answer as `facts` accepts it: one JSON object of this schema without
+// an error, whose kernel library, if any, sits beside the answer file.
+fn accepted(in answer: Slice[u8], in path: Slice[u8], inout message: ChunkSeq[u8]) -> bool {
+    if !is_object(in answer) {
+        facts_failure(in INVALID_ANSWER, inout message);
+        return false;
+    }
+    let schema_ok = match top(in answer, in SCHEMA_FIELD) {
+        Option::Some(s) => is_string(in answer, s, in FACTS_SCHEMA),
+        Option::None => false,
+    };
+    if !schema_ok {
+        facts_failure(in OTHER_SCHEMA, inout message);
+        return false;
+    }
+    match top(in answer, in ERROR_FIELD) {
+        Option::Some(e) => {
+            message.clear();
+            match as_string(in answer, e) {
+                Option::Some(text) => message.extend(in text.as_slice()),
+                Option::None => (),
+            }
+            return false;
+        },
+        Option::None => (),
+    }
+    match top(in answer, in IMAGE_FIELD) {
+        Option::Some(image) => {
+            let mut expected: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            expected.extend(in path);
+            put(inout expected, in IMAGE_SUFFIX);
+            let beside = match inside(in answer, image, in PATH_FIELD) {
+                Option::Some(p) => match as_string(in answer, p) {
+                    Option::Some(text) => same(in text.as_slice(), in expected.as_slice()),
+                    Option::None => false,
+                },
+                Option::None => false,
+            };
+            if !beside {
+                facts_failure(in IMAGE_ELSEWHERE, inout message);
+                return false;
+            }
+        },
+        Option::None => (),
+    }
+    true
+}
+
+// Ask the compiler for the kernel of `source` and, when asked, its evaluator
+// steps (`steps` repetitions) and listings. An error comes back as `None`
+// with the Rust tool's message. `number` tells this compilation's temporary
+// files from another's.
+pub fn compile(
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    steps: Option[u64],
+    asm: bool,
+    number: u64,
+    inout message: ChunkSeq[u8]
+) -> Option[Compiled] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    if source.len() > MAX_SOURCE_BYTES {
+        message.clear();
+        put(inout message, in TOO_LARGE);
+        return Option::None;
+    }
+    let mut options = Arguments { bytes: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() };
+    option_text(in ENTRY_OPTION, in entry, inout options);
+    match steps {
+        Option::Some(count) => {
+            let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            push_decimal(inout digits, count);
+            option_text(in STEPS_OPTION, in digits.as_slice(), inout options);
+        },
+        Option::None => (),
+    }
+    if asm {
+        options.bytes.extend(in ASM_OPTION.as_bytes());
+        options.ends.push(options.bytes.len());
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !run_facts_about(
+        in BENCH_FACTS,
+        in source,
+        in options,
+        number,
+        inout bytes,
+        inout path,
+        inout message
+    ) {
+        return Option::None;
+    }
+    if !accepted(in bytes.as_slice(), in path.as_slice(), inout message) {
+        return Option::None;
+    }
+    let mut hex = String::new();
+    digest_hex(blake3(in source), inout hex);
+    let mut source_id: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    source_id.extend(in hex.as_str().as_bytes());
+    let mut named: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    named.extend(in entry);
+    Option::Some(Compiled { answer: bytes, entry: named, source_id })
+}
+
+// The compiler's evaluator steps for one call and its result as the
+// evaluator displays it (`deterministic_arm`): a nested answer's `ok`, or
+// its `error` text in `message`.
+pub fn evaluator_steps(
+    in c: Compiled,
+    inout value: ChunkSeq[u8],
+    inout message: ChunkSeq[u8]
+) -> Option[u64] {
+    let t = c.answer.as_slice();
+    let nested = match top(in t, in STEPS_FIELD) {
+        Option::Some(s) => s,
+        Option::None => {
+            message.clear();
+            put(inout message, in NO_ANSWER);
+            return Option::None;
+        },
+    };
+    match inside(in t, nested, in ERROR_FIELD) {
+        Option::Some(e) => {
+            message.clear();
+            match as_string(in t, e) {
+                Option::Some(text) => message.extend(in text.as_slice()),
+                Option::None => (),
+            }
+            return Option::None;
+        },
+        Option::None => (),
+    }
+    let ok = match inside(in t, nested, in OK_FIELD) {
+        Option::Some(s) => s,
+        Option::None => {
+            message.clear();
+            put(inout message, in NO_ANSWER);
+            return Option::None;
+        },
+    };
+    let steps = match inside(in t, ok, in STEPS_FIELD) {
+        Option::Some(s) => match as_u64(in t, s) {
+            Option::Some(n) => n,
+            Option::None => {
+                message.clear();
+                put(inout message, in NO_STEPS);
+                return Option::None;
+            },
+        },
+        Option::None => {
+            message.clear();
+            put(inout message, in NO_STEPS);
+            return Option::None;
+        },
+    };
+    let text = match inside(in t, ok, in VALUE_FIELD) {
+        Option::Some(s) => as_string(in t, s),
+        Option::None => Option::None,
+    };
+    match text {
+        Option::Some(v) => value.extend(in v.as_slice()),
+        Option::None => {
+            message.clear();
+            put(inout message, in NO_VALUE);
+            return Option::None;
+        },
+    }
+    Option::Some(steps)
+}
+
+// ----------------------------------------------------------- the kernel
+
+fn width_of(bits: u64) -> Option[Width] {
+    if bits == BITS_8 {
+        return Option::Some(Width::Bits8);
+    }
+    if bits == BITS_16 {
+        return Option::Some(Width::Bits16);
+    }
+    if bits == BITS_32 {
+        return Option::Some(Width::Bits32);
+    }
+    if bits == BITS_64 {
+        return Option::Some(Width::Bits64);
+    }
+    Option::None
+}
+
+fn integer_kind(in t: Slice[u8], s: Span, signed: bool) -> Option[ReturnKind] {
+    match as_u64(in t, s) {
+        Option::Some(bits) => match width_of(bits) {
+            Option::Some(w) => {
+                if signed {
+                    Option::Some(ReturnKind::Word(WordKind::Signed(w)))
+                } else {
+                    Option::Some(ReturnKind::Word(WordKind::Unsigned(w)))
+                }
+            },
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+// The return kind a batch's `result` value names (`result_kind`).
+fn result_kind(in t: Slice[u8], result: Span) -> Option[ReturnKind] {
+    if byte_is_object(in t, result) {
+        if let Option::Some(s) = inside(in t, result, in SIGNED_FIELD) {
+            return integer_kind(in t, s, true);
+        }
+        if let Option::Some(s) = inside(in t, result, in UNSIGNED_FIELD) {
+            return integer_kind(in t, s, false);
+        }
+        return Option::None;
+    }
+    if is_string(in t, result, in RESULT_F64) {
+        return Option::Some(ReturnKind::Double);
+    }
+    if is_string(in t, result, in RESULT_F32) {
+        return Option::Some(ReturnKind::Single);
+    }
+    if is_string(in t, result, in RESULT_BOOL) {
+        return Option::Some(ReturnKind::Word(WordKind::Boolean));
+    }
+    if is_string(in t, result, in RESULT_UNIT) {
+        return Option::Some(ReturnKind::Word(WordKind::Nothing));
+    }
+    Option::None
+}
+
+fn byte_is_object(in t: Slice[u8], s: Span) -> bool {
+    is_object(in t[s.start..s.end])
+}
+
+fn stat(in t: Slice[u8], stats: Span, name: Str, inout message: ChunkSeq[u8]) -> bool {
+    if let Option::Some(s) = inside(in t, stats, in name) {
+        if let Option::Some(_) = as_u64(in t, s) {
+            return true;
+        }
+    }
+    malformed(in name, inout message);
+    false
+}
+
+// The kernel library's path and symbol and the entry's return kind, checked
+// as `NativeKernel::load_image` checks them before it opens anything.
+pub struct Image {
+    pub path: ChunkSeq[u8],
+    pub symbol: ChunkSeq[u8],
+    pub kind: ReturnKind
+}
+
+fn image_text(in c: Compiled, in key: Str) -> Option[ChunkSeq[u8]] {
+    let t = c.answer.as_slice();
+    match inside2(in t, whole(in t), in IMAGE_FIELD, in key) {
+        Option::Some(s) => as_string(in t, s),
+        Option::None => Option::None,
+    }
+}
+
+fn whole(in t: Slice[u8]) -> Span {
+    Span { start: 0, end: t.len() }
+}
+
+pub fn image_of(in c: Compiled, inout message: ChunkSeq[u8]) -> Option[Image] {
+    let t = c.answer.as_slice();
+    let path = match image_text(in c, in PATH_FIELD) {
+        Option::Some(p) => p,
+        Option::None => {
+            malformed(in IMAGE_FIELD, inout message);
+            return Option::None;
+        },
+    };
+    let symbol = match image_text(in c, in SYMBOL_FIELD) {
+        Option::Some(s) => s,
+        Option::None => {
+            malformed(in IMAGE_FIELD, inout message);
+            return Option::None;
+        },
+    };
+    let batch = match top(in t, in BATCH_FIELD) {
+        Option::Some(b) => b,
+        Option::None => {
+            malformed(in ENTRIES_FIELD, inout message);
+            return Option::None;
+        },
+    };
+    let entries = match inside(in t, batch, in ENTRIES_FIELD) {
+        Option::Some(e) => e,
+        Option::None => {
+            malformed(in ENTRIES_FIELD, inout message);
+            return Option::None;
+        },
+    };
+    let mut found: Option[ReturnKind] = Option::None;
+    let mut seen = false;
+    let mut at = first_element(in t, entries);
+    loop {
+        let element = match at {
+            Option::Some(e) => e,
+            Option::None => break,
+        };
+        if seen {
+            break;
+        }
+        if let Option::Some(name) = inside(in t, element, in NAME_FIELD) {
+            if let Option::Some(text) = as_string(in t, name) {
+                if same(in text.as_slice(), in c.entry.as_slice()) {
+                    seen = true;
+                    match inside(in t, element, in RESULT_FIELD) {
+                        Option::Some(r) => found = result_kind(in t, r),
+                        Option::None => (),
+                    }
+                    match found {
+                        Option::Some(_) => (),
+                        Option::None => {
+                            malformed(in RESULT_FIELD, inout message);
+                            return Option::None;
+                        },
+                    }
+                }
+            }
+        }
+        at = next_element(in t, element, entries.end);
+    }
+    let kind = match found {
+        Option::Some(k) => k,
+        Option::None => {
+            message.clear();
+            put(inout message, in UNKNOWN_ENTRY);
+            return Option::None;
+        },
+    };
+    let stats = match inside(in t, batch, in STATS_FIELD) {
+        Option::Some(s) => s,
+        Option::None => {
+            malformed(in STATS_MODULES, inout message);
+            return Option::None;
+        },
+    };
+    if !stat(in t, stats, STATS_MODULES, inout message)
+        || !stat(in t, stats, STATS_COMPILATIONS, inout message)
+        || !stat(in t, stats, STATS_DEFINED, inout message)
+        || !stat(in t, stats, STATS_ENTRIES, inout message)
+        || !stat(in t, stats, STATS_MAX_WORK, inout message)
+    {
+        return Option::None;
+    }
+    Option::Some(Image { path, symbol, kind })
+}
+
+// Remove the kernel library the compiler left beside its answer: it is for
+// this tool alone (`ImageFile`).
+pub fn discard_image(in c: Compiled) eff [Ffi[StdFs]] {
+    match image_text(in c, in PATH_FIELD) {
+        Option::Some(path) => remove_best_effort(in path.as_slice()),
+        Option::None => (),
+    }
+}
+
+fn remove_best_effort(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    match String::from_utf8(in path) {
+        Option::Some(text) => {
+            handle Fail[IoError] in {
+                remove_file(in text.as_str())
+            } with {
+                return v => v,
+                raise(_, _) => (),
+            }
+        },
+        Option::None => (),
+    }
+}
+
+// A scalar as the evaluator displays the same value (`Scalar`'s Display).
+fn display(in value: Scalar, inout o: ChunkSeq[u8]) {
+    match value {
+        Scalar::Int(n) => {
+            if n < 0 {
+                o.push(MINUS);
+                push_decimal(inout o, wrapping_sub(0, wrapping_u64(n)));
+            } else {
+                push_decimal(inout o, wrapping_u64(n));
+            }
+        },
+        Scalar::UInt(n) => push_decimal(inout o, n),
+        Scalar::Float(_) => (),
+        Scalar::Float32(_) => (),
+        Scalar::Flag(b) => {
+            if b {
+                put(inout o, in TRUE_TEXT);
+            } else {
+                put(inout o, in FALSE_TEXT);
+            }
+        },
+        Scalar::Empty => put(inout o, in UNIT_TEXT),
+    }
+}
+
+fn kernel_failure(error: KernelError, inout message: ChunkSeq[u8]) {
+    message.clear();
+    match error {
+        KernelError::ImageUnavailable => put(inout message, in NOT_LOADED),
+        KernelError::UnknownEntry => put(inout message, in UNKNOWN_ENTRY),
+        KernelError::CloseFailed => put(inout message, in NOT_LOADED),
+        KernelError::RunLimit => put(inout message, in RUN_LIMIT),
+        KernelError::NoncanonicalSigned => put(inout message, in NONCANONICAL_SIGNED),
+        KernelError::NoncanonicalUnsigned => put(inout message, in NONCANONICAL_UNSIGNED),
+        KernelError::NoncanonicalBoolean => put(inout message, in NONCANONICAL_BOOL),
+        KernelError::NoncanonicalUnit => put(inout message, in NONCANONICAL_UNIT),
+    }
+}
+
+// Load the kernel, call the entry once and unload it: the result as the
+// evaluator displays it, or the Rust tool's error text.
+pub fn native_result(
+    in c: Compiled,
+    inout value: ChunkSeq[u8],
+    inout message: ChunkSeq[u8]
+) -> bool eff [Ffi[BenchImage]] {
+    let image = match image_of(in c, inout message) {
+        Option::Some(i) => i,
+        Option::None => return false,
+    };
+    let mut kernel = match load_linked(
+        in image.path.as_slice(),
+        in image.symbol.as_slice(),
+        image.kind
+    ) {
+        Result::Ok(k) => k,
+        Result::Err(e) => {
+            kernel_failure(e, inout message);
+            if e == KernelError::ImageUnavailable {
+                let mut full: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                full.extend(in image.path.as_slice());
+                full.extend(in message.as_slice());
+                message.clear();
+                message.extend(in full.as_slice());
+            }
+            return false;
+        },
+    };
+    let called = invoke(inout kernel);
+    let _closed = unload(sink kernel);
+    match called {
+        Result::Ok(scalar) => match scalar {
+            Scalar::Float(_) => {
+                message.clear();
+                put(inout message, in FLOAT_RESULT);
+                false
+            },
+            Scalar::Float32(_) => {
+                message.clear();
+                put(inout message, in FLOAT_RESULT);
+                false
+            },
+            _ => {
+                display(in scalar, inout value);
+                true
+            },
+        },
+        Result::Err(e) => {
+            kernel_failure(e, inout message);
+            false
+        },
+    }
+}

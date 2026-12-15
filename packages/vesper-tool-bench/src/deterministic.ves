@@ -1,0 +1,103 @@
+// `--deterministic`: the evaluator's step counts of both arms, each
+// cross-checked against one native call (crates/vesper-tools/src/bench.rs
+// `deterministic_outcome`). The arithmetic and the report are the kit's
+// (`finish_steps`, `render_steps`); this module takes the readings from the
+// compiler's answers and the kernel libraries.
+use @vesper/bench::PortError;
+use @vesper/bench-compile::{Compiled, evaluator_steps, native_result};
+use @vesper/tool-bench-kit::deterministic::mismatch;
+use @vesper/tool-kit::EXIT_FAILED;
+use @vesper/tool-kit::same;
+use @vesper/tool-bench-kit::options::Options;
+use @vesper/tool-bench-kit::step_report::{NO_PAIR, SourceLabel, step_pair};
+
+// The error of `paired_sample_new` (no positive step count to compare).
+const NON_POSITIVE_EVIDENCE: Str = "NonPositiveEvidence";
+
+fn text(in value: Slice[u8]) -> ChunkSeq[u8] {
+    let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    copy.extend(in value);
+    copy
+}
+
+fn label(in path: Slice[u8], in entry: Slice[u8], in c: Compiled) -> SourceLabel {
+    SourceLabel {
+        path: text(in path),
+        entry: text(in entry),
+        source_blake3: text(in c.source_id.as_slice())
+    }
+}
+
+// One arm's reading: the evaluator's steps and result, then the native call,
+// which must agree (`deterministic_arm`). False, with the error, otherwise.
+fn verified(
+    in c: Compiled,
+    inout steps: u64,
+    inout value: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[BenchImage]] {
+    match evaluator_steps(in c, inout value, inout error) {
+        Option::Some(count) => steps = count,
+        Option::None => return false,
+    }
+    let mut native: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !native_result(in c, inout native, inout error) {
+        return false;
+    }
+    if !same(in native.as_slice(), in value.as_slice()) {
+        let message = mismatch(in native.as_slice(), in value.as_slice());
+        error.extend(in message.as_slice());
+        return false;
+    }
+    true
+}
+
+// The report of `--deterministic`, rendered as JSON or text into `stdout`,
+// and `error` with its exit status; a failure before the report is
+// `EXIT_FAILED` with the error the Rust tool returns in `error`.
+pub fn deterministic(
+    in o: Options,
+    in baseline: Compiled,
+    in candidate: Compiled,
+    json: bool,
+    inout stdout: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 eff [Ffi[BenchImage]] {
+    let base_label = label(in o.baseline.as_slice(), in o.baseline_entry.as_slice(), in baseline);
+    let cand_label = label(in o.path.as_slice(), in o.entry.as_slice(), in candidate);
+    let mut base_steps: u64 = 0;
+    let mut base_value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut failure: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !verified(in baseline, inout base_steps, inout base_value, inout failure) {
+        error.extend(in failure.as_slice());
+        return EXIT_FAILED;
+    }
+    let mut cand_steps: u64 = 0;
+    let mut cand_value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !verified(in candidate, inout cand_steps, inout cand_value, inout failure) {
+        error.extend(in failure.as_slice());
+        return EXIT_FAILED;
+    }
+    let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut gate: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let code = step_pair(
+        in o,
+        base_steps,
+        in base_value.as_slice(),
+        cand_steps,
+        in cand_value.as_slice(),
+        in base_label,
+        in cand_label,
+        json,
+        inout report,
+        inout gate
+    );
+    if code == NO_PAIR {
+        let message = text(in NON_POSITIVE_EVIDENCE.as_bytes());
+        error.extend(in message.as_slice());
+        return EXIT_FAILED;
+    }
+    stdout.extend(in report.as_slice());
+    error.extend(in gate.as_slice());
+    code
+}

@@ -1,7 +1,10 @@
 // `vesper-bench` from the command line to the exit status
 // (crates/vesper-tools/src/bench.rs `run`, `execute` and `read_source`):
 // every line printed and every error text is what the Rust tool prints.
+use self::deterministic::deterministic;
+use @vesper/bench-compile::{Compiled, compile, discard_image, image_of};
 use @vesper/tool-bench-kit::options::{BENCH_HELP, Options, Parse, options_new, parse};
+use @vesper/tool-bench-kit::step_repetitions;
 use @vesper/tool-kit::{
     Arguments, EXIT_FAILED, EXIT_OK, argument, argument_count, arguments, json_string, print,
     report_error, same, utf8_error
@@ -21,6 +24,10 @@ const BASELINE_LABEL: Str = "baseline ";
 const CANDIDATE_LABEL: Str = "candidate ";
 const SEPARATOR: Str = ": ";
 const UNMEASURED: Str = "the Vesper port of bench does not measure yet (#7828)";
+const SOURCE_CHANGED: Str = "source changed while preparing the same-file comparison";
+// The numbers of the two compilations' temporary files.
+const BASELINE_NUMBER: u64 = 0;
+const CANDIDATE_NUMBER: u64 = 1;
 
 fn put(inout o: ChunkSeq[u8], in text: Str) {
     o.extend(in text.as_bytes());
@@ -115,8 +122,48 @@ fn label_arm(in arm: Str, in path: Slice[u8], inout error: ChunkSeq[u8]) {
     error = labelled;
 }
 
+// The compiler's answer for one arm, its kernel library checked and named as
+// the Rust tool names a failure of that arm.
+fn compile_arm(
+    in label: Str,
+    in path: Slice[u8],
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    o: Options,
+    number: u64,
+    inout error: ChunkSeq[u8]
+) -> Option[Compiled] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let steps = if o.deterministic {
+        Option::Some(step_repetitions(o.epochs))
+    } else {
+        Option::None
+    };
+    let asked = o.asm || o.expect_vectorized;
+    match compile(in source, in entry, steps, asked, number, inout error) {
+        Option::Some(compiled) => {
+            match image_of(in compiled, inout error) {
+                Option::Some(_) => Option::Some(compiled),
+                Option::None => {
+                    discard_image(in compiled);
+                    label_arm(in label, in path, inout error);
+                    Option::None
+                },
+            }
+        },
+        Option::None => {
+            label_arm(in label, in path, inout error);
+            Option::None
+        },
+    }
+}
+
 // What `run` does after the options are good.
-fn execute(in o: Options, inout error: ChunkSeq[u8]) -> u64 eff [Ffi[StdFs]] {
+fn execute(
+    in o: Options,
+    json: bool,
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[BenchImage]] {
     let mut baseline: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !read_source(in o.baseline.as_slice(), inout baseline, inout error) {
         label_arm(in BASELINE_LABEL, in o.baseline.as_slice(), inout error);
@@ -127,8 +174,49 @@ fn execute(in o: Options, inout error: ChunkSeq[u8]) -> u64 eff [Ffi[StdFs]] {
         label_arm(in CANDIDATE_LABEL, in o.path.as_slice(), inout error);
         return EXIT_FAILED;
     }
-    put(inout error, in UNMEASURED);
-    EXIT_FAILED
+    if !o.deterministic || o.asm || o.expect_vectorized || o.has_compare || o.has_layouts {
+        put(inout error, in UNMEASURED);
+        return EXIT_FAILED;
+    }
+    let base = match compile_arm(
+        in BASELINE_LABEL,
+        in o.baseline.as_slice(),
+        in baseline.as_slice(),
+        in o.baseline_entry.as_slice(),
+        o,
+        BASELINE_NUMBER,
+        inout error
+    ) {
+        Option::Some(c) => c,
+        Option::None => return EXIT_FAILED,
+    };
+    let cand = match compile_arm(
+        in CANDIDATE_LABEL,
+        in o.path.as_slice(),
+        in candidate.as_slice(),
+        in o.entry.as_slice(),
+        o,
+        CANDIDATE_NUMBER,
+        inout error
+    ) {
+        Option::Some(c) => c,
+        Option::None => {
+            discard_image(in base);
+            return EXIT_FAILED;
+        },
+    };
+    if same(in o.path.as_slice(), in o.baseline.as_slice())
+        && !same(in base.source_id.as_slice(), in cand.source_id.as_slice())
+    {
+        discard_image(in base);
+        discard_image(in cand);
+        put(inout error, in SOURCE_CHANGED);
+        return EXIT_FAILED;
+    }
+    let status = deterministic(in o, in base, in cand, json, inout r#out, inout error);
+    discard_image(in base);
+    discard_image(in cand);
+    status
 }
 
 // Run the tool: what it printed and the error text, with the status.
@@ -136,7 +224,7 @@ pub fn run(
     in args: Arguments,
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8]
-) -> u64 eff [Ffi[StdFs]] {
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[BenchImage]] {
     let mut o = options_new();
     let parsed = parse(in args, inout o, inout error);
     if parsed == Parse::Help {
@@ -146,18 +234,20 @@ pub fn run(
     if parsed == Parse::Failed {
         return EXIT_FAILED;
     }
-    execute(in o, inout error)
+    execute(in o, wants_json(in args), inout r#out, inout error)
 }
 
 // What `main` does: run, print what the tool printed and, as the Rust tool
 // does under `--json`, a report of the failure, then the error as
 // `vesper: <error>`.
-pub fn tool_main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+pub fn tool_main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[BenchImage]] {
     let args = arguments();
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let status = run(in args, inout r#out, inout error);
-    if status == EXIT_FAILED && wants_json(in args) {
+    // A gate failure comes with its report; a failure before the report is
+    // the JSON error document.
+    if status == EXIT_FAILED && r#out.len() == 0 && wants_json(in args) {
         put(inout r#out, in JSON_ERROR_PREFIX);
         json_string(inout r#out, in error.as_slice());
         put(inout r#out, in JSON_ERROR_SUFFIX);

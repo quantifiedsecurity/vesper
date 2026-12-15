@@ -1,10 +1,12 @@
 // The deterministic outcome of crates/vesper-tools/src/bench.rs. The
 // caller resolves baseline paths (including git:REV) and source hashes
 // before measurement. Only the gate decision controls the exit status.
-use @vesper/bench::{BpBounds, W};
+use @vesper/bench::{BpBounds, PortError, W};
 use @vesper/bench::wide::{w_i64, w_is_neg, w_uabs, w_u64, w_udivrem};
 use @vesper/tool-kit::{EXIT_FAILED, EXIT_OK, json_string, push_decimal, same};
-use self::deterministic::{Reading, StepGate, StepReport};
+use self::deterministic::{Reading, StepGate, StepReport, finish_steps};
+use self::options::Options;
+use self::step_repetitions;
 
 const RADIX: u64 = 10;
 const ZERO: u8 = 48;
@@ -161,6 +163,52 @@ pub fn render_steps(
         EXIT_OK
     };
     StepOutput { stdout, error, status }
+}
+
+fn copy_bytes(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in data);
+    copy
+}
+
+// What `step_pair` answers when the pair has no positive step count to
+// compare (the one error of `paired_sample_new`).
+pub const NO_PAIR: u64 = 2;
+
+// The report of two cross-checked readings, rendered into `stdout` and
+// `error`, and its exit status; `NO_PAIR` when the pair cannot be compared.
+pub fn step_pair(
+    in o: Options,
+    baseline_steps: u64,
+    in baseline_value: Slice[u8],
+    candidate_steps: u64,
+    in candidate_value: Slice[u8],
+    in base: SourceLabel,
+    in cand: SourceLabel,
+    json: bool,
+    inout stdout: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 {
+    let threshold = if o.has_threshold {
+        Option::Some(o.threshold)
+    } else {
+        Option::None
+    };
+    handle Fail[PortError] in {
+        let report = finish_steps(
+            Reading { steps: baseline_steps, value: copy_bytes(in baseline_value) },
+            Reading { steps: candidate_steps, value: copy_bytes(in candidate_value) },
+            step_repetitions(o.epochs),
+            threshold
+        );
+        let rendered = render_steps(in report, in base, in cand, json);
+        stdout.extend(in rendered.stdout.as_slice());
+        error.extend(in rendered.error.as_slice());
+        rendered.status
+    } with {
+        return done => done,
+        raise(_, _) => NO_PAIR,
+    }
 }
 
 test {

@@ -7,8 +7,8 @@ use @vesper/tool-kit::{same};
 use self::{Arm, step_repetitions};
 
 pub struct Reading {
-    steps: u64,
-    value: ChunkSeq[u8]
+    pub steps: u64,
+    pub value: ChunkSeq[u8]
 }
 
 pub linear effect StepHost {
@@ -31,6 +31,16 @@ pub struct StepReport {
     gate: StepGate
 }
 
+// The error of a native result that differs from the evaluator's.
+pub fn mismatch(in native: Slice[u8], in answer: Slice[u8]) -> ChunkSeq[u8] {
+    let mut error = ChunkSeq::new[u8]();
+    error.extend(in "native result ".as_bytes());
+    error.extend(in native);
+    error.extend(in " differs from the evaluator's ".as_bytes());
+    error.extend(in answer);
+    error
+}
+
 fn verify(arm: Arm, repetitions: u64) -> Result[Reading, ChunkSeq[u8]] eff [StepHost] {
     let answer = match StepHost::evaluator_steps(arm, repetitions) {
         Result::Ok(steps) => steps,
@@ -40,15 +50,30 @@ fn verify(arm: Arm, repetitions: u64) -> Result[Reading, ChunkSeq[u8]] eff [Step
         Result::Ok(value) => value,
         Result::Err(error) => return Result::Err(error),
     };
-    if !same(in native.as_slice(), in answer.value.as_slice()) {
-        let mut error = ChunkSeq::new[u8]();
-        error.extend(in "native result ".as_bytes());
-        error.extend(in native.as_slice());
-        error.extend(in " differs from the evaluator's ".as_bytes());
-        error.extend(in answer.value.as_slice());
-        return Result::Err(error);
-    }
-    Result::Ok(answer)
+    check_native(answer, in native)
+}
+
+// The ratio and the gate of two cross-checked readings. Validate only after
+// both native cross-checks, as in deterministic_outcome.
+pub fn finish_steps(
+    baseline: Reading,
+    candidate: Reading,
+    repetitions: u64,
+    threshold_bp: Option[i64]
+) -> StepReport eff [Fail[PortError]] {
+    let pair = paired_sample_new(baseline.steps, candidate.steps, 1);
+    let bounds = regression_bp_bounds(pair);
+    let gate = match threshold_bp {
+        Option::None => StepGate::StepsMeasured,
+        Option::Some(threshold) => {
+            if w_slt(w_i64(threshold), bounds.ceil) {
+                StepGate::StepsRegression
+            } else {
+                StepGate::StepsPassed
+            }
+        },
+    };
+    StepReport { baseline, candidate, repetitions, bounds, threshold_bp, gate }
 }
 
 pub fn run_steps(
@@ -64,20 +89,7 @@ pub fn run_steps(
         Result::Ok(answer) => answer,
         Result::Err(error) => return Result::Err(error),
     };
-    // Validate only after both native cross-checks, as in deterministic_outcome.
-    let pair = paired_sample_new(baseline.steps, candidate.steps, 1);
-    let bounds = regression_bp_bounds(pair);
-    let gate = match threshold_bp {
-        Option::None => StepGate::StepsMeasured,
-        Option::Some(threshold) => {
-            if w_slt(w_i64(threshold), bounds.ceil) {
-                StepGate::StepsRegression
-            } else {
-                StepGate::StepsPassed
-            }
-        },
-    };
-    Result::Ok(StepReport { baseline, candidate, repetitions, bounds, threshold_bp, gate })
+    Result::Ok(finish_steps(baseline, candidate, repetitions, threshold_bp))
 }
 
 test {
