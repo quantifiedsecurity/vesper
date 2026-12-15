@@ -200,6 +200,27 @@ fn forged_frames_do_not_advance_the_replay_window() {
 }
 
 #[test]
+fn header_length_is_the_admission_boundary() {
+    let mut ch = channel::<ChaCha20Poly1305>(1 << 20);
+    let mut ap = BounceAperture::new(1, SLOT);
+    let good = ch.request(b"payload");
+    // One byte under the header is refused by length; a bare header is long
+    // enough to be handed to Vault, which refuses it on its tag.
+    assert_eq!(
+        run(&mut ch, &mut ap, &good[..FRAME_HEADER_LEN - 1]).0,
+        Err(VaultGateError::FrameTooShort {
+            len: FRAME_HEADER_LEN - 1
+        })
+    );
+    assert!(matches!(
+        run(&mut ch, &mut ap, &good[..FRAME_HEADER_LEN]).0,
+        Err(VaultGateError::UnauthenticatedPayload(_))
+    ));
+    run(&mut ch, &mut ap, &good).0.unwrap();
+    ch.retire();
+}
+
+#[test]
 fn transmit_record_limit_forces_rekey() {
     let mut ch = channel::<ChaCha20Poly1305>(2);
     let mut ap = BounceAperture::new(1, SLOT);

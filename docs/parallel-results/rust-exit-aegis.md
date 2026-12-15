@@ -298,6 +298,29 @@ The manuscript's §33.3 example still spells the egress constructor
 `CiphertextSlice::from_sealed`. That is the language-level API, and it is
 left for the owner's review.
 
+## Part 3b: the gate's admission decision
+
+`vesper/src/gate.ves` (`admit`) decides whether a request frame may reach
+the Vault opener: shorter than the 28-byte Vault header is refused first,
+and a sequence number not strictly above the last authenticated one is a
+replay. `VaultEnclaveGate::run` passes the frame length and the header's
+sequence number (read by Vault's own ported `FrameHeader::parse`) and acts
+on the verdict; the window still advances only after Vault authenticated
+the frame. Divergence checks `gate_len` (a bare header counted as too
+short) and `gate_replay` (the last sequence number admitted again) are
+caught by `header_length_is_the_admission_boundary` and
+`replayed_and_reordered_requests_are_rejected`; every other `vault_gate`,
+`toctou` and `zero_alloc` test passes unchanged, so the gate still
+allocates nothing after warm-up.
+
+What stays Rust, and why: the gate owns Vault `AeadOpener`/`AeadSealer`
+objects backed by `SecretSlot` (locked, non-dumpable pages, Vault lane 3),
+the bounce aperture is a shared-memory simulation with `Drop`-based grant
+accounting, and `linear.rs` is an atomic leak ledger. None of them can be
+expressed in Vesper source until Vault's secret slots, atomics in source
+(#1037) and callbacks (G5) exist there. Moving the rest of part 3b is
+blocked on those, not on this crate.
+
 ## What is left
 
 The crate's remaining Rust, by the part that will move it:
@@ -305,7 +328,7 @@ The crate's remaining Rust, by the part that will move it:
 | Rust | Lines | Part | Needs |
 | --- | --: | --- | --- |
 | `cca.rs`, `corim.rs` rest: public types, ECDSA `verify_sign1`, `ec_public_key_from_pem`, test encoders, adapters | 1,153 | part 4 | SHA-2 and ECDSA behind lane 17's shim |
-| `gate.rs`: the Vault-keyed gate | 251 | part 3b | Vault `SecretSlot`s in Vesper (lane 3), the aperture (#1037), callbacks (G5) |
+| `gate.rs`: the Vault-keyed gate (admission decision already in Vesper) | 251 | part 3b rest | Vault `SecretSlot`s in Vesper (lane 3), the aperture (#1037), callbacks (G5) |
 | `gpa.rs`, `host.rs`, `linear.rs` | 1,012 | part 3 | atomics in source (#1037) for the leak ledger |
 | `intel.rs`, `amd.rs`: collateral, TCB status, CRL floors | 1,655 | part 4 | JSON collateral in Vesper; X.509 and ECDSA behind lane 17's shim |
 | `chain.rs`, `roots.rs`: X.509 paths, PKIX PEM keys, pinned roots | 772 | part 4 | lane 17's shim (vetted crypto, never hand-rolled) |

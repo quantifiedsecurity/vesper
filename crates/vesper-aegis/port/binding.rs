@@ -154,6 +154,7 @@ unsafe extern "C" {
     fn vesper_aegis_digest(alg: i64, data: *mut u64, out: *mut u64) -> i64;
     fn vesper_aegis_digest_len(alg: i64) -> i64;
     fn vesper_aegis_ecdsa_check(alg: i64, pk: *mut u64, msg: *mut u64, sig: *mut u64) -> i64;
+    fn vesper_aegis_gate_admit(len: i64, has_last: i64, last: i64, seq: i64) -> i64;
     fn vesper_aegis_gpa_check_access(iv: *mut u64, count: i64, gpa: i64, len: i64) -> i64;
     fn vesper_aegis_gpa_covers(iv: *mut u64, count: i64, s: i64, e: i64) -> i64;
     fn vesper_aegis_gpa_first_gap(iv: *mut u64, count: i64, s: i64, e: i64) -> i64;
@@ -573,6 +574,15 @@ pub fn ecdsa_check(alg: u32, pk: &[u8], msg: &[u8], sig: &[u8]) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(pk, |view_pk| vesper_port_abi::with_slice(msg, |view_msg| vesper_port_abi::with_slice(sig, |view_sig| unsafe { vesper_aegis_ecdsa_check(alg as i64, view_pk, view_msg, view_sig) })));
+    raw as u64
+}
+
+/// Calls `gate_admit` of the Vesper library `aegis` (`vesper_aegis_gate_admit`).
+pub fn gate_admit(len: u64, has_last: u64, last: u64, seq: u64) -> u64 {
+    // SAFETY: `vesper_aegis_gate_admit` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_gate_admit(len as i64, has_last as i64, last as i64, seq as i64) };
     raw as u64
 }
 

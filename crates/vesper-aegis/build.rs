@@ -96,6 +96,18 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
         "if idx >= count || iv_start(in iv, idx) > s {",
         "if true {",
     ),
+    // gate: a frame holding only the header is refused as too short.
+    (
+        "gate_len",
+        "if len < FRAME_HEADER_LEN {",
+        "if len <= FRAME_HEADER_LEN {",
+    ),
+    // gate: a request replaying the last sequence number is admitted.
+    (
+        "gate_replay",
+        "if has_last != 0 && seq <= last {",
+        "if has_last != 0 && seq < last {",
+    ),
     // host: clock validator ignores max_step jumps.
     (
         "host",

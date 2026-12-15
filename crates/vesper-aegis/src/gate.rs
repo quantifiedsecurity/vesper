@@ -17,6 +17,11 @@ use crate::host::{
 
 pub const REPLY_LEN: usize = 64;
 
+/// Verdicts of `@vesper/aegis::gate::admit` (vesper/src/gate.ves `GATE_*`);
+/// any other value is a refusal as too short.
+const GATE_ADMIT: u64 = 0;
+const GATE_REPLAYED: u64 = 2;
+
 /// Result of one gate run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GateReply {
@@ -178,23 +183,28 @@ impl<A: vesper_vault::AeadAlgorithm> VaultEnclaveGate<A> {
         observe(snap.as_slice());
         let frame = snap.into_mut();
         let len = frame.len();
-        let Some(header) = vesper_vault::FrameHeader::parse(frame) else {
-            zeroize::Zeroize::zeroize(frame);
-            aperture.abort_and_scrub_bounce(bounce_slot);
-            return Err(VaultGateError::FrameTooShort { len });
+        // The sequence number is read from the unauthenticated header; a
+        // frame too short to hold one reads as 0 and is refused by length.
+        let header = vesper_vault::FrameHeader::parse(frame);
+        let (epoch, seq) = header.map_or((0, 0), |h| (h.key_epoch, h.nonce_seq));
+        let (has_last, last) = match self.last_rx_seq {
+            Some(last) => (1, last),
+            None => (0, 0),
         };
-        // 2. Replay check on the (authenticated below) sequence number, then
-        //    authenticate and decrypt inside private memory.
-        if let Some(last) = self.last_rx_seq
-            && header.nonce_seq <= last
-        {
-            zeroize::Zeroize::zeroize(frame);
-            aperture.abort_and_scrub_bounce(bounce_slot);
-            return Err(VaultGateError::ReplayedNonce {
-                epoch: header.key_epoch,
-                seq: header.nonce_seq,
-                last,
-            });
+        // 2. Admission (length, then replay) is decided by the Vesper gate
+        //    module, then authenticate and decrypt inside private memory.
+        match crate::port::vesper::gate_admit(len as u64, has_last, last, seq) {
+            GATE_ADMIT if header.is_some() => {}
+            GATE_REPLAYED => {
+                zeroize::Zeroize::zeroize(frame);
+                aperture.abort_and_scrub_bounce(bounce_slot);
+                return Err(VaultGateError::ReplayedNonce { epoch, seq, last });
+            }
+            _ => {
+                zeroize::Zeroize::zeroize(frame);
+                aperture.abort_and_scrub_bounce(bounce_slot);
+                return Err(VaultGateError::FrameTooShort { len });
+            }
         }
         let plain = match self
             .rx
@@ -207,7 +217,7 @@ impl<A: vesper_vault::AeadAlgorithm> VaultEnclaveGate<A> {
             }
         };
         // Only an authenticated sequence number advances the window.
-        self.last_rx_seq = Some(header.nonce_seq);
+        self.last_rx_seq = Some(seq);
         // 3. Evaluate and seal the reply under a fresh Vault ticket.
         let mut reply = [0u8; REPLY_LEN];
         evaluate(plain.bytes(), &mut reply);
