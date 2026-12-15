@@ -1,6 +1,6 @@
 // Window-system integration on Linux LP64. The reusable command and
 // compute objects belong to @vesper/gpu-compute.
-use @vesper/gpu-compute::{Dev};
+use @vesper/gpu-compute::{Dev, RTLD_NOW};
 use super::wayland::{Viewport, connect};
 
 pub const EDGE: u32 = 64;
@@ -9,6 +9,9 @@ pub const SUCCESS: i32 = 0;
 const SUBOPTIMAL: i32 = 1000001003;
 pub const TIMEOUT_NS: u64 = 30000000000;
 const XLIB_SURFACE: u32 = 1000004000;
+const XCB_SURFACE: u32 = 1000005000;
+const XCB_BRIDGE: Str = "libX11-xcb.so.1";
+const XCB_CONNECTION: Str = "XGetXCBConnection";
 const WAYLAND_SURFACE: u32 = 1000006000;
 const CLIENT_EXTENT: u32 = 0xffffffff;
 const SWAPCHAIN: u32 = 1000001000;
@@ -256,11 +259,30 @@ fn make_chain(in d: Dev, inout w: Window, graphics: bool) -> bool eff [Ffi[Wsi],
     true
 }
 
+// Xlib owns the connection for the lifetime of the display. Never
+// disconnect the borrowed XCB handle or take over its event queue.
+fn xcb_connection(display: u64) -> u64 eff [Ffi[Vk], Ffi[Display]] {
+    let bridge = match Vk::dlopen(in XCB_BRIDGE.as_bytes(), RTLD_NOW) {
+        Result::Ok(lib) => lib,
+        Result::Err(_) => return 0,
+    };
+    if bridge == 0 {
+        return 0;
+    }
+    let connection = match Display::load_xcb(bridge, in XCB_CONNECTION.as_bytes()) {
+        Result::Ok(get) => Display::XcbConnection(get, display),
+        Result::Err(_) => 0,
+    };
+    Vk::dlclose(bridge);
+    connection
+}
+
 pub fn acquire(
     in d: Dev,
     inout w: Window,
-    graphics: bool
-) -> bool eff [Ffi[Wsi], Ffi[LibC], Ffi[Display]] {
+    graphics: bool,
+    xcb: bool
+) -> bool eff [Ffi[Wsi], Ffi[LibC], Ffi[Display], Ffi[Vk]] {
     w.base = LibC::calloc(TOTAL, 1);
     if w.base == 0 {
         return false;
@@ -287,11 +309,26 @@ pub fn acquire(
     }
     let _ = Display::XMapWindow(display, w.window);
     let _ = Display::XSync(display, 0);
-    let mut create = params(XLIB_SURFACE);
-    create.try_write_u64_le(Surface::DisplayPointer, display);
-    create.try_write_u64_le(Surface::Window, w.window);
+    let mut create = params(if xcb { XCB_SURFACE } else { XLIB_SURFACE });
+    if xcb {
+        let connection = xcb_connection(display);
+        let xid = wrapping_u32(w.window);
+        if connection == 0 || widen_u64(xid) != w.window {
+            return false;
+        }
+        create.try_write_u64_le(Surface::DisplayPointer, connection);
+        create.try_write_u32_le(Surface::Window, xid);
+    } else {
+        create.try_write_u64_le(Surface::DisplayPointer, display);
+        create.try_write_u64_le(Surface::Window, w.window);
+    }
     LibC::memcpy(w.base, in create.as_slice());
-    if Wsi::vkCreateXlibSurfaceKHR(d.instance, w.base, 0, w.base +% OUTPUT) != SUCCESS {
+    let result = if xcb {
+        Wsi::vkCreateXcbSurfaceKHR(d.instance, w.base, 0, w.base +% OUTPUT)
+    } else {
+        Wsi::vkCreateXlibSurfaceKHR(d.instance, w.base, 0, w.base +% OUTPUT)
+    };
+    if result != SUCCESS {
         return false;
     }
     acquire_surface(in d, inout w, graphics)

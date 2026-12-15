@@ -351,6 +351,7 @@ unsafe extern "C" {
     fn vesper_gpu_open_memory_fd(result: *mut u64, wanted: *mut u64, dma_buf: i64, fail: *mut u64) -> i64;
     fn vesper_gpu_open_sync_fd(result: *mut u64, wanted: *mut u64, fail: *mut u64) -> i64;
     fn vesper_gpu_open_wayland(result: *mut u64, wanted: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_gpu_open_xcb(result: *mut u64, wanted: *mut u64, fail: *mut u64) -> i64;
     fn vesper_gpu_open_xlib(result: *mut u64, wanted: *mut u64, fail: *mut u64) -> i64;
     fn vesper_gpu_order_key(bits: i64) -> i64;
     fn vesper_gpu_rec_dispatch(d: *mut u64, r: *mut u64, k: *mut u64, buffers: *mut u64, immediates: *mut u64, gx: i64, gy: i64, gz: i64, fail: *mut u64) -> i64;
@@ -871,6 +872,31 @@ pub fn open_wayland(wanted: &str) -> Result<Dev, OpenWaylandError> {
         2 => Err(OpenWaylandError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
         3 => Err(OpenWaylandError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
         status => panic!("invalid failure status {status} from vesper_gpu_open_wayland"),
+    }
+}
+
+/// The errors `open_xcb` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OpenXcbError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `open_xcb` of the Vesper library `gpu` (`vesper_gpu_open_xcb`).
+pub fn open_xcb(wanted: &str) -> Result<Dev, OpenXcbError> {
+    let mut result = [0u64; 11];
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_open_xcb` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(wanted, |view_wanted| unsafe { vesper_gpu_open_xcb(result.as_mut_ptr(), view_wanted, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(<Dev as Abi>::get(&result[0..])),
+        1 => Err(OpenXcbError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(OpenXcbError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(OpenXcbError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_open_xcb"),
     }
 }
 

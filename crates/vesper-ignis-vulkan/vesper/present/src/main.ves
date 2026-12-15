@@ -1,5 +1,5 @@
 use @vesper/gpu-compute::{
-    Dev, Buf, Kern, GpuErr, open_xlib, kernel_new, kernel_free, buffer_new, buffer_read,
+    Dev, Buf, Kern, GpuErr, open_xlib, open_xcb, kernel_new, kernel_free, buffer_new, buffer_read,
     buffer_free, wait_idle, wait_value, rec_new, rec_dispatch, rec_submit, rec_free, close
 };
 use @vesper-std/env::arg_bytes;
@@ -17,6 +17,8 @@ const GOLDEN_ARGUMENT: u64 = 2;
 const TRIANGLE_ARGUMENT: u64 = 3;
 const DEPTH_ARGUMENT: u64 = 4;
 const DEPTH_GOLDEN: u64 = 5;
+const PLATFORM_ARGUMENT: u64 = 6;
+const XCB_OPTION: Str = "--xcb";
 
 fn submit(
     in d: Dev,
@@ -174,7 +176,8 @@ fn run(
     in shader: Slice[u8],
     in golden: Slice[u8],
     graphics: bool,
-    depth: bool
+    depth: bool,
+    xcb: bool
 ) -> bool eff [
     Ffi[Vk],
     Ffi[LibC],
@@ -184,10 +187,14 @@ fn run(
     Fail[RuntimeError],
     Fail[ArithOverflow]
 ] {
-    let d = open_xlib(in "");
+    let d = if xcb {
+        open_xcb(in "")
+    } else {
+        open_xlib(in "")
+    };
     let mut w = window_new();
     let ok = handle Fail[GpuErr] in {
-        if !acquire(in d, inout w, graphics) {
+        if !acquire(in d, inout w, graphics, xcb) {
             false
         } else if graphics {
             raster(in d, in w, in shader, in golden, depth)
@@ -205,7 +212,8 @@ fn run(
 
 fn launch(
     shader: u64,
-    pam: u64
+    pam: u64,
+    xcb: bool
 ) -> i64 eff [Ffi[Vk], Ffi[LibC], Ffi[Wsi], Ffi[Display], Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
     let module_path = match arg_bytes(shader) {
         Option::Some(p) => p,
@@ -224,7 +232,8 @@ fn launch(
                     in module.as_slice(),
                     in golden.as_slice(),
                     shader != SHADER_ARGUMENT,
-                    shader == DEPTH_ARGUMENT
+                    shader == DEPTH_ARGUMENT,
+                    xcb
                 )
             } with {
                 return passed => passed,
@@ -277,17 +286,24 @@ fn main()
         if mode != 0 {
             scene_main(mode)
         } else {
-            let mut status = launch(SHADER_ARGUMENT, GOLDEN_ARGUMENT);
+            let xcb = match arg_bytes(PLATFORM_ARGUMENT) {
+                Option::Some(flag) => flag.as_slice().eq(in XCB_OPTION.as_bytes()),
+                Option::None => false,
+            };
+            let mut status = launch(SHADER_ARGUMENT, GOLDEN_ARGUMENT, xcb);
             if status == 0 {
                 match arg_bytes(TRIANGLE_ARGUMENT) {
                     Option::Some(_) => {
-                        status = launch(TRIANGLE_ARGUMENT, GOLDEN_ARGUMENT);
+                        status = launch(TRIANGLE_ARGUMENT, GOLDEN_ARGUMENT, xcb);
                         if status == 0 {
-                            status = launch(DEPTH_ARGUMENT, DEPTH_GOLDEN);
+                            status = launch(DEPTH_ARGUMENT, DEPTH_GOLDEN, xcb);
                         }
                     },
                     Option::None => {},
                 }
+            }
+            if xcb && status == 0 {
+                write_stdout(in "PASS Vulkan XCB surfaces\n".as_bytes());
             }
             status
         }
