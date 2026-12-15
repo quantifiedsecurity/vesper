@@ -1,0 +1,111 @@
+"""Replay the recorded goldens that replaced the Rust tests (#7782).
+
+A replay package is a package with a `data/` directory of `<name>.calls`
+files (docs/maintenance/record-and-replay.md). The task runs `vesper test` on
+each one with the workspace compiler, then once per mutant listed in the
+package's `mutants.json`: it edits one source, and the named replay tests must
+fail. A replay no mutant can fail would pass for any implementation.
+"""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "capture", "command")
+
+_GOLDEN_EXTENSION = ".calls"
+_GOLDEN_DIRECTORY = "/data/"
+_MUTANTS = "/mutants.json"
+# Fuel of one replayed test: the largest replay so far runs in 30 million
+# steps, and the Vesper suite's usual budget is 200 million.
+_TEST_FUEL = "200000000"
+# The variable the command-line replay packages read the compiler under test from.
+_COMPILER_VARIABLE = "VESPER"
+_REPOSITORY_VARIABLE = "VESPER_REPO"
+# Replay packages that drive the compiler as a process. They need the host's
+# environment, files and processes, which `vesper test` does not give a unit
+# test, so each is built into an executable whose exit status is the verdict.
+_COMMAND_LINE_PREFIX = "tests/cli/"
+_STAGING_PREFIX = ".goldens-"
+_EXECUTABLE = "/replay"
+
+def _replay_packages(ctx: TaskContext, root: str) -> list[str]:
+    tracked = capture(ctx, "git", ["ls-files", "-z", "--", "*" + _GOLDEN_EXTENSION], root).split("\x00")
+    packages = {}
+    for path in tracked:
+        if _GOLDEN_DIRECTORY in path:
+            packages[path.split(_GOLDEN_DIRECTORY)[0]] = True
+    return sorted(packages.keys())
+
+def _run(ctx: TaskContext, vesper: str, root: str, package: str, json_report: bool):
+    argv = ["test", package, "--fuel", _TEST_FUEL] + (["--json"] if json_report else [])
+    return command(ctx, vesper, argv, root, {_COMPILER_VARIABLE: vesper}).stdout("piped").stderr("piped").spawn().wait_with_output()
+
+def _run_command_line(ctx: TaskContext, vesper: str, root: str, package: str):
+    stage = ctx.std.fs.mkdtemp(parent = root, prefix = _STAGING_PREFIX)
+    executable = stage + _EXECUTABLE
+    built = command(ctx, vesper, ["build", package, "-o", executable], root, {}).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not built.status.success:
+        ctx.std.fs.remove_dir_all(stage)
+        return built
+    environment = {_COMPILER_VARIABLE: vesper, _REPOSITORY_VARIABLE: root}
+    result = command(ctx, executable, [], root, environment).stdout("piped").stderr("piped").spawn().wait_with_output()
+    ctx.std.fs.remove_dir_all(stage)
+    return result
+
+def _failed_tests(report: str) -> dict:
+    failed = {}
+    for entry in json.decode(report)["files"]:
+        for test in entry["tests"]:
+            if not test["passed"]:
+                failed[test["name"]] = True
+    return failed
+
+def _mutant_errors(ctx: TaskContext, vesper: str, root: str, package: str) -> list[str]:
+    path = root + "/" + package + _MUTANTS
+    if not ctx.std.fs.exists(path):
+        return []
+    errors = []
+    for mutant in json.decode(ctx.std.fs.read_to_string(path)):
+        source = root + "/" + mutant["file"]
+        original = ctx.std.fs.read_to_string(source)
+        if original.count(mutant["from"]) != 1:
+            errors.append("%s: mutant %s: `from` must occur exactly once in %s" % (package, mutant["name"], mutant["file"]))
+            continue
+        ctx.std.fs.write(source, original.replace(mutant["from"], mutant["to"]))
+        result = _run(ctx, vesper, root, package, True)
+        ctx.std.fs.write(source, original)
+        failed = _failed_tests(result.stdout) if result.stdout else {}
+        missing = [name for name in mutant["fails"] if name not in failed]
+        if missing:
+            errors.append("%s: mutant %s was not caught by %s" % (package, mutant["name"], ", ".join(missing)))
+        else:
+            ctx.std.io.stdout.write("%s: mutant %s caught by %s\n" % (package, mutant["name"], ", ".join(mutant["fails"])))
+    return errors
+
+def _test_goldens(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    packages = _replay_packages(ctx, root)
+    if not packages:
+        ctx.std.process.exit(1, "no golden replay package is tracked")
+    vesper = ctx.std.env.var("VESPER_GOLDEN_BINARY") or executable(ctx, root, VESPER)
+    errors = []
+    for package in packages:
+        if package.startswith(_COMMAND_LINE_PREFIX):
+            result = _run_command_line(ctx, vesper, root, package)
+        else:
+            result = _run(ctx, vesper, root, package, False)
+        ctx.std.io.stdout.write(result.stdout)
+        if not result.status.success:
+            ctx.std.io.stderr.write(result.stderr)
+            errors.append("%s: replay failed" % package)
+            continue
+        errors.extend(_mutant_errors(ctx, vesper, root, package))
+    ctx.std.io.stdout.write("golden replay: %d package(s), %d error(s)\n" % (len(packages), len(errors)))
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    return 1 if errors else 0
+
+test_goldens = task(
+    kind = "test-goldens",
+    group = ["acceptance"],
+    summary = "Replay the recorded goldens of the crates whose Rust tests moved to Vesper",
+    implementation = _test_goldens,
+)

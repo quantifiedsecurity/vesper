@@ -1,0 +1,615 @@
+// Replays the golden of @vesper/span: each recorded call is made again with
+// its recorded arguments, and the result (or the error) must be the recorded
+// one, word for word. The golden holds the calls the Rust tests of
+// vesper-span made through the generated binding (tests/span.rs and
+// tests/port_memory.rs at the rust-compiler-final tag), so these tests are
+// those Rust tests, replayed against the package alone.
+use @vesper/span::{
+    ByteSpan, Error, Limits, Position, Range, Resource, Sizes, diagnostics_check, edits_apply,
+    edits_check, line_table, offset, position, range, span
+};
+use @vesper-test/golden::{
+    Call, Index, arg, arg_count, call, call_count, decode_bytes, decode_word, decode_words, index,
+    matches, name, push_bytes, push_word, push_words
+};
+
+// The words of an `Error`: the variant, then the `Resource` of `Budget`.
+const ERROR_WORDS: u64 = 2;
+// The functions of the golden.
+const FN_LINE_TABLE: Str = "line_table";
+const FN_OFFSET: Str = "offset";
+const FN_POSITION: Str = "position";
+const FN_RANGE: Str = "range";
+const FN_SPAN: Str = "span";
+const FN_EDITS_CHECK: Str = "edits_check";
+const FN_EDITS_APPLY: Str = "edits_apply";
+const FN_DIAGNOSTICS_CHECK: Str = "diagnostics_check";
+// The fewest calls of each function the golden must still hold (recorded: 145,
+// 509, 828, 4, 3, 23, 7 and 15).
+const LEAST_LINE_TABLE: u64 = 100;
+const LEAST_OFFSET: u64 = 400;
+const LEAST_POSITION: u64 = 700;
+const LEAST_RANGE: u64 = 4;
+const LEAST_SPAN: u64 = 3;
+const LEAST_EDITS_CHECK: u64 = 20;
+const LEAST_EDITS_APPLY: u64 = 7;
+const LEAST_DIAGNOSTICS_CHECK: u64 = 15;
+
+fn golden() -> Str {
+    include_str("data/span.calls")
+}
+
+// Decoding the recorded arguments.
+
+fn word_at(in w: Slice[u64], i: u64) -> u64 {
+    match w.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn size_of_word(v: u64) -> usize {
+    handle Fail[RuntimeError] in {
+        narrow_usize(v)
+    } with {
+        return n => n,
+        raise(_, _) => 0,
+    }
+}
+
+fn next_word(in w: Slice[u64], inout at: u64) -> u64 {
+    let v = word_at(in w, at);
+    at = wrapping_add(at, 1);
+    v
+}
+
+fn next_size(in w: Slice[u64], inout at: u64) -> usize {
+    size_of_word(next_word(in w, inout at))
+}
+
+fn next_position(in w: Slice[u64], inout at: u64) -> Position {
+    let line = wrapping_u32(next_word(in w, inout at));
+    let character = wrapping_u32(next_word(in w, inout at));
+    Position { line: line, character: character }
+}
+
+// The fields are read in declaration order, as the binding puts them.
+fn limits_of(in w: Slice[u64]) -> Limits {
+    let mut at: u64 = 0;
+    let max_source_bytes = next_size(in w, inout at);
+    let max_lines = next_size(in w, inout at);
+    let max_metadata_bytes = next_size(in w, inout at);
+    let max_work = next_size(in w, inout at);
+    let max_edits = next_size(in w, inout at);
+    let max_output_bytes = next_size(in w, inout at);
+    let max_diagnostics = next_size(in w, inout at);
+    let max_labels = next_size(in w, inout at);
+    let max_fixes = next_size(in w, inout at);
+    let max_text_bytes = next_size(in w, inout at);
+    Limits {
+        max_source_bytes: max_source_bytes,
+        max_lines: max_lines,
+        max_metadata_bytes: max_metadata_bytes,
+        max_work: max_work,
+        max_edits: max_edits,
+        max_output_bytes: max_output_bytes,
+        max_diagnostics: max_diagnostics,
+        max_labels: max_labels,
+        max_fixes: max_fixes,
+        max_text_bytes: max_text_bytes
+    }
+}
+
+fn range_of(in w: Slice[u64]) -> Range {
+    let mut at: u64 = 0;
+    let start = next_position(in w, inout at);
+    let end = next_position(in w, inout at);
+    Range { start: start, end: end }
+}
+
+fn byte_span_of(in w: Slice[u64]) -> ByteSpan {
+    let mut at: u64 = 0;
+    let start = next_size(in w, inout at);
+    let end = next_size(in w, inout at);
+    ByteSpan { start: start, end: end }
+}
+
+fn sizes_of(in w: Slice[u64]) -> Sizes {
+    let mut at: u64 = 0;
+    let line = next_size(in w, inout at);
+    let edit = next_size(in w, inout at);
+    let label = next_size(in w, inout at);
+    let fix = next_size(in w, inout at);
+    let diagnostic = next_size(in w, inout at);
+    Sizes { line: line, edit: edit, label: label, fix: fix, diagnostic: diagnostic }
+}
+
+fn arg_words(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u64] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_words(in text[a..b])
+}
+
+fn arg_limits(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> Limits {
+    let w = arg_words(in text, in ix, c, i);
+    limits_of(in w.as_slice())
+}
+
+fn arg_sizes(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> Sizes {
+    let w = arg_words(in text, in ix, c, i);
+    sizes_of(in w.as_slice())
+}
+
+fn arg_position(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> Position {
+    let w = arg_words(in text, in ix, c, i);
+    let mut at: u64 = 0;
+    next_position(in w.as_slice(), inout at)
+}
+
+fn arg_byte_span(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ByteSpan {
+    let w = arg_words(in text, in ix, c, i);
+    byte_span_of(in w.as_slice())
+}
+
+fn arg_range(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> Range {
+    let w = arg_words(in text, in ix, c, i);
+    range_of(in w.as_slice())
+}
+
+fn arg_word(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_word(in text[a..b])
+}
+
+fn arg_bytes(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u8] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_bytes(in text[a..b])
+}
+
+// The text of a call's string argument: the recorded bytes are UTF-8.
+fn arg_string(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> String {
+    let bytes = arg_bytes(in text, in ix, c, i);
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+// Encoding the actual results, as the recorder wrote them.
+
+const RESOURCE_SOURCE: u64 = 0;
+const RESOURCE_LINES: u64 = 1;
+const RESOURCE_METADATA: u64 = 2;
+const RESOURCE_WORK: u64 = 3;
+const RESOURCE_EDITS: u64 = 4;
+const RESOURCE_OUTPUT: u64 = 5;
+const RESOURCE_DIAGNOSTICS: u64 = 6;
+const RESOURCE_LABELS: u64 = 7;
+const RESOURCE_FIXES: u64 = 8;
+const RESOURCE_TEXT: u64 = 9;
+const ERROR_INVALID_LIMITS: u64 = 0;
+const ERROR_BUDGET: u64 = 1;
+const ERROR_LINE_OUT_OF_BOUNDS: u64 = 2;
+const ERROR_CHARACTER_OUT_OF_BOUNDS: u64 = 3;
+const ERROR_BYTE_OUT_OF_BOUNDS: u64 = 4;
+const ERROR_UTF8_BOUNDARY: u64 = 5;
+const ERROR_SURROGATE_INTERIOR: u64 = 6;
+const ERROR_LINE_ENDING_INTERIOR: u64 = 7;
+const ERROR_REVERSED_RANGE: u64 = 8;
+const ERROR_OVERLAPPING_EDITS: u64 = 9;
+const ERROR_SOURCE_MISMATCH: u64 = 10;
+const ERROR_INVALID_DIAGNOSTIC: u64 = 11;
+const ERROR_ALLOCATION: u64 = 12;
+
+fn resource_tag(r: Resource) -> u64 {
+    match r {
+        Resource::Source => RESOURCE_SOURCE,
+        Resource::Lines => RESOURCE_LINES,
+        Resource::Metadata => RESOURCE_METADATA,
+        Resource::Work => RESOURCE_WORK,
+        Resource::Edits => RESOURCE_EDITS,
+        Resource::Output => RESOURCE_OUTPUT,
+        Resource::Diagnostics => RESOURCE_DIAGNOSTICS,
+        Resource::Labels => RESOURCE_LABELS,
+        Resource::Fixes => RESOURCE_FIXES,
+        Resource::Text => RESOURCE_TEXT,
+    }
+}
+
+fn error_words(e: Error) -> ChunkSeq[u64] {
+    let mut w = ChunkSeq::new[u64]();
+    match e {
+        Error::InvalidLimits => w.push(ERROR_INVALID_LIMITS),
+        Error::Budget(r) => {
+            w.push(ERROR_BUDGET);
+            w.push(resource_tag(r));
+        },
+        Error::LineOutOfBounds => w.push(ERROR_LINE_OUT_OF_BOUNDS),
+        Error::CharacterOutOfBounds => w.push(ERROR_CHARACTER_OUT_OF_BOUNDS),
+        Error::ByteOutOfBounds => w.push(ERROR_BYTE_OUT_OF_BOUNDS),
+        Error::Utf8Boundary => w.push(ERROR_UTF8_BOUNDARY),
+        Error::SurrogateInterior => w.push(ERROR_SURROGATE_INTERIOR),
+        Error::LineEndingInterior => w.push(ERROR_LINE_ENDING_INTERIOR),
+        Error::ReversedRange => w.push(ERROR_REVERSED_RANGE),
+        Error::OverlappingEdits => w.push(ERROR_OVERLAPPING_EDITS),
+        Error::SourceMismatch => w.push(ERROR_SOURCE_MISMATCH),
+        Error::InvalidDiagnostic => w.push(ERROR_INVALID_DIAGNOSTIC),
+        Error::Allocation => w.push(ERROR_ALLOCATION),
+    }
+    for i in w.len()..ERROR_WORDS {
+        w.push(0);
+    }
+    w
+}
+
+fn push_position(inout got: ChunkSeq[u8], p: Position) {
+    let mut w = ChunkSeq::new[u64]();
+    w.push(widen_u64(p.line));
+    w.push(widen_u64(p.character));
+    push_words(inout got, in w.as_slice());
+}
+
+fn push_error(inout got: ChunkSeq[u8], e: Error) {
+    let w = error_words(e);
+    push_words(inout got, in w.as_slice());
+}
+
+// Whether the call's text is `function`.
+fn is_call_of(in text: Slice[u8], c: Call, in function: Str) -> bool {
+    let (a, b) = name(in text, c);
+    text[a..b].eq(in function.as_bytes())
+}
+
+// The calls under their `Fail[Error]` handler.
+
+fn try_line_table(
+    in text: Str,
+    in limits: Limits,
+    line_size: usize
+) -> Result[ChunkSeq[u64], Error] {
+    handle Fail[Error] in {
+        Result::Ok[ChunkSeq[u64], Error](line_table(in text, in limits, line_size))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u64], Error](e),
+    }
+}
+
+fn try_offset(
+    in text: Str,
+    in lines: Slice[u64],
+    max_work: usize,
+    p: Position
+) -> Result[usize, Error] {
+    handle Fail[Error] in {
+        Result::Ok[usize, Error](offset(in text, in lines, max_work, p))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[usize, Error](e),
+    }
+}
+
+fn try_position(
+    in text: Str,
+    in lines: Slice[u64],
+    max_work: usize,
+    at: usize
+) -> Result[Position, Error] {
+    handle Fail[Error] in {
+        Result::Ok[Position, Error](position(in text, in lines, max_work, at))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Position, Error](e),
+    }
+}
+
+fn try_range(
+    in text: Str,
+    in lines: Slice[u64],
+    max_work: usize,
+    s: ByteSpan
+) -> Result[Range, Error] {
+    handle Fail[Error] in {
+        Result::Ok[Range, Error](range(in text, in lines, max_work, s))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Range, Error](e),
+    }
+}
+
+fn try_span(
+    in text: Str,
+    in lines: Slice[u64],
+    max_work: usize,
+    r: Range
+) -> Result[ByteSpan, Error] {
+    handle Fail[Error] in {
+        Result::Ok[ByteSpan, Error](span(in text, in lines, max_work, r))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ByteSpan, Error](e),
+    }
+}
+
+fn try_edits_check(
+    in text: Str,
+    in lines: Slice[u64],
+    in edits: Slice[u64],
+    in pool: Slice[u8],
+    in limits: Limits,
+    edit_size: usize
+) -> Result[usize, Error] {
+    handle Fail[Error] in {
+        Result::Ok[usize, Error](edits_check(
+            in text,
+            in lines,
+            in edits,
+            in pool,
+            in limits,
+            edit_size
+        ))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[usize, Error](e),
+    }
+}
+
+fn try_diagnostics_check(
+    in text: Str,
+    in lines: Slice[u64],
+    in data: Slice[u64],
+    count: u64,
+    in pool: Slice[u8],
+    in limits: Limits,
+    in sizes: Sizes
+) -> Option[Error] {
+    handle Fail[Error] in {
+        diagnostics_check(in text, in lines, in data, count, in pool, in limits, in sizes);
+        Option::None
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// One check per exported function.
+
+fn check_line_table(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let source = arg_string(in text, in ix, c, 0);
+    let limits = arg_limits(in text, in ix, c, 1);
+    let size = size_of_word(arg_word(in text, in ix, c, 2));
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_line_table(in source.as_str(), in limits, size) {
+        Result::Ok(table) => {
+            push_words(inout got, in table.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            push_error(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_offset(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let source = arg_string(in text, in ix, c, 0);
+    let lines = arg_words(in text, in ix, c, 1);
+    let max_work = size_of_word(arg_word(in text, in ix, c, 2));
+    let p = arg_position(in text, in ix, c, 3);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_offset(in source.as_str(), in lines.as_slice(), max_work, p) {
+        Result::Ok(v) => {
+            push_word(inout got, widen_u64(v));
+            true
+        },
+        Result::Err(e) => {
+            push_error(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_position(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let source = arg_string(in text, in ix, c, 0);
+    let lines = arg_words(in text, in ix, c, 1);
+    let max_work = size_of_word(arg_word(in text, in ix, c, 2));
+    let at = size_of_word(arg_word(in text, in ix, c, 3));
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_position(in source.as_str(), in lines.as_slice(), max_work, at) {
+        Result::Ok(p) => {
+            push_position(inout got, p);
+            true
+        },
+        Result::Err(e) => {
+            push_error(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_range(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let source = arg_string(in text, in ix, c, 0);
+    let lines = arg_words(in text, in ix, c, 1);
+    let max_work = size_of_word(arg_word(in text, in ix, c, 2));
+    let s = arg_byte_span(in text, in ix, c, 3);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_range(in source.as_str(), in lines.as_slice(), max_work, s) {
+        Result::Ok(r) => {
+            let mut w = ChunkSeq::new[u64]();
+            w.push(widen_u64(r.start.line));
+            w.push(widen_u64(r.start.character));
+            w.push(widen_u64(r.end.line));
+            w.push(widen_u64(r.end.character));
+            push_words(inout got, in w.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            push_error(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_span(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let source = arg_string(in text, in ix, c, 0);
+    let lines = arg_words(in text, in ix, c, 1);
+    let max_work = size_of_word(arg_word(in text, in ix, c, 2));
+    let r = arg_range(in text, in ix, c, 3);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_span(in source.as_str(), in lines.as_slice(), max_work, r) {
+        Result::Ok(s) => {
+            let mut w = ChunkSeq::new[u64]();
+            w.push(widen_u64(s.start));
+            w.push(widen_u64(s.end));
+            push_words(inout got, in w.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            push_error(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_edits_check(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let source = arg_string(in text, in ix, c, 0);
+    let lines = arg_words(in text, in ix, c, 1);
+    let edits = arg_words(in text, in ix, c, 2);
+    let pool = arg_bytes(in text, in ix, c, 3);
+    let limits = arg_limits(in text, in ix, c, 4);
+    let size = size_of_word(arg_word(in text, in ix, c, 5));
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_edits_check(
+        in source.as_str(),
+        in lines.as_slice(),
+        in edits.as_slice(),
+        in pool.as_slice(),
+        in limits,
+        size
+    ) {
+        Result::Ok(v) => {
+            push_word(inout got, widen_u64(v));
+            true
+        },
+        Result::Err(e) => {
+            push_error(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_edits_apply(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let source = arg_string(in text, in ix, c, 0);
+    let replace = arg_words(in text, in ix, c, 1);
+    let pool = arg_string(in text, in ix, c, 2);
+    let output = size_of_word(arg_word(in text, in ix, c, 3));
+    let applied = edits_apply(in source.as_str(), in replace.as_slice(), in pool.as_str(), output);
+    let mut got = ChunkSeq::new[u8]();
+    push_bytes(inout got, in applied.as_bytes());
+    matches(in text, in ix, c, true, in got.as_slice())
+}
+
+fn check_diagnostics_check(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let source = arg_string(in text, in ix, c, 0);
+    let lines = arg_words(in text, in ix, c, 1);
+    let data = arg_words(in text, in ix, c, 2);
+    let count = arg_word(in text, in ix, c, 3);
+    let pool = arg_bytes(in text, in ix, c, 4);
+    let limits = arg_limits(in text, in ix, c, 5);
+    let sizes = arg_sizes(in text, in ix, c, 6);
+    let mut got = ChunkSeq::new[u8]();
+    let failure = try_diagnostics_check(
+        in source.as_str(),
+        in lines.as_slice(),
+        in data.as_slice(),
+        count,
+        in pool.as_slice(),
+        in limits,
+        in sizes
+    );
+    let did_return = match failure {
+        Option::None => true,
+        Option::Some(e) => {
+            push_error(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+// Makes the recorded call again, if it is a call of `function`.
+fn check_call(in text: Slice[u8], in ix: Index, c: Call, in function: Str) -> bool {
+    if function == FN_LINE_TABLE {
+        check_line_table(in text, in ix, c)
+    } else if function == FN_OFFSET {
+        check_offset(in text, in ix, c)
+    } else if function == FN_POSITION {
+        check_position(in text, in ix, c)
+    } else if function == FN_RANGE {
+        check_range(in text, in ix, c)
+    } else if function == FN_SPAN {
+        check_span(in text, in ix, c)
+    } else if function == FN_EDITS_CHECK {
+        check_edits_check(in text, in ix, c)
+    } else if function == FN_EDITS_APPLY {
+        check_edits_apply(in text, in ix, c)
+    } else {
+        check_diagnostics_check(in text, in ix, c)
+    }
+}
+
+// Replaying a function: every recorded call of it, and at least `least` of
+// them (so an emptied golden cannot pass).
+fn replay(in function: Str, least: u64) -> bool {
+    let text = golden().as_bytes();
+    let ix = index(in text);
+    let mut seen: u64 = 0;
+    let mut all_match = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        if is_call_of(in text, c, in function) {
+            seen = wrapping_add(seen, 1);
+            all_match = all_match && check_call(in text, in ix, c, in function);
+        }
+    }
+    all_match && seen >= least
+}
+
+test {
+    fn test_line_table() -> bool {
+        replay(in FN_LINE_TABLE, LEAST_LINE_TABLE)
+    }
+
+    fn test_offset() -> bool {
+        replay(in FN_OFFSET, LEAST_OFFSET)
+    }
+
+    fn test_position() -> bool {
+        replay(in FN_POSITION, LEAST_POSITION)
+    }
+
+    fn test_range() -> bool {
+        replay(in FN_RANGE, LEAST_RANGE)
+    }
+
+    fn test_span() -> bool {
+        replay(in FN_SPAN, LEAST_SPAN)
+    }
+
+    fn test_edits_check() -> bool {
+        replay(in FN_EDITS_CHECK, LEAST_EDITS_CHECK)
+    }
+
+    fn test_edits_apply() -> bool {
+        replay(in FN_EDITS_APPLY, LEAST_EDITS_APPLY)
+    }
+
+    fn test_diagnostics_check() -> bool {
+        replay(in FN_DIAGNOSTICS_CHECK, LEAST_DIAGNOSTICS_CHECK)
+    }
+}

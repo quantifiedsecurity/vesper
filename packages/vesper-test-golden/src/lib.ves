@@ -1,0 +1,438 @@
+// Reads "calls v1" goldens. A golden is text, one record per line:
+//
+//   #golden calls v1 <library>      header and other `#` lines: ignored
+//   @<id> <token>                   a blob: a token shared by calls
+//   <fn> <arg>... -> ok [<result>]  a recorded call that returned
+//   <fn> <arg>... -> err <result>   a recorded call that failed
+//
+// A token is `n<hex>` (one word), `w<hex>,<hex>,...` (words) or `s<hex>` (the
+// bytes of a string or byte slice), or `@<id>`, the blob of that id. The text
+// never leaves the caller: a call is a range of it, and every function takes
+// the text `in`, so nothing here stores a view.
+
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const COMMENT_MARK: u8 = 35;
+const BLOB_MARK: u8 = 64;
+const WORD_MARK: u8 = 110;
+const WORDS_MARK: u8 = 119;
+const BYTES_MARK: u8 = 115;
+const LIST_SEPARATOR: u8 = 44;
+const ARROW_DASH: u8 = 45;
+const ARROW_HEAD: u8 = 62;
+const STATUS_OK: u8 = 111;
+const HEX_RADIX: u64 = 16;
+const HEX_LETTERS: u64 = 10;
+const ZERO_CHAR: u64 = 48;
+const LETTER_BASE: u64 = 87;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_A: u8 = 97;
+const ASCII_F: u8 = 102;
+const NIBBLE_BITS: u64 = 4;
+const NIBBLE_MASK: u64 = 15;
+const NOT_A_DIGIT: u64 = 16;
+const ARROW_LEN: u64 = 2;
+const BYTE_HEX_DIGITS: u64 = 2;
+
+// The calls and blobs of a golden, as ranges of its text.
+pub struct Index {
+    blob_ids: ChunkSeq[u64],
+    blob_starts: ChunkSeq[u64],
+    blob_ends: ChunkSeq[u64],
+    call_starts: ChunkSeq[u64],
+    call_ends: ChunkSeq[u64]
+}
+
+// One recorded call: its line, without the line feed.
+pub copy struct Call {
+    start: u64,
+    end: u64
+}
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+fn hex_digit(b: u8) -> u64 {
+    let v = widen_u64(b);
+    if b >= ASCII_ZERO && b <= ASCII_NINE {
+        wrapping_sub(v, ZERO_CHAR)
+    } else if b >= ASCII_A && b <= ASCII_F {
+        wrapping_sub(v, LETTER_BASE)
+    } else {
+        NOT_A_DIGIT
+    }
+}
+
+// The value of the lowercase hex digits of `s` (wrapping past 64 bits).
+pub fn parse_hex(in s: Slice[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..s.len() {
+        value = wrapping_add(wrapping_mul(value, HEX_RADIX), hex_digit(byte_at(in s, i)));
+    }
+    value
+}
+
+fn line_end(in text: Slice[u8], from: u64) -> u64 {
+    let n = text.len();
+    let mut i = from;
+    loop {
+        if i >= n || byte_at(in text, i) == LINE_FEED {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The end of the token that starts at `from`, within `end`.
+fn token_end(in text: Slice[u8], from: u64, end: u64) -> u64 {
+    let mut i = from;
+    loop {
+        if i >= end || byte_at(in text, i) == SPACE {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The index of the golden `text`.
+pub fn index(in text: Slice[u8]) -> Index {
+    let mut ix = Index {
+        blob_ids: ChunkSeq::new[u64](),
+        blob_starts: ChunkSeq::new[u64](),
+        blob_ends: ChunkSeq::new[u64](),
+        call_starts: ChunkSeq::new[u64](),
+        call_ends: ChunkSeq::new[u64]()
+    };
+    let n = text.len();
+    let mut at: u64 = 0;
+    loop {
+        if at >= n {
+            break;
+        }
+        let end = line_end(in text, at);
+        if end > at {
+            let first = byte_at(in text, at);
+            if first == BLOB_MARK {
+                let id_end = token_end(in text, at, end);
+                ix.blob_ids.push(parse_hex(in text[wrapping_add(at, 1)..id_end]));
+                ix.blob_starts.push(wrapping_add(id_end, 1));
+                ix.blob_ends.push(end);
+            } else if first != COMMENT_MARK {
+                ix.call_starts.push(at);
+                ix.call_ends.push(end);
+            }
+        }
+        at = wrapping_add(end, 1);
+    }
+    ix
+}
+
+// How many calls the golden records.
+pub fn call_count(in ix: Index) -> u64 {
+    ix.call_starts.len()
+}
+
+pub fn call(in ix: Index, i: u64) -> Call {
+    let start = match ix.call_starts.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    let end = match ix.call_ends.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    Call { start: start, end: end }
+}
+
+// The range of token `k` of the call's line (0 is the function name), or an
+// empty range at the line's end.
+fn token_range(in text: Slice[u8], c: Call, k: u64) -> (u64, u64) {
+    let mut at = c.start;
+    let mut seen: u64 = 0;
+    loop {
+        if at >= c.end {
+            return (c.end, c.end);
+        }
+        let end = token_end(in text, at, c.end);
+        if seen == k {
+            return (at, end);
+        }
+        seen = wrapping_add(seen, 1);
+        at = wrapping_add(end, 1);
+    }
+}
+
+fn is_arrow(in text: Slice[u8], r: (u64, u64)) -> bool {
+    let (a, b) = r;
+    wrapping_sub(b, a) == ARROW_LEN
+        && byte_at(in text, a) == ARROW_DASH
+        && byte_at(in text, wrapping_add(a, 1)) == ARROW_HEAD
+}
+
+// The token number of the `->` of the line.
+fn arrow_at(in text: Slice[u8], c: Call) -> u64 {
+    let mut k: u64 = 1;
+    loop {
+        let r = token_range(in text, c, k);
+        let (a, b) = r;
+        if a >= c.end || is_arrow(in text, r) {
+            return k;
+        }
+        k = wrapping_add(k, 1);
+    }
+}
+
+// The range of the function name.
+pub fn name(in text: Slice[u8], c: Call) -> (u64, u64) {
+    token_range(in text, c, 0)
+}
+
+// How many arguments the call has.
+pub fn arg_count(in text: Slice[u8], c: Call) -> u64 {
+    wrapping_sub(arrow_at(in text, c), 1)
+}
+
+// A token as its own text, or the text of the blob it names.
+fn resolve(in text: Slice[u8], in ix: Index, r: (u64, u64)) -> (u64, u64) {
+    let (a, b) = r;
+    if a >= b || byte_at(in text, a) != BLOB_MARK {
+        return r;
+    }
+    let id = parse_hex(in text[wrapping_add(a, 1)..b]);
+    let mut lo: u64 = 0;
+    let mut hi = ix.blob_ids.len();
+    loop {
+        if lo >= hi {
+            return (b, b);
+        }
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let found = match ix.blob_ids.try_get(mid) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if found == id {
+            let s = match ix.blob_starts.try_get(mid) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            let e = match ix.blob_ends.try_get(mid) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            return (s, e);
+        } else if found < id {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+}
+
+// The text of argument `i` (blobs resolved).
+pub fn arg(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> (u64, u64) {
+    resolve(in text, in ix, token_range(in text, c, wrapping_add(i, 1)))
+}
+
+// Whether the call returned (`ok`) rather than failed (`err`).
+pub fn returned(in text: Slice[u8], c: Call) -> bool {
+    let (a, b) = token_range(in text, c, wrapping_add(arrow_at(in text, c), 1));
+    a < b && byte_at(in text, a) == STATUS_OK
+}
+
+// The text of result token `k` (blobs resolved): empty for a call that
+// returned `()`. Most calls have one result token; a command line records
+// the exit status, then the output streams.
+pub fn result_at(in text: Slice[u8], in ix: Index, c: Call, k: u64) -> (u64, u64) {
+    let token = wrapping_add(wrapping_add(arrow_at(in text, c), 2), k);
+    resolve(in text, in ix, token_range(in text, c, token))
+}
+
+// The text of the result.
+pub fn result(in text: Slice[u8], in ix: Index, c: Call) -> (u64, u64) {
+    result_at(in text, in ix, c, 0)
+}
+
+// Decoders: `tok` is the text of one token.
+
+// The words of an `n` or `w` token.
+pub fn decode_words(in tok: Slice[u8]) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    let n = tok.len();
+    if n <= 1 {
+        return words;
+    }
+    let mut start: u64 = 1;
+    for i in 1..n {
+        if byte_at(in tok, i) == LIST_SEPARATOR {
+            words.push(parse_hex(in tok[start..i]));
+            start = wrapping_add(i, 1);
+        }
+    }
+    words.push(parse_hex(in tok[start..n]));
+    words
+}
+
+// The word of an `n` token (a `w` token's first word).
+pub fn decode_word(in tok: Slice[u8]) -> u64 {
+    let words = decode_words(in tok);
+    match words.try_get(0) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// The bytes of an `s` token.
+pub fn decode_bytes(in tok: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let n = tok.len();
+    let mut i: u64 = 1;
+    loop {
+        if wrapping_add(i, 1) >= n {
+            break;
+        }
+        let hi = hex_digit(byte_at(in tok, i));
+        let lo = hex_digit(byte_at(in tok, wrapping_add(i, 1)));
+        bytes.push(wrapping_u8(wrapping_add(wrapping_mul(hi, HEX_RADIX), lo)));
+        i = wrapping_add(i, BYTE_HEX_DIGITS);
+    }
+    bytes
+}
+
+// Writers: the token text of an actual value, for comparing with a golden's.
+
+fn hex_char(d: u64) -> u8 {
+    if d < HEX_LETTERS {
+        wrapping_u8(wrapping_add(d, ZERO_CHAR))
+    } else {
+        wrapping_u8(wrapping_add(d, LETTER_BASE))
+    }
+}
+
+fn push_hex(inout o: ChunkSeq[u8], v: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = v;
+    loop {
+        digits.push(hex_char(rest & NIBBLE_MASK));
+        rest = rest >> NIBBLE_BITS;
+        if rest == 0 {
+            break;
+        }
+    }
+    let n = digits.len();
+    for i in 0..n {
+        o.push(byte_at(in digits.as_slice(), wrapping_sub(wrapping_sub(n, 1), i)));
+    }
+}
+
+pub fn push_word(inout o: ChunkSeq[u8], v: u64) {
+    o.push(WORD_MARK);
+    push_hex(inout o, v);
+}
+
+pub fn push_words(inout o: ChunkSeq[u8], in words: Slice[u64]) {
+    o.push(WORDS_MARK);
+    for i in 0..words.len() {
+        if i > 0 {
+            o.push(LIST_SEPARATOR);
+        }
+        push_hex(
+            inout o,
+            match words.try_get(i) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            }
+        );
+    }
+}
+
+pub fn push_bytes(inout o: ChunkSeq[u8], in bytes: Slice[u8]) {
+    o.push(BYTES_MARK);
+    for i in 0..bytes.len() {
+        let b = widen_u64(byte_at(in bytes, i));
+        o.push(hex_char(b >> NIBBLE_BITS));
+        o.push(hex_char(b & NIBBLE_MASK));
+    }
+}
+
+// Whether the call's recorded outcome is the actual one: `returned` and
+// `got` (the token text of the result, empty for `()`) against the golden.
+pub fn matches(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    did_return: bool,
+    in got: Slice[u8]
+) -> bool {
+    if returned(in text, c) != did_return {
+        return false;
+    }
+    let (a, b) = result(in text, in ix, c);
+    let want = text[a..b];
+    if want.len() != got.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if byte_at(in want, i) != byte_at(in got, i) {
+            return false;
+        }
+    }
+    true
+}
+
+test {
+    fn test_index_reads_calls_and_blobs() -> bool {
+        let golden = "#golden calls v1 t\n@00000000000000ff w1,2,3\nf n1 @00000000000000ff s6162 -> ok n5\nf n2 -> err w7,8\n";
+        let text = golden.as_bytes();
+        let ix = index(in text);
+        if call_count(in ix) != 2 {
+            return false;
+        }
+        let first = call(in ix, 0);
+        let second = call(in ix, 1);
+        let (a, b) = arg(in text, in ix, first, 1);
+        let words = decode_words(in text[a..b]);
+        let (c, d) = arg(in text, in ix, first, 2);
+        let bytes = decode_bytes(in text[c..d]);
+        let (e, f) = result(in text, in ix, second);
+        arg_count(in text, first) == 3
+            && arg_count(in text, second) == 1
+            && returned(in text, first)
+            && !returned(in text, second)
+            && words.len() == 3
+            && decode_word(in text[a..b]) == 1
+            && bytes.len() == 2
+            && decode_word(in text[e..f]) == 7
+    }
+
+    fn test_writers_round_trip_through_decoders() -> bool {
+        let mut o = ChunkSeq::new[u8]();
+        let mut src = ChunkSeq::new[u64]();
+        src.push(0);
+        src.push(255);
+        src.push(4096);
+        src.push(18446744073709551615);
+        push_words(inout o, in src.as_slice());
+        let words = decode_words(in o.as_slice());
+        let mut p = ChunkSeq::new[u8]();
+        push_bytes(inout p, in "a\u{e9}".as_bytes());
+        let bytes = decode_bytes(in p.as_slice());
+        words.len() == 4 && decode_word(in o.as_slice()) == 0 && bytes.len() == 3
+    }
+
+    fn test_matches_compares_outcome_and_text() -> bool {
+        let golden = "f n1 -> ok n5\ng -> err w1,2\n";
+        let text = golden.as_bytes();
+        let ix = index(in text);
+        let first = call(in ix, 0);
+        let second = call(in ix, 1);
+        matches(in text, in ix, first, true, in "n5".as_bytes())
+            && !matches(in text, in ix, first, true, in "n6".as_bytes())
+            && !matches(in text, in ix, first, false, in "n5".as_bytes())
+            && matches(in text, in ix, second, false, in "w1,2".as_bytes())
+    }
+}

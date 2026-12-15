@@ -1,0 +1,465 @@
+diff --git a/crates/vesper-port-abi/Cargo.toml b/crates/vesper-port-abi/Cargo.toml
+index 90af8a2f..f74261f4 100644
+--- a/crates/vesper-port-abi/Cargo.toml
++++ b/crates/vesper-port-abi/Cargo.toml
+@@ -6,3 +6,7 @@ description = "Runtime support for Rust bindings of `vesper build --lib` librari
+ license = "MIT OR Apache-2.0"
+ 
+ [dependencies]
++
++[features]
++# Record the calls of generated bindings (golden recording only).
++record = []
+diff --git a/crates/vesper-port-abi/src/lib.rs b/crates/vesper-port-abi/src/lib.rs
+index 0a2b3d3e..4cd0899f 100644
+--- a/crates/vesper-port-abi/src/lib.rs
++++ b/crates/vesper-port-abi/src/lib.rs
+@@ -45,6 +45,8 @@ use alloc::string::String;
+ use alloc::vec::Vec;
+ use core::marker::PhantomData;
+ 
++#[cfg(feature = "record")]
++pub mod record;
+ mod fnptr;
+ mod host;
+ mod mirror;
+diff --git a/crates/vesper-port-abi/src/record.rs b/crates/vesper-port-abi/src/record.rs
+new file mode 100644
+index 00000000..2dba2730
+--- /dev/null
++++ b/crates/vesper-port-abi/src/record.rs
+@@ -0,0 +1,225 @@
++//! Records the calls a generated binding makes into the Vesper library, as the
++//! "calls v1" golden (feature `record`; used only while recording at the
++//! `rust-compiler-final` tag). `vesper-port-harness` rewrites the binding so
++//! each `pub fn` reports its arguments and result here.
++//!
++//! Values are tokens: `n<hex>` one word, `w<hex>,<hex>,..` words, `s<hex>`
++//! bytes. A token longer than `INLINE_LIMIT` is interned as `@<id>`, with
++//! the id the FNV-1a hash of the token, so the files of two processes merge by
++//! union. The file is written when the process exits, merged with what is
++//! already there.
++extern crate std;
++
++use crate::Abi;
++use std::collections::{BTreeMap, BTreeSet};
++use std::fmt::Write as _;
++use std::string::{String, ToString};
++use std::sync::Mutex;
++use std::vec::Vec;
++
++/// Longest token written inline; longer ones become blobs.
++const INLINE_LIMIT: usize = 48;
++/// Environment variable naming the golden file to write.
++pub const OUT_ENV: &str = "VESPER_RECORD_OUT";
++/// Environment variable with the provenance line of a new golden file.
++pub const PROVENANCE_ENV: &str = "VESPER_RECORD_PROVENANCE";
++const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
++const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
++
++#[derive(Default)]
++struct State {
++    registered: bool,
++    library: String,
++    blobs: BTreeMap<String, String>,
++    calls: BTreeSet<String>,
++}
++
++static STATE: Mutex<Option<State>> = Mutex::new(None);
++
++unsafe extern "C" {
++    fn atexit(callback: extern "C" fn()) -> i32;
++}
++
++extern "C" fn flush_at_exit() {
++    let _ = flush();
++}
++
++fn fnv(text: &str) -> u64 {
++    text.bytes()
++        .fold(FNV_OFFSET, |h, b| (h ^ u64::from(b)).wrapping_mul(FNV_PRIME))
++}
++
++fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
++    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
++    let state = guard.get_or_insert_with(State::default);
++    if !state.registered {
++        state.registered = true;
++        // SAFETY: `atexit` registers a plain function with no captured state.
++        unsafe { atexit(flush_at_exit) };
++    }
++    f(state)
++}
++
++fn intern(state: &mut State, token: String) -> String {
++    if token.len() <= INLINE_LIMIT {
++        return token;
++    }
++    let id = std::format!("@{:016x}", fnv(&token));
++    state.blobs.insert(id.clone(), token);
++    id
++}
++
++fn words_token<T: Abi>(items: &[T]) -> String {
++    let mut out = String::from("w");
++    let mut buf = std::vec![0u64; T::WORDS];
++    for (i, item) in items.iter().enumerate() {
++        item.put(&mut buf);
++        for (j, w) in buf.iter().enumerate() {
++            if i + j > 0 {
++                out.push(',');
++            }
++            let _ = write!(out, "{w:x}");
++        }
++    }
++    out
++}
++
++fn bytes_token(bytes: &[u8]) -> String {
++    let mut out = String::from("s");
++    for b in bytes {
++        let _ = write!(out, "{b:02x}");
++    }
++    out
++}
++
++fn abi_token<T: Abi>(value: &T) -> String {
++    let mut buf = std::vec![0u64; T::WORDS];
++    value.put(&mut buf);
++    if T::WORDS == 1 {
++        std::format!("n{:x}", buf[0])
++    } else {
++        words_token(&buf)
++    }
++}
++
++/// One call being recorded.
++pub struct Call {
++    library: &'static str,
++    name: &'static str,
++    tokens: Vec<String>,
++}
++
++/// Starts the record of a call to `name` of `library`.
++pub fn begin(library: &'static str, name: &'static str) -> Call {
++    Call {
++        library,
++        name,
++        tokens: Vec::new(),
++    }
++}
++
++impl Call {
++    /// A scalar or a value with an `Abi` layout.
++    pub fn abi<T: Abi>(&mut self, value: &T) {
++        self.tokens.push(abi_token(value));
++    }
++    /// A string.
++    pub fn str(&mut self, s: &str) {
++        self.tokens.push(bytes_token(s.as_bytes()));
++    }
++    /// A byte slice.
++    pub fn bytes(&mut self, b: &[u8]) {
++        self.tokens.push(bytes_token(b));
++    }
++    /// A slice of `Abi` values, as their words.
++    pub fn slice<T: Abi>(&mut self, items: &[T]) {
++        self.tokens.push(words_token(items));
++    }
++    /// The call returned `()`.
++    pub fn ok_unit(self) {
++        self.finish("ok", None);
++    }
++    /// The call returned a scalar or `Abi` value.
++    pub fn ok_abi<T: Abi>(self, value: &T) {
++        let token = abi_token(value);
++        self.finish("ok", Some(token));
++    }
++    /// The call returned a string.
++    pub fn ok_str(self, s: &str) {
++        let token = bytes_token(s.as_bytes());
++        self.finish("ok", Some(token));
++    }
++    /// The call returned a byte vector.
++    pub fn ok_bytes(self, b: &[u8]) {
++        let token = bytes_token(b);
++        self.finish("ok", Some(token));
++    }
++    /// The call returned a vector of `Abi` values.
++    pub fn ok_slice<T: Abi>(self, items: &[T]) {
++        let token = words_token(items);
++        self.finish("ok", Some(token));
++    }
++    /// The call failed with `e`.
++    pub fn err<E: Abi>(self, e: &E) {
++        let token = abi_token(e);
++        self.finish("err", Some(token));
++    }
++    fn finish(self, status: &str, result: Option<String>) {
++        with_state(|state| {
++            state.library = self.library.to_string();
++            let mut line = String::from(self.name);
++            for token in self.tokens {
++                let token = intern(state, token);
++                line.push(' ');
++                line.push_str(&token);
++            }
++            line.push_str(" -> ");
++            line.push_str(status);
++            if let Some(token) = result {
++                let token = intern(state, token);
++                line.push(' ');
++                line.push_str(&token);
++            }
++            state.calls.insert(line);
++        });
++    }
++}
++
++/// Writes the golden file, merged with the file already there.
++pub fn flush() -> std::io::Result<()> {
++    let Some(path) = std::env::var_os(OUT_ENV) else {
++        return Ok(());
++    };
++    let (library, mut blobs, mut calls) = with_state(|s| {
++        (
++            s.library.clone(),
++            s.blobs.clone(),
++            s.calls.clone(),
++        )
++    });
++    let mut header = std::env::var(PROVENANCE_ENV).ok();
++    if let Ok(old) = std::fs::read_to_string(&path) {
++        for line in old.lines() {
++            if let Some(rest) = line.strip_prefix('@') {
++                if let Some((id, value)) = rest.split_once(' ') {
++                    blobs.insert(std::format!("@{id}"), value.to_string());
++                }
++            } else if let Some(p) = line.strip_prefix("#provenance ") {
++                header.get_or_insert_with(|| p.to_string());
++            } else if !line.starts_with('#') && !line.is_empty() {
++                calls.insert(line.to_string());
++            }
++        }
++    }
++    let mut out = std::format!("#golden calls v1 {library}\n");
++    if let Some(p) = header {
++        let _ = writeln!(out, "#provenance {p}");
++    }
++    for (id, value) in &blobs {
++        let _ = writeln!(out, "{id} {value}");
++    }
++    for call in &calls {
++        let _ = writeln!(out, "{call}");
++    }
++    std::fs::write(path, out)
++}
+diff --git a/crates/vesper-port-harness/src/lib.rs b/crates/vesper-port-harness/src/lib.rs
+index 74878a0b..b1ad8edb 100644
+--- a/crates/vesper-port-harness/src/lib.rs
++++ b/crates/vesper-port-harness/src/lib.rs
+@@ -55,6 +55,7 @@ use std::path::{Path, PathBuf};
+ use std::process::Command;
+ 
+ mod nested_build;
++mod record;
+ pub mod stage2;
+ 
+ /// Set to `1` to rewrite a stale committed binding instead of failing.
+@@ -421,7 +422,13 @@ impl Port {
+                 Some(generated) => {
+                     let expected = std::fs::read_to_string(&generated)
+                         .map_err(|e| format!("{}: {e}", generated.display()))?;
+-                    check_binding(&path, &expected)?;
++                    if std::env::var_os("VESPER_PORT_RECORD").is_some() {
++                        let instrumented = record::instrument_binding(&self.library, &expected)?;
++                        std::fs::write(&path, instrumented)
++                            .map_err(|e| format!("{}: {e}", path.display()))?;
++                    } else {
++                        check_binding(&path, &expected)?;
++                    }
+                 }
+                 None => println!(
+                     "cargo:warning={} was not checked: {OBJECT_ENV} is set without {GENERATED_BINDING_ENV}",
+diff --git a/crates/vesper-port-harness/src/record.rs b/crates/vesper-port-harness/src/record.rs
+new file mode 100644
+index 00000000..3540fe43
+--- /dev/null
++++ b/crates/vesper-port-harness/src/record.rs
+@@ -0,0 +1,176 @@
++//! Golden recording (used only at the `rust-compiler-final` tag): rewrites a
++//! generated binding so that each `pub fn` reports its call to
++//! `vesper_port_abi::record`. Handles the flat export ABI: scalars and
++//! `Abi` values, `&str`, `&[u8]`, `&[T]` arguments and `()`, scalar, `Abi`,
++//! `String` and `Vec<T>` results (also under `Result<_, E>`). Anything else
++//! is listed in the error, with its function name.
++
++/// Runtime counters the binding exports, which are no calls of the library.
++const SKIPPED: &[&str] = &["live_allocations"];
++
++/// A kind of value the recorder knows.
++enum Kind {
++    Abi,
++    Str,
++    Bytes,
++    Slice,
++    Unit,
++    String,
++    Vec(bool),
++}
++
++/// Index of the `)` that closes the `(` at `open`.
++fn matching_paren(text: &str, open: usize) -> Option<usize> {
++    let mut depth = 0i32;
++    for (i, c) in text.char_indices().skip(open) {
++        match c {
++            '(' => depth += 1,
++            ')' => {
++                depth -= 1;
++                if depth == 0 {
++                    return Some(i);
++                }
++            }
++            _ => {}
++        }
++    }
++    None
++}
++
++fn split_top(text: &str) -> Vec<String> {
++    let mut parts = Vec::new();
++    let (mut depth, mut start) = (0i32, 0);
++    for (i, c) in text.char_indices() {
++        match c {
++            '<' | '(' | '[' => depth += 1,
++            '>' | ')' | ']' => depth -= 1,
++            ',' if depth == 0 => {
++                parts.push(text[start..i].trim().to_string());
++                start = i + 1;
++            }
++            _ => {}
++        }
++    }
++    let rest = text[start..].trim();
++    if !rest.is_empty() {
++        parts.push(rest.to_string());
++    }
++    parts
++}
++
++fn arg_kind(ty: &str) -> Option<Kind> {
++    let ty = ty.trim();
++    Some(match ty {
++        "&str" | "&String" => Kind::Str,
++        "&[u8]" => Kind::Bytes,
++        _ if ty.starts_with("&[") && ty.ends_with(']') => Kind::Slice,
++        _ if ty.starts_with('&') || ty.contains("mut ") || ty.contains("impl ") => return None,
++        _ if ty.contains('\'') || ty.contains("dyn ") || ty.starts_with("Vec<") => return None,
++        _ => Kind::Abi,
++    })
++}
++
++fn result_kind(ty: &str) -> Option<Kind> {
++    let ty = ty.trim();
++    Some(match ty {
++        "()" => Kind::Unit,
++        "String" => Kind::String,
++        "Vec<u8>" => Kind::Vec(true),
++        _ if ty.starts_with("Vec<") => Kind::Vec(false),
++        _ if ty.starts_with('&') || ty.contains('\'') || ty.contains("dyn ") => return None,
++        _ => Kind::Abi,
++    })
++}
++
++fn record_ok(kind: &Kind, value: &str) -> String {
++    match kind {
++        Kind::Unit => "__rec.ok_unit()".into(),
++        Kind::String => format!("__rec.ok_str(&{value})"),
++        Kind::Vec(true) => format!("__rec.ok_bytes(&{value})"),
++        Kind::Vec(false) => format!("__rec.ok_slice(&{value})"),
++        _ => format!("__rec.ok_abi(&{value})"),
++    }
++}
++
++/// Rewrites `binding` so every `pub fn` records its call for `library`.
++pub fn instrument_binding(library: &str, binding: &str) -> Result<String, String> {
++    let mut out = String::new();
++    let mut unsupported = Vec::new();
++    for line in binding.split_inclusive('\n') {
++        let Some(rest) = line.strip_prefix("pub fn ") else {
++            out.push_str(line);
++            continue;
++        };
++        let Some(open) = rest.find('(') else {
++            out.push_str(line);
++            continue;
++        };
++        let name = &rest[..open];
++        if SKIPPED.contains(&name) {
++            out.push_str(line);
++            continue;
++        }
++        let Some(close) = matching_paren(rest, open) else {
++            out.push_str(line);
++            continue;
++        };
++        let tail = rest[close + 1..].trim_end().trim_end_matches('{').trim();
++        let ret = tail.strip_prefix("->").map(str::trim).unwrap_or("()");
++        let params = split_top(&rest[open + 1..close]);
++        let mut calls = String::new();
++        let mut names = Vec::new();
++        let mut ok = !name.contains('<');
++        for param in &params {
++            let Some((pname, pty)) = param.split_once(':') else {
++                ok = false;
++                continue;
++            };
++            let pname = pname.trim();
++            names.push(pname.to_string());
++            match arg_kind(pty) {
++                Some(Kind::Abi) => calls.push_str(&format!("    __rec.abi(&{pname});\n")),
++                Some(Kind::Str) => calls.push_str(&format!("    __rec.str({pname});\n")),
++                Some(Kind::Bytes) => calls.push_str(&format!("    __rec.bytes({pname});\n")),
++                Some(Kind::Slice) => calls.push_str(&format!("    __rec.slice({pname});\n")),
++                _ => ok = false,
++            }
++        }
++        let result = if let Some(inner) = ret.strip_prefix("Result<").and_then(|r| r.strip_suffix('>')) {
++            let parts = split_top(inner);
++            match (parts.first().and_then(|t| result_kind(t)), parts.len()) {
++                (Some(kind), 2) => format!(
++                    "    match &__out {{\n        Ok(__v) => {{ {} }}\n        Err(__e) => __rec.err(__e),\n    }}\n",
++                    record_ok(&kind, "*__v").replace("&*__v", "__v")
++                ),
++                _ => {
++                    ok = false;
++                    String::new()
++                }
++            }
++        } else {
++            match result_kind(ret) {
++                Some(kind) => format!("    {};\n", record_ok(&kind, "__out")),
++                None => {
++                    ok = false;
++                    String::new()
++                }
++            }
++        };
++        if !ok {
++            unsupported.push(name.to_string());
++            out.push_str(line);
++            continue;
++        }
++        let signature = format!("({}) -> {ret}", rest[open + 1..close].trim());
++        out.push_str(&format!(
++            "pub fn {name}{signature} {{\n    let mut __rec = vesper_port_abi::record::begin(\"{library}\", \"{name}\");\n{calls}    let __out = {name}_recorded({});\n{result}    __out\n}}\n\nfn {name}_recorded{}",
++            names.join(", "),
++            &rest[open..]
++        ));
++    }
++    if unsupported.is_empty() {
++        Ok(out)
++    } else {
++        Err(format!("unsupported for recording: {}", unsupported.join(", ")))
++    }
++}

@@ -1,0 +1,108 @@
+// Replays data/byte-string-run.calls: each `run <source> -> ok <stdout>` row
+// writes the source to `main.ves` in a scratch directory, runs
+// `$VESPER run main.ves` there, and requires exit status 0 and the recorded
+// stdout, byte for byte. The rows were recorded from the compiler at the
+// rust-compiler-final tag; the Rust test (tests/byte_string_run.rs) compared
+// the trimmed stdout of the same three programs.
+use @vesper-std/env::{var};
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run};
+use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path, write_file};
+use @vesper-test/golden::{Call, Index, arg, call, call_count, decode_bytes, index, result};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const SCRATCH_PARENT: Str = "/tmp";
+const SOURCE_FILE: Str = "main.ves";
+const RUN_COMMAND: Str = "run";
+const TIMEOUT_MS: u64 = 60000;
+const CAPTURE_BYTES: u64 = 65536;
+// The fewest rows the golden must still hold (recorded: 3).
+const LEAST_ROWS: u64 = 3;
+
+fn golden() -> Str {
+    include_str("data/byte-string-run.calls")
+}
+
+// Whether `$VESPER run` of the source prints the expected stdout and exits 0.
+fn run_matches(
+    in compiler: Str,
+    in scratch: ScratchDir,
+    in source: Slice[u8],
+    in expected: Slice[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let file = match write_file(in scratch, in SOURCE_FILE, in source) {
+        Result::Ok(file) => file,
+        Result::Err(_) => return false,
+    };
+    let directory = path(in scratch);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in directory.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in RUN_COMMAND) != Result::Ok(())
+        || add_arg(inout spec, in file.as_str()) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    match run(sink spec) {
+        Result::Ok(output) => {
+            match output.completion {
+                Completion::Exited(status) =>
+                    status.exited
+                        && status.code == 0
+                        && !output.truncated
+                        && output.stdout_bytes.as_slice().eq(in expected),
+                _ => false,
+            }
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn replay_row(
+    in compiler: Str,
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let (a, b) = arg(in text, in ix, c, 0);
+    let source = decode_bytes(in text[a..b]);
+    let (e, f) = result(in text, in ix, c);
+    let expected = decode_bytes(in text[e..f]);
+    match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => {
+            let matched = run_matches(
+                in compiler,
+                in scratch,
+                in source.as_slice(),
+                in expected.as_slice()
+            );
+            close(sink scratch);
+            matched
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn replay_all() -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return false,
+    };
+    let text = golden().as_bytes();
+    let ix = index(in text);
+    let mut all_match = true;
+    for i in 0..call_count(in ix) {
+        all_match = all_match && replay_row(in compiler.as_str(), in text, in ix, call(in ix, i));
+    }
+    all_match && call_count(in ix) >= LEAST_ROWS
+}
+
+// Exit status of a replay that matched every row, and of one that did not.
+const EXIT_MATCHED: u64 = 0;
+const EXIT_DIFFERED: u64 = 1;
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if replay_all() { EXIT_MATCHED } else { EXIT_DIFFERED }
+}
