@@ -138,6 +138,27 @@ fn record(after: u64, digest: u8) -> CommitRecord {
 }
 
 #[test]
+fn quarry_sink_recovers_across_repeated_checkpoints() {
+    let (mut sink, _) = QuarrySink::open(SimDevice::new(), DbLimits::default(), l()).unwrap();
+    let mut outputs = Vec::new();
+    for epoch in 1..=24 {
+        let current = record(epoch, epoch as u8);
+        let output = (epoch, set(&[(&[epoch as i64, 2], 1)]));
+        sink.commit(&current, std::slice::from_ref(&output))
+            .unwrap();
+        outputs.push(output);
+        assert_eq!(
+            sink.commit(&record(epoch - 1, 0), &[]),
+            Err(Error::Checkpoint("sink offset regression"))
+        );
+        assert_eq!(sink.last_commit().unwrap(), Some(current));
+    }
+    sink.crash().unwrap();
+    assert_eq!(sink.last_commit().unwrap(), Some(record(24, 24)));
+    assert_eq!(sink.outputs().unwrap(), outputs);
+}
+
+#[test]
 fn quarry_sink_commits_atomically_at_every_crash_point() {
     let mut dev = SimDevice::new();
     {

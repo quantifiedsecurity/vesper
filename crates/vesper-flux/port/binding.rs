@@ -560,6 +560,38 @@ impl Abi for SinkCursor {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SinkDecision {
+    Abort,
+    Commit,
+    CommitThenCheckpoint,
+}
+
+impl Abi for SinkDecision {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            SinkDecision::Abort => {
+                out[0] = 0;
+            }
+            SinkDecision::Commit => {
+                out[0] = 1;
+            }
+            SinkDecision::CommitThenCheckpoint => {
+                out[0] = 2;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => SinkDecision::Abort,
+            1 => SinkDecision::Commit,
+            2 => SinkDecision::CommitThenCheckpoint,
+            tag => panic!("invalid SinkDecision tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SinkErr {
     AnotherCircuit,
     OffsetRegression,
@@ -980,6 +1012,7 @@ const _: () = assert!(<FrErr as Abi>::WORDS == 1);
 const _: () = assert!(<KwErr as Abi>::WORDS == 4);
 const _: () = assert!(<LogErr as Abi>::WORDS == 1);
 const _: () = assert!(<SinkCursor as Abi>::WORDS == 4);
+const _: () = assert!(<SinkDecision as Abi>::WORDS == 1);
 const _: () = assert!(<SinkErr as Abi>::WORDS == 1);
 const _: () = assert!(<SinkWrite as Abi>::WORDS == 1);
 const _: () = assert!(<ZErr as Abi>::WORDS == 1);
@@ -1099,6 +1132,7 @@ unsafe extern "C" {
     fn vesper_flux_sk_scan_finish(result: *mut u64, scan: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_sk_scan_new(result: *mut u64) -> i64;
     fn vesper_flux_sk_scan_row(scan: *mut u64, bytes: *mut u64, max_columns: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_sk_settle(result: *mut u64, cursor: *mut u64, written: i64, checkpoint_every: i64, since_checkpoint: *mut u64) -> i64;
     fn vesper_flux_sk_write(result: *mut u64, cursor: *mut u64, count: i64, replace: i64, epoch: i64, width: i64, cells: *mut u64, max_value: i64, bytes: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_zacc_add(a: *mut u64, input: i64, row: *mut u64, whi: i64, wlo: i64, fail: *mut u64) -> i64;
     fn vesper_flux_zacc_finish(a: *mut u64, input: i64, fail: *mut u64) -> i64;
@@ -2532,6 +2566,19 @@ pub fn sk_scan_row(scan: &mut SinkScan, bytes: &[u8], max_columns: u64) -> Resul
         1 => Err(<SinkErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_flux_sk_scan_row"),
     }
+}
+
+/// Calls `sk_settle` of the Vesper library `flux` (`vesper_flux_sk_settle`).
+pub fn sk_settle(cursor: &repr::SinkCursor, written: bool, checkpoint_every: u64, since_checkpoint: &mut u64) -> SinkDecision {
+    let mut result = [0u64; 1];
+    let mut arg_since_checkpoint = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*since_checkpoint, &mut arg_since_checkpoint);
+    // SAFETY: `vesper_flux_sk_settle` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_sk_settle(result.as_mut_ptr(), (cursor as *const repr::SinkCursor).cast_mut().cast::<u64>(), written as i64, checkpoint_every as i64, arg_since_checkpoint.as_mut_ptr()) };
+    *since_checkpoint = <u64 as Abi>::get(&arg_since_checkpoint);
+    <SinkDecision as Abi>::get(&result[0..])
 }
 
 /// Calls `sk_write` of the Vesper library `flux` (`vesper_flux_sk_write`).

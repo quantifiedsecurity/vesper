@@ -40,10 +40,20 @@ The scan borrows each record, keeps only its epoch, kind and width for
 validation, then returns the commit record index and output count.
 The Rust loader is the default and the comparison oracle.
 
+Enable `vesper-quarry-txn` to include the scan and use Vesper for the
+write order and the decision to abort, commit or checkpoint. The final
+insert or update must succeed before Vesper proposes a checkpoint count.
+The host publishes that count and the new record after Quarry commits,
+before it attempts the checkpoint. A checkpoint error can therefore
+follow a durable commit. The host retains the database handles and I/O.
+
 | Check | Coverage |
 | --- | --- |
 | `recovery_matches_scan_order_and_error_precedence` | All 16,105 sequences of zero to four records from eleven fixtures. Checks unordered outputs, missing or duplicate declarations, duplicate commits, malformed rows, unsigned epoch limits and error precedence. |
 | `quarry_sink_commits_atomically_at_every_crash_point` | 400 simulated crash points with both outcomes for unsynced writes. |
+| `transaction_writes_match_epoch_and_row_order` | 442 insert and replacement plans with varying widths and row counts. |
+| `only_completed_writes_advance_checkpoint_cadence` | Incomplete plans, rejected final writes and zero intervals across three checkpoint cycles. |
+| `quarry_sink_recovers_across_repeated_checkpoints` | 24 commits interleaved with rejected offsets, followed by simulated crash recovery. |
 | `quarry_sink_keeps_empty_epoch_deltas` | Reopens epoch declarations without output rows. |
 | `end_to_end_over_files_with_kill_resume_and_rescale` | Uses the filesystem device and restores a checkpoint with a new worker count. |
 | `cluster_over_a_quarry_sink_survives_faults_at_many_steps` | Checks recovery during scheduled cluster failures. |
@@ -51,6 +61,10 @@ The Rust loader is the default and the comparison oracle.
 Run `cargo test --release -p vesper-flux --features vesper-quarry-scan --lib --test sources_sinks`.
 For scan timing, run `cargo test --release -p vesper-flux --features vesper-quarry-scan --lib recovery_abba -- --ignored --nocapture`.
 Both timing arms operate on the same decoded database scan and exclude storage I/O.
+
+Run `cargo test --release -p vesper-flux --features vesper-quarry-txn --lib transaction_abba -- --ignored --nocapture`
+to time 32 transactions of eight rows on a fresh Quarry simulated device
+per arm. Each arm checks the recovered record and all outputs outside the timer.
 
 ## Replay
 

@@ -431,6 +431,50 @@ impl<D: CrashMedium> QuarrySink<D> {
     pub fn into_device(self) -> Option<D> {
         self.db.map(|d| d.into_device())
     }
+    fn write_planned(
+        cursor: &mut crate::port::binding::repr::SinkCursor,
+        db: &mut Db<D>,
+        txn: &mut Txn,
+        at: Option<RecordId>,
+        record: &CommitRecord,
+        outputs: &[(u64, ZSet)],
+    ) -> Result<RecordId, Error> {
+        use crate::port::binding::{self, SinkWrite};
+        let mut bytes = Vec::new();
+        loop {
+            let (epoch, width, cells) = outputs
+                .get(cursor.delta as usize)
+                .map_or((0, 0, &[][..]), |(epoch, delta)| {
+                    (*epoch, delta.width as u64, delta.cells.as_slice())
+                });
+            let action = binding::sk_write(
+                cursor,
+                outputs.len() as u64,
+                at.is_some(),
+                epoch,
+                width,
+                cells,
+                MAX_VALUE as u64,
+                &mut bytes,
+            )
+            .map_err(crate::port::sink_error)?;
+            match action {
+                SinkWrite::Append => {
+                    db.insert(txn, &bytes).map_err(dberr)?;
+                    bytes.clear();
+                }
+                SinkWrite::ReplaceCommit => {
+                    let id = at.ok_or(Error::Storage("sink record"))?;
+                    db.update(txn, id, &encode_record(record)).map_err(dberr)?;
+                    return Ok(id);
+                }
+                SinkWrite::InsertCommit => {
+                    return db.insert(txn, &encode_record(record)).map_err(dberr);
+                }
+            }
+        }
+    }
+
     fn commit_txn(
         db: &mut Db<D>,
         txn: &mut Txn,
@@ -438,43 +482,6 @@ impl<D: CrashMedium> QuarrySink<D> {
         record: &CommitRecord,
         outputs: &[(u64, ZSet)],
     ) -> Result<RecordId, Error> {
-        if cfg!(feature = "vesper-quarry-txn") {
-            use crate::port::binding::{self, SinkWrite};
-            let mut cursor = binding::sk_begin();
-            let mut bytes = Vec::new();
-            loop {
-                let (epoch, width, cells) = outputs
-                    .get(cursor.delta as usize)
-                    .map_or((0, 0, &[][..]), |(epoch, delta)| {
-                        (*epoch, delta.width as u64, delta.cells.as_slice())
-                    });
-                let action = binding::sk_write(
-                    &mut cursor,
-                    outputs.len() as u64,
-                    at.is_some(),
-                    epoch,
-                    width,
-                    cells,
-                    MAX_VALUE as u64,
-                    &mut bytes,
-                )
-                .map_err(crate::port::sink_error)?;
-                match action {
-                    SinkWrite::Append => {
-                        db.insert(txn, &bytes).map_err(dberr)?;
-                        bytes.clear();
-                    }
-                    SinkWrite::ReplaceCommit => {
-                        let id = at.ok_or(Error::Storage("sink record"))?;
-                        db.update(txn, id, &encode_record(record)).map_err(dberr)?;
-                        return Ok(id);
-                    }
-                    SinkWrite::InsertCommit => {
-                        return db.insert(txn, &encode_record(record)).map_err(dberr);
-                    }
-                }
-            }
-        }
         for (epoch, delta) in outputs {
             db.insert(txn, &encode_epoch(*epoch, delta.width)?)
                 .map_err(dberr)?;
@@ -492,6 +499,50 @@ impl<D: CrashMedium> QuarrySink<D> {
             None => db.insert(txn, &bytes).map_err(dberr),
         }
     }
+
+    fn commit_with_plan<const VESPER: bool>(
+        &mut self,
+        record: &CommitRecord,
+        outputs: &[(u64, ZSet)],
+    ) -> Result<(), Error> {
+        let previous = self.record;
+        check_commit(previous.as_ref().map(|(_, r)| r), record, outputs)?;
+        let mut next_count = self.commits;
+        let db = self.db()?;
+        let mut txn = db.begin().map_err(dberr)?;
+        let at = previous.map(|(id, _)| id);
+        let (written, checkpoint) = if VESPER {
+            use crate::port::binding::{self, SinkDecision};
+            let mut cursor = binding::sk_begin();
+            let written = Self::write_planned(&mut cursor, db, &mut txn, at, record, outputs);
+            let decision =
+                binding::sk_settle(&cursor, written.is_ok(), CHECKPOINT_EVERY, &mut next_count);
+            let result = match decision {
+                SinkDecision::Abort => written.and(Err(Error::Storage("sink record"))),
+                _ => written,
+            };
+            (result, decision == SinkDecision::CommitThenCheckpoint)
+        } else {
+            let result = Self::commit_txn(db, &mut txn, at, record, outputs);
+            next_count += 1;
+            (result, next_count.is_multiple_of(CHECKPOINT_EVERY))
+        };
+        let id = match written {
+            Ok(id) => id,
+            Err(e) => {
+                // Preserve the first failure even if rollback also fails.
+                let _ = db.abort(txn);
+                return Err(e);
+            }
+        };
+        db.commit(txn).map_err(dberr)?;
+        self.record = Some((id, *record));
+        self.commits = next_count;
+        if checkpoint {
+            self.db()?.checkpoint().map_err(dberr)?;
+        }
+        Ok(())
+    }
 }
 impl<D: CrashMedium> CommitSink for QuarrySink<D> {
     fn last_commit(&mut self) -> Result<Option<CommitRecord>, Error> {
@@ -499,27 +550,7 @@ impl<D: CrashMedium> CommitSink for QuarrySink<D> {
         Ok(self.record.map(|(_, r)| r))
     }
     fn commit(&mut self, record: &CommitRecord, outputs: &[(u64, ZSet)]) -> Result<(), Error> {
-        let previous = self.record;
-        check_commit(previous.as_ref().map(|(_, r)| r), record, outputs)?;
-        let db = self.db()?;
-        let mut txn = db.begin().map_err(dberr)?;
-        match Self::commit_txn(db, &mut txn, previous.map(|(id, _)| id), record, outputs) {
-            Ok(id) => {
-                db.commit(txn).map_err(dberr)?;
-                self.record = Some((id, *record));
-            }
-            Err(e) => {
-                // Roll back; if even that fails the store is poisoned and the
-                // next crash recovery rolls the transaction back.
-                let _ = db.abort(txn);
-                return Err(e);
-            }
-        }
-        self.commits += 1;
-        if self.commits.is_multiple_of(CHECKPOINT_EVERY) {
-            self.db()?.checkpoint().map_err(dberr)?;
-        }
-        Ok(())
+        self.commit_with_plan::<{ cfg!(feature = "vesper-quarry-txn") }>(record, outputs)
     }
     fn crash(&mut self) -> Result<(), Error> {
         let dev = self
@@ -631,6 +662,51 @@ fn scan_candidate<I: Copy>(rows: &[(I, Vec<u8>)], limits: Limits) -> Result<Reco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_completed_writes_advance_checkpoint_cadence() {
+        use crate::port::binding::{self, SinkDecision, SinkWrite};
+        let mut count = 0;
+        for commit in 1..=3 * CHECKPOINT_EVERY {
+            let before = count;
+            let mut cursor = binding::sk_begin();
+            assert_eq!(
+                binding::sk_settle(&cursor, true, CHECKPOINT_EVERY, &mut count),
+                SinkDecision::Abort
+            );
+            assert_eq!(count, before);
+            assert_eq!(
+                binding::sk_write(
+                    &mut cursor,
+                    0,
+                    false,
+                    0,
+                    0,
+                    &[],
+                    MAX_VALUE as u64,
+                    &mut Vec::new()
+                ),
+                Ok(SinkWrite::InsertCommit)
+            );
+            for (written, interval) in [(false, CHECKPOINT_EVERY), (true, 0)] {
+                assert_eq!(
+                    binding::sk_settle(&cursor, written, interval, &mut count),
+                    SinkDecision::Abort
+                );
+                assert_eq!(count, before);
+            }
+            let expected = if commit.is_multiple_of(CHECKPOINT_EVERY) {
+                SinkDecision::CommitThenCheckpoint
+            } else {
+                SinkDecision::Commit
+            };
+            assert_eq!(
+                binding::sk_settle(&cursor, true, CHECKPOINT_EVERY, &mut count),
+                expected
+            );
+            assert_eq!(count, commit % CHECKPOINT_EVERY);
+        }
+    }
 
     #[test]
     fn transaction_writes_match_epoch_and_row_order() {
@@ -781,6 +857,53 @@ mod tests {
         eprintln!(
             "Quarry recovery over {} entries, Vesper/Rust median {:.3}x, samples {ratios:?}",
             rows.len(),
+            ratios[SAMPLES / 2]
+        );
+    }
+
+    #[test]
+    #[ignore = "manual ABBA timing in an optimized build"]
+    fn transaction_abba() {
+        const EPOCHS: u64 = 4 * CHECKPOINT_EVERY;
+        const ROWS: i64 = 8;
+        const SAMPLES: usize = 9;
+        let outputs: Vec<_> = (1..=EPOCHS)
+            .map(|epoch| {
+                let cells = (0..ROWS).flat_map(|row| [row, 1]).collect();
+                (epoch, ZSet::from_cells(1, cells))
+            })
+            .collect();
+        fn measure<const VESPER: bool>(outputs: &[(u64, ZSet)]) -> f64 {
+            let (mut sink, _) =
+                QuarrySink::open(SimDevice::new(), DbLimits::default(), Limits::default()).unwrap();
+            let start = std::time::Instant::now();
+            for entry in outputs {
+                sink.commit_with_plan::<VESPER>(
+                    &sample_record(1, entry.0, 2),
+                    std::slice::from_ref(entry),
+                )
+                .unwrap();
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            sink.crash().unwrap();
+            assert_eq!(
+                sink.last_commit().unwrap(),
+                Some(sample_record(1, EPOCHS, 2))
+            );
+            assert_eq!(sink.outputs().unwrap(), outputs);
+            elapsed
+        }
+        let mut ratios = [0.0; SAMPLES];
+        for ratio in &mut ratios {
+            let a = measure::<false>(&outputs);
+            let b = measure::<true>(&outputs);
+            let b2 = measure::<true>(&outputs);
+            let a2 = measure::<false>(&outputs);
+            *ratio = (b + b2) / (a + a2);
+        }
+        ratios.sort_by(f64::total_cmp);
+        eprintln!(
+            "Quarry commits Vesper/Rust median {:.3}x, samples {ratios:?}",
             ratios[SAMPLES / 2]
         );
     }
