@@ -619,7 +619,7 @@ fn ingest(
             s.rx.highest = end;
         },
         Option::None => {
-            if !s.flags.reset {
+            if !s.flags.reset && !s.flags.all_read {
                 let ok = insert(inout s, inout t.data, inout t.have, off, in bytes);
                 if !ok {
                     flow_error();
@@ -632,6 +632,7 @@ fn ingest(
         s.flags.final_size = end;
     }
     if !s.flags.reset
+        && !s.flags.all_read
         && !s.readable_signalled
         && (s.rx.contig > s.rx.read || recv_stream_state(s.flags, in s.rx) == RecvState::DataRecvd)
     {
@@ -834,6 +835,9 @@ pub fn warp_read(inout t: WarpTransport, id: u64, inout dst: Slice[u8]) -> Read 
         s.flags.reset_read = true;
         t.streams.try_set(i, s);
         return Read { len: 0, fin: false, reset: Option::Some(s.reset_code) };
+    }
+    if s.flags.all_read {
+        return Read { len: 0, fin: true, reset: Option::None };
     }
     let len = read_bytes(inout s, in t.data.as_slice(), inout t.have, inout dst);
     t.consumed = t.consumed +% len;
@@ -1104,6 +1108,35 @@ pub fn warp_stop(inout t: WarpTransport, id: u64, code: u64) {
     }
 }
 
+// An application that has dropped its stopped readers can call this
+// after processing incoming packets. STOP_SENDING alone is only a
+// request. A peer whose FIN was already acknowledged need not reset.
+// Keep waiting until the final size is known so that every discarded
+// offset, including any gaps, counts against connection credit once.
+pub fn warp_discard_stopped(inout t: WarpTransport) {
+    for i in 0..t.streams.len() {
+        if let Option::Some(stream) = t.streams.try_get(i) {
+            let mut s = stream;
+            if s.retired
+                || !s.requested_stop
+                || !s.flags.has_final_size
+                || s.flags.all_read
+                || s.flags.reset_read
+            {
+                continue;
+            }
+            if s.flags.reset {
+                // Ingest already accounted for the unread suffix.
+                s.flags.reset_read = true;
+            } else {
+                t.consumed = t.consumed +% (s.flags.final_size -% s.rx.read);
+                s.flags.all_read = true;
+            }
+            t.streams.try_set(i, s);
+        }
+    }
+}
+
 pub fn warp_priority(inout t: WarpTransport, id: u64, urgency: u8, incremental: bool) {
     let i = find(in t, id);
     match t.streams.try_get(i) {
@@ -1329,4 +1362,110 @@ pub fn warp_control(inout t: WarpTransport, inout dst: Slice[u8]) -> u64 {
         }
     }
     at
+}
+
+test {
+    fn stop_params(uni: bool) -> PeerParams {
+        PeerParams {
+            initial_max_data: 4,
+            initial_max_stream_data_bidi_local: 4,
+            initial_max_stream_data_bidi_remote: 4,
+            initial_max_stream_data_uni: 4,
+            initial_max_streams_bidi: if uni { 0 } else { 1 },
+            initial_max_streams_uni: if uni { 1 } else { 0 }
+        }
+    }
+
+    fn test_discard_after_fin_reclaims_unread_suffix_and_slot() -> bool {
+        handle Fail[WarpError] in {
+            let mut t = transport(true, stop_params(true), stop_params(true), 1);
+            t.track_delivery = true;
+            let mut buf = ChunkSeq::new[u8]();
+            buf.resize(32, 0);
+            let received = warp_receive(inout t, in "\x0b\x02\x04test".as_bytes());
+            let id = warp_accept(inout t);
+            let prefix = warp_read(inout t, UNI, inout buf[0..1]);
+            warp_stop(inout t, UNI, 0);
+            warp_discard_stopped(inout t);
+            warp_discard_stopped(inout t);
+            let n = warp_control(inout t, inout buf.as_slice_mut());
+            received == Result::Ok(())
+                && id == Option::Some(UNI)
+                && prefix.len == 1
+                && !prefix.fin
+                && n > 0
+                && t.consumed == 4
+                && t.advertised == 8
+                && !warp_known(in t, UNI, true)
+                && t.local.initial_max_streams_uni == 2
+                && warp_receive(inout t, in "\x0b\x06\x04next".as_bytes()) == received
+                && warp_accept(inout t) == Option::Some(UNI +% STRIDE)
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_discard_awaits_final_size_and_counts_reset_once() -> bool {
+        handle Fail[WarpError] in {
+            let mut t = transport(true, stop_params(true), stop_params(true), 1);
+            t.track_delivery = true;
+            let mut buf = ChunkSeq::new[u8]();
+            buf.resize(32, 0);
+            let first = warp_receive(inout t, in "\x0a\x02\x01x".as_bytes());
+            let id = warp_accept(inout t);
+            warp_stop(inout t, UNI, 0);
+            warp_discard_stopped(inout t);
+            let waiting = warp_known(in t, UNI, true) && t.consumed == 0;
+            let reset = warp_receive(inout t, in "\x04\x02\x00\x04".as_bytes());
+            warp_discard_stopped(inout t);
+            let dup = warp_receive(inout t, in "\x04\x02\x00\x04".as_bytes());
+            warp_discard_stopped(inout t);
+            let n = warp_control(inout t, inout buf.as_slice_mut());
+            first == Result::Ok(())
+                && id == Option::Some(UNI)
+                && waiting
+                && reset == first
+                && dup == first
+                && n > 0
+                && t.consumed == 4
+                && t.advertised == 8
+                && !warp_known(in t, UNI, true)
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_discard_does_not_reopen_a_finished_read_half() -> bool {
+        handle Fail[WarpError] in {
+            let mut t = transport(true, stop_params(false), stop_params(false), 1);
+            t.track_delivery = true;
+            let mut buf = ChunkSeq::new[u8]();
+            buf.resize(32, 0);
+            let first = warp_receive(inout t, in "\x0a\x00\x02xy".as_bytes());
+            let id = warp_accept(inout t);
+            warp_stop(inout t, 0, 0);
+            // STOP_SENDING itself must preserve a pending read.
+            let read = warp_read(inout t, 0, inout buf[0..1]);
+            let fin = warp_receive(inout t, in "\x0f\x00\x03\x01z".as_bytes());
+            warp_discard_stopped(inout t);
+            let late = warp_receive(inout t, in "\x0e\x00\x02\x01w".as_bytes());
+            let end = warp_read(inout t, 0, inout buf.as_slice_mut());
+            first == Result::Ok(())
+                && id == Option::Some(0)
+                && read.len == 1
+                && fin == first
+                && late == first
+                && end.fin
+                && end.len == 0
+                && t.consumed == 4
+                && warp_known(in t, 0, false)
+                && warp_receive(inout t, in "\x0b\x00\x01x".as_bytes())
+                    == Result::Err(WarpError::ReceiveLimits(RecvErr::FinalSize))
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
 }
