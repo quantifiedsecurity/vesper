@@ -5,6 +5,8 @@
 // (@vesper/lsp-features' `lens_repair_bytes`) cuts each damaged function,
 // header or member and closes it, and names the regions it cut.
 use @vesper/front::{parse_editor_tables};
+use @vesper/front::diag::{diagnostic_number};
+use @vesper/lsp-features::json::{put_u64};
 use @vesper/lsp-features::{lens_repair_bytes};
 use self::lens::{put_word};
 
@@ -12,7 +14,7 @@ const WORD_BYTES: u64 = 8;
 const NONE64: u64 = 18446744073709551615;
 const NEWLINE: u8 = 10;
 const TAB: u8 = 9;
-const ZERO_DIGIT: u8 = 48;
+pub const ZERO_DIGIT: u8 = 48;
 const NINE_DIGIT: u8 = 57;
 const DECIMAL: u64 = 10;
 const NO_LIMIT_OVERRIDE: u64 = 0;
@@ -109,6 +111,60 @@ const KIND_MEMBER: Str = "member";
 const REGION_BODY: u64 = 0;
 const REGION_HEADER: u64 = 1;
 const REGION_MEMBER: u64 = 2;
+
+// A published diagnostic's code: `E`, then the number in four digits.
+pub const CODE_WIDTH: u64 = 4;
+pub const LETTER_E: u8 = 69;
+
+// The editor's recovery parse of `source` as the checker's diagnostic fields
+// (their count, then each diagnostic's code, message, span, no related labels
+// and no help), which is what `Session::diagnostics` publishes for a parse
+// failure. None when the recovery parse produced no tables or no diagnostic,
+// or has more than the editor profile publishes.
+pub fn recovery_syntax(in source: Str) -> Option[ChunkSeq[u8]] {
+    let rows = parse_editor_tables(in source, NO_LIMIT_OVERRIDE, NO_LIMIT_OVERRIDE);
+    if word_at(in rows, HEADER_STATUS) != TABLES_OK {
+        return Option::None;
+    }
+    let count = word_at(in rows, HEADER_DIAGNOSTICS);
+    if count == 0 || count > EDITOR_MAX_DIAGNOSTICS {
+        return Option::None;
+    }
+    let mut at = wrapping_add(
+        HEADER_WORDS,
+        wrapping_add(
+            wrapping_mul(word_at(in rows, HEADER_LEAVES), LEAF_WORDS),
+            wrapping_mul(word_at(in rows, HEADER_NODES), NODE_WORDS)
+        )
+    );
+    let mut fields = ChunkSeq::new[u8]();
+    put_word(inout fields, count);
+    for _ in 0..count {
+        let mut digits = ChunkSeq::new[u8]();
+        put_u64(inout digits, diagnostic_number(wrapping_u8(word_at(in rows, at))));
+        put_word(inout fields, wrapping_add(CODE_WIDTH, 1));
+        fields.push(LETTER_E);
+        for _ in digits.len()..CODE_WIDTH {
+            fields.push(ZERO_DIGIT);
+        }
+        fields.extend(in digits.as_slice());
+        let length = word_at(in rows, wrapping_add(at, DIAGNOSTIC_TEXT_LEN));
+        put_word(inout fields, length);
+        for k in 0..length {
+            fields.push(wrapping_u8(word_at(
+                in rows,
+                wrapping_add(wrapping_add(at, DIAGNOSTIC_HEAD_WORDS), k)
+            )));
+        }
+        put_word(inout fields, word_at(in rows, wrapping_add(at, DIAGNOSTIC_START)));
+        put_word(inout fields, word_at(in rows, wrapping_add(at, DIAGNOSTIC_END)));
+        // No related labels, then no help text.
+        put_word(inout fields, 0);
+        put_word(inout fields, 0);
+        at = wrapping_add(at, wrapping_add(DIAGNOSTIC_HEAD_WORDS, length));
+    }
+    Option::Some(fields)
+}
 
 // The words of a region in the Lens view input: kind, declaration start,
 // scope start, scope end and cut.

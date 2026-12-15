@@ -3761,6 +3761,21 @@ fn analyze_checked_pass(
     let sorted = lint_sorted_functions(in module);
     let referenced = value_references(in module);
     let effect_rule = rule_for_number(CODE_NUMBER_UNUSED_EFFECT);
+    // A function whose own report is allowed keeps its declared row for its
+    // callers, because no edit will remove it. When the rule is allowed
+    // everywhere, no edit removes any row, so every body is analyzed as
+    // usual and the allowed findings are still counted as suppressed.
+    let mut effect_visible = lint_severity(in levels, effect_rule) > LEVEL_ALLOW;
+    for i in 0..scopes.entries.len() {
+        match scopes.entries.try_get(i) {
+            Option::Some(scope) => {
+                if scope.lint == effect_rule && scope.level > LEVEL_ALLOW {
+                    effect_visible = true;
+                }
+            },
+            Option::None => {},
+        }
+    }
     for fi in 0..sorted.len() {
         let id = sorted.try_get(fi).unwrap_or(none());
         let node = lint_fn_node(in module, id);
@@ -3772,7 +3787,7 @@ fn analyze_checked_pass(
                 effective_level(in scopes, in levels, effect_rule, lo, hi) > LEVEL_ALLOW,
             Option::None => false,
         };
-        if !enabled
+        if (!enabled && effect_visible)
             || (expanded && !package_graph)
             || referenced.try_get(widen_u64(node.name)).unwrap_or(true)
             || (semver_safe && !private_function(in module, id, node.name))
@@ -3863,6 +3878,7 @@ fn analyze_checked_pass(
         let mut code_id: u64 = CODE_OVERBROAD;
         let mut emit = true;
         let mut projection_reads = false;
+        let mut strict_projection = false;
         if rule == RULE_UNUSED_EFFECT {
             code_id = CODE_UNUSED_EFFECT;
             effect_index = word(in result, at);
@@ -3956,7 +3972,14 @@ fn analyze_checked_pass(
                     in paths
                 );
             let authored_projection = list_len(in module, p.projections) != 0;
-            emit = strict;
+            // Rust reports an unprojected record parameter unless every one of
+            // its fields is written whole, with or without a strictly
+            // narrower signature to offer: a read of the remaining fields only
+            // keeps the finding from being fixable. The analysis has already
+            // dropped the parameters that write every field.
+            let reported = !authored_projection;
+            strict_projection = strict;
+            emit = strict || reported;
             if strict
                 && (!expanded || package_graph)
                 && map_span(in mappings, start, end).is_some()
@@ -4040,7 +4063,7 @@ fn analyze_checked_pass(
                 put(inout msg_buf, in PROJECTION_REVIEW_ADVISORY);
             }
         }
-        if emit && projection_reads {
+        if emit && strict_projection && projection_reads {
             put(inout msg_buf, in "; consider a shared in projection for the read-only leaves");
         }
         at = wrapping_add(
@@ -7906,6 +7929,18 @@ test {
             && !repeat.declined
             && repeat.error.as_bytes().len() == 0
             && repeat.candidate.len() == 0
+    }
+
+    fn test_l0101_reports_reads_that_cover_the_other_fields() -> bool {
+        let source = "copy struct Pair { hits: u64, limit: u64 }\nfn update(inout pair: Pair) { pair.hits = pair.limit; }\nfn whole(inout both: Pair) { both.hits = 1; both.limit = 2; }";
+        let run = lint_prepare(in source.as_bytes(), true, in "", false);
+        !run.declined
+            && run.error.as_bytes().len() == 0
+            && contains(
+                in run.stdout.as_slice(),
+                in "inout pair mutates {hits} and reads {limit}; narrower signature needs caller review"
+            )
+            && !contains(in run.stdout.as_slice(), in "inout both")
     }
 
     fn test_l0101_narrows_nested_mixed_access_with_signature_exclusions() -> bool {

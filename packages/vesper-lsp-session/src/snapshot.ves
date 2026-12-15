@@ -12,19 +12,21 @@ use @vesper/front::diag::{diagnostic_number, diags_new};
 use @vesper/front::lex::{lex_with_limits};
 use @vesper/front::parse::{parse_tokens};
 use @vesper/front::util::{u8_at, w32};
-use @vesper/lsp-features::json::{put_u64};
+use @vesper/lsp-features::json::{put, put_u64};
+use @vesper/lsp-publish::{publish_params, publish_params_recovering};
 use self::answer::{Answer};
 use self::budget::{Verdict, diagnostics_verdict, verdict_reason};
 use self::lens::{put_word};
-use self::publish::{MAX_DIAGNOSTICS, budget_input};
+use self::recovery::{CODE_WIDTH, LETTER_E, ZERO_DIGIT, recovery_syntax};
+use self::publish::{
+    MAX_DIAGNOSTICS, TAG_PARSE, TAG_UNSUPPORTED, budget_input, diagnostics_input, publish_checked,
+    reason_input, source_digest_hex
+};
 use self::unavailable::{guard_unavailable, diagnostic_unavailable};
 
 const MAX_SOURCE_BYTES: u64 = 131072;
 const MAX_TOKENS: u64 = 16384;
 const PARSE_LIMIT: u64 = 3;
-const CODE_WIDTH: u64 = 4;
-const LETTER_E: u8 = 69;
-const DIGIT_ZERO: u8 = 48;
 const SOURCE_OVER: Str = "analysis source byte budget exceeded";
 const LEX_OVER: Str = "analysis lexical limits exceeded";
 const PARSE_OVER: Str = "analysis parser limits exceeded";
@@ -56,7 +58,7 @@ fn syntax_fields(in d: Diags) -> ChunkSeq[u8] {
         put_word(inout o, wrapping_add(CODE_WIDTH, 1));
         o.push(LETTER_E);
         for _ in digits.len()..CODE_WIDTH {
-            o.push(DIGIT_ZERO);
+            o.push(ZERO_DIGIT);
         }
         o.extend(in digits.as_slice());
         let next = wrapping_add(i, 1);
@@ -108,7 +110,10 @@ fn rejection(in text: Str, syntax: bool, count: u64, sink fields: ChunkSeq[u8]) 
     }
 }
 
-fn profile(in text: Str, limits: GuardLimits) -> Snapshot {
+// `Session::snapshot`'s analysis of `text` under `limits`. Without
+// `run_checker` the answer stops after the front end: `SnapReady` then means
+// the guards and the parser let the document through.
+fn profile(in text: Str, limits: GuardLimits, run_checker: bool) -> Snapshot {
     let mut d = diags_new();
     let t = lex_with_limits(
         in text.as_bytes(),
@@ -140,6 +145,9 @@ fn profile(in text: Str, limits: GuardLimits) -> Snapshot {
     if after != 0 {
         return Snapshot::SnapGuard(after);
     }
+    if !run_checker {
+        return Snapshot::SnapReady;
+    }
     match checked_all(in text) {
         CheckedFields::Declined(_) => Snapshot::SnapUnknown,
         CheckedFields::Fields(n, f) => {
@@ -164,7 +172,7 @@ fn retry(in text: Str) -> u64 {
         printed_type_bytes: editor.printed_type_bytes,
         metadata_bytes: 2097152
     };
-    match profile(in text, limits) {
+    match profile(in text, limits, true) {
         Snapshot::SnapReady => Answer::AnsResult,
         Snapshot::SnapUnknown => Answer::AnsDeclined,
         Snapshot::SnapGuard(code) => if code == GUARD_UNKNOWN {
@@ -189,7 +197,7 @@ pub fn check_snapshot(
         Option::Some(v) => v,
         Option::None => return Answer::AnsDeclined,
     };
-    match profile(in text.as_str(), editor_limits()) {
+    match profile(in text.as_str(), editor_limits(), true) {
         Snapshot::SnapReady => Answer::AnsResult,
         Snapshot::SnapUnknown => Answer::AnsDeclined,
         Snapshot::SnapLexLimit =>
@@ -239,4 +247,123 @@ pub fn check_snapshot(
             in fields.as_slice()
         ),
     }
+}
+
+// The `recovery` metadata of a parse failure whose independent functions the
+// Rust-free session cannot analyze: Rust's own shape for a scoped analysis
+// that is unavailable, one region over the whole document.
+const RECOVERY_REASON: Str = "scoped_analysis_unavailable";
+
+fn unavailable_recovery(length: u64) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    put(inout o, in "{\"analyzed_functions\":[],\"reason\":\"");
+    put(inout o, in RECOVERY_REASON);
+    put(inout o, in "\",\"scope\":\"unavailable\",\"unavailable\":[{\"reason\":\"");
+    put(inout o, in RECOVERY_REASON);
+    put(inout o, in "\",\"span\":{\"end\":");
+    put_u64(inout o, length);
+    put(inout o, in ",\"start\":0}}]}");
+    o
+}
+
+// The params of `textDocument/publishDiagnostics` for a document the front
+// end fails (`Session::diagnostics` of src/lsp/session.rs): a parse failure
+// publishes the parser's diagnostics as `parse_error` and an unsupported
+// construct the typed `analysis_unavailable` warning. A document the
+// checker answers is `publish_checked`'s; any other is left to the caller.
+// The diagnostics a parse failure publishes: the editor's recovery parse's
+// when it has some within the budgets, else the strict parser's `strict`.
+fn published_syntax(in text: Str, sink strict: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    match recovery_syntax(in text) {
+        Option::Some(fields) => {
+            let count = fields.as_slice().try_read_u64_le(0).unwrap_or(0);
+            let input = budget_input(in text.as_bytes(), count, in fields.as_slice());
+            if diagnostics_verdict(in input.as_slice()) == Verdict::Within {
+                fields
+            } else {
+                strict
+            }
+        },
+        Option::None => strict,
+    }
+}
+
+fn publish_front_failure(
+    in uri: Str,
+    version: i64,
+    in text: Str,
+    flags: u64,
+    inout params: ChunkSeq[u8]
+) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return false;
+    }
+    match profile(in text, editor_limits(), false) {
+        Snapshot::SnapRejection(syntax, count, fields) => {
+            if !syntax {
+                return false;
+            }
+            let shown = published_syntax(in text, sink fields);
+            let shown_count = shown.as_slice().try_read_u64_le(0).unwrap_or(count);
+            let input = diagnostics_input(
+                in uri.as_bytes(),
+                in bytes,
+                flags,
+                TAG_PARSE,
+                shown_count,
+                in shown.as_slice()
+            );
+            let recovery = unavailable_recovery(bytes.len());
+            let hex = source_digest_hex(in bytes);
+            publish_params_recovering(
+                inout params,
+                in input.as_slice(),
+                in text,
+                in uri.as_bytes(),
+                version,
+                in hex.as_bytes(),
+                in recovery.as_slice()
+            )
+        },
+        Snapshot::SnapGuard(code) => {
+            if code == GUARD_UNKNOWN || !unsupported_trip(code) {
+                return false;
+            }
+            let reason = trip_message(code);
+            let input = reason_input(
+                in uri.as_bytes(),
+                in bytes,
+                flags,
+                TAG_UNSUPPORTED,
+                in reason.as_bytes()
+            );
+            let hex = source_digest_hex(in bytes);
+            publish_params(
+                inout params,
+                in input.as_slice(),
+                in text,
+                in uri.as_bytes(),
+                version,
+                in hex.as_bytes()
+            )
+        },
+        _ => false,
+    }
+}
+
+// The params of `textDocument/publishDiagnostics` for the document `uri` (at
+// `version`, with `text`) when the Vesper session answers it, and whether it
+// did. `flags` are the client's `Publication` capabilities.
+pub fn publish_diagnostics(
+    in uri: Str,
+    version: i64,
+    in text: Str,
+    flags: u64,
+    inout params: ChunkSeq[u8]
+) -> bool {
+    if publish_checked(in uri, version, in text, flags, inout params) {
+        return true;
+    }
+    publish_front_failure(in uri, version, in text, flags, inout params)
 }

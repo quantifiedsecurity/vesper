@@ -43,8 +43,12 @@ const DATA_RECORD_BYTES: u64 = 128;
 const SPAN_LABEL_RECORD_BYTES: u64 = 48;
 const VALUE_RECORD_BYTES: u64 = 32;
 
-// `payload_tags::SEMANTIC` of src/lsp/session.rs.
+// `payload_tags` of src/lsp/session.rs: the failure kinds the payload words
+// carry.
+pub const TAG_PARSE: u64 = 0;
 const TAG_SEMANTIC: u64 = 1;
+pub const TAG_RESOURCE: u64 = 2;
+pub const TAG_UNSUPPORTED: u64 = 3;
 // `push_diag_fields`' help flag: 1 when a length and text follow.
 const HELP_PRESENT: u64 = 1;
 const WORD_BYTES: u64 = 8;
@@ -139,6 +143,12 @@ fn payload_input(
     count: u64,
     in fields: Slice[u8]
 ) -> ChunkSeq[u8] {
+    diagnostics_input(in uri, in text, flags, TAG_SEMANTIC, count, in fields)
+}
+
+// The words of `diagnostic_payload_words` before the failure: the limits,
+// the record sizes, the publication flags, the URI and the text.
+fn payload_header(in uri: Slice[u8], in text: Slice[u8], flags: u64) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
     put_word(inout o, SPAN_MAX_SOURCE_BYTES);
     put_word(inout o, SPAN_MAX_LINES);
@@ -174,7 +184,36 @@ fn payload_input(
     o.extend(in uri);
     put_word(inout o, text.len());
     o.extend(in text);
-    put_word(inout o, TAG_SEMANTIC);
+    o
+}
+
+// The words for a resource or unsupported failure: its tag and the reason.
+pub fn reason_input(
+    in uri: Slice[u8],
+    in text: Slice[u8],
+    flags: u64,
+    tag: u64,
+    in reason: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut o = payload_header(in uri, in text, flags);
+    put_word(inout o, tag);
+    put_word(inout o, reason.len());
+    o.extend(in reason);
+    o
+}
+
+// The words for a parse or semantic failure of `tag` with the `count`
+// diagnostics in `fields`.
+pub fn diagnostics_input(
+    in uri: Slice[u8],
+    in text: Slice[u8],
+    flags: u64,
+    tag: u64,
+    count: u64,
+    in fields: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut o = payload_header(in uri, in text, flags);
+    put_word(inout o, tag);
     put_word(inout o, count);
     let mut r = Reader { pos: WORD_BYTES };
     for _ in 0..count {
@@ -262,7 +301,7 @@ pub fn analyze(in text: Str, inout count: u64, inout fields: ChunkSeq[u8]) -> u6
 // `Session::diagnostics`' params for the document `uri` (at `version`, with
 // `text`) when the Vesper session answers it, and whether it did. `flags` are
 // the client's `Publication` capabilities.
-pub fn publish_diagnostics(
+pub fn publish_checked(
     in uri: Str,
     version: i64,
     in text: Str,
