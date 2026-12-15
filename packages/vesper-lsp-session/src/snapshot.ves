@@ -13,21 +13,24 @@ use @vesper/front::lex::{lex_with_limits};
 use @vesper/front::parse::{parse_tokens};
 use @vesper/front::util::{u8_at, w32};
 use @vesper/lsp-features::json::{put, put_u64};
+use @vesper/lsp::commands::{PUBLICATION_RELATED};
 use @vesper/lsp-publish::{publish_params, publish_params_recovering};
 use self::answer::{Answer};
 use self::budget::{Verdict, diagnostics_verdict, verdict_reason};
-use self::lens::{put_word};
+use self::lens::{poison_of, put_word};
 use self::recovery::{CODE_WIDTH, LETTER_E, ZERO_DIGIT, recovery_syntax};
 use self::scoped::{SCOPED_ANALYZED, SCOPED_UNAVAILABLE, scoped_recovery, unavailable_metadata};
 use self::publish::{
-    MAX_DIAGNOSTICS, TAG_PARSE, TAG_UNSUPPORTED, budget_input, diagnostics_input, publish_checked,
-    reason_input, source_digest_hex
+    MAX_DIAGNOSTICS, TAG_PARSE, TAG_RESOURCE, TAG_UNSUPPORTED, budget_input, diagnostics_input,
+    publish_checked, reason_input, source_digest_hex
 };
 use self::unavailable::{guard_unavailable, diagnostic_unavailable};
 
 const MAX_SOURCE_BYTES: u64 = 131072;
 const MAX_TOKENS: u64 = 16384;
 const PARSE_LIMIT: u64 = 3;
+const NO_METADATA: Str = "";
+const LENS_UNAVAILABLE: Str = "{\"reason\":\"lens_resource_limit\",\"status\":\"unavailable\"}";
 const SOURCE_OVER: Str = "analysis source byte budget exceeded";
 const LEX_OVER: Str = "analysis lexical limits exceeded";
 const PARSE_OVER: Str = "analysis parser limits exceeded";
@@ -263,7 +266,83 @@ const WORD_BYTES: u64 = 8;
 // them.
 struct ParseFailure {
     fields: ChunkSeq[u8],
-    recovery: ChunkSeq[u8]
+    recovery: ChunkSeq[u8],
+    poison: ChunkSeq[u8]
+}
+
+const ANALYZED_KEY: Str = "\"analyzed_functions\":[";
+const KEY_BREAK: Str = "],\"";
+const LENS_KEY: Str = ",\"lens\":";
+const RELATED_KEY: Str = ",\"relatedInformation\":";
+const SEVERITY_KEY: Str = ",\"severity\":";
+
+fn found_at(in text: Slice[u8], from: u64, in marker: Str) -> Option[u64] {
+    let m = marker.as_bytes();
+    let mut at = from;
+    while wrapping_add(at, m.len()) <= text.len() {
+        let mut same = true;
+        for i in 0..m.len() {
+            if text.try_get(wrapping_add(at, i)) != m.try_get(i) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return Option::Some(at);
+        }
+        at = wrapping_add(at, 1);
+    }
+    Option::None
+}
+
+// `recovery` with the Lens metadata `lens` under `lens` (the keys are sorted:
+// after `analyzed_functions`).
+fn with_lens(in recovery: Slice[u8], in lens: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let key = found_at(in recovery, 0, in ANALYZED_KEY)?;
+    let after_key = wrapping_add(key, ANALYZED_KEY.len());
+    let end = found_at(in recovery, after_key, in KEY_BREAK)?;
+    let cut = wrapping_add(end, 1);
+    let mut o = ChunkSeq::new[u8]();
+    o.extend(in recovery[0..cut]);
+    o.extend(in LENS_KEY.as_bytes());
+    o.extend(in lens);
+    o.extend(in recovery[cut..recovery.len()]);
+    Option::Some(o)
+}
+
+// The notices `objects` without their `relatedInformation`, which a client
+// that did not negotiate it does not get (`publication_filter`).
+fn without_related(in objects: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut o = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    loop {
+        let related = match found_at(in objects, at, in RELATED_KEY) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        let severity = found_at(in objects, related, in SEVERITY_KEY)?;
+        o.extend(in objects[at..related]);
+        at = severity;
+    }
+    o.extend(in objects[at..objects.len()]);
+    Option::Some(o)
+}
+
+// The poison notices and Lens metadata of the document, added to the failure
+// `shown` (the poisoned recovery of Rust's `Session::diagnostics`).
+fn poisoned(
+    in uri: Str,
+    in text: Str,
+    flags: u64,
+    in recovery: ChunkSeq[u8]
+) -> Option[(ChunkSeq[u8], ChunkSeq[u8])] {
+    let poison = poison_of(in text, in uri.as_bytes())?;
+    let lensed = with_lens(in recovery.as_slice(), in poison.metadata.as_slice())?;
+    if flags & PUBLICATION_RELATED != 0 {
+        return Option::Some((lensed, poison.diagnostics));
+    }
+    let plain = without_related(in poison.diagnostics.as_slice())?;
+    Option::Some((lensed, plain))
 }
 
 // The diagnostics a parse failure publishes: the editor's recovery parse's
@@ -271,7 +350,12 @@ struct ParseFailure {
 // functions (src/tooling/recovery.rs); else the strict parser's `strict`. None
 // when the combined diagnostics are over the budgets, which Rust answers with
 // another kind of publication.
-fn parse_failure(in text: Str, sink strict: ChunkSeq[u8]) -> Option[ParseFailure] {
+fn parse_failure(
+    in uri: Str,
+    in text: Str,
+    flags: u64,
+    sink strict: ChunkSeq[u8]
+) -> Option[ParseFailure] {
     let bytes = text.as_bytes();
     let rows = parse_editor_tables(in text, NO_LIMIT_OVERRIDE, NO_LIMIT_OVERRIDE);
     let syntax = match recovery_syntax(in rows) {
@@ -279,7 +363,8 @@ fn parse_failure(in text: Str, sink strict: ChunkSeq[u8]) -> Option[ParseFailure
         Option::None => {
             return Option::Some(ParseFailure {
                 fields: strict,
-                recovery: unavailable_metadata(bytes.len(), in RECOVERY_REASON)
+                recovery: unavailable_metadata(bytes.len(), in RECOVERY_REASON),
+                poison: ChunkSeq::new[u8]()
             });
         },
     };
@@ -288,7 +373,8 @@ fn parse_failure(in text: Str, sink strict: ChunkSeq[u8]) -> Option[ParseFailure
     if diagnostics_verdict(in input.as_slice()) != Verdict::Within {
         return Option::Some(ParseFailure {
             fields: strict,
-            recovery: unavailable_metadata(bytes.len(), in RECOVERY_REASON)
+            recovery: unavailable_metadata(bytes.len(), in RECOVERY_REASON),
+            poison: ChunkSeq::new[u8]()
         });
     }
     let scoped = scoped_recovery(in text, in rows);
@@ -304,14 +390,17 @@ fn parse_failure(in text: Str, sink strict: ChunkSeq[u8]) -> Option[ParseFailure
         if diagnostics_verdict(in joined.as_slice()) != Verdict::Within {
             return Option::None;
         }
-        return Option::Some(ParseFailure { fields: fields, recovery: scoped.metadata });
+        let (recovery, poison) = poisoned(in uri, in text, flags, in scoped.metadata)?;
+        return Option::Some(ParseFailure { fields: fields, recovery: recovery, poison: poison });
     }
     if scoped.standing == SCOPED_UNAVAILABLE {
-        return Option::Some(ParseFailure { fields: syntax, recovery: scoped.metadata });
+        let (recovery, poison) = poisoned(in uri, in text, flags, in scoped.metadata)?;
+        return Option::Some(ParseFailure { fields: syntax, recovery: recovery, poison: poison });
     }
     Option::Some(ParseFailure {
         fields: syntax,
-        recovery: unavailable_metadata(bytes.len(), in RECOVERY_REASON)
+        recovery: unavailable_metadata(bytes.len(), in RECOVERY_REASON),
+        poison: ChunkSeq::new[u8]()
     })
 }
 
@@ -331,7 +420,7 @@ fn publish_front_failure(
             if !syntax {
                 return false;
             }
-            let failure = match parse_failure(in text, sink fields) {
+            let failure = match parse_failure(in uri, in text, flags, sink fields) {
                 Option::Some(f) => f,
                 Option::None => return false,
             };
@@ -346,6 +435,7 @@ fn publish_front_failure(
                 in shown.as_slice()
             );
             let recovery = failure.recovery;
+            let poison = failure.poison;
             let hex = source_digest_hex(in bytes);
             publish_params_recovering(
                 inout params,
@@ -354,7 +444,32 @@ fn publish_front_failure(
                 in uri.as_bytes(),
                 version,
                 in hex.as_bytes(),
-                in recovery.as_slice()
+                in recovery.as_slice(),
+                in poison.as_slice(),
+                in NO_METADATA.as_bytes()
+            )
+        },
+        Snapshot::SnapLexLimit => {
+            // The lexical budgets are the editor's and Lens's alike: the
+            // refusal stands and Lens's view of the buffer is unavailable.
+            let input = reason_input(
+                in uri.as_bytes(),
+                in bytes,
+                flags,
+                TAG_RESOURCE,
+                in LEX_OVER.as_bytes()
+            );
+            let hex = source_digest_hex(in bytes);
+            publish_params_recovering(
+                inout params,
+                in input.as_slice(),
+                in text,
+                in uri.as_bytes(),
+                version,
+                in hex.as_bytes(),
+                in NO_METADATA.as_bytes(),
+                in NO_METADATA.as_bytes(),
+                in LENS_UNAVAILABLE.as_bytes()
             )
         },
         Snapshot::SnapGuard(code) => {

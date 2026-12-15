@@ -25,6 +25,9 @@ const PAYLOAD_PREFIX: Str = "{\"diagnostics\":";
 const STATUS_MARKER: Str = ",\"status\":\"";
 const KIND_MARKER: Str = "\",\"kind\":\"";
 const QUOTE: u8 = 0x22;
+const COMMA: u8 = 0x2c;
+const OPEN_BRACKET: u8 = 0x5b;
+const CLOSE_BRACKET: u8 = 0x5d;
 const MINUS: u8 = 0x2d;
 
 // Whether `s` has `marker` at `at`.
@@ -104,13 +107,36 @@ pub fn publish_params(
         in uri,
         version,
         in hash,
+        in no_recovery.as_slice(),
+        in no_recovery.as_slice(),
         in no_recovery.as_slice()
     )
 }
 
+// Adds the diagnostics `extra` to the array that ends `o` (`{"diagnostics":[..]`),
+// false when `o` does not end so.
+fn append_diagnostics(inout o: ChunkSeq[u8], in extra: Slice[u8]) -> bool {
+    let n = o.len();
+    if n < 2 || o.try_get(wrapping_sub(n, 1)) != Option::Some(CLOSE_BRACKET) {
+        return false;
+    }
+    let empty = o.try_get(wrapping_sub(n, 2)) == Option::Some(OPEN_BRACKET);
+    o.truncate(wrapping_sub(n, 1));
+    if !empty {
+        o.push(COMMA);
+    }
+    o.extend(in extra);
+    o.push(CLOSE_BRACKET);
+    true
+}
+
 // `publish_params` for a parse failure: `recovery`, when not empty, is the
 // JSON object the `vesper` metadata carries under `recovery`, between `kind`
-// and `source_blake3` (the keys are sorted).
+// and `source_blake3` (the keys are sorted). `extra`, when not empty, holds
+// diagnostics (JSON objects joined by commas) the session adds after the
+// payload's own, as it does for the notices of a poisoned recovery. `lens`,
+// when not empty, is the Lens metadata object a resource failure carries under
+// `lens` (before `recovery`, the keys being sorted).
 pub fn publish_params_recovering(
     inout o: ChunkSeq[u8],
     in words: Slice[u8],
@@ -118,7 +144,9 @@ pub fn publish_params_recovering(
     in uri: Slice[u8],
     version: i64,
     in hash: Slice[u8],
-    in recovery: Slice[u8]
+    in recovery: Slice[u8],
+    in extra: Slice[u8],
+    in lens: Slice[u8]
 ) -> bool {
     let mut payload = ChunkSeq::new[u8]();
     diagnostic_payload_of(inout payload, in words, in text, 0);
@@ -141,6 +169,9 @@ pub fn publish_params_recovering(
     put(inout o, in PAYLOAD_PREFIX);
     let members_from = PAYLOAD_PREFIX.len();
     sorted(inout o, in all[members_from..status_at]);
+    if extra.len() != 0 && !append_diagnostics(inout o, in extra) {
+        return false;
+    }
     put(inout o, in ",\"uri\":");
     put_string(inout o, in uri);
     put(inout o, in ",\"version\":");
@@ -148,6 +179,10 @@ pub fn publish_params_recovering(
     put(inout o, in ",\"vesper\":{\"kind\":\"");
     put_bytes(inout o, in all[kind_from..kind_to]);
     put(inout o, in "\"");
+    if lens.len() != 0 {
+        put(inout o, in ",\"lens\":");
+        put_bytes(inout o, in lens);
+    }
     if recovery.len() != 0 {
         put(inout o, in ",\"recovery\":");
         put_bytes(inout o, in recovery);

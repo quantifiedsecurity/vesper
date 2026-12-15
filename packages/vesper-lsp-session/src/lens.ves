@@ -25,7 +25,7 @@ use @vesper/serde::{Doc, Kind};
 use self::answer::{
     Answer, Found, analysis_unavailable, document_uri, find_document, invalid_params
 };
-use self::publish::{Standing, analyze, parse_damaged};
+use self::publish::{Standing, analyze, diagnostic_spans, parse_damaged};
 use self::recovery::{REGION_WORDS, repaired_view};
 use self::snapshot::{check_snapshot};
 
@@ -37,9 +37,10 @@ const BYTE_MASK: u64 = 255;
 const NEWLINE: u8 = 10;
 const TAB: u8 = 9;
 const NO_DECLINE: u64 = 0;
-// The view input's empty counts after the regions: diagnostics, cursors,
+// The view input's empty counts after the diagnostics: cursors,
 // binding and member queries, capability ceiling flag and entries.
-const NO_QUERY_WORDS: u64 = 6;
+const NO_QUERY_WORDS: u64 = 5;
+const DIAGNOSTIC_WORDS: u64 = 2;
 const NULL_ROW: Str = "null";
 pub const OBLIGATIONS_NONE: u64 = 0;
 pub const OBLIGATIONS_TEXT: u64 = 1;
@@ -49,7 +50,7 @@ pub const OBLIGATIONS_DECLINED: u64 = 2;
 // profile checked the text cleanly (a repaired view), the checker's partial
 // facts of a document with semantic errors (`View::semantic`), the editor
 // guard's refusal, and a checked snapshot's view.
-const VIEW_CLEAN: u64 = 0;
+pub const VIEW_CLEAN: u64 = 0;
 pub const VIEW_SEMANTIC: u64 = 1;
 const VIEW_GUARD: u64 = 4;
 pub const VIEW_CHECKED: u64 = 5;
@@ -59,6 +60,7 @@ const KIND_COMPLETION: u64 = 0;
 const KIND_INLAY: u64 = 1;
 const KIND_HOVER: u64 = 2;
 const ROW_HOVER: u8 = 72;
+const ROW_POISON: u8 = 68;
 const ROW_COMPLETION: u8 = 67;
 const ROW_INLAY: u8 = 73;
 
@@ -184,15 +186,19 @@ fn request_input(
     in uri: Slice[u8],
     in text: Slice[u8],
     kind: u64,
-    in positions: ChunkSeq[u64]
+    in positions: ChunkSeq[u64],
+    in diagnostics: ChunkSeq[u64]
 ) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
     o.extend(in lens.prefix.as_slice());
     put_word(inout o, status);
-    // The repaired regions, then no diagnostics, cursors, binding or member
-    // queries, no capability ceiling.
+    // The repaired regions, then the diagnostics' spans (those of the repaired
+    // text, which the regions absorb), no cursors, binding or member queries,
+    // no capability ceiling.
     put_word(inout o, regions.len() / REGION_WORDS);
     put_words(inout o, in regions);
+    put_word(inout o, diagnostics.len() / DIAGNOSTIC_WORDS);
+    put_words(inout o, in diagnostics);
     for _ in 0..NO_QUERY_WORDS {
         put_word(inout o, 0);
     }
@@ -341,7 +347,8 @@ fn lens_answer(
         in uri,
         in bytes,
         kind,
-        in positions
+        in positions,
+        in ChunkSeq::new[u64]()
     );
     let mut unavailable = false;
     let rows = lens_requests_bytes(in first.as_slice());
@@ -437,7 +444,8 @@ fn lens_answer(
         in uri,
         in bytes,
         kind,
-        in positions
+        in positions,
+        in ChunkSeq::new[u64]()
     );
     let mut again = false;
     let more = lens_requests_bytes(in second.as_slice());
@@ -542,6 +550,112 @@ pub fn inlay_result(
     lens_answer(in uri.as_slice(), in docs, found, KIND_INLAY, in positions, inout result)
 }
 
+// The poison notices and the Lens metadata of a parse-damaged document
+// (`poison_payload` of Rust's session): the notices are JSON objects joined
+// by commas.
+pub struct Poison {
+    diagnostics: ChunkSeq[u8],
+    metadata: ChunkSeq[u8]
+}
+
+const UNAVAILABLE_METADATA_HEAD: Str = "{\"reason\":";
+const UNAVAILABLE_METADATA_TAIL: Str = ",\"status\":\"unavailable\"}";
+const ROW_POISON_PREFIX: u64 = 2;
+
+// None when the answer is not one the session can give: no repaired view
+// without a stated reason, or a repaired text neither checked nor rejected.
+pub fn poison_of(in text: Str, in uri: Slice[u8]) -> Option[Poison] {
+    let mut reason = ChunkSeq::new[u8]();
+    let repaired = match repaired_view(in text, inout reason) {
+        Option::Some(r) => r,
+        Option::None => {
+            if reason.len() == 0 {
+                return Option::None;
+            }
+            let mut metadata = ChunkSeq::new[u8]();
+            metadata.extend(in UNAVAILABLE_METADATA_HEAD.as_bytes());
+            put_string(inout metadata, in reason.as_slice());
+            metadata.extend(in UNAVAILABLE_METADATA_TAIL.as_bytes());
+            return Option::Some(Poison { diagnostics: ChunkSeq::new[u8](), metadata: metadata });
+        },
+    };
+    let view = repaired.text.as_str();
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    let inner = analyze(in view, inout count, inout fields);
+    let mut code: u64 = NO_DECLINE;
+    let lowered = lower_source(in view);
+    let (lens, status) = if inner == Standing::StChecked {
+        match editor_lens_of(in view, lowered.ast, inout code) {
+            Option::Some(l) => (l, VIEW_CLEAN),
+            Option::None => return Option::None,
+        }
+    } else if inner == Standing::StRejected {
+        match editor_lens_partial_of(in view, lowered.ast, inout code) {
+            Option::Some(l) => (l, VIEW_SEMANTIC),
+            Option::None => return Option::None,
+        }
+    } else {
+        return Option::None;
+    };
+    // The layer answers the poison row whatever the query, which is one
+    // hover (the request input holds the count of one).
+    let mut positions = ChunkSeq::new[u64]();
+    positions.push(0);
+    positions.push(0);
+    let diagnostics = diagnostic_spans(in fields.as_slice(), count);
+    let input = request_input(
+        in lens,
+        status,
+        in repaired.regions,
+        in repaired.extras,
+        in repaired.names,
+        in view.as_bytes(),
+        in uri,
+        in text.as_bytes(),
+        KIND_HOVER,
+        in positions,
+        in diagnostics
+    );
+    let rows = lens_requests_bytes(in input.as_slice());
+    let dump = rows.as_slice();
+    if dump.try_get(0) != Option::Some(ROW_POISON) || dump.try_get(1) != Option::Some(TAB) {
+        return Option::None;
+    }
+    let mut tab = ROW_POISON_PREFIX;
+    loop {
+        match dump.try_get(tab) {
+            Option::Some(b) => {
+                if b == TAB {
+                    break;
+                }
+            },
+            Option::None => return Option::None,
+        }
+        tab = wrapping_add(tab, 1);
+    }
+    let mut stop = wrapping_add(tab, 1);
+    loop {
+        match dump.try_get(stop) {
+            Option::Some(b) => {
+                if b == NEWLINE {
+                    break;
+                }
+            },
+            Option::None => return Option::None,
+        }
+        stop = wrapping_add(stop, 1);
+    }
+    let mut diagnostics = ChunkSeq::new[u8]();
+    // `[` objects `]`.
+    if wrapping_sub(tab, ROW_POISON_PREFIX) > 2 {
+        diagnostics.extend(in dump[wrapping_add(ROW_POISON_PREFIX, 1)..wrapping_sub(tab, 1)]);
+    }
+    let mut metadata = ChunkSeq::new[u8]();
+    metadata.extend(in dump[wrapping_add(tab, 1)..stop]);
+    Option::Some(Poison { diagnostics: diagnostics, metadata: metadata })
+}
+
 // The outstanding linear obligations at the hover position (`obligation_text`):
 // `OBLIGATIONS_NONE`, or `OBLIGATIONS_TEXT` with the text as the JSON string
 // the request layer writes (quotes included) in `text`, or
@@ -556,10 +670,7 @@ pub fn obligation_text(
     character: u64,
     inout text: ChunkSeq[u8]
 ) -> u64 {
-    let mut positions = ChunkSeq::new[u64]();
-    positions.push(line);
-    positions.push(character);
-    let input = request_input(
+    obligation_text_view(
         in lens,
         status,
         in ChunkSeq::new[u64](),
@@ -568,8 +679,42 @@ pub fn obligation_text(
         in bytes,
         in uri,
         in bytes,
+        line,
+        character,
+        inout text
+    )
+}
+
+// `obligation_text` over the view `view` (the text the lens was built from,
+// with its repair `regions`, `extras` and `names`) of the document `bytes`.
+pub fn obligation_text_view(
+    in lens: EditorLens,
+    status: u64,
+    in regions: ChunkSeq[u64],
+    in extras: ChunkSeq[u64],
+    in names: ChunkSeq[u8],
+    in view: Slice[u8],
+    in uri: Slice[u8],
+    in bytes: Slice[u8],
+    line: u64,
+    character: u64,
+    inout text: ChunkSeq[u8]
+) -> u64 {
+    let mut positions = ChunkSeq::new[u64]();
+    positions.push(line);
+    positions.push(character);
+    let input = request_input(
+        in lens,
+        status,
+        in regions,
+        in extras,
+        in names,
+        in view,
+        in uri,
+        in bytes,
         KIND_HOVER,
-        in positions
+        in positions,
+        in ChunkSeq::new[u64]()
     );
     let rows = lens_requests_bytes(in input.as_slice());
     let dump = rows.as_slice();

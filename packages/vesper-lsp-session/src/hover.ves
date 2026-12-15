@@ -9,18 +9,18 @@
 // view of its partial world in the error's data. A document the Vesper
 // checker declines is declined.
 use @vesper/ast::lower::{lower_source};
-use @vesper/check-lower-input::{editor_hover_of, editor_lens_partial_of};
+use @vesper/check-lower-input::{editor_hover_of, editor_lens_of, editor_lens_partial_of};
 use @vesper/editor-guard::{ast_trip, editor_limits, lexical_trip};
 use @vesper/lsp::{NO_TOKEN};
 use @vesper/lsp-features::{hover_session};
 use self::answer::{Answer, Found, document_uri, find_document, invalid_params};
 use self::lens::{
-    OBLIGATIONS_DECLINED, OBLIGATIONS_NONE, VIEW_CHECKED, VIEW_SEMANTIC, obligation_text,
-    read_position
+    OBLIGATIONS_DECLINED, OBLIGATIONS_NONE, VIEW_CHECKED, VIEW_CLEAN, VIEW_SEMANTIC,
+    obligation_text, obligation_text_view, read_position
 };
 use self::navigation::{snapshot_error};
 use self::publish::{DOCUMENT_BOUND_BYTES, Standing, analyze, parse_damaged};
-use self::recovery::{repaired_view};
+use self::recovery::{Repaired, repaired_view};
 use self::snapshot::{check_snapshot};
 use @vesper/serde::{Doc};
 use @vesper/lsp::commands::{get};
@@ -45,6 +45,7 @@ const EMPTY_HOVER_TAIL: Str = "}}";
 // analysis: its `data` is a serde-sorted object, `lens_obligations` between
 // `kind` and `reason`.
 const KIND_SEMANTIC: Str = "\"kind\":\"semantic\",";
+const KIND_PARSE: Str = "\"kind\":\"parse\",";
 const REASON_KEY: Str = "\"reason\":";
 const OBLIGATIONS_KEY: Str = "\"lens_obligations\":";
 
@@ -127,6 +128,18 @@ fn add_to_data(in error: Slice[u8], in quoted: Slice[u8], inout result: ChunkSeq
             result.extend(in error[after..error.len()]);
             return true;
         }
+        let parse_after = wrapping_add(at, KIND_PARSE.len());
+        if starts_with(in error[at..error.len()], in KIND_PARSE)
+            && starts_with(in error[parse_after..error.len()], in REASON_KEY)
+        {
+            let after = parse_after;
+            result.extend(in error[0..after]);
+            result.extend(in OBLIGATIONS_KEY.as_bytes());
+            result.extend(in quoted);
+            result.push(COMMA);
+            result.extend(in error[after..error.len()]);
+            return true;
+        }
         at = wrapping_add(at, 1);
     }
     false
@@ -165,6 +178,70 @@ fn rejected_hover(
     }
     let answer = snapshot_error(in uri, in docs, found, inout result);
     if answer != Answer::AnsError || state == OBLIGATIONS_NONE {
+        return answer;
+    }
+    let mut with = ChunkSeq::new[u8]();
+    if !add_to_data(in result.as_slice(), in obligations.as_slice(), inout with) {
+        return Answer::AnsDeclined;
+    }
+    result.truncate(0);
+    result.extend(in with.as_slice());
+    Answer::AnsError
+}
+
+// A hover over a parse-damaged buffer that has a repaired view: the parse
+// failure's unavailable error with the obligations of the repaired view's
+// Lens in its data.
+fn damaged_hover(
+    in repaired: Repaired,
+    in uri: Slice[u8],
+    found: Found,
+    in bytes: Slice[u8],
+    line: u64,
+    character: u64,
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let view = repaired.text.as_str();
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    let inner = analyze(in view, inout count, inout fields);
+    let mut code: u64 = NO_DECLINE;
+    let lowered = lower_source(in view);
+    let (lens, status) = if inner == Standing::StChecked {
+        match editor_lens_of(in view, lowered.ast, inout code) {
+            Option::Some(l) => (l, VIEW_CLEAN),
+            Option::None => return Answer::AnsDeclined,
+        }
+    } else if inner == Standing::StRejected {
+        match editor_lens_partial_of(in view, lowered.ast, inout code) {
+            Option::Some(l) => (l, VIEW_SEMANTIC),
+            Option::None => return Answer::AnsDeclined,
+        }
+    } else {
+        return Answer::AnsDeclined;
+    };
+    let mut obligations = ChunkSeq::new[u8]();
+    let state = obligation_text_view(
+        in lens,
+        status,
+        in repaired.regions,
+        in repaired.extras,
+        in repaired.names,
+        in view.as_bytes(),
+        in uri,
+        in bytes,
+        line,
+        character,
+        inout obligations
+    );
+    if state == OBLIGATIONS_DECLINED {
+        return Answer::AnsDeclined;
+    }
+    let answer = check_snapshot(inout result, in uri, found.version, in bytes);
+    if answer != Answer::AnsError || state == OBLIGATIONS_NONE {
+        if answer == Answer::AnsResult {
+            return Answer::AnsDeclined;
+        }
         return answer;
     }
     let mut with = ChunkSeq::new[u8]();
@@ -225,7 +302,17 @@ pub fn hover_result(
         if parse_damaged(in text.as_str()) {
             let mut reason = ChunkSeq::new[u8]();
             match repaired_view(in text.as_str(), inout reason) {
-                Option::Some(_) => return Answer::AnsDeclined,
+                Option::Some(repaired) => {
+                    return damaged_hover(
+                        in repaired,
+                        in uri.as_slice(),
+                        found,
+                        in bytes,
+                        line,
+                        character,
+                        inout result
+                    );
+                },
                 Option::None => if reason.len() == 0 {
                     return Answer::AnsDeclined;
                 },
