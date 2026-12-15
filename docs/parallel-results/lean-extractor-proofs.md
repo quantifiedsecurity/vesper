@@ -115,22 +115,26 @@ With `ld.lld` beside `lean` the sweep links an executable ELF with no
 unresolved imports, drops unused runtime sections and requires the same
 five instruction lists in it as in the object. Without LLD the lists are read
 from the relocatable object only. The reader rejects any export whose code
-carries a relocation. The separate
-`linked_recursive_call_restores_the_stack_and_refines_advance` test requires
-LLD because the object contains an unresolved CALL26 relocation.
+carries a relocation. The sweep (`_extract_advance_native`) also builds the
+recursive `advance` of `decreases.ves` as an AArch64 library. Its object
+carries an unresolved CALL26 relocation, so this proof requires LLD and reads
+its code from the linked image only.
 The [call semantics](../../tests/fixtures/lean_extract/advance_native.proofs.lean)
-fetch from the linked symbol by relative PC and model BL, return, branches,
-paired push/pop and frame setup. For all `n`, accumulators, caller frames,
-frame pointers, return addresses and initial Z flags, the model reaches
-the incoming return address after `7 + 10 * n.toNat` steps with X0 equal to
-the extracted `advance n acc`. FP, LR and the caller's frame list are
-restored. Replacing BL with a forward branch fails the specification for
+fetch from the linked symbol by relative PC and model the frame
+allocation, the saved link register, BL, return and the branches. A frame
+is one slot holding the caller's X30. For all `n`, accumulators, caller
+frames, return addresses and initial Z flags, the model reaches the incoming
+return address after `8 + 10 * n.toNat` steps with X0 equal to the
+extracted `advance n acc`. LR and the caller's frame list are restored.
+Replacing BL with a forward branch fails the specification for
 `advance 1 41`. The proof assumes enough aligned, disjoint stack space.
 It makes no claim that real machines can allocate a frame for each possible
-64-bit counter value.
+64-bit counter value. Like the export decoders, it follows the current
+instruction selection, so a codegen change that alters those words fails the
+replay until the opcode tables are updated.
 
-For this same symbol the [IR encoder](../../tests/common/lean_advance.rs)
-reads `ir::lower_world` for the checked declaration. It serializes the
+For this same symbol the IR encoder (`.aspect/lib/place-ir-blocks.axl`)
+reads `vesper emit --emit ir` for the checked declaration. It serializes the
 actual register IDs, source parameters, constants, binary operations,
 branch targets, jump arguments, return and self-call. Other instructions,
 fallible operations and different calling conventions are refused.

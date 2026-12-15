@@ -6,6 +6,7 @@ load("./lib/binary-fixture.axl", "write_bytes")
 load("./lib/elf-exports.axl", "aarch64_exports")
 load("./lib/flip-statistics.axl", "natural")
 load("./lib/kernel-wire-differential.axl", "BOUNDS_MODEL", "RECEIPT_SOURCES", "receipt_source")
+load("./lib/place-ir-blocks.axl", "lean_blocks")
 load("./lib/lean-modules.axl", _modules = "lean_modules", _topological = "lean_order")
 load("./lib/process.axl", "capture", "exit_code", "root_path", "scratch_dir")
 
@@ -226,6 +227,16 @@ _AARCH64_MAIN = "fn main() -> u64 { saturating_add_u64(inc(40), 1) }\n"
 _AARCH64_SCALAR_HEADERS = [(_CLIF_CAST_SOURCE, "pub fn inc(x: u64) -> u64 {"), (_SATURATING_SOURCE, "pub fn saturating_add_u64(a: u64, b: u64) -> u64 {")]
 _AARCH64_EXPORTS = ["inc", "saturating_add_u64", "add_if", "replace", "guarded"]
 _LLD = "ld.lld"
+_ADVANCE_FIXTURE = "tests/fixtures/lean_extract/decreases"
+_ADVANCE_ENTRY_END = "fn advance_last("
+_ADVANCE_SYMBOL = _AARCH64_SYMBOL_PREFIX + "advance"
+_ADVANCE_MODULE = "AdvanceNative"
+_ADVANCE_DEPENDENCY = "import VesperExtracted.Decreases"
+_ADVANCE_PROOFS = [
+    "tests/fixtures/lean_extract/advance_native.proofs.lean",
+    "tests/fixtures/lean_extract/advance_ir.lean",
+]
+_ADVANCE_IR_PROOF = "tests/fixtures/lean_extract/advance_ir.proofs.lean"
 
 def _emit_lean(ctx, cwd, compiler, source):
     child = _command(ctx, cwd, [compiler, "emit", source, "--emit", "lean"], {}).stdin("null").stdout("piped").stderr("piped").spawn().wait_with_output()
@@ -352,6 +363,12 @@ def _linker(ctx, lean):
 def _aarch64_code_defs(words):
     return "".join(["def %s_code : List UInt32 := [%s]\n" % (name, ", ".join([_word_hex(word) for word in words[name]])) for name in _AARCH64_EXPORTS])
 
+def _link_aarch64(ctx, repository, lld, obj, elf, names, build):
+    # Keep every tested root, drop unreachable runtime sections and reject any
+    # remaining import. No host startup code is involved.
+    build(ctx, repository, [lld, "-o", elf, "--gc-sections", "--no-undefined", "--entry", names[0]] + ["--undefined=" + name for name in names[1:]] + [obj])
+    return aarch64_exports(ctx.std.fs.open(elf).read(), names)
+
 def _extract_aarch64_exports(ctx, repository, compiler, destination, package, lld, build):
     # Compile the production declarations and the state fixture as an AArch64
     # library, read the exported instruction words, and give them to the
@@ -369,13 +386,33 @@ def _extract_aarch64_exports(ctx, repository, compiler, destination, package, ll
     if lld:
         # Linking adds no code the object lacks: the executable has no
         # unresolved import, and its exports hold the same words.
-        elf = destination + "/aarch64_exports.elf"
-        _run(ctx, repository, [lld, "-o", elf, "--gc-sections", "--no-undefined", "--entry", names[0]] + ["--undefined=" + name for name in names[1:]] + [obj])
-        _require(aarch64_exports(ctx.std.fs.open(elf).read(), names) == words, "the linked exports differ from the object's code")
+        linked = _link_aarch64(ctx, repository, lld, obj, destination + "/aarch64_exports.elf", names, build)
+        _require(linked == words, "the linked exports differ from the object's code")
     words = {name: words[_AARCH64_SYMBOL_PREFIX + name] for name in _AARCH64_EXPORTS}
     extracted = _run(ctx, repository, [compiler, "emit", unit, "--emit", "lean"])
     proofs = [ctx.std.fs.read_to_string(repository + "/" + path) for path in [_AARCH64_SCALAR_PROOF, _AARCH64_STATE_FIXTURE + ".proofs.lean"]]
     ctx.std.fs.write(package + "/" + _AARCH64_MODULE + ".lean", "\n".join([extracted, _aarch64_code_defs(words)] + proofs))
+
+def _extract_advance_native(ctx, repository, compiler, destination, package, lld, build):
+    # The recursive `advance` calls itself with BL, whose immediate is a
+    # placeholder in the relocatable object. Only the linked image carries a
+    # concrete target, so the proofs read their code from it.
+    _require(lld, "the advance proofs need " + _LLD + " beside lean to link the recursive call")
+    source = ctx.std.fs.read_to_string(repository + "/" + _ADVANCE_FIXTURE + ".ves")
+    entry, found, _ = source.partition(_ADVANCE_ENTRY_END)
+    _require(found, "expected " + _ADVANCE_ENTRY_END + " in the advance fixture")
+    unit = destination + "/advance_input.ves"
+    ctx.std.fs.write(unit, entry)
+    obj = destination + "/advance.o"
+    build(ctx, repository, [compiler, "build", unit, "--lib", "--lib-name", _AARCH64_LIBRARY, "--target", _AARCH64_TARGET, "-o", obj, "--interface", destination + "/advance.json"])
+    words = _link_aarch64(ctx, repository, lld, obj, destination + "/advance.elf", [_ADVANCE_SYMBOL], build)[_ADVANCE_SYMBOL]
+    ir = build(ctx, repository, [compiler, "emit", unit, "--emit", "ir"])
+    code = "def advance_code : List UInt32 := [%s]\n" % ", ".join([_word_hex(word) for word in words])
+    lowered = "def lowered : List Block := " + lean_blocks(ir, "advance") + "\n"
+    faulty = "def faulty : List Block := " + lean_blocks(ir, "advance", wrong_increment = True) + "\n"
+    proofs = [ctx.std.fs.read_to_string(repository + "/" + path) for path in _ADVANCE_PROOFS]
+    ir_proof = ctx.std.fs.read_to_string(repository + "/" + _ADVANCE_IR_PROOF)
+    ctx.std.fs.write(package + "/" + _ADVANCE_MODULE + ".lean", "\n".join([_ADVANCE_DEPENDENCY, code] + proofs + [lowered, faulty, ir_proof]))
 
 # Only use this for proof-audit. The sealed Logos sweep still compiles the
 # full executable modules and replays all their eligible declarations.
@@ -527,6 +564,7 @@ def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, r
     _extract_cursor_digest(ctx, repository, compiler, destination, package)
     _extract_cursor_record(ctx, repository, compiler, destination, package)
     _extract_aarch64_exports(ctx, repository, compiler, destination, package, lld, build)
+    _extract_advance_native(ctx, repository, compiler, destination, package, lld, build)
     return _modules(ctx, destination)
 
 def _compile(ctx, repository, lean, work, env, jobs, extracted):
@@ -840,11 +878,12 @@ def _test_error(call, fragment, *argv):
 def _le_list(value, width):
     return [(value >> (8 * index)) & 255 for index in range(width)]
 
-def _test_object(functions, fixup = None):
-    """A relocatable AArch64 ELF holding `functions` ((name, words) pairs) in .text."""
+def _test_object(functions, fixup = None, linked_at = None):
+    """An AArch64 ELF holding `functions` ((name, words) pairs) in .text: relocatable, or linked with .text at `linked_at`."""
+    base = linked_at or 0
     text, strings, symbols = [], [0], [0] * 24
     for name, words in functions:
-        symbols += _le_list(len(strings), 4) + [18, 0] + _le_list(1, 2) + _le_list(len(text), 8) + _le_list(4 * len(words), 8)
+        symbols += _le_list(len(strings), 4) + [18, 0] + _le_list(1, 2) + _le_list(base + len(text), 8) + _le_list(4 * len(words), 8)
         strings += [ord(char) for char in name.elems()] + [0]
         for word in words:
             text += _le_list(word, 4)
@@ -856,12 +895,12 @@ def _test_object(functions, fixup = None):
         position += len(data)
     table = position
     def header(kind, name, link = 0, info = 0, entry = 0):
-        return _le_list(0, 4) + _le_list(kind, 4) + _le_list(0, 8) + _le_list(0, 8) + _le_list(offsets[name], 8) + _le_list(len(dict(layout)[name]), 8) + _le_list(link, 4) + _le_list(info, 4) + _le_list(0, 8) + _le_list(entry, 8)
+        return _le_list(0, 4) + _le_list(kind, 4) + _le_list(0, 8) + _le_list(base if name == "text" else 0, 8) + _le_list(offsets[name], 8) + _le_list(len(dict(layout)[name]), 8) + _le_list(link, 4) + _le_list(info, 4) + _le_list(0, 8) + _le_list(entry, 8)
     sections = [[0] * 64, header(1, "text"), header(2, "symbols", 3, 1, 24), header(3, "strings")]
     if fixup != None:
         sections.append(header(4, "relocations", 2, 1, 24))
     ident = [127, 69, 76, 70, 2, 1, 1] + [0] * 9
-    elf = ident + _le_list(1, 2) + _le_list(183, 2) + _le_list(1, 4) + _le_list(0, 8) + _le_list(0, 8) + _le_list(table, 8)
+    elf = ident + _le_list(1 if linked_at == None else 2, 2) + _le_list(183, 2) + _le_list(1, 4) + _le_list(0, 8) + _le_list(0, 8) + _le_list(table, 8)
     elf += _le_list(0, 4) + _le_list(64, 2) + _le_list(0, 2) + _le_list(0, 2) + _le_list(64, 2) + _le_list(len(sections), 2) + _le_list(0, 2)
     for _, data in layout:
         elf += data
@@ -892,6 +931,25 @@ def _test_exports(ctx):
 
 # `_extract` reads the ticket sources by their full path: `read_dir` yields
 # bare file names, which would resolve against the task's own directory.
+def _test_advance_ir():
+    def read(dest, root):
+        return {"dest": dest, "fallible": False, "op": {"Read": {"root": root, "path": [], "projections": []}}}
+    def constant(dest, value):
+        return {"dest": dest, "fallible": False, "op": {"Constant": {"Int": value}}}
+    def binary(dest, name, left, right):
+        return {"dest": dest, "fallible": False, "op": {"Binary": [name, left, right]}}
+    arguments = [{"pass": "In", "value": 7, "place": None}, {"pass": "In", "value": 10, "place": None}]
+    call = {"dest": 11, "fallible": False, "op": {"Call": {"callee": "advance", "args": arguments, "types": [], "capability": None}}}
+    blocks = [
+        {"params": [], "instructions": [read(0, "remaining"), constant(1, 0), binary(2, "==", 0, 1)], "terminator": {"Branch": {"condition": 2, "yes": 1, "no": 2}}},
+        {"params": [], "instructions": [read(4, "acc")], "terminator": {"Jump": {"block": 3, "args": [4]}}},
+        {"params": [], "instructions": [read(5, "remaining"), constant(6, 1), binary(7, "wrapping_sub", 5, 6), read(8, "acc"), constant(9, 1), binary(10, "wrapping_add", 8, 9), call],
+         "terminator": {"Jump": {"block": 3, "args": [11]}}},
+        {"params": [3], "instructions": [], "terminator": {"Return": 3}},
+    ]
+    params = [{"name": "remaining", "pass": "In"}, {"name": "acc", "pass": "In"}]
+    return json.encode({"functions": {"advance": {"name": "advance", "params": params, "blocks": blocks}}})
+
 def _test_extract(ctx):
     recursive = """def «unrelated» : Nat := 0
 mutual
@@ -1004,17 +1062,30 @@ def «entry$contract» : Prop := «entry$fuel» = 1
     ctx.std.fs.write(repository + "/" + _AARCH64_SCALAR_PROOF, "-- scalar decoder proofs\n")
     ctx.std.fs.write(fixtures + "/state_exports.ves", "pub fn add_if(inout x: u64, y: u64) -> u64 {\n    x\n}\n")
     exports = [(_AARCH64_SYMBOL_PREFIX + name, [index + 1, 0xd65f03c0]) for index, name in enumerate(_AARCH64_EXPORTS)]
+    advance = [(_ADVANCE_SYMBOL, [11, 12])]
+    fixture = fixtures + "/decreases"
+    ctx.std.fs.write(fixture + ".ves", "pub fn advance() -> u64 {\n    0\n}\n" + _ADVANCE_ENTRY_END + ") -> u64 {\n    0\n}\n")
+    ctx.std.fs.write(fixture + ".proofs.lean", "-- decreases proofs\n")
+    for path in _ADVANCE_PROOFS + [_ADVANCE_IR_PROOF]:
+        ctx.std.fs.write(repository + "/" + path, "-- " + path.rsplit("/", 1)[-1] + "\n")
     built = []
     def build_native(ctx, cwd, argv):
         built.append(argv)
-        write_bytes(ctx, argv[argv.index("-o") + 1], _test_object(exports))
+        if argv[1] == "emit":
+            return _test_advance_ir()
+        output = argv[argv.index("-o") + 1]
+        functions = advance if "advance" in output else exports
+        # A link supplies the code at its final address; the object does not.
+        write_bytes(ctx, output, _test_object(functions, None, 0x210000) if argv[0] == lld else _test_object(functions, 0 if functions == advance else None))
         return ""
     # `echo` stands in for the compiler: its Lean output is its arguments.
     raw_copy = _BTREE_COPY_EXECUTABLE + "omitted executable" + _BTREE_COPY_ENTRY + "omitted entry" + _BTREE_COPY_COMPANION + "kept companion\nend"
-    modules = _extract(ctx, repository, "/bin/echo", repository + "/extracted", {}, lambda ctx, cwd, argv: raw_copy, build = build_native)
+    lld = "/bin/ld.lld"
+    modules = _extract(ctx, repository, "/bin/echo", repository + "/extracted", {}, lambda ctx, cwd, argv: raw_copy, lld = lld, build = build_native)
     _require(sorted(modules.keys()) == [
         BOUNDS_MODEL,
         "VesperExtracted.Aarch64Exports",
+        "VesperExtracted.AdvanceNative",
         "VesperExtracted.BTreeLeafCopy",
         "VesperExtracted.BTreeLeafEntry",
         "VesperExtracted.CheckedShift",
@@ -1024,6 +1095,7 @@ def «entry$contract» : Prop := «entry$fuel» = 1
         "VesperExtracted.ClifStores",
         "VesperExtracted.CursorDigest",
         "VesperExtracted.CursorRecord",
+        "VesperExtracted.Decreases",
         "VesperExtracted.EarlyReturn",
         "VesperExtracted.EarlyReturnCorrespondence",
         "VesperExtracted.EarlyReturnInput",
@@ -1040,12 +1112,20 @@ def «entry$contract» : Prop := «entry$fuel» = 1
         "VesperExtracted.WordArithmeticCorrespondence",
         "VesperExtracted.WordArithmeticInput",
     ], "proved fixtures and checked production modules are extracted")
-    _require(len(built) == 1 and built[0][1] == "build" and "--lib" in built[0] and _AARCH64_TARGET in built[0], "the exports come from an AArch64 library build")
+    _require([argv[1] for argv in built if argv[0] == "/bin/echo"] == ["build", "build", "emit"] and len([argv for argv in built if argv[0] == lld]) == 2,
+            "each native proof builds an AArch64 library and links it")
+    _require(all([_AARCH64_TARGET in argv and "--lib" in argv for argv in built if argv[0] == "/bin/echo" and argv[1] == "build"]), "the exports come from AArch64 library builds")
     aarch64 = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/Aarch64Exports.lean")
     _require("def inc_code : List UInt32 := [0x00000001, 0xd65f03c0]" in aarch64 and "def guarded_code : List UInt32 := [0x00000005, 0xd65f03c0]" in aarch64,
              "the decoder proofs receive each export's words")
     _require(aarch64.index("def guarded_code") < aarch64.index("-- scalar decoder proofs") and aarch64.index("-- scalar decoder proofs") < aarch64.index("-- needs native code lists"),
              "the code lists precede both decoder proofs")
+    advance_module = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/AdvanceNative.lean")
+    _require(modules["VesperExtracted.AdvanceNative"].imports == ["VesperExtracted.Decreases"], "the advance proofs import the extracted model")
+    _require("def advance_code : List UInt32 := [0x0000000b, 0x0000000c]" in advance_module, "the advance proofs read the linked words")
+    _require(".recur 11 7 10], .jump 3 [11]" in advance_module and ".sub 10 8 9, .recur 11 7 10" in advance_module and "def faulty" in advance_module,
+             "the lowering proofs receive the checked IR and its faulty mutant")
+    _test_error(lean_blocks, "exactly one wrapping addition", _test_advance_ir().replace("wrapping_add", "wrapping_sub"), "advance", True)
     leaf_copy = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/BTreeLeafCopy.lean")
     _require("noncomputable def «copy_leaf_range$fuel» kept companion" in leaf_copy and "omitted executable" not in leaf_copy,
              "the audited leaf copy retains the emitted fuel companion")

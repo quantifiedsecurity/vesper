@@ -51,11 +51,11 @@ theorem extraction_correct (n a r : UInt64) : Source n a r ↔ r = advance n a :
       · simp [h] at ih ⊢
         exact .next h ih
 
-theorem source_to_linked (n a : UInt64) (fp lr : Nat) (frames : List (Nat × Nat)) (z : Bool) :
+theorem source_to_linked (n a : UInt64) (lr : Nat) (frames : List Nat) (z : Bool) :
     Source n a (advance n a) ∧ Returns lowered n a (advance n a) ∧
-    run advance_code (steps n) (start n a fp lr frames z) =
-      some (finish (advance n a) fp lr frames) := by
+    run advance_code (steps n) (start n a lr frames z) =
+      some (finish (advance n a) lr frames) := by
   have src := (extraction_correct n a (advance n a)).mpr rfl
-  exact ⟨src, (lowering_correct _ _ _).mp src, advance_refines n a fp lr frames z⟩
+  exact ⟨src, (lowering_correct _ _ _).mp src, advance_refines n a lr frames z⟩
 
 end VesperProofs.Lowering

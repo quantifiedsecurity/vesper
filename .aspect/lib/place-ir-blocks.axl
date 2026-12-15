@@ -1,0 +1,88 @@
+"""Encode the checked Place IR of a two-argument scalar function for Lean.
+
+Only fixed constructors and numeric operands enter the proof. Unknown
+operations, calling conventions and terminators are rejected.
+"""
+
+_IN = "In"
+
+# Discriminators of the serialized instruction and terminator enums.
+_READ = "Read"
+_CONSTANT = "Constant"
+_BINARY = "Binary"
+_CALL = "Call"
+_BRANCH = "Branch"
+_RETURN = "Return"
+_JUMP = "Jump"
+_INT_LITERAL = "Int"
+_ADD = "wrapping_add"
+_SUB = "wrapping_sub"
+_EQUAL = "=="
+_BINARY_CONSTRUCTORS = {_EQUAL: "equal", _ADD: "add", _SUB: "sub"}
+_ARGUMENTS = 2
+_U64_LIMIT = 1 << 64
+
+def _require(condition, message):
+    if not condition:
+        fail("place-ir-blocks: " + message)
+
+def _instruction(function, counter, accumulator, instruction, wrong_increment):
+    _require(not instruction["fallible"], "unexpected fallible instruction")
+    dest = instruction["dest"]
+    op = instruction["op"]
+    _require(type(op) == "dict" and len(op) == 1, "unknown instruction %r" % op)
+    kind = list(op)[0]
+    body = op[kind]
+    if kind == _READ:
+        _require(body["path"] == [] and body["projections"] == [], "unexpected projected read")
+        _require(body["root"] in [counter, accumulator], "unexpected root " + body["root"])
+        return ".%s %d" % ("counter" if body["root"] == counter else "accumulator", dest)
+    if kind == _CONSTANT:
+        value = body[_INT_LITERAL]
+        _require(0 <= value and value < _U64_LIMIT, "literal outside the word range")
+        return ".literal %d %d" % (dest, value)
+    if kind == _BINARY:
+        name, left, right = body
+        _require(name in _BINARY_CONSTRUCTORS, "unknown operation " + name)
+        if wrong_increment and name == _ADD:
+            name = _SUB
+        return ".%s %d %d %d" % (_BINARY_CONSTRUCTORS[name], dest, left, right)
+    if kind == _CALL:
+        _require(body["callee"] == function["name"], "call to another function")
+        _require(body["types"] == [] and body["capability"] == None, "unexpected call shape")
+        arguments = body["args"]
+        _require(len(arguments) == _ARGUMENTS, "expected two call arguments")
+        for argument in arguments:
+            _require(argument["pass"] == _IN and argument["place"] == None, "unexpected call argument")
+        return ".recur %d %d %d" % (dest, arguments[0]["value"], arguments[1]["value"])
+    fail("place-ir-blocks: unknown instruction %r" % op)
+
+def _terminator(terminator):
+    _require(type(terminator) == "dict" and len(terminator) == 1, "unknown terminator %r" % terminator)
+    kind = list(terminator)[0]
+    body = terminator[kind]
+    if kind == _BRANCH:
+        return ".branch %d %d %d" % (body["condition"], body["yes"], body["no"])
+    if kind == _RETURN:
+        return ".ret %d" % body
+    if kind == _JUMP:
+        return ".jump %d %s" % (body["block"], body["args"])
+    fail("place-ir-blocks: unknown terminator %r" % terminator)
+
+def lean_blocks(ir, name, wrong_increment = False):
+    """The `List Block` literal of `name` in the JSON `emit --emit ir` text.
+
+    With `wrong_increment`, the one wrapping addition becomes a subtraction.
+    """
+    function = json.decode(ir)["functions"][name]
+    params = function["params"]
+    _require(len(params) == _ARGUMENTS and all([param["pass"] == _IN for param in params]), "expected two input arguments")
+    counter, accumulator = [param["name"] for param in params]
+    additions = 0
+    blocks = []
+    for block in function["blocks"]:
+        instructions = [_instruction(function, counter, accumulator, instruction, wrong_increment) for instruction in block["instructions"]]
+        additions += len([instruction for instruction in block["instructions"] if instruction["op"].get(_BINARY, [None])[0] == _ADD])
+        blocks.append("⟨%s, [%s], %s⟩" % (block["params"], ", ".join(instructions), _terminator(block["terminator"])))
+    _require(not wrong_increment or additions == 1, "expected exactly one wrapping addition to change")
+    return "[" + ",\n".join(blocks) + "]"
