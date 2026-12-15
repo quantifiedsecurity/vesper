@@ -47,10 +47,8 @@ impl Gen {
         NONE32
     }
 
-    // Whether `seq_drop_slots` keeps a `SeqDrop::Fields` slot of a local of
-    // type `t`: a named type that is a product whose owning fields reach at
-    // least one sequence or string (`seq_field_offsets`). The walk frees no
-    // other, so neither does the plan.
+    // A local aggregate owns the sequences and strings reachable through
+    // its fields, including the active payload of an enum.
     fn body_fields_kept(inout self, t: u32) -> bool {
         let d = default_type(inout self.ctx.types, t);
         let node = self.ctx.types.node(d);
@@ -71,16 +69,28 @@ impl Gen {
         ok
     }
 
-    // `seq_field_offsets` of layout `l`: counts its sequence and string
-    // fields into `count`, false when a field that holds a sequence or
-    // needs a drop is neither, nor a product of them.
+    // Check every possible owned payload. Only the selected variant
+    // is dropped at runtime by the tag dispatch in the enum drop tree.
     fn body_fields_offsets(inout self, l: u32, inout count: u64) -> bool {
         let node = self.layouts.node(l);
-        if node.kind != L_PRODUCT {
+        if node.kind == L_PRODUCT {
+            return self.body_member_offsets(node.a, node.n, inout count);
+        }
+        if node.kind != L_ENUM {
             return false;
         }
         for k in 0..widen_u64(node.n) {
-            let field = self.layouts.lfield(add(widen_u64(node.a), k));
+            let variant = self.layouts.lvariant(add(widen_u64(node.a), k));
+            if !self.body_member_offsets(variant.fa, variant.fc, inout count) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn body_member_offsets(inout self, first: u32, len: u32, inout count: u64) -> bool {
+        for k in 0..widen_u64(len) {
+            let field = self.layouts.lfield(add(widen_u64(first), k));
             if self.body_seq_type(field.ty) || self.body_string_type(field.ty) {
                 count = add(count, 1);
             } else if !type_holds_sequence(inout self.ctx, field.ty)
@@ -103,11 +113,7 @@ impl Gen {
         n.kind == TyKind::Named && n.n == 1 && n.name == self.ctx.world.k.slice
     }
 
-    // The drop tree of drop slot type `t` and its size, when `t` is a struct
-    // whose owning fields are sequences of elements that free nothing,
-    // strings, or such structs (`seq_field_offsets`), with at least one; the
-    // tree is `[NODE_PRODUCT, n, n × (offset, aggregate, scalar type,
-    // subtree)]`. False for any other, which stays with the walk.
+    // Encode the slot size and its product or tagged enum drop tree.
     fn body_fields_tree(inout self, t: u32, inout r#out: ChunkSeq[u64], inout size: u64) -> bool {
         let mark = self.layouts.mark();
         let d = default_type(inout self.ctx.types, t);
@@ -174,7 +180,7 @@ impl Gen {
         }
         self.drop_depth = add(self.drop_depth, 1);
         let ok = self.body_seq_node_at(seq, inout r#out);
-        self.drop_depth = wrapping_sub(self.drop_depth, 1);
+        self.drop_depth = self.drop_depth -% 1;
         ok
     }
 

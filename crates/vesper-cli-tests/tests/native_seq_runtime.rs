@@ -111,6 +111,73 @@ fn library(name: &str, source: &str, declarations: &str, body: &str) -> Option<S
     Some(text)
 }
 
+/// A nested enum must keep the containing product's drop slot, including
+/// the sibling sequence when the active variant is empty (#7955).
+#[test]
+fn optional_payload_and_sibling_are_released_on_return() {
+    let source = r#"
+struct Payload { bytes: ChunkSeq[u8] }
+struct Packet { data: Payload, extra: Option[Payload] }
+
+fn payload() -> Payload {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(7);
+    Payload { bytes }
+}
+
+fn optional(present: bool) -> Option[Payload] {
+    if present { Option::Some(payload()) } else { Option::None }
+}
+
+fn packet(present: bool) -> Packet {
+    Packet { data: payload(), extra: optional(present) }
+}
+
+fn length(in extra: Option[Payload]) -> u64 {
+    match extra {
+        Option::Some(more) => more.bytes.len(),
+        Option::None => 0,
+    }
+}
+
+fn count(in p: Packet) -> u64 {
+    p.data.bytes.len() +% length(in p.extra)
+}
+
+fn consume(sink p: Packet) -> u64 { count(in p) }
+
+pub fn single(flag: u64) -> u64 {
+    let value = optional(flag != 0);
+    length(in value)
+}
+
+pub fn direct(flag: u64) -> u64 {
+    let value = packet(flag != 0);
+    count(in value)
+}
+
+pub fn forward(flag: u64) -> u64 {
+    let value = packet(flag != 0);
+    consume(sink value)
+}
+"#;
+    let declarations = "uint64_t vesper_nested_single(uint64_t);
+        uint64_t vesper_nested_direct(uint64_t);
+        uint64_t vesper_nested_forward(uint64_t);";
+    let body = r#"
+  int64_t start = live();
+  for (uint64_t present = 0; present <= 1; ++present) {
+    check(vesper_nested_direct(present) == 1 + present);
+    check(live() == start);
+    check(vesper_nested_forward(present) == 1 + present);
+    check(live() == start);
+    check(vesper_nested_single(present) == present);
+    check(live() == start);
+  }
+"#;
+    library("nested", source, declarations, body);
+}
+
 /// Sequences moved into a struct and out of a function: the library's live
 /// allocation counter sees none for an empty sequence (#1021), one per
 /// sequence with inline room, two once a sequence has grown out of it, and
