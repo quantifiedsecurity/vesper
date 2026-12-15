@@ -106,7 +106,7 @@ const QUEUE_KIND_CTRL: u8 = 0;
 const QUEUE_KIND_TX: u8 = 1;
 const QUEUE_KIND_RX: u8 = 2;
 /// Bytes of a MAC address (the start of the configuration space).
-const MAC_BYTES: usize = 6;
+pub(crate) const MAC_BYTES: usize = 6;
 /// The MTU range a device accepts.
 const MIN_MTU: u16 = 68;
 const MAX_MTU: u16 = 9000;

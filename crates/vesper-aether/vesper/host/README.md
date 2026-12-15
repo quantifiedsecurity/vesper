@@ -149,6 +149,29 @@ packets by default. Use `Option::None` to disable either listener. Two
 enabled listeners cannot share a port. The device rejects invalid
 options before the host allocates memory for the guest.
 
+For host-initiated connections, set `devices.vsock.control` to
+`Option::Some(fd)`. Use a dedicated connected Linux `AF_UNIX`,
+`SOCK_DGRAM` descriptor distinct from the network sockets. The caller
+owns this descriptor and must keep it open throughout the run. The
+default is `Option::None`. The host takes one command per vCPU exit
+when the RX or event queue is ready. A command cannot wake KVM_RUN.
+
+Send one of these little-endian records per datagram from the peer.
+
+| Record | Operation |
+| --- | --- |
+| 44-byte VirtIO vsock header with REQUEST and zero flags | Initiate a stream or a negotiated sequenced-packet connection |
+| 44-byte header with SHUTDOWN and both shutdown flags | Shut down an existing connection of the specified type |
+| Four-byte TRANSPORT_RESET event with value zero | Clear connections and pending replies and signal the event queue |
+
+Set the header source CID to 2 and destination CID to the configured
+guest CID. Use the host and guest ports as source and destination.
+Leave length, buffer allocation and forwarding count zero. The model
+owns credit accounting. The host rejects malformed or truncated records,
+unsupported types, duplicate requests and commands for a full outbox.
+The local control channel carries no guest data. The echo service
+continues to handle guest payloads.
+
 On an orderly halt, all three entry points return `GuestRun.devices` as
 `Option::Some(DeviceReport)`. The built-in port and PVH probes return
 `Option::None` because they use no MMIO backends. The report owns the
@@ -160,6 +183,7 @@ following values after guest RAM has been released.
 | `flushed` | Contents at the last FLUSH, or the original image before the first FLUSH |
 | `block`, `network`, `vsock` | Device counters from the shared VirtIO models |
 | `network_delivery_errors` | Accepted transmissions that failed to reach the local socket |
+| `vsock_commands`, `vsock_rejected` | Accepted local controls and rejected records. A permanent read error counts as one rejection and disables polling. |
 | `console_bus`, `block_bus`, `network_bus`, `vsock_bus` | MMIO notifications, captured and completed chains, interrupt and feature counters |
 
 Both images are empty when no disk was attached. The block backend
@@ -286,6 +310,36 @@ They check capacities before boot and return counts, limits and typed
 errors. The Rust adapter reconstructs a verified slot plan from the
 returned regions. As in the Rust implementation, the addresses describe
 the completed run and the mappings have already been released.
+
+With the same features, `host::PvhBoot` accepts a trusted guest ELF,
+command line, RAM size, backing and IRQ preference. Its `load` method
+copies the complete initialized image into a caller buffer and returns
+the entry address without opening KVM. The buffer size must equal
+`ram_bytes`. Its `run` method boots with the default devices and no
+disk image. It returns the verified plan, exit count and combined
+test-port and console output. Use an external timeout for a live run.
+
+Use `boot.run_configured(&devices, &mut disk, &mut flushed)` for a guest
+with custom VirtIO devices. Start with `host::PvhDevices::default()` for
+network loopback. To exchange frames with the host, supply one connected
+Unix datagram socket per queue pair in `frames`. The optional vsock
+`control` socket must be a separate connected Unix datagram socket.
+Reserve each socket for the duration of the call. Rust borrows the
+descriptors and Vesper checks their type and rejects repeated descriptor
+numbers before starting the guest. The caller keeps ownership.
+
+Pass two empty slices to omit the block device. Otherwise give `disk`
+and `flushed` the same sector-aligned length up to 256 MiB. The guest
+starts with the contents of `disk`. On a successful halt, `disk` holds
+the final image and `flushed` holds the image at the last FLUSH, or the
+initial contents if the guest never flushed. An empty `disk_id` selects
+the default identifier. Longer identifiers use the first 20 bytes.
+
+Choose `PvhBacking::Anonymous`, `PvhBacking::Sealed` or
+`PvhBacking::RequireHuge`. A required huge-page allocation can return
+`PvhBootError::RestoreUnavailable`. The ABI rejects image modes that
+fork a userfaultfd helper. Use the single-threaded [runner](../kvm/README.md)
+for those modes.
 
 Selecting `vesper-port,uffd` also routes `host::probe_userfaultfd`,
 `host::free_huge_pages` and `LazyRegion` and `MinorRegion` setup through
@@ -459,6 +513,7 @@ Rust 1.100.0 throughout.
 | Read one page from a verified 64 KiB artifact | 0.99 | 0.98–1.00 |
 | PVH parse | 8.442 | 8.233–8.564 |
 | PVH load into reusable RAM | 1.66 | 1.64–1.69 |
+| PVH boot image with fresh RAM and full 2 MiB copy | 7.43 | 7.19–7.66 |
 | Build a PVH ELF | 0.71 | 0.69–1.34 |
 | Slot plan | 11.316 | 10.492–11.588 |
 | Construct slot plans from a snapshot | 4.58 | 4.48–4.66 |
@@ -506,10 +561,15 @@ taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features 
 The transfer workload writes, reads and clears 256 KiB of guest memory
 in 1 KiB chunks. The publication workload regenerates 256 distinct IDs,
 taking the interrupt after each write.
+The PVH boot image workload creates 2 MiB of fresh anonymous RAM, parses
+and loads a relocated guest, copies the whole image to a reusable buffer
+and releases RAM in each timed operation. Both arms compare the entry
+address and every output byte before timing.
 
 ```
 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_guest_transfer -- --ignored --nocapture --test-threads=1
 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_vmgenid_publish -- --ignored --nocapture --test-threads=1
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,kvm --lib abba_pvh_boot_image -- --ignored --nocapture --test-threads=1
 ```
 
 The COPY workload stages 512 alternating zero and borrowed pages into
@@ -555,7 +615,7 @@ fixture, which runs before the live probe.
 | MMIO and split and packed virtqueues | `mmio_port`, `virtqueue`, `virtio_packed`, `ring_reset`, `devices`, `device_features`, replay | Guest-driven checks on KVM remain. The Vesper runner bounds each notification to 1 MiB. |
 | Block | `block_port`, `device_features`, `boot`, replay queue 7 in both ring formats, read-only error and missing MQ negotiation | Validate the disk probe and per-queue completions with a real guest driver. |
 | Network | `net_port`, `device_features`, replay loopback, split-frame retry, invalid mergeable chains, multiqueue control and real local datagrams in both directions | Live guest-driver coverage remains. The host polls local frames at vCPU exits. |
-| Vsock and VM generation | `vsock_port`, `vmgenid_port`, replay stream and packet traffic with default and custom CIDs and ports | The runner uses an in-memory peer. Host-initiated connections and live transport reset have no guest-run callback. VM generation updates are tested separately from KVM boot. |
+| Vsock and VM generation | `vsock_port`, `vmgenid_port`, replay stream and packet traffic with default and custom CIDs and ports, local host requests, shutdown and transport reset | Validate host controls with a live guest driver. VM generation updates are tested separately from KVM boot. |
 | Snapshot, fork and restore | `fork`, `fork_wire_port`, `snapshot`, `hotset`, `hotset_store`, `shared_memfd`, `huge_memfd`, `uffd`, host unit tests | Rust owns the CAS and fork orchestration and shared atomic byte access. Hardware limits for restore are listed above. |
 | Sandbox and proof checks | `seccomp`, `lean_model` | The filter model and proof checks run separately from the Rust VMM thread's filter installation. |
 

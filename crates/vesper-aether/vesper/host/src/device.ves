@@ -9,7 +9,7 @@ use super::nic::{
 };
 use super::socket::{
     socket_new, socket_activate, socket_reset, socket_pending, SocketOptions, default_socket,
-    valid_socket
+    valid_socket, poll_control
 };
 use @vesper/aether-block::{
     BlkStats, blk_stats, BLK_ID_BYTES, BLK_F_RO, BLK_MAX_QUEUES, BLK_QUEUE_SIZE, BLK_F_MQ
@@ -77,6 +77,8 @@ pub struct DeviceReport {
     pub network: NetStats,
     pub network_delivery_errors: u64,
     pub vsock: VsockStats,
+    pub vsock_commands: u64,
+    pub vsock_rejected: u64,
     pub console_bus: MmioStats,
     pub block_bus: MmioStats,
     pub network_bus: MmioStats,
@@ -90,6 +92,8 @@ pub fn finish_devices(sink devices: Devices) -> DeviceReport {
         network: net_stats(in devices.backends.nic.state),
         network_delivery_errors: devices.backends.nic.delivery_errors,
         vsock: vsock_stats(in devices.backends.socket.state),
+        vsock_commands: devices.backends.socket.accepted,
+        vsock_rejected: devices.backends.socket.rejected,
         console_bus: mmio_stats(in devices.terminal.bus),
         block_bus: mmio_stats(in devices.storage.bus),
         network_bus: mmio_stats(in devices.network.bus),
@@ -350,6 +354,37 @@ pub fn poll_network(inout devices: Devices, inout output: ChunkSeq[u8]) -> bool 
             true
         },
     }
+}
+
+pub fn poll_socket(inout devices: Devices, inout output: ChunkSeq[u8]) -> bool eff [Ffi[KvmHost]] {
+    if devices.backends.socket.control == Option::None {
+        return true;
+    }
+    let rx = mmio_run_check(in devices.vsock.bus, RX) == MMIO_OK;
+    let event = mmio_run_check(in devices.vsock.bus, EVENT_QUEUE) == MMIO_OK;
+    if !rx && !event {
+        return true;
+    }
+    poll_control(inout devices.backends.socket);
+    if event
+        && !process(
+            inout devices.vsock,
+            inout devices.backends,
+            EVENT_QUEUE,
+            QueueKind::SocketEvent,
+            inout output
+        )
+    {
+        return false;
+    }
+    ! rx
+        || process(
+            inout devices.vsock,
+            inout devices.backends,
+            RX,
+            QueueKind::SocketRx,
+            inout output
+        )
 }
 
 fn process(

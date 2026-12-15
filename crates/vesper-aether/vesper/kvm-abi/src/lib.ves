@@ -2,8 +2,10 @@
 // values and caller-owned slices cross the ABI. Dynamic buffers
 // returned by the host stay in the Vesper library.
 use @vesper/aether-kvm::{
-    CopyRun, BatchProgress, stage_copy_page, snapshot_preferred, snapshot_try_write, frame_number,
-    snapshot_copy_page, unmap_guest, FaultSession, FaultPhase, NextFault, next_fault,
+    DeviceOptions, NetworkOptions, SocketOptions, default_devices, disk_id, valid_disk,
+    run_configured_image, replay_block_image, BootOptions, GuestRun, MAX_TRANSFER, copy_image,
+    Restore, CopyRun, BatchProgress, stage_copy_page, snapshot_preferred, snapshot_try_write,
+    frame_number, snapshot_copy_page, unmap_guest, FaultSession, FaultPhase, NextFault, next_fault,
     PageResolution, resolve_page, cancel_faults, RegionError, register_memory, prefetch_minor,
     prefetch_range, FaultError, fault_target, new_stop, notify_stop, snapshot_read_page,
     snapshot_write_page, GuestMapping, map_guest, SnapshotError, snapshot_allocate, snapshot_seal,
@@ -14,6 +16,7 @@ use @vesper/aether-kvm::{
 };
 
 const PORT_SLOTS: u64 = 2;
+const PVH_SLOTS: u64 = 1;
 const PVH_BYTES: u64 = 2;
 
 pub copy struct HostReport {
@@ -41,7 +44,7 @@ pub fn host_guest(
 ) -> Result[HostReport, KvmError] eff [Ffi[KvmHost]] {
     // Built-in guests need at most two KVM slots and two port bytes.
     // Check capacities before running the guest.
-    let slots = if pvh { 1 } else { PORT_SLOTS };
+    let slots = if pvh { PVH_SLOTS } else { PORT_SLOTS };
     let writes = if pvh { PVH_BYTES } else { 1 };
     if regions.len() < slots || bytes.len() < writes {
         return Result::Err(KvmError::LoadFailed);
@@ -63,10 +66,140 @@ pub fn host_guest(
         Result::Ok(run) => run,
         Result::Err(error) => return Result::Err(error),
     };
+    if run.regions.len() != slots || run.port_bytes.len() != writes {
+        return Result::Err(KvmError::ReplayMismatch);
+    }
+    copy_report(in run, inout regions, inout bytes)
+}
+
+// A Rust library caller can have other threads. The userfaultfd image
+// helper forks, so keep those modes in the single-threaded runner.
+pub fn host_copy_image(
+    options: BootOptions,
+    in elf: Slice[u8],
+    in cmdline: Slice[u8],
+    inout ram: Slice[u8]
+) -> Result[u64, KvmError] eff [Ffi[KvmHost]] {
+    if options.fault_mode != Restore::Direct {
+        return Result::Err(KvmError::LoadFailed);
+    }
+    copy_image(options, in elf, in cmdline, in "".as_bytes(), inout ram)
+}
+
+pub fn host_output_limit() -> u64 {
+    MAX_TRANSFER
+}
+
+pub copy struct HostDevices {
+    pub network: NetworkOptions,
+    pub vsock: SocketOptions,
+    pub disk_queues: u16,
+    pub disk_read_only: bool
+}
+
+pub fn host_default_devices() -> HostDevices {
+    let options = default_devices();
+    HostDevices {
+        network: options.network,
+        vsock: options.vsock,
+        disk_queues: options.disk_queues,
+        disk_read_only: options.disk_read_only
+    }
+}
+
+fn copy_disk(sink run: GuestRun, inout disk: Slice[u8], inout flushed: Slice[u8]) -> bool {
+    match run.devices {
+        Option::None => false,
+        Option::Some(report) => {
+            if disk.len() != report.disk.len() || flushed.len() != report.flushed.len() {
+                return false;
+            }
+            disk.try_copy_from(0, in report.disk.as_slice())
+                && flushed.try_copy_from(0, in report.flushed.as_slice())
+        },
+    }
+}
+
+pub fn host_replay_disk(
+    read_only: bool,
+    inout disk: Slice[u8],
+    inout flushed: Slice[u8]
+) -> Result[(), KvmError] eff [Ffi[KvmHost]] {
+    match replay_block_image(read_only) {
+        Result::Err(error) => Result::Err(error),
+        Result::Ok(run) => if copy_disk(sink run, inout disk, inout flushed) {
+            Result::Ok(())
+        } else {
+            Result::Err(KvmError::LoadFailed)
+        },
+    }
+}
+
+pub fn host_run_image(
+    options: BootOptions,
+    devices: HostDevices,
+    in elf: Slice[u8],
+    in cmdline: Slice[u8],
+    in serial: Slice[u8],
+    inout disk: Slice[u8],
+    inout flushed: Slice[u8],
+    inout regions: Slice[PlannedRegion],
+    inout bytes: Slice[u8]
+) -> Result[HostReport, KvmError] eff [Ffi[KvmHost]] {
+    if options.fault_mode != Restore::Direct
+        || disk.len() != flushed.len()
+        || (disk.try_get(0) != Option::None && !valid_disk(disk.len()))
+        || regions.len() < PVH_SLOTS
+        || bytes.len() < MAX_TRANSFER
+    {
+        return Result::Err(KvmError::LoadFailed);
+    }
+    let configured = DeviceOptions {
+        network: devices.network,
+        vsock: devices.vsock,
+        disk_queues: devices.disk_queues,
+        disk_read_only: devices.disk_read_only,
+        disk_id: if serial.try_get(0) == Option::None {
+            default_devices().disk_id
+        } else {
+            disk_id(in serial)
+        }
+    };
+    let mut image = ChunkSeq::new[u8]();
+    image.extend(in disk);
+    let result = run_configured_image(
+        options,
+        configured,
+        false,
+        in elf,
+        in cmdline,
+        in "".as_bytes(),
+        sink image
+    );
+    match result {
+        Result::Err(error) => Result::Err(error),
+        Result::Ok(run) => {
+            if run.regions.len() != PVH_SLOTS || run.port_bytes.len() > MAX_TRANSFER {
+                return Result::Err(KvmError::ReplayMismatch);
+            }
+            let report = copy_report(in run, inout regions, inout bytes);
+            if !copy_disk(sink run, inout disk, inout flushed) {
+                return Result::Err(KvmError::ReplayMismatch);
+            }
+            report
+        },
+    }
+}
+
+fn copy_report(
+    in run: GuestRun,
+    inout regions: Slice[PlannedRegion],
+    inout bytes: Slice[u8]
+) -> Result[HostReport, KvmError] {
     let region_count = run.regions.len();
     let byte_count = run.port_bytes.len();
-    if region_count != slots || byte_count != writes {
-        return Result::Err(KvmError::ReplayMismatch);
+    if region_count > regions.len() || byte_count > bytes.len() {
+        return Result::Err(KvmError::LoadFailed);
     }
     let mut i: u64 = 0;
     for region in run.regions.as_slice() {

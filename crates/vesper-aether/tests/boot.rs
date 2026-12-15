@@ -5,6 +5,8 @@ use vesper_aether::guest_mem::{GuestMemory, MemError};
 use vesper_aether::pvh::*;
 
 const CODE: [u8; 10] = [0x8B, 0x03, 0xE6, 0x10, 0x8B, 0x43, 0x04, 0xE6, 0x10, 0xF4];
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const ENTRY: u32 = 0x18_0000;
 
 fn mem() -> GuestMemory {
     GuestMemory::new(&[(0, 2 << 20), (0x1000_0000, 1 << 20)]).unwrap()
@@ -369,8 +371,88 @@ fn console_irq_guest(entry: u32) -> Vec<u8> {
     build_test_pvh_elf(entry, &code)
 }
 
-// Invoke the separately linked host. The ordinary Rust tests above do not
-// require an installed Vesper compiler, a native CLI or access to KVM.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "kvm",
+    feature = "vesper-port"
+))]
+#[test]
+fn caller_pvh_boot_matches_portable_ram_and_rejects_before_open() {
+    use vesper_aether::host::{KvmError, PvhBacking, PvhBoot, PvhBootError, probe_kvm};
+    const RAM: usize = 2 << 20;
+    let elf = build_test_pvh_elf_reference(ENTRY, &CODE);
+    let boot = PvhBoot {
+        elf: &elf,
+        ram_bytes: RAM as u64,
+        command_line: "console=hvc0 quiet",
+        backing: PvhBacking::Anonymous,
+        irq: false,
+    };
+    let mut memory = GuestMemory::new_reference(&[(0, boot.ram_bytes)]).unwrap();
+    let image = parse_pvh_elf_reference(&elf, &memory).unwrap();
+    let cpu = load_pvh_reference(&image, &elf, &mut memory, boot.command_line).unwrap();
+    let expected = memory.region_bytes(0).unwrap().1;
+    let mut ram = vec![0xa5; RAM];
+    for backing in [
+        PvhBacking::Anonymous,
+        PvhBacking::Sealed,
+        PvhBacking::RequireHuge,
+    ] {
+        ram.fill(0xa5);
+        let result = PvhBoot { backing, ..boot }.load(&mut ram);
+        if matches!(backing, PvhBacking::RequireHuge)
+            && result == Err(PvhBootError::RestoreUnavailable)
+            && std::env::var_os("VESPER_REQUIRE_HUGEPAGES").is_none()
+        {
+            eprintln!("required huge pages unavailable for {backing:?}");
+            assert!(ram.iter().all(|&value| value == 0xa5));
+            continue;
+        }
+        assert_eq!(result.unwrap(), cpu.rip);
+        assert!(ram == expected, "RAM differs for {backing:?}");
+    }
+    ram.fill(0xa5);
+    let failed = PvhBootError::LoadFailed;
+    assert_eq!(boot.load(&mut ram[..RAM - 1]), Err(failed.clone()));
+    for invalid in [
+        PvhBoot {
+            elf: &elf[..elf.len() - 1],
+            ..boot
+        },
+        PvhBoot {
+            command_line: "embedded\0nul",
+            ..boot
+        },
+        PvhBoot {
+            ram_bytes: 0,
+            ..boot
+        },
+    ] {
+        assert_eq!(invalid.load(&mut ram), Err(failed.clone()));
+        assert_eq!(invalid.run(), Err(failed.clone()));
+    }
+    assert!(ram.iter().all(|&value| value == 0xa5));
+    match probe_kvm() {
+        Ok(_) => {
+            let run = boot.run().unwrap();
+            assert_eq!(run.port_bytes, [0x78, 1]);
+            assert_eq!(run.plan.regions()[0].memory_size, RAM as u64);
+        }
+        Err(reason) => {
+            assert!(
+                std::env::var_os("VESPER_REQUIRE_KVM").is_none(),
+                "{reason:?}"
+            );
+            assert_eq!(
+                boot.run(),
+                Err(PvhBootError::Guest(KvmError::Unavailable(reason)))
+            );
+        }
+    }
+}
+
+// Exercise the separately linked Vesper host, including ioctl replay.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires VESPER_AETHER_KVM pointing to the Vesper runner"]
@@ -395,7 +477,6 @@ fn vesper_pvh_matches_guest_memory() {
     const REPLAY_UFFD: &str = "--replay-demand-uffd-pvh";
     const REPLAY_COPY: &str = "--replay-demand-copy-pvh";
     const UNAVAILABLE: i32 = 77;
-    const ENTRY: u32 = 0x18_0000;
     const PHOFF: usize = 32;
     const PHNUM: usize = 56;
     const ELF_HEADER: usize = 64;

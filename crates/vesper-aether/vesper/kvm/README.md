@@ -348,13 +348,14 @@ handles connection state, packetization, credit and events. Pending
 echoes use up to 64 KiB per connection and preserve message boundaries
 and end-of-record flags. After the peer grants credit or the outbox
 drains, the service retries queued replies. A transport reset clears
-connections and signals the event queue. The runner has no live
-snapshot restore path to trigger that reset, so the evaluator tests it
-directly.
+connections and signals the event queue. The [typed host
+API](../host/README.md) accepts an optional connected local datagram
+descriptor for host-initiated connections, shutdown and transport reset.
+The CLI uses the built-in listeners and no control descriptor.
 
 ## Replay
 
-Before opening the device, the binary runs 88 deterministic traces
+Before opening the device, the binary runs 89 deterministic traces
 through the same setup, register initialization, exit loop and cleanup as
 the live path. The fixtures model the Linux x86-64 UAPI with synthetic
 file descriptors. They use real anonymous mappings and never send
@@ -448,7 +449,10 @@ establishment, stream output delayed until credit arrives, a fragmented
 sequenced packet ending a record, credit returns, shutdown, the event
 queue size and a rejected receive buffer smaller than the 44-byte
 header. The two additional configurations check a high guest CID and
-nondefault stream and sequenced-packet ports. The optional live PVH
+nondefault stream and sequenced-packet ports. A sixth trace issues
+host controls over a real local datagram pair. It checks REQUEST and
+SHUTDOWN delivery to posted RX descriptors, the reset event and the
+rejected duplicate and oversized datagrams. The optional live PVH
 tests read each device ID and the first
 configuration byte of each device.
 

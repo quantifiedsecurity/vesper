@@ -6,7 +6,7 @@ use @vesper/aether-boot::{
 };
 pub use self::pvh::RAM_BYTES;
 use self::pvh::{cpu, load_guest, load_elf, MAGIC_BYTE, guest_elf, CMDLINE};
-use self::tx::MAX_TRANSFER;
+pub use self::tx::MAX_TRANSFER;
 pub use self::snapshot::{
     PAGE, GuestMapping, map_guest, snapshot_copy_page, unmap_guest, SnapshotError,
     snapshot_allocate, snapshot_preferred, snapshot_try_write, snapshot_seal, snapshot_seals
@@ -33,15 +33,21 @@ use self::hotset::{decode_runs, first_page};
 pub use self::disk::{DISK_LIMIT, valid_disk};
 pub use self::nic::{NetworkOptions, NetworkBackend, default_network};
 use self::nic::{valid_backend, send_frame, AF_UNIX, SOCK_DGRAM, MSG_DONTWAIT, MSG_TRUNC};
+use self::socket::{valid_control, EVENT_BYTES};
 pub use self::socket::{SocketOptions, default_socket};
 pub use self::device::{DeviceReport, DeviceOptions, default_devices, disk_id};
 pub use @vesper/aether-block::BLK_MAX_QUEUES;
 pub use @vesper/aether-block::BlkStats;
 pub use @vesper/aether-net::NetStats;
 pub use @vesper/aether-vsock::VsockStats;
+use @vesper/aether-vsock::{
+    VsockHeader, vsock_encode_hdr, VSOCK_HEADER_BYTES, VSOCK_HOST_CID, VSOCK_OP_REQUEST,
+    VSOCK_OP_SHUTDOWN, VSOCK_SHUTDOWN_BOTH, VSOCK_TYPE_STREAM
+};
 pub use @vesper/aether-mmio::MmioStats;
 use self::device::{
-    EXIT_MMIO, devices_new, mmio_exit, interrupt_lines, finish_devices, valid_devices, poll_network
+    EXIT_MMIO, devices_new, mmio_exit, interrupt_lines, finish_devices, valid_devices, poll_network,
+    poll_socket
 };
 use self::irq::{Irqs, deliver, EXIT_IRQ_WINDOW_OPEN};
 use self::trace::{
@@ -272,7 +278,9 @@ fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[K
                 host.output.resize(at +% size, 0);
                 KvmHost::bcopy(area +% header.data_offset, inout host.output[at..at +% size]);
             }
-            if !poll_network(inout devices, inout host.output) {
+            if !poll_network(inout devices, inout host.output)
+                || !poll_socket(inout devices, inout host.output)
+            {
                 return false;
             }
             if host.irq
@@ -469,7 +477,7 @@ fn replay(fixture: Fixture, code: u64, data: u64, area: u64) -> bool eff [Ffi[Kv
     complete(in host, status)
 }
 
-fn replay_pvh(fixture: Fixture, ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] {
+fn pvh_driver(fixture: Fixture, ram: u64, area: u64) -> Driver {
     let mut host = driver(fixture, ram, 0, area);
     host.pvh = true;
     host.console = match fixture {
@@ -497,6 +505,7 @@ fn replay_pvh(fixture: Fixture, ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] 
         host.options
             .vsock = SocketOptions {
                 guest_cid: 0xfffffffe,
+                control: Option::None,
                 stream_port: Option::Some(44),
                 packet_port: Option::Some(7)
             };
@@ -514,8 +523,39 @@ fn replay_pvh(fixture: Fixture, ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] 
     {
         host.disk.resize(1024, 0x5a);
     }
+    host
+}
+
+fn replay_pvh(fixture: Fixture, ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] {
+    let mut host = pvh_driver(fixture, ram, area);
     let status = guest(inout host, TRACE_KVM, ram, 0);
     complete(in host, status)
+}
+
+// Drive the block replay through the same verified run and report path
+// as a real guest, including the writes on either side of the FLUSH.
+pub fn replay_block_image(read_only: bool) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
+    let length = RAM_BYTES +% TRACE_LENGTH;
+    let (base, err) = KvmHost::map_checked(0, length, RW, PRIVATE_ANON, -1, 0);
+    if base == MAP_FAILED {
+        return Result::Err(KvmError::Kvm(Operation::MapGuest, err));
+    }
+    if !load_guest(base) {
+        let _ = KvmHost::munmap(base, length);
+        return Result::Err(KvmError::LoadFailed);
+    }
+    let fixture = if read_only {
+        Fixture::BlockReadOnly
+    } else {
+        Fixture::Block
+    };
+    let mut host = pvh_driver(fixture, base, base +% RAM_BYTES);
+    let result = match probe(inout host, TRACE_KVM) {
+        Option::None => Result::Err(KvmError::ReplayMismatch),
+        Option::Some(limits) => verified_run(sink host, TRACE_KVM, base, 0, limits, true),
+    };
+    let _ = KvmHost::munmap(base, length);
+    result
 }
 
 fn inject_frame(peer: i32, in frame: Slice[u8]) -> bool eff [Ffi[KvmHost]] {
@@ -595,13 +635,62 @@ fn closed_frames(ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] {
     connected && complete(in host, status)
 }
 
+fn control_exchange(ram: u64, area: u64, device: i32, peer: i32) -> bool eff [Ffi[KvmHost]] {
+    let mut host = driver(Fixture::SocketControl, ram, 0, area);
+    host.pvh = true;
+    host.console = true;
+    host.options.vsock.control = Option::Some(device);
+    host.options
+        .network
+        .backend = NetworkBackend::LocalFrames([device, -1, -1, -1, -1, -1, -1, -1]);
+    if valid_control(host.options.vsock, host.options.network) {
+        return false;
+    }
+    host.options.network.backend = NetworkBackend::Loopback;
+    let mut h = VsockHeader {
+        src_cid: VSOCK_HOST_CID,
+        dst_cid: host.options.vsock.guest_cid,
+        src_port: 7,
+        dst_port: 9,
+        len: 0,
+        kind: VSOCK_TYPE_STREAM,
+        op: VSOCK_OP_REQUEST,
+        flags: 0,
+        buf_alloc: 0,
+        fwd_cnt: 0
+    };
+    let mut command = ChunkSeq::new[u8]();
+    command.resize(VSOCK_HEADER_BYTES +% 1, 0);
+    if !valid_control(host.options.vsock, host.options.network)
+        || vsock_encode_hdr(h, inout command.as_slice_mut()) != VSOCK_HEADER_BYTES
+        || !inject_frame(peer, in command[0..VSOCK_HEADER_BYTES])
+        || !inject_frame(peer, in command[0..VSOCK_HEADER_BYTES])
+    {
+        return false;
+    }
+    h.op = VSOCK_OP_SHUTDOWN;
+    h.flags = VSOCK_SHUTDOWN_BOTH;
+    let mut reset = ChunkSeq::new[u8]();
+    reset.resize(EVENT_BYTES, 0);
+    if vsock_encode_hdr(h, inout command.as_slice_mut()) != VSOCK_HEADER_BYTES
+        || !inject_frame(peer, in command[0..VSOCK_HEADER_BYTES])
+        || !inject_frame(peer, in reset.as_slice())
+        || !inject_frame(peer, in command.as_slice())
+    {
+        return false;
+    }
+    let status = guest(inout host, TRACE_KVM, ram, 0);
+    complete(in host, status)
+}
+
 fn local_frames(ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] {
     let mut pair = PipeEnds { reader: -1, writer: -1 };
     let (rc, _) = KvmHost::socketpair(AF_UNIX, SOCK_DGRAM | O_CLOEXEC, 0, inout pair);
     if rc != 0 {
         return false;
     }
-    let ok = local_exchange(ram, area, pair.reader, pair.writer);
+    let ok = local_exchange(ram, area, pair.reader, pair.writer)
+        && control_exchange(ram, area, pair.reader, pair.writer);
     let _ = KvmHost::close(pair.reader);
     let _ = KvmHost::close(pair.writer);
     ok
@@ -996,22 +1085,46 @@ fn load_image(
     )
 }
 
+fn populated_image(
+    options: BootOptions,
+    in elf: Slice[u8],
+    in cmdline: Slice[u8],
+    in hotset: Slice[u8]
+) -> Load eff [Ffi[KvmHost]] {
+    let mut service = inactive();
+    load_image(options, in elf, in cmdline, in hotset, true, Session::Populate, inout service)
+}
+
+// Return the same initialized RAM and entry point as the guest loader,
+// without opening KVM or writing to the process's standard output.
+pub fn copy_image(
+    options: BootOptions,
+    in elf: Slice[u8],
+    in cmdline: Slice[u8],
+    in hotset: Slice[u8],
+    inout ram: Slice[u8]
+) -> Result[u64, KvmError] eff [Ffi[KvmHost]] {
+    if ram.len() != options.capacity {
+        return Result::Err(KvmError::LoadFailed);
+    }
+    match populated_image(options, in elf, in cmdline, in hotset) {
+        Load::Invalid => Result::Err(KvmError::LoadFailed),
+        Load::Unavailable => Result::Err(KvmError::RestoreUnavailable),
+        Load::Loaded(base, entry) => {
+            KvmHost::bcopy(base, inout ram);
+            let _ = KvmHost::munmap(base, options.capacity);
+            Result::Ok(entry)
+        },
+    }
+}
+
 pub fn dump_image(
     options: BootOptions,
     in elf: Slice[u8],
     in cmdline: Slice[u8],
     in hotset: Slice[u8]
 ) -> i64 eff [Ffi[KvmHost]] {
-    let mut service = inactive();
-    match load_image(
-        options,
-        in elf,
-        in cmdline,
-        in hotset,
-        true,
-        Session::Populate,
-        inout service
-    ) {
+    match populated_image(options, in elf, in cmdline, in hotset) {
         Load::Invalid => 1,
         Load::Unavailable => SKIP,
         Load::Loaded(base, _) => {
@@ -1070,6 +1183,7 @@ pub fn run_configured_image(
     let present = disk.try_get(0) != Option::None;
     if !valid_devices(devices, present)
         || !valid_backend(devices.network)
+        || !valid_control(devices.vsock, devices.network)
         || (present && !valid_disk(disk.len()))
     {
         return Result::Err(KvmError::LoadFailed);

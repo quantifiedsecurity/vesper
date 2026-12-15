@@ -3,24 +3,35 @@
 // only the bytes awaiting a reply, with the same per-connection limits.
 use @vesper/aether-vsock::{
     VsockState, VSOCK_HOST_CID, VsockHeader, VSOCK_OP_REQUEST, VSOCK_OP_RST, VSOCK_OP_RESPONSE,
-    vsock_encode_hdr, vsock_state_new, vsock_listen, vsock_reset, vsock_transport_reset,
-    vsock_activate, vsock_outbox_len, vsock_guest_packet, vsock_decode_hdr, vsock_forwarded,
-    vsock_send, vsock_send_message, vsock_rx_fill, vsock_events, vsock_event_taken,
+    vsock_connect, vsock_lookup, vsock_shutdown, VSOCK_OP_SHUTDOWN, VSOCK_SHUTDOWN_BOTH,
+    VSOCK_F_SEQPACKET, vsock_encode_hdr, vsock_state_new, vsock_listen, vsock_reset,
+    vsock_transport_reset, vsock_activate, vsock_outbox_len, vsock_guest_packet, vsock_decode_hdr,
+    vsock_forwarded, vsock_send, vsock_send_message, vsock_rx_fill, vsock_events, vsock_event_taken,
     VSOCK_TYPE_STREAM, VSOCK_TYPE_SEQPACKET, VSOCK_MAX_CONNECTIONS, VSOCK_MAX_QUEUED_MESSAGES,
     VSOCK_HOST_BUF_ALLOC, VSOCK_OUTBOX_LIMIT, VSOCK_HEADER_BYTES, VSOCK_ACT_FULL, VSOCK_ACT_STREAM,
     VSOCK_ACT_MESSAGE, VSOCK_ACT_MESSAGE_EOR, VSOCK_ACT_REMOVED
 };
 
+use super::nic::{connected, MSG_DONTWAIT, MSG_TRUNC, NetworkOptions, NetworkBackend, fd_at};
+use super::events::EAGAIN;
+use super::trace::EINTR;
+
 const RESERVED_CID: u64 = 0xffffffff;
 
 pub copy struct SocketOptions {
     pub guest_cid: u64,
+    pub control: Option[i32],
     pub stream_port: Option[u32],
     pub packet_port: Option[u32]
 }
 
 pub fn default_socket() -> SocketOptions {
-    SocketOptions { guest_cid: 3, stream_port: Option::Some(7), packet_port: Option::Some(8) }
+    SocketOptions {
+        guest_cid: 3,
+        control: Option::None,
+        stream_port: Option::Some(7),
+        packet_port: Option::Some(8)
+    }
 }
 
 pub fn valid_socket(options: SocketOptions) -> bool {
@@ -30,7 +41,7 @@ pub fn valid_socket(options: SocketOptions) -> bool {
 }
 
 const CID_BYTES: u64 = 8;
-const EVENT_BYTES: u64 = 4;
+pub const EVENT_BYTES: u64 = 4;
 const TRANSPORT_RESET: u32 = 0;
 const ACTION_MASK: u64 = 255;
 const SLOT_SHIFT: u32 = 8;
@@ -53,6 +64,10 @@ pub struct Socket {
     channels: ChunkSeq[Channel],
     storage: ChunkSeq[u8],
     pub config: ChunkSeq[u8],
+    pub control: Option[i32],
+    pub accepted: u64,
+    pub rejected: u64,
+    command_bytes: ChunkSeq[u8],
 }
 
 fn empty_channel() -> Channel {
@@ -77,7 +92,20 @@ pub fn socket_new(options: SocketOptions) -> Socket {
     let mut config = ChunkSeq::new[u8]();
     config.resize(CID_BYTES, 0);
     config.try_write_u64_le(0, options.guest_cid);
-    Socket { state, channels: ChunkSeq::new[Channel](), storage: ChunkSeq::new[u8](), config }
+    let mut command_bytes = ChunkSeq::new[u8]();
+    if options.control != Option::None {
+        command_bytes.resize(VSOCK_HEADER_BYTES, 0);
+    }
+    Socket {
+        state,
+        control: options.control,
+        accepted: 0,
+        rejected: 0,
+        command_bytes,
+        channels: ChunkSeq::new[Channel](),
+        storage: ChunkSeq::new[u8](),
+        config
+    }
 }
 
 pub fn socket_activate(inout socket.{state}: Socket, features: u64) {
@@ -94,8 +122,95 @@ pub fn socket_reset(inout socket.{state, channels, storage}: Socket, transport: 
     socket.storage.truncate(0);
 }
 
-pub fn socket_full(in socket: Socket) -> bool {
+pub fn socket_full(in socket.{state}: Socket) -> bool {
     vsock_outbox_len(in socket.state) >= VSOCK_OUTBOX_LIMIT
+}
+
+// The control fd and each network queue need separate message streams.
+pub fn valid_control(options: SocketOptions, network: NetworkOptions) -> bool eff [Ffi[KvmHost]] {
+    let fd = match options.control {
+        Option::None => return true,
+        Option::Some(fd) => fd,
+    };
+    if !connected(fd) {
+        return false;
+    }
+    match network.backend {
+        NetworkBackend::Loopback => (),
+        NetworkBackend::LocalFrames(fds) => {
+            for pair in 0..widen_u64(network.pairs) {
+                if fd_at(fds, pair) == fd {
+                    return false;
+                }
+            }
+        },
+    }
+    true
+}
+
+const KIND_SHIFT: u32 = 32;
+
+// A local peer supplies only the connection tuple and operation. Credit
+// and forwarding counters always come from the transport state.
+fn command(inout socket.{state, channels, storage, config}: Socket, in bytes: Slice[u8]) -> bool {
+    if bytes.len() == EVENT_BYTES && bytes.try_read_u32_le(0) == Option::Some(TRANSPORT_RESET) {
+        socket_reset(inout socket, true);
+        return true;
+    }
+    if bytes.len() != VSOCK_HEADER_BYTES {
+        return false;
+    }
+    let h = match vsock_decode_hdr(in bytes) {
+        Option::Some(h) => h,
+        Option::None => return false,
+    };
+    if h.src_cid != VSOCK_HOST_CID
+        || socket.config.try_read_u64_le(0) != Option::Some(h.dst_cid)
+        || h.len != 0
+        || (h.kind != VSOCK_TYPE_STREAM && h.kind != VSOCK_TYPE_SEQPACKET)
+        || h.buf_alloc != 0
+        || h.fwd_cnt != 0
+        || socket_full(in socket)
+    {
+        return false;
+    }
+    if h.op == VSOCK_OP_REQUEST && h.flags == 0 {
+        let (status, _) = vsock_connect(inout socket.state, h.src_port, h.dst_port, h.kind);
+        return status == 0;
+    }
+    if h.op == VSOCK_OP_SHUTDOWN && h.flags == VSOCK_SHUTDOWN_BOTH {
+        let connection = vsock_lookup(in socket.state, h.dst_port, h.src_port);
+        return wrapping_shr_u64(connection, KIND_SHIFT) == widen_u64(h.kind)
+            && vsock_shutdown(inout socket.state, h.dst_port, h.src_port) == 0;
+    }
+    false
+}
+
+// One nonblocking read per vCPU exit bounds work even for invalid input.
+// The caller only polls after device activation.
+pub fn poll_control(inout socket: Socket) eff [Ffi[KvmHost]] {
+    let fd = match socket.control {
+        Option::None => return,
+        Option::Some(fd) => fd,
+    };
+    let (n, err) = KvmHost::recv(
+        fd,
+        inout socket.command_bytes.as_slice_mut(),
+        MSG_DONTWAIT | MSG_TRUNC
+    );
+    if n < 0 {
+        if err != EAGAIN && err != EINTR {
+            socket.rejected = socket.rejected +% 1;
+            socket.control = Option::None;
+        }
+        return;
+    }
+    let count = wrapping_u64(n);
+    if count <= VSOCK_HEADER_BYTES && command(inout socket, in socket.command_bytes[0..count]) {
+        socket.accepted = socket.accepted +% 1;
+    } else {
+        socket.rejected = socket.rejected +% 1;
+    }
 }
 
 pub fn socket_pending(in socket: Socket, event: bool) -> bool {
@@ -255,6 +370,68 @@ pub fn socket_rx(inout socket: Socket, event: bool, inout response: Slice[u8]) -
 }
 
 test {
+    fn test_transport_controls_require_valid_headers_and_negotiated_type() -> bool {
+        let options = default_socket();
+        let mut socket = socket_new(options);
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(VSOCK_HEADER_BYTES, 0);
+        let mut h = VsockHeader {
+            src_cid: VSOCK_HOST_CID,
+            dst_cid: options.guest_cid,
+            src_port: 13,
+            dst_port: 77,
+            len: 0,
+            kind: VSOCK_TYPE_SEQPACKET,
+            op: VSOCK_OP_REQUEST,
+            flags: 0,
+            buf_alloc: 0,
+            fwd_cnt: 0
+        };
+        if vsock_encode_hdr(h, inout bytes.as_slice_mut()) != VSOCK_HEADER_BYTES
+            || command(inout socket, in bytes.as_slice())
+        {
+            return false;
+        }
+        socket_activate(inout socket, VSOCK_F_SEQPACKET);
+        for field in 0..8 {
+            let mut bad = h;
+            match field {
+                0 => bad.src_cid = options.guest_cid,
+                1 => bad.dst_cid = VSOCK_HOST_CID,
+                2 => bad.kind = 0,
+                3 => bad.len = 1,
+                4 => bad.flags = 1,
+                5 => bad.buf_alloc = 1,
+                6 => bad.fwd_cnt = 1,
+                _ => bad.op = VSOCK_OP_RESPONSE,
+            }
+            if vsock_encode_hdr(bad, inout bytes.as_slice_mut()) != VSOCK_HEADER_BYTES
+                || command(inout socket, in bytes.as_slice())
+                || socket_pending(in socket, false)
+            {
+                return false;
+            }
+        }
+        if vsock_encode_hdr(h, inout bytes.as_slice_mut()) != VSOCK_HEADER_BYTES
+            || !command(inout socket, in bytes.as_slice())
+            || command(inout socket, in bytes.as_slice())
+        {
+            return false;
+        }
+        h.kind = VSOCK_TYPE_STREAM;
+        h.op = VSOCK_OP_SHUTDOWN;
+        h.flags = VSOCK_SHUTDOWN_BOTH;
+        if vsock_encode_hdr(h, inout bytes.as_slice_mut()) != VSOCK_HEADER_BYTES
+            || command(inout socket, in bytes.as_slice())
+        {
+            return false;
+        }
+        h.kind = VSOCK_TYPE_SEQPACKET;
+        vsock_encode_hdr(h, inout bytes.as_slice_mut()) == VSOCK_HEADER_BYTES
+            && command(inout socket, in bytes.as_slice())
+            && vsock_outbox_len(in socket.state) == 2
+    }
+
     fn test_transport_cid_and_listener_validation() -> bool {
         let mut options = default_socket();
         if !valid_socket(options) {
@@ -290,6 +467,7 @@ test {
     fn test_transport_reset_preserves_only_configured_listeners() -> bool {
         let options = SocketOptions {
             guest_cid: 29,
+            control: Option::None,
             stream_port: Option::Some(83),
             packet_port: Option::None
         };

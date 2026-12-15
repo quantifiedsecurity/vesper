@@ -1,4 +1,4 @@
-//! Linux x86-64 adapter for the two built-in Vesper guests.
+//! Linux x86-64 adapter for built-in and caller-provided Vesper guests.
 //! Keep the generated types private and rebuild a verified plan from
 //! the returned region values. The guest mappings have been released.
 #![deny(unsafe_code)]
@@ -6,13 +6,18 @@
 use super::host_binding as binding;
 
 use super::{GUEST_VM_ID, PVH_VM_ID};
+use crate::devices::net::{MAC_BYTES, MAX_QUEUE_PAIRS};
 use crate::host::{GuestRun, KvmError, PvhGuestRun, Unavailable};
 use crate::slot_plan::{KvmHostLimits, KvmSlotPlan, PlanError, PlannedRegion, VerifiedKvmSlotPlan};
 use binding::{
     vesper__aether_2boot__KvmHostLimits as Limits, vesper__aether_2boot__PlannedRegion as Region,
-    vesper__aether_2boot__SlotError as Slot, vesper__aether_2kvm__error__KvmError as Error,
-    vesper__aether_2kvm__error__Operation as Op, vesper__aether_2kvm__error__Refusal as Refusal,
+    vesper__aether_2boot__SlotError as Slot, vesper__aether_2kvm__BootOptions as BootOptions,
+    vesper__aether_2kvm__error__KvmError as Error, vesper__aether_2kvm__error__Operation as Op,
+    vesper__aether_2kvm__error__Refusal as Refusal,
+    vesper__aether_2kvm__nic__NetworkBackend as NetworkBackend,
+    vesper__aether_2kvm__uffd__Restore as Restore,
 };
+use std::os::fd::{AsRawFd, BorrowedFd};
 
 const PORT_SLOTS: usize = 2;
 const PVH_BYTES: usize = 2;
@@ -183,11 +188,398 @@ pub fn run_pvh_guest() -> Result<PvhGuestRun, KvmError> {
     pvh(false)
 }
 
+/// Backing for one RAM region starting at guest address zero.
+#[derive(Clone, Copy, Debug)]
+pub enum PvhBacking {
+    Anonymous,
+    /// A private mapping of a sealed memfd with ordinary page fallback.
+    Sealed,
+    /// Require a sealed memfd backed by 2 MiB huge pages.
+    RequireHuge,
+}
+
+/// VirtIO settings borrowed for one PVH run. Reserve each descriptor
+/// for this guest until the call returns. Vesper validates the connected
+/// local datagram sockets and leaves descriptor ownership with the caller.
+#[derive(Clone, Copy, Debug)]
+pub struct PvhDevices<'a> {
+    pub mac: [u8; MAC_BYTES],
+    pub mtu: u16,
+    pub pairs: u16,
+    /// Empty for loopback, otherwise one socket per configured queue pair.
+    pub frames: &'a [BorrowedFd<'a>],
+    pub guest_cid: u64,
+    pub stream_port: Option<u32>,
+    pub packet_port: Option<u32>,
+    pub control: Option<BorrowedFd<'a>>,
+    /// An empty slice selects the default ID. Longer IDs are truncated
+    /// to the VirtIO block identifier length.
+    pub disk_id: &'a [u8],
+    pub disk_queues: u16,
+    pub disk_read_only: bool,
+}
+
+impl Default for PvhDevices<'_> {
+    fn default() -> Self {
+        let defaults = binding::host_default_devices();
+        Self {
+            mac: defaults.network.mac.into(),
+            mtu: defaults.network.mtu,
+            pairs: defaults.network.pairs,
+            frames: &[],
+            guest_cid: defaults.vsock.guest_cid,
+            stream_port: defaults.vsock.stream_port,
+            packet_port: defaults.vsock.packet_port,
+            control: None,
+            disk_id: &[],
+            disk_queues: defaults.disk_queues,
+            disk_read_only: defaults.disk_read_only,
+        }
+    }
+}
+
+impl PvhDevices<'_> {
+    fn settings(&self) -> Result<binding::HostDevices, PvhBootError> {
+        let mut devices = binding::host_default_devices();
+        devices.network.mac = self.mac.into();
+        devices.network.mtu = self.mtu;
+        devices.network.pairs = self.pairs;
+        if !self.frames.is_empty() {
+            if self.frames.len() != usize::from(self.pairs) || self.pairs > MAX_QUEUE_PAIRS {
+                return Err(PvhBootError::LoadFailed);
+            }
+            const UNUSED_FD: i32 = -1;
+            let mut fds = [UNUSED_FD; MAX_QUEUE_PAIRS as usize];
+            for (fd, socket) in fds.iter_mut().zip(self.frames) {
+                *fd = socket.as_raw_fd();
+            }
+            devices.network.backend = NetworkBackend::LocalFrames(fds.into());
+        }
+        devices.vsock.guest_cid = self.guest_cid;
+        devices.vsock.stream_port = self.stream_port;
+        devices.vsock.packet_port = self.packet_port;
+        devices.vsock.control = self.control.map(|fd| fd.as_raw_fd());
+        devices.disk_queues = self.disk_queues;
+        devices.disk_read_only = self.disk_read_only;
+        Ok(devices)
+    }
+}
+
+/// A caller-provided Xen PVH ELF and its single-vCPU boot settings.
+#[derive(Clone, Copy, Debug)]
+pub struct PvhBoot<'a> {
+    pub elf: &'a [u8],
+    pub command_line: &'a str,
+    pub ram_bytes: u64,
+    pub backing: PvhBacking,
+    pub irq: bool,
+}
+
+/// Image preparation can fail before an attempt to open KVM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PvhBootError {
+    LoadFailed,
+    RestoreUnavailable,
+    Guest(KvmError),
+}
+
+impl From<Error> for PvhBootError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::LoadFailed => Self::LoadFailed,
+            Error::RestoreUnavailable => Self::RestoreUnavailable,
+            other => Self::Guest(guest_error(other, 1)),
+        }
+    }
+}
+
+impl PvhBoot<'_> {
+    fn setup(&self) -> BootOptions {
+        BootOptions {
+            capacity: self.ram_bytes,
+            shared: !matches!(self.backing, PvhBacking::Anonymous),
+            irq: self.irq,
+            huge: matches!(self.backing, PvhBacking::RequireHuge),
+            fault_mode: Restore::Direct,
+        }
+    }
+
+    /// Populate all RAM and return the entry address without opening
+    /// KVM. The destination must be exactly `ram_bytes` bytes long.
+    pub fn load(&self, ram: &mut [u8]) -> Result<u64, PvhBootError> {
+        binding::host_copy_image(self.setup(), self.elf, self.command_line.as_bytes(), ram)
+            .map_err(Into::into)
+    }
+
+    /// Boot with the default Vesper devices and no block image. Output
+    /// contains the guest's test-port and VirtIO console bytes in order.
+    /// The returned plan describes mappings already released by the host.
+    pub fn run(&self) -> Result<PvhGuestRun, PvhBootError> {
+        self.run_configured(&PvhDevices::default(), &mut [], &mut [])
+    }
+
+    /// Boot with caller-supplied devices. Pass two empty buffers to omit
+    /// block storage. Otherwise the buffers must be equally sized. After
+    /// a successful halt, `disk` holds the final image and `flushed` holds
+    /// the last FLUSH image (the initial image if the guest never flushed).
+    pub fn run_configured(
+        &self,
+        devices: &PvhDevices<'_>,
+        disk: &mut [u8],
+        flushed: &mut [u8],
+    ) -> Result<PvhGuestRun, PvhBootError> {
+        let mut ram = [EMPTY_REGION];
+        let mut bytes = vec![0; binding::host_output_limit() as usize];
+        let run = binding::host_run_image(
+            self.setup(),
+            devices.settings()?,
+            self.elf,
+            self.command_line.as_bytes(),
+            devices.disk_id,
+            disk,
+            flushed,
+            &mut ram,
+            &mut bytes,
+        )?;
+        bytes.truncate(run.byte_count as usize);
+        let plan = verify(PVH_VM_ID, &ram, run.limits)
+            .map_err(|error| PvhBootError::Guest(error.into()))?;
+        Ok(PvhGuestRun {
+            port_bytes: bytes,
+            exits: run.exits,
+            plan,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::linux_host::{GUEST_PORT, kvm as reference};
     use crate::slot_plan::KVM_MEM_READONLY;
+
+    #[test]
+    fn configured_disk_replay_returns_final_and_last_flushed_images() {
+        use crate::devices::block::SECTOR_BYTES;
+        const SECTOR: usize = SECTOR_BYTES as usize;
+        const CAPACITY: usize = SECTOR * 2;
+        let mut disk = [0; CAPACITY];
+        let mut flushed = [0; CAPACITY];
+        assert_eq!(
+            binding::host_replay_disk(false, &mut disk, &mut flushed[1..]),
+            Err(Error::LoadFailed)
+        );
+        assert_eq!(disk, [0; CAPACITY]);
+        assert_eq!(flushed, [0; CAPACITY]);
+        binding::host_replay_disk(false, &mut disk, &mut flushed).unwrap();
+        let first_word = SECTOR..SECTOR + size_of::<u64>();
+        assert_eq!(
+            disk[first_word.clone()],
+            0x123456789abcdef0_u64.to_le_bytes()
+        );
+        assert_eq!(flushed[first_word], 0x1122334455667788_u64.to_le_bytes());
+        assert_eq!(disk[..SECTOR], [0x5a; SECTOR]);
+        assert_eq!(flushed[..SECTOR], [0x5a; SECTOR]);
+        binding::host_replay_disk(true, &mut disk, &mut flushed).unwrap();
+        assert_eq!(disk, [0x5a; CAPACITY]);
+        assert_eq!(flushed, disk);
+    }
+
+    #[test]
+    fn configured_guest_validates_and_borrows_descriptors() {
+        use crate::devices::block::SECTOR_BYTES;
+        use std::os::fd::AsFd;
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+
+        let elf = crate::pvh::build_test_pvh_elf_reference(0x10_0000, &[0xf4]);
+        let boot = PvhBoot {
+            elf: &elf,
+            command_line: "",
+            ram_bytes: 2 << 20,
+            backing: PvhBacking::Anonymous,
+            irq: false,
+        };
+        let (control, control_peer) = UnixDatagram::pair().unwrap();
+        let (first, first_peer) = UnixDatagram::pair().unwrap();
+        let (second, second_peer) = UnixDatagram::pair().unwrap();
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let frames = [first.as_fd(), second.as_fd()];
+        let devices = PvhDevices {
+            frames: &frames,
+            pairs: 2,
+            control: Some(control.as_fd()),
+            guest_cid: 19,
+            disk_id: b"guest-19",
+            disk_queues: 2,
+            ..PvhDevices::default()
+        };
+        let original = [0x5a; SECTOR_BYTES as usize];
+        let mut disk = original;
+        let mut flushed = [0; SECTOR_BYTES as usize];
+        let duplicate = [first.as_fd(), first.as_fd()];
+        let wrong_kind = [stream.as_fd(), first.as_fd()];
+        for invalid in [
+            PvhDevices {
+                frames: &frames[..1],
+                ..devices
+            },
+            PvhDevices {
+                frames: &duplicate,
+                ..devices
+            },
+            PvhDevices {
+                frames: &wrong_kind,
+                ..devices
+            },
+            PvhDevices {
+                control: Some(first.as_fd()),
+                ..devices
+            },
+            PvhDevices {
+                control: Some(stream.as_fd()),
+                ..devices
+            },
+            PvhDevices {
+                disk_queues: 0,
+                ..devices
+            },
+            PvhDevices {
+                guest_cid: 0,
+                ..devices
+            },
+        ] {
+            assert_eq!(
+                boot.run_configured(&invalid, &mut disk, &mut flushed),
+                Err(PvhBootError::LoadFailed)
+            );
+        }
+        assert_eq!(
+            boot.run_configured(&devices, &mut disk, &mut flushed[1..]),
+            Err(PvhBootError::LoadFailed)
+        );
+        assert_eq!(disk, original);
+        assert!(flushed.iter().all(|&byte| byte == 0));
+        let result = boot.run_configured(&devices, &mut disk, &mut flushed);
+        match probe_kvm() {
+            Err(reason) => {
+                assert!(
+                    std::env::var_os("VESPER_REQUIRE_KVM").is_none(),
+                    "{reason:?}"
+                );
+                assert_eq!(
+                    result,
+                    Err(PvhBootError::Guest(KvmError::Unavailable(reason)))
+                );
+                assert!(flushed.iter().all(|&byte| byte == 0));
+            }
+            Ok(_) => {
+                assert!(result.unwrap().port_bytes.is_empty());
+                assert_eq!(flushed, original);
+            }
+        }
+        assert_eq!(disk, original);
+        for (socket, peer) in [
+            (control, control_peer),
+            (first, first_peer),
+            (second, second_peer),
+        ] {
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(socket.send(&[1]).unwrap(), 1);
+            let mut reply = [0];
+            assert_eq!(peer.recv(&mut reply).unwrap(), 1);
+            assert_eq!(reply, [1]);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark, run in release with --ignored --nocapture"]
+    fn abba_pvh_boot_image() {
+        use crate::guest_mem::GuestMemory;
+        use crate::pvh::{
+            build_test_pvh_elf_reference, load_pvh_reference, parse_pvh_elf_reference,
+        };
+        use std::hint::black_box;
+
+        const RAM: usize = 2 << 20;
+        let elf = build_test_pvh_elf_reference(0x18_0000, &[0xf4]);
+        let boot = PvhBoot {
+            elf: &elf,
+            command_line: "console=hvc0 quiet",
+            ram_bytes: RAM as u64,
+            backing: PvhBacking::Anonymous,
+            irq: false,
+        };
+        let mut expected = vec![0; RAM];
+        let mut actual = vec![0; RAM];
+        let baseline = |output: &mut [u8]| {
+            let mut ram = GuestMemory::new_reference(&[(0, boot.ram_bytes)]).unwrap();
+            let elf = black_box(boot.elf);
+            let image = parse_pvh_elf_reference(elf, &ram).unwrap();
+            let cpu = load_pvh_reference(&image, elf, &mut ram, boot.command_line).unwrap();
+            black_box(output).copy_from_slice(ram.region_bytes(0).unwrap().1);
+            cpu.rip
+        };
+        let candidate = |output: &mut [u8]| black_box(&boot).load(black_box(output)).unwrap();
+        assert_eq!(baseline(&mut expected), candidate(&mut actual));
+        assert!(actual == expected);
+        crate::port_abba::gate(
+            "pvh_boot_image",
+            || baseline(&mut expected),
+            || candidate(&mut actual),
+        );
+    }
+
+    #[test]
+    fn image_abi_rejects_helper_modes_and_short_output_before_launch() {
+        let elf = crate::pvh::build_test_pvh_elf_reference(0x10_0000, &[0xf4]);
+        let mut memory = vec![0xa5; 2 << 20];
+        let mut regions = [EMPTY_REGION];
+        let mut output = vec![0xa5; binding::host_output_limit() as usize];
+        let mut options = BootOptions {
+            capacity: memory.len() as u64,
+            shared: true,
+            huge: false,
+            irq: false,
+            fault_mode: Restore::Direct,
+        };
+        assert_eq!(
+            binding::host_run_image(
+                options,
+                binding::host_default_devices(),
+                &elf,
+                b"",
+                b"",
+                &mut [],
+                &mut [],
+                &mut regions,
+                &mut output[1..]
+            ),
+            Err(Error::LoadFailed)
+        );
+        for mode in [Restore::Minor, Restore::Missing] {
+            options.fault_mode = mode;
+            assert_eq!(
+                binding::host_copy_image(options, &elf, b"", &mut memory),
+                Err(Error::LoadFailed)
+            );
+            assert_eq!(
+                binding::host_run_image(
+                    options,
+                    binding::host_default_devices(),
+                    &elf,
+                    b"",
+                    b"",
+                    &mut [],
+                    &mut [],
+                    &mut regions,
+                    &mut output
+                ),
+                Err(Error::LoadFailed)
+            );
+        }
+        assert!(memory.iter().chain(&output).all(|&byte| byte == 0xa5));
+        assert_eq!(regions, [EMPTY_REGION]);
+    }
 
     #[test]
     fn extension_errors_use_the_kvm_ioctls_fallback() {

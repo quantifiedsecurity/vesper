@@ -51,6 +51,7 @@ pub copy enum Fixture {
     SocketPacket,
     SocketCustomStream,
     SocketCustomPacket,
+    SocketControl,
     SocketShortRx,
     IrqNow,
     IrqWindow,
@@ -1479,7 +1480,15 @@ fn pair_access(in h: Driver, step: u32, socket: bool) -> (i32, u32) eff [Ffi[Kvm
         13 => (0x90, MMIO_WRITE, 0x14000),
         14 => (0xa0, MMIO_WRITE, 0x15000),
         15 | 21 => (0x44, MMIO_WRITE, 1),
-        16 => (0x30, MMIO_WRITE, 1),
+        16 => (
+            0x30,
+            MMIO_WRITE,
+            if h.fixture == Fixture::SocketControl {
+                2
+            } else {
+                1
+            }
+        ),
         18 => (0x80, MMIO_WRITE, 0x16000),
         19 => (0x90, MMIO_WRITE, 0x17000),
         20 => (0xa0, MMIO_WRITE, 0x18000),
@@ -1684,6 +1693,49 @@ fn socket_reply(in h: Driver, step: u32, packet: bool) -> bool eff [Ffi[KvmHost]
     }
 }
 
+// The host initiates a stream, refuses a duplicate, shuts down the
+// stream and resets the transport. The guest never kicks either queue.
+fn control_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    let ram = h.code;
+    if step == 0 {
+        socket_prepare(in h, step, false);
+        // RX descriptors 0 and 1, then event descriptor 0.
+        put(ram, 0x14000, 0x1000000020000);
+        put(ram, 0x16008, 0x200000004);
+        put(ram, 0x1b000, MMIO_POISON);
+    }
+    if step < 23 {
+        return pair_access(in h, step, true);
+    }
+    let valid = match step {
+        23 | 24 =>
+            word(ram, 0x15000) == 1 << 16
+                && word(ram, 0x15004) == 44 << 32
+                && word(ram, 0x19000) == 2
+                && word(ram, 0x19008) == 3
+                && word(ram, 0x19010) == 0x900000007
+                && word(ram, 0x19018) == 0x1000100000000,
+        25 =>
+            word(ram, 0x15000) == 2 << 16
+                && word(ram, 0x1500c) == ((44 << 32) | 1)
+                && word(ram, 0x1a018) == 0x4000100000000
+                && (word(ram, 0x1a020) & 0xffffffff) == 3,
+        26 =>
+            word(ram, 0x18000) == 1 << 16
+                && word(ram, 0x18004) == 4 << 32
+                && word(ram, 0x1b000) == 0xa5a5a5a500000000,
+        _ => true,
+    };
+    if !valid {
+        return (-1, EIO);
+    }
+    if step == PAIR_HALT {
+        put(h.area, 8, 5);
+        return (0, 0);
+    }
+    pair_access(in h, 0, true)
+}
+
 fn socket_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
     let packet = h.fixture == Fixture::SocketPacket || h.fixture == Fixture::SocketCustomPacket;
     if !socket_reply(in h, step, packet) {
@@ -1796,6 +1848,7 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         | Fixture::SocketCustomStream
         | Fixture::SocketCustomPacket
         | Fixture::SocketShortRx => return socket_trace(in h, index -% IO_RUN),
+        Fixture::SocketControl => return control_trace(in h, index -% IO_RUN),
         Fixture::NetworkMerge | Fixture::NetworkMergeShort | Fixture::NetworkMergeBad =>
             return merge_trace(in h, index -% IO_RUN),
         Fixture::NetworkMulti => return network_multi(in h, index -% IO_RUN),
@@ -2113,6 +2166,10 @@ fn expected_failure(in h: Driver) -> bool {
 // the only FLUSH, so the two snapshots must differ at that sector.
 pub fn save_devices(inout h.{ok, fixture, devices}: Driver, sink report: DeviceReport) {
     let valid = match h.fixture {
+        Fixture::SocketControl =>
+            report.vsock_commands == 3
+                && report.vsock_rejected == 2
+                && report.vsock_bus.chains_completed == 3,
         Fixture::BlockReadOnly =>
             report.block.reads == 1
                 && report.block.writes == 0
@@ -2229,6 +2286,7 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         | Fixture::SocketPacket
         | Fixture::SocketCustomStream
         | Fixture::SocketCustomPacket
+        | Fixture::SocketControl
         | Fixture::Network =>
             h.calls == IO_RUN +% PAIR_HALT && status == 0 && h.output.try_get(0) == Option::None,
         Fixture::SocketShortRx | Fixture::NetworkTxWritable | Fixture::NetworkRxTable =>
