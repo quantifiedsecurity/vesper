@@ -60,8 +60,8 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
     // (caught by dropping_a_session_before_end_is_detected_and_unblocks_the_peer).
     (
         "session",
-        "    a.leaked = wrapping_add(a.leaked, 1);",
-        "    a.leaked = wrapping_add(a.leaked, 2);",
+        "    a.leaked = a.leaked +% 1;",
+        "    a.leaked = a.leaked +% 2;",
     ),
     // wire.ves: majority and half-floor quorum rules are swapped
     // (caught by quorum_sizes).
