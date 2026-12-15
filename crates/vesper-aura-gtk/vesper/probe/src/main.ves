@@ -16,7 +16,10 @@ use @vesper/aura-gtk::{
     AtspiClient, AtspiTree, Image, ImageCompare, Tolerance, atspi_application, atspi_audit,
     atspi_close, atspi_connect, atspi_count, atspi_find, atspi_has, atspi_text_blank, diff_allowed,
     diff_differing, diff_max_channel_delta, image_channel, image_compare, image_height, image_new,
-    image_width, load_png, save_png, screenshot, set_program_name, tolerance_exact
+    image_width, load_png, save_png, screenshot, set_program_name, tolerance_exact, DispatchFault,
+    Dispatcher, dispatch_channel, dispatcher_drop, dispatcher_from_word, dispatcher_is_open,
+    dispatcher_send, dispatcher_word, inbox_close, inbox_closed, inbox_dispatcher, inbox_drop,
+    inbox_len, inbox_poll_batch, inbox_stats, inbox_try_recv
 };
 
 const SUCCESS_MARKER: Str = "GTK mount, update, reorder, events, rejection and unmount passed\n";
@@ -1403,6 +1406,193 @@ fn check_blank_names() -> bool eff [Ffi[StdFs]] {
 }
 
 // A fourth window for the accessibility checks.
+// The dispatcher checks: a bounded channel, typed refusals, and sends from
+// other threads waking the inbox once.
+const DISPATCH_SENDERS: u64 = 4;
+const DISPATCH_PER_SENDER: u64 = 100;
+const DISPATCH_SENDER_STRIDE: u64 = 1000;
+const DISPATCH_BIG: u64 = 1024;
+const DISPATCH_BATCH: u64 = 64;
+const DISPATCH_SMALL: u64 = 2;
+const DISPATCH_ARG_WORDS: u64 = 2;
+const WORD_BYTES_PROBE: u64 = 8;
+const NO_THREAD: u64 = 0;
+// What a sender thread returns: no result.
+const NO_THREAD_RESULT: u64 = 0;
+const DISPATCH_LAST_MESSAGE: u64 = 7;
+
+// A sender thread: `data` points at the dispatcher word and the base of the
+// messages it sends.
+fn sender(data: u64) -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
+    let dispatcher = dispatcher_from_word(AuraGlib::g_atomic_pointer_get(data));
+    let base = AuraGlib::g_atomic_pointer_get(wrapping_add(data, WORD_BYTES_PROBE));
+    for i in 0..DISPATCH_PER_SENDER {
+        let _ = dispatcher_send(in dispatcher, wrapping_add(base, i));
+    }
+    NO_THREAD_RESULT
+}
+
+fn slot(in words: Slice[u64], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn is_full(in result: Result[(), DispatchFault]) -> bool {
+    match result {
+        Result::Ok(_) => false,
+        Result::Err(f) => match f {
+            DispatchFault::QueueFull => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_closed(in result: Result[(), DispatchFault]) -> bool {
+    match result {
+        Result::Ok(_) => false,
+        Result::Err(f) => match f {
+            DispatchFault::ChannelClosed => true,
+            _ => false,
+        },
+    }
+}
+
+fn check_dispatch() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] {
+    if let Result::Ok(_) = dispatch_channel(0) {
+        return failure(in "a channel with no room was made");
+    }
+    let small = match dispatch_channel(DISPATCH_SMALL) {
+        Result::Ok(inbox) => inbox,
+        Result::Err(_) => return failure(in "the small channel was refused"),
+    };
+    let tx = inbox_dispatcher(in small);
+    let first = dispatcher_send(in tx, 11);
+    let second = dispatcher_send(in tx, 22);
+    if !dispatcher_is_open(in tx) || inbox_len(in small) != DISPATCH_SMALL {
+        return failure(in "the small channel lost a message");
+    }
+    if !is_full(dispatcher_send(in tx, 33)) {
+        return failure(in "a full channel took a third message");
+    }
+    let lost = inbox_close(in small);
+    if lost.len() != DISPATCH_SMALL || !inbox_closed(in small) || dispatcher_is_open(in tx) {
+        return failure(in "closing did not return the queued messages");
+    }
+    if !is_closed(dispatcher_send(in tx, 44)) {
+        return failure(in "a closed channel took a message");
+    }
+    let stats = inbox_stats(in small);
+    if stats.sent != DISPATCH_SMALL || stats.rejected_full != 1 || stats.rejected_closed != 1 {
+        return failure(in "the small channel's counters are wrong");
+    }
+    dispatcher_drop(sink tx);
+    inbox_drop(sink small);
+    let dropped = match dispatch_channel(1) {
+        Result::Ok(inbox) => inbox,
+        Result::Err(_) => return failure(in "the dropped channel was refused"),
+    };
+    let late = inbox_dispatcher(in dropped);
+    inbox_drop(sink dropped);
+    if !is_closed(dispatcher_send(in late, 1)) {
+        return failure(in "a dropped inbox took a message");
+    }
+    dispatcher_drop(sink late);
+    let _ = first;
+    let _ = second;
+    check_dispatch_threads()
+}
+
+fn run_senders(in tx: Dispatcher) -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] {
+    let mut threads: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut args: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for t in 0..DISPATCH_SENDERS {
+        let arg = AuraLibc::calloc(DISPATCH_ARG_WORDS, WORD_BYTES_PROBE);
+        AuraGlib::g_atomic_pointer_set(arg, dispatcher_word(in tx));
+        AuraGlib::g_atomic_pointer_set(
+            wrapping_add(arg, WORD_BYTES_PROBE),
+            wrapping_mul(t, DISPATCH_SENDER_STRIDE)
+        );
+        let thread = match AuraGlib::g_thread_new(in "aura-sender".as_bytes(), sender, arg) {
+            Result::Ok(h) => h,
+            Result::Err(_) => NO_THREAD,
+        };
+        if thread == NO_THREAD {
+            return failure(in "a sender thread did not start");
+        }
+        threads.push(thread);
+        args.push(arg);
+    }
+    for i in 0..threads.len() {
+        let _ = AuraGlib::g_thread_join(slot(in threads.as_slice(), i));
+        AuraLibc::free(slot(in args.as_slice(), i));
+    }
+    true
+}
+
+fn check_dispatch_threads() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] {
+    let inbox = match dispatch_channel(DISPATCH_BIG) {
+        Result::Ok(inbox) => inbox,
+        Result::Err(_) => return failure(in "the big channel was refused"),
+    };
+    if inbox_poll_batch(in inbox, DISPATCH_BATCH).len() != 0 {
+        return failure(in "an empty inbox produced a batch");
+    }
+    let tx = inbox_dispatcher(in inbox);
+    if !run_senders(in tx) {
+        return false;
+    }
+    // The first send consumed the wait; later sends found none.
+    if inbox_stats(in inbox).wakes != 1 {
+        return failure(in "the first send did not wake the inbox exactly once");
+    }
+    let total = wrapping_mul(DISPATCH_SENDERS, DISPATCH_PER_SENDER);
+    let mut got: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    loop {
+        let batch = inbox_poll_batch(in inbox, DISPATCH_BATCH);
+        if batch.len() == 0 {
+            break;
+        }
+        if batch.len() > DISPATCH_BATCH {
+            return failure(in "a batch was larger than asked");
+        }
+        got.extend(batch.as_slice());
+    }
+    if got.len() != total {
+        return failure(in "messages from the sender threads were lost");
+    }
+    // Per-sender order is preserved: each sender's messages rise by one.
+    for t in 0..DISPATCH_SENDERS {
+        let low = wrapping_mul(t, DISPATCH_SENDER_STRIDE);
+        let mut expect = low;
+        for i in 0..got.len() {
+            let m = slot(in got.as_slice(), i);
+            if m >= low && m < wrapping_add(low, DISPATCH_SENDER_STRIDE) {
+                if m != expect {
+                    return failure(in "a sender's messages arrived out of order");
+                }
+                expect = wrapping_add(expect, 1);
+            }
+        }
+    }
+    if inbox_stats(in inbox).sent != total {
+        return failure(in "the sent counter is wrong");
+    }
+    // The poll above found the queue empty and so waits again: this send wakes.
+    let _ = dispatcher_send(in tx, DISPATCH_LAST_MESSAGE);
+    if inbox_stats(in inbox).wakes != DISPATCH_SMALL {
+        return failure(in "a send to a waiting inbox did not wake it");
+    }
+    let rest = inbox_close(in inbox);
+    if rest.len() != 1 || inbox_try_recv(in inbox).is_some() {
+        return failure(in "the last message was not returned on close");
+    }
+    dispatcher_drop(sink tx);
+    inbox_drop(sink inbox);
+    true
+}
+
 fn atspi_session()
     -> bool eff [
         Ffi[AuraGtk],
@@ -1512,6 +1702,9 @@ fn main()
     }
     if !atspi_session() {
         return 7;
+    }
+    if !check_dispatch() {
+        return 8;
     }
     handle Fail[IoError] in {
         write_stdout(in SUCCESS_MARKER.as_bytes());
