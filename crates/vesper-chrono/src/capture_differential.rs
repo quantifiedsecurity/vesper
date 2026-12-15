@@ -206,6 +206,74 @@ fn drain_port(case: &Case) -> (Vec<u8>, bool) {
 }
 
 #[test]
+fn perf_next_watches_only_the_named_child_and_leaves_status_for_its_owner() {
+    use std::os::fd::AsRawFd;
+    use std::process::{Command, Stdio};
+    const SIGINFO_BYTES: usize = 128;
+    assert_eq!(std::mem::size_of::<libc::siginfo_t>(), SIGINFO_BYTES);
+    let case = Case::new(1, 1);
+    let file = std::fs::File::open("/dev/null").unwrap();
+    let session = perf::repr::Capture {
+        fd: file.as_raw_fd() as u64,
+        rings: case.rings(),
+    };
+    for pid in [0, u32::MAX] {
+        assert_eq!(
+            perf::perf_next(&session, pid),
+            perf::CapturePoll::WaitError(-i64::from(libc::EINVAL))
+        );
+    }
+    let mut child = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut other = Command::new("/bin/false").spawn().unwrap();
+    assert!(matches!(
+        perf::perf_next(&session, other.id()),
+        perf::CapturePoll::Final(_)
+    ));
+    let mut capture = linux_vesper::Rings::default();
+    let mut take = |snapshot: perf::CapturePoll| {
+        let perf::CapturePoll::More(window) = snapshot else {
+            panic!("the blocked child has not exited: {snapshot:?}");
+        };
+        capture.consume(&session.rings, &perf::repr::AuxWindow::from_value(&window));
+    };
+    // A loss record alone must wake the collector even while AUX is empty.
+    write_ring(&case, 0, PERF_RECORD_LOST | (8 << 48));
+    put_u64(&case.base, DATA_HEAD, 8);
+    take(perf::perf_next(&session, child.id()));
+    bytes_mut(&case.aux)[PAGE - 1] = 10;
+    bytes_mut(&case.aux)[..2].copy_from_slice(&[20, 30]);
+    put_u64(&case.base, AUX_TAIL, case.aux_size() - 1);
+    put_u64(&case.base, AUX_HEAD, case.aux_size() + 1);
+    let snapshot = perf::perf_next(&session, child.id());
+    put_u64(&case.base, AUX_HEAD, case.aux_size() + 2);
+    take(snapshot);
+    assert_eq!(capture.bytes, [10, 20]);
+    assert!(capture.truncated);
+    drop(child.stdin.take());
+    let status = capture.collect(&session, &mut child).unwrap();
+    assert!(status.success());
+    assert_eq!(capture.bytes, [10, 20, 30]);
+    assert!(capture.truncated);
+    // WNOWAIT never consumed the other child's status. The final drain
+    // must include bytes published after the previous observation.
+    bytes_mut(&case.aux)[2] = 40;
+    put_u64(&case.base, AUX_HEAD, case.aux_size() + 3);
+    assert_eq!(
+        capture.collect(&session, &mut other).unwrap().code(),
+        Some(1)
+    );
+    assert_eq!(capture.bytes, [10, 20, 30, 40]);
+    assert_eq!(
+        perf::perf_next(&session, other.id()),
+        perf::CapturePoll::WaitError(-i64::from(libc::ECHILD))
+    );
+}
+
+#[test]
 fn snapshot_stops_at_published_head_and_short_drain_is_retryable() {
     let case = Case::new(1, 1);
     let rings = case.rings();

@@ -4,8 +4,8 @@
 // The Vesper side of vesper-chrono's `perf_event_open` capture
 // (src/capture.rs, Linux): the system call, the two mmaps, the ring header
 // and the AUX and data ring drains, through direct C library imports (no
-// Rust shim). The Rust crate keeps the child process, the sysfs probe and
-// the wait loop. Errors come back as `-errno` in an i64; addresses and
+// Rust shim). The Rust crate spawns and reaps the child. Vesper polls
+// for ring data or exit. Errors come back as `-errno` in an i64. Addresses and
 // descriptors are plain integers the caller owns.
 
 // `struct perf_event_attr`: its size (PERF_ATTR_SIZE_VER5) and the flag bits
@@ -112,6 +112,85 @@ pub copy struct AuxWindow {
     head: u64,
     count: u64,
     truncated: bool
+}
+
+pub copy enum CapturePoll {
+    More(AuxWindow),
+    Final(AuxWindow),
+    WaitError(i64)
+}
+
+const P_PID: i32 = 1;
+const WNOHANG: i32 = 1;
+const WEXITED: i32 = 4;
+const WNOWAIT: i32 = 0x01000000;
+const EINTR: u32 = 4;
+const EINVAL: u32 = 22;
+const MAX_PID: u32 = 0x7fffffff;
+const DRAIN_PAUSE_MS: i32 = 1;
+
+// Observe this child only. WNOWAIT leaves status and process ownership
+// with the caller even if the last drain fails. A data-only record can
+// report a lost trace, so do not wait solely for AUX bytes.
+pub fn perf_next(stage: Capture, pid: u32) -> CapturePoll eff [Ffi[ChronoPerfSys]] {
+    if pid == 0 || pid > MAX_PID {
+        return CapturePoll::WaitError(neg_errno(EINVAL));
+    }
+    loop {
+        let mut info = ChildInfo {
+            signo: 0,
+            error: 0,
+            code: 0,
+            pad: 0,
+            pid: 0,
+            uid: 0,
+            status: 0,
+            align: 0,
+            utime: 0,
+            stime: 0,
+            tail0: 0,
+            tail1: 0,
+            tail2: 0,
+            tail3: 0,
+            tail4: 0,
+            tail5: 0,
+            tail6: 0,
+            tail7: 0,
+            tail8: 0,
+            tail9: 0
+        };
+        let (rc, error) = ChronoPerfSys::waitid(
+            P_PID,
+            pid,
+            inout info,
+            WNOHANG | WEXITED | WNOWAIT
+        );
+        if rc < 0 {
+            if error == EINTR {
+                continue;
+            }
+            return CapturePoll::WaitError(neg_errno(error));
+        }
+        if info.pid == pid {
+            perf_disable(stage.fd);
+            return CapturePoll::Final(perf_snapshot(stage.rings));
+        }
+        let window = perf_snapshot(stage.rings);
+        if window.count != 0 {
+            return CapturePoll::More(window);
+        }
+        let base = stage.rings.base;
+        let data = read_word(base +% DATA_HEAD, WORD_BYTES)
+            != read_word(base +% DATA_TAIL, WORD_BYTES);
+        // Keep a malformed or incomplete data record from spinning.
+        let (waited, err) = ChronoPerfSys::poll(0, 0, DRAIN_PAUSE_MS);
+        if waited < 0 && err != EINTR {
+            return CapturePoll::WaitError(neg_errno(err));
+        }
+        if data {
+            return CapturePoll::More(window);
+        }
+    }
 }
 
 fn neg_errno(e: u32) -> i64 {

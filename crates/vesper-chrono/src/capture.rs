@@ -682,11 +682,11 @@ pub(crate) mod linux {
 
 /// The capture over the Vesper edge (`vesper-perf/<arch>/src/lib.ves`): the
 /// system call, the two mmaps, the ring header and the ring drains are
-/// Vesper code over direct C library imports; the child process, the wait
-/// loop and the error values stay here.
+/// Vesper code over direct C library imports. The host owns the child,
+/// result allocation and error conversion.
 #[cfg(vesper_perf)]
 pub(crate) mod linux_vesper {
-    use super::linux::{DRAIN_PAUSE, open_error, release_child, spawn_child};
+    use super::linux::{open_error, release_child, spawn_child};
     use super::{CaptureConfig, CaptureError, CapturedTrace, PmuProbe};
     use crate::port::perf;
 
@@ -707,12 +707,44 @@ pub(crate) mod linux_vesper {
     }
 
     impl Rings {
+        #[cfg(test)]
         pub(crate) fn drain(&mut self, map: &perf::repr::RingMap) {
-            let snapshot = perf::perf_snapshot(map);
+            self.consume(map, &perf::perf_snapshot(map));
+        }
+
+        pub(crate) fn consume(
+            &mut self,
+            map: &perf::repr::RingMap,
+            snapshot: &perf::repr::AuxWindow,
+        ) {
             let end = self.bytes.len();
             self.bytes.resize(end + snapshot.count as usize, 0);
-            self.truncated |= perf::perf_drain(map, &snapshot, &mut self.bytes[end..])
+            self.truncated |= perf::perf_drain(map, snapshot, &mut self.bytes[end..])
                 .expect("destination sized to AUX snapshot");
+        }
+
+        pub(crate) fn collect(
+            &mut self,
+            session: &perf::repr::Capture,
+            child: &mut std::process::Child,
+        ) -> Result<std::process::ExitStatus, CaptureError> {
+            loop {
+                let (window, final_drain) = match perf::perf_next(session, child.id()) {
+                    perf::CapturePoll::More(window) => (window, false),
+                    perf::CapturePoll::Final(window) => (window, true),
+                    perf::CapturePoll::WaitError(error) => {
+                        return Err(CaptureError::Child {
+                            detail: std::io::Error::from_raw_os_error((-error) as i32).to_string(),
+                        });
+                    }
+                };
+                self.consume(&session.rings, &perf::repr::AuxWindow::from_value(&window));
+                if final_drain {
+                    return child.wait().map_err(|error| CaptureError::Child {
+                        detail: error.to_string(),
+                    });
+                }
+            }
         }
     }
 
@@ -766,20 +798,7 @@ pub(crate) mod linux_vesper {
         };
         release_child(child)?;
         let mut ring = Rings::default();
-        let status = loop {
-            ring.drain(&capture.0.rings);
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => std::thread::sleep(DRAIN_PAUSE),
-                Err(e) => {
-                    return Err(CaptureError::Child {
-                        detail: e.to_string(),
-                    });
-                }
-            }
-        };
-        perf::perf_disable(capture.0.fd);
-        ring.drain(&capture.0.rings);
+        let status = ring.collect(&capture.0, child)?;
         Ok(CapturedTrace {
             pmu: probe.pmu,
             aux: ring.bytes,
@@ -792,6 +811,52 @@ pub(crate) mod linux_vesper {
 #[cfg(test)]
 mod capture_port_tests {
     use super::*;
+
+    #[cfg(vesper_perf)]
+    #[test]
+    fn live_capture_agrees_with_the_rust_host() {
+        const REQUIRE_CAPTURE: &str = "VESPER_CHRONO_REQUIRE_CAPTURE";
+        const PROGRAM: &str = "/bin/true";
+        let required = std::env::var_os(REQUIRE_CAPTURE).is_some();
+        let root = Path::new(SYSFS_PMU_ROOT);
+        let config = CaptureConfig::default();
+        let reference = probe(root).and_then(|found| linux::capture(&found, PROGRAM, &[], config));
+        let observed = capture_command_vesper(root, PROGRAM, &[], config);
+        match (reference, observed) {
+            (Ok(expected), Ok(actual)) => {
+                assert_eq!(actual.pmu, expected.pmu);
+                assert_eq!(actual.exit_code, expected.exit_code);
+                assert_eq!(actual.exit_code, Some(0));
+                eprintln!(
+                    "captured {:?} AUX bytes, Rust {} and Vesper {}",
+                    actual.pmu,
+                    expected.aux.len(),
+                    actual.aux.len()
+                );
+                if required {
+                    assert!(!expected.aux.is_empty() && !actual.aux.is_empty());
+                }
+                if actual.pmu == TracePmu::IntelPt {
+                    // Different executions need not follow identical paths.
+                    // Compare both decoders on each actual AUX stream.
+                    for bytes in [&expected.aux, &actual.aux] {
+                        let packets =
+                            crate::ipt::PtDecoder::sync(bytes).and_then(Iterator::collect);
+                        assert_eq!(crate::trace::decode_packets(bytes, true), packets);
+                    }
+                }
+            }
+            (Err(expected), Err(actual)) => {
+                assert_eq!(actual, expected);
+                assert!(
+                    !required,
+                    "{REQUIRE_CAPTURE} set but acquisition failed: {actual}"
+                );
+                eprintln!("hardware trace acquisition unavailable: {actual}");
+            }
+            (rust, vesper) => panic!("capture disagreed: Rust {rust:?}, Vesper {vesper:?}"),
+        }
+    }
 
     #[test]
     fn capture_parse_format_matches_rust() {
