@@ -13,13 +13,9 @@ fn run(exe: &str, args: &[&str]) -> std::process::Output {
 
 #[test]
 fn every_tool_prints_its_usage() {
-    for (exe, usage) in [
-        (env!("CARGO_BIN_EXE_vesper-bench"), "vesper bench"),
-        (env!("CARGO_BIN_EXE_vesper-migrate"), "migrate"),
-    ] {
-        let out = run(exe, &["--help"]);
-        assert!(out.status.success(), "{exe}: {out:?}");
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains(usage), "{exe}: {text}");
-    }
+    let exe = env!("CARGO_BIN_EXE_vesper-bench");
+    let out = run(exe, &["--help"]);
+    assert!(out.status.success(), "{exe}: {out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("vesper bench"), "{exe}: {text}");
 }

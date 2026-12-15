@@ -1,0 +1,717 @@
+// The C lift of crates/vesper-migrate/src/c.rs: a prototype's parameters and
+// result become Vesper extern parameters and `.vsys` parameters. The decision
+// tables are the kernels of @vesper/migrate.
+use @vesper/migrate::{
+    migrate_aliasing_pair, migrate_borrow_mode_id, migrate_c_classify_nonptr_param,
+    migrate_c_classify_ptr_param, migrate_c_classify_ret, migrate_c_classify_wire_type,
+    migrate_c_lift_param_step, migrate_c_render_ret, migrate_c_resolve_nonnull,
+    migrate_ptr_null_note_id, migrate_safe_idents_underscores
+};
+use self::decl::{ty_row};
+use self::model::{
+    ACCESS_IN, ACCESS_INOUT, CT_ARRAY, CT_BOOL, CT_ENUM, CT_POINTER, CT_REFUSED, CT_SCALAR,
+    CT_STRUCT, CT_VOID, CTy, LFn, LParam, MODE_IN, MODE_INOUT, MODE_VALUE, NULL_NONNULL,
+    NULL_NULLABLE, NULL_UNSPECIFIED, R_AGGREGATE, R_ALIASING, R_ARRAY_WITHOUT_LENGTH,
+    R_BAD_ANNOTATION, R_IMPL_DEFINED_CARRIER, R_OPAQUE_POINTER, R_UNSUPPORTED_TYPE, R_WIRE_LAYOUT,
+    Refusal, S_I8, S_USIZE, S_U8, SP_POINTER, SP_SLICE, SP_VALUE, SV_ADDRESS, SV_SCALAR, SV_UNIT,
+    St, SysParam, SysVal, blank_refusal, blank_sysparam, blank_sysval, intern, intern_str, item_of,
+    put_sp, refusal, scalar_name, sp_same
+};
+use self::text::{Sp, put, put_u64, sp, sp_len, zeroed, zeroed_words, BYTE_UNDERSCORE};
+use @vesper/tool-kit::{byte_at};
+
+const NOTE_NONNULL: Str = "non-null as the header declares (`nonnull`/`_Nonnull`)";
+const NOTE_NULLABLE: Str = "nullable (`Option`) because the header does not declare it `nonnull`";
+
+// Result ids of migrate_borrow_mode_id and migrate_ptr_null_note_id.
+const FLAG_SET: u8 = 1;
+const FLAG_CLEAR: u8 = 0;
+const BORROW_MODE_IN: u8 = 1;
+const NULL_NOTE_NONNULL: u8 = 1;
+// Kinds of C types the classifier kernels distinguish.
+const NONPTR_SCALAR: u8 = 0;
+const NONPTR_POINTER: u8 = 1;
+const NONPTR_ENUM: u8 = 2;
+const NONPTR_STRUCT: u8 = 3;
+const NONPTR_VOID: u8 = 4;
+const NONPTR_UNSUPPORTED: u8 = 5;
+
+const PEEK_SCALAR: u8 = 0;
+const PEEK_STRUCT: u8 = 1;
+const PEEK_REFUSED: u8 = 2;
+const PEEK_OTHER: u8 = 3;
+
+// migrate_c_classify_ptr_param classes.
+const PTR_SLICE: u8 = 0;
+const PTR_REFUSED: u8 = 2;
+const PTR_OPAQUE: u8 = 3;
+const PTR_ARRAY: u8 = 4;
+const PTR_BYTES: u8 = 5;
+
+// migrate_c_classify_ret classes.
+const RET_UNIT: u8 = 0;
+const RET_SCALAR: u8 = 1;
+const RET_ADDRESS: u8 = 2;
+const RET_NULLABLE_ADDRESS: u8 = 3;
+const RET_OPAQUE: u8 = 4;
+const RET_STRUCT: u8 = 5;
+const RET_CARRIER: u8 = 6;
+const RET_ARRAY: u8 = 7;
+const RET_REFUSED: u8 = 8;
+
+const RET_KIND_VOID: u8 = 0;
+const RET_KIND_SCALAR: u8 = 1;
+const RET_KIND_POINTER: u8 = 2;
+const RET_KIND_STRUCT: u8 = 3;
+const RET_KIND_CARRIER: u8 = 4;
+const RET_KIND_ARRAY: u8 = 5;
+const RET_KIND_REFUSED: u8 = 6;
+
+// migrate_c_classify_wire_type classes.
+pub const WIRE_INTEGER: u8 = 0;
+pub const WIRE_BOOL: u8 = 1;
+pub const WIRE_STRUCT: u8 = 2;
+const WIRE_BYTES: u8 = 3;
+const WIRE_TOO_LARGE: u8 = 4;
+const WIRE_NOT_BYTES: u8 = 5;
+const WIRE_ENUM: u8 = 6;
+const WIRE_POINTER: u8 = 7;
+const WIRE_VOID: u8 = 8;
+const WIRE_REFUSED: u8 = 9;
+
+const NONNULL_OK: u64 = 0;
+const NONNULL_BAD_INDEX: u64 = 1;
+const NONNULL_NULLABLE: u64 = 2;
+const STATUS_SHIFT: u64 = 32;
+const PAYLOAD_MASK: u64 = 4294967295;
+const RENDER_RET_SLACK: u64 = 48;
+const MAX_U64_BITS: u64 = 18446744073709551615;
+const ALIAS_NONE: u64 = 18446744073709551615;
+const ALIAS_FLAG_PRESENT: u8 = 1;
+const ALIAS_FLAG_WRITES: u8 = 2;
+const ALIAS_FLAG_SINGLE: u8 = 4;
+
+// One lifted function, or the reason it was refused.
+pub copy struct Lifted {
+    pub ok: bool,
+    pub refusal: Refusal,
+}
+
+fn lifted_ok() -> Lifted {
+    Lifted { ok: true, refusal: blank_refusal() }
+}
+
+fn refused(inout st: St, item: Sp, reason: u8, in detail: Slice[u8]) -> Lifted {
+    Lifted { ok: false, refusal: refusal(inout st, item, reason, in detail) }
+}
+
+// `safe_idents`: the names, with trailing underscores where a name is
+// reserved or taken.
+pub fn safe_idents(inout st: St, in names: ChunkSeq[Sp]) -> ChunkSeq[Sp] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..names.len() {
+        let n = names.try_get(i).unwrap_or(sp(0, 0));
+        starts.push(buf.len());
+        lens.push(sp_len(n));
+        buf.extend(in st.arena[n.a..n.b]);
+    }
+    let mut under = zeroed_words(names.len());
+    let _ = migrate_safe_idents_underscores(
+        in buf.as_slice(),
+        in starts.as_slice(),
+        in lens.as_slice(),
+        inout under.as_slice_mut()
+    );
+    let mut outb: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    for i in 0..names.len() {
+        let n = names.try_get(i).unwrap_or(sp(0, 0));
+        let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_sp_text(inout o, in st, n);
+        let u = under.try_get(i).unwrap_or(0);
+        for _k in 0..u {
+            o.push(BYTE_UNDERSCORE);
+        }
+        outb.push(intern(inout st, in o.as_slice()));
+    }
+    outb
+}
+
+fn put_sp_text(inout o: ChunkSeq[u8], in st: St, s: Sp) {
+    o.extend(in st.arena[s.a..s.b]);
+}
+
+// `aliasing_pair` over the `.vsys` parameters `params[from..from + count]`
+// whose names are `names`: the text of the first aliasing pair, or an empty
+// range.
+pub fn aliasing_pair(inout st: St, in params: ChunkSeq[SysParam], from: u64, count: u64) -> Sp {
+    let mut keys: ChunkSeq[SysParam] = ChunkSeq::new[SysParam]();
+    let mut classes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in 0..count {
+        let p = params.try_get((from +% k)).unwrap_or(blank_sysparam());
+        if p.kind == SP_VALUE {
+            classes.push(0);
+            flags.push(0);
+            continue;
+        }
+        let mut id: u64 = keys.len();
+        for j in 0..keys.len() {
+            let q = keys.try_get(j).unwrap_or(blank_sysparam());
+            if q.pointee_struct == p.pointee_struct {
+                let same_class = if p.pointee_struct {
+                    sp_same(in st, q.pointee_name, p.pointee_name)
+                } else {
+                    q.pointee_scalar == p.pointee_scalar
+                };
+                if same_class {
+                    id = j;
+                    break;
+                }
+            }
+        }
+        if id == keys.len() {
+            keys.push(p);
+        }
+        let mut f: u8 = ALIAS_FLAG_PRESENT;
+        let writes = if p.kind == SP_SLICE {
+            p.access == ACCESS_INOUT
+        } else {
+            p.access != ACCESS_IN
+        };
+        if writes {
+            f = wrapping_u8(f | ALIAS_FLAG_WRITES);
+        }
+        if p.kind == SP_POINTER {
+            f = wrapping_u8(f | ALIAS_FLAG_SINGLE);
+        }
+        classes.push(id);
+        flags.push(f);
+    }
+    let packed = migrate_aliasing_pair(in classes.as_slice(), in flags.as_slice());
+    if packed == ALIAS_NONE {
+        return sp(0, 0);
+    }
+    let i = packed >> STATUS_SHIFT;
+    let j = packed & PAYLOAD_MASK;
+    let a = params.try_get((from +% i)).unwrap_or(blank_sysparam()).name;
+    let b = params.try_get((from +% j)).unwrap_or(blank_sysparam()).name;
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout o, in "`");
+    put_sp(inout o, in st, a);
+    put(inout o, in "` and `");
+    put_sp(inout o, in st, b);
+    put(
+        inout o,
+        in "` point to the same type and one is written; a signature cannot show they are distinct objects"
+    );
+    intern(inout st, in o.as_slice())
+}
+
+fn is_byte_scalar(s: u8) -> bool {
+    s == S_U8 || s == S_I8
+}
+
+// `wire_type`: the class of a field type for the wire layout.
+pub copy struct WireClass {
+    pub class: u8,
+    pub refusal_reason: u8,
+    pub detail: Sp,
+}
+
+// The kind tags `migrate_c_classify_wire_type` takes for the field's type.
+const WIRE_IN_SCALAR: u8 = 0;
+const WIRE_IN_BOOL: u8 = 1;
+const WIRE_IN_STRUCT: u8 = 2;
+const WIRE_IN_ARRAY: u8 = 3;
+const WIRE_IN_ENUM: u8 = 4;
+const WIRE_IN_POINTER: u8 = 5;
+const WIRE_IN_VOID: u8 = 6;
+const WIRE_IN_OTHER: u8 = 7;
+
+pub fn wire_class(inout st: St, t: u64) -> WireClass {
+    let c = ty_row(in st, t);
+    let mut kind: u8 = WIRE_IN_SCALAR;
+    let mut is_byte = false;
+    let mut has_len = false;
+    let mut fits = false;
+    if c.kind == CT_SCALAR {
+        kind = WIRE_IN_SCALAR;
+    } else if c.kind == CT_BOOL {
+        kind = WIRE_IN_BOOL;
+    } else if c.kind == CT_STRUCT {
+        kind = WIRE_IN_STRUCT;
+    } else if c.kind == CT_ARRAY {
+        kind = WIRE_IN_ARRAY;
+        let e = ty_row(in st, c.inner);
+        is_byte = e.kind == CT_SCALAR && is_byte_scalar(e.scalar);
+        has_len = c.has_len;
+        fits = c.has_len;
+    } else if c.kind == CT_ENUM {
+        kind = WIRE_IN_ENUM;
+    } else if c.kind == CT_POINTER {
+        kind = WIRE_IN_POINTER;
+    } else if c.kind == CT_VOID {
+        kind = WIRE_IN_VOID;
+    } else {
+        kind = WIRE_IN_OTHER;
+    }
+    let class = migrate_c_classify_wire_type(kind, is_byte, has_len, fits);
+    let mut reason: u8 = 0;
+    let mut detail = sp(0, 0);
+    if class == WIRE_TOO_LARGE {
+        reason = R_WIRE_LAYOUT;
+        detail = intern_str(inout st, in "array too large");
+    } else if class == WIRE_NOT_BYTES {
+        reason = R_WIRE_LAYOUT;
+        detail = intern_str(inout st, in "only fixed-length byte arrays have wire layouts");
+    } else if class == WIRE_ENUM {
+        reason = R_IMPL_DEFINED_CARRIER;
+        detail = intern_str(inout st, in "C enum field has an implementation-defined size");
+    } else if class == WIRE_POINTER {
+        reason = R_AGGREGATE;
+        detail = intern_str(inout st, in "pointer fields have no wire layout");
+    } else if class == WIRE_VOID {
+        reason = R_UNSUPPORTED_TYPE;
+        detail = intern_str(inout st, in "void field");
+    } else if class == WIRE_REFUSED {
+        reason = c.reason;
+        detail = c.detail;
+    }
+    WireClass { class: class, refusal_reason: reason, detail: detail }
+}
+
+pub fn wire_ok(class: u8) -> bool {
+    class <= WIRE_BYTES
+}
+
+// `resolve_nonnull`: which parameters are non-null. A refusal answers `ok`
+// false; `flags` has one byte per parameter.
+fn resolve_nonnull(
+    inout st: St,
+    item: Sp,
+    in ptys: ChunkSeq[u64],
+    in pnames: ChunkSeq[Sp],
+    nn_all: bool,
+    in nn_idx: ChunkSeq[u64],
+    inout flags: ChunkSeq[u8]
+) -> Lifted {
+    let mut is_pointer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut qual: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..ptys.len() {
+        let c = ty_row(in st, ptys.try_get(i).unwrap_or(0));
+        if c.kind == CT_POINTER {
+            is_pointer.push(FLAG_SET);
+            if c.nullability == NULL_NONNULL {
+                qual.push(NULL_NONNULL);
+            } else if c.nullability == NULL_NULLABLE {
+                qual.push(NULL_NULLABLE);
+            } else {
+                qual.push(NULL_UNSPECIFIED);
+            }
+        } else {
+            is_pointer.push(FLAG_CLEAR);
+            qual.push(NULL_UNSPECIFIED);
+        }
+    }
+    let mut outb = zeroed(ptys.len());
+    let packed = migrate_c_resolve_nonnull(
+        in is_pointer.as_slice(),
+        in qual.as_slice(),
+        nn_all,
+        in nn_idx.as_slice(),
+        inout outb.as_slice_mut()
+    );
+    let status = packed >> STATUS_SHIFT;
+    let payload = packed & PAYLOAD_MASK;
+    if status == NONNULL_OK {
+        flags = outb;
+        return lifted_ok();
+    }
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if status == NONNULL_BAD_INDEX {
+        put(inout o, in "`nonnull(");
+        put_u64(inout o, payload);
+        put(inout o, in ")` does not name a pointer parameter");
+    } else {
+        put(inout o, in "parameter `");
+        put_sp(inout o, in st, pnames.try_get(payload).unwrap_or(sp(0, 0)));
+        put(inout o, in "` is `_Nullable` but listed by `nonnull`");
+    }
+    refused(inout st, item, R_BAD_ANNOTATION, in o.as_slice())
+}
+
+// `lift_return`: the Vesper result type and the `.vsys` result.
+pub copy struct Ret {
+    pub ok: bool,
+    pub text: Sp,
+    pub value: SysVal,
+    pub refusal: Refusal,
+}
+
+fn ret_refused(inout st: St, item: Sp, reason: u8, in detail: Slice[u8]) -> Ret {
+    Ret {
+        ok: false,
+        text: sp(0, 0),
+        value: blank_sysval(),
+        refusal: refusal(inout st, item, reason, in detail)
+    }
+}
+
+fn render_ret(inout st: St, class: u8, in name: Slice[u8]) -> Sp {
+    let mut buf = zeroed((name.len() +% RENDER_RET_SLACK));
+    let n = migrate_c_render_ret(class, in name, inout buf.as_slice_mut());
+    intern(inout st, in buf.as_slice()[0..n])
+}
+
+fn lift_return(inout st: St, item: Sp, ret: u64, returns_nonnull: bool) -> Ret {
+    let c = ty_row(in st, ret);
+    let mut kind: u8 = RET_KIND_REFUSED;
+    let mut ptr_scalar = false;
+    let mut ptr_nonnull = false;
+    if c.kind == CT_VOID {
+        kind = RET_KIND_VOID;
+    } else if c.kind == CT_SCALAR {
+        kind = RET_KIND_SCALAR;
+    } else if c.kind == CT_POINTER {
+        kind = RET_KIND_POINTER;
+        ptr_scalar = ty_row(in st, c.inner).kind == CT_SCALAR;
+        ptr_nonnull = c.nullability == NULL_NONNULL;
+    } else if c.kind == CT_STRUCT {
+        kind = RET_KIND_STRUCT;
+    } else if c.kind == CT_BOOL || c.kind == CT_ENUM {
+        kind = RET_KIND_CARRIER;
+    } else if c.kind == CT_ARRAY {
+        kind = RET_KIND_ARRAY;
+    }
+    let class = migrate_c_classify_ret(kind, ptr_scalar, ptr_nonnull, returns_nonnull);
+    if class == RET_UNIT {
+        let text = render_ret(inout st, 0, in "".as_bytes());
+        return Ret { ok: true, text: text, value: blank_sysval(), refusal: blank_refusal() };
+    }
+    if class == RET_SCALAR {
+        let text = render_ret(inout st, 1, in scalar_name(c.scalar).as_bytes());
+        let mut v = blank_sysval();
+        v.kind = SV_SCALAR;
+        v.scalar = c.scalar;
+        return Ret { ok: true, text: text, value: v, refusal: blank_refusal() };
+    }
+    if class == RET_ADDRESS || class == RET_NULLABLE_ADDRESS {
+        let e = ty_row(in st, c.inner);
+        let text = render_ret(inout st, class, in scalar_name(e.scalar).as_bytes());
+        let mut v = blank_sysval();
+        v.kind = SV_ADDRESS;
+        v.scalar = e.scalar;
+        v.nullable = class == RET_NULLABLE_ADDRESS;
+        return Ret { ok: true, text: text, value: v, refusal: blank_refusal() };
+    }
+    if class == RET_OPAQUE {
+        return ret_refused(
+            inout st,
+            item,
+            R_OPAQUE_POINTER,
+            in "returns a non-scalar pointer".as_bytes()
+        );
+    }
+    if class == RET_STRUCT {
+        let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout o, in "returns struct `");
+        put_sp(inout o, in st, c.name);
+        put(inout o, in "` by value");
+        return ret_refused(inout st, item, R_AGGREGATE, in o.as_slice());
+    }
+    if class == RET_CARRIER {
+        return ret_refused(
+            inout st,
+            item,
+            R_IMPL_DEFINED_CARRIER,
+            in "returns a C `_Bool`/enum".as_bytes()
+        );
+    }
+    if class == RET_ARRAY {
+        return ret_refused(inout st, item, R_UNSUPPORTED_TYPE, in "returns an array".as_bytes());
+    }
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout o, in "return type: ");
+    put_sp(inout o, in st, c.detail);
+    ret_refused(inout st, item, c.reason, in o.as_slice())
+}
+
+fn pointee_kind(c: CTy) -> u8 {
+    if c.kind == CT_SCALAR {
+        return PEEK_SCALAR;
+    }
+    if c.kind == CT_STRUCT {
+        return PEEK_STRUCT;
+    }
+    if c.kind == CT_REFUSED {
+        return PEEK_REFUSED;
+    }
+    PEEK_OTHER
+}
+
+fn element_name(inout st: St, c: CTy) -> Sp {
+    if c.kind == CT_SCALAR {
+        return intern_str(inout st, in scalar_name(c.scalar));
+    }
+    c.name
+}
+
+// The refusal of a parameter that is neither a pointer nor an accepted value.
+fn refuse_param(inout st: St, item: Sp, pname: Sp, c: CTy, class: u8) -> Lifted {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout o, in "parameter `");
+    put_sp(inout o, in st, pname);
+    if class == NONPTR_ENUM {
+        put(
+            inout o,
+            in "` uses a C `_Bool`/enum whose ABI carrier is implementation-defined; use a fixed-width integer"
+        );
+        return refused(inout st, item, R_IMPL_DEFINED_CARRIER, in o.as_slice());
+    }
+    if class == NONPTR_STRUCT {
+        put(inout o, in "` passes struct `");
+        put_sp(inout o, in st, c.name);
+        put(inout o, in "` by value");
+        return refused(inout st, item, R_AGGREGATE, in o.as_slice());
+    }
+    if class == NONPTR_VOID {
+        put(inout o, in "` has type void");
+        return refused(inout st, item, R_UNSUPPORTED_TYPE, in o.as_slice());
+    }
+    put(inout o, in "`: ");
+    put_sp(inout o, in st, c.detail);
+    refused(inout st, item, c.reason, in o.as_slice())
+}
+
+pub fn lift_function(
+    inout st: St,
+    name: Sp,
+    in pnames: ChunkSeq[Sp],
+    in ptys: ChunkSeq[u64],
+    in decayed: ChunkSeq[bool],
+    ret: u64,
+    nn_all: bool,
+    in nn_idx: ChunkSeq[u64],
+    returns_nonnull: bool
+) -> Lifted {
+    let item = item_of(inout st, in "fn", name);
+    let mut nonnull: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let nn = resolve_nonnull(inout st, item, in ptys, in pnames, nn_all, in nn_idx, inout nonnull);
+    if !nn.ok {
+        return nn;
+    }
+    let safe = safe_idents(inout st, in pnames);
+    let mut lifted: ChunkSeq[LParam] = ChunkSeq::new[LParam]();
+    let mut sys: ChunkSeq[SysParam] = ChunkSeq::new[SysParam]();
+    let mut assumptions: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let n = ptys.len();
+    let mut i: u64 = 0;
+    while i < n {
+        let pname = safe.try_get(i).unwrap_or(sp(0, 0));
+        let c = ty_row(in st, ptys.try_get(i).unwrap_or(0));
+        let mut kind: u8 = NONPTR_UNSUPPORTED;
+        if c.kind == CT_SCALAR {
+            kind = NONPTR_SCALAR;
+        } else if c.kind == CT_POINTER {
+            kind = NONPTR_POINTER;
+        } else if c.kind == CT_BOOL || c.kind == CT_ENUM {
+            kind = NONPTR_ENUM;
+        } else if c.kind == CT_STRUCT {
+            kind = NONPTR_STRUCT;
+        } else if c.kind == CT_VOID {
+            kind = NONPTR_VOID;
+        }
+        let class = migrate_c_classify_nonptr_param(kind);
+        if class == NONPTR_SCALAR {
+            let mut p = blank_sysparam();
+            p.name = pname;
+            p.kind = SP_VALUE;
+            p.value.kind = SV_SCALAR;
+            p.value.scalar = c.scalar;
+            sys.push(p);
+            lifted.push(LParam {
+                name: pname,
+                mode: MODE_VALUE,
+                has_footprint: false,
+                fp0: 0,
+                fpn: 0,
+                ty: intern_str(inout st, in scalar_name(c.scalar)),
+            });
+        } else if class == NONPTR_POINTER {
+            let pointee = ty_row(in st, c.inner);
+            let mut next_is_len = false;
+            if (i +% 1) < n {
+                let nt = ty_row(in st, ptys.try_get((i +% 1)).unwrap_or(0));
+                next_is_len = nt.kind == CT_SCALAR && nt.scalar == S_USIZE;
+            }
+            let is_decayed = decayed.try_get(i).unwrap_or(false);
+            let pclass = migrate_c_classify_ptr_param(
+                pointee_kind(pointee),
+                pointee.kind == CT_SCALAR && is_byte_scalar(pointee.scalar),
+                next_is_len,
+                is_decayed
+            );
+            if pclass == PTR_REFUSED {
+                let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put(inout o, in "parameter `");
+                put_sp(inout o, in st, pname);
+                put(inout o, in "`: ");
+                put_sp(inout o, in st, pointee.detail);
+                return refused(inout st, item, pointee.reason, in o.as_slice());
+            }
+            if pclass == PTR_OPAQUE {
+                let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put(inout o, in "parameter `");
+                put_sp(inout o, in st, pname);
+                put(inout o, in "` has an opaque, void or nested pointee");
+                return refused(inout st, item, R_OPAQUE_POINTER, in o.as_slice());
+            }
+            let element = element_name(inout st, pointee);
+            let is_nonnull = nonnull.try_get(i).unwrap_or(0) != 0;
+            let shared = c.inner_const;
+            let borrow_in = migrate_borrow_mode_id(!shared) == BORROW_MODE_IN;
+            let null_id = migrate_ptr_null_note_id(is_nonnull);
+            let null_note = if null_id == NULL_NOTE_NONNULL {
+                NOTE_NONNULL
+            } else {
+                NOTE_NULLABLE
+            };
+            if pclass == PTR_SLICE {
+                let len_name = pnames.try_get((i +% 1)).unwrap_or(sp(0, 0));
+                let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put(inout o, in "`");
+                put_sp(inout o, in st, pname);
+                put(inout o, in "` + `");
+                put_sp(inout o, in st, len_name);
+                put(inout o, in "` lifted to a nocapture ");
+                let share: Str = if borrow_in { "shared" } else { "unique" };
+                put(inout o, in share);
+                put(inout o, in " slice of `");
+                put_sp(inout o, in st, element);
+                put(inout o, in "`, ");
+                put(inout o, in null_note);
+                put(
+                    inout o,
+                    in "; a C header cannot show that the callee does not retain the pointer"
+                );
+                assumptions.push(intern(inout st, in o.as_slice()));
+                let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                if null_id != NULL_NOTE_NONNULL {
+                    put(inout t, in "Option[");
+                }
+                put(inout t, in "CSlice[");
+                put_sp(inout t, in st, element);
+                put(inout t, in "]");
+                if null_id != NULL_NOTE_NONNULL {
+                    put(inout t, in "]");
+                }
+                lifted.push(LParam {
+                    name: pname,
+                    mode: if borrow_in { MODE_IN } else { MODE_INOUT },
+                    has_footprint: false,
+                    fp0: 0,
+                    fpn: 0,
+                    ty: intern(inout st, in t.as_slice()),
+                });
+                let mut p = blank_sysparam();
+                p.name = pname;
+                p.kind = SP_SLICE;
+                p.pointee_struct = pointee.kind == CT_STRUCT;
+                p.pointee_scalar = pointee.scalar;
+                p.pointee_name = element;
+                p.access = if borrow_in { ACCESS_IN } else { ACCESS_INOUT };
+                p.nullable = null_id == 0;
+                sys.push(p);
+                i = migrate_c_lift_param_step(i, true);
+                continue;
+            }
+            if pclass == PTR_ARRAY {
+                let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put(inout o, in "array parameter `");
+                put_sp(inout o, in st, pname);
+                put(inout o, in "` is not followed by a size_t length; its extent is unknown");
+                return refused(inout st, item, R_ARRAY_WITHOUT_LENGTH, in o.as_slice());
+            }
+            if pclass == PTR_BYTES {
+                let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put(inout o, in "byte pointer `");
+                put_sp(inout o, in st, pname);
+                put(
+                    inout o,
+                    in "` has no size_t length: a buffer or string of unknown extent, not one element"
+                );
+                return refused(inout st, item, R_ARRAY_WITHOUT_LENGTH, in o.as_slice());
+            }
+            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout o, in "`");
+            put_sp(inout o, in st, pname);
+            put(inout o, in "` lifted to a nocapture ");
+            let acc: Str = if borrow_in { "in" } else { "inout" };
+            put(inout o, in acc);
+            put(inout o, in " pointer to one `");
+            put_sp(inout o, in st, element);
+            put(inout o, in "`, ");
+            put(inout o, in null_note);
+            put(inout o, in "; a C header cannot show single-element or non-retention");
+            assumptions.push(intern(inout st, in o.as_slice()));
+            let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if null_id != NULL_NOTE_NONNULL {
+                put(inout t, in "Option[");
+            }
+            put_sp(inout t, in st, element);
+            if null_id != NULL_NOTE_NONNULL {
+                put(inout t, in "]");
+            }
+            lifted.push(LParam {
+                name: pname,
+                mode: if borrow_in { MODE_IN } else { MODE_INOUT },
+                has_footprint: false,
+                fp0: 0,
+                fpn: 0,
+                ty: intern(inout st, in t.as_slice()),
+            });
+            let mut p = blank_sysparam();
+            p.name = pname;
+            p.kind = SP_POINTER;
+            p.pointee_struct = pointee.kind == CT_STRUCT;
+            p.pointee_scalar = pointee.scalar;
+            p.pointee_name = element;
+            p.access = if borrow_in { ACCESS_IN } else { ACCESS_INOUT };
+            p.nullable = null_id == 0;
+            sys.push(p);
+        } else {
+            return refuse_param(inout st, item, pname, c, class);
+        }
+        i = migrate_c_lift_param_step(i, false);
+    }
+    let why = aliasing_pair(inout st, in sys, 0, sys.len());
+    if sp_len(why) != 0 {
+        return refused(inout st, item, R_ALIASING, in st.arena[why.a..why.b]);
+    }
+    let r = lift_return(inout st, item, ret, returns_nonnull);
+    if !r.ok {
+        return Lifted { ok: false, refusal: r.refusal };
+    }
+    let p0 = st.lparams.len();
+    st.lparams.extend(in lifted.as_slice());
+    let s0 = st.sysps.len();
+    st.sysps.extend(in sys.as_slice());
+    let a0 = st.assumptions.len();
+    st.assumptions.extend(in assumptions.as_slice());
+    st.fns.push(LFn {
+        name: name,
+        p0: p0,
+        pn: lifted.len(),
+        result: r.text,
+        sys_ok: true,
+        s0: s0,
+        sn: sys.len(),
+        res: r.value,
+        refusal: blank_refusal(),
+        a0: a0,
+        an: assumptions.len(),
+    });
+    lifted_ok()
+}

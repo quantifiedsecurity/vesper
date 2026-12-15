@@ -1,0 +1,1 @@
+pub struct A; pub mod m { pub struct A; }

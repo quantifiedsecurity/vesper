@@ -1,0 +1,1 @@
+uint16_t f(void), g(uint16_t x, ...);

@@ -1,0 +1,1 @@
+#[repr(C)] pub struct Inner { pub x: u32, pub y: u32 } #[repr(C)] pub struct State { pub inner: Inner } pub fn f(s: &mut State) { s.inner.x = s.inner.y; }

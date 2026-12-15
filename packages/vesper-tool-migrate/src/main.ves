@@ -1,0 +1,550 @@
+// `vesper-migrate --source <path> -o <dir> [options]` (crates/vesper-tools/src/
+// migrate.rs): lift a preprocessor-free C header or a Rust crate into Vesper
+// declarations, a migration report and a Bridge `.vsys` spec. Every line and
+// error text is what the Rust tool prints.
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, byte_at,
+    io_message, print, push_decimal, report_error, same, utf8_error
+};
+use @vesper-std/fs::{IoError, create_dir_all_path, is_dir_path, read_path, write_path};
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/hash::blake3::{blake3_new};
+use self::analyze::analyze_header;
+use self::rust::{analyze_rust_dir, analyze_rust_source};
+use self::model::{fns_row};
+use self::model::{all_refusals, St, default_limits, error_kind_name, intern, new_st};
+use self::synth::{SpecOptions, report, sys_spec, vesper_declarations};
+use self::text::{BYTE_BACKSLASH, BYTE_DOT, Sp, is_alnum, put, put_u64, sp, sp_len};
+
+const HELP: Str = "Usage: vesper migrate --source <path> -o <dir> [options]\n\nLift a preprocessor-free C header (.h), a Rust crate directory (Cargo.toml + src/lib.rs)\nor a single Rust file (.rs) into Vesper declarations and a Bridge .vsys spec.\n\nOptions:\n  --source <path>        Legacy input (required)\n  -o <dir>               Output directory for <stem>.ves, <stem>.vsys and <stem>.migrate.txt\n  --library <Name>       .vsys library name (default: <Stem>Abi)\n  --target <triple>      .vsys target (default: x86_64-unknown-linux-gnu)\n  --link <mode>          static or dynamic (default: static)\n  --link-name <name>     Linked library name (default: the stem)\n  --artifact <file>      Library artifact whose BLAKE3 the .vsys pins (required for .vsys)\n  --pkg-config <req>     pkg-config requirement recorded in the .vsys\n\nWithout --artifact no .vsys is written: a spec must pin the real artifact digest.\n";
+
+const INVALID_UTF8: Str = "stream did not contain valid UTF-8";
+const DEFAULT_TRIPLE: Str = "x86_64-unknown-linux-gnu";
+const TRIPLE_LINUX_X86_64: Str = "x86_64-unknown-linux-gnu";
+const TRIPLE_LINUX_AARCH64: Str = "aarch64-unknown-linux-gnu";
+const TRIPLE_DARWIN_AARCH64: Str = "aarch64-apple-darwin";
+const TRIPLE_WINDOWS_X86_64: Str = "x86_64-pc-windows-msvc";
+const ABI_SYSV64: Str = "sysv64";
+const ABI_AAPCS64: Str = "aapcs64";
+const ABI_DARWIN64: Str = "darwin64";
+const ABI_WIN64: Str = "win64";
+const DIGEST_BYTES: u64 = 32;
+const BYTE_SLASH: u8 = 47;
+const BYTE_BACKSLASH: u8 = 92;
+const BYTE_LF: u8 = 10;
+const ASCII_CASE_GAP: u8 = 32;
+const BYTE_LOWER_A: u8 = 97;
+const BYTE_LOWER_Z: u8 = 122;
+
+// The options of one run.
+struct Options {
+    source: ChunkSeq[u8],
+    has_source: bool,
+    outb: ChunkSeq[u8],
+    has_out: bool,
+    library: ChunkSeq[u8],
+    has_library: bool,
+    triple: ChunkSeq[u8],
+    is_static: bool,
+    link_name: ChunkSeq[u8],
+    has_link_name: bool,
+    artifact: ChunkSeq[u8],
+    has_artifact: bool,
+    pkg_config: ChunkSeq[u8],
+    has_pkg: bool,
+}
+
+// `camel`: the alphanumeric words of `stem`, each with an upper-case first
+// letter.
+fn camel(in stem: Slice[u8]) -> ChunkSeq[u8] {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut word_start = true;
+    for i in 0..stem.len() {
+        let c = byte_at(in stem, i);
+        if !is_alnum(c) {
+            word_start = true;
+            continue;
+        }
+        if word_start && c >= BYTE_LOWER_A && c <= BYTE_LOWER_Z {
+            o.push(wrapping_u8((widen_u64(c) -% widen_u64(ASCII_CASE_GAP))));
+        } else {
+            o.push(c);
+        }
+        word_start = false;
+    }
+    o
+}
+
+fn line(in text: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut l: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    l.extend(in text);
+    l.push(BYTE_LF);
+    let _ = print(in l.as_slice());
+}
+
+// `out.join(name)`.
+fn join(in outb: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut p: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    p.extend(in outb);
+    if !outb.is_empty() && byte_at(in outb, (outb.len() -% 1)) != BYTE_SLASH {
+        p.push(BYTE_SLASH);
+    }
+    p.extend(in name);
+    p
+}
+
+// The file name of `path`: its last component.
+// A path separator of the host: `/`, and `\` on Windows.
+fn is_separator(c: u8) -> bool {
+    c == BYTE_SLASH || (c == BYTE_BACKSLASH && os() == os_windows())
+}
+
+fn file_name(in path: Slice[u8]) -> Sp {
+    let mut end = path.len();
+    while end > 0 && is_separator(byte_at(in path, (end -% 1))) {
+        end = (end -% 1);
+    }
+    let mut start = end;
+    while start > 0 && !is_separator(byte_at(in path, (start -% 1))) {
+        start = (start -% 1);
+    }
+    sp(start, end)
+}
+
+// The position of the extension dot of `name`, or its length.
+fn dot_of(in name: Slice[u8]) -> u64 {
+    let mut i = name.len();
+    while i > 1 {
+        i = (i -% 1);
+        if byte_at(in name, i) == BYTE_DOT {
+            return i;
+        }
+    }
+    name.len()
+}
+
+fn write_attempt(in path: Slice[u8], in data: Slice[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path, in data);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn write_file(
+    in path: Slice[u8],
+    in data: Slice[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    match write_attempt(in path, in data) {
+        Some(e) => {
+            io_message(in path, e, inout error);
+            false
+        },
+        None => true,
+    }
+}
+
+fn read_attempt(in path: Slice[u8], inout data: ChunkSeq[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        data = read_path(in path);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn read_file(
+    in path: Slice[u8],
+    inout data: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    match read_attempt(in path, inout data) {
+        Some(e) => {
+            io_message(in path, e, inout error);
+            false
+        },
+        None => true,
+    }
+}
+
+fn mkdir_attempt(in path: Slice[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        create_dir_all_path(in path);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn triple_abi(in triple: Slice[u8], inout abi: ChunkSeq[u8]) -> bool {
+    if same(in triple, in TRIPLE_LINUX_X86_64.as_bytes()) {
+        abi.extend(in ABI_SYSV64.as_bytes());
+        return true;
+    }
+    if same(in triple, in TRIPLE_LINUX_AARCH64.as_bytes()) {
+        abi.extend(in ABI_AAPCS64.as_bytes());
+        return true;
+    }
+    if same(in triple, in TRIPLE_DARWIN_AARCH64.as_bytes()) {
+        abi.extend(in ABI_DARWIN64.as_bytes());
+        return true;
+    }
+    if same(in triple, in TRIPLE_WINDOWS_X86_64.as_bytes()) {
+        abi.extend(in ABI_WIN64.as_bytes());
+        return true;
+    }
+    false
+}
+
+// "<source>: <Kind> error[ at line N]: <message>".
+fn analysis_error(in st: St, in source: Slice[u8], inout error: ChunkSeq[u8]) {
+    error.extend(in source);
+    put(inout error, in ": ");
+    put(inout error, in error_kind_name(st.err_kind));
+    if st.err_line != 0 {
+        put(inout error, in " error at line ");
+        put_u64(inout error, st.err_line);
+        put(inout error, in ": ");
+    } else {
+        put(inout error, in " error: ");
+    }
+    error.extend(in st.arena[st.err_message.a..st.err_message.b]);
+}
+
+// Parse the options. `Some(done)`: the run ends there (help).
+fn parse_options(in args: Arguments, inout o: Options, inout error: ChunkSeq[u8]) -> u8 {
+    let n = argument_count(in args);
+    let mut i: u64 = 0;
+    while i < n {
+        let arg = argument(in args, i);
+        i = (i +% 1);
+        if same(in arg.as_slice(), in "-h".as_bytes())
+            || same(in arg.as_slice(), in "--help".as_bytes())
+        {
+            return PARSE_HELP;
+        }
+        let takes_value = same(in arg.as_slice(), in "--source".as_bytes())
+            || same(in arg.as_slice(), in "-o".as_bytes())
+            || same(in arg.as_slice(), in "--library".as_bytes())
+            || same(in arg.as_slice(), in "--target".as_bytes())
+            || same(in arg.as_slice(), in "--link".as_bytes())
+            || same(in arg.as_slice(), in "--link-name".as_bytes())
+            || same(in arg.as_slice(), in "--artifact".as_bytes())
+            || same(in arg.as_slice(), in "--pkg-config".as_bytes());
+        if !takes_value {
+            put(inout error, in "unknown migrate option '");
+            error.extend(in arg.as_slice());
+            put(inout error, in "'; see vesper migrate --help");
+            return PARSE_ERROR;
+        }
+        if i >= n {
+            error.extend(in arg.as_slice());
+            put(inout error, in " requires a value");
+            return PARSE_ERROR;
+        }
+        let value = argument(in args, i);
+        i = (i +% 1);
+        if same(in arg.as_slice(), in "--source".as_bytes()) {
+            o.source = value;
+            o.has_source = true;
+        } else if same(in arg.as_slice(), in "-o".as_bytes()) {
+            o.outb = value;
+            o.has_out = true;
+        } else if same(in arg.as_slice(), in "--library".as_bytes()) {
+            o.library = value;
+            o.has_library = true;
+        } else if same(in arg.as_slice(), in "--target".as_bytes()) {
+            o.triple = value;
+        } else if same(in arg.as_slice(), in "--link".as_bytes()) {
+            if same(in value.as_slice(), in "static".as_bytes()) {
+                o.is_static = true;
+            } else if same(in value.as_slice(), in "dynamic".as_bytes()) {
+                o.is_static = false;
+            } else {
+                put(inout error, in "--link must be static or dynamic, not '");
+                error.extend(in value.as_slice());
+                put(inout error, in "'");
+                return PARSE_ERROR;
+            }
+        } else if same(in arg.as_slice(), in "--link-name".as_bytes()) {
+            o.link_name = value;
+            o.has_link_name = true;
+        } else if same(in arg.as_slice(), in "--artifact".as_bytes()) {
+            o.artifact = value;
+            o.has_artifact = true;
+        } else {
+            o.pkg_config = value;
+            o.has_pkg = true;
+        }
+    }
+    PARSE_OK
+}
+
+const PARSE_OK: u8 = 0;
+const PARSE_HELP: u8 = 1;
+const PARSE_ERROR: u8 = 2;
+
+// Everything after the options: the lift and the files.
+fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
+    if !o.has_source {
+        put(inout error, in "migrate requires --source <path>; see vesper migrate --help");
+        return false;
+    }
+    if !o.has_out {
+        put(inout error, in "migrate requires -o <dir>; see vesper migrate --help");
+        return false;
+    }
+    let mut abi: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !triple_abi(in o.triple.as_slice(), inout abi) {
+        put(inout error, in "unsupported .vsys target '");
+        error.extend(in o.triple.as_slice());
+        put(
+            inout error,
+            in "'; expected x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, aarch64-apple-darwin or x86_64-pc-windows-msvc"
+        );
+        return false;
+    }
+    let source = o.source.as_slice();
+    let mut st = new_st(in "".as_bytes(), false);
+    let mut stem: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut has_header = false;
+    if is_dir_path(in source) {
+        let limits = default_limits();
+        let analyzed = handle Fail[u8] in {
+            analyze_rust_dir(inout st, in source, limits);
+            true
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        };
+        if !analyzed {
+            analysis_error(in st, in source, inout error);
+            return false;
+        }
+        stem.extend(in st.arena[st.origin_name.a..st.origin_name.b]);
+    } else {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let read = read_file(in source, inout text, inout error);
+        if !read {
+            return false;
+        }
+        let mut utf8_note: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if utf8_error(in text.as_slice(), inout utf8_note) {
+            error.extend(in source);
+            put(inout error, in ": ");
+            put(inout error, in INVALID_UTF8);
+            return false;
+        }
+        let name = file_name(in source);
+        let file = source[name.a..name.b];
+        let dot = dot_of(in file);
+        stem.extend(in file[0..dot]);
+        let ext = file[dot..file.len()];
+        if same(in ext, in ".h".as_bytes()) {
+            let limits = default_limits();
+            let analyzed = handle Fail[u8] in {
+                analyze_header(inout st, in file, in text.as_slice(), limits);
+                true
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            };
+            if !analyzed {
+                analysis_error(in st, in source, inout error);
+                return false;
+            }
+            header.extend(in file);
+            has_header = true;
+        } else if same(in ext, in ".rs".as_bytes()) {
+            st = new_st(in text.as_slice(), true);
+            let limits = default_limits();
+            let analyzed = handle Fail[u8] in {
+                analyze_rust_source(inout st, in stem.as_slice(), limits);
+                true
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            };
+            if !analyzed {
+                analysis_error(in st, in source, inout error);
+                return false;
+            }
+        } else {
+            error.extend(in source);
+            put(
+                inout error,
+                in ": expected a C header (.h), a Rust file (.rs) or a crate directory"
+            );
+            return false;
+        }
+    }
+    let made = match mkdir_attempt(in o.outb.as_slice()) {
+        Some(e) => {
+            io_message(in o.outb.as_slice(), e, inout error);
+            false
+        },
+        None => true,
+    };
+    if !made {
+        return false;
+    }
+    let mut ves_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ves_name.extend(in stem.as_slice());
+    ves_name.extend(in ".ves".as_bytes());
+    let decl_path = join(in o.outb.as_slice(), in ves_name.as_slice());
+    let decls = vesper_declarations(inout st);
+    if !write_file(in decl_path.as_slice(), in decls.as_slice(), inout error) {
+        return false;
+    }
+    let report_text = report(inout st);
+    let mut report_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    report_name.extend(in stem.as_slice());
+    report_name.extend(in ".migrate.txt".as_bytes());
+    let report_path = join(in o.outb.as_slice(), in report_name.as_slice());
+    if !write_file(in report_path.as_slice(), in report_text.as_slice(), inout error) {
+        return false;
+    }
+    let mut lifted: u64 = 0;
+    for i in 0..st.fns.len() {
+        if fns_row(in st, i).sys_ok {
+            lifted = (lifted +% 1);
+        }
+    }
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout s, in "migrate ");
+    s.extend(in source);
+    put(inout s, in ": ");
+    put_u64(inout s, st.fns.len());
+    put(inout s, in " function(s) (");
+    put_u64(inout s, lifted);
+    put(inout s, in " with a C ABI), ");
+    put_u64(inout s, st.structs.len());
+    put(inout s, in " struct(s), ");
+    put_u64(inout s, st.enums.len());
+    put(inout s, in " enum(s), ");
+    put_u64(inout s, all_refusals(inout st).len());
+    put(inout s, in " refusal(s)");
+    line(in s.as_slice());
+    let mut w: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout w, in "wrote ");
+    w.extend(in decl_path.as_slice());
+    line(in w.as_slice());
+    let mut w2: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout w2, in "wrote ");
+    w2.extend(in report_path.as_slice());
+    line(in w2.as_slice());
+    if !o.has_artifact {
+        line(
+            in "no .vsys written: pass --artifact <library file> so the spec pins its BLAKE3 digest"
+                .as_bytes()
+        );
+        return true;
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let got = read_file(in o.artifact.as_slice(), inout bytes, inout error);
+    if !got {
+        return false;
+    }
+    let mut hasher = blake3_new();
+    hasher.update(in bytes.as_slice());
+    let mut digest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    hasher.finalize_xof(DIGEST_BYTES, inout digest);
+    let mut library: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if o.has_library {
+        library.extend(in o.library.as_slice());
+    } else {
+        library.extend(in camel(in stem.as_slice()).as_slice());
+        library.extend(in "Abi".as_bytes());
+    }
+    let link_name: Slice[u8] = if o.has_link_name {
+        o.link_name.as_slice()
+    } else {
+        stem.as_slice()
+    };
+    let options = SpecOptions {
+        library: intern(inout st, in library.as_slice()),
+        triple: intern(inout st, in o.triple.as_slice()),
+        abi: intern(inout st, in abi.as_slice()),
+        is_static: o.is_static,
+        link_name: intern(inout st, in link_name),
+        has_header: has_header,
+        header: intern(inout st, in header.as_slice()),
+        has_pkg: o.has_pkg,
+        pkg_config: intern(inout st, in o.pkg_config.as_slice()),
+    };
+    let mut spec_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut omitted: u64 = 0;
+    let spec_ok = handle Fail[u8] in {
+        let spec = sys_spec(inout st, in options, in digest.as_slice());
+        spec_text = spec.text;
+        omitted = spec.omitted;
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if !spec_ok {
+        analysis_error(in st, in source, inout error);
+        return false;
+    }
+    let mut vsys_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    vsys_name.extend(in stem.as_slice());
+    vsys_name.extend(in ".vsys".as_bytes());
+    let vsys_path = join(in o.outb.as_slice(), in vsys_name.as_slice());
+    if !write_file(in vsys_path.as_slice(), in spec_text.as_slice(), inout error) {
+        return false;
+    }
+    let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout v, in "wrote ");
+    v.extend(in vsys_path.as_slice());
+    put(inout v, in " (");
+    put_u64(inout v, omitted);
+    put(inout v, in " function(s) omitted from the spec)");
+    line(in v.as_slice());
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    let mut o = Options {
+        source: ChunkSeq::new[u8](),
+        has_source: false,
+        outb: ChunkSeq::new[u8](),
+        has_out: false,
+        library: ChunkSeq::new[u8](),
+        has_library: false,
+        triple: ChunkSeq::new[u8](),
+        is_static: true,
+        link_name: ChunkSeq::new[u8](),
+        has_link_name: false,
+        artifact: ChunkSeq::new[u8](),
+        has_artifact: false,
+        pkg_config: ChunkSeq::new[u8](),
+        has_pkg: false,
+    };
+    o.triple.extend(in DEFAULT_TRIPLE.as_bytes());
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let parsed = parse_options(in args, inout o, inout error);
+    if parsed == PARSE_HELP {
+        let _ = print(in HELP.as_bytes());
+        return EXIT_OK;
+    }
+    if parsed == PARSE_ERROR {
+        report_error(in error.as_slice());
+        return EXIT_FAILED;
+    }
+    if migrate(in o, inout error) {
+        return EXIT_OK;
+    }
+    report_error(in error.as_slice());
+    EXIT_FAILED
+}

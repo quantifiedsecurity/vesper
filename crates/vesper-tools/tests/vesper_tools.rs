@@ -8724,7 +8724,470 @@ const PUBLISH_CASES: &[Case] = &[
     ),
 ];
 
+const MIGRATE_HEADER: &[u8] = b"#include <stdint.h>\n#include <stddef.h>\n\ntypedef struct Pair { uint32_t a; uint32_t b; } Pair;\nenum Mode { MODE_A = 1, MODE_B = 2 };\nint32_t sum(const int32_t *values, size_t count);\nuint32_t pair_total(const Pair *p);\nvoid fill(uint8_t *buf, size_t len);\n";
+const MIGRATE_ARTIFACT: &[u8] = b"migrate artifact bytes\n";
+const MIGRATE_OUTPUTS: &[&str] = &["out/lib.ves", "out/lib.migrate.txt", "out/lib.vsys"];
+const MIGRATE_FILES: &[(&str, &[u8])] =
+    &[("in/lib.h", MIGRATE_HEADER), ("lib.a", MIGRATE_ARTIFACT)];
+
+const MIGRATE_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&[]),
+    args(&["--source"]),
+    args(&["--source", "x.h"]),
+    args(&["-o", "out"]),
+    args(&["--bogus"]),
+    args(&["--source", "x.h", "-o", "out", "--target", "riscv64"]),
+    args(&["--source", "x.h", "-o", "out", "--link", "weird"]),
+    args(&["--source", "missing.h", "-o", "out"]),
+    with_files(
+        &["--source", "in/lib.txt", "-o", "out"],
+        &[("in/lib.txt", b"x")],
+        &[],
+    ),
+    with_files(
+        &["--source", "in/lib.h", "-o", "out"],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &["--source", "in/lib.h", "-o", "out", "--artifact", "lib.a"],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/lib.h",
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+            "--library",
+            "Custom",
+            "--link",
+            "dynamic",
+            "--link-name",
+            "custom",
+            "--pkg-config",
+            "custom >= 1",
+            "--target",
+            "aarch64-apple-darwin",
+        ],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/lib.h",
+            "-o",
+            "out",
+            "--artifact",
+            "absent.a",
+        ],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/lib.h",
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+            "--link-name",
+            "-lt --evil",
+        ],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/lib.h",
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+            "--pkg-config",
+            "lib ^1.2.3",
+        ],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/lib.h",
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+            "--pkg-config",
+            "lib ~1.2",
+        ],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/lib.h",
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+            "--pkg-config",
+            "lib =1.2.99999999999",
+        ],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/bad name.h",
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+        ],
+        &[
+            ("in/bad name.h", MIGRATE_HEADER),
+            ("lib.a", MIGRATE_ARTIFACT),
+        ],
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/lib.h",
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+            "--library",
+            "Two Words",
+        ],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+];
+
+/// One case per C header under `tests/fixtures/migrate/`, each lifted with an
+/// artifact so the report, the declarations and the `.vsys` are all compared.
+fn migrate_generated() -> Vec<Case> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/migrate");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.ends_with(".h"))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let mut cases = vec![];
+    for name in names {
+        let header: &'static [u8] =
+            Box::leak(fs::read(dir.join(&name)).unwrap().into_boxed_slice());
+        let stem = name.trim_end_matches(".h").to_string();
+        let input: &'static str = Box::leak(format!("in/{name}").into_boxed_str());
+        let outputs: &'static [&'static str] = Box::leak(Box::new([
+            &*Box::leak(format!("out/{stem}.ves").into_boxed_str()),
+            &*Box::leak(format!("out/{stem}.migrate.txt").into_boxed_str()),
+            &*Box::leak(format!("out/{stem}.vsys").into_boxed_str()),
+        ]));
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(input, header), ("lib.a", MIGRATE_ARTIFACT)]));
+        let args: &'static [&'static str] = Box::leak(Box::new([
+            "--source",
+            input,
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+        ]));
+        cases.push(with_files(args, files, outputs));
+    }
+    cases.extend(migrate_rust_cases());
+    cases
+}
+
+/// The budgets of `Limits::default()` that the cases sit on, and padding sizes.
+const MIGRATE_SOURCE_BYTES: usize = 1 << 20;
+const MIGRATE_NESTING: usize = 128;
+const MIGRATE_ITEMS: usize = 4096;
+const MIGRATE_PARAMETERS: usize = 64;
+const MIGRATE_FILE_BUDGET: usize = 256;
+/// Room kept below or added above a byte budget.
+const MIGRATE_SLACK: usize = 16;
+/// Ten files of this size pass the per-file budget but not the total.
+const MIGRATE_BIG_FILE: usize = 900_000;
+const MIGRATE_BIG_FILES: usize = 10;
+
+/// The package name `vesper migrate` takes from a `Cargo.toml`, found the way
+/// the outputs of a crate are named (`<name>.ves`); the directory name when no
+/// `name = "..."` line says one.
+fn migrate_crate_stem(manifest: &[u8], fallback: &str) -> String {
+    let text = String::from_utf8_lossy(manifest);
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("name") else {
+            continue;
+        };
+        let Some(value) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim();
+        let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'');
+        if let Some(quote) = quote
+            && let Some(end) = value[1..].find(quote)
+            && end > 0
+        {
+            return value[1..1 + end].to_string();
+        }
+    }
+    fallback.to_string()
+}
+
+/// Every file below `dir`, as (path relative to `dir` with `/`, bytes).
+fn migrate_tree(dir: &Path, prefix: &str, files: &mut Vec<(String, Vec<u8>)>) {
+    let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().into_string().unwrap();
+        let path = entry.path();
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if path.is_dir() {
+            migrate_tree(&path, &rel, files);
+        } else {
+            files.push((rel, fs::read(&path).unwrap()));
+        }
+    }
+}
+
+fn migrate_leak<T>(value: T) -> &'static T {
+    Box::leak(Box::new(value))
+}
+
+fn migrate_str(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+/// One lift of `source` (a path inside `files`) with an artifact, reading back
+/// the three files named after `stem`.
+fn migrate_lift(
+    source: &'static str,
+    stem: &str,
+    mut files: Vec<(&'static str, &'static [u8])>,
+) -> Case {
+    files.push(("lib.a", MIGRATE_ARTIFACT));
+    let outputs: &'static [&'static str] = migrate_leak([
+        migrate_str(format!("out/{stem}.ves")),
+        migrate_str(format!("out/{stem}.migrate.txt")),
+        migrate_str(format!("out/{stem}.vsys")),
+    ]);
+    let args: &'static [&'static str] =
+        migrate_leak(["--source", source, "-o", "out", "--artifact", "lib.a"]);
+    let files: &'static [(&'static str, &'static [u8])] = Vec::leak(files);
+    with_files(args, files, outputs)
+}
+
+fn migrate_bytes(bytes: Vec<u8>) -> &'static [u8] {
+    Vec::leak(bytes)
+}
+
+/// The Rust readers: every file and crate directory of
+/// `tests/fixtures/migrate_rust/` (the sources of the `vesper-migrate` tests
+/// and hand-written cases for each refusal, module and manifest rule), and the
+/// cases that are too big to keep as files (budgets and nesting).
+fn migrate_rust_cases() -> Vec<Case> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/migrate_rust");
+    let mut entries: Vec<_> = fs::read_dir(&dir)
+        .map(|rd| rd.filter_map(|e| e.ok()).collect())
+        .unwrap_or_default();
+    entries.sort_by_key(|e| e.file_name());
+    let mut cases = vec![];
+    for entry in entries {
+        let name = entry.file_name().into_string().unwrap();
+        let path = entry.path();
+        if path.is_dir() {
+            let mut tree = vec![];
+            migrate_tree(&path, "", &mut tree);
+            let manifest = tree
+                .iter()
+                .find(|(rel, _)| rel == "Cargo.toml")
+                .map(|(_, bytes)| bytes.clone())
+                .unwrap_or_default();
+            let stem = migrate_crate_stem(&manifest, &name);
+            let files = tree
+                .into_iter()
+                .map(|(rel, bytes)| {
+                    (
+                        migrate_str(format!("in/{name}/{rel}")),
+                        migrate_bytes(bytes),
+                    )
+                })
+                .collect();
+            cases.push(migrate_lift(
+                migrate_str(format!("in/{name}")),
+                &stem,
+                files,
+            ));
+        } else if name.ends_with(".rs") {
+            let stem = name.trim_end_matches(".rs");
+            let input = migrate_str(format!("in/{name}"));
+            let bytes = migrate_bytes(fs::read(&path).unwrap());
+            cases.push(migrate_lift(input, stem, vec![(input, bytes)]));
+        }
+    }
+    let single = |name: &str, bytes: Vec<u8>| {
+        let input = migrate_str(format!("in/{name}"));
+        migrate_lift(
+            input,
+            name.rsplit_once('.').map_or(name, |(stem, _)| stem),
+            vec![(input, migrate_bytes(bytes))],
+        )
+    };
+    let nested = |depth: usize| {
+        format!(
+            "pub fn f() {{ {}{} }}\n",
+            "{".repeat(depth),
+            "}".repeat(depth)
+        )
+        .into_bytes()
+    };
+    let functions = |count: usize| {
+        (0..count)
+            .map(|i| format!("pub fn f{i}() {{}}\n"))
+            .collect::<String>()
+            .into_bytes()
+    };
+    let parameters = |count: usize| {
+        let list: Vec<String> = (0..count).map(|i| format!("a{i}: u32")).collect();
+        format!("pub fn f({}) {{}}\n", list.join(", ")).into_bytes()
+    };
+    cases.push(single("limit_nest_128.rs", nested(MIGRATE_NESTING)));
+    cases.push(single("limit_nest_129.rs", nested(MIGRATE_NESTING + 1)));
+    cases.push(single("limit_items_4096.rs", functions(MIGRATE_ITEMS)));
+    cases.push(single("limit_items_4097.rs", functions(MIGRATE_ITEMS + 1)));
+    cases.push(single("limit_params_64.rs", parameters(MIGRATE_PARAMETERS)));
+    cases.push(single(
+        "limit_params_65.rs",
+        parameters(MIGRATE_PARAMETERS + 1),
+    ));
+    let padded = |size: usize| {
+        let mut text = b"// ".to_vec();
+        text.resize(size, b'x');
+        text.extend_from_slice(b"\npub fn f() {}\n");
+        text
+    };
+    cases.push(single(
+        "limit_bytes_ok.rs",
+        padded(MIGRATE_SOURCE_BYTES - MIGRATE_SLACK),
+    ));
+    cases.push(single(
+        "limit_bytes_over.rs",
+        padded(MIGRATE_SOURCE_BYTES + 1),
+    ));
+    cases.push(single("utf8_bad.rs", b"pub fn f() {}\n// \xff\n".to_vec()));
+    cases.push(single("utf8_bad.h", b"int f(void);\n/* \xff */\n".to_vec()));
+    cases.push(single("no_extension", b"pub fn f() {}\n".to_vec()));
+    // A crate of many small modules: one past the file budget.
+    let crate_of = |modules: usize, body: &dyn Fn(usize) -> Vec<u8>| {
+        let mut files: Vec<(&'static str, &'static [u8])> = vec![
+            (
+                "in/many/Cargo.toml",
+                b"[package]\nname = \"many\"\n".as_slice(),
+            ),
+            (
+                "in/many/src/lib.rs",
+                migrate_bytes(
+                    (0..modules)
+                        .map(|i| format!("pub mod m{i};\n"))
+                        .collect::<String>()
+                        .into_bytes(),
+                ),
+            ),
+        ];
+        for i in 0..modules {
+            files.push((
+                migrate_str(format!("in/many/src/m{i}.rs")),
+                migrate_bytes(body(i)),
+            ));
+        }
+        migrate_lift("in/many", "many", files)
+    };
+    let small = |i: usize| format!("pub fn f{i}() {{}}\n").into_bytes();
+    cases.push(crate_of(MIGRATE_FILE_BUDGET - 1, &small));
+    cases.push(crate_of(MIGRATE_FILE_BUDGET, &small));
+    // Together over the total byte budget though each file is within its own.
+    cases.push(crate_of(MIGRATE_BIG_FILES, &|i| {
+        let mut text = b"// ".to_vec();
+        text.resize(MIGRATE_BIG_FILE, b'x');
+        text.extend_from_slice(format!("\npub fn f{i}() {{}}\n").as_bytes());
+        text
+    }));
+    cases.push(migrate_lift(
+        "in/bad",
+        "bad",
+        vec![
+            (
+                "in/bad/Cargo.toml",
+                migrate_bytes(b"[package]\nname = \"bad\"\n# \xff\n".to_vec()),
+            ),
+            ("in/bad/src/lib.rs", b"pub fn f() {}\n".as_slice()),
+        ],
+    ));
+    cases.push(migrate_lift(
+        "in/bad",
+        "bad",
+        vec![
+            (
+                "in/bad/Cargo.toml",
+                b"[package]\nname = \"bad\"\n".as_slice(),
+            ),
+            (
+                "in/bad/src/lib.rs",
+                migrate_bytes(b"pub fn f() {}\n// \xff\n".to_vec()),
+            ),
+        ],
+    ));
+    cases.push(migrate_lift(
+        "in/big",
+        "big",
+        vec![
+            (
+                "in/big/Cargo.toml",
+                migrate_bytes({
+                    let mut text = b"[package]\nname = \"big\"\n".to_vec();
+                    text.resize(MIGRATE_SOURCE_BYTES + MIGRATE_SLACK, b'#');
+                    text
+                }),
+            ),
+            ("in/big/src/lib.rs", b"pub fn f() {}\n".as_slice()),
+        ],
+    ));
+    cases
+}
+
 const TOOLS: &[Tool] = &[
+    Tool {
+        name: "migrate",
+        rust: None,
+        package: "vesper-tool-migrate",
+        cases: MIGRATE_CASES,
+        generated: migrate_generated,
+    },
     Tool {
         name: "publish",
         rust: None,

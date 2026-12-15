@@ -1,0 +1,799 @@
+// The migration model: what the readers lift and what the writers render
+// (crates/vesper-migrate/src/lib.rs). Every table is a flat `ChunkSeq` of copy
+// rows, and every name or text a range of one arena, so a lifted function is
+// a few ranges of the tables rather than a tree of owned strings.
+use self::text::{BYTE_LBRACKET, BYTE_RBRACKET, Sp, compare, put, put_signed, put_u64, sp, sp_len};
+use @vesper/migrate::{DeclarationNode};
+use @vesper/tool-kit::{byte_at};
+
+// ---------------------------------------------------------------------------
+// Scalars (`vesper_ffi::sys::Scalar`): 0 is "not a scalar".
+
+pub const S_NONE: u8 = 0;
+pub const S_U8: u8 = 1;
+pub const S_I8: u8 = 2;
+pub const S_U16: u8 = 3;
+pub const S_I16: u8 = 4;
+pub const S_U32: u8 = 5;
+pub const S_I32: u8 = 6;
+pub const S_U64: u8 = 7;
+pub const S_I64: u8 = 8;
+pub const S_USIZE: u8 = 9;
+const SCALAR_COUNT: u8 = 9;
+const BITS_BYTE: u64 = 8;
+const BITS_SHORT: u64 = 16;
+const BITS_INT: u64 = 32;
+const BITS_LONG: u64 = 64;
+
+pub fn scalar_name(s: u8) -> Str {
+    if s == S_U8 {
+        "u8"
+    } else if s == S_I8 {
+        "i8"
+    } else if s == S_U16 {
+        "u16"
+    } else if s == S_I16 {
+        "i16"
+    } else if s == S_U32 {
+        "u32"
+    } else if s == S_I32 {
+        "i32"
+    } else if s == S_U64 {
+        "u64"
+    } else if s == S_I64 {
+        "i64"
+    } else {
+        "usize"
+    }
+}
+
+pub fn scalar_bits(s: u8) -> u64 {
+    if s == S_U8 || s == S_I8 {
+        BITS_BYTE
+    } else if s == S_U16 || s == S_I16 {
+        BITS_SHORT
+    } else if s == S_U32 || s == S_I32 {
+        BITS_INT
+    } else {
+        BITS_LONG
+    }
+}
+
+pub fn scalar_signed(s: u8) -> bool {
+    s == S_I8 || s == S_I16 || s == S_I32 || s == S_I64
+}
+
+// The scalar spelled `name`, else `S_NONE`.
+pub fn scalar_of(in name: Slice[u8]) -> u8 {
+    for s in 1..(widen_u64(SCALAR_COUNT) +% 1) {
+        let code = wrapping_u8(s);
+        if text_eq(in name, scalar_name(code)) {
+            return code;
+        }
+    }
+    S_NONE
+}
+
+pub fn text_eq(in a: Slice[u8], in b: Str) -> bool {
+    let bytes = b.as_bytes();
+    if a.len() != bytes.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in bytes, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Refusal reasons, in the order of `RefusalReason` (their order sorts reports).
+
+pub const R_RAW_POINTER: u8 = 0;
+pub const R_INTERIOR: u8 = 1;
+pub const R_SELF_REFERENTIAL: u8 = 2;
+pub const R_RETURNED_BORROW: u8 = 3;
+pub const R_BORROWING_TYPE: u8 = 4;
+pub const R_GENERIC: u8 = 5;
+pub const R_NOT_C_ABI: u8 = 6;
+pub const R_PLATFORM_WIDTH: u8 = 7;
+pub const R_FLOATING: u8 = 8;
+pub const R_FUNCTION_POINTER: u8 = 9;
+pub const R_VARIADIC: u8 = 10;
+pub const R_UNION: u8 = 11;
+pub const R_BITFIELD: u8 = 12;
+pub const R_WIRE_LAYOUT: u8 = 13;
+pub const R_IMPL_DEFINED_CARRIER: u8 = 14;
+pub const R_AGGREGATE: u8 = 15;
+pub const R_OPAQUE_POINTER: u8 = 16;
+pub const R_POINTER_PARAMETER: u8 = 17;
+pub const R_UNSUPPORTED_ITEM: u8 = 18;
+pub const R_UNSUPPORTED_TYPE: u8 = 19;
+pub const R_BAD_ANNOTATION: u8 = 20;
+pub const R_ARRAY_WITHOUT_LENGTH: u8 = 21;
+pub const R_ALIASING: u8 = 22;
+
+pub fn reason_name(r: u8) -> Str {
+    if r == R_RAW_POINTER {
+        "RawPointerWithoutAnnotation"
+    } else if r == R_INTERIOR {
+        "InteriorMutability"
+    } else if r == R_SELF_REFERENTIAL {
+        "SelfReferentialLifetime"
+    } else if r == R_RETURNED_BORROW {
+        "ReturnedBorrow"
+    } else if r == R_BORROWING_TYPE {
+        "BorrowingType"
+    } else if r == R_GENERIC {
+        "Generic"
+    } else if r == R_NOT_C_ABI {
+        "NotCAbi"
+    } else if r == R_PLATFORM_WIDTH {
+        "PlatformDependentWidth"
+    } else if r == R_FLOATING {
+        "Floating"
+    } else if r == R_FUNCTION_POINTER {
+        "FunctionPointer"
+    } else if r == R_VARIADIC {
+        "Variadic"
+    } else if r == R_UNION {
+        "Union"
+    } else if r == R_BITFIELD {
+        "Bitfield"
+    } else if r == R_WIRE_LAYOUT {
+        "WireLayout"
+    } else if r == R_IMPL_DEFINED_CARRIER {
+        "ImplementationDefinedCarrier"
+    } else if r == R_AGGREGATE {
+        "Aggregate"
+    } else if r == R_OPAQUE_POINTER {
+        "OpaquePointer"
+    } else if r == R_POINTER_PARAMETER {
+        "PointerParameter"
+    } else if r == R_UNSUPPORTED_ITEM {
+        "UnsupportedItem"
+    } else if r == R_UNSUPPORTED_TYPE {
+        "UnsupportedType"
+    } else if r == R_BAD_ANNOTATION {
+        "BadAnnotation"
+    } else if r == R_ARRAY_WITHOUT_LENGTH {
+        "ArrayWithoutLength"
+    } else {
+        "AliasingPointers"
+    }
+}
+
+// Error kinds of `MigrateError`, in declaration order.
+pub const E_LIMIT: u8 = 0;
+pub const E_SYNTAX: u8 = 1;
+pub const E_PREPROCESSOR: u8 = 2;
+pub const E_IO: u8 = 3;
+pub const E_DUPLICATE: u8 = 4;
+pub const E_SYNTHESIS: u8 = 5;
+pub const E_OPTIONS: u8 = 6;
+
+pub fn error_kind_name(k: u8) -> Str {
+    if k == E_LIMIT {
+        "Limit"
+    } else if k == E_SYNTAX {
+        "Syntax"
+    } else if k == E_PREPROCESSOR {
+        "Preprocessor"
+    } else if k == E_IO {
+        "Io"
+    } else if k == E_DUPLICATE {
+        "Duplicate"
+    } else if k == E_SYNTHESIS {
+        "Synthesis"
+    } else {
+        "Options"
+    }
+}
+
+// Resource budgets of one analysis (`Limits`).
+pub copy struct Limits {
+    pub source_bytes: u64,
+    pub total_bytes: u64,
+    pub files: u64,
+    pub nesting: u64,
+    pub items: u64,
+    pub parameters: u64,
+}
+
+const DEFAULT_SOURCE_BYTES: u64 = 1048576;
+const DEFAULT_TOTAL_BYTES: u64 = 8388608;
+const DEFAULT_FILES: u64 = 256;
+const DEFAULT_NESTING: u64 = 128;
+const DEFAULT_ITEMS: u64 = 4096;
+const DEFAULT_PARAMETERS: u64 = 64;
+
+pub fn default_limits() -> Limits {
+    Limits {
+        source_bytes: DEFAULT_SOURCE_BYTES,
+        total_bytes: DEFAULT_TOTAL_BYTES,
+        files: DEFAULT_FILES,
+        nesting: DEFAULT_NESTING,
+        items: DEFAULT_ITEMS,
+        parameters: DEFAULT_PARAMETERS,
+    }
+}
+
+// The value `Fail` carries: the details are in `St.err_*`.
+pub const FAILED: u8 = 1;
+
+// ---------------------------------------------------------------------------
+// Rows.
+
+pub copy struct Refusal {
+    pub item: Sp,
+    pub reason: u8,
+    pub detail: Sp,
+}
+
+pub const SV_UNIT: u8 = 0;
+pub const SV_SCALAR: u8 = 1;
+pub const SV_BOOL: u8 = 2;
+pub const SV_ENUM: u8 = 3;
+pub const SV_ADDRESS: u8 = 4;
+
+// A `.vsys` value carrier (`SysValue`).
+pub copy struct SysVal {
+    pub kind: u8,
+    pub scalar: u8,
+    pub name: Sp,
+    pub nullable: bool,
+}
+
+pub const SP_VALUE: u8 = 0;
+pub const SP_SLICE: u8 = 1;
+pub const SP_POINTER: u8 = 2;
+
+pub const ACCESS_IN: u8 = 0;
+pub const ACCESS_OUT: u8 = 1;
+pub const ACCESS_INOUT: u8 = 2;
+
+// A `.vsys` parameter (`SysParam`): a value, a pointer/length slice, or a
+// pointer to one element. The slice forms of `SysParam` render the same, so
+// one row stands for both.
+pub copy struct SysParam {
+    pub name: Sp,
+    pub kind: u8,
+    pub value: SysVal,
+    pub pointee_struct: bool,
+    pub pointee_scalar: u8,
+    pub pointee_name: Sp,
+    pub access: u8,
+    pub nullable: bool,
+}
+
+pub const MODE_VALUE: u8 = 0;
+pub const MODE_IN: u8 = 1;
+pub const MODE_INOUT: u8 = 2;
+pub const MODE_SINK: u8 = 3;
+
+// One lifted parameter of the Vesper extern declaration (`LiftedParam`);
+// its footprint paths are `fps[fp0..fp0 + fpn]` when `has_footprint`.
+pub copy struct LParam {
+    pub name: Sp,
+    pub mode: u8,
+    pub has_footprint: bool,
+    pub fp0: u64,
+    pub fpn: u64,
+    pub ty: Sp,
+}
+
+// `LiftedFunction`: parameters `lparams[p0..p0 + pn]`, `.vsys` parameters
+// `sysps[s0..s0 + sn]` and result `res` when `sys_ok`, else `refusal`;
+// assumptions `assumptions[a0..a0 + an]`.
+pub copy struct LFn {
+    pub name: Sp,
+    pub p0: u64,
+    pub pn: u64,
+    pub result: Sp,
+    pub sys_ok: bool,
+    pub s0: u64,
+    pub sn: u64,
+    pub res: SysVal,
+    pub refusal: Refusal,
+    pub a0: u64,
+    pub an: u64,
+}
+
+pub const WK_NONE: u8 = 0;
+pub const WK_INT: u8 = 1;
+pub const WK_BYTES: u8 = 2;
+pub const WK_STRUCT: u8 = 3;
+pub const WK_BOOL: u8 = 4;
+
+// A struct field: the Vesper type text and the wire type when the field has
+// one (`WK_INT` with `signed` and `bits`, `WK_BYTES` with `n` bytes,
+// `WK_STRUCT` with the struct `sname`).
+pub copy struct LField {
+    pub name: Sp,
+    pub ty: Sp,
+    pub wk: u8,
+    pub signed: bool,
+    pub bits: u64,
+    pub n: u64,
+    pub sname: Sp,
+}
+
+// `LiftedStruct`: fields `sfields[f0..f0 + fc]`; `wire_ok` says the struct has
+// a checked wire layout, else `refusal` says why not.
+pub copy struct LStruct {
+    pub name: Sp,
+    pub f0: u64,
+    pub fc: u64,
+    pub wire_ok: bool,
+    pub refusal: Refusal,
+}
+
+// An enum variant `name = ±mag`.
+pub copy struct LVar {
+    pub name: Sp,
+    pub negative: bool,
+    // The magnitude as 128-bit words: `hi` then `mag`.
+    pub hi: u64,
+    pub mag: u64,
+}
+
+pub copy struct LEnum {
+    pub name: Sp,
+    pub v0: u64,
+    pub vc: u64,
+    pub carrier_ok: bool,
+    pub carrier: u8,
+    pub refusal: Refusal,
+}
+
+// ---------------------------------------------------------------------------
+// C types (`CType`). `inner` indexes `St.tys` for pointers and arrays.
+
+pub const CT_VOID: u8 = 0;
+pub const CT_SCALAR: u8 = 1;
+pub const CT_BOOL: u8 = 2;
+pub const CT_STRUCT: u8 = 3;
+pub const CT_ENUM: u8 = 4;
+pub const CT_POINTER: u8 = 5;
+pub const CT_ARRAY: u8 = 6;
+pub const CT_REFUSED: u8 = 7;
+
+pub const NULL_UNSPECIFIED: u8 = 0;
+pub const NULL_NONNULL: u8 = 1;
+pub const NULL_NULLABLE: u8 = 2;
+
+pub copy struct CTy {
+    pub kind: u8,
+    pub scalar: u8,
+    pub name: Sp,
+    pub inner: u64,
+    pub inner_const: bool,
+    pub nullability: u8,
+    pub has_len: bool,
+    pub len: u64,
+    pub reason: u8,
+    pub detail: Sp,
+}
+
+pub fn blank_cty(kind: u8) -> CTy {
+    CTy {
+        kind: kind,
+        scalar: S_NONE,
+        name: sp(0, 0),
+        inner: 0,
+        inner_const: false,
+        nullability: NULL_UNSPECIFIED,
+        has_len: false,
+        len: 0,
+        reason: 0,
+        detail: sp(0, 0),
+    }
+}
+
+pub fn blank_refusal() -> Refusal {
+    Refusal { item: sp(0, 0), reason: 0, detail: sp(0, 0) }
+}
+
+pub fn blank_sysval() -> SysVal {
+    SysVal { kind: SV_UNIT, scalar: S_NONE, name: sp(0, 0), nullable: false }
+}
+
+pub fn blank_sysparam() -> SysParam {
+    SysParam {
+        name: sp(0, 0),
+        kind: SP_VALUE,
+        value: blank_sysval(),
+        pointee_struct: false,
+        pointee_scalar: S_NONE,
+        pointee_name: sp(0, 0),
+        access: ACCESS_IN,
+        nullable: false,
+    }
+}
+
+pub fn blank_field() -> LField {
+    LField {
+        name: sp(0, 0),
+        ty: sp(0, 0),
+        wk: WK_NONE,
+        signed: false,
+        bits: 0,
+        n: 0,
+        sname: sp(0, 0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The whole state of one analysis: the arena, the lifted tables and the
+// reader's symbol tables.
+
+pub struct St {
+    pub arena: ChunkSeq[u8],
+    // The source text is `arena[0..text_len]`; synthesized text follows it.
+    pub text_len: u64,
+    pub rust: bool,
+    pub origin_name: Sp,
+    pub fns: ChunkSeq[LFn],
+    pub lparams: ChunkSeq[LParam],
+    pub fps: ChunkSeq[Sp],
+    pub sysps: ChunkSeq[SysParam],
+    pub assumptions: ChunkSeq[Sp],
+    pub structs: ChunkSeq[LStruct],
+    pub sfields: ChunkSeq[LField],
+    pub enums: ChunkSeq[LEnum],
+    pub variants: ChunkSeq[LVar],
+    pub refusals: ChunkSeq[Refusal],
+    // The reader's tables.
+    pub tys: ChunkSeq[CTy],
+    pub alias_names: ChunkSeq[Sp],
+    pub alias_tys: ChunkSeq[u64],
+    pub const_aliases: ChunkSeq[Sp],
+    pub const_names: ChunkSeq[Sp],
+    // Two's complement values of C constants (enumerators).
+    pub const_values: ChunkSeq[u64],
+    // Rust: the public type names, the aliases (`ra_ambiguous` when a name was
+    // declared twice) and the refused types.
+    pub rust_types: ChunkSeq[Sp],
+    pub ra_names: ChunkSeq[Sp],
+    pub ra_nodes: ChunkSeq[DeclarationNode],
+    pub ra_ambiguous: ChunkSeq[bool],
+    pub rej_names: ChunkSeq[Sp],
+    pub rej_refs: ChunkSeq[Refusal],
+    // Remaining type nesting and byte budget of the Rust type renderer.
+    pub type_depth: u64,
+    pub type_budget: u64,
+    // The error of the last `fail`: its kind, 1-based line (0 when none) and
+    // message.
+    pub err_kind: u8,
+    pub err_line: u64,
+    pub err_message: Sp,
+}
+
+pub fn new_st(source: Slice[u8], rust: bool) -> St {
+    let mut arena: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    arena.extend(in source);
+    let end = arena.len();
+    St {
+        arena: arena,
+        text_len: end,
+        rust: rust,
+        origin_name: sp(0, 0),
+        fns: ChunkSeq::new[LFn](),
+        lparams: ChunkSeq::new[LParam](),
+        fps: ChunkSeq::new[Sp](),
+        sysps: ChunkSeq::new[SysParam](),
+        assumptions: ChunkSeq::new[Sp](),
+        structs: ChunkSeq::new[LStruct](),
+        sfields: ChunkSeq::new[LField](),
+        enums: ChunkSeq::new[LEnum](),
+        variants: ChunkSeq::new[LVar](),
+        refusals: ChunkSeq::new[Refusal](),
+        tys: ChunkSeq::new[CTy](),
+        alias_names: ChunkSeq::new[Sp](),
+        alias_tys: ChunkSeq::new[u64](),
+        const_aliases: ChunkSeq::new[Sp](),
+        const_names: ChunkSeq::new[Sp](),
+        const_values: ChunkSeq::new[u64](),
+        rust_types: ChunkSeq::new[Sp](),
+        ra_names: ChunkSeq::new[Sp](),
+        ra_nodes: ChunkSeq::new[DeclarationNode](),
+        ra_ambiguous: ChunkSeq::new[bool](),
+        rej_names: ChunkSeq::new[Sp](),
+        rej_refs: ChunkSeq::new[Refusal](),
+        type_depth: 0,
+        type_budget: 0,
+        err_kind: 0,
+        err_line: 0,
+        err_message: sp(0, 0),
+    }
+}
+
+// Append `text` to the arena.
+pub fn intern(inout st: St, in text: Slice[u8]) -> Sp {
+    let a = st.arena.len();
+    st.arena.extend(in text);
+    sp(a, st.arena.len())
+}
+
+pub fn intern_str(inout st: St, in text: Str) -> Sp {
+    intern(inout st, in text.as_bytes())
+}
+
+// A copy of the range `s` at the end of the arena.
+pub fn dup(inout st: St, s: Sp) -> Sp {
+    let a = st.arena.len();
+    let mut i = s.a;
+    while i < s.b {
+        let c = byte_at(in st.arena.as_slice(), i);
+        st.arena.push(c);
+        i = (i +% 1);
+    }
+    sp(a, st.arena.len())
+}
+
+// Append the text of `s` to `o`.
+pub fn put_sp(inout o: ChunkSeq[u8], in st: St, s: Sp) {
+    o.extend(in st.arena[s.a..s.b]);
+}
+
+// Whether the text of `s` is `b`.
+pub fn sp_is(in st: St, s: Sp, in b: Str) -> bool {
+    text_eq(in st.arena[s.a..s.b], in b)
+}
+
+pub fn sp_same(in st: St, x: Sp, y: Sp) -> bool {
+    let a = st.arena[x.a..x.b];
+    let b = st.arena[y.a..y.b];
+    compare(in a, in b) == CMP_EQUAL
+}
+
+// The answers of `sp_cmp` (and `compare`): -1/0/1 as 0/1/2.
+pub const CMP_LESS: u8 = 0;
+pub const CMP_EQUAL: u8 = 1;
+pub const CMP_GREATER: u8 = 2;
+
+// -1/0/1 as 0/1/2: how the text of `x` orders against the text of `y`.
+pub fn sp_cmp(in st: St, x: Sp, y: Sp) -> u8 {
+    let a = st.arena[x.a..x.b];
+    let b = st.arena[y.a..y.b];
+    compare(in a, in b)
+}
+
+// Record the error `kind` at `line` (0: none) with the text `message` and
+// raise it.
+pub fn fail[T](inout st: St, kind: u8, line: u64, in message: Slice[u8]) -> T eff [Fail[u8]] {
+    let at = intern(inout st, in message);
+    st.err_kind = kind;
+    st.err_line = line;
+    st.err_message = at;
+    Fail::raise(FAILED)
+}
+
+pub fn fail_str[T](inout st: St, kind: u8, line: u64, in message: Str) -> T eff [Fail[u8]] {
+    fail(inout st, kind, line, in message.as_bytes())
+}
+
+pub fn syntax[T](inout st: St, in message: Str) -> T eff [Fail[u8]] {
+    fail_str(inout st, E_SYNTAX, 0, in message)
+}
+
+// A refusal of `item` with the detail text in `detail`.
+pub fn refusal(inout st: St, item: Sp, reason: u8, in detail: Slice[u8]) -> Refusal {
+    let d = intern(inout st, in detail);
+    Refusal { item: item, reason: reason, detail: d }
+}
+
+pub fn refusal_str(inout st: St, item: Sp, reason: u8, in detail: Str) -> Refusal {
+    refusal(inout st, item, reason, in detail.as_bytes())
+}
+
+// `kind name` as a new range: `fn name`, `struct name`, ...
+pub fn item_of(inout st: St, in kind: Str, name: Sp) -> Sp {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout t, in kind);
+    put(inout t, in " ");
+    put_sp(inout t, in st, name);
+    intern(inout st, in t.as_slice())
+}
+
+// Whether the rows `a` and `b` of the refusal order a before b (`Ord`: item,
+// then reason, then detail).
+pub fn refusal_cmp(in st: St, a: Refusal, b: Refusal) -> u8 {
+    let c = sp_cmp(in st, a.item, b.item);
+    if c != CMP_EQUAL {
+        return c;
+    }
+    if a.reason != b.reason {
+        return if a.reason < b.reason {
+            CMP_LESS
+        } else {
+            CMP_GREATER
+        };
+    }
+    sp_cmp(in st, a.detail, b.detail)
+}
+
+// The unlifted `Ord` of the refusals, stable.
+pub fn sort_refusals(inout st: St, inout rows: ChunkSeq[Refusal]) {
+    let n = rows.len();
+    let mut i: u64 = 1;
+    while i < n {
+        let key = rows.try_get(i).unwrap_or(blank_refusal());
+        let mut j = i;
+        while j > 0 {
+            let prev = rows.try_get((j -% 1)).unwrap_or(blank_refusal());
+            if refusal_cmp(in st, prev, key) == CMP_GREATER {
+                rows.try_set(j, prev);
+                j = (j -% 1);
+            } else {
+                break;
+            }
+        }
+        rows.try_set(j, key);
+        i = (i +% 1);
+    }
+}
+
+// Every refusal, including the partial ones (no `.vsys` entry, no wire layout,
+// no enum carrier), sorted for stable reports (`Migration::all_refusals`).
+pub fn all_refusals(inout st: St) -> ChunkSeq[Refusal] {
+    let mut all: ChunkSeq[Refusal] = ChunkSeq::new[Refusal]();
+    for i in 0..st.refusals.len() {
+        all.push(refusals_row(in st, i));
+    }
+    for i in 0..st.fns.len() {
+        let f = fns_row(in st, i);
+        if !f.sys_ok {
+            all.push(f.refusal);
+        }
+    }
+    for i in 0..st.structs.len() {
+        let s = structs_row(in st, i);
+        if !s.wire_ok {
+            all.push(s.refusal);
+        }
+    }
+    for i in 0..st.enums.len() {
+        let e = enums_row(in st, i);
+        if !e.carrier_ok {
+            all.push(e.refusal);
+        }
+    }
+    sort_refusals(inout st, inout all);
+    all
+}
+
+// The struct or enum named `name`: its row index, or the table length.
+pub fn find_struct(in st: St, name: Sp) -> u64 {
+    for i in 0..st.structs.len() {
+        let s = structs_row(in st, i);
+        if sp_same(in st, s.name, name) {
+            return i;
+        }
+    }
+    st.structs.len()
+}
+
+pub fn find_enum(in st: St, name: Sp) -> u64 {
+    for i in 0..st.enums.len() {
+        let e = enums_row(in st, i);
+        if sp_same(in st, e.name, name) {
+            return i;
+        }
+    }
+    st.enums.len()
+}
+
+// `CSlice[name]` style wrapping: `open name close`.
+pub fn wrap_text(inout st: St, in open: Str, inner: Sp, in close: Str) -> Sp {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout t, in open);
+    put_sp(inout t, in st, inner);
+    put(inout t, in close);
+    intern(inout st, in t.as_slice())
+}
+
+// `name[inner]`.
+pub fn bracket_text(inout st: St, in name: Str, inner: Sp) -> Sp {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout t, in name);
+    t.push(BYTE_LBRACKET);
+    put_sp(inout t, in st, inner);
+    t.push(BYTE_RBRACKET);
+    intern(inout st, in t.as_slice())
+}
+
+pub fn decimal_text(inout st: St, v: u64) -> Sp {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_u64(inout t, v);
+    intern(inout st, in t.as_slice())
+}
+
+pub fn signed_text(inout st: St, negative: bool, mag: u64) -> Sp {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_signed(inout t, negative, mag);
+    intern(inout st, in t.as_slice())
+}
+
+pub fn len_of(s: Sp) -> u64 {
+    sp_len(s)
+}
+
+// Rows for the fallbacks of `Option::unwrap_or`.
+pub fn blank_lparam() -> LParam {
+    LParam { name: sp(0, 0), mode: MODE_VALUE, has_footprint: false, fp0: 0, fpn: 0, ty: sp(0, 0) }
+}
+
+pub fn blank_lfn() -> LFn {
+    LFn {
+        name: sp(0, 0),
+        p0: 0,
+        pn: 0,
+        result: sp(0, 0),
+        sys_ok: false,
+        s0: 0,
+        sn: 0,
+        res: blank_sysval(),
+        refusal: blank_refusal(),
+        a0: 0,
+        an: 0,
+    }
+}
+
+pub fn blank_lstruct() -> LStruct {
+    LStruct { name: sp(0, 0), f0: 0, fc: 0, wire_ok: false, refusal: blank_refusal() }
+}
+
+pub fn blank_lvar() -> LVar {
+    LVar { name: sp(0, 0), negative: false, hi: 0, mag: 0 }
+}
+
+pub fn blank_lenum() -> LEnum {
+    LEnum {
+        name: sp(0, 0),
+        v0: 0,
+        vc: 0,
+        carrier_ok: false,
+        carrier: S_NONE,
+        refusal: blank_refusal(),
+    }
+}
+
+// Row readers over `in St`: reading a copy row through an `inout St` borrow
+// is refused by the native body hook, a read through `in St` is not.
+pub fn enums_row(in st: St, i: u64) -> LEnum {
+    st.enums.try_get(i).unwrap_or(blank_lenum())
+}
+
+pub fn fns_row(in st: St, i: u64) -> LFn {
+    st.fns.try_get(i).unwrap_or(blank_lfn())
+}
+
+pub fn rej_refs_row(in st: St, i: u64) -> Refusal {
+    st.rej_refs.try_get(i).unwrap_or(blank_refusal())
+}
+
+pub fn refusals_row(in st: St, i: u64) -> Refusal {
+    st.refusals.try_get(i).unwrap_or(blank_refusal())
+}
+
+pub fn structs_row(in st: St, i: u64) -> LStruct {
+    st.structs.try_get(i).unwrap_or(blank_lstruct())
+}
+
+pub fn sfields_row(in st: St, i: u64) -> LField {
+    st.sfields.try_get(i).unwrap_or(blank_field())
+}
+
+pub fn sysps_row(in st: St, i: u64) -> SysParam {
+    st.sysps.try_get(i).unwrap_or(blank_sysparam())
+}
+
+pub fn variants_row(in st: St, i: u64) -> LVar {
+    st.variants.try_get(i).unwrap_or(blank_lvar())
+}
+
+pub fn lparams_row(in st: St, i: u64) -> LParam {
+    st.lparams.try_get(i).unwrap_or(blank_lparam())
+}

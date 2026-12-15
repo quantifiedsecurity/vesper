@@ -1,0 +1,14 @@
+char f1(void);
+         void f2(bool b);
+         void f3(uint32_t *p);
+         void f4(void *p, size_t n);
+         void f5(struct s *p, size_t n);
+         void f6(int32_t a[2][3]);
+         uint32_t f7(uint32_t x) ;
+         struct bits { uint32_t a : 3; };
+         struct anon_member { struct { int32_t x; } ; };
+         struct holds_ptr { uint32_t *p; };
+         struct holds_words { uint32_t w[2]; };
+         struct outer { struct padded inner; };
+         struct padded { uint8_t a; uint64_t b; };
+         _Atomic(uint32_t) f8(void);

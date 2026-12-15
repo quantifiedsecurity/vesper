@@ -1,0 +1,1 @@
+uint8_t f(void), g(uint8_t x, ...);

@@ -1,0 +1,1 @@
+typedef struct { uint8_t a, b; uint16_t c, d; } P; void visit(const P *p);

@@ -19,12 +19,11 @@
 //! left too.
 //!
 //! The tools that are Vesper packages (`attest`, `audit`, `cas`, `fuzz`, `grammar`,
-//! `highlight`, `json`, `publish`, `refute`, `replay`, `resolve`, `sbom`, `semver`, `simd`, `tee`,
+//! `highlight`, `json`, `migrate`, `publish`, `refute`, `replay`, `resolve`, `sbom`, `semver`, `simd`, `tee`,
 //! `top` and `traceparent`, #6647) have no Rust binary any more: `tests/vesper_tools.rs` checks each package against the
 //! recorded answers of its Rust twin (`goldens/`).
 pub mod bench;
 pub mod compiler;
-pub mod migrate;
 pub mod native_kernel;
 
 use std::process;
@@ -67,7 +66,6 @@ mod compiler_free {
     const SOURCES: &[(&str, &str, bool)] = &[
         ("bench.rs", include_str!("bench.rs"), false),
         ("compiler.rs", include_str!("compiler.rs"), false),
-        ("migrate.rs", include_str!("migrate.rs"), false),
         ("native_kernel.rs", include_str!("native_kernel.rs"), false),
     ];
 

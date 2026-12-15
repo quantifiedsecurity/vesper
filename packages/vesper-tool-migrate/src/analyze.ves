@@ -1,0 +1,369 @@
+// `analyze_header` of crates/vesper-migrate/src/c/readers.rs: preprocess a C
+// header, then read and lift its declarations.
+use @vesper/migrate::{
+    Declarations, DeclarationNode, migrate_check_nesting, migrate_declarations,
+    migrate_exceeds_budget, migrate_filter_directives, migrate_redefines, migrate_strip_comments
+};
+use self::decl::{
+    ALIAS, CONSTANT, DOC, ENUMERATION, FORWARD, FUNCTION, GLOBAL, IMPL, IMPORT, INLINE_MODULE,
+    MODULE, RECORD, SCOPE_END, STATIC, TRAIT, UNION, define_alias, name_of, node_at, set_has, ty_of,
+    unique
+};
+use self::model::{fns_row};
+use self::model::{
+    E_IO, LFn, E_LIMIT, E_PREPROCESSOR, E_SYNTAX, FAILED, Limits, E_DUPLICATE, R_UNION,
+    R_UNSUPPORTED_ITEM, St, fail, fail_str, intern, intern_str, item_of, new_st, refusal_str, syntax
+};
+use self::reader::{enumeration, prototype, record, resolve};
+use self::synth::{check_pointer_pointees, check_wire_layouts};
+use self::text::{BYTE_LF, Sp, put, put_u64, sp, sp_len, zeroed};
+
+const SINGLE_MODULE_NOTE: Str = "out-of-line module not followed from a single source; analyse the crate directory";
+const STATUS_SHIFT: u64 = 32;
+const PAYLOAD_MASK: u64 = 4294967295;
+const DECL_ERROR_LIMIT: u64 = 2;
+const DECL_ERROR_UNSUPPORTED: u64 = 3;
+
+const STRIP_OK: u64 = 0;
+const STRIP_UNTERMINATED_BLOCK: u64 = 1;
+const STRIP_UNTERMINATED_LIT: u64 = 2;
+
+const FILTER_OK: u64 = 0;
+const FILTER_LINE_CONTINUATION: u64 = 1;
+const FILTER_BAD_INCLUDE: u64 = 2;
+const FILTER_BAD_DEFINE: u64 = 3;
+const FILTER_UNMATCHED_ENDIF: u64 = 4;
+const FILTER_UNSUPPORTED_DIRECTIVE: u64 = 5;
+const FILTER_UNTERMINATED_COND: u64 = 6;
+
+// Types of <stdint.h>, <stddef.h> and <stdbool.h> that are built in.
+const PRELUDE_COUNT: u64 = 13;
+
+const PRELUDE_UINT8: u64 = 0;
+const PRELUDE_INT8: u64 = 1;
+const PRELUDE_UINT16: u64 = 2;
+const PRELUDE_INT16: u64 = 3;
+const PRELUDE_UINT32: u64 = 4;
+const PRELUDE_INT32: u64 = 5;
+const PRELUDE_UINT64: u64 = 6;
+const PRELUDE_INT64: u64 = 7;
+const PRELUDE_SIZE: u64 = 8;
+const PRELUDE_UINTPTR: u64 = 9;
+const PRELUDE_INTPTR: u64 = 10;
+const PRELUDE_PTRDIFF: u64 = 11;
+
+fn prelude_name(i: u64) -> Str {
+    if i == PRELUDE_UINT8 {
+        "uint8_t"
+    } else if i == PRELUDE_INT8 {
+        "int8_t"
+    } else if i == PRELUDE_UINT16 {
+        "uint16_t"
+    } else if i == PRELUDE_INT16 {
+        "int16_t"
+    } else if i == PRELUDE_UINT32 {
+        "uint32_t"
+    } else if i == PRELUDE_INT32 {
+        "int32_t"
+    } else if i == PRELUDE_UINT64 {
+        "uint64_t"
+    } else if i == PRELUDE_INT64 {
+        "int64_t"
+    } else if i == PRELUDE_SIZE {
+        "size_t"
+    } else if i == PRELUDE_UINTPTR {
+        "uintptr_t"
+    } else if i == PRELUDE_INTPTR {
+        "intptr_t"
+    } else if i == PRELUDE_PTRDIFF {
+        "ptrdiff_t"
+    } else {
+        "bool"
+    }
+}
+
+// The 1-based line of byte offset `pos` in the text.
+fn line_of(in st: St, pos: u64) -> u64 {
+    let end = if pos < st.text_len { pos } else { st.text_len };
+    let mut line: u64 = 1;
+    for i in 0..end {
+        if st.arena.try_get(i).unwrap_or(0) == BYTE_LF {
+            line = (line +% 1);
+        }
+    }
+    line
+}
+
+// `check_nesting`.
+pub fn check_nesting(inout st: St, in source: Slice[u8], limit: u64) eff [Fail[u8]] {
+    let packed = migrate_check_nesting(in source, limit);
+    if packed == 0 {
+        return;
+    }
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout o, in "nesting depth exceeds ");
+    put_u64(inout o, limit);
+    fail(inout st, E_LIMIT, packed & PAYLOAD_MASK, in o.as_slice())
+}
+
+// `strip_comments`: the text without comments, newlines kept.
+fn strip_comments(inout st: St, in source: Slice[u8]) -> ChunkSeq[u8] eff [Fail[u8]] {
+    let mut outb = zeroed(source.len());
+    let packed = migrate_strip_comments(in source, inout outb.as_slice_mut());
+    let status = packed >> STATUS_SHIFT;
+    let payload = packed & PAYLOAD_MASK;
+    if status == STRIP_OK {
+        return truncated(in outb, payload);
+    }
+    if status == STRIP_UNTERMINATED_BLOCK {
+        return fail_str(inout st, E_SYNTAX, payload, in "unterminated block comment");
+    }
+    if status == STRIP_UNTERMINATED_LIT {
+        return fail_str(inout st, E_SYNTAX, payload, in "unterminated literal");
+    }
+    fail_str(inout st, E_SYNTAX, 0, in "unexpected comment stripper status")
+}
+
+fn truncated(in buf: ChunkSeq[u8], n: u64) -> ChunkSeq[u8] {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    o.extend(in buf.as_slice()[0..n]);
+    o
+}
+
+// `filter_directives`: blank every accepted directive and reject the rest.
+fn filter_directives(inout st: St, in source: Slice[u8]) -> ChunkSeq[u8] eff [Fail[u8]] {
+    let mut outb = zeroed(source.len());
+    let packed = migrate_filter_directives(in source, inout outb.as_slice_mut());
+    let status = packed >> STATUS_SHIFT;
+    let payload = packed & PAYLOAD_MASK;
+    if status == FILTER_OK {
+        return truncated(in outb, payload);
+    }
+    if status == FILTER_LINE_CONTINUATION {
+        return fail_str(
+            inout st,
+            E_PREPROCESSOR,
+            payload,
+            in "line continuations are outside the supported subset"
+        );
+    }
+    if status == FILTER_BAD_INCLUDE {
+        return fail_str(
+            inout st,
+            E_PREPROCESSOR,
+            payload,
+            in "only <stdint.h>, <stddef.h> and <stdbool.h> may be included; inline other headers"
+        );
+    }
+    if status == FILTER_BAD_DEFINE {
+        return fail_str(
+            inout st,
+            E_PREPROCESSOR,
+            payload,
+            in "macros are outside the supported subset (only include guards)"
+        );
+    }
+    if status == FILTER_UNMATCHED_ENDIF {
+        return fail_str(
+            inout st,
+            E_PREPROCESSOR,
+            payload,
+            in "#endif without a matching conditional"
+        );
+    }
+    if status == FILTER_UNSUPPORTED_DIRECTIVE {
+        return fail_str(
+            inout st,
+            E_PREPROCESSOR,
+            payload,
+            in "preprocessor directive outside the supported subset"
+        );
+    }
+    if status == FILTER_UNTERMINATED_COND {
+        return fail_str(inout st, E_PREPROCESSOR, 0, in "unterminated conditional");
+    }
+    fail_str(inout st, E_PREPROCESSOR, 0, in "unexpected directive filter status")
+}
+
+// `Reader::parse` for a C header.
+fn parse_header(inout st: St, limits: Limits) eff [Fail[u8]] {
+    let tree = migrate_declarations(
+        in st.arena[0..st.text_len],
+        false,
+        limits.items,
+        limits.parameters
+    );
+    if tree.error != 0 {
+        let line = line_of(in st, tree.pos);
+        if tree.error == DECL_ERROR_LIMIT {
+            return fail_str(inout st, E_LIMIT, line, in "declaration budget exceeded");
+        }
+        if tree.error == DECL_ERROR_UNSUPPORTED {
+            return fail_str(
+                inout st,
+                E_SYNTAX,
+                line,
+                in "unsupported declaration in Vesper reader"
+            );
+        }
+        return fail_str(inout st, E_SYNTAX, line, in "invalid declaration in Vesper reader");
+    }
+    let mut symbols: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let mut types: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let total = tree.nodes.len();
+    let mut at: u64 = 0;
+    while at < total {
+        let d = node_at(in tree, at);
+        at = (at +% 1);
+        if d.kind == DOC {
+            continue;
+        }
+        let first = at;
+        let mut children: ChunkSeq[DeclarationNode] = ChunkSeq::new[DeclarationNode]();
+        let mut k: u64 = 0;
+        while k < d.children && at < total {
+            children.push(node_at(in tree, at));
+            at = (at +% 1);
+            k = (k +% 1);
+        }
+        if children.len() != d.children {
+            return syntax(inout st, in "incomplete declaration");
+        }
+        let key = name_of(inout st, d);
+        if d.kind == SCOPE_END {
+            continue;
+        }
+        if d.conditional {
+            let mut prefix: Str = "item";
+            if d.kind == FUNCTION {
+                prefix = "fn";
+            } else if d.kind == MODULE || d.kind == INLINE_MODULE {
+                prefix = "mod";
+            } else if d.kind == RECORD {
+                prefix = "struct";
+            } else if d.kind == ENUMERATION {
+                prefix = "enum";
+            }
+            let item = item_of(inout st, in prefix, key);
+            let r = refusal_str(
+                inout st,
+                item,
+                R_UNSUPPORTED_ITEM,
+                in "conditional compilation requires a specific build"
+            );
+            st.refusals.push(r);
+            continue;
+        }
+        if d.kind == FORWARD || d.kind == IMPL || d.kind == INLINE_MODULE || d.kind == IMPORT {
+            continue;
+        }
+        if d.kind == CONSTANT {
+            let item = item_of(inout st, in "const", key);
+            let r = refusal_str(
+                inout st,
+                item,
+                R_UNSUPPORTED_ITEM,
+                in "constants are not part of a migrated signature"
+            );
+            st.refusals.push(r);
+        } else if d.kind == TRAIT || d.kind == STATIC {
+            let is_trait = d.kind == TRAIT;
+            let what: Str = if is_trait { "trait" } else { "static" };
+            let why: Str = if is_trait {
+                "traits are lifted by the Pact bridge, not by vesper migrate"
+            } else {
+                "global state is not lifted"
+            };
+            let item = item_of(inout st, in what, key);
+            let r = refusal_str(inout st, item, R_UNSUPPORTED_ITEM, in why);
+            st.refusals.push(r);
+        } else if d.kind == ALIAS {
+            let t = resolve(inout st, d);
+            define_alias(inout st, key, t);
+            let tname = ty_of(inout st, d);
+            if !d.pointer && (d.shared || set_has(in st, in st.const_aliases, tname)) {
+                st.const_aliases.push(key);
+            }
+        } else if d.kind == RECORD || d.kind == ENUMERATION {
+            unique(inout st, inout types, key, in "duplicate declaration");
+            if d.kind == RECORD {
+                record(inout st, key, d, in children);
+            } else {
+                enumeration(inout st, key, d, in tree, in children, first);
+            }
+        } else if d.kind == FUNCTION {
+            unique(inout st, inout symbols, key, in "duplicate declaration");
+            let l = prototype(inout st, key, d, in children);
+            if !l.ok {
+                st.refusals.push(l.refusal);
+            }
+        } else if d.kind == GLOBAL {
+            let item = item_of(inout st, in "global", key);
+            let r = refusal_str(
+                inout st,
+                item,
+                R_UNSUPPORTED_ITEM,
+                in "global variables are not part of a Bridge sys-spec"
+            );
+            st.refusals.push(r);
+        } else if d.kind == UNION {
+            let item = item_of(inout st, in "union", key);
+            let r = refusal_str(
+                inout st,
+                item,
+                R_UNION,
+                in "unions overlay fields and have no FieldTree or wire layout"
+            );
+            st.refusals.push(r);
+        } else if d.kind == MODULE {
+            let item = item_of(inout st, in "mod", key);
+            let r = refusal_str(inout st, item, R_UNSUPPORTED_ITEM, in SINGLE_MODULE_NOTE);
+            st.refusals.push(r);
+        } else {
+            return syntax(inout st, in "unknown declaration kind");
+        }
+    }
+    check_wire_layouts(inout st);
+    check_pointer_pointees(inout st);
+    // C: functions whose `.vsys` signature was refused move to the refusals.
+    let mut keep: ChunkSeq[LFn] = ChunkSeq::new[LFn]();
+    for i in 0..st.fns.len() {
+        let f = fns_row(in st, i);
+        if f.sys_ok {
+            keep.push(f);
+        } else {
+            st.refusals.push(f.refusal);
+        }
+    }
+    st.fns = keep;
+}
+
+// `analyze_header`: preprocess and lift the C header `source`; `header` is the
+// header's file name.
+pub fn analyze_header(
+    inout st: St,
+    in header: Slice[u8],
+    in source: Slice[u8],
+    limits: Limits
+) eff [Fail[u8]] {
+    st = new_st(in source, false);
+    if migrate_exceeds_budget(source.len(), limits.source_bytes) {
+        return fail_str(inout st, E_LIMIT, 0, in "header byte budget exceeded");
+    }
+    check_nesting(inout st, in source, limits.nesting);
+    let stripped = strip_comments(inout st, in source);
+    let filtered = filter_directives(inout st, in stripped.as_slice());
+    for i in 0..PRELUDE_COUNT {
+        let name = prelude_name(i);
+        if migrate_redefines(in filtered.as_slice(), in name.as_bytes()) {
+            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout o, in "header redefines built-in type `");
+            put(inout o, in name);
+            put(inout o, in "`");
+            return fail(inout st, E_DUPLICATE, 0, in o.as_slice());
+        }
+    }
+    st = new_st(in filtered.as_slice(), false);
+    st.origin_name = intern(inout st, in header);
+    parse_header(inout st, limits);
+}

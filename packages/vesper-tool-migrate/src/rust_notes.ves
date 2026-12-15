@@ -1,0 +1,296 @@
+// What the Rust reader reads out of a function: the `/// vesper-migrate:`
+// annotations of its raw pointer parameters (`parse_annotations` in
+// crates/vesper-migrate/src/lib.rs) and the fields a borrowed parameter
+// projects in the body (`Reader::accesses` and `LegacyRustParamSummary::lift`).
+use @vesper/migrate::{
+    DeclarationNode, migrate_field_accesses, migrate_lift_mode, migrate_parse_annotation_line,
+    migrate_sorted_paths_antichain
+};
+use self::decl::{PROJECTION, node_at, span};
+use self::model::{
+    ACCESS_IN, ACCESS_INOUT, ACCESS_OUT, MODE_IN, MODE_INOUT, MODE_SINK, R_BAD_ANNOTATION, Refusal,
+    St, blank_refusal, intern, put_sp, refusal, sp_cmp, sp_same, syntax, CMP_LESS
+};
+use self::text::{BYTE_DOT, Sp, put, sp, trim_range};
+
+// `migrate_parse_annotation_line` answers.
+const ANNOT_SKIP: u64 = 0;
+const ANNOT_VALID: u64 = 2;
+// The kernel's access codes (`READ`, `WRITE`, `READ_WRITE`).
+const ANNOT_READ: u64 = 1;
+const ANNOT_WRITE: u64 = 2;
+const ANNOT_READ_WRITE: u64 = 3;
+// start, length, mode, optional, len start, len length.
+const ANNOT_FIELDS: u64 = 6;
+const SPAN_PARAM_START: u64 = 0;
+const SPAN_PARAM_LENGTH: u64 = 1;
+const SPAN_MODE: u64 = 2;
+const SPAN_OPTIONAL: u64 = 3;
+const SPAN_LEN_START: u64 = 4;
+const SPAN_LEN_LENGTH: u64 = 5;
+
+// `migrate_lift_mode` answers.
+const LIFT_SINK: u8 = 0;
+const LIFT_INOUT: u8 = 1;
+const LIFT_IN: u8 = 2;
+const LIFT_INOUT_FOOTPRINT: u8 = 3;
+
+const BAD_ANNOTATION_PREFIX: Str = "expected `vesper-migrate: <param> in|out|inout [len <param>] [nullable]`, got `";
+
+// One annotation, `PtrAnnotation`; `live` is false once a parameter used it.
+pub copy struct Note {
+    pub name: Sp,
+    pub access: u8,
+    pub has_len: bool,
+    pub len: Sp,
+    pub nullable: bool,
+    pub live: bool,
+}
+
+pub copy struct Parsed {
+    pub ok: bool,
+    pub refusal: Refusal,
+}
+
+fn bad_note(inout st: St, item: Sp, line: Sp) -> Parsed {
+    let r = trim_range(in st.arena[line.a..line.b], 0, (line.b -% line.a));
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout o, in BAD_ANNOTATION_PREFIX);
+    put_sp(inout o, in st, sp((line.a +% r.a), (line.a +% r.b)));
+    put(inout o, in "`");
+    let why = refusal(inout st, item, R_BAD_ANNOTATION, in o.as_slice());
+    Parsed { ok: false, refusal: why }
+}
+
+// The annotations of `docs[from..from + count]`, appended to `notes` in line
+// order; `ok` is false with the refusal of `item` when a line is malformed or
+// repeats a parameter.
+pub fn parse_annotations(
+    inout st: St,
+    in docs: ChunkSeq[Sp],
+    from: u64,
+    count: u64,
+    item: Sp,
+    inout notes: ChunkSeq[Note]
+) -> Parsed {
+    let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    spans.resize(ANNOT_FIELDS, 0);
+    for k in 0..count {
+        let line = docs.try_get((from +% k)).unwrap_or(sp(0, 0));
+        let status = migrate_parse_annotation_line(
+            in st.arena[line.a..line.b],
+            inout spans.as_slice_mut()
+        );
+        if status == ANNOT_SKIP {
+            continue;
+        }
+        if status != ANNOT_VALID {
+            return bad_note(inout st, item, line);
+        }
+        let start = spans.try_get(SPAN_PARAM_START).unwrap_or(0);
+        let length = spans.try_get(SPAN_PARAM_LENGTH).unwrap_or(0);
+        let mode = spans.try_get(SPAN_MODE).unwrap_or(0);
+        let optional = spans.try_get(SPAN_OPTIONAL).unwrap_or(0);
+        let len_start = spans.try_get(SPAN_LEN_START).unwrap_or(0);
+        let len_length = spans.try_get(SPAN_LEN_LENGTH).unwrap_or(0);
+        let mut access = ACCESS_IN;
+        if mode == ANNOT_READ {
+            access = ACCESS_IN;
+        } else if mode == ANNOT_WRITE {
+            access = ACCESS_OUT;
+        } else if mode == ANNOT_READ_WRITE {
+            access = ACCESS_INOUT;
+        } else {
+            return bad_note(inout st, item, line);
+        }
+        let param = sp((line.a +% start), (line.a +% (start +% length)));
+        let mut len = sp(0, 0);
+        let has_len = len_length > 0;
+        if has_len {
+            let b = (line.a +% len_start);
+            len = sp(b, (b +% len_length));
+        }
+        for j in 0..notes.len() {
+            if sp_same(in st, notes.try_get(j).unwrap_or(blank_note()).name, param) {
+                return bad_note(inout st, item, line);
+            }
+        }
+        notes.push(Note {
+            name: param,
+            access: access,
+            has_len: has_len,
+            len: len,
+            nullable: optional != 0,
+            live: true,
+        });
+    }
+    Parsed { ok: true, refusal: blank_refusal() }
+}
+
+// The row of the live annotation named `id`, else `notes.len()`.
+pub fn note_row(in st: St, in notes: ChunkSeq[Note], id: Sp) -> u64 {
+    for i in 0..notes.len() {
+        let n = notes.try_get(i).unwrap_or(blank_note());
+        if n.live && sp_same(in st, n.name, id) {
+            return i;
+        }
+    }
+    notes.len()
+}
+
+// The live annotation whose name orders first (`BTreeMap::keys().next()`),
+// else `notes.len()`.
+pub fn first_live_note(in st: St, in notes: ChunkSeq[Note]) -> u64 {
+    let mut best = notes.len();
+    for i in 0..notes.len() {
+        let n = notes.try_get(i).unwrap_or(blank_note());
+        if !n.live {
+            continue;
+        }
+        if best == notes.len()
+            || sp_cmp(in st, n.name, notes.try_get(best).unwrap_or(blank_note()).name) == CMP_LESS
+        {
+            best = i;
+        }
+    }
+    best
+}
+
+pub fn access_writes(access: u8) -> bool {
+    access == ACCESS_OUT || access == ACCESS_INOUT
+}
+
+pub fn access_keyword(access: u8) -> Str {
+    if access == ACCESS_IN {
+        "in"
+    } else if access == ACCESS_OUT {
+        "out"
+    } else {
+        "inout"
+    }
+}
+
+// What the body shows about a borrowed parameter (`Reader::accesses`).
+pub copy struct Footprint {
+    pub mode: u8,
+    pub has_fp: bool,
+    pub fp0: u64,
+    pub fpn: u64,
+}
+
+// The antichain of `paths` in sorted order (`sorted_paths`), appended to
+// `st.fps`; the row where they start.
+fn push_sorted_paths(inout st: St, in paths: ChunkSeq[Sp]) -> u64 {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..paths.len() {
+        let p = paths.try_get(i).unwrap_or(sp(0, 0));
+        starts.push(buf.len());
+        lens.push((p.b -% p.a));
+        buf.extend(in st.arena[p.a..p.b]);
+    }
+    let mut picked: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    picked.resize(paths.len(), 0);
+    let kept = migrate_sorted_paths_antichain(
+        in buf.as_slice(),
+        in starts.as_slice(),
+        in lens.as_slice(),
+        inout picked.as_slice_mut()
+    );
+    let first = st.fps.len();
+    for i in 0..kept {
+        st.fps.push(paths.try_get(picked.try_get(i).unwrap_or(0)).unwrap_or(sp(0, 0)));
+    }
+    first
+}
+
+// The mode of the borrowed parameter `id` of the function `d` and, when the
+// body projects fields of it, their footprint. `shared` says the borrow is
+// `&` rather than `&mut`.
+pub fn accesses(
+    inout st: St,
+    d: DeclarationNode,
+    id: Sp,
+    shared: bool
+) -> Footprint eff [Fail[u8]] {
+    let body = span(inout st, d.body, d.end_body);
+    let body_len = (body.b -% body.a);
+    let scan = migrate_field_accesses(in st.arena[body.a..body.b], in st.arena[id.a..id.b]);
+    let mut whole = scan.error != 0;
+    let mut reads: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let mut muts: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let total = scan.nodes.len();
+    let mut i: u64 = 0;
+    while i < total {
+        let field = node_at(in scan, i);
+        i = (i +% 1);
+        if field.shape != PROJECTION {
+            whole = true;
+            break;
+        }
+        if field.end_name > body_len || field.name > field.end_name {
+            return syntax(inout st, in "invalid declaration span");
+        }
+        let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        path.extend(in st.arena[(body.a +% field.name)..(body.a +% field.end_name)]);
+        for _c in 0..field.children {
+            if i >= total {
+                return syntax(inout st, in "incomplete projection");
+            }
+            let part = node_at(in scan, i);
+            i = (i +% 1);
+            if part.end_name > body_len || part.name > part.end_name {
+                return syntax(inout st, in "invalid declaration span");
+            }
+            path.push(BYTE_DOT);
+            path.extend(in st.arena[(body.a +% part.name)..(body.a +% part.end_name)]);
+        }
+        let at = intern(inout st, in path.as_slice());
+        if shared || field.shared {
+            reads.push(at);
+        } else {
+            muts.push(at);
+        }
+    }
+    let code = migrate_lift_mode(false, !shared, whole, reads.len() > 0, muts.len() > 0);
+    if code == LIFT_SINK {
+        return Footprint { mode: MODE_SINK, has_fp: false, fp0: 0, fpn: 0 };
+    }
+    if code == LIFT_INOUT {
+        return Footprint { mode: MODE_INOUT, has_fp: false, fp0: 0, fpn: 0 };
+    }
+    if code == LIFT_IN {
+        return Footprint { mode: MODE_IN, has_fp: false, fp0: 0, fpn: 0 };
+    }
+    if code == LIFT_INOUT_FOOTPRINT {
+        // The mutated paths, then the read ones.
+        let mut all: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+        for k in 0..muts.len() {
+            all.push(muts.try_get(k).unwrap_or(sp(0, 0)));
+        }
+        for k in 0..reads.len() {
+            all.push(reads.try_get(k).unwrap_or(sp(0, 0)));
+        }
+        let first = push_sorted_paths(inout st, in all);
+        return Footprint {
+            mode: MODE_INOUT,
+            has_fp: true,
+            fp0: first,
+            fpn: (st.fps.len() -% first),
+        };
+    }
+    let first = push_sorted_paths(inout st, in reads);
+    Footprint { mode: MODE_IN, has_fp: true, fp0: first, fpn: (st.fps.len() -% first) }
+}
+
+pub fn blank_note() -> Note {
+    Note {
+        name: sp(0, 0),
+        access: ACCESS_IN,
+        has_len: false,
+        len: sp(0, 0),
+        nullable: false,
+        live: false
+    }
+}

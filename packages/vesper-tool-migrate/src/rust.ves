@@ -1,0 +1,1142 @@
+// The Rust reader of `vesper migrate` (`Reader::parse` with `rust == true`,
+// `analyze_source` and `analyze_crate_dir` in crates/vesper-migrate/src/c/
+// readers.rs): it lifts the public declarations of a Rust crate.
+use @vesper/migrate::{
+    DeclarationNode, Declarations, migrate_check_nesting, migrate_declarations,
+    migrate_package_name, migrate_rust_path_type_tag
+};
+use @vesper-std/fs::{
+    IoError, Metadata, canonicalize_path, error_text, is_file_path, kind_file, metadata_path
+};
+use @vesper/tool-kit::{byte_at, read_limited, utf8_error};
+use self::decl::{
+    blank_node, ALIAS, BORROWING, COMPOUND, CONSTANT, DECL_LIMIT, DECL_UNSUPPORTED, DOC,
+    ENUMERATION, FORWARD, FUNCTION, GENERIC, GLOBAL, IMPL, IMPORT, INLINE_MODULE, LIFETIME,
+    LIFETIME_ARGUMENT, MODULE, REPR_MODIFIER, RECORD, RUST_ALIAS, SCOPE_END, STATIC, TAG_INTERIOR,
+    TAG_NAMED, TRAIT, UNION, UNSUPPORTED_SHAPE, VARIANT, aggregate_label, define_alias,
+    head_before_angle, index_of, integer_at, last_segment, local_type, name_of, node_at,
+    render_type, rejected_row, rust_type_known, set_has, span, ty_of, ty_text, unalias, unique,
+    unknown_type_text
+};
+use self::lift::{wire_class, wire_ok};
+use self::model::{
+    CT_VOID, blank_cty, enums_row, fns_row, refusals_row, rej_refs_row, structs_row, CT_ARRAY, E_IO,
+    E_LIMIT, E_SYNTAX, LEnum, LField, LFn, LStruct, LVar, Limits, R_BORROWING_TYPE, R_GENERIC,
+    R_IMPL_DEFINED_CARRIER, R_INTERIOR, R_UNSUPPORTED_ITEM, R_UNSUPPORTED_TYPE, R_WIRE_LAYOUT,
+    Refusal, S_NONE, S_USIZE, St, WK_BOOL, WK_BYTES, WK_INT, WK_STRUCT, blank_field, blank_refusal,
+    fail, fail_str, find_enum, find_struct, intern, intern_str, item_of, put_sp, refusal,
+    refusal_str, scalar_bits, scalar_of, scalar_signed, sort_refusals, sp_cmp, sp_is, syntax,
+    CMP_GREATER
+};
+use self::reader::resolve;
+use self::rust_fn::{rust_function};
+use self::synth::{check_pointer_pointees, check_wire_layouts};
+use self::text::{BYTE_BACKSLASH, BYTE_LF, BYTE_SLASH, Sp, find_seq, put, put_u64, sp, sp_len};
+
+const NESTING_DEFAULT: u64 = 128;
+const SINGLE_MODULE_NOTE: Str = "out-of-line module not followed from a single source; analyse the crate directory";
+const DUPLICATE: Str = "duplicate declaration";
+const DECLARATION_LIMIT_MESSAGE: Str = "declaration budget exceeded";
+const DECLARATION_UNSUPPORTED_MESSAGE: Str = "unsupported declaration in Vesper reader";
+const DECLARATION_INVALID_MESSAGE: Str = "invalid declaration in Vesper reader";
+const CRATE_BUDGET_MESSAGE: Str = "Rust crate budget exceeded";
+const MANIFEST_FILE: Str = "Cargo.toml";
+const SOURCE_DIR: Str = "src";
+const LIB_FILE: Str = "lib.rs";
+const MOD_FILE: Str = "mod.rs";
+const RS_SUFFIX: Str = ".rs";
+const STRUCT_ITEM: Str = "struct";
+const ENUM_ITEM: Str = "enum";
+const LOW_LINE_MASK: u64 = 4294967295;
+
+// A function waiting for the second pass, when every type is known.
+copy struct PendFn {
+    symbol: Sp,
+    node: DeclarationNode,
+    first: u64,
+    count: u64,
+    d0: u64,
+    dn: u64,
+}
+
+// A struct waiting for the second pass.
+copy struct PendRec {
+    key: Sp,
+    node: DeclarationNode,
+    first: u64,
+    count: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Refused types.
+
+// `rejected.insert(name, why)`.
+fn rej_insert(inout st: St, name: Sp, why: Refusal) {
+    let at = index_of(in st, in st.rej_names, name);
+    if at < st.rej_names.len() {
+        st.rej_refs.try_set(at, why);
+    } else {
+        st.rej_names.push(name);
+        st.rej_refs.push(why);
+    }
+}
+
+// What `rejected_field` found: the refusal of the struct that holds the field.
+copy struct Rej {
+    found: bool,
+    reason: u8,
+    detail: Sp,
+}
+
+fn not_rejected() -> Rej {
+    Rej { found: false, reason: 0, detail: sp(0, 0) }
+}
+
+fn rejected_for(inout st: St, reason: u8, field: Sp, in tail: Slice[u8]) -> Rej {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout o, in "field `");
+    put_sp(inout o, in st, field);
+    put(inout o, in "`");
+    o.extend(in tail);
+    let at = intern(inout st, in o.as_slice());
+    Rej { found: true, reason: reason, detail: at }
+}
+
+// `` field `x`: <text> ``.
+fn rejected_colon(inout st: St, reason: u8, field: Sp, detail: Sp) -> Rej {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout o, in ": ");
+    put_sp(inout o, in st, detail);
+    rejected_for(inout st, reason, field, in o.as_slice())
+}
+
+// `Reader::rejected_field`: why the struct whose fields are the `count` nodes
+// of `tree` from `first` cannot be lifted, if a field says so.
+fn rejected_field(
+    inout st: St,
+    in tree: Declarations,
+    first: u64,
+    count: u64
+) -> Rej eff [Fail[u8]] {
+    for k in 0..count {
+        let f0 = node_at(in tree, (first +% k));
+        let field = name_of(inout st, f0);
+        let declared = ty_of(inout st, f0);
+        let t0 = local_type(in st, declared);
+        // The wire type environment holds the public crate items: a private
+        // alias must not make an otherwise opaque field public.
+        let alias_at = index_of(in st, in st.ra_names, t0);
+        if alias_at < st.ra_names.len()
+            && !st.ra_ambiguous.try_get(alias_at).unwrap_or(false)
+            && st.ra_nodes.try_get(alias_at).unwrap_or(blank_node()).private_symbol
+        {
+            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            unknown_type_text(in st, t0, inout o);
+            let at = intern(inout st, in o.as_slice());
+            return rejected_colon(inout st, R_UNSUPPORTED_TYPE, field, at);
+        }
+        let u = unalias(inout st, f0, t0);
+        if !u.ok {
+            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout o, in ": ambiguous type `");
+            put_sp(inout o, in st, t0);
+            put(inout o, in "`");
+            return rejected_for(inout st, R_UNSUPPORTED_TYPE, field, in o.as_slice());
+        }
+        let f = u.node;
+        let t = u.t;
+        let base = head_before_angle(in st, t);
+        let last = last_segment(in st, base);
+        let tag = migrate_rust_path_type_tag(in st.arena[last.a..last.b]);
+        if f.pointer || f.shape == BORROWING || f.shape == LIFETIME_ARGUMENT {
+            return rejected_for(
+                inout st,
+                R_BORROWING_TYPE,
+                field,
+                in " stores a borrow or raw pointer".as_bytes()
+            );
+        }
+        if tag == TAG_INTERIOR {
+            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout o, in ": `");
+            put_sp(inout o, in st, last);
+            put(inout o, in "` permits mutation through a shared reference");
+            return rejected_for(inout st, R_INTERIOR, field, in o.as_slice());
+        }
+        if f.shape != COMPOUND && tag == TAG_NAMED && !rust_type_known(in st, t) {
+            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            unknown_type_text(in st, t, inout o);
+            let at = intern(inout st, in o.as_slice());
+            return rejected_colon(inout st, R_UNSUPPORTED_TYPE, field, at);
+        }
+        let rej = rejected_row(in st, last);
+        if rej < st.rej_names.len() {
+            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout o, in " uses refused type `");
+            put_sp(inout o, in st, last);
+            put(inout o, in "`");
+            return rejected_for(inout st, rej_refs_row(in st, rej).reason, field, in o.as_slice());
+        }
+        if f.shape == COMPOUND && st.rej_names.len() > 0 {
+            let r = render_type(inout st, t);
+            if !r.ok {
+                return rejected_colon(inout st, r.reason, field, r.detail);
+            }
+        }
+    }
+    not_rejected()
+}
+
+// ---------------------------------------------------------------------------
+// Structs and enums.
+
+fn push_refusal(inout st: St, in kind: Str, name: Sp, reason: u8, in detail: Str) {
+    let item = item_of(inout st, in kind, name);
+    let r = refusal_str(inout st, item, reason, in detail);
+    st.refusals.push(r);
+}
+
+// `Reader::record` for Rust: the struct `key` with the `count` fields of
+// `tree` from `first`; a struct that cannot be lifted is refused instead.
+fn rust_record(
+    inout st: St,
+    key: Sp,
+    d: DeclarationNode,
+    in tree: Declarations,
+    first: u64,
+    count: u64
+) eff [Fail[u8]] {
+    let item = item_of(inout st, in STRUCT_ITEM, key);
+    let mut reject = false;
+    let mut reason: u8 = 0;
+    let mut detail = sp(0, 0);
+    if d.shape == LIFETIME {
+        reject = true;
+        reason = R_BORROWING_TYPE;
+        detail = intern_str(inout st, in "struct has lifetime parameters, so it stores borrows");
+    } else if d.shape == GENERIC {
+        reject = true;
+        reason = R_GENERIC;
+        detail = intern_str(inout st, in "type and const generics are not lifted");
+    } else if d.shape == UNSUPPORTED_SHAPE {
+        reject = true;
+        reason = R_UNSUPPORTED_ITEM;
+        detail = intern_str(inout st, in "tuple structs are unsupported");
+    } else {
+        let r = rejected_field(inout st, in tree, first, count);
+        if r.found {
+            reject = true;
+            reason = r.reason;
+            detail = r.detail;
+        }
+    }
+    if reject {
+        rej_insert(inout st, key, Refusal { item: item, reason: reason, detail: detail });
+        return;
+    }
+    let mut names: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let mut rows: ChunkSeq[LField] = ChunkSeq::new[LField]();
+    let mut failed = false;
+    let mut failure = blank_refusal();
+    for k in 0..count {
+        let field = node_at(in tree, (first +% k));
+        let id = name_of(inout st, field);
+        unique(inout st, inout names, id, in DUPLICATE);
+        let t = resolve(inout st, field);
+        let declared = ty_of(inout st, field);
+        let u = unalias(inout st, field, declared);
+        if !u.ok {
+            return syntax(inout st, in "unresolved Rust field alias");
+        }
+        let label = aggregate_label(inout st, u.node, u.t);
+        if !label.ok {
+            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout o, in "field `");
+            put_sp(inout o, in st, id);
+            put(inout o, in "`: ");
+            put_sp(inout o, in st, label.detail);
+            let at = intern(inout st, in o.as_slice());
+            rej_insert(inout st, key, Refusal { item: item, reason: label.reason, detail: at });
+            return;
+        }
+        let mut row = blank_field();
+        row.name = id;
+        row.ty = if label.has {
+            label.text
+        } else {
+            ty_text(inout st, t)
+        };
+        let wc = wire_class(inout st, t);
+        if wire_ok(wc.class) {
+            let c = st.tys.try_get(t).unwrap_or(blank_cty(CT_VOID));
+            fill_wire(inout row, c.kind, c.scalar, c.name, c.len);
+        } else if !failed {
+            failed = true;
+            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout o, in "field `");
+            put_sp(inout o, in st, id);
+            put(inout o, in "`: ");
+            put_sp(inout o, in st, wc.detail);
+            let at = intern(inout st, in o.as_slice());
+            failure = Refusal { item: item, reason: wc.refusal_reason, detail: at };
+        }
+        rows.push(row);
+    }
+    if !d.c_abi || d.shape == REPR_MODIFIER {
+        failed = true;
+        let at = intern_str(inout st, in "no #[repr(C)]: Rust struct layout is unspecified");
+        failure = Refusal { item: item, reason: R_WIRE_LAYOUT, detail: at };
+    }
+    let f0 = st.sfields.len();
+    st.sfields.extend(in rows.as_slice());
+    st.structs.push(LStruct {
+        name: key,
+        f0: f0,
+        fc: rows.len(),
+        wire_ok: !failed,
+        refusal: if failed { failure } else { blank_refusal() },
+    });
+}
+
+// The wire type of a field whose type row is `kind`, `scalar`, `name`, `len`.
+fn fill_wire(inout row: LField, kind: u8, scalar: u8, name: Sp, len: u64) {
+    if scalar != S_NONE {
+        row.wk = WK_INT;
+        row.signed = scalar_signed(scalar);
+        row.bits = scalar_bits(scalar);
+    } else if kind == CT_ARRAY {
+        row.wk = WK_BYTES;
+        row.n = len;
+    } else if sp_len(name) > 0 {
+        row.wk = WK_STRUCT;
+        row.sname = name;
+    } else {
+        row.wk = WK_BOOL;
+    }
+}
+
+fn blank_disc() -> Disc {
+    Disc { negative: false, hi: 0, mag: 0 }
+}
+
+fn blank_pend_fn() -> PendFn {
+    PendFn { symbol: sp(0, 0), node: blank_node(), first: 0, count: 0, d0: 0, dn: 0 }
+}
+
+fn blank_pend_rec() -> PendRec {
+    PendRec { key: sp(0, 0), node: blank_node(), first: 0, count: 0 }
+}
+
+// The value of an enum variant: `negative`, and its magnitude as the 128-bit
+// words `hi` and `mag` (at most `i128::MAX`, as Rust's `i128`).
+copy struct Disc {
+    negative: bool,
+    hi: u64,
+    mag: u64,
+}
+
+const U64_LIMIT: u64 = 18446744073709551615;
+// The high word of `i128::MAX`.
+const I128_MAX_HIGH: u64 = 9223372036854775807;
+const U32_MAX: u64 = 4294967295;
+const U16_MAX: u64 = 65535;
+const U8_MAX: u64 = 255;
+const BITS_BYTE: u64 = 8;
+const BITS_SHORT: u64 = 16;
+const BITS_INT: u64 = 32;
+// `\\\\` and one more byte: the shortest verbatim or UNC path.
+const WINDOWS_PREFIX_BYTES: u64 = 3;
+const ENUM_OVERFLOW: Str = "enum overflow";
+// Two backslashes and one more byte: the shortest verbatim or UNC path.
+// Whether `v` is `i128::MAX`, which has no successor.
+fn disc_is_last(v: Disc) -> bool {
+    !v.negative && v.hi == I128_MAX_HIGH && v.mag == U64_LIMIT
+}
+
+// `value + 1`; `v` is not `i128::MAX`.
+fn disc_next(v: Disc) -> Disc {
+    if v.negative && (v.hi > 0 || v.mag > 0) {
+        let mut hi = v.hi;
+        let mut mag = v.mag;
+        if mag == 0 {
+            hi = (hi -% 1);
+            mag = U64_LIMIT;
+        } else {
+            mag = (mag -% 1);
+        }
+        return Disc { negative: hi > 0 || mag > 0, hi: hi, mag: mag };
+    }
+    if v.mag == U64_LIMIT {
+        return Disc { negative: false, hi: (v.hi +% 1), mag: 0 };
+    }
+    Disc { negative: false, hi: v.hi, mag: (v.mag +% 1) }
+}
+
+// Whether `v` lies in `[0, 2^bits)`.
+fn disc_fits(v: Disc, bits: u64) -> bool {
+    if v.negative && (v.hi > 0 || v.mag > 0) {
+        return false;
+    }
+    if v.hi > 0 {
+        return false;
+    }
+    v.mag <= bits_max(bits)
+}
+
+fn bits_max(bits: u64) -> u64 {
+    if bits == BITS_BYTE {
+        U8_MAX
+    } else if bits == BITS_SHORT {
+        U16_MAX
+    } else if bits == BITS_INT {
+        U32_MAX
+    } else {
+        U64_LIMIT
+    }
+}
+
+// `Reader::enumeration` for Rust.
+fn rust_enum(
+    inout st: St,
+    key: Sp,
+    d: DeclarationNode,
+    in tree: Declarations,
+    first: u64,
+    count: u64
+) eff [Fail[u8]] {
+    let item = item_of(inout st, in ENUM_ITEM, key);
+    for k in 0..count {
+        if node_at(in tree, (first +% k)).shape == UNSUPPORTED_SHAPE {
+            let at = intern_str(inout st, in "data-carrying enums are not lifted");
+            rej_insert(
+                inout st,
+                key,
+                Refusal { item: item, reason: R_UNSUPPORTED_ITEM, detail: at }
+            );
+            return;
+        }
+    }
+    let mut names: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let mut rows: ChunkSeq[LVar] = ChunkSeq::new[LVar]();
+    let mut values: ChunkSeq[Disc] = ChunkSeq::new[Disc]();
+    let mut next = Disc { negative: false, hi: 0, mag: 0 };
+    for k in 0..count {
+        let var = node_at(in tree, (first +% k));
+        if var.kind != VARIANT {
+            continue;
+        }
+        let id = name_of(inout st, var);
+        unique(inout st, inout names, id, in DUPLICATE);
+        let mut value = next;
+        if var.ty != var.end_ty {
+            let lit = ty_of(inout st, var);
+            let n = integer_at(inout st, lit);
+            value = Disc { negative: n.negative && (n.hi > 0 || n.lo > 0), hi: n.hi, mag: n.lo };
+        }
+        rows.push(LVar { name: id, negative: value.negative, hi: value.hi, mag: value.mag });
+        values.push(value);
+        if disc_is_last(value) {
+            return syntax(inout st, in ENUM_OVERFLOW);
+        }
+        next = disc_next(value);
+    }
+    let repr_text = ty_of(inout st, d);
+    let repr = scalar_of(in st.arena[repr_text.a..repr_text.b]);
+    let unsigned_carrier = repr != S_NONE && !scalar_signed(repr) && repr != S_USIZE;
+    let mut ok = false;
+    let mut carrier: u8 = S_NONE;
+    let mut why = blank_refusal();
+    if !unsigned_carrier {
+        let detail = if repr != S_NONE && scalar_signed(repr) {
+            "signed #[repr] carriers are not .vsys enum carriers (they must be unsigned)"
+        } else {
+            "a Rust enum without #[repr(u8|u16|u32|u64)] has no stable ABI carrier"
+        };
+        why = refusal_str(inout st, item, R_IMPL_DEFINED_CARRIER, in detail);
+    } else {
+        let bits = scalar_bits(repr);
+        let mut out_of_range = d.shape == REPR_MODIFIER;
+        for k in 0..values.len() {
+            if !disc_fits(values.try_get(k).unwrap_or(blank_disc()), bits) {
+                out_of_range = true;
+            }
+        }
+        if out_of_range {
+            why = refusal_str(
+                inout st,
+                item,
+                R_UNSUPPORTED_TYPE,
+                in "discriminant outside the carrier range"
+            );
+        } else {
+            ok = true;
+            carrier = repr;
+        }
+    }
+    let v0 = st.variants.len();
+    st.variants.extend(in rows.as_slice());
+    st.enums.push(LEnum {
+        name: key,
+        v0: v0,
+        vc: rows.len(),
+        carrier_ok: ok,
+        carrier: carrier,
+        refusal: why,
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The declaration walk.
+
+// 1-based line of byte `pos` in the source text.
+fn line_of(in st: St, pos: u64) -> u64 {
+    let limit = if pos < st.text_len { pos } else { st.text_len };
+    let mut line: u64 = 1;
+    for i in 0..limit {
+        if byte_at(in st.arena.as_slice(), i) == BYTE_LF {
+            line = (line +% 1);
+        }
+    }
+    line
+}
+
+// Rows of `names` ordered by their text, as indices.
+fn order_of(in st: St, in names: ChunkSeq[Sp]) -> ChunkSeq[u64] {
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..names.len() {
+        let key = names.try_get(i).unwrap_or(sp(0, 0));
+        order.push(i);
+        let mut j = i;
+        while j > 0 {
+            let prev = order.try_get((j -% 1)).unwrap_or(0);
+            if sp_cmp(in st, names.try_get(prev).unwrap_or(sp(0, 0)), key) == CMP_GREATER {
+                order.try_set(j, prev);
+                j = (j -% 1);
+            } else {
+                break;
+            }
+        }
+        order.try_set(j, i);
+    }
+    order
+}
+
+// Sort the lifted functions, structs and enums by name.
+fn sort_tables(inout st: St) {
+    let mut names: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    for i in 0..st.fns.len() {
+        names.push(fns_row(in st, i).name);
+    }
+    let order = order_of(in st, in names);
+    let mut fns: ChunkSeq[LFn] = ChunkSeq::new[LFn]();
+    for i in 0..order.len() {
+        fns.push(fns_row(in st, order.try_get(i).unwrap_or(0)));
+    }
+    st.fns = fns;
+    let mut snames: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    for i in 0..st.structs.len() {
+        snames.push(structs_row(in st, i).name);
+    }
+    let sorder = order_of(in st, in snames);
+    let mut structs: ChunkSeq[LStruct] = ChunkSeq::new[LStruct]();
+    for i in 0..sorder.len() {
+        structs.push(structs_row(in st, sorder.try_get(i).unwrap_or(0)));
+    }
+    st.structs = structs;
+    let mut enames: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    for i in 0..st.enums.len() {
+        enames.push(enums_row(in st, i).name);
+    }
+    let eorder = order_of(in st, in enames);
+    let mut enums: ChunkSeq[LEnum] = ChunkSeq::new[LEnum]();
+    for i in 0..eorder.len() {
+        enums.push(enums_row(in st, eorder.try_get(i).unwrap_or(0)));
+    }
+    st.enums = enums;
+    let mut rows: ChunkSeq[Refusal] = ChunkSeq::new[Refusal]();
+    for i in 0..st.refusals.len() {
+        rows.push(refusals_row(in st, i));
+    }
+    sort_refusals(inout st, inout rows);
+    st.refusals = rows;
+}
+
+// `Reader::parse` for Rust over the source text `arena[0..text_len]`.
+fn rust_read(inout st: St, limits: Limits) eff [Fail[u8]] {
+    st.type_depth = if limits.nesting < NESTING_DEFAULT {
+        limits.nesting
+    } else {
+        NESTING_DEFAULT
+    };
+    st.type_budget = limits.source_bytes;
+    let tree = migrate_declarations(
+        in st.arena[0..st.text_len],
+        true,
+        limits.items,
+        limits.parameters
+    );
+    if tree.error != 0 {
+        let line = line_of(in st, tree.pos);
+        if tree.error == DECL_LIMIT {
+            return fail_str(inout st, E_LIMIT, line, in DECLARATION_LIMIT_MESSAGE);
+        }
+        if tree.error == DECL_UNSUPPORTED {
+            return fail_str(inout st, E_SYNTAX, line, in DECLARATION_UNSUPPORTED_MESSAGE);
+        }
+        return fail_str(inout st, E_SYNTAX, line, in DECLARATION_INVALID_MESSAGE);
+    }
+    let total = tree.nodes.len();
+    let mut docs: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let mut pending_from: u64 = 0;
+    let mut symbols: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let mut types: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let mut scopes: ChunkSeq[DeclarationNode] = ChunkSeq::new[DeclarationNode]();
+    let mut fns: ChunkSeq[PendFn] = ChunkSeq::new[PendFn]();
+    let mut records: ChunkSeq[PendRec] = ChunkSeq::new[PendRec]();
+    let mut i: u64 = 0;
+    while i < total {
+        let d = node_at(in tree, i);
+        i = (i +% 1);
+        if d.kind == DOC {
+            docs.push(ty_of(inout st, d));
+            continue;
+        }
+        let d0 = pending_from;
+        let dn = (docs.len() -% pending_from);
+        pending_from = docs.len();
+        if d.children > (total -% i) {
+            return syntax(inout st, in "incomplete declaration");
+        }
+        let first = i;
+        let count = d.children;
+        i = (i +% count);
+        let key = name_of(inout st, d);
+        if d.kind == SCOPE_END {
+            scopes.pop();
+            continue;
+        }
+        let mut hidden = false;
+        for s in 0..scopes.len() {
+            let scope = scopes.try_get(s).unwrap_or(blank_node());
+            if scope.private_symbol || scope.conditional {
+                hidden = true;
+            }
+        }
+        let mut symbol = key;
+        if scopes.len() > 0 {
+            let top = scopes.try_get((scopes.len() -% 1)).unwrap_or(blank_node());
+            if top.kind == IMPL {
+                let owner = name_of(inout st, top);
+                let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put_sp(inout o, in st, owner);
+                put(inout o, in "::");
+                put_sp(inout o, in st, key);
+                symbol = intern(inout st, in o.as_slice());
+            }
+        }
+        if d.kind == IMPL || d.kind == INLINE_MODULE {
+            scopes.push(d);
+        }
+        if hidden || (d.private_symbol && d.kind != RUST_ALIAS) {
+            continue;
+        }
+        if d.conditional {
+            let mut prefix: Str = "item";
+            if d.kind == FUNCTION {
+                prefix = "fn";
+            } else if d.kind == MODULE || d.kind == INLINE_MODULE {
+                prefix = "mod";
+            } else if d.kind == RECORD {
+                prefix = "struct";
+            } else if d.kind == ENUMERATION {
+                prefix = "enum";
+            }
+            push_refusal(
+                inout st,
+                in prefix,
+                symbol,
+                R_UNSUPPORTED_ITEM,
+                in "conditional compilation requires a specific build"
+            );
+            continue;
+        }
+        if d.kind == FORWARD || d.kind == IMPL || d.kind == INLINE_MODULE || d.kind == IMPORT {
+            continue;
+        }
+        if d.kind == RUST_ALIAS {
+            let at = index_of(in st, in st.ra_names, key);
+            if at < st.ra_names.len() {
+                st.ra_ambiguous.try_set(at, true);
+            } else {
+                st.ra_names.push(key);
+                st.ra_nodes.push(d);
+                st.ra_ambiguous.push(false);
+            }
+        } else if d.kind == CONSTANT {
+            push_refusal(
+                inout st,
+                in "const",
+                key,
+                R_UNSUPPORTED_ITEM,
+                in "constants are not part of a migrated signature"
+            );
+        } else if d.kind == TRAIT {
+            push_refusal(
+                inout st,
+                in "trait",
+                key,
+                R_UNSUPPORTED_ITEM,
+                in "traits are lifted by the Pact bridge, not by vesper migrate"
+            );
+        } else if d.kind == STATIC {
+            push_refusal(
+                inout st,
+                in "static",
+                key,
+                R_UNSUPPORTED_ITEM,
+                in "global state is not lifted"
+            );
+        } else if d.kind == ALIAS {
+            let t = resolve(inout st, d);
+            define_alias(inout st, key, t);
+            let declared = ty_of(inout st, d);
+            if !d.pointer && (d.shared || set_has(in st, in st.const_aliases, declared)) {
+                st.const_aliases.push(key);
+            }
+        } else if d.kind == RECORD || d.kind == ENUMERATION {
+            unique(inout st, inout types, key, in DUPLICATE);
+            if d.kind == RECORD {
+                records.push(PendRec { key: key, node: d, first: first, count: count });
+            } else {
+                rust_enum(inout st, key, d, in tree, first, count);
+            }
+        } else if d.kind == FUNCTION {
+            unique(inout st, inout symbols, symbol, in DUPLICATE);
+            fns.push(PendFn {
+                symbol: symbol,
+                node: d,
+                first: first,
+                count: count,
+                d0: d0,
+                dn: dn
+            });
+        } else if d.kind == GLOBAL {
+            push_refusal(
+                inout st,
+                in "global",
+                key,
+                R_UNSUPPORTED_ITEM,
+                in "global variables are not part of a Bridge sys-spec"
+            );
+        } else if d.kind == UNION {
+            push_refusal(
+                inout st,
+                in "union",
+                key,
+                self::model::R_UNION,
+                in "unions overlay fields and have no FieldTree or wire layout"
+            );
+        } else if d.kind == MODULE {
+            push_refusal(inout st, in "mod", key, R_UNSUPPORTED_ITEM, in SINGLE_MODULE_NOTE);
+        } else {
+            return syntax(inout st, in "unknown declaration kind");
+        }
+    }
+    // Resolve the fields against every visible declaration, including later
+    // records; the second pass removes the dependants of refused items.
+    st.rust_types = types;
+    for r in 0..records.len() {
+        let rec = records.try_get(r).unwrap_or(blank_pend_rec());
+        rust_record(inout st, rec.key, rec.node, in tree, rec.first, rec.count);
+    }
+    loop {
+        let before = st.rej_names.len();
+        for r in 0..records.len() {
+            let rec = records.try_get(r).unwrap_or(blank_pend_rec());
+            if rejected_row(in st, rec.key) < st.rej_names.len() {
+                continue;
+            }
+            let found = rejected_field(inout st, in tree, rec.first, rec.count);
+            if found.found {
+                let item = item_of(inout st, in STRUCT_ITEM, rec.key);
+                rej_insert(
+                    inout st,
+                    rec.key,
+                    Refusal { item: item, reason: found.reason, detail: found.detail }
+                );
+            }
+        }
+        if before == st.rej_names.len() {
+            break;
+        }
+    }
+    let mut kept: ChunkSeq[LStruct] = ChunkSeq::new[LStruct]();
+    for s in 0..st.structs.len() {
+        let row = structs_row(in st, s);
+        if rejected_row(in st, row.name) >= st.rej_names.len() {
+            kept.push(row);
+        }
+    }
+    st.structs = kept;
+    for r in 0..st.rej_refs.len() {
+        st.refusals.push(rej_refs_row(in st, r));
+    }
+    for f in 0..fns.len() {
+        let p = fns.try_get(f).unwrap_or(blank_pend_fn());
+        let sep = find_seq(in st.arena[p.symbol.a..p.symbol.b], in "::".as_bytes(), 0);
+        if sep < sp_len(p.symbol) {
+            let owner = sp(p.symbol.a, (p.symbol.a +% sep));
+            if find_struct(in st, owner) >= st.structs.len()
+                && find_enum(in st, owner) >= st.enums.len()
+            {
+                continue;
+            }
+        }
+        let lifted = rust_function(
+            inout st,
+            p.symbol,
+            p.node,
+            in tree,
+            p.first,
+            p.count,
+            in docs,
+            p.d0,
+            p.dn
+        );
+        if lifted.ok {
+            st.fns.push(lifted.f);
+        } else {
+            st.refusals.push(lifted.refusal);
+        }
+    }
+    check_wire_layouts(inout st);
+    check_pointer_pointees(inout st);
+    sort_tables(inout st);
+}
+
+// ---------------------------------------------------------------------------
+// Entry points.
+
+fn nesting_error(inout st: St, packed: u64, limit: u64) eff [Fail[u8]] {
+    if packed == 0 {
+        return;
+    }
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout o, in "nesting depth exceeds ");
+    put_u64(inout o, limit);
+    return fail(inout st, E_LIMIT, packed & LOW_LINE_MASK, in o.as_slice());
+}
+
+// `analyze_source`: the single Rust module held in `st.arena[0..text_len]`,
+// as the crate `crate_name`.
+pub fn analyze_rust_source(inout st: St, in crate_name: Slice[u8], limits: Limits) eff [Fail[u8]] {
+    if st.text_len > limits.source_bytes || st.text_len > limits.total_bytes || limits.files == 0 {
+        return fail_str(inout st, E_LIMIT, 0, in "Rust source budget exceeded");
+    }
+    let packed = migrate_check_nesting(in st.arena[0..st.text_len], limits.nesting);
+    nesting_error(inout st, packed, limits.nesting);
+    st.rust = true;
+    st.origin_name = intern(inout st, in crate_name);
+    rust_read(inout st, limits);
+}
+
+// ---------------------------------------------------------------------------
+// Crate directories.
+
+// The separator of the native path `a`: Windows canonical paths use the
+// backslash, every other path (where a backslash is a name character) the slash.
+fn separator_of(in pbuf: ChunkSeq[u8], a: Sp) -> u8 {
+    // Verbatim `\\?\C:\...` and UNC `\\server\...` paths, which is what the
+    // Windows `canonicalize_path` answers. Windows also takes `/` after a
+    // user-written drive path, so no other form needs the backslash.
+    if (a.b -% a.a) >= WINDOWS_PREFIX_BYTES
+        && byte_at(in pbuf.as_slice(), a.a) == BYTE_BACKSLASH
+        && byte_at(in pbuf.as_slice(), (a.a +% 1)) == BYTE_BACKSLASH
+    {
+        return BYTE_BACKSLASH;
+    }
+    BYTE_SLASH
+}
+
+// `Path::join`.
+fn join_into(inout pbuf: ChunkSeq[u8], a: Sp, in name: Slice[u8]) -> Sp {
+    let at = pbuf.len();
+    let sep = separator_of(in pbuf, a);
+    let mut i = a.a;
+    while i < a.b {
+        let c = byte_at(in pbuf.as_slice(), i);
+        pbuf.push(c);
+        i = (i +% 1);
+    }
+    if a.b > a.a && byte_at(in pbuf.as_slice(), (a.b -% 1)) != sep {
+        pbuf.push(sep);
+    }
+    pbuf.extend(in name);
+    sp(at, pbuf.len())
+}
+
+fn push_bytes(inout pbuf: ChunkSeq[u8], in bytes: Slice[u8]) -> Sp {
+    let at = pbuf.len();
+    pbuf.extend(in bytes);
+    sp(at, pbuf.len())
+}
+
+fn io_error(inout st: St, e: IoError) eff [Fail[u8], Ffi[StdFs]] {
+    let m = error_text(e);
+    return fail(inout st, E_IO, 0, in m.as_slice());
+}
+
+fn stat_path(in path: Slice[u8], inout m: Metadata) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        m = metadata_path(in path);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn canonical(in path: Slice[u8], inout r#out: ChunkSeq[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let c = canonicalize_path(in path);
+        r#out.extend(in c.as_slice());
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn budget_error(inout st: St) eff [Fail[u8]] {
+    return fail_str(inout st, E_LIMIT, 0, in CRATE_BUDGET_MESSAGE);
+}
+
+// `bounded`: the text of the regular file `path`, at most `limit` bytes.
+fn bounded(
+    inout st: St,
+    in path: Slice[u8],
+    limit: u64,
+    inout data: ChunkSeq[u8]
+) eff [Fail[u8], Ffi[StdFs]] {
+    let mut meta = Metadata { size: 0, mtime_s: 0, mtime_ns: 0, kind: 0, mode: 0 };
+    match stat_path(in path, inout meta) {
+        Option::Some(e) => return io_error(inout st, e),
+        Option::None => {},
+    }
+    if meta.kind != kind_file() {
+        return syntax(inout st, in "expected a regular file");
+    }
+    if meta.size > limit {
+        return budget_error(inout st);
+    }
+    match read_limited(in path, limit, inout data) {
+        Option::Some(e) => return io_error(inout st, e),
+        Option::None => {},
+    }
+    if data.len() > limit {
+        return budget_error(inout st);
+    }
+    let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if utf8_error(in data.as_slice(), inout why) {
+        return fail_str(inout st, E_IO, 0, in "stream did not contain valid UTF-8");
+    }
+}
+
+// Whether `path` is `root` or lies below it (`Path::starts_with`).
+fn below(in pbuf: ChunkSeq[u8], path: Sp, root: Sp) -> bool {
+    let n = (root.b -% root.a);
+    if (path.b -% path.a) < n {
+        return false;
+    }
+    for i in 0..n {
+        if byte_at(in pbuf.as_slice(), (path.a +% i))
+            != byte_at(in pbuf.as_slice(), (root.a +% i))
+        {
+            return false;
+        }
+    }
+    let after = (path.a +% n);
+    let sep = separator_of(in pbuf, root);
+    after >= path.b
+        || byte_at(in pbuf.as_slice(), after) == sep
+        || (n > 0 && byte_at(in pbuf.as_slice(), ((root.a +% n) -% 1)) == sep)
+}
+
+fn same_range(in pbuf: ChunkSeq[u8], a: Sp, b: Sp) -> bool {
+    if (a.b -% a.a) != (b.b -% b.a) {
+        return false;
+    }
+    let n = (a.b -% a.a);
+    for i in 0..n {
+        if byte_at(in pbuf.as_slice(), (a.a +% i)) != byte_at(in pbuf.as_slice(), (b.a +% i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// `analyze_crate_dir`: the crate rooted at the directory `dir` (a Cargo.toml
+// and src/lib.rs, and the public modules below `src`). `st` holds no source
+// yet; the text of the files replaces its arena once they are read.
+pub fn analyze_rust_dir(
+    inout st: St,
+    in dir: Slice[u8],
+    limits: Limits
+) eff [Fail[u8], Ffi[StdFs]] {
+    let mut pbuf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let dir_at = push_bytes(inout pbuf, in dir);
+    let manifest_path = join_into(inout pbuf, dir_at, in MANIFEST_FILE.as_bytes());
+    let mut manifest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bounded(
+        inout st,
+        in pbuf[manifest_path.a..manifest_path.b],
+        limits.source_bytes,
+        inout manifest
+    );
+    let mut package: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    package.resize(manifest.len(), 0);
+    let n = migrate_package_name(in manifest.as_slice(), inout package.as_slice_mut());
+    if n == 0 {
+        return syntax(inout st, in "missing Cargo package name");
+    }
+    let crate_name = package[0..n];
+    let src_path = join_into(inout pbuf, dir_at, in SOURCE_DIR.as_bytes());
+    let mut root_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match canonical(in pbuf[src_path.a..src_path.b], inout root_bytes) {
+        Option::Some(e) => return io_error(inout st, e),
+        Option::None => {},
+    }
+    let root = push_bytes(inout pbuf, in root_bytes.as_slice());
+    // The queue holds (module file, directory of its child modules).
+    let lib_path = join_into(inout pbuf, root, in LIB_FILE.as_bytes());
+    let mut queue_files: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let mut queue_bases: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    queue_files.push(lib_path);
+    queue_bases.push(root);
+    let mut seen: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut total: u64 = 0;
+    while queue_files.len() > 0 {
+        let file = queue_files.pop().unwrap_or(sp(0, 0));
+        let base = queue_bases.pop().unwrap_or(sp(0, 0));
+        let mut canon: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        match canonical(in pbuf[file.a..file.b], inout canon) {
+            Option::Some(e) => return io_error(inout st, e),
+            Option::None => {},
+        }
+        let path = push_bytes(inout pbuf, in canon.as_slice());
+        let mut repeated = false;
+        for s in 0..seen.len() {
+            if same_range(in pbuf, seen.try_get(s).unwrap_or(sp(0, 0)), path) {
+                repeated = true;
+            }
+        }
+        if !below(in pbuf, path, root) || repeated {
+            return syntax(inout st, in "invalid or repeated module path");
+        }
+        seen.push(path);
+        if seen.len() > limits.files {
+            return budget_error(inout st);
+        }
+        let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        bounded(inout st, in pbuf[path.a..path.b], limits.source_bytes, inout source);
+        total = (total +% source.len());
+        if total > limits.total_bytes {
+            return budget_error(inout st);
+        }
+        let packed = migrate_check_nesting(in source.as_slice(), limits.nesting);
+        nesting_error(inout st, packed, limits.nesting);
+        let tree = migrate_declarations(
+            in source.as_slice(),
+            true,
+            limits.items,
+            limits.parameters
+        );
+        if tree.error == DECL_LIMIT {
+            return budget_error(inout st);
+        }
+        if tree.error != 0 {
+            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout o, in "invalid or unsupported declaration in ");
+            o.extend(in pbuf[path.a..path.b]);
+            return fail(inout st, E_SYNTAX, 0, in o.as_slice());
+        }
+        // Public modules inside private or conditional scopes are not visible;
+        // an inline module adds a component to the lookup path.
+        let mut scope_some: ChunkSeq[bool] = ChunkSeq::new[bool]();
+        let mut scope_path: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+        scope_some.push(true);
+        scope_path.push(base);
+        let count = tree.nodes.len();
+        for k in 0..count {
+            let d = node_at(in tree, k);
+            if d.kind == SCOPE_END {
+                scope_some.pop();
+                scope_path.pop();
+                continue;
+            }
+            let top = (scope_some.len() -% 1);
+            let has_parent = scope_some.len() > 0
+                && scope_some.try_get(top).unwrap_or(false)
+                && !d.private_symbol
+                && !d.conditional;
+            let parent = if has_parent {
+                scope_path.try_get(top).unwrap_or(sp(0, 0))
+            } else {
+                sp(0, 0)
+            };
+            if d.kind == IMPL || d.kind == INLINE_MODULE {
+                if d.end_name > source.len() || d.name > d.end_name {
+                    return syntax(inout st, in "invalid declaration span");
+                }
+                if has_parent && d.kind == INLINE_MODULE {
+                    let child = join_into(inout pbuf, parent, in source[d.name..d.end_name]);
+                    scope_some.push(true);
+                    scope_path.push(child);
+                } else {
+                    scope_some.push(false);
+                    scope_path.push(sp(0, 0));
+                }
+                continue;
+            }
+            if d.kind != MODULE || !has_parent {
+                continue;
+            }
+            if d.end_name > source.len() || d.name > d.end_name {
+                return syntax(inout st, in "invalid declaration span");
+            }
+            let mut flat_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            flat_name.extend(in source[d.name..d.end_name]);
+            flat_name.extend(in RS_SUFFIX.as_bytes());
+            let flat = join_into(inout pbuf, parent, in flat_name.as_slice());
+            let child_dir = join_into(inout pbuf, parent, in source[d.name..d.end_name]);
+            let nested = join_into(inout pbuf, child_dir, in MOD_FILE.as_bytes());
+            let flat_is_file = is_file_path(in pbuf[flat.a..flat.b]);
+            let nested_is_file = is_file_path(in pbuf[nested.a..nested.b]);
+            if flat_is_file && nested_is_file {
+                return syntax(inout st, in "ambiguous module path");
+            }
+            queue_files.push(if flat_is_file { flat } else { nested });
+            queue_bases.push(child_dir);
+        }
+        text.extend(in source.as_slice());
+        text.push(BYTE_LF);
+    }
+    // The text of every file is now the source of the analysis.
+    st.text_len = text.len();
+    st.arena = text;
+    st.rust = true;
+    st.origin_name = intern(inout st, in crate_name);
+    rust_read(inout st, limits);
+    // A module followed from the crate directory is no longer unresolved.
+    let mut rows: ChunkSeq[Refusal] = ChunkSeq::new[Refusal]();
+    for r in 0..st.refusals.len() {
+        let row = refusals_row(in st, r);
+        if !sp_is(in st, row.detail, in SINGLE_MODULE_NOTE) {
+            rows.push(row);
+        }
+    }
+    st.refusals = rows;
+}

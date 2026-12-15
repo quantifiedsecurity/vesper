@@ -1,0 +1,1 @@
+typedef uint8_t Bytes[4]; struct S { Bytes data; }; void visible(void);

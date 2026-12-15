@@ -1,0 +1,683 @@
+// Lifting one Rust function (`Reader::rust_function` in crates/vesper-migrate/
+// src/c/readers.rs): the Vesper parameter modes, the `.vsys` signature when
+// the function is a C-ABI symbol, or the refusal that says why not.
+use @vesper/migrate::{DeclarationNode, Declarations};
+use self::decl::{
+    BORROWING, CALLBACK, GENERIC, LIFETIME_ARGUMENT, UNSUPPORTED_SHAPE, aggregate_label,
+    head_before_angle, name_of, node_at, rejected_row, rust_value, slice_type, span, ty_of, unalias,
+    unique
+};
+use self::lift::{aliasing_pair, safe_idents};
+use self::model::{
+    rej_refs_row, ACCESS_IN, ACCESS_INOUT, LFn, LParam, MODE_IN, MODE_INOUT, MODE_SINK, MODE_VALUE,
+    R_AGGREGATE, R_ALIASING, R_BAD_ANNOTATION, R_BORROWING_TYPE, R_FLOATING, R_FUNCTION_POINTER,
+    R_GENERIC, R_NOT_C_ABI, R_OPAQUE_POINTER, R_PLATFORM_WIDTH, R_POINTER_PARAMETER, R_RAW_POINTER,
+    R_RETURNED_BORROW, R_SELF_REFERENTIAL, R_UNSUPPORTED_ITEM, R_UNSUPPORTED_TYPE, R_VARIADIC,
+    Refusal, S_NONE, SP_POINTER, SP_SLICE, SP_VALUE, St, SysParam, SysVal, blank_refusal,
+    blank_sysparam, blank_sysval, bracket_text, find_enum, find_struct, intern, intern_str, item_of,
+    put_sp, refusal, scalar_of, sp_is, sp_same, syntax
+};
+use self::rust_notes::{
+    blank_note, Footprint, Note, access_keyword, access_writes, accesses, first_live_note, note_row,
+    parse_annotations
+};
+use self::text::{Sp, find_seq, put, sp, sp_len};
+
+const SELF_TYPE: Str = "Self";
+const STR_TYPE: Str = "str";
+const BOOL_TYPE: Str = "bool";
+const SIGNED_SIZE: Str = "isize";
+const FLOAT_32: Str = "f32";
+const FLOAT_64: Str = "f64";
+const STATIC_LIFETIME: Str = "static";
+const INFERRED_LIFETIME: Str = "_";
+const USIZE_TYPE: Str = "usize";
+const UNIT_TYPE: Str = "Unit";
+const STR_LABEL: Str = "Str";
+const PATH_SEPARATOR: Str = "::";
+const DUPLICATE: Str = "duplicate declaration";
+const FAT_POINTER_WHY: Str = "Rust slices are fat pointers, not C ABI values; use an annotated pointer and length";
+
+// Why a function is not a C-ABI symbol.
+const ABI_OK: u8 = 0;
+const ABI_METHOD: u8 = 1;
+const ABI_NOT_EXTERN: u8 = 2;
+const ABI_MANGLED: u8 = 3;
+
+// The result of lifting a function: its row, or the refusal that left it out.
+pub copy struct FnOut {
+    pub ok: bool,
+    pub f: LFn,
+    pub refusal: Refusal,
+}
+
+// The first recorded unsupported reason of a function (`get_or_insert`).
+copy struct Unsup {
+    set: bool,
+    reason: u8,
+    detail: Sp,
+}
+
+fn blank_fn() -> LFn {
+    LFn {
+        name: sp(0, 0),
+        p0: 0,
+        pn: 0,
+        result: sp(0, 0),
+        sys_ok: false,
+        s0: 0,
+        sn: 0,
+        res: blank_sysval(),
+        refusal: blank_refusal(),
+        a0: 0,
+        an: 0,
+    }
+}
+
+fn refused(inout st: St, item: Sp, reason: u8, in detail: Slice[u8]) -> FnOut {
+    let r = refusal(inout st, item, reason, in detail);
+    FnOut { ok: false, f: blank_fn(), refusal: r }
+}
+
+fn refused_str(inout st: St, item: Sp, reason: u8, in detail: Str) -> FnOut {
+    refused(inout st, item, reason, in detail.as_bytes())
+}
+
+fn note_unsup(inout st: St, inout u: Unsup, reason: u8, in detail: Slice[u8]) {
+    if u.set {
+        return;
+    }
+    let at = intern(inout st, in detail);
+    u = Unsup { set: true, reason: reason, detail: at };
+}
+
+// `` `id`: why ``.
+fn id_why(in st: St, id: Sp, in why: Slice[u8]) -> ChunkSeq[u8] {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout o, in "`");
+    put_sp(inout o, in st, id);
+    put(inout o, in "`: ");
+    o.extend(in why);
+    o
+}
+
+// `{head}`{id}`{tail}`.
+fn quoted(in st: St, in head: Str, id: Sp, in tail: Str) -> ChunkSeq[u8] {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout o, in head);
+    put_sp(inout o, in st, id);
+    put(inout o, in tail);
+    o
+}
+
+fn is_float(in st: St, t: Sp) -> bool {
+    sp_is(in st, t, in FLOAT_32) || sp_is(in st, t, in FLOAT_64)
+}
+
+fn value_param(name: Sp, v: SysVal) -> SysParam {
+    let mut p = blank_sysparam();
+    p.name = name;
+    p.kind = SP_VALUE;
+    p.value = v;
+    p
+}
+
+// A pointer or slice parameter to the scalar or struct `pointee`.
+fn pointee_param(
+    in st: St,
+    name: Sp,
+    kind: u8,
+    pointee: Sp,
+    scalar: u8,
+    access: u8,
+    nullable: bool
+) -> SysParam {
+    let mut p = blank_sysparam();
+    p.name = name;
+    p.kind = kind;
+    p.pointee_struct = scalar == S_NONE;
+    p.pointee_scalar = scalar;
+    p.pointee_name = pointee;
+    p.access = access;
+    p.nullable = nullable;
+    p
+}
+
+fn abi_text(code: u8) -> Str {
+    if code == ABI_METHOD {
+        "methods are not C-ABI symbols"
+    } else if code == ABI_NOT_EXTERN {
+        "not `extern \"C\"`; a C-ABI shim is needed before a .vsys entry exists"
+    } else {
+        "missing #[no_mangle]; the symbol name is mangled"
+    }
+}
+
+// Lift the function `key` (`Owner::name` for a method) declared by the node
+// `d`, whose parameters are the `count` nodes of `tree` from `first`. Its doc
+// lines are `docs[d0..d0 + dn]`. Malformed input raises; an unliftable
+// function answers `ok == false`.
+pub fn rust_function(
+    inout st: St,
+    key: Sp,
+    d: DeclarationNode,
+    in tree: Declarations,
+    first: u64,
+    count: u64,
+    in docs: ChunkSeq[Sp],
+    d0: u64,
+    dn: u64
+) -> FnOut eff [Fail[u8]] {
+    let item = item_of(inout st, in "fn", key);
+    let mut any_unsupported_shape = false;
+    for k in 0..count {
+        if node_at(in tree, (first +% k)).shape == UNSUPPORTED_SHAPE {
+            any_unsupported_shape = true;
+        }
+    }
+    if d.shape == GENERIC {
+        return refused_str(inout st, item, R_GENERIC, in "type and const generics are not lifted");
+    }
+    if d.shape == UNSUPPORTED_SHAPE || any_unsupported_shape {
+        return refused_str(
+            inout st,
+            item,
+            R_UNSUPPORTED_ITEM,
+            in "unsupported function or parameter pattern"
+        );
+    }
+    if d.shape == BORROWING {
+        return refused_str(inout st, item, R_BORROWING_TYPE, in "return type stores a borrow");
+    }
+    if d.shape == CALLBACK {
+        return refused_str(
+            inout st,
+            item,
+            R_FUNCTION_POINTER,
+            in "return type: function pointers are unsupported"
+        );
+    }
+    if d.variadic {
+        return refused_str(inout st, item, R_VARIADIC, in "variadic function");
+    }
+    if d.pointer && !d.nonnull {
+        return refused_str(inout st, item, R_RAW_POINTER, in "returns a raw pointer");
+    }
+    if d.pointer {
+        return refused_str(
+            inout st,
+            item,
+            R_RETURNED_BORROW,
+            in "returns a borrow; Vesper signatures are lifetime-free"
+        );
+    }
+    // The owner of a method: the text before the first `::` of `key`.
+    let split = find_seq(in st.arena[key.a..key.b], in PATH_SEPARATOR.as_bytes(), 0);
+    let has_owner = split < (key.b -% key.a);
+    let owner = if has_owner {
+        sp(key.a, (key.a +% split))
+    } else {
+        sp(0, 0)
+    };
+    let mut abi = ABI_OK;
+    if has_owner {
+        abi = ABI_METHOD;
+    } else if !d.c_abi {
+        abi = ABI_NOT_EXTERN;
+    } else if !d.no_mangle {
+        abi = ABI_MANGLED;
+    }
+    let mut names: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    for k in 0..count {
+        let a = node_at(in tree, (first +% k));
+        names.push(name_of(inout st, a));
+    }
+    let safe_names = safe_idents(inout st, in names);
+    let mut notes: ChunkSeq[Note] = ChunkSeq::new[Note]();
+    let parsed = parse_annotations(inout st, in docs, d0, dn, item, inout notes);
+    if !parsed.ok {
+        return FnOut { ok: false, f: blank_fn(), refusal: parsed.refusal };
+    }
+    let mut seen: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let mut lps: ChunkSeq[LParam] = ChunkSeq::new[LParam]();
+    let mut sysl: ChunkSeq[SysParam] = ChunkSeq::new[SysParam]();
+    let mut raw: ChunkSeq[SysParam] = ChunkSeq::new[SysParam]();
+    let mut assumptions: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let mut unsup = Unsup { set: false, reason: 0, detail: sp(0, 0) };
+    let mut skip_length = false;
+    for index in 0..count {
+        let arg0 = node_at(in tree, (first +% index));
+        let id = names.try_get(index).unwrap_or(sp(0, 0));
+        unique(inout st, inout seen, id, in DUPLICATE);
+        if skip_length {
+            skip_length = false;
+            continue;
+        }
+        let safe = if arg0.receiver {
+            id
+        } else {
+            safe_names.try_get(index).unwrap_or(sp(0, 0))
+        };
+        let mut orig = ty_of(inout st, arg0);
+        if arg0.receiver || sp_is(in st, orig, in SELF_TYPE) {
+            if !has_owner {
+                return syntax(inout st, in "receiver outside impl");
+            }
+            orig = owner;
+        }
+        let un = unalias(inout st, arg0, orig);
+        if !un.ok {
+            let m = quoted(in st, in "ambiguous or recursive alias `", orig, in "`");
+            return refused(inout st, item, R_UNSUPPORTED_TYPE, in m.as_slice());
+        }
+        let arg = un.node;
+        let t = un.t;
+        let lifetime = span(inout st, arg.lifetime, arg.end_lifetime);
+        let lifetime_len = sp_len(lifetime);
+        if arg.shape == LIFETIME_ARGUMENT {
+            let base = head_before_angle(in st, t);
+            if lifetime_len > 0 && !sp_is(in st, lifetime, in INFERRED_LIFETIME) {
+                let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put(inout o, in "parameter `");
+                put_sp(inout o, in st, id);
+                put(inout o, in "`: `&'");
+                put_sp(inout o, in st, lifetime);
+                put(inout o, in "` borrows a referent that is itself parameterized by `'");
+                put_sp(inout o, in st, lifetime);
+                put(inout o, in "`");
+                return refused(inout st, item, R_SELF_REFERENTIAL, in o.as_slice());
+            }
+            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout o, in "parameter `");
+            put_sp(inout o, in st, id);
+            put(inout o, in "`: `");
+            put_sp(inout o, in st, base);
+            put(inout o, in "` carries a lifetime, so it stores borrows");
+            return refused(inout st, item, R_BORROWING_TYPE, in o.as_slice());
+        }
+        if arg.shape == CALLBACK {
+            let m = quoted(in st, in "parameter `", id, in "`: function pointers are unsupported");
+            return refused(inout st, item, R_FUNCTION_POINTER, in m.as_slice());
+        }
+        if arg.shape == BORROWING {
+            let m = quoted(in st, in "parameter `", id, in "` stores a borrow");
+            return refused(inout st, item, R_BORROWING_TYPE, in m.as_slice());
+        }
+        if arg.shape == GENERIC {
+            let m = quoted(in st, in "parameter `", id, in "`: generic type");
+            return refused(inout st, item, R_GENERIC, in m.as_slice());
+        }
+        let rej = rejected_row(in st, t);
+        if rej < st.rej_names.len() {
+            let err = rej_refs_row(in st, rej);
+            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout o, in "parameter `");
+            put_sp(inout o, in st, id);
+            put(inout o, in "`: uses `");
+            put_sp(inout o, in st, t);
+            put(inout o, in "`, which was refused: ");
+            put_sp(inout o, in st, err.detail);
+            return refused(inout st, item, err.reason, in o.as_slice());
+        }
+        let mut label = t;
+        let mut mode = MODE_VALUE;
+        let mut fp = Footprint { mode: MODE_VALUE, has_fp: false, fp0: 0, fpn: 0 };
+        let agg = aggregate_label(inout st, arg, t);
+        if !agg.ok {
+            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout o, in "parameter `");
+            put_sp(inout o, in st, id);
+            put(inout o, in "`: ");
+            put_sp(inout o, in st, agg.detail);
+            return refused(inout st, item, agg.reason, in o.as_slice());
+        }
+        let is_enum = find_enum(in st, t) < st.enums.len();
+        let is_struct = find_struct(in st, t) < st.structs.len();
+        let mut has_param = false;
+        let mut param = blank_sysparam();
+        if arg.pointer
+            && arg.nonnull
+            && !agg.has
+            && (sp_is(in st, t, in STR_TYPE)
+                || sp_is(in st, t, in BOOL_TYPE)
+                || sp_is(in st, t, in SIGNED_SIZE)
+                || is_float(in st, t)
+                || is_enum)
+        {
+            mode = if arg.shared { MODE_IN } else { MODE_INOUT };
+            let mut reason = R_AGGREGATE;
+            let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if sp_is(in st, t, in STR_TYPE) {
+                label = intern_str(inout st, in STR_LABEL);
+                reason = R_NOT_C_ABI;
+                put(inout why, in FAT_POINTER_WHY);
+            } else if is_enum {
+                reason = R_POINTER_PARAMETER;
+                put(inout why, in "borrowed `");
+                put_sp(inout why, in st, t);
+                put(
+                    inout why,
+                    in "` is not an integer or wire struct; point to its integer carrier"
+                );
+            } else {
+                put(inout why, in "borrowed aggregates are not modelled by .vsys");
+            }
+            let m = id_why(in st, id, in why.as_slice());
+            note_unsup(inout st, inout unsup, reason, in m.as_slice());
+        } else if agg.has {
+            label = agg.text;
+            if arg.pointer {
+                if !arg.nonnull {
+                    let m = quoted(in st, in "unsupported aggregate pointee '", t, in "'");
+                    return refused(inout st, item, R_OPAQUE_POINTER, in m.as_slice());
+                }
+                mode = if arg.shared { MODE_IN } else { MODE_INOUT };
+                if arg.array && arg.size == arg.end_size {
+                    let m = id_why(in st, id, in FAT_POINTER_WHY.as_bytes());
+                    note_unsup(inout st, inout unsup, R_NOT_C_ABI, in m.as_slice());
+                } else {
+                    let m = id_why(
+                        in st,
+                        id,
+                        in "borrowed aggregates are not modelled by .vsys".as_bytes()
+                    );
+                    note_unsup(inout st, inout unsup, R_AGGREGATE, in m.as_slice());
+                }
+            } else {
+                mode = MODE_SINK;
+                let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put(inout why, in "`");
+                put_sp(inout why, in st, label);
+                put(inout why, in "` is not a C ABI value");
+                let m = id_why(in st, id, in why.as_slice());
+                note_unsup(inout st, inout unsup, R_NOT_C_ABI, in m.as_slice());
+            }
+        } else if arg.pointer {
+            if sp_is(in st, lifetime, in STATIC_LIFETIME) || (lifetime_len > 0 && d.bounded) {
+                let m = quoted(in st, in "borrow `", id, in "` may be retained");
+                note_unsup(inout st, inout unsup, R_POINTER_PARAMETER, in m.as_slice());
+            }
+            let at = note_row(in st, in notes, id);
+            if !arg.nonnull && at >= notes.len() {
+                let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put(inout o, in "parameter `");
+                put_sp(inout o, in st, id);
+                put(inout o, in "` is a raw pointer; add `/// vesper-migrate: ");
+                put_sp(inout o, in st, id);
+                put(inout o, in " in|inout [len <param>]`");
+                return refused(inout st, item, R_RAW_POINTER, in o.as_slice());
+            }
+            let scalar = scalar_of(in st.arena[t.a..t.b]);
+            if scalar == S_NONE && !is_struct {
+                let m = quoted(in st, in "unknown Rust pointee '", t, in "'");
+                return refused(inout st, item, R_UNSUPPORTED_TYPE, in m.as_slice());
+            }
+            mode = if arg.shared { MODE_IN } else { MODE_INOUT };
+            if !arg.nonnull {
+                let note = notes.try_get(at).unwrap_or(blank_note());
+                let mut spent = note;
+                spent.live = false;
+                notes.try_set(at, spent);
+                if arg.shared && access_writes(note.access) {
+                    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    put(inout o, in "`");
+                    put_sp(inout o, in st, id);
+                    put(inout o, in "` is `*const` but annotated ");
+                    put(inout o, in access_keyword(note.access));
+                    return refused(inout st, item, R_BAD_ANNOTATION, in o.as_slice());
+                }
+                let nullable = note.nullable;
+                mode = if access_writes(note.access) {
+                    MODE_INOUT
+                } else {
+                    MODE_IN
+                };
+                if note.has_len {
+                    let next = (index +% 1);
+                    let mut follows = false;
+                    if next < count {
+                        let n = node_at(in tree, (first +% next));
+                        let n_ty = ty_of(inout st, n);
+                        follows = sp_same(in st, names.try_get(next).unwrap_or(sp(0, 0)), note.len)
+                            && !n.pointer
+                            && !n.array
+                            && sp_is(in st, n_ty, in USIZE_TYPE);
+                    }
+                    if !follows {
+                        let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                        put(inout o, in "`len ");
+                        put_sp(inout o, in st, note.len);
+                        put(
+                            inout o,
+                            in "` must name the `usize` parameter that immediately follows `"
+                        );
+                        put_sp(inout o, in st, id);
+                        put(inout o, in "`");
+                        return refused(inout st, item, R_BAD_ANNOTATION, in o.as_slice());
+                    }
+                    skip_length = true;
+                    let mut a: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    put(inout a, in "`");
+                    put_sp(inout a, in st, id);
+                    put(inout a, in "` + `");
+                    put_sp(inout a, in st, note.len);
+                    put(inout a, in "` form a nocapture ");
+                    if nullable {
+                        put(inout a, in "nullable ");
+                    }
+                    put(inout a, in "slice (from annotation)");
+                    assumptions.push(intern(inout st, in a.as_slice()));
+                    label = slice_type(inout st, t);
+                    let access = if access_writes(note.access) {
+                        ACCESS_INOUT
+                    } else {
+                        ACCESS_IN
+                    };
+                    param = pointee_param(in st, safe, SP_SLICE, t, scalar, access, nullable);
+                } else {
+                    let mut a: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    put(inout a, in "`");
+                    put_sp(inout a, in st, id);
+                    put(inout a, in "` is a ");
+                    let nullness: Str = if nullable { "nullable" } else { "non-null" };
+                    put(inout a, in nullness);
+                    put(inout a, in " nocapture ");
+                    put(inout a, in access_keyword(note.access));
+                    put(inout a, in " element (from annotation)");
+                    assumptions.push(intern(inout st, in a.as_slice()));
+                    param = pointee_param(
+                        in st,
+                        safe,
+                        SP_POINTER,
+                        t,
+                        scalar,
+                        note.access,
+                        nullable
+                    );
+                }
+                if nullable {
+                    label = bracket_text(inout st, in "Option", label);
+                }
+                raw.push(param);
+                has_param = true;
+            } else {
+                if is_struct {
+                    fp = accesses(inout st, d, id, arg.shared);
+                    mode = fp.mode;
+                }
+                let access = if arg.shared { ACCESS_IN } else { ACCESS_INOUT };
+                param = pointee_param(in st, safe, SP_POINTER, t, scalar, access, false);
+                has_param = true;
+            }
+        } else if is_struct {
+            mode = MODE_SINK;
+            let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout why, in "struct `");
+            put_sp(inout why, in st, t);
+            put(inout why, in "` by value is not modelled by .vsys");
+            let m = id_why(in st, id, in why.as_slice());
+            note_unsup(inout st, inout unsup, R_AGGREGATE, in m.as_slice());
+        } else if sp_is(in st, t, in SIGNED_SIZE) || is_float(in st, t) {
+            let reason = if sp_is(in st, t, in SIGNED_SIZE) {
+                R_PLATFORM_WIDTH
+            } else {
+                R_FLOATING
+            };
+            let m = quoted(in st, in "unsupported ABI type `", t, in "`");
+            note_unsup(inout st, inout unsup, reason, in m.as_slice());
+        } else {
+            let v = rust_value(inout st, t);
+            if v.ok {
+                param = value_param(safe, v.value);
+                has_param = true;
+            } else if is_enum {
+                mode = MODE_SINK;
+                let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put_sp(inout why, in st, v.detail);
+                let m = id_why(in st, id, in why.as_slice());
+                note_unsup(inout st, inout unsup, v.reason, in m.as_slice());
+            } else {
+                return refused_text(inout st, item, v.reason, v.detail);
+            }
+        }
+        if has_param {
+            sysl.push(param);
+        }
+        lps.push(LParam {
+            name: safe,
+            mode: mode,
+            has_footprint: fp.has_fp,
+            fp0: fp.fp0,
+            fpn: fp.fpn,
+            ty: label,
+        });
+    }
+    let leftover = first_live_note(in st, in notes);
+    if leftover < notes.len() {
+        let m = quoted(
+            in st,
+            in "annotation for `",
+            notes.try_get(leftover).unwrap_or(blank_note()).name,
+            in "` does not name a raw pointer parameter"
+        );
+        return refused(inout st, item, R_BAD_ANNOTATION, in m.as_slice());
+    }
+    let mut result_ty = ty_of(inout st, d);
+    if sp_is(in st, result_ty, in SELF_TYPE) {
+        if !has_owner {
+            return syntax(inout st, in "Self outside impl");
+        }
+        result_ty = owner;
+    }
+    let ru = unalias(inout st, d, result_ty);
+    if !ru.ok {
+        return refused_str(inout st, item, R_UNSUPPORTED_TYPE, in "ambiguous return type");
+    }
+    let result_node = ru.node;
+    let t = ru.t;
+    if result_node.pointer {
+        return refused_str(inout st, item, R_RETURNED_BORROW, in "returns a borrowed alias");
+    }
+    let rej = rejected_row(in st, t);
+    if rej < st.rej_names.len() {
+        let err = rej_refs_row(in st, rej);
+        let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout o, in "return type: uses `");
+        put_sp(inout o, in st, t);
+        put(inout o, in "`, which was refused: ");
+        put_sp(inout o, in st, err.detail);
+        return refused(inout st, item, err.reason, in o.as_slice());
+    }
+    let agg = aggregate_label(inout st, result_node, t);
+    if !agg.ok {
+        let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout o, in "return type: ");
+        put_sp(inout o, in st, agg.detail);
+        return refused(inout st, item, agg.reason, in o.as_slice());
+    }
+    let t_empty = sp_len(t) == 0;
+    let mut result = blank_sysval();
+    if t_empty && d.ty == d.end_ty {
+        result = blank_sysval();
+    } else if agg.has {
+        if !sp_is(in st, agg.text, in UNIT_TYPE) {
+            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout o, in "return: `");
+            put_sp(inout o, in st, agg.text);
+            put(inout o, in "` is not a C ABI value");
+            note_unsup(inout st, inout unsup, R_NOT_C_ABI, in o.as_slice());
+        }
+    } else {
+        let v = rust_value(inout st, t);
+        if v.ok {
+            result = v.value;
+        }
+        if !v.ok && v.reason == R_UNSUPPORTED_TYPE && find_enum(in st, t) >= st.enums.len() {
+            return refused_text(inout st, item, R_UNSUPPORTED_TYPE, v.detail);
+        }
+        if !v.ok {
+            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout o, in "return: ");
+            put_sp(inout o, in st, v.detail);
+            note_unsup(inout st, inout unsup, v.reason, in o.as_slice());
+        }
+    }
+    // The `.vsys` signature, or what is in its way.
+    let mut sys_ok = false;
+    let mut why = blank_refusal();
+    let vsys_item = quoted(in st, in "", item, in ": vsys");
+    let vsys_item_at = intern(inout st, in vsys_item.as_slice());
+    if abi != ABI_OK {
+        why = refusal(inout st, vsys_item_at, R_NOT_C_ABI, in abi_text(abi).as_bytes());
+    } else if unsup.set {
+        why = Refusal { item: vsys_item_at, reason: unsup.reason, detail: unsup.detail };
+    } else {
+        let pair = aliasing_pair(inout st, in raw, 0, raw.len());
+        if sp_len(pair) > 0 {
+            why = Refusal { item: vsys_item_at, reason: R_ALIASING, detail: pair };
+        } else {
+            sys_ok = true;
+        }
+    }
+    let result_text = if t_empty {
+        intern_str(inout st, in UNIT_TYPE)
+    } else if agg.has {
+        agg.text
+    } else {
+        t
+    };
+    let p0 = st.lparams.len();
+    st.lparams.extend(in lps.as_slice());
+    let s0 = st.sysps.len();
+    if sys_ok {
+        st.sysps.extend(in sysl.as_slice());
+    }
+    let a0 = st.assumptions.len();
+    st.assumptions.extend(in assumptions.as_slice());
+    FnOut {
+        ok: true,
+        f: LFn {
+            name: key,
+            p0: p0,
+            pn: lps.len(),
+            result: result_text,
+            sys_ok: sys_ok,
+            s0: s0,
+            sn: if sys_ok { sysl.len() } else { 0 },
+            res: result,
+            refusal: why,
+            a0: a0,
+            an: assumptions.len(),
+        },
+        refusal: blank_refusal(),
+    }
+}
+
+// A refusal whose detail is already in the arena.
+fn refused_text(inout st: St, item: Sp, reason: u8, detail: Sp) -> FnOut {
+    FnOut {
+        ok: false,
+        f: blank_fn(),
+        refusal: Refusal { item: item, reason: reason, detail: detail }
+    }
+}

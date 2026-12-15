@@ -1,0 +1,1 @@
+void bad(uint32_t * _Nonnull _Nullable ptr);
