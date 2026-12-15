@@ -2,6 +2,8 @@
 // (crates/vesper-tools/src/bench.rs `run`, `execute` and `read_source`):
 // every line printed and every error text is what the Rust tool prints.
 use self::deterministic::deterministic;
+use @vesper/bench-baseline::git::load;
+use @vesper/bench-baseline::report::{cas_json, default_store};
 use @vesper/bench-compile::{Compiled, compile, discard_image, image_of};
 use @vesper/bench-run::{outcome_new};
 use @vesper/bench-run::arms::{Timed, measure_arms};
@@ -27,6 +29,8 @@ const BASELINE_LABEL: Str = "baseline ";
 const CANDIDATE_LABEL: Str = "candidate ";
 const SEPARATOR: Str = ": ";
 const UNMEASURED: Str = "the Vesper port of bench does not measure yet (#7828)";
+const NOT_UTF8_ARGUMENT: Str = ": argument must be UTF-8";
+const GIT_PREFIX: Str = "git:";
 const SOURCE_CHANGED: Str = "source changed while preparing the same-file comparison";
 // The numbers of the two compilations' temporary files.
 const BASELINE_NUMBER: u64 = 0;
@@ -172,6 +176,7 @@ fn timed(
     in o: Options,
     in base: Compiled,
     in cand: Compiled,
+    in base_error_path: Slice[u8],
     json: bool,
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8]
@@ -192,7 +197,7 @@ fn timed(
     match ran {
         Timed::TimedDone => (),
         Timed::BaselineNotLoaded => {
-            label_arm(in BASELINE_LABEL, in o.baseline.as_slice(), inout error);
+            label_arm(in BASELINE_LABEL, in base_error_path, inout error);
             return EXIT_FAILED;
         },
         Timed::CandidateNotLoaded => {
@@ -242,9 +247,75 @@ fn layouts(
     EXIT_OK
 }
 
+// The baseline arm as the compiler will name and read it: the text of the
+// `--compare` commit, and what a failure of the arm is labelled with (the
+// baseline file, or `git:REV:PATH`).
+struct Compared {
+    source: ChunkSeq[u8],
+    error_path: ChunkSeq[u8]
+}
+
+fn utf8_text(in bytes: Slice[u8], inout error: ChunkSeq[u8]) -> Option[String] {
+    match String::from_utf8(in bytes) {
+        Option::Some(t) => Option::Some(t),
+        Option::None => {
+            error.extend(in bytes);
+            put(inout error, in NOT_UTF8_ARGUMENT);
+            Option::None
+        },
+    }
+}
+
+// `--compare git:REV`: the baseline resolved with git and cached in the Loom
+// CAS before anything is compiled (`measure`'s `load_cas_baseline`). The
+// reports name the baseline `git:REV` and carry its CAS record.
+fn resolve_compare(
+    inout o: Options,
+    inout compared: Compared,
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut store: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if o.has_store {
+        store.extend(in o.store.as_slice());
+    } else {
+        match default_store(inout error) {
+            Option::Some(dir) => store = dir,
+            Option::None => return false,
+        }
+    }
+    let candidate = match utf8_text(in o.path.as_slice(), inout error) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let rev = match utf8_text(in o.compare.as_slice(), inout error) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let found = match load(
+        in store.as_slice(),
+        in candidate.as_str(),
+        in rev.as_str(),
+        inout error
+    ) {
+        Option::Some(b) => b,
+        Option::None => return false,
+    };
+    compared.source.extend(in found.source.as_slice());
+    let mut label: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout label, in GIT_PREFIX);
+    label.extend(in rev.as_bytes());
+    compared.error_path.extend(in label.as_slice());
+    put(inout compared.error_path, in ":");
+    compared.error_path.extend(in found.path.as_bytes());
+    o.cas = cas_json(in found, in rev.as_str());
+    o.baseline = label;
+    true
+}
+
 // What `run` does after the options are good.
 fn execute(
     in o: Options,
+    in compared: Compared,
     json: bool,
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8]
@@ -253,7 +324,9 @@ fn execute(
         return layouts(in o, json, inout r#out, inout error);
     }
     let mut baseline: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !read_source(in o.baseline.as_slice(), inout baseline, inout error) {
+    if o.has_compare {
+        baseline.extend(in compared.source.as_slice());
+    } else if !read_source(in o.baseline.as_slice(), inout baseline, inout error) {
         label_arm(in BASELINE_LABEL, in o.baseline.as_slice(), inout error);
         return EXIT_FAILED;
     }
@@ -262,13 +335,13 @@ fn execute(
         label_arm(in CANDIDATE_LABEL, in o.path.as_slice(), inout error);
         return EXIT_FAILED;
     }
-    if !timed_only(in o) && !o.deterministic || o.has_compare {
+    if !timed_only(in o) && !o.deterministic {
         put(inout error, in UNMEASURED);
         return EXIT_FAILED;
     }
     let base = match compile_arm(
         in BASELINE_LABEL,
-        in o.baseline.as_slice(),
+        in compared.error_path.as_slice(),
         in baseline.as_slice(),
         in o.baseline_entry.as_slice(),
         o,
@@ -293,7 +366,8 @@ fn execute(
             return EXIT_FAILED;
         },
     };
-    if same(in o.path.as_slice(), in o.baseline.as_slice())
+    if !o.has_compare
+        && same(in o.path.as_slice(), in o.baseline.as_slice())
         && !same(in base.source_id.as_slice(), in cand.source_id.as_slice())
     {
         discard_image(in base);
@@ -304,7 +378,15 @@ fn execute(
     let status = if o.deterministic {
         deterministic(in o, in base, in cand, json, inout r#out, inout error)
     } else {
-        timed(in o, in base, in cand, json, inout r#out, inout error)
+        timed(
+            in o,
+            in base,
+            in cand,
+            in compared.error_path.as_slice(),
+            json,
+            inout r#out,
+            inout error
+        )
     };
     discard_image(in base);
     discard_image(in cand);
@@ -316,7 +398,7 @@ pub fn run(
     in args: Arguments,
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8]
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[BenchImage]] {
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[BenchImage], Ffi[CasSys], Ffi[Blake3]] {
     let mut o = options_new();
     let parsed = parse(in args, inout o, inout error);
     if parsed == Parse::Help {
@@ -326,13 +408,31 @@ pub fn run(
     if parsed == Parse::Failed {
         return EXIT_FAILED;
     }
-    execute(in o, wants_json(in args), inout r#out, inout error)
+    // The baseline file is read as `--baseline` (or the candidate) names it,
+    // unless `--compare` takes it from git.
+    let mut compared = Compared { source: ChunkSeq::new[u8](), error_path: ChunkSeq::new[u8]() };
+    if o.has_compare && !o.has_layouts {
+        if !resolve_compare(inout o, inout compared, inout error) {
+            return EXIT_FAILED;
+        }
+    } else {
+        compared.error_path.extend(in o.baseline.as_slice());
+    }
+    execute(in o, in compared, wants_json(in args), inout r#out, inout error)
 }
 
 // What `main` does: run, print what the tool printed and, as the Rust tool
 // does under `--json`, a report of the failure, then the error as
 // `vesper: <error>`.
-pub fn tool_main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[BenchImage]] {
+pub fn tool_main()
+    -> u64 eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        Ffi[BenchImage],
+        Ffi[CasSys],
+        Ffi[Blake3]
+    ] {
     let args = arguments();
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();

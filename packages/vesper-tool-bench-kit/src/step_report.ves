@@ -18,6 +18,7 @@ const FAILURE: Str = "deterministic step gate detected a regression";
 const SCOPE: Str = "exact step count of Vesper's reference evaluator on the unoptimized IR (one unit per evaluator step), cross-checked against the native result; a deterministic cost model, not cycles or retired instructions";
 
 pub struct SourceLabel {
+    cas: ChunkSeq[u8],
     path: ChunkSeq[u8],
     entry: ChunkSeq[u8],
     source_blake3: ChunkSeq[u8]
@@ -82,7 +83,13 @@ fn status_name(gate: StepGate) -> Str {
 }
 
 fn arm_json(inout o: ChunkSeq[u8], in label: SourceLabel, in reading: Reading) {
-    put(inout o, in "{\"entry\":");
+    put(inout o, in "{");
+    if label.cas.len() != 0 {
+        put(inout o, in "\"cas\":");
+        o.extend(in label.cas.as_slice());
+        put(inout o, in ",");
+    }
+    put(inout o, in "\"entry\":");
     json_string(inout o, in label.entry.as_slice());
     put(inout o, in ",\"path\":");
     json_string(inout o, in label.path.as_slice());
@@ -269,7 +276,12 @@ test {
     }
 
     fn label(in path: Str, in digest: Str) -> SourceLabel {
-        SourceLabel { path: data(in path), entry: data(in "main"), source_blake3: data(in digest) }
+        SourceLabel {
+            cas: ChunkSeq::new[u8](),
+            path: data(in path),
+            entry: data(in "main"),
+            source_blake3: data(in digest)
+        }
     }
 
     // Rust vesper-bench --samples 4 --deterministic --max-regression-bp 6666.
@@ -305,6 +317,24 @@ test {
                 in "deterministic step gate detected a regression".as_bytes()
             )
             && same(in text.error.as_slice(), in json.error.as_slice())
+    }
+
+    // `--compare git:REV` puts the baseline's CAS record first in its object
+    // (serde_json's key order), and nothing for an arm without one.
+    @test
+    fn cas_record_comes_first_in_the_baseline_arm() -> bool {
+        let mut with_cas = label(in "git:HEAD", in "d");
+        let record = "{\"rev\":\"HEAD\"}"; // json-literal-allow: a CAS record as the baseline package renders it
+        with_cas.cas = data(in record);
+        let plain = label(in "k.ves", in "d");
+        let mut with_text = ChunkSeq::new[u8]();
+        arm_json(inout with_text, in with_cas, in Reading { steps: 3, value: data(in "1") });
+        let mut without_text = ChunkSeq::new[u8]();
+        arm_json(inout without_text, in plain, in Reading { steps: 3, value: data(in "1") });
+        let expected_with = "{\"cas\":{\"rev\":\"HEAD\"},\"entry\":\"main\",\"path\":\"git:HEAD\",\"result\":\"1\",\"source_blake3\":\"d\",\"steps_per_call\":\"3\"}"; // json-literal-allow: exact bytes of the Rust tool's report arm
+        let expected_without = "{\"entry\":\"main\",\"path\":\"k.ves\",\"result\":\"1\",\"source_blake3\":\"d\",\"steps_per_call\":\"3\"}"; // json-literal-allow: exact bytes of the Rust tool's report arm
+        same(in with_text.as_slice(), in expected_with.as_bytes())
+            && same(in without_text.as_slice(), in expected_without.as_bytes())
     }
 
     @test
