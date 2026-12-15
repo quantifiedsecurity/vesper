@@ -146,6 +146,7 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-aura-gtk:port_package",
                 "//crates/vesper-aura:port_package",
+                "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
             ],
         ),
