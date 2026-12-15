@@ -3416,3 +3416,62 @@ pub fn wake_pipe_write(fd: i32) -> u32 eff [Ffi[PulseSys]] {
     }
     0
 }
+
+// The pool's threads (#7771). Rust owns what a thread runs and what it
+// returns: it hands Vesper the address of a C entry point and its argument,
+// and Vesper makes the pthread calls. A failed call reports its errno (the
+// pthread functions return it) under THREAD_FAILED.
+pub const THREAD_FAILED: u64 = 0x8000_0000_0000_0000;
+
+fn thread_errno(rc: i32) -> u64 {
+    wrapping_u64(widen_i64(rc))
+}
+
+// Start a thread at `entry(arg)` with a `stack_bytes` stack; its handle, or
+// THREAD_FAILED with the errno (EAGAIN when the system is out of threads).
+pub fn thread_spawn(entry: u64, arg: u64, stack_bytes: u64) -> u64 eff [Ffi[PulseSys]] {
+    let mut attr = PthreadAttr {
+        w0: 0,
+        w1: 0,
+        w2: 0,
+        w3: 0,
+        w4: 0,
+        w5: 0,
+        w6: 0,
+        w7: 0,
+    };
+    let irc = PulseSys::pthread_attr_init(inout attr);
+    if irc != 0 {
+        return THREAD_FAILED | thread_errno(irc);
+    }
+    let src = PulseSys::pthread_attr_setstacksize(inout attr, stack_bytes);
+    if src != 0 {
+        let _ = PulseSys::pthread_attr_destroy(inout attr);
+        return THREAD_FAILED | thread_errno(src);
+    }
+    let mut tid = ThreadId { id: 0 };
+    let crc = PulseSys::pthread_create(inout tid, in attr, entry, arg);
+    let _ = PulseSys::pthread_attr_destroy(inout attr);
+    if crc != 0 {
+        return THREAD_FAILED | thread_errno(crc);
+    }
+    tid.id
+}
+
+// Wait for the thread to finish; 0, or the errno.
+pub fn thread_join(thread: u64) -> u32 eff [Ffi[PulseSys]] {
+    wrapping_u32(thread_errno(PulseSys::pthread_join(thread, 0)))
+}
+
+// Let the thread free itself when it finishes; 0, or the errno.
+pub fn thread_detach(thread: u64) -> u32 eff [Ffi[PulseSys]] {
+    wrapping_u32(thread_errno(PulseSys::pthread_detach(thread)))
+}
+
+// Name the calling thread: the first 15 bytes of the name and a NUL, as the
+// two little-endian words `lo` and `hi`; 0, or the errno.
+pub fn thread_name_self(lo: u64, hi: u64) -> u32 eff [Ffi[PulseSys]] {
+    let name = ThreadName { w0: lo, w1: hi };
+    let me = PulseSys::pthread_self();
+    wrapping_u32(thread_errno(PulseSys::pthread_setname_np(me, in name)))
+}

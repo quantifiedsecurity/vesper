@@ -1334,15 +1334,14 @@ impl<C: Resume> Pool<C> {
         let setup: Mutex<Option<(usize, io::Error)>> = Mutex::new(None);
         shared.active.store(n, SeqCst);
         shared.flags.begin();
-        let results: Vec<_> = std::thread::scope(|scope| {
+        let results: Vec<_> = crate::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(n);
             for i in 0..n {
                 let startup = &startup;
                 let setup = &setup;
                 let factory = &factory;
-                let spawned = std::thread::Builder::new()
-                    .name(format!("pulse-worker-{i}"))
-                    .spawn_scoped(scope, move || {
+                let spawned =
+                    crate::thread::spawn_scoped(scope, format!("pulse-worker-{i}"), move || {
                         // A panicking factory must still reach the gate
                         // so the other factories can finish setup.
                         let built = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1541,14 +1540,12 @@ impl<C: Resume + Send + 'static> Pool<C> {
         let config = self.config.clone();
         shared.set_open();
         let (tx, rx) = std::sync::mpsc::channel::<bool>();
-        let supervisor = std::thread::Builder::new()
-            .name("pulse-pool".into())
-            .spawn(move || {
-                let signal = move |ok: bool| {
-                    let _ = tx.send(ok);
-                };
-                self.run_threads(factory, Some(&signal))
-            });
+        let supervisor = crate::thread::spawn("pulse-pool".into(), move || {
+            let signal = move |ok: bool| {
+                let _ = tx.send(ok);
+            };
+            self.run_threads(factory, Some(&signal))
+        });
         let supervisor = match supervisor {
             Ok(handle) => handle,
             Err(error) => {
@@ -1598,7 +1595,7 @@ impl<C: Resume + Send + 'static> Pool<C> {
 pub struct RunningPool<C> {
     shared: Arc<Shared<C>>,
     spawner: Spawner<C>,
-    supervisor: Option<std::thread::JoinHandle<Result<PoolOutput, RunError<C>>>>,
+    supervisor: Option<crate::thread::JoinHandle<Result<PoolOutput, RunError<C>>>>,
 }
 
 impl<C> RunningPool<C> {

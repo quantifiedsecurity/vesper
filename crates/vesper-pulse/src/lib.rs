@@ -43,6 +43,7 @@ pub mod select;
 mod slab;
 #[cfg(all(vesper_port, test))]
 mod test_rng;
+mod thread;
 #[cfg(target_os = "linux")]
 pub mod uring;
 #[cfg(unix)]

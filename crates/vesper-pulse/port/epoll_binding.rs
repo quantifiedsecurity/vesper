@@ -279,6 +279,11 @@ unsafe extern "C" {
     fn vesper_pulse_epoll_pool_futex_wait(addr: i64, expected: i64, timeout_ns: i64) -> i64;
     fn vesper_pulse_epoll_pool_futex_wake_all(addr: i64) -> i64;
     fn vesper_pulse_epoll_pool_pin_current_thread(index: i64) -> i64;
+    fn vesper_pulse_epoll_pool_thread_detach(thread: i64) -> i64;
+    fn vesper_pulse_epoll_pool_thread_failed() -> i64;
+    fn vesper_pulse_epoll_pool_thread_join(thread: i64) -> i64;
+    fn vesper_pulse_epoll_pool_thread_name_self(lo: i64, hi: i64) -> i64;
+    fn vesper_pulse_epoll_pool_thread_spawn(entry: i64, arg: i64, stack_bytes: i64) -> i64;
     fn vesper_pulse_epoll_pool_wake_pipe_failed() -> i64;
     fn vesper_pulse_epoll_pool_wake_pipe_fd_bits() -> i64;
     fn vesper_pulse_epoll_pool_wake_pipe_open() -> i64;
@@ -478,6 +483,51 @@ pub fn pool_pin_current_thread(index: u64) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_pulse_epoll_pool_pin_current_thread(index as i64) };
+    raw as u64
+}
+
+/// Calls `pool_thread_detach` of the Vesper library `pulse_epoll` (`vesper_pulse_epoll_pool_thread_detach`).
+pub fn pool_thread_detach(thread: u64) -> u32 {
+    // SAFETY: `vesper_pulse_epoll_pool_thread_detach` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_epoll_pool_thread_detach(thread as i64) };
+    raw as u32
+}
+
+/// Calls `pool_thread_failed` of the Vesper library `pulse_epoll` (`vesper_pulse_epoll_pool_thread_failed`).
+pub fn pool_thread_failed() -> u64 {
+    // SAFETY: `vesper_pulse_epoll_pool_thread_failed` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_epoll_pool_thread_failed() };
+    raw as u64
+}
+
+/// Calls `pool_thread_join` of the Vesper library `pulse_epoll` (`vesper_pulse_epoll_pool_thread_join`).
+pub fn pool_thread_join(thread: u64) -> u32 {
+    // SAFETY: `vesper_pulse_epoll_pool_thread_join` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_epoll_pool_thread_join(thread as i64) };
+    raw as u32
+}
+
+/// Calls `pool_thread_name_self` of the Vesper library `pulse_epoll` (`vesper_pulse_epoll_pool_thread_name_self`).
+pub fn pool_thread_name_self(lo: u64, hi: u64) -> u32 {
+    // SAFETY: `vesper_pulse_epoll_pool_thread_name_self` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_epoll_pool_thread_name_self(lo as i64, hi as i64) };
+    raw as u32
+}
+
+/// Calls `pool_thread_spawn` of the Vesper library `pulse_epoll` (`vesper_pulse_epoll_pool_thread_spawn`).
+pub fn pool_thread_spawn(entry: u64, arg: u64, stack_bytes: u64) -> u64 {
+    // SAFETY: `vesper_pulse_epoll_pool_thread_spawn` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_epoll_pool_thread_spawn(entry as i64, arg as i64, stack_bytes as i64) };
     raw as u64
 }
 
