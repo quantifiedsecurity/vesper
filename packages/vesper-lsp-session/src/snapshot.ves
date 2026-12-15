@@ -7,7 +7,7 @@ use @vesper/editor-guard::{
     GUARD_UNKNOWN, GuardLimits, ast_trip, editor_limits, lexical_trip, trip_message,
     unsupported_trip
 };
-use @vesper/front::{Diags};
+use @vesper/front::{Diags, parse_editor_tables};
 use @vesper/front::diag::{diagnostic_number, diags_new};
 use @vesper/front::lex::{lex_with_limits};
 use @vesper/front::parse::{parse_tokens};
@@ -18,6 +18,7 @@ use self::answer::{Answer};
 use self::budget::{Verdict, diagnostics_verdict, verdict_reason};
 use self::lens::{put_word};
 use self::recovery::{CODE_WIDTH, LETTER_E, ZERO_DIGIT, recovery_syntax};
+use self::scoped::{SCOPED_ANALYZED, SCOPED_UNAVAILABLE, scoped_recovery, unavailable_metadata};
 use self::publish::{
     MAX_DIAGNOSTICS, TAG_PARSE, TAG_UNSUPPORTED, budget_input, diagnostics_input, publish_checked,
     reason_input, source_digest_hex
@@ -253,39 +254,65 @@ pub fn check_snapshot(
 // Rust-free session cannot analyze: Rust's own shape for a scoped analysis
 // that is unavailable, one region over the whole document.
 const RECOVERY_REASON: Str = "scoped_analysis_unavailable";
+const NO_LIMIT_OVERRIDE: u64 = 0;
+const WORD_BYTES: u64 = 8;
 
-fn unavailable_recovery(length: u64) -> ChunkSeq[u8] {
-    let mut o = ChunkSeq::new[u8]();
-    put(inout o, in "{\"analyzed_functions\":[],\"reason\":\"");
-    put(inout o, in RECOVERY_REASON);
-    put(inout o, in "\",\"scope\":\"unavailable\",\"unavailable\":[{\"reason\":\"");
-    put(inout o, in RECOVERY_REASON);
-    put(inout o, in "\",\"span\":{\"end\":");
-    put_u64(inout o, length);
-    put(inout o, in ",\"start\":0}}]}");
-    o
+// What a parse failure publishes (`Session::diagnostics` of
+// src/lsp/session.rs): the diagnostics' fields (the parser's, then the
+// independent functions' semantic ones) and the `recovery` metadata beside
+// them.
+struct ParseFailure {
+    fields: ChunkSeq[u8],
+    recovery: ChunkSeq[u8]
 }
 
-// The params of `textDocument/publishDiagnostics` for a document the front
-// end fails (`Session::diagnostics` of src/lsp/session.rs): a parse failure
-// publishes the parser's diagnostics as `parse_error` and an unsupported
-// construct the typed `analysis_unavailable` warning. A document the
-// checker answers is `publish_checked`'s; any other is left to the caller.
 // The diagnostics a parse failure publishes: the editor's recovery parse's
-// when it has some within the budgets, else the strict parser's `strict`.
-fn published_syntax(in text: Str, sink strict: ChunkSeq[u8]) -> ChunkSeq[u8] {
-    match recovery_syntax(in text) {
-        Option::Some(fields) => {
-            let count = fields.as_slice().try_read_u64_le(0).unwrap_or(0);
-            let input = budget_input(in text.as_bytes(), count, in fields.as_slice());
-            if diagnostics_verdict(in input.as_slice()) == Verdict::Within {
-                fields
-            } else {
-                strict
-            }
+// when it has some within the budgets, followed by those of the independent
+// functions (src/tooling/recovery.rs); else the strict parser's `strict`. None
+// when the combined diagnostics are over the budgets, which Rust answers with
+// another kind of publication.
+fn parse_failure(in text: Str, sink strict: ChunkSeq[u8]) -> Option[ParseFailure] {
+    let bytes = text.as_bytes();
+    let rows = parse_editor_tables(in text, NO_LIMIT_OVERRIDE, NO_LIMIT_OVERRIDE);
+    let syntax = match recovery_syntax(in rows) {
+        Option::Some(fields) => fields,
+        Option::None => {
+            return Option::Some(ParseFailure {
+                fields: strict,
+                recovery: unavailable_metadata(bytes.len(), in RECOVERY_REASON)
+            });
         },
-        Option::None => strict,
+    };
+    let count = syntax.as_slice().try_read_u64_le(0).unwrap_or(0);
+    let input = budget_input(in bytes, count, in syntax.as_slice());
+    if diagnostics_verdict(in input.as_slice()) != Verdict::Within {
+        return Option::Some(ParseFailure {
+            fields: strict,
+            recovery: unavailable_metadata(bytes.len(), in RECOVERY_REASON)
+        });
     }
+    let scoped = scoped_recovery(in text, in rows);
+    if scoped.standing == SCOPED_ANALYZED {
+        let mut fields = ChunkSeq::new[u8]();
+        let total = wrapping_add(count, scoped.semantic_count);
+        put_word(inout fields, total);
+        let records = syntax.as_slice();
+        let from = WORD_BYTES;
+        fields.extend(in records[from..records.len()]);
+        fields.extend(in scoped.semantic.as_slice());
+        let joined = budget_input(in bytes, total, in fields.as_slice());
+        if diagnostics_verdict(in joined.as_slice()) != Verdict::Within {
+            return Option::None;
+        }
+        return Option::Some(ParseFailure { fields: fields, recovery: scoped.metadata });
+    }
+    if scoped.standing == SCOPED_UNAVAILABLE {
+        return Option::Some(ParseFailure { fields: syntax, recovery: scoped.metadata });
+    }
+    Option::Some(ParseFailure {
+        fields: syntax,
+        recovery: unavailable_metadata(bytes.len(), in RECOVERY_REASON)
+    })
 }
 
 fn publish_front_failure(
@@ -304,7 +331,11 @@ fn publish_front_failure(
             if !syntax {
                 return false;
             }
-            let shown = published_syntax(in text, sink fields);
+            let failure = match parse_failure(in text, sink fields) {
+                Option::Some(f) => f,
+                Option::None => return false,
+            };
+            let shown = failure.fields;
             let shown_count = shown.as_slice().try_read_u64_le(0).unwrap_or(count);
             let input = diagnostics_input(
                 in uri.as_bytes(),
@@ -314,7 +345,7 @@ fn publish_front_failure(
                 shown_count,
                 in shown.as_slice()
             );
-            let recovery = unavailable_recovery(bytes.len());
+            let recovery = failure.recovery;
             let hex = source_digest_hex(in bytes);
             publish_params_recovering(
                 inout params,
