@@ -1,0 +1,221 @@
+// Component declarations use a local type index space. Within an instance
+// each declaration is a member. Elsewhere it occupies a component section.
+// Inline definitions are emitted before the declaration that needs them.
+use self::binary::{Cursor, MAX_IMPORTS, require, named};
+use self::component::{
+    TYPES, TYPE_FUNC, OWN, BORROW, BOOL, S32, S64, U32, U64, DECL_TYPE, SINGLE_RESULT, RESULTS_LIST,
+    FLAT_PARAM_LIMIT
+};
+use self::kv::{ENUM, VARIANT, RESULT, STRING, RECORD, TUPLE, OPTION};
+use self::wat::{
+    at, bind, head, take, expect, string, leb, section, WAT_OPEN, WAT_CLOSE, WAT_PARAM, WAT_RESULT,
+    NAME, MAX_DEPTH, UNSUPPORTED_WAT
+};
+use self::wit::{LPAREN, RPAREN};
+use self::component_text::{reference, anonymous, close};
+
+const OWNED: Str = "own";
+const BORROWED: Str = "borrow";
+const TEXT_BOOL: Str = "bool";
+const TEXT_S32: Str = "s32";
+const TEXT_U32: Str = "u32";
+const TEXT_S64: Str = "s64";
+const TEXT_U64: Str = "u64";
+const TEXT_STRING: Str = "string";
+const TEXT_ENUM: Str = "enum";
+const TEXT_CASE: Str = "case";
+const TEXT_VARIANT: Str = "variant";
+const TEXT_ERROR: Str = "error";
+const TEXT_RECORD: Str = "record";
+const TEXT_FIELD: Str = "field";
+const TEXT_OPTION: Str = "option";
+const TEXT_TUPLE: Str = "tuple";
+const NO_REFINEMENT: u8 = 0;
+const ABSENT: u8 = 0;
+const PRESENT: u8 = 1;
+
+pub struct Scope {
+    names: ChunkSeq[Cursor],
+    local: bool,
+    count: u64
+}
+
+pub fn scope(local: bool) -> Scope {
+    Scope { names: ChunkSeq::new[Cursor](), local, count: 0 }
+}
+
+fn emit(
+    in b: Slice[u8],
+    inout s: Scope,
+    inout dst: ChunkSeq[u8],
+    name: Cursor,
+    in entry: Slice[u8]
+) -> u64 eff [Fail[u64]] {
+    let id = s.names.len();
+    require(id < MAX_IMPORTS);
+    bind(in b, name, inout s.names);
+    if s.local {
+        dst.push(DECL_TYPE);
+        dst.extend(in entry);
+        s.count = s.count +% 1;
+    } else {
+        section(inout dst, TYPES, 1, in entry);
+    }
+    id
+}
+
+fn scalar(in b: Slice[u8], inout c: Cursor) -> u8 eff [Fail[u64]] {
+    let word = take(in b, inout c);
+    if named(in b, word, in TEXT_U32) {
+        return U32;
+    }
+    if named(in b, word, in TEXT_U64) {
+        return U64;
+    }
+    if named(in b, word, in TEXT_S32) {
+        return S32;
+    }
+    if named(in b, word, in TEXT_S64) {
+        return S64;
+    }
+    if named(in b, word, in TEXT_BOOL) {
+        return BOOL;
+    }
+    if named(in b, word, in TEXT_STRING) {
+        return STRING;
+    }
+    Fail::raise(UNSUPPORTED_WAT)
+}
+
+// Type indices in this profile fit the positive half of a one-byte s33.
+fn value(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s: Scope,
+    inout dst: ChunkSeq[u8],
+    depth: u64
+) -> u8 eff [Fail[u64]] {
+    let next = at(in b, c.pos);
+    if next == LPAREN {
+        return wrapping_u8(definition(in b, inout c, inout s, inout dst, anonymous(), depth));
+    }
+    if next == NAME {
+        let id = reference(in b, inout c, in s.names.as_slice());
+        require(id < MAX_IMPORTS);
+        return wrapping_u8(id);
+    }
+    scalar(in b, inout c)
+}
+
+pub fn definition(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s: Scope,
+    inout dst: ChunkSeq[u8],
+    name: Cursor,
+    depth: u64
+) -> u64 eff [Fail[u64]] {
+    require(depth < MAX_DEPTH);
+    expect(in b, inout c, in WAT_OPEN);
+    let word = take(in b, inout c);
+    let mut entry = ChunkSeq::new[u8]();
+    let own = named(in b, word, in OWNED);
+    if own || named(in b, word, in BORROWED) {
+        entry.push(if own { OWN } else { BORROW });
+        leb(inout entry, reference(in b, inout c, in s.names.as_slice()), false);
+    } else if named(in b, word, in TEXT_OPTION) {
+        entry.push(OPTION);
+        entry.push(value(in b, inout c, inout s, inout dst, depth +% 1));
+    } else if named(in b, word, in WAT_RESULT) {
+        entry.push(RESULT);
+        let mut probe = c;
+        if at(in b, c.pos) == RPAREN || head(in b, inout probe, in TEXT_ERROR) {
+            entry.push(ABSENT);
+        } else {
+            entry.push(PRESENT);
+            entry.push(value(in b, inout c, inout s, inout dst, depth +% 1));
+        }
+        if head(in b, inout c, in TEXT_ERROR) {
+            entry.push(PRESENT);
+            entry.push(value(in b, inout c, inout s, inout dst, depth +% 1));
+            close(in b, inout c);
+        } else {
+            entry.push(ABSENT);
+        }
+    } else {
+        let kind = if named(in b, word, in TEXT_ENUM) {
+            ENUM
+        } else if named(in b, word, in TEXT_VARIANT) {
+            VARIANT
+        } else if named(in b, word, in TEXT_RECORD) {
+            RECORD
+        } else if named(in b, word, in TEXT_TUPLE) {
+            TUPLE
+        } else {
+            return Fail::raise(UNSUPPORTED_WAT);
+        };
+        let mut count: u64 = 0;
+        let mut fields = ChunkSeq::new[u8]();
+        while at(in b, c.pos) != RPAREN {
+            require(count < MAX_IMPORTS);
+            if kind == RECORD {
+                require(head(in b, inout c, in TEXT_FIELD));
+            } else if kind == VARIANT {
+                require(head(in b, inout c, in TEXT_CASE));
+            }
+            if kind != TUPLE {
+                string(in b, inout c, inout fields);
+            }
+            if kind == VARIANT {
+                if at(in b, c.pos) == RPAREN {
+                    fields.push(ABSENT);
+                } else {
+                    fields.push(PRESENT);
+                    fields.push(value(in b, inout c, inout s, inout dst, depth +% 1));
+                }
+                fields.push(NO_REFINEMENT);
+            } else if kind != ENUM {
+                fields.push(value(in b, inout c, inout s, inout dst, depth +% 1));
+            }
+            if kind == VARIANT || kind == RECORD {
+                close(in b, inout c);
+            }
+            count = count +% 1;
+        }
+        entry.push(kind);
+        leb(inout entry, count, false);
+        entry.extend(in fields.as_slice());
+    }
+    close(in b, inout c);
+    emit(in b, inout s, inout dst, name, in entry.as_slice())
+}
+
+pub fn signature(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s: Scope,
+    inout dst: ChunkSeq[u8]
+) -> u64 eff [Fail[u64]] {
+    let mut params = ChunkSeq::new[u8]();
+    let mut count: u64 = 0;
+    while head(in b, inout c, in WAT_PARAM) {
+        require(count < FLAT_PARAM_LIMIT);
+        string(in b, inout c, inout params);
+        params.push(value(in b, inout c, inout s, inout dst, 0));
+        close(in b, inout c);
+        count = count +% 1;
+    }
+    let mut entry = ChunkSeq::new[u8]();
+    entry.push(TYPE_FUNC);
+    leb(inout entry, count, false);
+    entry.extend(in params.as_slice());
+    if head(in b, inout c, in WAT_RESULT) {
+        entry.push(SINGLE_RESULT);
+        entry.push(value(in b, inout c, inout s, inout dst, 0));
+        close(in b, inout c);
+    } else {
+        entry.push(RESULTS_LIST);
+        leb(inout entry, 0, false);
+    }
+    emit(in b, inout s, inout dst, anonymous(), in entry.as_slice())
+}

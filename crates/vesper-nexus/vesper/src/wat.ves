@@ -1,21 +1,22 @@
-// Bounded WAT reader for Nexus filters and the WasmFX Yield profile. Folded operands are lowered
+// Bounded WAT reader for Nexus filters, component modules and WasmFX. Folded operands are lowered
 // before their instruction. The existing binary validator checks types,
 // control flow and memory access before startup.
 use self::{U32_MAX_U64};
 use self::binary::{
-    Cursor, MAX_BINARY, INVALID, LINK_ERROR, WORD_BITS, LONG_BITS, OCTET_BITS, I32, I64, EMPTY,
-    CORE, MAGIC, MAGIC_BYTES, LEB_MASK, LEB_SIGN, LEB_MORE, LEB_BITS, require, named
+    Cursor, MAX_BINARY, INVALID, LINK_ERROR, WORD_BITS, LONG_BITS, OCTET_BITS, I32, I64, FUNCREF,
+    EMPTY, CORE, MAGIC, MAGIC_BYTES, LEB_MASK, LEB_SIGN, LEB_MORE, LEB_BITS, require, named
 };
 use self::module::{
     same, IMPORTS, TYPES, GLOBALS, FUNCTIONS, EXPORTS, START, CODE, FUNCTION, FUNCTION_IMPORT,
     MEMORY_IMPORT, MAX_TYPES, CONTINUATION, NULLABLE_REF_TYPE, REF, TAGS, ELEMENTS, DECLARATIVE,
-    EXCEPTION_TAG, FUNCTION_ELEMENT
+    EXCEPTION_TAG, FUNCTION_ELEMENT, MEMORY as MEMORY_SECTION, DATA, ACTIVE, MAX_SEGMENTS, TABLES
 };
 use self::validate::{ON_LABEL};
 use self::ops::{
-    CALL, REF_FUNC, CONT_NEW, RESUME, SUSPEND, TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR, BR_IF,
-    RETURN, DROP, SELECT, GET, GLOBAL_GET, LOAD32, alignment, MEM_SIZE, CONST32, CONST64, EQZ32,
-    EQZ64, ADD32, ADD64, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD, LOG2_VECTOR, LANE_BYTES
+    CALL, WRAP, EXTEND_S, EXTEND_U, REF_FUNC, CONT_NEW, RESUME, SUSPEND, TRAP, NOP, BLOCK, LOOP, IF,
+    ELSE, END, BR, BR_IF, RETURN, DROP, SELECT, GET, GLOBAL_GET, LOAD32, alignment, MEM_SIZE,
+    MEM_GROW, MISC_PREFIX, TABLE_GROW, TABLE_SIZE, REF_NULL, CONST32, CONST64, EQZ32, EQZ64, ADD32,
+    ADD64, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD, LOG2_VECTOR, LANE_BYTES
 };
 use self::float::{SIGN32, SIGN64, MASK64};
 use self::wit::{
@@ -24,11 +25,11 @@ use self::wit::{
 };
 
 pub const UNSUPPORTED_WAT: u64 = 35;
-const MAX_DEPTH: u64 = 64;
+pub const MAX_DEPTH: u64 = 64;
 const MAX_BINDINGS: u64 = 256;
-const QUOTE: u8 = 34;
+pub const QUOTE: u8 = 34;
 const ESCAPE: u8 = 92;
-const NAME: u8 = 36;
+pub const NAME: u8 = 36;
 const LOWER_F: u8 = 102;
 const UPPER_F: u8 = 70;
 const HEX_MARKER: u8 = 120;
@@ -37,11 +38,17 @@ const I64_LANES: u64 = 2;
 const MAX_ID_BYTES: u64 = 256;
 const ID_SYMBOLS: Str = "!#$%&'*+-./:<=>?@\\^_`|~";
 
-const WAT_OPEN: Str = "(";
+pub const WAT_OPEN: Str = "(";
 const WAT_CONST: Str = "const";
 const WAT_BR: Str = "br";
 const WAT_BR_IF: Str = "br_if";
 const WAT_MEMORY_SIZE: Str = "memory.size";
+const WAT_MEMORY_GROW: Str = "memory.grow";
+const WAT_TABLE: Str = "table";
+const WAT_FUNCREF: Str = "funcref";
+const WAT_TABLE_SIZE: Str = "table.size";
+const WAT_TABLE_GROW: Str = "table.grow";
+const WAT_REF_NULL: Str = "ref.null";
 const WAT_UNREACHABLE: Str = "unreachable";
 const WAT_NOP: Str = "nop";
 const WAT_RETURN: Str = "return";
@@ -57,24 +64,28 @@ const WAT_I64: Str = "i64";
 const WAT_BLOCK: Str = "block";
 const WAT_IF: Str = "if";
 const WAT_LOOP: Str = "loop";
-const WAT_RESULT: Str = "result";
-const WAT_CLOSE: Str = ")";
+pub const WAT_RESULT: Str = "result";
+pub const WAT_CLOSE: Str = ")";
 const WAT_THEN: Str = "then";
 const WAT_ELSE: Str = "else";
-const WAT_MEMORY: Str = "memory";
+const WAT_DATA: Str = "data";
+pub const WAT_MEMORY: Str = "memory";
 const WAT_MUT: Str = "mut";
+const WAT_WRAP: Str = "i32.wrap_i64";
+const WAT_EXTEND_S: Str = "i64.extend_i32_s";
+const WAT_EXTEND_U: Str = "i64.extend_i32_u";
 const WAT_I32_CONST: Str = "i32.const";
 const WAT_I64_CONST: Str = "i64.const";
-const WAT_EXPORT: Str = "export";
-const WAT_PARAM: Str = "param";
+pub const WAT_EXPORT: Str = "export";
+pub const WAT_PARAM: Str = "param";
 const WAT_LOCAL: Str = "local";
-const WAT_MODULE: Str = "module";
-const WAT_IMPORT: Str = "import";
+pub const WAT_MODULE: Str = "module";
+pub const WAT_IMPORT: Str = "import";
 const WAT_GLOBAL: Str = "global";
-const WAT_FUNC: Str = "func";
+pub const WAT_FUNC: Str = "func";
 const WAT_START: Str = "start";
 
-fn at(in b: Slice[u8], pos: u64) -> u8 {
+pub fn at(in b: Slice[u8], pos: u64) -> u8 {
     b.try_get(pos).unwrap_or(0)
 }
 
@@ -82,7 +93,7 @@ fn is_space(x: u8) -> bool {
     x == SPACE || x == LF || x == CR || x == TAB
 }
 
-fn skip(in b: Slice[u8], inout c: Cursor) eff [Fail[u64]] {
+pub fn skip(in b: Slice[u8], inout c: Cursor) eff [Fail[u64]] {
     while c.pos < c.end {
         let x = at(in b, c.pos);
         let y = at(in b, c.pos +% 1);
@@ -114,19 +125,46 @@ fn skip(in b: Slice[u8], inout c: Cursor) eff [Fail[u64]] {
     }
 }
 
-fn take(in b: Slice[u8], inout c: Cursor) -> Cursor eff [Fail[u64]] {
+fn hex_digit(x: u8) -> u64 eff [Fail[u64]] {
+    if x >= ZERO && x <= NINE {
+        widen_u64(x -% ZERO)
+    } else if x >= LOWER_A && x <= LOWER_F {
+        RADIX +% widen_u64(x -% LOWER_A)
+    } else if x >= UPPER_A && x <= UPPER_F {
+        RADIX +% widen_u64(x -% UPPER_A)
+    } else {
+        Fail::raise(INVALID)
+    }
+}
+
+// Hexadecimal escapes in WAT data may represent arbitrary bytes. Resolve
+// them after validating the source as UTF-8, before encoding the byte count.
+fn quoted_byte(in b: Slice[u8], inout pos: u64) -> u8 eff [Fail[u64]] {
+    let ch = at(in b, pos);
+    require(ch >= SPACE);
+    pos = pos +% 1;
+    if ch != ESCAPE {
+        return ch;
+    }
+    let first = at(in b, pos);
+    pos = pos +% 1;
+    if first == QUOTE || first == ESCAPE {
+        return first;
+    }
+    let hi = hex_digit(first);
+    let lo = hex_digit(at(in b, pos));
+    pos = pos +% 1;
+    wrapping_u8(hi *% HEX +% lo)
+}
+
+pub fn take(in b: Slice[u8], inout c: Cursor) -> Cursor eff [Fail[u64]] {
     let pos = c.pos;
     require(pos < c.end);
     let x = at(in b, pos);
     c.pos = c.pos +% 1;
     if x == QUOTE {
         while at(in b, c.pos) != QUOTE {
-            let ch = at(in b, c.pos);
-            require(ch >= SPACE);
-            if ch == ESCAPE {
-                return Fail::raise(UNSUPPORTED_WAT);
-            }
-            c.pos = c.pos +% 1;
+            let _ = quoted_byte(in b, inout c.pos);
         }
         c.pos = c.pos +% 1;
     } else if x != LPAREN && x != RPAREN {
@@ -145,11 +183,11 @@ fn take(in b: Slice[u8], inout c: Cursor) -> Cursor eff [Fail[u64]] {
     Cursor { pos, end }
 }
 
-fn expect(in b: Slice[u8], inout c: Cursor, in key: Str) eff [Fail[u64]] {
+pub fn expect(in b: Slice[u8], inout c: Cursor, in key: Str) eff [Fail[u64]] {
     require(named(in b, take(in b, inout c), in key));
 }
 
-fn eat(in b: Slice[u8], inout c: Cursor, in key: Str) -> bool eff [Fail[u64]] {
+pub fn eat(in b: Slice[u8], inout c: Cursor, in key: Str) -> bool eff [Fail[u64]] {
     let mut next = c;
     if c.pos == c.end || !named(in b, take(in b, inout next), in key) {
         return false;
@@ -158,7 +196,7 @@ fn eat(in b: Slice[u8], inout c: Cursor, in key: Str) -> bool eff [Fail[u64]] {
     true
 }
 
-fn head(in b: Slice[u8], inout c: Cursor, in key: Str) -> bool eff [Fail[u64]] {
+pub fn head(in b: Slice[u8], inout c: Cursor, in key: Str) -> bool eff [Fail[u64]] {
     let mut next = c;
     if !eat(in b, inout next, in WAT_OPEN) || !eat(in b, inout next, in key) {
         return false;
@@ -197,15 +235,7 @@ fn number(in b: Slice[u8], range: Cursor, bits: u64, signed: bool) -> u64 eff [F
             digit = false;
             continue;
         }
-        let d = if x >= ZERO && x <= NINE {
-            widen_u64(x -% ZERO)
-        } else if x >= LOWER_A && x <= LOWER_F {
-            RADIX +% widen_u64(x -% LOWER_A)
-        } else if x >= UPPER_A && x <= UPPER_F {
-            RADIX +% widen_u64(x -% UPPER_A)
-        } else {
-            return Fail::raise(INVALID);
-        };
+        let d = hex_digit(x);
         require(d < radix && value <= (limit -% d) / radix);
         value = value *% radix +% d;
         digit = true;
@@ -220,7 +250,7 @@ fn number(in b: Slice[u8], range: Cursor, bits: u64, signed: bool) -> u64 eff [F
     value
 }
 
-fn leb(inout dst: ChunkSeq[u8], value: u64, signed: bool) {
+pub fn leb(inout dst: ChunkSeq[u8], value: u64, signed: bool) {
     let extension = if signed && (value & SIGN64) != 0 {
         MASK64
     } else {
@@ -239,18 +269,18 @@ fn leb(inout dst: ChunkSeq[u8], value: u64, signed: bool) {
     }
 }
 
-fn fixed(inout dst: ChunkSeq[u8], value: u64, n: u64) {
+pub fn fixed(inout dst: ChunkSeq[u8], value: u64, n: u64) {
     for i in 0..n {
         dst.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(i *% OCTET_BITS))));
     }
 }
 
-fn sized(inout dst: ChunkSeq[u8], in bytes: Slice[u8]) {
+pub fn sized(inout dst: ChunkSeq[u8], in bytes: Slice[u8]) {
     leb(inout dst, bytes.len(), false);
     dst.extend(in bytes);
 }
 
-fn section(inout dst: ChunkSeq[u8], id: u8, count: u64, in payload: Slice[u8]) {
+pub fn section(inout dst: ChunkSeq[u8], id: u8, count: u64, in payload: Slice[u8]) {
     if count > 0 {
         dst.push(id);
         let mut prefix = ChunkSeq::new[u8]();
@@ -273,7 +303,7 @@ fn id_char(x: u8, in symbols: Str) -> bool {
     false
 }
 
-fn identifier(in b: Slice[u8], inout c: Cursor) -> Cursor eff [Fail[u64]] {
+pub fn identifier(in b: Slice[u8], inout c: Cursor) -> Cursor eff [Fail[u64]] {
     if at(in b, c.pos) != NAME {
         return Cursor { pos: 0, end: 0 };
     }
@@ -285,7 +315,7 @@ fn identifier(in b: Slice[u8], inout c: Cursor) -> Cursor eff [Fail[u64]] {
     id
 }
 
-fn bind(in b: Slice[u8], name: Cursor, inout names: ChunkSeq[Cursor]) eff [Fail[u64]] {
+pub fn bind(in b: Slice[u8], name: Cursor, inout names: ChunkSeq[Cursor]) eff [Fail[u64]] {
     require(names.len() < MAX_BINDINGS);
     if name.end > name.pos {
         for other in names.as_slice() {
@@ -295,7 +325,7 @@ fn bind(in b: Slice[u8], name: Cursor, inout names: ChunkSeq[Cursor]) eff [Fail[
     names.push(name);
 }
 
-fn resolve(
+pub fn resolve(
     in b: Slice[u8],
     name: Cursor,
     in names: Slice[Cursor],
@@ -425,7 +455,7 @@ fn memarg(in b: Slice[u8], inout c: Cursor, natural: u64, inout dst: ChunkSeq[u8
     leb(inout dst, offset, false);
 }
 
-const WAT_TYPE: Str = "type";
+pub const WAT_TYPE: Str = "type";
 const WAT_TAG: Str = "tag";
 const WAT_CONT: Str = "cont";
 const WAT_RESUME: Str = "resume";
@@ -462,7 +492,16 @@ fn symbols(in b: Slice[u8], source: Cursor, ring: bool) -> Symbols eff [Fail[u64
     while at(in b, c.pos) != RPAREN {
         expect(in b, inout c, in WAT_OPEN);
         let kind = take(in b, inout c);
-        if named(in b, kind, in WAT_FUNC) {
+        if !ring && named(in b, kind, in WAT_IMPORT) {
+            // Inspect the imported descriptor without changing the
+            // balanced scan that skips the complete import field.
+            let mut descriptor = c;
+            let _ = take(in b, inout descriptor);
+            let _ = take(in b, inout descriptor);
+            if head(in b, inout descriptor, in WAT_FUNC) {
+                bind(in b, identifier(in b, inout descriptor), inout s.functions);
+            }
+        } else if named(in b, kind, in WAT_FUNC) {
             bind(in b, identifier(in b, inout c), inout s.functions);
         } else if named(in b, kind, in WAT_GLOBAL) {
             bind(in b, identifier(in b, inout c), inout s.globals);
@@ -602,6 +641,36 @@ fn typed_instruction(
     in labels: Slice[Cursor],
     inout dst: ChunkSeq[u8]
 ) -> bool eff [Fail[u64]] {
+    if named(in b, name, in WAT_MEMORY_GROW) {
+        dst.push(MEM_GROW);
+        dst.push(0);
+        return true;
+    }
+    if named(in b, name, in WAT_REF_NULL) {
+        expect(in b, inout c, in WAT_FUNC);
+        dst.push(REF_NULL);
+        dst.push(FUNCREF);
+        return true;
+    }
+    let grow = named(in b, name, in WAT_TABLE_GROW);
+    if grow || named(in b, name, in WAT_TABLE_SIZE) {
+        dst.push(MISC_PREFIX);
+        leb(inout dst, if grow { TABLE_GROW } else { TABLE_SIZE }, false);
+        leb(inout dst, 0, false);
+        return true;
+    }
+    if named(in b, name, in WAT_WRAP) {
+        dst.push(WRAP);
+        return true;
+    }
+    if named(in b, name, in WAT_EXTEND_S) {
+        dst.push(EXTEND_S);
+        return true;
+    }
+    if named(in b, name, in WAT_EXTEND_U) {
+        dst.push(EXTEND_U);
+        return true;
+    }
     let call = named(in b, name, in WAT_CALL);
     if call || named(in b, name, in WAT_REF_FUNC) {
         dst.push(if call { CALL } else { REF_FUNC });
@@ -620,15 +689,17 @@ fn typed_instruction(
     dst.push(if resume_op { RESUME } else { CONT_NEW });
     leb(inout dst, resolve(in b, take(in b, inout c), in s.types.as_slice(), false), false);
     if resume_op {
-        if head(in b, inout c, in WAT_ON) {
-            dst.push(1);
-            dst.push(ON_LABEL);
-            leb(inout dst, resolve(in b, take(in b, inout c), in s.tags.as_slice(), false), false);
-            leb(inout dst, resolve(in b, take(in b, inout c), in labels, true), false);
+        let mut arms = ChunkSeq::new[u8]();
+        let mut count: u64 = 0;
+        while head(in b, inout c, in WAT_ON) {
+            arms.push(ON_LABEL);
+            leb(inout arms, resolve(in b, take(in b, inout c), in s.tags.as_slice(), false), false);
+            leb(inout arms, resolve(in b, take(in b, inout c), in labels, true), false);
             expect(in b, inout c, in WAT_CLOSE);
-        } else {
-            dst.push(0);
+            count = count +% 1;
         }
+        leb(inout dst, count, false);
+        dst.extend(in arms.as_slice());
     }
     true
 }
@@ -824,6 +895,14 @@ fn instruction(
 
 struct Sections {
     imports: ChunkSeq[u8],
+    imported: u64,
+    memory_imported: bool,
+    memory: ChunkSeq[u8],
+    memory_count: u64,
+    table: ChunkSeq[u8],
+    table_count: u64,
+    data: ChunkSeq[u8],
+    data_count: u64,
     init: ChunkSeq[u8],
     function_types: ChunkSeq[u8],
     functions: u64,
@@ -881,31 +960,95 @@ fn declarations_segment(
     dst.extend(in refs.as_slice());
 }
 
-fn string(in b: Slice[u8], inout c: Cursor, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
+pub fn string(in b: Slice[u8], inout c: Cursor, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
     require(at(in b, c.pos) == QUOTE);
     let value = take(in b, inout c);
-    let start = value.pos +% 1;
+    let mut pos = value.pos +% 1;
     let end = value.end -% 1;
-    sized(inout dst, in b[start..end]);
+    let mut decoded = ChunkSeq::new[u8]();
+    while pos < end {
+        decoded.push(quoted_byte(in b, inout pos));
+    }
+    sized(inout dst, in decoded.as_slice());
 }
 
-fn memory_import(in b: Slice[u8], inout c: Cursor, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
-    require(dst.len() < 1);
-    string(in b, inout c, inout dst);
-    string(in b, inout c, inout dst);
-    if !head(in b, inout c, in WAT_MEMORY) {
+fn import_field(
+    in b: Slice[u8],
+    inout c: Cursor,
+    in space: Symbols,
+    inout s.{imports, imported, memory_imported, types}: Sections
+) eff [Fail[u64]] {
+    string(in b, inout c, inout s.imports);
+    string(in b, inout c, inout s.imports);
+    if !space.ring && head(in b, inout c, in WAT_FUNC) {
+        let _ = identifier(in b, inout c);
+        let mut names = ChunkSeq::new[Cursor]();
+        let sig = signature(in b, inout c, in space, inout names, inout s.types, false);
+        s.imports.push(FUNCTION_IMPORT);
+        leb(inout s.imports, sig, false);
+        s.imported = s.imported +% 1;
+    } else if head(in b, inout c, in WAT_MEMORY) {
+        require(!s.memory_imported);
+        s.memory_imported = true;
+        let _ = identifier(in b, inout c);
+        s.imports.push(MEMORY_IMPORT);
+        limits(in b, inout c, inout s.imports, false);
+    } else {
         Fail::raise(UNSUPPORTED_WAT);
     }
-    let _ = identifier(in b, inout c);
+    expect(in b, inout c, in WAT_CLOSE);
+}
+
+fn limits(in b: Slice[u8], inout c: Cursor, inout dst: ChunkSeq[u8], table: bool) eff [Fail[u64]] {
     let min = number(in b, take(in b, inout c), WORD_BITS, false);
-    dst.push(MEMORY_IMPORT);
-    let maximum = at(in b, c.pos) != RPAREN;
+    let maximum = if table {
+        !eat(in b, inout c, in WAT_FUNCREF)
+    } else {
+        at(in b, c.pos) != RPAREN
+    };
     dst.push(if maximum { 1 } else { 0 });
     leb(inout dst, min, false);
     if maximum {
         leb(inout dst, number(in b, take(in b, inout c), WORD_BITS, false), false);
+        if table {
+            expect(in b, inout c, in WAT_FUNCREF);
+        }
     }
+}
+
+fn defined_memory(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s.{memory, memory_count, memory_imported, exports, exported}: Sections
+) eff [Fail[u64]] {
+    require(!s.memory_imported && s.memory_count == 0);
+    s.memory_count = 1;
+    let _ = identifier(in b, inout c);
+    while head(in b, inout c, in WAT_EXPORT) {
+        string(in b, inout c, inout s.exports);
+        s.exports.push(MEMORY_IMPORT);
+        leb(inout s.exports, 0, false);
+        s.exported = s.exported +% 1;
+        expect(in b, inout c, in WAT_CLOSE);
+    }
+    limits(in b, inout c, inout s.memory, false)
+}
+
+fn data_field(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s.{data, data_count}: Sections
+) eff [Fail[u64]] {
+    require(s.data_count < MAX_SEGMENTS);
+    require(head(in b, inout c, in WAT_I32_CONST));
+    let offset = number(in b, take(in b, inout c), WORD_BITS, true);
     expect(in b, inout c, in WAT_CLOSE);
+    leb(inout s.data, ACTIVE, false);
+    s.data.push(CONST32);
+    leb(inout s.data, offset, true);
+    s.data.push(END);
+    string(in b, inout c, inout s.data);
+    s.data_count = s.data_count +% 1;
 }
 
 fn global(in b: Slice[u8], inout c: Cursor, inout init: ChunkSeq[u8]) eff [Fail[u64]] {
@@ -987,9 +1130,9 @@ fn function(
     in b: Slice[u8],
     inout c: Cursor,
     in space: Symbols,
-    inout s.{function_types, functions, types, exports, exported, code}: Sections
+    inout s.{function_types, functions, imported, types, exports, exported, code}: Sections
 ) eff [Fail[u64]] {
-    let index = s.functions;
+    let index = s.imported +% s.functions;
     s.functions = s.functions +% 1;
     require(index < MAX_TYPES);
     let _ = identifier(in b, inout c);
@@ -1029,8 +1172,26 @@ pub fn compile(in b: Slice[u8], ring: bool) -> ChunkSeq[u8] eff [Fail[u64]] {
         Option::Some(_) => (),
         Option::None => return Fail::raise(INVALID),
     }
+    let mut c = Cursor { pos: 0, end: b.len() };
+    skip(in b, inout c);
+    require(head(in b, inout c, in WAT_MODULE));
+    let _ = identifier(in b, inout c);
+    let encoded = module_body(in b, inout c, ring);
+    require(c.pos == c.end);
+    encoded
+}
+
+pub fn module_body(in b: Slice[u8], inout c: Cursor, ring: bool) -> ChunkSeq[u8] eff [Fail[u64]] {
     let mut s = Sections {
         imports: ChunkSeq::new[u8](),
+        imported: 0,
+        memory_imported: false,
+        memory: ChunkSeq::new[u8](),
+        memory_count: 0,
+        table: ChunkSeq::new[u8](),
+        table_count: 0,
+        data: ChunkSeq::new[u8](),
+        data_count: 0,
         init: ChunkSeq::new[u8](),
         function_types: ChunkSeq::new[u8](),
         functions: 0,
@@ -1042,10 +1203,6 @@ pub fn compile(in b: Slice[u8], ring: bool) -> ChunkSeq[u8] eff [Fail[u64]] {
         exported: 0,
         code: ChunkSeq::new[u8]()
     };
-    let mut c = Cursor { pos: 0, end: b.len() };
-    skip(in b, inout c);
-    require(head(in b, inout c, in WAT_MODULE));
-    let _ = identifier(in b, inout c);
     let space = symbols(in b, c, ring);
     let mut explicit: u64 = 0;
     let mut defined = false;
@@ -1058,9 +1215,22 @@ pub fn compile(in b: Slice[u8], ring: bool) -> ChunkSeq[u8] eff [Fail[u64]] {
         let field = take(in b, inout c);
         if named(in b, field, in WAT_IMPORT) {
             require(!defined);
-            memory_import(in b, inout c, inout s.imports);
+            import_field(in b, inout c, in space, inout s);
         } else if named(in b, field, in WAT_MEMORY) {
-            return Fail::raise(LINK_ERROR);
+            if ring {
+                return Fail::raise(LINK_ERROR);
+            }
+            defined = true;
+            defined_memory(in b, inout c, inout s);
+        } else if !ring && named(in b, field, in WAT_TABLE) {
+            require(s.table_count == 0);
+            s.table_count = 1;
+            defined = true;
+            let _ = identifier(in b, inout c);
+            s.table.push(FUNCREF);
+            limits(in b, inout c, inout s.table, true);
+        } else if !ring && named(in b, field, in WAT_DATA) {
+            data_field(in b, inout c, inout s);
         } else if named(in b, field, in WAT_GLOBAL) {
             defined = true;
             global(in b, inout c, inout s.init);
@@ -1089,8 +1259,7 @@ pub fn compile(in b: Slice[u8], ring: bool) -> ChunkSeq[u8] eff [Fail[u64]] {
         }
         expect(in b, inout c, in WAT_CLOSE);
     }
-    require(c.pos == c.end);
-    if ring && s.imports.len() < 1 {
+    if ring && !s.memory_imported {
         return Fail::raise(LINK_ERROR);
     }
     let mut dst = ChunkSeq::new[u8]();
@@ -1098,9 +1267,12 @@ pub fn compile(in b: Slice[u8], ring: bool) -> ChunkSeq[u8] eff [Fail[u64]] {
     fixed(inout dst, CORE, MAGIC_BYTES);
     section(inout dst, TYPES, s.types.ranges.len(), in s.types.bytes.as_slice());
     if s.imports.len() > 0 {
-        section(inout dst, IMPORTS, 1, in s.imports.as_slice());
+        let count = s.imported +% (if s.memory_imported { 1 } else { 0 });
+        section(inout dst, IMPORTS, count, in s.imports.as_slice());
     }
     section(inout dst, FUNCTIONS, s.functions, in s.function_types.as_slice());
+    section(inout dst, TABLES, s.table_count, in s.table.as_slice());
+    section(inout dst, MEMORY_SECTION, s.memory_count, in s.memory.as_slice());
     section(inout dst, TAGS, space.tags.len(), in s.tags.as_slice());
     section(inout dst, GLOBALS, space.globals.len(), in s.init.as_slice());
     section(inout dst, EXPORTS, s.exported, in s.exports.as_slice());
@@ -1112,6 +1284,7 @@ pub fn compile(in b: Slice[u8], ring: bool) -> ChunkSeq[u8] eff [Fail[u64]] {
     }
     section(inout dst, ELEMENTS, s.segments, in s.entries.as_slice());
     section(inout dst, CODE, s.functions, in s.code.as_slice());
+    section(inout dst, DATA, s.data_count, in s.data.as_slice());
     require(dst.len() <= MAX_BINARY);
     dst
 }

@@ -1,0 +1,392 @@
+// Linear host obligations over the same generation-checked table as the
+// raw guest ABI. A refused operation gives the exact input back to its
+// caller. Only successful release and teardown consume the obligation.
+use self::{
+    WitTable, TableToken, wit_table_insert, wit_table_lookup, wit_table_begin, wit_table_end,
+    wit_table_drop, wit_table_transfer, TABLE_STATUS_OK, TABLE_STATUS_INVALID_HANDLE, wit_table,
+    wit_table_counts, TABLE_STATUS_ACTIVE_BORROWS, wit_table_reclaim, TABLE_STATUS_FOREIGN_OWNER,
+    TABLE_STATUS_UNAUTHORIZED, TABLE_STATUS_GENERATION_EXHAUSTED
+};
+
+pub const TABLE_STATUS_STILL_LIVE: u32 = 9;
+
+pub copy struct Own {}
+pub copy struct Lend {}
+
+pub linear struct Obligation[Kind] {
+    tenant: u64,
+    token: TableToken
+}
+
+pub linear struct Refusal[Kind] {
+    pub status: u32,
+    pub obligation: Obligation[Kind]
+}
+
+pub fn tenant[Kind](in item: Obligation[Kind]) -> u64 {
+    item.tenant
+}
+
+pub fn raw[Kind](in item: Obligation[Kind]) -> u64 {
+    item.token.raw
+}
+
+pub fn insert(inout table: WitTable, tenant: u64, value: u64) -> Result[Obligation[Own], u32] {
+    handle Fail[u32] in {
+        wit_table_insert(inout table, tenant, value)
+    } with {
+        return token => Result::Ok(Obligation { tenant, token }),
+        raise(status, _) => Result::Err(status),
+    }
+}
+
+pub fn lower(sink owner: Obligation[Own]) -> u64 {
+    let Obligation { tenant: _, token } = owner;
+    token.raw
+}
+
+pub fn lift(in table: WitTable, tenant: u64, raw: u64) -> Result[Obligation[Own], u32] {
+    let token = TableToken { issuer: table.issuer, raw };
+    handle Fail[u32] in {
+        wit_table_lookup(in table, tenant, token)
+    } with {
+        return _ => Result::Ok(Obligation { tenant, token }),
+        raise(status, _) => Result::Err(status),
+    }
+}
+
+pub fn begin(inout table: WitTable, in owner: Obligation[Own]) -> Result[Obligation[Lend], u32] {
+    let tenant = owner.tenant;
+    let token = owner.token;
+    handle Fail[u32] in {
+        wit_table_begin(inout table, tenant, token)
+    } with {
+        return _ => Result::Ok(Obligation { tenant, token }),
+        raise(status, _) => Result::Err(status),
+    }
+}
+
+pub fn get(in table: WitTable, in lend: Obligation[Lend]) -> Result[u64, u32] {
+    handle Fail[u32] in {
+        wit_table_lookup(in table, lend.tenant, lend.token)
+    } with {
+        return value => Result::Ok(value),
+        raise(status, _) => Result::Err(status),
+    }
+}
+
+pub fn reclaim(inout table: WitTable, tenant: u64) -> Result[ChunkSeq[u64], u32] {
+    handle Fail[u32] in {
+        wit_table_reclaim(inout table, tenant)
+    } with {
+        return values => Result::Ok(values),
+        raise(status, _) => Result::Err(status),
+    }
+}
+
+fn discharge[Kind](sink item: Obligation[Kind]) {
+    let Obligation { tenant: _, token: _ } = item;
+}
+
+pub fn end_lend(inout table: WitTable, sink lend: Obligation[Lend]) -> Result[(), Refusal[Lend]] {
+    let status = handle Fail[u32] in {
+        wit_table_end(inout table, lend.tenant, lend.token);
+        TABLE_STATUS_OK
+    } with {
+        return code => code,
+        raise(code, _) => code,
+    };
+    if status == TABLE_STATUS_OK {
+        discharge(sink lend);
+        Result::Ok(())
+    } else {
+        Result::Err(Refusal { status, obligation: lend })
+    }
+}
+
+pub fn release(inout table: WitTable, sink owner: Obligation[Own]) -> Result[u64, Refusal[Own]] {
+    let result: Result[u64, u32] = handle Fail[u32] in {
+        wit_table_drop(inout table, owner.tenant, owner.token)
+    } with {
+        return value => Result::Ok(value),
+        raise(code, _) => Result::Err(code),
+    };
+    match result {
+        Result::Ok(value) => {
+            discharge(sink owner);
+            Result::Ok(value)
+        },
+        Result::Err(status) => Result::Err(Refusal { status, obligation: owner }),
+    }
+}
+
+pub fn transfer(
+    inout table: WitTable,
+    sink owner: Obligation[Own],
+    tenant: u64
+) -> Result[Obligation[Own], Refusal[Own]] {
+    let result: Result[TableToken, u32] = handle Fail[u32] in {
+        wit_table_transfer(inout table, owner.tenant, owner.token, tenant)
+    } with {
+        return value => Result::Ok(value),
+        raise(code, _) => Result::Err(code),
+    };
+    match result {
+        Result::Ok(token) => {
+            discharge(sink owner);
+            Result::Ok(Obligation { tenant, token })
+        },
+        Result::Err(status) => Result::Err(Refusal { status, obligation: owner }),
+    }
+}
+
+fn check_stale(in table: WitTable, tenant: u64, token: TableToken) -> u32 {
+    handle Fail[u32] in {
+        wit_table_lookup(in table, tenant, token)
+    } with {
+        return _ => TABLE_STATUS_STILL_LIVE,
+        raise(code, _) => code,
+    }
+}
+
+// An issuer mismatch is never evidence of reclamation. Only a stale
+// generation in the issuing table discharges a surviving host reference.
+pub fn forget_reclaimed[Kind](
+    in table: WitTable,
+    sink item: Obligation[Kind]
+) -> Result[(), Refusal[Kind]] {
+    let status = check_stale(in table, item.tenant, item.token);
+    if status == TABLE_STATUS_INVALID_HANDLE {
+        discharge(sink item);
+        Result::Ok(())
+    } else {
+        Result::Err(Refusal { status, obligation: item })
+    }
+}
+
+test {
+    fn failed[T](sink rejection: Refusal[T]) -> bool {
+        let Refusal { status: _, obligation } = rejection;
+        discharge(sink obligation);
+        false
+    }
+
+    fn transferred(inout t: WitTable, sink item: Obligation[Own]) -> bool {
+        let before = raw(in item);
+        match transfer(inout t, sink item, 2) {
+            Result::Err(rejected) => failed(sink rejected),
+            Result::Ok(next) => {
+                let changed = tenant(in next) == 2 && raw(in next) != before;
+                match release(inout t, sink next) {
+                    Result::Ok(value) => changed && value == 42,
+                    Result::Err(rejected) => failed(sink rejected),
+                }
+            },
+        }
+    }
+
+    fn try_release(
+        inout t: WitTable,
+        sink item: Obligation[Own],
+        sink lend: Obligation[Lend]
+    ) -> bool {
+        match release(inout t, sink item) {
+            Result::Ok(_) => {
+                discharge(sink lend);
+                false
+            },
+            Result::Err(rejected) => {
+                let Refusal { status, obligation } = rejected;
+                match end_lend(inout t, sink lend) {
+                    Result::Ok(_) => {
+                        let ok = transferred(inout t, sink obligation);
+                        ok && status == TABLE_STATUS_ACTIVE_BORROWS
+                    },
+                    Result::Err(error) => {
+                        discharge(sink obligation);
+                        failed(sink error)
+                    },
+                }
+            },
+        }
+    }
+
+    fn exercise() -> bool eff [Fail[u32]] {
+        let mut t = wit_table(1, 2, 10);
+        let first = match insert(inout t, 1, 42) {
+            Result::Ok(item) => item,
+            Result::Err(_) => return false,
+        };
+        let owner = match lift(in t, 1, lower(sink first)) {
+            Result::Ok(item) => item,
+            Result::Err(_) => return false,
+        };
+        let lend = match begin(inout t, in owner) {
+            Result::Ok(item) => item,
+            Result::Err(_) => {
+                discharge(sink owner);
+                return false;
+            },
+        };
+        let correct = match get(in t, in lend) {
+            Result::Ok(value) => value == 42,
+            Result::Err(_) => false,
+        };
+        let released = try_release(inout t, sink owner, sink lend);
+        released && correct && wit_table_counts(in t).live == 0
+    }
+
+    fn test_refused_release_returns_the_live_owner() -> bool {
+        handle Fail[u32] in {
+            exercise()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn released(inout table: WitTable, sink item: Obligation[Own], expected: u64) -> bool {
+        match release(inout table, sink item) {
+            Result::Ok(value) => value == expected,
+            Result::Err(error) => failed(sink error),
+        }
+    }
+
+    fn foreign() -> bool eff [Fail[u32]] {
+        let mut source = wit_table(1, 1, 3);
+        let mut other = wit_table(2, 1, 3);
+        let a = match insert(inout source, 1, 42) {
+            Result::Ok(item) => item,
+            Result::Err(_) => return false,
+        };
+        let b = match insert(inout other, 1, 23) {
+            Result::Ok(item) => item,
+            Result::Err(_) => {
+                discharge(sink a);
+                return false;
+            },
+        };
+        let equal = raw(in a) == raw(in b);
+        let refused = match transfer(inout other, sink a, 2) {
+            Result::Ok(item) => {
+                discharge(sink item);
+                false
+            },
+            Result::Err(error) => {
+                let Refusal { status, obligation } = error;
+                let ok = released(inout source, sink obligation, 42);
+                ok && status == TABLE_STATUS_FOREIGN_OWNER
+            },
+        };
+        let unchanged = released(inout other, sink b, 23);
+        equal && refused && unchanged
+    }
+
+    fn test_other_table_with_the_same_guest_integer_cannot_transfer() -> bool {
+        handle Fail[u32] in {
+            foreign()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn forgotten[T](in t: WitTable, sink item: Obligation[T]) -> bool {
+        match forget_reclaimed(in t, sink item) {
+            Result::Ok(_) => true,
+            Result::Err(error) => failed(sink error),
+        }
+    }
+
+    fn teardown() -> bool eff [Fail[u32]] {
+        let mut t = wit_table(4, 1, 3);
+        let a = match insert(inout t, 1, 42) {
+            Result::Ok(item) => item,
+            Result::Err(_) => return false,
+        };
+        let error = match forget_reclaimed(in t, sink a) {
+            Result::Ok(_) => return false,
+            Result::Err(err) => err,
+        };
+        let Refusal { status, obligation } = error;
+        let lend = match begin(inout t, in obligation) {
+            Result::Ok(item) => item,
+            Result::Err(_) => {
+                discharge(sink obligation);
+                return false;
+            },
+        };
+        let reclaimed = match reclaim(inout t, 1) {
+            Result::Ok(values) => values.len() == 1 && values.try_get(0).unwrap_or(0) == 42,
+            Result::Err(_) => false,
+        };
+        let replacement = insert(inout t, 1, 23);
+        let stale = match get(in t, in lend) {
+            Result::Ok(_) => false,
+            Result::Err(code) => code == TABLE_STATUS_INVALID_HANDLE,
+        };
+        let ended = forgotten(in t, sink lend);
+        let dropped = forgotten(in t, sink obligation);
+        let intact = match replacement {
+            Result::Ok(item) => released(inout t, sink item, 23),
+            Result::Err(_) => false,
+        };
+        status == TABLE_STATUS_STILL_LIVE && reclaimed && stale && ended && dropped && intact
+    }
+
+    fn test_reclaim_ends_lends_and_invalidates_owners_across_slot_reuse() -> bool {
+        handle Fail[u32] in {
+            teardown()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn rejected_lift(in t: WitTable, tenant: u64, guest: u64, expected: u32) -> bool {
+        match lift(in t, tenant, guest) {
+            Result::Ok(item) => {
+                discharge(sink item);
+                false
+            },
+            Result::Err(code) => code == expected,
+        }
+    }
+
+    fn retirement() -> bool eff [Fail[u32]] {
+        let mut t = wit_table(4, 1, 1);
+        let guest = match insert(inout t, 1, 42) {
+            Result::Ok(item) => lower(sink item),
+            Result::Err(_) => return false,
+        };
+        if !rejected_lift(in t, 2, guest, TABLE_STATUS_UNAUTHORIZED) {
+            return false;
+        }
+        let a = match lift(in t, 1, guest) {
+            Result::Ok(item) => item,
+            Result::Err(_) => return false,
+        };
+        let error = match transfer(inout t, sink a, 2) {
+            Result::Ok(item) => {
+                discharge(sink item);
+                return false;
+            },
+            Result::Err(err) => err,
+        };
+        let Refusal { status, obligation } = error;
+        let ok = released(inout t, sink obligation, 42);
+        ok
+            && status == TABLE_STATUS_GENERATION_EXHAUSTED
+            && wit_table_counts(in t).retired == 1
+            && rejected_lift(in t, 1, guest, TABLE_STATUS_INVALID_HANDLE)
+    }
+
+    fn test_generation_exhaustion_returns_the_owner_for_retirement() -> bool {
+        handle Fail[u32] in {
+            retirement()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+}

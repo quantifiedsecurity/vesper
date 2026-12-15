@@ -73,6 +73,8 @@ pub copy struct Token {
 
 pub copy struct Member {
     owner: u64,
+    // A package during parsing, then the resolved interface or world.
+    target: u64,
     kind: u8,
     name: Cursor,
     prefix: Cursor,
@@ -81,6 +83,7 @@ pub copy struct Member {
 }
 
 pub copy struct Scope {
+    package: u64,
     name: Cursor,
     docs: Cursor,
     world: bool,
@@ -96,9 +99,8 @@ pub copy struct Version {
 }
 
 pub struct Document {
-    package: ChunkSeq[u8],
-    version: ChunkSeq[u8],
-    release: Version,
+    packages: ChunkSeq[PackageName],
+    current: u64,
     tokens: ChunkSeq[Token],
     items: ChunkSeq[Member],
     scopes: ChunkSeq[Scope],
@@ -276,6 +278,11 @@ fn lex(in b: Slice[u8]) -> ChunkSeq[Token] eff [Fail[u64]] {
                 }
                 pos = pos +% 1;
             }
+            // In a qualified use the last dot can introduce the list
+            // of imported names instead of another version identifier.
+            if b.try_get(pos -% 1).unwrap_or(END) == DOT {
+                pos = pos -% 1;
+            }
         } else {
             check(first != END && first != IDENT && first != NUMBER && first != KEYWORD);
             pos = pos +% 1;
@@ -359,10 +366,107 @@ pub fn scope(in doc: Document, n: u64) -> Scope eff [Fail[u64]] {
     }
 }
 
-pub fn find_scope(in b: Slice[u8], in doc: Document, name: Cursor) -> u64 eff [Fail[u64]] {
+// The root is a semicolon-terminated package. Nested package blocks
+// can precede or follow their users in the same source. Intern package
+// names at first use and resolve declarations after parsing the file.
+const ROOT_PACKAGE: u64 = 0;
+
+copy struct PackageName {
+    ns: Cursor,
+    name: Cursor,
+    version: Cursor,
+    release: Version,
+    declared: bool
+}
+
+copy struct Path {
+    package: u64,
+    name: Cursor
+}
+
+copy struct Alias {
+    owner: u64,
+    name: Cursor,
+    path: Path
+}
+
+fn package_id(
+    in b: Slice[u8],
+    inout doc: Document,
+    inout c: Cursor,
+    ns: Cursor,
+    name: Cursor,
+    declaration: bool
+) -> u64 eff [Fail[u64]] {
+    let mut v = PackageName {
+        ns,
+        name,
+        version: empty(),
+        release: Version { major: 0, minor: 0, patch: 0, pre: empty(), build: empty() },
+        declared: declaration
+    };
+    if eat(in doc, inout c, AT) {
+        let start = token(in doc, c).text.pos;
+        let release = version(in b, in doc, inout c);
+        v.release = release;
+        v.version = Cursor { pos: start, end: release.build.end };
+    }
+    for i in 0..doc.packages.len() {
+        if let Option::Some(old) = doc.packages.try_get(i) {
+            if same(in b, old.ns, ns)
+                && same(in b, old.name, name)
+                && same(in b, old.version, v.version)
+            {
+                if declaration {
+                    check(!old.declared);
+                    doc.packages.try_set(i, v);
+                }
+                return i;
+            }
+        }
+    }
+    if doc.packages.len() >= MAX_SCOPES {
+        return Fail::raise(TOO_LARGE);
+    }
+    let id = doc.packages.len();
+    doc.packages.push(v);
+    id
+}
+
+fn package_header(in b: Slice[u8], inout doc: Document, inout c: Cursor) -> u64 eff [Fail[u64]] {
+    let ns = ident(in doc, inout c);
+    expect(in doc, inout c, COLON);
+    let pkg = ident(in doc, inout c);
+    package_id(in b, inout doc, inout c, ns, pkg, true)
+}
+
+fn use_path(in b: Slice[u8], inout doc: Document, inout c: Cursor) -> Path eff [Fail[u64]] {
+    let ns = ident(in doc, inout c);
+    let mut after = c;
+    // A colon followed by the func keyword starts a root function.
+    if !eat(in doc, inout after, COLON) || token(in doc, after).kind != IDENT {
+        return Path { package: doc.current, name: ns };
+    }
+    c = after;
+    let pkg = ident(in doc, inout c);
+    expect(in doc, inout c, SLASH);
+    let name = ident(in doc, inout c);
+    let id = package_id(in b, inout doc, inout c, ns, pkg, false);
+    check(id != doc.current);
+    Path { package: id, name }
+}
+
+fn package_name(in doc: Document, id: u64) -> PackageName eff [Fail[u64]] {
+    match doc.packages.try_get(id) {
+        Option::Some(p) => p,
+        Option::None => Fail::raise(PARSE),
+    }
+}
+
+fn scope_id(in b: Slice[u8], in doc: Document, path: Path) -> u64 eff [Fail[u64]] {
     for i in 0..doc.scopes.len() {
         let s = scope(in doc, i);
-        if !s.world && same(in b, name, s.name) {
+        if s.package == path.package && same(in b, path.name, s.name) {
             return i;
         }
     }
@@ -424,7 +528,7 @@ fn resource(in b: Slice[u8], inout doc: Document, inout c: Cursor, m: Member) ef
             in b,
             inout doc,
             inout c,
-            Member { owner: m.owner, kind, name, prefix: m.name, docs, body: empty() }
+            Member { owner: m.owner, target: NONE, kind, name, prefix: m.name, docs, body: empty() }
         );
         if !keep {
             discard(inout doc, start);
@@ -443,6 +547,7 @@ fn member(
     let key = first.text;
     let mut m = Member {
         owner: doc.scopes.len(),
+        target: NONE,
         kind: FUNCTION,
         name: key,
         prefix: empty(),
@@ -456,7 +561,9 @@ fn member(
     expect(in doc, inout c, KEYWORD);
     if named(in b, key, in "use") {
         m.kind = USE;
-        m.prefix = ident(in doc, inout c);
+        let path = use_path(in b, inout doc, inout c);
+        m.prefix = path.name;
+        m.target = path.package;
         expect(in doc, inout c, DOT);
         expect(in doc, inout c, LBRACE);
         loop {
@@ -504,7 +611,9 @@ fn member(
     } else if named(in b, key, in "import") || named(in b, key, in "export") {
         check(world);
         let imported = named(in b, key, in "import");
-        m.name = ident(in doc, inout c);
+        let path = use_path(in b, inout doc, inout c);
+        m.name = path.name;
+        m.target = path.package;
         if eat(in doc, inout c, SEMI) {
             m.kind = if imported { IMPORT } else { EXPORT };
             add(inout doc, m);
@@ -515,7 +624,9 @@ fn member(
     } else if named(in b, key, in "include") {
         check(world);
         m.kind = INCLUDE;
-        m.name = ident(in doc, inout c);
+        let path = use_path(in b, inout doc, inout c);
+        m.name = path.name;
+        m.target = path.package;
         if !eat(in doc, inout c, SEMI) {
             check(named(in b, keyword(in doc, inout c), in "with"));
             expect(in doc, inout c, LBRACE);
@@ -527,16 +638,6 @@ fn member(
     } else {
         Fail::raise(PARSE);
     }
-}
-
-fn world_id(in b: Slice[u8], in doc: Document, name: Cursor) -> u64 eff [Fail[u64]] {
-    for i in 0..doc.scopes.len() {
-        let s = scope(in doc, i);
-        if s.world && same(in b, name, s.name) {
-            return i;
-        }
-    }
-    Fail::raise(PARSE)
 }
 
 // A world can include declarations from later worlds. Resolve each once,
@@ -643,7 +744,7 @@ fn merge_world(
     start: u64,
     directive: Member
 ) eff [Fail[u64]] {
-    let target = world_id(in b, in doc, directive.name);
+    let target = directive.target;
     let range = expansion.ranges.try_get(target).unwrap_or(empty());
     let mut rules = ChunkSeq::new[Rename]();
     let mut changed_types = false;
@@ -698,8 +799,10 @@ fn merge_world(
                     if m.kind == IMPORT_FUNC || m.kind == EXPORT_FUNC {
                         return Fail::raise(COLLISION);
                     }
-                    duplicate = true;
-                    break;
+                    if m.target == prior.target {
+                        duplicate = true;
+                        break;
+                    }
                 }
             }
         }
@@ -726,7 +829,7 @@ fn expand_scope(
     for i in members.pos..members.end {
         let m = item(in doc, i);
         if m.kind == INCLUDE {
-            let target = world_id(in b, in doc, m.name);
+            let target = m.target;
             expand_scope(in b, inout doc, inout expansion, target);
         }
     }
@@ -931,7 +1034,8 @@ fn attributes(in b: Slice[u8], in doc: Document, inout c: Cursor) -> bool eff [F
             check(named(in b, key, in "version"));
             let v = version(in b, in doc, inout c);
             if named(in b, name, in "since") {
-                check(!stable && !gated && doc.version.len() > 0 && released(in b, v, doc.release));
+                let pkg = package_name(in doc, doc.current);
+                check(!stable && !gated && pkg.version.end > 0 && released(in b, v, pkg.release));
                 stable = true;
             } else {
                 check(!deprecated && named(in b, name, in "deprecated"));
@@ -950,58 +1054,137 @@ fn discard(inout doc.{items}: Document, start: u64) {
     }
 }
 
-pub fn full_name(in b: Slice[u8], in doc: Document, name: Cursor, inout dst: ChunkSeq[u8]) {
-    dst.extend(in doc.package.as_slice());
+fn write_name(in b: Slice[u8], p: PackageName, name: Cursor, inout dst: ChunkSeq[u8]) {
+    dst.extend(in b[p.ns.pos..p.ns.end]);
+    dst.push(COLON);
+    dst.extend(in b[p.name.pos..p.name.end]);
     dst.push(SLASH);
     dst.extend(in b[name.pos..name.end]);
-    dst.extend(in doc.version.as_slice());
+    if p.version.pos < p.version.end {
+        dst.push(AT);
+        dst.extend(in b[p.version.pos..p.version.end]);
+    }
 }
 
-fn matches(in b: Slice[u8], in doc: Document, name: Cursor, in world: Str) -> bool {
-    if world.as_bytes().len() < 1 || named(in b, name, in world) {
-        return true;
+pub fn full_name(in b: Slice[u8], in doc: Document, s: Scope, inout dst: ChunkSeq[u8]) {
+    if let Option::Some(p) = doc.packages.try_get(s.package) {
+        write_name(in b, p, s.name, inout dst);
     }
-    let mut key = ChunkSeq::new[u8]();
-    full_name(in b, in doc, name, inout key);
+}
+
+fn matches(in b: Slice[u8], in doc: Document, s: Scope, in world: Str) -> bool eff [Fail[u64]] {
     let end = world.as_bytes().len();
-    if end != key.len() && end != key.len() -% doc.version.len() {
+    if end < 1 || named(in b, s.name, in world) {
+        return s.package == ROOT_PACKAGE;
+    }
+    let p = package_name(in doc, s.package);
+    let mut key = ChunkSeq::new[u8]();
+    write_name(in b, p, s.name, inout key);
+    let range = Cursor { pos: 0, end };
+    if end == key.len() {
+        return named(in key.as_slice(), range, in world);
+    }
+    // A versionless selector prefers the exact unversioned package.
+    // Otherwise only a unique matching version is unambiguous.
+    if p.version.pos == p.version.end
+        || key.len() != end +% 1 +% p.version.end -% p.version.pos
+        || !named(in key.as_slice(), range, in world)
+    {
         return false;
     }
-    let range = Cursor { pos: 0, end };
-    named(in key.as_slice(), range, in world)
+    for i in 0..doc.packages.len() {
+        let other = package_name(in doc, i);
+        if i != s.package && same(in b, p.ns, other.ns) && same(in b, p.name, other.name) {
+            return false;
+        }
+    }
+    true
 }
 
-// File-level uses can refer to later declarations, but not to other
-// aliases. Only the original declaration participates in world selection
-// and canonical names. Resolve aliases before expanding includes.
-fn resolve_uses(in b: Slice[u8], inout doc: Document, in aliases: Slice[Rename]) eff [Fail[u64]] {
-    for a in aliases {
-        let mut found = false;
-        for i in 0..doc.scopes.len() {
-            let name = scope(in doc, i).name;
-            check(!same(in b, a.original, name));
-            found = found || same(in b, a.replacement, name);
+copy struct Edge {
+    source: u64,
+    target: u64
+}
+
+const UNSEEN: u8 = 0;
+const VISITING: u8 = 1;
+const RESOLVED: u8 = 2;
+
+fn visit_package(id: u64, in edges: Slice[Edge], inout states: ChunkSeq[u8]) eff [Fail[u64]] {
+    let state = states.try_get(id).unwrap_or(VISITING);
+    check(state != VISITING);
+    if state == RESOLVED {
+        return;
+    }
+    states.try_set(id, VISITING);
+    for edge in edges {
+        if edge.source == id {
+            visit_package(edge.target, in edges, inout states);
         }
-        check(found);
+    }
+    states.try_set(id, RESOLVED);
+}
+
+// Resolve names once before world expansion so copied members retain
+// the original interface identity even if two packages use the same name.
+fn resolve_uses(in b: Slice[u8], inout doc: Document, in aliases: Slice[Alias]) eff [Fail[u64]] {
+    let mut edges = ChunkSeq::new[Edge]();
+    for a in aliases {
+        for i in 0..doc.scopes.len() {
+            let s = scope(in doc, i);
+            check(s.package != a.owner || !same(in b, a.name, s.name));
+        }
+        let id = scope_id(in b, in doc, a.path);
+        if a.owner != a.path.package {
+            // A qualified file-level use names an interface. A
+            // dependency world is selected by its full include path.
+            check(!scope(in doc, id).world);
+            edges.push(Edge { source: a.owner, target: a.path.package });
+        }
     }
     for i in 0..doc.items.len() {
         let mut m = item(in doc, i);
-        if m.kind == USE {
-            m.prefix = rename(in b, in aliases, m.prefix, false);
-        } else if m.kind == IMPORT || m.kind == EXPORT || m.kind == INCLUDE {
-            m.name = rename(in b, in aliases, m.name, false);
-        } else {
+        if m.kind != USE && m.kind != IMPORT && m.kind != EXPORT && m.kind != INCLUDE {
             continue;
         }
+        let source = scope(in doc, m.owner).package;
+        let name = if m.kind == USE { m.prefix } else { m.name };
+        let mut path = Path { package: m.target, name };
+        if path.package == source {
+            for a in aliases {
+                if source == a.owner && same(in b, a.name, name) {
+                    path = a.path;
+                    break;
+                }
+            }
+        }
+        if source != path.package {
+            edges.push(Edge { source, target: path.package });
+        }
+        m.target = scope_id(in b, in doc, path);
+        let s = scope(in doc, m.target);
+        check(s.world == (m.kind == INCLUDE));
+        if m.kind == USE {
+            m.prefix = s.name;
+        } else {
+            m.name = s.name;
+        }
         doc.items.try_set(i, m);
+    }
+    let mut states = ChunkSeq::new[u8]();
+    for i in 0..doc.packages.len() {
+        check(package_name(in doc, i).declared);
+        states.push(UNSEEN);
+    }
+    for i in 0..doc.packages.len() {
+        visit_package(i, in edges.as_slice(), inout states);
     }
 }
 
 pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
     let mut doc = Document {
-        package: ChunkSeq::new[u8](),
-        version: ChunkSeq::new[u8](),
-        release: Version { major: 0, minor: 0, patch: 0, pre: empty(), build: empty() },
+        packages: ChunkSeq::new[PackageName](),
+        current: ROOT_PACKAGE,
         tokens: lex(in b),
         items: ChunkSeq::new[Member](),
         scopes: ChunkSeq::new[Scope](),
@@ -1009,53 +1192,48 @@ pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
     };
     let mut c = Cursor { pos: 0, end: doc.tokens.len() };
     check(named(in b, keyword(in doc, inout c), in "package"));
-    let ns = ident(in doc, inout c);
-    expect(in doc, inout c, COLON);
-    let pkg = ident(in doc, inout c);
-    doc.package.extend(in b[ns.pos..ns.end]);
-    doc.package.push(COLON);
-    doc.package.extend(in b[pkg.pos..pkg.end]);
-    if eat(in doc, inout c, AT) {
-        let start = token(in doc, c).text.pos;
-        let release = version(in b, in doc, inout c);
-        let last = Cursor { pos: c.pos -% 1, end: c.pos };
-        let end = token(in doc, last).text.end;
-        doc.release = release;
-        doc.version.push(AT);
-        doc.version.extend(in b[start..end]);
-    }
+    let _ = package_header(in b, inout doc, inout c);
     expect(in doc, inout c, SEMI);
-    let mut aliases = ChunkSeq::new[Rename]();
+    let mut aliases = ChunkSeq::new[Alias]();
     while c.pos < c.end {
+        if doc.current != ROOT_PACKAGE && eat(in doc, inout c, RBRACE) {
+            doc.current = ROOT_PACKAGE;
+            continue;
+        }
         if doc.scopes.len() +% aliases.len() >= MAX_SCOPES {
             return Fail::raise(TOO_LARGE);
         }
         let key = token(in doc, c);
         let enabled = attributes(in b, in doc, inout c);
         let tag = keyword(in doc, inout c);
+        if named(in b, tag, in "package") {
+            check(doc.current == ROOT_PACKAGE && key.kind != AT);
+            let id = package_header(in b, inout doc, inout c);
+            doc.current = id;
+            expect(in doc, inout c, LBRACE);
+            continue;
+        }
         if named(in b, tag, in "use") {
             check(key.kind != AT);
-            let target = ident(in doc, inout c);
-            check(named(in b, keyword(in doc, inout c), in "as"));
-            let name = ident(in doc, inout c);
-            expect(in doc, inout c, SEMI);
-            for alias in aliases.as_slice() {
-                check(!same(in b, name, alias.original));
+            let path = use_path(in b, inout doc, inout c);
+            let mut name = path.name;
+            if !eat(in doc, inout c, SEMI) {
+                check(named(in b, keyword(in doc, inout c), in "as"));
+                name = ident(in doc, inout c);
+                expect(in doc, inout c, SEMI);
             }
-            aliases.push(Rename { original: name, replacement: target, is_type: false });
+            for alias in aliases.as_slice() {
+                check(alias.owner != doc.current || !same(in b, name, alias.name));
+            }
+            aliases.push(Alias { owner: doc.current, name, path });
             continue;
         }
         let is_world = named(in b, tag, in "world");
         check(is_world || named(in b, tag, in "interface"));
         let name = ident(in doc, inout c);
         for i in 0..doc.scopes.len() {
-            check(!same(in b, scope(in doc, i).name, name));
-        }
-        if enabled && is_world && matches(in b, in doc, name, in world) {
-            if doc.selected != NONE {
-                return Fail::raise(WORLD);
-            }
-            doc.selected = doc.scopes.len();
+            let s = scope(in doc, i);
+            check(s.package != doc.current || !same(in b, s.name, name));
         }
         expect(in doc, inout c, LBRACE);
         let pos = doc.items.len();
@@ -1076,17 +1254,26 @@ pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
             continue;
         }
         doc.scopes.push(Scope {
+            package: doc.current,
             name,
             docs: key.docs,
             world: is_world,
             members: Cursor { pos, end: doc.items.len() }
         });
     }
+    check(doc.current == ROOT_PACKAGE);
+    resolve_uses(in b, inout doc, in aliases.as_slice());
+    for i in 0..doc.scopes.len() {
+        let s = scope(in doc, i);
+        if s.world && matches(in b, in doc, s, in world) {
+            if doc.selected != NONE {
+                return Fail::raise(WORLD);
+            }
+            doc.selected = i;
+        }
+    }
     if doc.selected == NONE {
         return Fail::raise(WORLD);
-    }
-    if aliases.len() > 0 {
-        resolve_uses(in b, inout doc, in aliases.as_slice());
     }
     for i in 0..doc.items.len() {
         if item(in doc, i).kind == INCLUDE {

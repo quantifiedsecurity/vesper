@@ -22,8 +22,8 @@ use self::ops::{
 pub const TYPES: u8 = 1;
 pub const IMPORTS: u8 = 2;
 pub const FUNCTIONS: u8 = 3;
-const TABLES: u8 = 4;
-const MEMORY: u8 = 5;
+pub const TABLES: u8 = 4;
+pub const MEMORY: u8 = 5;
 pub const GLOBALS: u8 = 6;
 pub const TAGS: u8 = 13;
 const TAG_ORDER: u8 = 6;
@@ -32,14 +32,14 @@ pub const START: u8 = 8;
 pub const NO_START: u64 = 0xffffffffffffffff;
 pub const ELEMENTS: u8 = 9;
 pub const CODE: u8 = 10;
-const DATA: u8 = 11;
+pub const DATA: u8 = 11;
 const DATA_COUNT: u8 = 12;
 // Tags precede globals, and the data count precedes code.
 const DATA_COUNT_ORDER: u8 = 11;
 const CODE_ORDER: u8 = 12;
 const DATA_ORDER: u8 = 13;
-const MAX_SEGMENTS: u64 = 1024;
-const ACTIVE: u64 = 0;
+pub const MAX_SEGMENTS: u64 = 1024;
+pub const ACTIVE: u64 = 0;
 const PASSIVE: u64 = 1;
 const ACTIVE_MEMORY: u64 = 2;
 const ACTIVE_TABLE: u64 = 2;
@@ -72,13 +72,12 @@ pub const DECLARATIVE: u64 = 3;
 const ELEMENT_EXPRESSIONS: u64 = 4;
 pub const FUNCTION_ELEMENT: u8 = 0;
 pub const EXCEPTION_TAG: u8 = 0;
-const HANDLER_RESULTS: u64 = 2;
 pub const TYPE_INDEX_BITS: u64 = 33;
 // Internal types for the stack-switching profile. All admitted
 // continuations share the same structural type () -> i32.
 pub const CONT_REF: u8 = 1;
 pub const NULLABLE_CONT: u8 = 2;
-pub const YIELD_PAIR: u8 = 4;
+pub const YIELD_RESULTS: u8 = 4;
 pub const CONT_TYPE: u8 = 5;
 pub const MULTI_RESULT: u8 = 6;
 pub const ARRAY_TYPE: u8 = 7;
@@ -118,6 +117,13 @@ const HAS_MAXIMUM: u8 = 1;
 const WIDE_INDEX: u8 = 4;
 const RING_MODULE: Str = "nexus";
 const RING_MEMORY: Str = "ring";
+
+// A core instantiation argument exposes only the exports of the
+// instance passed under that name. Each range indexes the flat link list.
+pub copy struct Scope {
+    name: Cursor,
+    exports: Cursor
+}
 
 pub copy struct Link {
     name: Cursor,
@@ -473,6 +479,7 @@ pub struct Module {
     passive_bytes: ChunkSeq[u8],
     entry: u64,
     start: u64,
+    post: u64,
     memory: bool,
     imported_memory: bool,
     shared_memory: bool
@@ -579,7 +586,7 @@ pub fn indexed_heap(t: Signature) -> u8 eff [Fail[u64]] {
         require(t.canonical <= widen_u64(ARRAY_INDEX_MASK));
         return ARRAY_REF | ABSTRACT_NULLABLE | wrapping_u8(t.canonical);
     }
-    require(t.result != CONT_TYPE && t.result != YIELD_PAIR);
+    require(t.result != CONT_TYPE && t.result != YIELD_RESULTS);
     require(t.canonical <= widen_u64(TYPE_INDEX_MASK));
     TYPED_FUNC | wrapping_u8(t.canonical)
 }
@@ -601,10 +608,16 @@ pub fn function_heap_type(
 fn continuation_result(
     in bytes: Slice[u8],
     cursor: Cursor,
+    count: u64,
     in types: Slice[Signature]
 ) -> bool eff [Fail[u64]] {
     let mut c = cursor;
-    if read(in bytes, inout c) != I32 || read(in bytes, inout c) != REF {
+    for i in 1..count {
+        if !scalar(read(in bytes, inout c)) {
+            return false;
+        }
+    }
+    if read(in bytes, inout c) != REF {
         return false;
     }
     let id = leb(in bytes, inout c, TYPE_INDEX_BITS, true);
@@ -715,11 +728,15 @@ fn signature(
     require(n <= MAX_LOCALS);
     let start = sig.base +% values.len();
     sig.returns = Cursor { pos: start, end: start +% n };
-    if n == HANDLER_RESULTS && continuation_result(in bytes, c, in types) {
-        require(sig.group.end == sig.group.pos +% 1);
-        require(arity == 0 && valtype(in bytes, inout c) == I32 && read(in bytes, inout c) == REF);
+    if n > 0 && continuation_result(in bytes, c, n, in types) {
+        require(sig.group.end == sig.group.pos +% 1 && arity == 0);
+        // Store the tag payload as an ordinary tuple. The handler
+        // marker represents its final non-null continuation.
+        tuple(in bytes, inout c, in types, n -% 1, false, inout values);
+        sig.returns.end = sig.base +% values.len();
+        require(read(in bytes, inout c) == REF);
         cont_type(in types, leb(in bytes, inout c, TYPE_INDEX_BITS, true));
-        sig.result = YIELD_PAIR;
+        sig.result = YIELD_RESULTS;
     } else if n > 0 {
         tuple(in bytes, inout c, in types, n, false, inout values);
         sig.returns.end = sig.base +% values.len();
@@ -775,7 +792,7 @@ fn value_position(sig: Signature, i: u64) -> u64 {
 }
 
 fn comparable(sig: Signature) -> bool {
-    sig.result != CONT_TYPE && sig.result != YIELD_PAIR
+    sig.result != CONT_TYPE && sig.result != YIELD_RESULTS
 }
 
 fn matching_group(
@@ -1180,6 +1197,24 @@ fn find(in bytes: Slice[u8], in links: Slice[Link], field: Cursor) -> u64 eff [F
     Fail::raise(LINK_ERROR)
 }
 
+fn scoped(
+    in bytes: Slice[u8],
+    in links: Slice[Link],
+    in scopes: Slice[Scope],
+    module: Cursor,
+    field: Cursor
+) -> u64 eff [Fail[u64]] {
+    for i in 0..scopes.len() {
+        if let Option::Some(scope) = scopes.try_get(i) {
+            if same(in bytes, scope.name, module) {
+                let r = scope.exports;
+                return find(in bytes, in links[r.pos..r.end], field);
+            }
+        }
+    }
+    Fail::raise(LINK_ERROR)
+}
+
 fn resolve(
     in bytes: Slice[u8],
     module: Cursor,
@@ -1344,6 +1379,18 @@ pub fn read_module(
     namespace: Cursor,
     in links: Slice[Link]
 ) -> Module eff [Fail[u64]] {
+    let scopes = ChunkSeq::new[Scope]();
+    read_scoped(in bytes, range, memory_size, namespace, in links, in scopes.as_slice())
+}
+
+pub fn read_scoped(
+    in bytes: Slice[u8],
+    range: Cursor,
+    memory_size: u64,
+    namespace: Cursor,
+    in links: Slice[Link],
+    in scopes: Slice[Scope]
+) -> Module eff [Fail[u64]] {
     let empty = ChunkSeq::new[Function]();
     let globals = ChunkSeq::new[Global]();
     let types = ChunkSeq::new[Signature]();
@@ -1356,6 +1403,7 @@ pub fn read_module(
         memory_size,
         namespace,
         in links,
+        in scopes,
         in empty.as_slice(),
         in storage,
         in globals.as_slice(),
@@ -1498,6 +1546,7 @@ pub fn read_linked(
     memory_size: u64,
     namespace: Cursor,
     in links: Slice[Link],
+    in scopes: Slice[Scope],
     in provider: Slice[Function],
     in storage: StorageExports,
     in provider_globals: Slice[Global],
@@ -1606,7 +1655,10 @@ pub fn read_linked(
                         functions.push(Function { signature: t, base: 0, count: 0, body: empty });
                         continue;
                     }
-                    if !storage.attaching && !same(in bytes, module, namespace) {
+                    if scopes.len() < 1
+                        && !storage.attaching
+                        && !same(in bytes, module, namespace)
+                    {
                         if let Option::Some(extra) = secondary {
                             if !same(in bytes, module, extra.namespace) {
                                 return Fail::raise(LINK_ERROR);
@@ -1626,15 +1678,11 @@ pub fn read_linked(
                         }
                         return Fail::raise(LINK_ERROR);
                     }
-                    let symbol = resolve(
-                        in bytes,
-                        module,
-                        namespace,
-                        field,
-                        kind,
-                        in links,
-                        in storage
-                    );
+                    let symbol = if scopes.len() > 0 {
+                        scoped(in bytes, in links, in scopes, module, field)
+                    } else {
+                        resolve(in bytes, module, namespace, field, kind, in links, in storage)
+                    };
                     if provider.len() > 0 {
                         functions.push(import_function(
                             in provider,
@@ -1789,6 +1837,10 @@ pub fn read_linked(
                         true
                     } else if provider.len() > 0 {
                         false
+                    } else if scopes.len() > 0 {
+                        shared_memory = scoped(in bytes, in links, in scopes, module, field)
+                            == SHARED_MEMORY;
+                        shared_memory
                     } else if shared_memory {
                         find(in bytes, in links, field) == SHARED_MEMORY
                     } else {
@@ -2222,6 +2274,7 @@ pub fn read_linked(
         passive_bytes,
         entry: 0,
         start,
+        post: NO_START,
         memory,
         imported_memory,
         shared_memory

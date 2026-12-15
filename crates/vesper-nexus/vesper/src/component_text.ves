@@ -1,0 +1,569 @@
+// Read the component text profile used by the plugin host. Emit ordinary
+// component sections so text and binary guests use the same type checks,
+// linker, startup transaction and fuel accounting.
+use self::binary::{
+    Cursor, COMPONENT, MAX_BINARY, MAX_IMPORTS, INVALID, MAGIC, MAGIC_BYTES, require
+};
+use self::component::{
+    CORE_MODULE, CORE_INSTANCES, ALIASES, TYPES, CANON, IMPORTS, EXPORTS, TYPE_INSTANCE,
+    MEMORY_KIND, DECL_EXPORT, CORE_KIND, FUNCTION_KIND, TYPE_KIND, INSTANCE_KIND, SUB_RESOURCE,
+    IMPORT_NAME, INSTANCE_EXPORT, CORE_EXPORT, LIFT, LOWER, RESOURCE_DROP, SYNC, POST_RETURN_OPTION,
+    INSTANTIATE, FROM_EXPORTS, CORE_INSTANCE, INFERRED_TYPE, EXPLICIT_TYPE
+};
+use self::wit::{LPAREN, RPAREN};
+use self::component_types::{Scope, scope, definition, signature};
+use self::module::{same};
+use self::kv::{DECL_ALIAS, OUTER, EQUALITY, MEMORY_OPTION, MAX_OPTIONS, NESTED, INSTANCES};
+use self::host::{UTF8, UTF16, COMPACT};
+use self::wat::{
+    at, take, skip, expect, eat, head, identifier, bind, resolve, leb, section, fixed, sized,
+    string, module_body, UNSUPPORTED_WAT, QUOTE, WAT_OPEN, WAT_CLOSE, WAT_IMPORT, WAT_EXPORT,
+    WAT_MODULE, WAT_FUNC, WAT_TYPE, WAT_MEMORY, NAME
+};
+
+const EQUAL: Str = "eq";
+const COMPONENT_TEXT: Str = "component";
+const INSTANCE: Str = "instance";
+const SUB: Str = "sub";
+const RESOURCE: Str = "resource";
+const CORE: Str = "core";
+const ALIAS: Str = "alias";
+const CANONICAL: Str = "canon";
+const LOWERING: Str = "lower";
+const LIFTING: Str = "lift";
+const DROP: Str = "resource.drop";
+const POST_RETURN: Str = "post-return";
+const MAKE: Str = "instantiate";
+const WITH: Str = "with";
+const TEXT_UTF8: Str = "string-encoding=utf8";
+const TEXT_UTF16: Str = "string-encoding=utf16";
+const TEXT_COMPACT: Str = "string-encoding=latin1+utf16";
+
+struct Space {
+    modules: ChunkSeq[Cursor],
+    interfaces: ChunkSeq[Cursor],
+    types: Scope,
+    nested: ChunkSeq[Cursor],
+    memories: ChunkSeq[Cursor],
+    core: ChunkSeq[Cursor],
+    instances: ChunkSeq[Cursor],
+    functions: ChunkSeq[Cursor]
+}
+
+pub fn anonymous() -> Cursor {
+    Cursor { pos: 0, end: 0 }
+}
+
+pub fn reference(in b: Slice[u8], inout c: Cursor, in names: Slice[Cursor]) -> u64 eff [Fail[u64]] {
+    let id = resolve(in b, take(in b, inout c), in names, false);
+    require(id < names.len());
+    id
+}
+
+pub fn close(in b: Slice[u8], inout c: Cursor) eff [Fail[u64]] {
+    expect(in b, inout c, in WAT_CLOSE)
+}
+
+fn local_type(
+    in b: Slice[u8],
+    inout c: Cursor,
+    in outer: Slice[Cursor],
+    inout types: Scope,
+    inout entries: ChunkSeq[u8],
+    inout declaration: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let name = identifier(in b, inout c);
+    declaration.push(TYPE_KIND);
+    if head(in b, inout c, in SUB) {
+        expect(in b, inout c, in RESOURCE);
+        declaration.push(SUB_RESOURCE);
+    } else {
+        require(head(in b, inout c, in EQUAL));
+        let target = take(in b, inout c);
+        let mut index = types.names.len();
+        for i in 0..types.names.len() {
+            if let Option::Some(local) = types.names.try_get(i) {
+                if same(in b, target, local) {
+                    index = i;
+                }
+            }
+        }
+        if index == types.names.len() {
+            // Import the outer definition before exporting a fresh
+            // local type bound to that exact definition.
+            require(at(in b, target.pos) == NAME);
+            let id = resolve(in b, target, in outer, false);
+            entries.push(DECL_ALIAS);
+            entries.push(TYPE_KIND);
+            entries.push(OUTER);
+            leb(inout entries, 1, false);
+            leb(inout entries, id, false);
+            types.names.push(anonymous());
+            types.count = types.count +% 1;
+        }
+        declaration.push(EQUALITY);
+        leb(inout declaration, index, false);
+    }
+    close(in b, inout c);
+    bind(in b, name, inout types.names);
+}
+
+fn interface(
+    in b: Slice[u8],
+    inout c: Cursor,
+    in outer: Slice[Cursor],
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let mut entries = ChunkSeq::new[u8]();
+    let mut local = scope(true);
+    while at(in b, c.pos) == LPAREN {
+        if head(in b, inout c, in WAT_TYPE) {
+            let name = identifier(in b, inout c);
+            let _ = definition(in b, inout c, inout local, inout entries, name, 0);
+        } else {
+            require(head(in b, inout c, in WAT_EXPORT));
+            let mut entry = ChunkSeq::new[u8]();
+            entry.push(DECL_EXPORT);
+            entry.push(IMPORT_NAME);
+            string(in b, inout c, inout entry);
+            if head(in b, inout c, in WAT_TYPE) {
+                local_type(in b, inout c, in outer, inout local, inout entries, inout entry);
+            } else {
+                require(head(in b, inout c, in WAT_FUNC));
+                let id = signature(in b, inout c, inout local, inout entries);
+                entry.push(FUNCTION_KIND);
+                leb(inout entry, id, false);
+            }
+            close(in b, inout c);
+            entries.extend(in entry.as_slice());
+            local.count = local.count +% 1;
+        }
+        close(in b, inout c);
+        require(local.count <= MAX_IMPORTS);
+    }
+    let mut ty = ChunkSeq::new[u8]();
+    ty.push(TYPE_INSTANCE);
+    leb(inout ty, local.count, false);
+    ty.extend(in entries.as_slice());
+    section(inout dst, TYPES, 1, in ty.as_slice());
+}
+
+fn import_item(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s: Space,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let mut entry = ChunkSeq::new[u8]();
+    entry.push(IMPORT_NAME);
+    string(in b, inout c, inout entry);
+    if head(in b, inout c, in INSTANCE) {
+        bind(in b, identifier(in b, inout c), inout s.interfaces);
+        interface(in b, inout c, in s.types.names.as_slice(), inout dst);
+        entry.push(INSTANCE_KIND);
+        leb(inout entry, s.types.names.len(), false);
+        s.types.names.push(anonymous());
+    } else if head(in b, inout c, in WAT_FUNC) {
+        bind(in b, identifier(in b, inout c), inout s.functions);
+        let id = signature(in b, inout c, inout s.types, inout dst);
+        entry.push(FUNCTION_KIND);
+        leb(inout entry, id, false);
+    } else {
+        require(head(in b, inout c, in WAT_TYPE));
+        let name = identifier(in b, inout c);
+        require(head(in b, inout c, in EQUAL));
+        entry.push(TYPE_KIND);
+        entry.push(EQUALITY);
+        leb(inout entry, reference(in b, inout c, in s.types.names.as_slice()), false);
+        bind(in b, name, inout s.types.names);
+        close(in b, inout c);
+    }
+    close(in b, inout c);
+    section(inout dst, IMPORTS, 1, in entry.as_slice());
+}
+
+fn item_ref(
+    in b: Slice[u8],
+    inout c: Cursor,
+    in s: Space,
+    inout entry: ChunkSeq[u8]
+) -> u8 eff [Fail[u64]] {
+    let mut kind = TYPE_KIND;
+    let id = if head(in b, inout c, in WAT_FUNC) {
+        kind = FUNCTION_KIND;
+        reference(in b, inout c, in s.functions.as_slice())
+    } else if head(in b, inout c, in INSTANCE) {
+        kind = INSTANCE_KIND;
+        reference(in b, inout c, in s.interfaces.as_slice())
+    } else {
+        require(head(in b, inout c, in WAT_TYPE));
+        reference(in b, inout c, in s.types.names.as_slice())
+    };
+    close(in b, inout c);
+    entry.push(kind);
+    leb(inout entry, id, false);
+    kind
+}
+
+fn export_item(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s: Space,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let name = identifier(in b, inout c);
+    let mut entry = ChunkSeq::new[u8]();
+    entry.push(IMPORT_NAME);
+    string(in b, inout c, inout entry);
+    let kind = item_ref(in b, inout c, in s, inout entry);
+    if kind == FUNCTION_KIND && head(in b, inout c, in WAT_FUNC) {
+        let id = signature(in b, inout c, inout s.types, inout dst);
+        entry.push(EXPLICIT_TYPE);
+        entry.push(FUNCTION_KIND);
+        leb(inout entry, id, false);
+        close(in b, inout c);
+    } else {
+        entry.push(INFERRED_TYPE);
+    }
+    if kind == TYPE_KIND {
+        bind(in b, name, inout s.types.names);
+    } else if kind == INSTANCE_KIND {
+        bind(in b, name, inout s.interfaces);
+    } else {
+        bind(in b, name, inout s.functions);
+    }
+    section(inout dst, EXPORTS, 1, in entry.as_slice());
+}
+
+fn instantiate(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s: Space,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let name = identifier(in b, inout c);
+    require(head(in b, inout c, in MAKE));
+    let component = reference(in b, inout c, in s.nested.as_slice());
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    while head(in b, inout c, in WITH) {
+        require(count < MAX_IMPORTS);
+        string(in b, inout c, inout fields);
+        let _ = item_ref(in b, inout c, in s, inout fields);
+        close(in b, inout c);
+        count = count +% 1;
+    }
+    close(in b, inout c);
+    let mut entry = ChunkSeq::new[u8]();
+    entry.push(INSTANTIATE);
+    leb(inout entry, component, false);
+    leb(inout entry, count, false);
+    entry.extend(in fields.as_slice());
+    section(inout dst, INSTANCES, 1, in entry.as_slice());
+    bind(in b, name, inout s.interfaces);
+}
+
+fn alias(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s: Space,
+    inout dst: ChunkSeq[u8],
+    kind: u8
+) eff [Fail[u64]] {
+    let mut entry = ChunkSeq::new[u8]();
+    if kind == CORE_KIND || kind == MEMORY_KIND {
+        entry.push(CORE_KIND);
+        entry.push(kind);
+        entry.push(CORE_EXPORT);
+        leb(inout entry, reference(in b, inout c, in s.instances.as_slice()), false);
+        if kind == CORE_KIND {
+            s.core.push(anonymous());
+        }
+    } else {
+        entry.push(kind);
+        entry.push(INSTANCE_EXPORT);
+        leb(inout entry, reference(in b, inout c, in s.interfaces.as_slice()), false);
+    }
+    string(in b, inout c, inout entry);
+    section(inout dst, ALIASES, 1, in entry.as_slice());
+}
+
+fn lower(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s: Space,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let name = identifier(in b, inout c);
+    require(head(in b, inout c, in CANONICAL));
+    let mut entry = ChunkSeq::new[u8]();
+    if eat(in b, inout c, in DROP) {
+        entry.push(RESOURCE_DROP);
+        leb(inout entry, reference(in b, inout c, in s.types.names.as_slice()), false);
+    } else {
+        expect(in b, inout c, in LOWERING);
+        require(head(in b, inout c, in WAT_FUNC));
+        let mut probe = c;
+        let _ = take(in b, inout probe);
+        let id = if at(in b, probe.pos) == QUOTE {
+            let next = s.functions.len();
+            alias(in b, inout c, inout s, inout dst, FUNCTION_KIND);
+            s.functions.push(anonymous());
+            next
+        } else {
+            reference(in b, inout c, in s.functions.as_slice())
+        };
+        close(in b, inout c);
+        entry.push(LOWER);
+        entry.push(SYNC);
+        leb(inout entry, id, false);
+        options(in b, inout c, inout s, inout dst, inout entry, false);
+    }
+    close(in b, inout c);
+    bind(in b, name, inout s.core);
+    section(inout dst, CANON, 1, in entry.as_slice());
+}
+
+fn adapter(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s: Space,
+    inout dst: ChunkSeq[u8],
+    name: Cursor
+) eff [Fail[u64]] {
+    let mut fields = ChunkSeq::new[u8]();
+    let mut count: u64 = 0;
+    while head(in b, inout c, in WAT_EXPORT) {
+        require(count < MAX_IMPORTS);
+        string(in b, inout c, inout fields);
+        if head(in b, inout c, in WAT_MEMORY) {
+            fields.push(MEMORY_KIND);
+            leb(inout fields, reference(in b, inout c, in s.memories.as_slice()), false);
+        } else {
+            require(head(in b, inout c, in WAT_FUNC));
+            fields.push(CORE_KIND);
+            leb(inout fields, reference(in b, inout c, in s.core.as_slice()), false);
+        }
+        close(in b, inout c);
+        close(in b, inout c);
+        count = count +% 1;
+    }
+    let mut entry = ChunkSeq::new[u8]();
+    entry.push(FROM_EXPORTS);
+    leb(inout entry, count, false);
+    entry.extend(in fields.as_slice());
+    section(inout dst, CORE_INSTANCES, 1, in entry.as_slice());
+    bind(in b, name, inout s.instances);
+}
+
+fn instance(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s: Space,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let name = identifier(in b, inout c);
+    if !head(in b, inout c, in MAKE) {
+        return adapter(in b, inout c, inout s, inout dst, name);
+    }
+    let module = reference(in b, inout c, in s.modules.as_slice());
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    while head(in b, inout c, in WITH) {
+        require(count < MAX_IMPORTS);
+        string(in b, inout c, inout fields);
+        require(head(in b, inout c, in INSTANCE));
+        let id = if at(in b, c.pos) == LPAREN {
+            adapter(in b, inout c, inout s, inout dst, anonymous());
+            s.instances.len() -% 1
+        } else {
+            reference(in b, inout c, in s.instances.as_slice())
+        };
+        fields.push(CORE_INSTANCE);
+        leb(inout fields, id, false);
+        close(in b, inout c);
+        close(in b, inout c);
+        count = count +% 1;
+    }
+    close(in b, inout c);
+    let mut entry = ChunkSeq::new[u8]();
+    entry.push(INSTANTIATE);
+    leb(inout entry, module, false);
+    leb(inout entry, count, false);
+    entry.extend(in fields.as_slice());
+    section(inout dst, CORE_INSTANCES, 1, in entry.as_slice());
+    bind(in b, name, inout s.instances);
+}
+
+fn options(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s: Space,
+    inout dst: ChunkSeq[u8],
+    inout entry: ChunkSeq[u8],
+    lifting: bool
+) eff [Fail[u64]] {
+    let mut payload = ChunkSeq::new[u8]();
+    let mut count: u64 = 0;
+    while at(in b, c.pos) != RPAREN {
+        require(count < MAX_OPTIONS);
+        if head(in b, inout c, in WAT_MEMORY) {
+            payload.push(MEMORY_OPTION);
+            leb(inout payload, reference(in b, inout c, in s.memories.as_slice()), false);
+            close(in b, inout c);
+        } else if lifting && head(in b, inout c, in POST_RETURN) {
+            require(head(in b, inout c, in CORE));
+            expect(in b, inout c, in WAT_FUNC);
+            let cleanup = s.core.len();
+            alias(in b, inout c, inout s, inout dst, CORE_KIND);
+            close(in b, inout c);
+            close(in b, inout c);
+            payload.push(POST_RETURN_OPTION);
+            leb(inout payload, cleanup, false);
+        } else if eat(in b, inout c, in TEXT_UTF8) {
+            payload.push(UTF8);
+        } else if eat(in b, inout c, in TEXT_UTF16) {
+            payload.push(UTF16);
+        } else if eat(in b, inout c, in TEXT_COMPACT) {
+            payload.push(COMPACT);
+        } else {
+            Fail::raise(UNSUPPORTED_WAT);
+        }
+        count = count +% 1;
+    }
+    leb(inout entry, count, false);
+    entry.extend(in payload.as_slice());
+}
+
+fn lift(in b: Slice[u8], inout c: Cursor, inout s: Space, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
+    let name = identifier(in b, inout c);
+    let mut external = ChunkSeq::new[u8]();
+    let exported = head(in b, inout c, in WAT_EXPORT);
+    if exported {
+        external.push(IMPORT_NAME);
+        string(in b, inout c, inout external);
+        close(in b, inout c);
+    }
+    let ty = signature(in b, inout c, inout s.types, inout dst);
+    require(head(in b, inout c, in CANONICAL));
+    expect(in b, inout c, in LIFTING);
+    require(head(in b, inout c, in CORE));
+    expect(in b, inout c, in WAT_FUNC);
+    let index = s.core.len();
+    alias(in b, inout c, inout s, inout dst, CORE_KIND);
+    close(in b, inout c);
+    let mut entry = ChunkSeq::new[u8]();
+    entry.push(LIFT);
+    entry.push(SYNC);
+    leb(inout entry, index, false);
+    options(in b, inout c, inout s, inout dst, inout entry, true);
+    close(in b, inout c);
+    leb(inout entry, ty, false);
+    section(inout dst, CANON, 1, in entry.as_slice());
+    let id = s.functions.len();
+    bind(in b, name, inout s.functions);
+    if exported {
+        external.push(FUNCTION_KIND);
+        leb(inout external, id, false);
+        external.push(INFERRED_TYPE);
+        section(inout dst, EXPORTS, 1, in external.as_slice());
+        s.functions.push(anonymous());
+    }
+}
+
+// The first byte of the Wasm magic is NUL. Leave empty and truncated
+// binaries to the same binary decoder used by explicit byte inputs.
+pub fn binary_input(in b: Slice[u8]) -> bool {
+    b.try_get(0).unwrap_or(0) == 0
+}
+
+pub fn encode(in b: Slice[u8]) -> ChunkSeq[u8] eff [Fail[u64]] {
+    require(b.len() <= MAX_BINARY);
+    match String::from_utf8(in b) {
+        Option::Some(_) => (),
+        Option::None => return Fail::raise(INVALID),
+    }
+    let mut c = Cursor { pos: 0, end: b.len() };
+    skip(in b, inout c);
+    require(head(in b, inout c, in COMPONENT_TEXT));
+    let _ = identifier(in b, inout c);
+    let encoded = body(in b, inout c, false);
+    require(c.pos == c.end);
+    encoded
+}
+
+fn body(in b: Slice[u8], inout c: Cursor, nested: bool) -> ChunkSeq[u8] eff [Fail[u64]] {
+    let mut s = Space {
+        modules: ChunkSeq::new[Cursor](),
+        interfaces: ChunkSeq::new[Cursor](),
+        types: scope(false),
+        nested: ChunkSeq::new[Cursor](),
+        memories: ChunkSeq::new[Cursor](),
+        core: ChunkSeq::new[Cursor](),
+        instances: ChunkSeq::new[Cursor](),
+        functions: ChunkSeq::new[Cursor]()
+    };
+    let mut dst = ChunkSeq::new[u8]();
+    fixed(inout dst, MAGIC, MAGIC_BYTES);
+    fixed(inout dst, COMPONENT, MAGIC_BYTES);
+    loop {
+        if eat(in b, inout c, in WAT_CLOSE) {
+            break;
+        }
+        expect(in b, inout c, in WAT_OPEN);
+        if eat(in b, inout c, in WAT_IMPORT) {
+            import_item(in b, inout c, inout s, inout dst);
+        } else if eat(in b, inout c, in WAT_TYPE) {
+            let name = identifier(in b, inout c);
+            let _ = definition(in b, inout c, inout s.types, inout dst, name, 0);
+        } else if eat(in b, inout c, in WAT_EXPORT) {
+            export_item(in b, inout c, inout s, inout dst);
+        } else if !nested && eat(in b, inout c, in COMPONENT_TEXT) {
+            bind(in b, identifier(in b, inout c), inout s.nested);
+            let child = body(in b, inout c, true);
+            dst.push(NESTED);
+            sized(inout dst, in child.as_slice());
+            require(dst.len() <= MAX_BINARY);
+            continue;
+        } else if eat(in b, inout c, in INSTANCE) {
+            instantiate(in b, inout c, inout s, inout dst);
+        } else if eat(in b, inout c, in ALIAS) {
+            let core = eat(in b, inout c, in CORE);
+            expect(in b, inout c, in WAT_EXPORT);
+            if core {
+                alias(in b, inout c, inout s, inout dst, MEMORY_KIND);
+                require(head(in b, inout c, in CORE));
+                expect(in b, inout c, in WAT_MEMORY);
+                bind(in b, identifier(in b, inout c), inout s.memories);
+            } else {
+                alias(in b, inout c, inout s, inout dst, TYPE_KIND);
+                require(head(in b, inout c, in WAT_TYPE));
+                bind(in b, identifier(in b, inout c), inout s.types.names);
+            }
+            close(in b, inout c);
+        } else if eat(in b, inout c, in CORE) {
+            if eat(in b, inout c, in WAT_MODULE) {
+                bind(in b, identifier(in b, inout c), inout s.modules);
+                let module = module_body(in b, inout c, false);
+                dst.push(CORE_MODULE);
+                sized(inout dst, in module.as_slice());
+                require(dst.len() <= MAX_BINARY);
+                continue;
+            }
+            if eat(in b, inout c, in WAT_FUNC) {
+                lower(in b, inout c, inout s, inout dst);
+            } else if eat(in b, inout c, in INSTANCE) {
+                instance(in b, inout c, inout s, inout dst);
+            } else {
+                return Fail::raise(UNSUPPORTED_WAT);
+            }
+        } else if eat(in b, inout c, in WAT_FUNC) {
+            lift(in b, inout c, inout s, inout dst);
+        } else {
+            return Fail::raise(UNSUPPORTED_WAT);
+        }
+        close(in b, inout c);
+        require(dst.len() <= MAX_BINARY);
+    }
+    dst
+}

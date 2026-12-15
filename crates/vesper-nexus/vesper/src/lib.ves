@@ -8,23 +8,25 @@ use self::ops::{REF_FUNC};
 use self::casts::{host_word};
 use self::attach::{attach, member_slot};
 use self::component::{link, plugin_memory};
+use self::component_text::{encode as encode_component, binary_input};
 use self::machine::{
     execute, arena, drain, check_entry, resume_guest, START_AND_CALL, START_ONLY, CALL_ONLY,
     Storage, empty_storage, prepare_storage, Tables, empty_tables
 };
 use self::images::{initialize};
 use self::module::{
-    decode, Link, Module, Function, function_at, read_module, read_linked, lookup, NO_START, Global,
-    no_exports, subtype, Signature, FunctionLibrary, same, FUNCTION_IMPORT, GLOBAL_KIND,
+    decode, Link, Scope, Module, Function, function_at, read_module, read_linked, lookup, NO_START,
+    Global, no_exports, subtype, Signature, FunctionLibrary, same, FUNCTION_IMPORT, GLOBAL_KIND,
     MemberExport
 };
 use self::validate::{Program, validate, validate_bodies, link_program, append_callbacks};
 use self::schedule::{Guest, Task, task, poll, schedule, release, MAX_SLOTS, initialize_guest};
+use self::handles::{call as handles_call, open as handles_open};
 use self::kv::{call as kv_call, open as kv_open};
 use self::host::{KvData, MAX_KV_ENTRIES};
 use self::wit_emit::{generate};
 use self::wat::{compile as compile_wat};
-use self::wit_rust::{generate_rust};
+use self::wit_rust::{generate_bindings};
 use self::blob::{GEN_SHIFT, INITIAL_GENERATION, raw_id};
 use self::instances::{Runtime, compile, register, instantiate, call, inspect, destroy};
 use self::batch::{Queue, queue, admit, step, replay, cancel};
@@ -180,8 +182,19 @@ pub fn wasm_replay(
     replay(inout h.runtime, inout h.batch, in choices, in events)
 }
 
+pub struct GeneratedWit {
+    world: ChunkSeq[u8],
+    vesper: ChunkSeq[u8],
+    rust: ChunkSeq[u8]
+}
+
+pub fn wit_bindings(in source: Slice[u8], in world: Str) -> GeneratedWit eff [Fail[u64]] {
+    generate_bindings(in source, in world)
+}
+
 pub fn wit_rust(in source: Slice[u8], in world: Str) -> ChunkSeq[u8] eff [Fail[u64]] {
-    generate_rust(in source, in world)
+    let generated = wit_bindings(in source, in world);
+    generated.rust
 }
 
 pub fn wit_vesper(in source: Slice[u8], in world: Str) -> ChunkSeq[u8] eff [Fail[u64]] {
@@ -278,12 +291,14 @@ pub fn wasm_validate_core(in bytes: Slice[u8]) -> u64 {
         let elements = ChunkSeq::new[u64]();
         let storage = no_exports();
         let mut aliases = ChunkSeq::new[u64]();
+        let scopes = ChunkSeq::new[Scope]();
         let module = read_linked(
             in bytes,
             range,
             0,
             empty,
             in links.as_slice(),
+            in scopes.as_slice(),
             in provider.as_slice(),
             in storage,
             in globals.as_slice(),
@@ -422,12 +437,14 @@ pub fn wasm_link_libraries(
         provider.storage_exports.live_tables.push(table);
     }
     let mut aliases = ChunkSeq::new[u64]();
+    let scopes = ChunkSeq::new[Scope]();
     let mut module = read_linked(
         in source.as_slice(),
         range,
         mem.len(),
         namespace,
         in provider.exports.as_slice(),
+        in scopes.as_slice(),
         in provider.functions.as_slice(),
         in provider.storage_exports,
         in provider.globals.as_slice(),
@@ -580,12 +597,14 @@ pub fn wasm_install_elements(
     let globals = ChunkSeq::new[Global]();
     let types = ChunkSeq::new[Signature]();
     let mut aliases = ChunkSeq::new[u64]();
+    let scopes = ChunkSeq::new[Scope]();
     let guest = read_linked(
         in source.as_slice(),
         range,
         0,
         namespace,
         in links.as_slice(),
+        in scopes.as_slice(),
         in functions.as_slice(),
         in supplied,
         in globals.as_slice(),
@@ -762,12 +781,14 @@ pub fn wasm_import_storage(
     let types = ChunkSeq::new[Signature]();
     let elements = ChunkSeq::new[u64]();
     let mut aliases = ChunkSeq::new[u64]();
+    let scopes = ChunkSeq::new[Scope]();
     let mut module = read_linked(
         in source.as_slice(),
         range,
         mem.len(),
         namespace,
         in links.as_slice(),
+        in scopes.as_slice(),
         in functions.as_slice(),
         in supplied,
         in globals.as_slice(),
@@ -1148,6 +1169,46 @@ fn launch_core(
     run
 }
 
+pub struct HandleInstance {
+    slots: ChunkSeq[BlobSlot],
+    module: Module,
+    program: Program,
+    storage: Storage,
+    memory: ChunkSeq[u8],
+    inspect: u64,
+    swap_fn: u64,
+    unpack: u64,
+    poisoned: bool
+}
+
+pub copy struct HandleRun {
+    status: u64,
+    consumed: u64,
+    value: u32,
+    present: bool,
+    dropped: u64,
+    live: u64
+}
+
+pub fn wasm_open_handles(in bytes: Slice[u8], capacity: u64) -> HandleInstance eff [Fail[u64]] {
+    if binary_input(in bytes) {
+        return handles_open(in bytes, capacity);
+    }
+    let binary = encode_component(in bytes);
+    handles_open(in binary.as_slice(), capacity)
+}
+
+pub fn wasm_call_handles(
+    inout instance: HandleInstance,
+    in export: Str,
+    blob: u32,
+    right: u32,
+    budget: u64,
+    inout dropped: Slice[u32]
+) -> HandleRun {
+    handles_call(inout instance, in export, blob, right, budget, inout dropped)
+}
+
 pub copy struct KvRun {
     status: u64,
     consumed: u64,
@@ -1167,12 +1228,18 @@ pub struct KvInstance {
     memory: ChunkSeq[u8],
     run: u64,
     tuning: u64,
+    post_run: u64,
+    post_tuning: u64,
     started: bool,
     poisoned: bool
 }
 
 pub fn wasm_open_kv(in bytes: Slice[u8]) -> KvInstance eff [Fail[u64]] {
-    kv_open(in bytes)
+    if binary_input(in bytes) {
+        return kv_open(in bytes);
+    }
+    let binary = encode_component(in bytes);
+    kv_open(in binary.as_slice())
 }
 
 // Existing plugin-kv clients get the read-only host. A caller can opt
@@ -1285,6 +1352,20 @@ pub fn wasm_job(
     if quantum == 0 {
         return Fail::raise(CONFIG);
     }
+    if binary_input(in bytes) {
+        return binary_job(in bytes, in args, budget, tenant, quantum);
+    }
+    let binary = encode_component(in bytes);
+    binary_job(in binary.as_slice(), in args, budget, tenant, quantum)
+}
+
+fn binary_job(
+    in bytes: Slice[u8],
+    in args: Slice[u64],
+    budget: u64,
+    tenant: u64,
+    quantum: u64
+) -> PluginJob eff [Fail[u64]] {
     let module = link(in bytes);
     check_entry(in module, args.len(), true);
     let program = validate(in bytes, in module);
@@ -1340,7 +1421,12 @@ pub fn wasm_schedule(
 ) -> ScheduleResult {
     let mut guests = ChunkSeq::new[Guest]();
     let result = handle Fail[u64] in {
-        schedule(in bytes, in calls, slots, seeded, seed, inout trace, inout guests)
+        if binary_input(in bytes) {
+            schedule(in bytes, in calls, slots, seeded, seed, inout trace, inout guests)
+        } else {
+            let binary = encode_component(in bytes);
+            schedule(in binary.as_slice(), in calls, slots, seeded, seed, inout trace, inout guests)
+        }
     } with {
         return count => ScheduleResult { status: 0, count },
         raise(status, _) => ScheduleResult { status, count: 0 },
@@ -1357,6 +1443,26 @@ pub copy struct FuelChargeResult {
 }
 
 pub fn wasm_plugin(
+    in bytes: Slice[u8],
+    in args: Slice[u64],
+    budget: u64,
+    tenant: u64,
+    inout slots: Slice[BlobSlot],
+    inout tickets: Slice[BlobSlot]
+) -> WasmRun {
+    if binary_input(in bytes) {
+        return binary_plugin(in bytes, in args, budget, tenant, inout slots, inout tickets);
+    }
+    handle Fail[u64] in {
+        let binary = encode_component(in bytes);
+        binary_plugin(in binary.as_slice(), in args, budget, tenant, inout slots, inout tickets)
+    } with {
+        return run => run,
+        raise(status, _) => WasmRun { status, value: 0, consumed: 0 },
+    }
+}
+
+fn binary_plugin(
     in bytes: Slice[u8],
     in args: Slice[u64],
     budget: u64,
@@ -1503,6 +1609,10 @@ pub fn wasm_filter_ring(
         slots: entries,
         filters: ChunkSeq::new[Filter]()
     }
+}
+
+pub fn wasm_component_text(in text: Slice[u8]) -> ChunkSeq[u8] eff [Fail[u64]] {
+    encode_component(in text)
 }
 
 pub fn wasm_core_text(in text: Slice[u8]) -> ChunkSeq[u8] eff [Fail[u64]] {

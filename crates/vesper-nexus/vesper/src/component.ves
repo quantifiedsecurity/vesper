@@ -4,10 +4,12 @@
 // guest code runs until the complete graph has been checked.
 use self::binary::{
     Cursor, COMPONENT, CUSTOM, LINK_ERROR, MAX_IMPORTS, header, read, span, index, named, custom,
-    require, read_name
+    require, read_name, I32, I64, F32, F64, EMPTY
 };
 use self::blob::{CTOR, TAG, LEND, RAW, UNLEND, CONSUME, PEEK, DROP};
-use self::module::{Link, Module, lookup, same, read_module};
+use self::module::{Link, Module, Scope, function_at, same, read_scoped};
+use self::wit::{letter, digit, UPPER_Z, DASH};
+use self::host::{SHARED_MEMORY};
 use self::{PAGE_BYTES};
 
 pub const CORE_MODULE: u8 = 1;
@@ -21,13 +23,14 @@ pub const TYPE_FUNC: u8 = 0x40;
 pub const TYPE_INSTANCE: u8 = 0x42;
 pub const OWN: u8 = 0x69;
 pub const BORROW: u8 = 0x68;
-const BOOL: u8 = 0x7f;
-const S32: u8 = 0x7a;
+pub const BOOL: u8 = 0x7f;
+pub const S32: u8 = 0x7a;
 pub const U32: u8 = 0x79;
-const S64: u8 = 0x78;
+pub const S64: u8 = 0x78;
 pub const U64: u8 = 0x77;
 pub const DECL_TYPE: u8 = 1;
 pub const DECL_EXPORT: u8 = 4;
+pub const MEMORY_KIND: u8 = 2;
 pub const CORE_KIND: u8 = 0;
 pub const FUNCTION_KIND: u8 = 1;
 pub const TYPE_KIND: u8 = 3;
@@ -41,6 +44,7 @@ pub const LIFT: u8 = 0;
 pub const LOWER: u8 = 1;
 pub const RESOURCE_DROP: u8 = 3;
 pub const SYNC: u8 = 0;
+pub const POST_RETURN_OPTION: u8 = 5;
 pub const INSTANTIATE: u8 = 0;
 pub const FROM_EXPORTS: u8 = 1;
 pub const CORE_INSTANCE: u8 = 0x12;
@@ -63,42 +67,44 @@ copy struct Type {
 
 struct Graph {
     module: Cursor,
-    namespace: Cursor,
+    adapters: Adapters,
     types: u64,
     instance_type: u64,
     resource_type: u64,
-    run_type: u64,
+    signatures: ChunkSeq[LiftType],
+    params: ChunkSeq[u8],
     imported: bool,
-    host_instance: bool,
     instantiated: bool,
-    run_aliased: bool,
+    names: ChunkSeq[Cursor],
+    core_exports: ChunkSeq[Cursor],
     core_export: Cursor,
+    cleanup: Cursor,
     exported: bool,
     symbols: ChunkSeq[u64],
-    aliases: ChunkSeq[u64],
-    lowered: ChunkSeq[u64],
-    links: ChunkSeq[Link]
+    aliases: ChunkSeq[Callable],
+    lowered: ChunkSeq[u64]
 }
 
 fn graph() -> Graph {
     let none = Cursor { pos: 0, end: 0 };
     Graph {
         module: none,
-        namespace: none,
+        adapters: adapters(),
         types: 0,
         instance_type: NO_TYPE,
         resource_type: NO_TYPE,
-        run_type: NO_TYPE,
+        signatures: ChunkSeq::new[LiftType](),
+        params: ChunkSeq::new[u8](),
         imported: false,
-        host_instance: false,
         instantiated: false,
-        run_aliased: false,
+        names: ChunkSeq::new[Cursor](),
+        core_exports: ChunkSeq::new[Cursor](),
         core_export: none,
+        cleanup: none,
         exported: false,
         symbols: ChunkSeq::new[u64](),
-        aliases: ChunkSeq::new[u64](),
-        lowered: ChunkSeq::new[u64](),
-        links: ChunkSeq::new[Link]()
+        aliases: ChunkSeq::new[Callable](),
+        lowered: ChunkSeq::new[u64]()
     }
 }
 
@@ -220,26 +226,114 @@ fn instance_type(
     require(resource != NO_TYPE);
 }
 
+pub const RESULTS_LIST: u8 = 1;
+pub const FLAT_PARAM_LIMIT: u64 = 16;
+const FLOAT32: u8 = 0x76;
+const FLOAT64: u8 = 0x75;
+const CHAR: u8 = 0x74;
+pub const INFERRED_TYPE: u8 = 0;
+pub const EXPLICIT_TYPE: u8 = 1;
+
+copy struct LiftType {
+    id: u64,
+    params: Cursor,
+    result: u8
+}
+
+copy struct Callable {
+    host: u64,
+    core: Cursor,
+    cleanup: Cursor,
+    signature: LiftType
+}
+
+fn core_type(tag: u8) -> u8 eff [Fail[u64]] {
+    // Integers below 64 bits and booleans all lower to i32.
+    if (tag >= U32 && tag <= BOOL) || tag == CHAR {
+        I32
+    } else if tag == S64 || tag == U64 {
+        I64
+    } else if tag == FLOAT32 {
+        F32
+    } else if tag == FLOAT64 {
+        F64
+    } else {
+        Fail::raise(LINK_ERROR)
+    }
+}
+
+fn label(
+    in bytes: Slice[u8],
+    inout c: Cursor,
+    inout seen: ChunkSeq[Cursor]
+) -> Cursor eff [Fail[u64]] {
+    let name = read_name(in bytes, inout c);
+    let mut start = true;
+    let mut upper = false;
+    for i in name.pos..name.end {
+        let x = bytes.try_get(i).unwrap_or(0);
+        if start {
+            require(letter(x));
+            upper = x <= UPPER_Z;
+            start = false;
+        } else if x == DASH {
+            start = true;
+        } else {
+            require(digit(x) || (letter(x) && upper == (x <= UPPER_Z)));
+        }
+    }
+    require(!start);
+    for i in 0..seen.len() {
+        if let Option::Some(other) = seen.try_get(i) {
+            require(!same(in bytes, name, other));
+        }
+    }
+    seen.push(name);
+    name
+}
+
+fn signature(in available: Slice[LiftType], id: u64) -> LiftType eff [Fail[u64]] {
+    for sig in available {
+        if sig.id == id {
+            return sig;
+        }
+    }
+    Fail::raise(LINK_ERROR)
+}
+
 fn declare(
     in bytes: Slice[u8],
     inout c: Cursor,
-    inout g.{instance_type, run_type, symbols, types}: Graph
+    inout g.{instance_type, signatures, params, symbols, types}: Graph
 ) eff [Fail[u64]] {
     let kind = read(in bytes, inout c);
+    require(g.types < MAX_IMPORTS);
     if kind == TYPE_INSTANCE {
         require(g.instance_type == NO_TYPE);
         instance_type(in bytes, inout c, inout g.symbols);
         g.instance_type = g.types;
     } else {
-        require(kind == TYPE_FUNC && g.run_type == NO_TYPE);
-        require(index(in bytes, inout c) == RUN_PARAMS);
-        require(named(in bytes, span(in bytes, inout c), in "scenario"));
-        expect(in bytes, inout c, U32);
-        require(named(in bytes, span(in bytes, inout c), in "arg"));
-        expect(in bytes, inout c, U64);
-        expect(in bytes, inout c, SINGLE_RESULT);
-        expect(in bytes, inout c, S64);
-        g.run_type = g.types;
+        require(kind == TYPE_FUNC);
+        let count = index(in bytes, inout c);
+        require(count <= FLAT_PARAM_LIMIT);
+        let pos = g.params.len();
+        let mut labels = ChunkSeq::new[Cursor]();
+        for i in 0..count {
+            let _ = label(in bytes, inout c, inout labels);
+            let tag = read(in bytes, inout c);
+            let _ = core_type(tag);
+            g.params.push(tag);
+        }
+        let mode = read(in bytes, inout c);
+        let mut result = EMPTY;
+        if mode == SINGLE_RESULT {
+            result = read(in bytes, inout c);
+            let _ = core_type(result);
+        } else {
+            require(mode == RESULTS_LIST && index(in bytes, inout c) == 0);
+        }
+        let params = Cursor { pos, end: g.params.len() };
+        g.signatures.push(LiftType { id: g.types, params, result });
     }
     g.types = g.types +% 1;
 }
@@ -250,24 +344,24 @@ fn alias(
     inout g.{
         aliases,
         resource_type,
-        run_aliased,
-        core_export,
+        core_exports,
+        lowered,
         types,
         imported,
         instantiated,
         symbols,
-        host_instance
+        adapters.lists
     }: Graph
 ) eff [Fail[u64]] {
     let kind = read(in bytes, inout c);
     if kind == CORE_KIND {
         expect(in bytes, inout c, CORE_KIND);
         expect(in bytes, inout c, CORE_EXPORT);
-        // The optional host adapter occupies core instance zero.
-        let target: u64 = if g.host_instance { 1 } else { 0 };
-        require(g.instantiated && !g.run_aliased && index(in bytes, inout c) == target);
-        g.core_export = read_name(in bytes, inout c);
-        g.run_aliased = true;
+        let target = g.adapters.lists.len();
+        require(g.instantiated && index(in bytes, inout c) == target);
+        require(g.lowered.len() +% g.core_exports.len() < MAX_IMPORTS);
+        let name = read_name(in bytes, inout c);
+        g.core_exports.push(name);
     } else {
         expect(in bytes, inout c, INSTANCE_EXPORT);
         require(g.imported && index(in bytes, inout c) == 0);
@@ -281,85 +375,256 @@ fn alias(
             let symbol = matches_host(in bytes, field);
             require(contains(in g.symbols.as_slice(), symbol));
             require(g.aliases.len() < MAX_IMPORTS);
-            g.aliases.push(symbol);
+            let none = Cursor { pos: 0, end: 0 };
+            let signature = LiftType { id: NO_TYPE, params: none, result: EMPTY };
+            g.aliases.push(Callable { host: symbol, core: none, cleanup: none, signature });
         }
+    }
+}
+
+fn callable(in functions: Slice[Callable], n: u64) -> Callable eff [Fail[u64]] {
+    match functions.try_get(n) {
+        Option::Some(f) => f,
+        Option::None => Fail::raise(LINK_ERROR),
+    }
+}
+
+pub fn alias_name(in names: Slice[Cursor], base: u64, id: u64) -> Cursor eff [Fail[u64]] {
+    require(id >= base);
+    match names.try_get(id -% base) {
+        Option::Some(name) => name,
+        Option::None => Fail::raise(LINK_ERROR),
     }
 }
 
 fn canonical(
     in bytes: Slice[u8],
     inout c: Cursor,
-    inout g.{aliases, lowered, resource_type, run_aliased, run_type}: Graph
+    inout g.{aliases, lowered, resource_type, core_exports, signatures}: Graph
 ) eff [Fail[u64]] {
     let kind = read(in bytes, inout c);
     if kind == LOWER {
-        require(!g.run_aliased);
+        require(g.core_exports.len() < 1);
         expect(in bytes, inout c, SYNC);
-        let n = index(in bytes, inout c);
-        let symbol = g.aliases.try_get(n).unwrap_or(NO_BINDING);
-        require(symbol != NO_BINDING && symbol != RUN_BINDING);
-        require(index(in bytes, inout c) == 0);
-        g.lowered.push(symbol);
+        let f = callable(in g.aliases.as_slice(), index(in bytes, inout c));
+        require(f.host != NO_BINDING && index(in bytes, inout c) == 0);
+        g.lowered.push(f.host);
     } else if kind == RESOURCE_DROP {
-        require(!g.run_aliased && index(in bytes, inout c) == g.resource_type);
+        require(g.core_exports.len() < 1 && index(in bytes, inout c) == g.resource_type);
         g.lowered.push(DROP);
     } else {
-        require(kind == LIFT && g.run_aliased);
+        require(kind == LIFT);
         expect(in bytes, inout c, SYNC);
-        require(index(in bytes, inout c) == g.lowered.len());
-        require(index(in bytes, inout c) == 0);
-        require(index(in bytes, inout c) == g.run_type);
-        g.aliases.push(RUN_BINDING);
+        let base = g.lowered.len();
+        let core = alias_name(in g.core_exports.as_slice(), base, index(in bytes, inout c));
+        let options = index(in bytes, inout c);
+        let mut cleanup = Cursor { pos: 0, end: 0 };
+        if options != 0 {
+            require(options == 1);
+            expect(in bytes, inout c, POST_RETURN_OPTION);
+            cleanup = alias_name(in g.core_exports.as_slice(), base, index(in bytes, inout c));
+        }
+        let sig = signature(in g.signatures.as_slice(), index(in bytes, inout c));
+        g.aliases.push(Callable { host: NO_BINDING, core, cleanup, signature: sig });
     }
     require(g.aliases.len() <= MAX_IMPORTS && g.lowered.len() <= MAX_IMPORTS);
 }
 
-pub fn bind(
+fn export_function(
     in bytes: Slice[u8],
-    inout links: ChunkSeq[Link],
-    name: Cursor,
-    kind: u64
+    inout c: Cursor,
+    inout g.{aliases, names, params, exported, core_export, cleanup}: Graph
 ) eff [Fail[u64]] {
-    require(kind != NO_BINDING);
-    for j in 0..links.len() {
-        if let Option::Some(other) = links.try_get(j) {
-            require(!same(in bytes, name, other.name));
+    expect(in bytes, inout c, IMPORT_NAME);
+    let name = label(in bytes, inout c, inout g.names);
+    expect(in bytes, inout c, FUNCTION_KIND);
+    let f = callable(in g.aliases.as_slice(), index(in bytes, inout c));
+    require(f.host == NO_BINDING);
+    let annotation = read(in bytes, inout c);
+    if annotation == EXPLICIT_TYPE {
+        expect(in bytes, inout c, FUNCTION_KIND);
+        require(index(in bytes, inout c) == f.signature.id);
+    } else {
+        require(annotation == INFERRED_TYPE);
+    }
+    if named(in bytes, name, in RUN) {
+        let params = f.signature.params;
+        require(params.end -% params.pos == RUN_PARAMS);
+        require(g.params.try_get(params.pos).unwrap_or(EMPTY) == U32);
+        require(g.params.try_get(params.pos +% 1).unwrap_or(EMPTY) == U64);
+        require(f.signature.result == S64);
+        g.core_export = f.core;
+        g.cleanup = f.cleanup;
+        g.exported = true;
+    }
+    // A component export introduces another function index. Later
+    // exports and aliases can refer to the item under that index.
+    require(g.aliases.len() < MAX_IMPORTS);
+    g.aliases.push(f);
+}
+
+pub fn target(in bytes: Slice[u8], in m: Module, name: Cursor) -> u64 eff [Fail[u64]] {
+    for i in 0..m.exports.len() {
+        if let Option::Some(link) = m.exports.try_get(i) {
+            if link.kind >= m.imports.len() && same(in bytes, name, link.name) {
+                return link.kind -% m.imports.len();
+            }
         }
     }
-    links.push(Link { name, kind });
+    Fail::raise(LINK_ERROR)
+}
+
+// Validate every alias and lift, including functions that the host
+// never calls. An unrelated invalid lift invalidates the component.
+fn validate_lifts(in bytes: Slice[u8], in m: Module, in g: Graph) eff [Fail[u64]] {
+    for name in g.core_exports.as_slice() {
+        let _ = target(in bytes, in m, name);
+    }
+    for f in g.aliases.as_slice() {
+        if f.host != NO_BINDING {
+            continue;
+        }
+        let def = function_at(in m, target(in bytes, in m, f.core));
+        let params = f.signature.params;
+        if def.signature.arity != params.end -% params.pos {
+            Fail::raise(LINK_ERROR);
+        }
+        for i in 0..def.signature.arity {
+            let tag = g.params.try_get(params.pos +% i).unwrap_or(EMPTY);
+            if m.locals.try_get(def.base +% i).unwrap_or(EMPTY) != core_type(tag) {
+                Fail::raise(LINK_ERROR);
+            }
+        }
+        let tag = f.signature.result;
+        let result = if tag == EMPTY { EMPTY } else { core_type(tag) };
+        if def.signature.result != result {
+            Fail::raise(LINK_ERROR);
+        }
+        if f.cleanup.end != 0 {
+            let post = function_at(in m, target(in bytes, in m, f.cleanup));
+            require(post.signature.result == EMPTY);
+            if result == EMPTY {
+                require(post.signature.arity == 0);
+            } else {
+                require(
+                    post.signature.arity == 1
+                        && m.locals.try_get(post.base).unwrap_or(EMPTY) == result
+                );
+            }
+        }
+    }
+}
+
+// Each `from exports` instance has an independent name space. Keep
+// exports once and reuse their range for every argument referring to it.
+pub struct Adapters {
+    lists: ChunkSeq[Cursor],
+    links: ChunkSeq[Link],
+    arguments: ChunkSeq[Scope]
+}
+
+pub fn adapters() -> Adapters {
+    Adapters {
+        lists: ChunkSeq::new[Cursor](),
+        links: ChunkSeq::new[Link](),
+        arguments: ChunkSeq::new[Scope]()
+    }
+}
+
+pub fn memory_instance(inout a: Adapters, name: Cursor) {
+    a.lists.push(Cursor { pos: 0, end: 1 });
+    a.links.push(Link { name, kind: SHARED_MEMORY });
+}
+
+pub fn adapter(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout a: Adapters,
+    in core: Slice[u64],
+    memory: bool
+) eff [Fail[u64]] {
+    let count = index(in b, inout c);
+    let first = a.links.len();
+    require(a.lists.len() < MAX_IMPORTS && count <= MAX_IMPORTS);
+    for i in 0..count {
+        let name = read_name(in b, inout c);
+        let kind = read(in b, inout c);
+        let target = index(in b, inout c);
+        let symbol = if kind == MEMORY_KIND {
+            require(memory && target == 0);
+            SHARED_MEMORY
+        } else {
+            require(kind == CORE_KIND);
+            core.try_get(target).unwrap_or(NO_BINDING)
+        };
+        require(symbol != NO_BINDING);
+        for j in first..a.links.len() {
+            if let Option::Some(other) = a.links.try_get(j) {
+                require(!same(in b, name, other.name));
+            }
+        }
+        a.links.push(Link { name, kind: symbol });
+    }
+    a.lists.push(Cursor { pos: first, end: a.links.len() });
+}
+
+pub fn arguments(in b: Slice[u8], inout c: Cursor, inout a: Adapters) eff [Fail[u64]] {
+    let count = index(in b, inout c);
+    require(count <= MAX_IMPORTS);
+    for i in 0..count {
+        let name = read_name(in b, inout c);
+        expect(in b, inout c, CORE_INSTANCE);
+        let exports = match a.lists.try_get(index(in b, inout c)) {
+            Option::Some(r) => r,
+            Option::None => return Fail::raise(LINK_ERROR),
+        };
+        for j in 0..a.arguments.len() {
+            if let Option::Some(other) = a.arguments.try_get(j) {
+                require(!same(in b, name, other.name));
+            }
+        }
+        a.arguments.push(Scope { name, exports });
+    }
 }
 
 fn instance(
     in bytes: Slice[u8],
     inout c: Cursor,
-    inout g.{host_instance, instantiated, links, namespace, lowered, module.end}: Graph
+    inout g.{instantiated, adapters, lowered, module.end}: Graph
 ) eff [Fail[u64]] {
+    require(!g.instantiated);
     let form = read(in bytes, inout c);
     if form == FROM_EXPORTS {
-        require(!g.host_instance && !g.instantiated);
-        let count = index(in bytes, inout c);
-        require(count <= MAX_IMPORTS);
-        for i in 0..count {
-            let name = read_name(in bytes, inout c);
-            expect(in bytes, inout c, CORE_KIND);
-            let kind = g.lowered.try_get(index(in bytes, inout c)).unwrap_or(NO_BINDING);
-            bind(in bytes, inout g.links, name, kind);
-        }
-        g.host_instance = true;
+        adapter(in bytes, inout c, inout g.adapters, in g.lowered.as_slice(), false);
     } else {
-        require(form == INSTANTIATE && !g.instantiated && g.module.end != 0);
+        require(form == INSTANTIATE && g.module.end != 0);
         require(index(in bytes, inout c) == 0);
-        let arguments = index(in bytes, inout c);
-        if arguments > 0 {
-            require(g.host_instance && arguments == 1);
-            g.namespace = read_name(in bytes, inout c);
-            expect(in bytes, inout c, CORE_INSTANCE);
-            require(index(in bytes, inout c) == 0);
-        } else {
-            require(!g.host_instance);
-        }
+        arguments(in bytes, inout c, inout g.adapters);
         g.instantiated = true;
     }
+}
+
+pub fn guest(
+    in bytes: Slice[u8],
+    range: Cursor,
+    capacity: u64,
+    in a: Adapters
+) -> Module eff [Fail[u64]] {
+    // Unused adapters never populate the implicit empty namespace.
+    let links = a.links.as_slice();
+    let end = if a.arguments.len() < 1 {
+        0
+    } else {
+        links.len()
+    };
+    read_scoped(
+        in bytes,
+        range,
+        capacity,
+        Cursor { pos: 0, end: 0 },
+        in links[0..end],
+        in a.arguments.as_slice()
+    )
 }
 
 pub fn link(in bytes: Slice[u8]) -> Module eff [Fail[u64]] {
@@ -409,13 +674,7 @@ pub fn link_host(in bytes: Slice[u8], inout exported: bool) -> Module eff [Fail[
             } else if id == CORE_INSTANCES {
                 instance(in bytes, inout c, inout g);
             } else if id == EXPORTS {
-                expect(in bytes, inout c, IMPORT_NAME);
-                require(!g.exported && named(in bytes, span(in bytes, inout c), in RUN));
-                expect(in bytes, inout c, FUNCTION_KIND);
-                let n = index(in bytes, inout c);
-                require(g.aliases.try_get(n).unwrap_or(NO_BINDING) == RUN_BINDING);
-                expect(in bytes, inout c, 0);
-                g.exported = true;
+                export_function(in bytes, inout c, inout g);
             } else {
                 return Fail::raise(LINK_ERROR);
             }
@@ -426,23 +685,16 @@ pub fn link_host(in bytes: Slice[u8], inout exported: bool) -> Module eff [Fail[
     if !g.instantiated {
         return Fail::raise(LINK_ERROR);
     }
-    let mut module = read_module(
-        in bytes,
-        g.module,
-        MAX_GUEST_PAGES *% PAGE_BYTES,
-        g.namespace,
-        in g.links.as_slice()
-    );
+    let mut module = guest(in bytes, g.module, MAX_GUEST_PAGES *% PAGE_BYTES, in g.adapters);
     if module.imported_memory {
         return Fail::raise(LINK_ERROR);
     }
+    validate_lifts(in bytes, in module, in g);
+    if g.cleanup.end != 0 {
+        module.post = target(in bytes, in module, g.cleanup);
+    }
     module.entry = if g.exported {
-        // Only the lifted component function needs to be named run.
-        let name = g.core_export;
-        match String::from_utf8(in bytes[name.pos..name.end]) {
-            Option::Some(text) => lookup(in bytes, in module, in text.as_str()),
-            Option::None => return Fail::raise(LINK_ERROR),
-        }
+        target(in bytes, in module, g.core_export)
     } else {
         module.start
     };

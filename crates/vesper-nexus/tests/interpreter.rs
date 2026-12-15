@@ -287,26 +287,192 @@ fn wasmfx_yield_preserves_guest_frames_across_suspension() {
         assert_eq!(actual.status, OK, "{actual:?}");
         assert_eq!(actual.value, expected);
         #[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
-        {
-            let mut config = Config::new();
-            config
-                .consume_fuel(true)
-                .wasm_function_references(true)
-                .wasm_exceptions(true)
-                .wasm_stack_switching(true);
-            let engine = Engine::new(&config).unwrap();
-            let module = Module::new(&engine, &bytes).unwrap();
-            let mut store = Store::new(&engine, ());
-            store.set_fuel(BUDGET).unwrap();
-            let value = Instance::new(&mut store, &module, &[])
-                .unwrap()
-                .get_typed_func::<(), u32>(&mut store, HANDLE)
-                .unwrap()
-                .call(&mut store, ())
-                .unwrap();
-            assert_eq!(actual.value, u64::from(value));
-            assert_eq!(actual.consumed, BUDGET - store.get_fuel().unwrap());
-        }
+        check_wasmfx(&bytes, HANDLE, actual.value, actual.consumed);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
+fn check_wasmfx(bytes: &[u8], export: &str, expected: u64, consumed: u64) {
+    let mut config = Config::new();
+    config
+        .consume_fuel(true)
+        .wasm_function_references(true)
+        .wasm_exceptions(true)
+        .wasm_stack_switching(true);
+    let engine = Engine::new(&config).unwrap();
+    let module = Module::new(&engine, bytes).unwrap();
+    let mut store = Store::new(&engine, ());
+    store.set_fuel(BUDGET).unwrap();
+    let value = Instance::new(&mut store, &module, &[])
+        .unwrap()
+        .get_typed_func::<(), u32>(&mut store, export)
+        .unwrap()
+        .call(&mut store, ())
+        .unwrap();
+    assert_eq!(expected, u64::from(value));
+    assert_eq!(consumed, BUDGET - store.get_fuel().unwrap());
+}
+
+#[test]
+fn wasmfx_dispatches_each_suspension_to_its_own_label() {
+    const SOURCE: &str = r#"(module
+        (type $ft (func (result i32))) (type $ct (cont $ft))
+        (tag $left (param i32)) (tag $right (param i32))
+        (func $producer (result i32)
+            (suspend $left (i32.const 1))
+            (suspend $right (i32.const 2))
+            (suspend $left (i32.const 3))
+            (i32.const 4))
+        (elem declare func $producer)
+        (func (export "run") (result i32)
+            (local $k (ref null $ct)) (local $acc i32)
+            (local.set $k (cont.new $ct (ref.func $producer)))
+            (loop $again
+                (block $b (result i32 (ref $ct))
+                    (block $a (result i32 (ref $ct))
+                        (resume $ct (on $left $a) (on $right $b) (local.get $k))
+                        (return (i32.add (local.get $acc))))
+                    (local.set $k)
+                    (local.set $acc (i32.add (local.get $acc)))
+                    (br $again))
+                (local.set $k)
+                (local.set $acc (i32.add (local.get $acc)))
+                (local.set $acc (i32.add (local.get $acc) (i32.const 100)))
+                (br $again))
+            (unreachable)))"#;
+    const ARMS: &str = "(on $left $a) (on $right $b)";
+    for (arms, expected) in [
+        (ARMS, 110),
+        ("(on $right $b) (on $left $a)", 110),
+        ("(on $left $b) (on $right $a)", 210),
+        ("(on $left $a) (on $right $a)", 10),
+    ] {
+        let text = SOURCE.replace(ARMS, arms);
+        let bytes = wat::parse_str(&text).unwrap();
+        let encoded = wasm_core_text(text.as_bytes()).unwrap();
+        assert!(bytes.starts_with(&encoded), "{arms}");
+        let actual = wasm_core(&encoded, "run", &[], &mut [], BUDGET);
+        assert_eq!(actual.status, OK);
+        assert_eq!(actual.value, expected);
+        assert_eq!(actual, wasm_core(&bytes, "run", &[], &mut [], BUDGET));
+        #[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
+        check_wasmfx(&bytes, "run", actual.value, actual.consumed);
+    }
+    for arms in [
+        "(on $left $a) (on $right $again)",
+        "(on $left $a) (on $right 42)",
+        "(on $left $a) (on 42 $b)",
+    ] {
+        let text = SOURCE.replace(ARMS, arms);
+        let encoded = wasm_core_text(text.as_bytes()).unwrap();
+        assert_eq!(wasm_validate_core(&encoded), INVALID);
+    }
+}
+
+#[test]
+fn wasmfx_resumes_inner_handlers_after_an_outer_suspension() {
+    const SOURCE: &str = r#"(module
+        (type $ft (func (result i32))) (type $ct (cont $ft))
+        (tag $outer (param i32)) (tag $inner (param i32))
+        (func $leaf (result i32)
+            (suspend $outer (i32.const 6))
+            (suspend $inner (i32.const 2))
+            (i32.const 3))
+        (func $middle (result i32)
+            (local $k (ref null $ct)) (local $n i32)
+            (block $catch_inner (result i32 (ref $ct))
+                (resume $ct (on $inner $catch_inner) (cont.new $ct (ref.func $leaf)))
+                (return))
+            (local.set $k)
+            (local.set $n)
+            (i32.add (local.get $n) (resume $ct (local.get $k))))
+        (func $forward (result i32)
+            (i32.add (i32.const 10) (resume $ct (cont.new $ct (ref.func $middle)))))
+        (elem declare func $leaf $middle $forward)
+        (func (export "run") (result i32)
+            (local $k (ref null $ct)) (local $n i32)
+            (block $catch_outer (result i32 (ref $ct))
+                (resume $ct (on $outer $catch_outer) (cont.new $ct (ref.func $forward)))
+                (return))
+            (local.set $k)
+            (local.set $n)
+            (i32.add (local.get $n) (resume $ct (local.get $k)))))"#;
+    // Only the skipped forwarding frame points at the saved producer
+    // while the outer handler fills the continuation arena.
+    let stress = SOURCE
+        .replace(
+            r#"(func $forward (result i32)
+            (i32.add (i32.const 10) (resume $ct (cont.new $ct (ref.func $middle)))))"#,
+            r#"(func $saved_producer (result i32) (i32.const 20))
+        (func $forward (result i32)
+            (local $saved (ref null $ct))
+            (local.set $saved (cont.new $ct (ref.func $saved_producer)))
+            (i32.add (resume $ct (cont.new $ct (ref.func $middle))) (resume $ct (local.get $saved))))"#,
+        )
+        .replace("(elem declare func $leaf", "(elem declare func $saved_producer $leaf")
+        .replace("(block $catch_outer", "(local $count i32) (block $catch_outer")
+        .replace(
+            "(i32.add (local.get $n) (resume $ct (local.get $k)))))",
+            r#"(local.set $count (i32.const 320))
+            (loop $fill
+                (drop (cont.new $ct (ref.func $leaf)))
+                (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+                (br_if $fill (local.get $count)))
+            (i32.add (local.get $n) (resume $ct (local.get $k)))))"#,
+        );
+    for (source, expected) in [(SOURCE, 21), (stress.as_str(), 31)] {
+        let bytes = wat::parse_str(source).unwrap();
+        let encoded = wasm_core_text(source.as_bytes()).unwrap();
+        assert!(bytes.starts_with(&encoded));
+        let actual = wasm_core(&encoded, "run", &[], &mut [], BUDGET);
+        assert_eq!(actual.status, OK);
+        assert_eq!(actual.value, expected);
+        assert_eq!(actual, wasm_core(&bytes, "run", &[], &mut [], BUDGET));
+        #[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
+        check_wasmfx(&bytes, "run", actual.value, actual.consumed);
+    }
+}
+
+#[test]
+fn wasmfx_scalar_tuples_and_empty_payloads_preserve_operands() {
+    const SOURCE: &str = r#"(module
+        (type $ft (func (result i32))) (type $ct (cont $ft))
+        (tag $tuple (param i32 i64)) (tag $empty)
+        (func $producer (result i32)
+            (i32.const 7)
+            (suspend $tuple (i32.const 20) (i64.const 4294967297))
+            (suspend $empty)
+            (i32.add (i32.const 2)))
+        (elem declare func $producer)
+        (func (export "run") (result i32)
+            (local $k (ref null $ct)) (local $a i32) (local $b i64)
+            (block $first (result i32 i64 (ref $ct))
+                (resume $ct (on $tuple $first) (cont.new $ct (ref.func $producer)))
+                (return))
+            (local.set $k) (local.set $b) (local.set $a)
+            (block $second (result (ref $ct))
+                (resume $ct (on $empty $second) (local.get $k))
+                (return))
+            (local.set $k)
+            (i32.add (i32.add (local.get $a) (i64.eq (local.get $b) (i64.const 4294967297)))
+                (resume $ct (local.get $k)))))"#;
+    let bytes = wat::parse_str(SOURCE).unwrap();
+    let encoded = wasm_core_text(SOURCE.as_bytes()).unwrap();
+    assert!(bytes.starts_with(&encoded));
+    let actual = wasm_core(&encoded, "run", &[], &mut [], BUDGET);
+    assert_eq!(actual.status, OK, "{actual:?}");
+    assert_eq!(actual.value, 30);
+    assert_eq!(actual, wasm_core(&bytes, "run", &[], &mut [], BUDGET));
+    #[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
+    check_wasmfx(&bytes, "run", actual.value, actual.consumed);
+    for (before, after) in [
+        ("on $tuple $first", "on $empty $first"),
+        ("on $empty $second", "on $tuple $second"),
+        ("(param i32 i64)", "(param i64 i32)"),
+    ] {
+        let invalid = SOURCE.replace(before, after);
+        let encoded = wasm_core_text(invalid.as_bytes()).unwrap();
+        assert_eq!(wasm_validate_core(&encoded), INVALID);
     }
 }
 

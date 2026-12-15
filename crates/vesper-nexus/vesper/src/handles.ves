@@ -1,0 +1,532 @@
+// Link the handles WIT world. The guest receives one-based canonical
+// resource handles. Only the host sees a blob's representation.
+use self::{BlobSlot, HandleInstance, HandleRun, PAGE_BYTES};
+use self::binary::{
+    Cursor, CUSTOM, COMPONENT, I32, EMPTY, INVALID, LINK_ERROR, RESOURCE, BOUNDS, MAX_IMPORTS,
+    POISONED, header, index, span, read, read_name, named, require, custom
+};
+use self::component::{
+    CORE_MODULE, CORE_INSTANCES, ALIASES, TYPES, CANON, IMPORTS, EXPORTS, TYPE_FUNC, TYPE_INSTANCE,
+    U32, DECL_TYPE, DECL_EXPORT, CORE_KIND, FUNCTION_KIND, TYPE_KIND, INSTANCE_KIND, IMPORT_NAME,
+    SINGLE_RESULT, INSTANCE_EXPORT, CORE_EXPORT, LIFT, LOWER, SYNC, INSTANTIATE, FROM_EXPORTS,
+    expect, SUB_RESOURCE, OWN, BORROW, RESOURCE_DROP, MEMORY_KIND, Adapters, adapters, adapter,
+    arguments, target, alias_name, guest
+};
+use self::kv::{label, resolve, MEMORY_OPTION, RECORD, OPTION, EQUALITY};
+use self::blob::{invoke, CTOR, DROP, CONSUME, table};
+use self::module::{Module, function_at, same, NO_START};
+use self::machine::{Arena, resume_guest, empty_storage, CALL_ONLY, arena, drain};
+use self::images::{initialize};
+use self::validate::{validate};
+use self::schedule::{MAX_SLOTS};
+
+const HOST: Str = "vesper:handles/host@0.1.0";
+const BLOB_NAME: Str = "blob";
+const PAIR_NAME: Str = "pair";
+const NEW: Str = "[constructor]blob";
+const LEFT: Str = "left";
+const RIGHT: Str = "right";
+const TAG_PARAM: Str = "tag";
+const BLOB_PARAM: Str = "b";
+const PAIR_PARAM: Str = "p";
+const INSPECT_NAME: Str = "inspect";
+const SWAP_NAME: Str = "swap";
+const UNPACK_NAME: Str = "unpack";
+const BLOB: u64 = 1;
+const PAIR: u64 = 2;
+const CONSTRUCTOR: u64 = 3;
+const INSPECT: u64 = 4;
+const SWAP: u64 = 5;
+const UNPACK: u64 = 6;
+const PAIR_FIELDS: u64 = 2;
+const POINTER_ALIGN: u64 = 4;
+const OPTION_PAYLOAD: u64 = 4;
+const OPTION_BYTES: u64 = 8;
+
+copy struct Function {
+    kind: u64,
+    name: Cursor
+}
+
+struct Graph {
+    types: ChunkSeq[u64],
+    funcs: ChunkSeq[Function],
+    lowered: ChunkSeq[u64],
+    names: ChunkSeq[Cursor],
+    adapters: Adapters,
+    module: Cursor,
+    memory: Cursor,
+    imported: bool,
+    instantiated: bool,
+    inspect: Cursor,
+    swap_fn: Cursor,
+    unpack: Cursor
+}
+
+fn graph() -> Graph {
+    let none = Cursor { pos: 0, end: 0 };
+    Graph {
+        types: ChunkSeq::new[u64](),
+        funcs: ChunkSeq::new[Function](),
+        lowered: ChunkSeq::new[u64](),
+        names: ChunkSeq::new[Cursor](),
+        adapters: adapters(),
+        module: none,
+        memory: none,
+        imported: false,
+        instantiated: false,
+        inspect: none,
+        swap_fn: none,
+        unpack: none
+    }
+}
+
+fn value(in b: Slice[u8], inout c: Cursor, in types: Slice[u64]) -> u64 eff [Fail[u64]] {
+    let tag = read(in b, inout c);
+    if tag == U32 {
+        return widen_u64(tag);
+    }
+    match types.try_get(widen_u64(tag)) {
+        Option::Some(t) => t,
+        Option::None => Fail::raise(LINK_ERROR),
+    }
+}
+
+fn declaration(in b: Slice[u8], inout c: Cursor, in types: Slice[u64]) -> u64 eff [Fail[u64]] {
+    let tag = read(in b, inout c);
+    if tag == OWN || tag == BORROW {
+        require(resolve(in b, inout c, in types) == BLOB);
+        return widen_u64(tag);
+    } else if tag == OPTION {
+        require(value(in b, inout c, in types) == widen_u64(OWN));
+        return widen_u64(tag);
+    } else if tag == RECORD {
+        require(index(in b, inout c) == PAIR_FIELDS);
+        label(in b, inout c, in LEFT);
+        require(value(in b, inout c, in types) == widen_u64(OWN));
+        label(in b, inout c, in RIGHT);
+        expect(in b, inout c, U32);
+        return PAIR;
+    }
+    require(tag == TYPE_FUNC && index(in b, inout c) == 1);
+    let name = read_name(in b, inout c);
+    let input = value(in b, inout c, in types);
+    expect(in b, inout c, SINGLE_RESULT);
+    let output = value(in b, inout c, in types);
+    if input == widen_u64(U32) && output == widen_u64(OWN) {
+        require(named(in b, name, in TAG_PARAM));
+        CONSTRUCTOR
+    } else if input == widen_u64(BORROW) && output == widen_u64(U32) {
+        require(named(in b, name, in BLOB_PARAM));
+        INSPECT
+    } else if input == widen_u64(OWN) && output == widen_u64(OWN) {
+        require(named(in b, name, in BLOB_PARAM));
+        SWAP
+    } else {
+        require(input == PAIR && output == widen_u64(OPTION) && named(in b, name, in PAIR_PARAM));
+        UNPACK
+    }
+}
+
+fn host_type(in b: Slice[u8], inout c: Cursor) eff [Fail[u64]] {
+    let count = index(in b, inout c);
+    require(count <= MAX_IMPORTS);
+    let mut types = ChunkSeq::new[u64]();
+    let mut blob = false;
+    let mut pair = false;
+    let mut constructor = false;
+    for i in 0..count {
+        let decl = read(in b, inout c);
+        if decl == DECL_TYPE {
+            let kind = declaration(in b, inout c, in types.as_slice());
+            types.push(kind);
+            continue;
+        }
+        require(decl == DECL_EXPORT);
+        expect(in b, inout c, IMPORT_NAME);
+        let name = read_name(in b, inout c);
+        let kind = read(in b, inout c);
+        if kind == FUNCTION_KIND {
+            require(!constructor && named(in b, name, in NEW));
+            require(resolve(in b, inout c, in types.as_slice()) == CONSTRUCTOR);
+            constructor = true;
+        } else {
+            require(kind == TYPE_KIND);
+            if named(in b, name, in BLOB_NAME) {
+                require(!blob);
+                expect(in b, inout c, SUB_RESOURCE);
+                types.push(BLOB);
+                blob = true;
+            } else {
+                require(!pair && named(in b, name, in PAIR_NAME));
+                expect(in b, inout c, EQUALITY);
+                require(resolve(in b, inout c, in types.as_slice()) == PAIR);
+                types.push(PAIR);
+                pair = true;
+            }
+        }
+    }
+    require(blob && pair && constructor);
+}
+
+fn alias(in b: Slice[u8], inout c: Cursor, inout g: Graph) eff [Fail[u64]] {
+    let kind = read(in b, inout c);
+    if kind == CORE_KIND {
+        let sort = read(in b, inout c);
+        expect(in b, inout c, CORE_EXPORT);
+        require(g.instantiated && index(in b, inout c) == g.adapters.lists.len());
+        let name = read_name(in b, inout c);
+        if sort == MEMORY_KIND {
+            require(g.memory.end == 0);
+            g.memory = name;
+        } else {
+            require(sort == CORE_KIND);
+            g.names.push(name);
+        }
+        return;
+    }
+    expect(in b, inout c, INSTANCE_EXPORT);
+    require(g.imported && index(in b, inout c) == 0);
+    let name = read_name(in b, inout c);
+    if kind == FUNCTION_KIND {
+        require(named(in b, name, in NEW));
+        g.funcs.push(Function { kind: CONSTRUCTOR, name });
+    } else {
+        require(kind == TYPE_KIND);
+        if named(in b, name, in BLOB_NAME) {
+            g.types.push(BLOB);
+        } else {
+            require(named(in b, name, in PAIR_NAME));
+            g.types.push(PAIR);
+        }
+    }
+}
+
+fn func(in b: Slice[u8], inout c: Cursor, in funcs: Slice[Function]) -> Function eff [Fail[u64]] {
+    match funcs.try_get(index(in b, inout c)) {
+        Option::Some(f) => f,
+        Option::None => Fail::raise(LINK_ERROR),
+    }
+}
+
+fn canonical(in b: Slice[u8], inout c: Cursor, inout g: Graph) eff [Fail[u64]] {
+    let mode = read(in b, inout c);
+    if mode == RESOURCE_DROP {
+        require(!g.instantiated && resolve(in b, inout c, in g.types.as_slice()) == BLOB);
+        g.lowered.push(DROP);
+        return;
+    }
+    expect(in b, inout c, SYNC);
+    if mode == LOWER {
+        let f = func(in b, inout c, in g.funcs.as_slice());
+        require(!g.instantiated && f.kind == CONSTRUCTOR && index(in b, inout c) == 0);
+        g.lowered.push(CTOR);
+        return;
+    }
+    require(mode == LIFT);
+    let name = alias_name(in g.names.as_slice(), g.lowered.len(), index(in b, inout c));
+    let options = index(in b, inout c);
+    if options != 0 {
+        require(options == 1 && g.memory.end != 0);
+        expect(in b, inout c, MEMORY_OPTION);
+        require(index(in b, inout c) == 0);
+    }
+    let kind = resolve(in b, inout c, in g.types.as_slice());
+    require(kind == INSPECT || kind == SWAP || kind == UNPACK);
+    require((options == 1) == (kind == UNPACK));
+    g.funcs.push(Function { kind, name });
+}
+
+fn export_fn(in b: Slice[u8], inout c: Cursor, inout g: Graph) eff [Fail[u64]] {
+    expect(in b, inout c, IMPORT_NAME);
+    let name = read_name(in b, inout c);
+    expect(in b, inout c, FUNCTION_KIND);
+    let f = func(in b, inout c, in g.funcs.as_slice());
+    expect(in b, inout c, 0);
+    if f.kind == INSPECT {
+        require(g.inspect.end == 0 && named(in b, name, in INSPECT_NAME));
+        g.inspect = f.name;
+    } else if f.kind == SWAP {
+        require(g.swap_fn.end == 0 && named(in b, name, in SWAP_NAME));
+        g.swap_fn = f.name;
+    } else {
+        require(f.kind == UNPACK && g.unpack.end == 0 && named(in b, name, in UNPACK_NAME));
+        g.unpack = f.name;
+    }
+    g.funcs.push(f);
+}
+
+fn item(in b: Slice[u8], inout c: Cursor, id: u8, inout g: Graph) eff [Fail[u64]] {
+    if id == TYPES {
+        if b.try_get(c.pos).unwrap_or(0) == TYPE_INSTANCE {
+            expect(in b, inout c, TYPE_INSTANCE);
+            host_type(in b, inout c);
+            g.types.push(widen_u64(TYPE_INSTANCE));
+        } else {
+            let kind = declaration(in b, inout c, in g.types.as_slice());
+            g.types.push(kind);
+        }
+    } else if id == IMPORTS {
+        require(!g.imported);
+        expect(in b, inout c, IMPORT_NAME);
+        label(in b, inout c, in HOST);
+        expect(in b, inout c, INSTANCE_KIND);
+        require(resolve(in b, inout c, in g.types.as_slice()) == widen_u64(TYPE_INSTANCE));
+        g.imported = true;
+    } else if id == ALIASES {
+        alias(in b, inout c, inout g);
+    } else if id == CANON {
+        canonical(in b, inout c, inout g);
+    } else if id == CORE_INSTANCES {
+        require(!g.instantiated);
+        let form = read(in b, inout c);
+        if form == FROM_EXPORTS {
+            adapter(in b, inout c, inout g.adapters, in g.lowered.as_slice(), false);
+        } else {
+            require(form == INSTANTIATE && g.module.end != 0 && index(in b, inout c) == 0);
+            arguments(in b, inout c, inout g.adapters);
+            g.instantiated = true;
+        }
+    } else {
+        require(id == EXPORTS);
+        export_fn(in b, inout c, inout g);
+    }
+    require(
+        g.types.len() <= MAX_IMPORTS
+            && g.funcs.len() <= MAX_IMPORTS
+            && g.lowered.len() +% g.names.len() <= MAX_IMPORTS
+    );
+}
+
+fn parse(in b: Slice[u8]) -> Graph eff [Fail[u64]] {
+    let mut file = Cursor { pos: 0, end: b.len() };
+    header(in b, inout file, COMPONENT);
+    let mut g = graph();
+    while file.pos < file.end {
+        let id = read(in b, inout file);
+        let mut c = span(in b, inout file);
+        if id == CUSTOM {
+            custom(in b, c);
+        } else if id == CORE_MODULE {
+            require(g.module.end == 0);
+            g.module = c;
+        } else {
+            require(
+                id == TYPES
+                    || id == IMPORTS
+                    || id == ALIASES
+                    || id == CANON
+                    || id == CORE_INSTANCES
+                    || id == EXPORTS
+            );
+            let count = index(in b, inout c);
+            require(count <= MAX_IMPORTS);
+            for i in 0..count {
+                item(in b, inout c, id, inout g);
+            }
+            require(c.pos == c.end);
+        }
+    }
+    require(
+        g.imported
+            && g.instantiated
+            && g.inspect.end != 0
+            && g.swap_fn.end != 0
+            && g.unpack.end != 0
+            && g.memory.end != 0
+    );
+    g
+}
+
+fn check(in b: Slice[u8], in m: Module, in g: Graph) eff [Fail[u64]] {
+    require(!m.imported_memory && m.memory && m.start == NO_START);
+    let mut found = false;
+    for link in m.storage_exports.memories.as_slice() {
+        if link.kind == 0 && same(in b, link.name, g.memory) {
+            found = true;
+        }
+    }
+    require(found);
+    for name in g.names.as_slice() {
+        let _ = target(in b, in m, name);
+    }
+    for f in g.funcs.as_slice() {
+        if f.kind == CONSTRUCTOR {
+            continue;
+        }
+        let def = function_at(in m, target(in b, in m, f.name));
+        let count = if f.kind == UNPACK { PAIR_FIELDS } else { 1 };
+        require(def.signature.result == I32 && def.signature.arity == count);
+        for i in 0..count {
+            require(m.locals.try_get(def.base +% i).unwrap_or(EMPTY) == I32);
+        }
+    }
+}
+
+pub fn open(in b: Slice[u8], capacity: u64) -> HandleInstance eff [Fail[u64]] {
+    require(capacity != 0 && capacity <= MAX_SLOTS);
+    let g = parse(in b);
+    let module = guest(in b, g.module, PAGE_BYTES, in g.adapters);
+    check(in b, in module, in g);
+    let inspect = target(in b, in module, g.inspect);
+    let swap_fn = target(in b, in module, g.swap_fn);
+    let unpack = target(in b, in module, g.unpack);
+    let program = validate(in b, in module);
+    let mut memory = ChunkSeq::with_capacity[u8](PAGE_BYTES);
+    for i in 0..PAGE_BYTES {
+        memory.push(0);
+    }
+    let mut storage = empty_storage();
+    initialize(in b, in module, inout memory.as_slice_mut(), inout storage.bank);
+    HandleInstance {
+        slots: table(capacity),
+        module,
+        program,
+        memory,
+        storage,
+        inspect,
+        swap_fn,
+        unpack,
+        poisoned: false
+    }
+}
+
+fn lift_option(in mem: Slice[u8], visible: u64, ptr: u64) -> Option[u64] eff [Fail[u64]] {
+    if ptr % POINTER_ALIGN != 0 || ptr +% OPTION_BYTES > visible {
+        return Fail::raise(BOUNDS);
+    }
+    let tag = mem.try_get(ptr).unwrap_or(0);
+    if tag == 0 {
+        return Option::None;
+    }
+    require(tag == 1);
+    Option::Some(widen_u64(mem.try_read_u32_le(ptr +% OPTION_PAYLOAD).unwrap_or(0)))
+}
+
+fn execute(
+    inout instance: HandleInstance,
+    in export: Str,
+    blob: u32,
+    right: u32,
+    budget: u64,
+    inout pool: Arena,
+    inout report.{consumed, present, value}: HandleRun
+) eff [Fail[u64]] {
+    if instance.poisoned {
+        Fail::raise(POISONED);
+    }
+    let name = Cursor { pos: 0, end: export.as_bytes().len() };
+    let inspect = named(in export.as_bytes(), name, in INSPECT_NAME);
+    let unpack = named(in export.as_bytes(), name, in UNPACK_NAME);
+    instance.module.entry = if inspect {
+        instance.inspect
+    } else if unpack {
+        instance.unpack
+    } else if named(in export.as_bytes(), name, in SWAP_NAME) {
+        instance.swap_fn
+    } else {
+        return Fail::raise(LINK_ERROR);
+    };
+    let mut tickets = ChunkSeq::new[BlobSlot]();
+    let h = invoke(
+        CTOR,
+        widen_u64(blob),
+        0,
+        inout pool.host.local,
+        inout pool.host.audit,
+        inout instance.slots.as_slice_mut(),
+        inout tickets.as_slice_mut()
+    );
+    if inspect {
+        pool.host.borrowed = h;
+    }
+    let mut args = ChunkSeq::new[u64]();
+    args.push(h);
+    if unpack {
+        args.push(widen_u64(right));
+    }
+    instance.poisoned = true;
+    pool.timer.phase = CALL_ONLY;
+    let raw = resume_guest(
+        in instance.module,
+        in instance.program,
+        in args.as_slice(),
+        inout instance.memory.as_slice_mut(),
+        budget,
+        inout report.consumed,
+        0,
+        inout instance.slots.as_slice_mut(),
+        inout tickets.as_slice_mut(),
+        inout pool
+    );
+    if inspect {
+        // A borrowed entry must have left the guest table by scope exit.
+        if pool.host.borrowed != 0 {
+            Fail::raise(RESOURCE);
+        }
+        report.value = wrapping_u32(raw);
+        report.present = true;
+    } else {
+        let owned = if unpack {
+            lift_option(in instance.memory.as_slice(), pool.storage.visible, raw)
+        } else {
+            Option::Some(raw)
+        };
+        if let Option::Some(id) = owned {
+            let rep = invoke(
+                CONSUME,
+                id,
+                0,
+                inout pool.host.local,
+                inout pool.host.audit,
+                inout instance.slots.as_slice_mut(),
+                inout tickets.as_slice_mut()
+            );
+            report.value = wrapping_u32(rep);
+            report.present = true;
+        }
+    }
+    instance.poisoned = false;
+}
+
+pub fn call(
+    inout instance: HandleInstance,
+    in export: Str,
+    blob: u32,
+    right: u32,
+    budget: u64,
+    inout dropped: Slice[u32]
+) -> HandleRun {
+    let mut report = HandleRun {
+        status: 0,
+        consumed: 0,
+        value: 0,
+        present: false,
+        dropped: 0,
+        live: 0
+    };
+    let mut pool = arena();
+    pool.host.capture_drops = true;
+    pool.host.limit = dropped.len();
+    swap(inout instance.storage, inout pool.storage);
+    let status = handle Fail[u64] in {
+        execute(inout instance, in export, blob, right, budget, inout pool, inout report);
+        0
+    } with {
+        return value => value,
+        raise(code, _) => code,
+    };
+    swap(inout instance.storage, inout pool.storage);
+    drain(inout pool);
+    report.status = status;
+    report.dropped = pool.host.dropped.len();
+    for i in 0..report.dropped {
+        dropped.try_set(i, pool.host.dropped.try_get(i).unwrap_or(0));
+    }
+    for slot in instance.slots.as_slice() {
+        if slot.live {
+            report.live = report.live +% 1;
+        }
+    }
+    report
+}

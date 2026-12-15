@@ -46,6 +46,11 @@ pub use crate::binding::wit_rust;
 /// Pass an empty world name to select the only world in a package.
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::binding::wit_vesper;
+/// Resolve one WIT source and return the selected world name and both
+/// generated texts in one native call. The returned object owns the
+/// bytes exposed by its `as_ref()` view.
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::binding::{GeneratedWit, wit_bindings};
 
 /// A source, token, declaration, nesting or output limit was reached.
 pub const WIT_TOO_LARGE: u64 = 1;

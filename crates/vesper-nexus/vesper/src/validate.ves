@@ -7,7 +7,7 @@ use self::binary::{
 };
 use self::module::{
     Module, Function, function_at, type_at, cont_type, CONT_REF, NULLABLE_CONT, ref_kind, non_null,
-    REF, NULLABLE_REF_TYPE, BOTTOM_REF, YIELD_PAIR, TYPE_INDEX_BITS, CONT_TYPE, table_at,
+    REF, NULLABLE_REF_TYPE, BOTTOM_REF, YIELD_RESULTS, TYPE_INDEX_BITS, CONT_TYPE, table_at,
     operand_type, MAX_MODULE_LOCALS, NO_START, ARRAY_TYPE, STRUCT_TYPE, type_map, TYPED_FUNC,
     NON_NULL_TYPED, TYPE_INDEX_MASK, function_heap_type, subtype, function_ref, MAX_FUNCTIONS,
     MAX_GLOBALS, FunctionLibrary, Tag, FIELD_PARTS, indexed_heap, field_type, unpacked,
@@ -405,10 +405,8 @@ fn close(
 ) eff [Fail[u64]] {
     if scope.handler {
         let _ = take(inout types, scope, CONT_REF);
-        let _ = take(inout types, scope, I32);
-    } else {
-        take_group(in bytes, in module, inout types, scope, scope.outputs);
     }
+    take_group(in bytes, in module, inout types, scope, scope.outputs);
     require(types.len() == scope.base);
 }
 
@@ -571,13 +569,12 @@ fn tag_at(in module: Module, index: u64) -> Tag eff [Fail[u64]] {
     }
 }
 
-fn yield_tag(in module: Module, index: u64) -> u64 eff [Fail[u64]] {
-    let t = tag_at(in module, index);
+fn yield_payload(in module: Module, t: Tag) -> Cursor eff [Fail[u64]] {
     let sig = type_at(in module.types.as_slice(), t.signature);
-    require(
-        sig.arity == 1 && module.type_values.try_get(sig.params -% sig.base).unwrap_or(EMPTY) == I32
-    );
-    t.identity
+    for i in 0..sig.arity {
+        require(scalar(module.type_values.try_get(sig.params -% sig.base +% i).unwrap_or(EMPTY)));
+    }
+    Cursor { pos: sig.params, end: sig.params +% sig.arity }
 }
 
 // Catch entries are linked in source order and then to the enclosing
@@ -881,8 +878,18 @@ fn validate_function(
                 let words = if first == V128 { VECTOR_WORDS } else { 1 };
                 outputs = Cursor { pos, end: pos +% words };
             } else if first == REF || first == NULLABLE_REF_TYPE {
-                outputs = Cursor { pos, end: pos +% 1 };
-                let _ = function_heap_type(in bytes, inout c, in module.types.as_slice());
+                let mut probe = c;
+                let ty = leb(in bytes, inout probe, TYPE_INDEX_BITS, true);
+                if first == REF
+                    && ty < module.types.len()
+                    && type_at(in module.types.as_slice(), ty).result == CONT_TYPE
+                {
+                    c = probe;
+                    handler = true;
+                } else {
+                    outputs = Cursor { pos, end: pos +% 1 };
+                    let _ = function_heap_type(in bytes, inout c, in module.types.as_slice());
+                }
             } else if first != EMPTY {
                 c.pos = c.pos -% 1;
                 let ty = leb(in bytes, inout c, TYPE_INDEX_BITS, true);
@@ -892,7 +899,7 @@ fn validate_function(
                 );
                 inputs = Cursor { pos: sig.params, end: sig.params +% sig.arity };
                 outputs = sig.returns;
-                handler = sig.result == YIELD_PAIR;
+                handler = sig.result == YIELD_RESULTS;
             }
             require(state.scopes.len() < MAX_NESTING);
             let catches = if op == TRY_TABLE {
@@ -943,14 +950,15 @@ fn validate_function(
                     other.end = pc +% 1;
                     code.try_set(scope.alternate, other);
                 } else if opening.op == IF {
-                    require(matches_group(in bytes, in module, scope.inputs, scope.outputs));
+                    require(
+                        !scope.handler
+                            && matches_group(in bytes, in module, scope.inputs, scope.outputs)
+                    );
                     opening.arg = opening.end;
                 }
+                push_group(in bytes, in module, inout state.values, scope.outputs);
                 if scope.handler {
-                    state.values.push(I32);
                     state.values.push(CONT_REF);
-                } else {
-                    push_group(in bytes, in module, inout state.values, scope.outputs);
                 }
             }
             code.try_set(scope.opener, opening);
@@ -1211,23 +1219,37 @@ fn validate_function(
             }
             state.values.push(CONT_REF);
         } else if op == SUSPEND {
-            inst.arg = yield_tag(in module, index(in bytes, inout c));
-            let _ = take(inout state.values, scope, I32);
+            let tag = tag_at(in module, index(in bytes, inout c));
+            let payload = yield_payload(in module, tag);
+            inst.arg = tag.identity;
+            inst.carry = payload.end -% payload.pos;
+            take_group(in bytes, in module, inout state.values, scope, payload);
         } else if op == RESUME {
             cont_type(in module.types.as_slice(), index(in bytes, inout c));
             let _ = take(inout state.values, scope, NULLABLE_CONT);
             let n = index(in bytes, inout c);
-            require(n <= 1);
-            if n == 1 {
+            // Resume arms occupy a contiguous range in the handler
+            // array. They do not join the enclosing exception chain.
+            require(n <= MAX_OPS -% handlers.len());
+            inst.arg = handlers.len();
+            for i in 0..n {
                 require(read(in bytes, inout c) == ON_LABEL);
-                inst.arg = yield_tag(in module, index(in bytes, inout c));
+                let tag = tag_at(in module, index(in bytes, inout c));
+                let identity = tag.identity;
+                let payload = yield_payload(in module, tag);
                 let target = frame(in state.scopes.as_slice(), index(in bytes, inout c));
                 let opening = code.try_get(target.opener).unwrap_or(instruction(TRAP));
                 require(target.handler && opening.op != LOOP);
-                inst.end = target.opener;
-                inst.height = target.base;
-                inst.carry = 1;
+                require(matches_group(in bytes, in module, payload, target.outputs));
+                handlers.push(Catch {
+                    identity,
+                    opener: target.opener,
+                    base: target.base,
+                    refer: false,
+                    next: 0
+                });
             }
+            inst.end = handlers.len();
             state.values.push(I32);
         } else if op == CALL_INDIRECT
             || op == CALL
@@ -1262,7 +1284,7 @@ fn validate_function(
                         target.result != CONT_TYPE
                             && target.result != ARRAY_TYPE
                             && target.result != STRUCT_TYPE
-                            && target.result != YIELD_PAIR
+                            && target.result != YIELD_RESULTS
                     );
                     if by_ref {
                         require(target.canonical <= widen_u64(TYPE_INDEX_MASK));

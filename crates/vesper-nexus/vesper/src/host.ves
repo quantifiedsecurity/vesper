@@ -38,7 +38,32 @@ const VALUE_OFFSET: u64 = 8;
 const LEVEL_OFFSET: u64 = 16;
 const TYPE_OFFSET: u64 = 20;
 
-pub fn parameters(symbol: u64) -> u64 {
+pub const UTF8: u8 = 0;
+pub const UTF16: u8 = 1;
+pub const COMPACT: u8 = 2;
+const ENCODING_SHIFT: u64 = 8;
+const OPERATION_MASK: u64 = 0xff;
+
+// Preserve the canonical string option on the resolved import itself,
+// including when the import passes through an adapter instance.
+pub fn binding(symbol: u64, encoding: u8) -> u64 {
+    if symbol == LOG || symbol == KV_RENAME {
+        symbol | (widen_u64(encoding) << ENCODING_SHIFT)
+    } else {
+        symbol
+    }
+}
+
+pub fn operation(binding: u64) -> u64 {
+    binding & OPERATION_MASK
+}
+
+pub fn encoding(binding: u64) -> u8 {
+    wrapping_u8(binding >> ENCODING_SHIFT)
+}
+
+pub fn parameters(target: u64) -> u64 {
+    let symbol = operation(target);
     if symbol == LOG {
         STRING_WORDS
     } else if symbol == KV_GET || symbol == CURSOR_NEXT || symbol == CURSOR_SKIP {
@@ -54,7 +79,8 @@ pub fn parameters(symbol: u64) -> u64 {
     }
 }
 
-pub fn parameter(symbol: u64, pos: u64) -> u8 {
+pub fn parameter(target: u64, pos: u64) -> u8 {
+    let symbol = operation(target);
     if symbol == CURSOR_NEW {
         I64
     } else if symbol == LOG
@@ -74,7 +100,8 @@ pub fn parameter(symbol: u64, pos: u64) -> u8 {
     }
 }
 
-pub fn result_type(symbol: u64) -> u8 {
+pub fn result_type(target: u64) -> u8 {
+    let symbol = operation(target);
     if symbol == LOG
         || symbol == KV_GET
         || symbol == KV_PUT
@@ -132,7 +159,10 @@ pub struct Store {
     floors: u64,
     logs: u64,
     limit: u64,
-    messages: ChunkSeq[u8]
+    messages: ChunkSeq[u8],
+    capture_drops: bool,
+    dropped: ChunkSeq[u32],
+    borrowed: u64
 }
 
 pub fn store(low: u64, high: u64, limit: u64) -> Store {
@@ -145,6 +175,9 @@ pub fn store(low: u64, high: u64, limit: u64) -> Store {
         logs: 0,
         limit,
         messages: ChunkSeq::new[u8](),
+        capture_drops: false,
+        dropped: ChunkSeq::new[u32](),
+        borrowed: 0,
         local: handles(false)
     }
 }
@@ -310,7 +343,99 @@ pub fn kv_span(lo: u64, hi: u64, inout mem: Slice[u8], ptr: u64) eff [Fail[u64]]
     mem.try_write_u64_le(ptr +% WORD_BYTES, hi);
 }
 
-pub fn check_string(in mem: Slice[u8], ptr: u64, len: u64) eff [Fail[u64]] {
+const UTF16_TAG: u64 = 0x80000000;
+const UNIT_BYTES: u64 = 2;
+const HIGH_START: u64 = 0xd800;
+const LOW_START: u64 = 0xdc00;
+const LOW_END: u64 = 0xe000;
+const SURROGATE_BITS: u64 = 10;
+const SUPPLEMENTARY: u64 = 0x10000;
+const ASCII_END: u64 = 0x80;
+const THREE_BYTE_START: u64 = 0x800;
+const TWO_BYTE_LEAD: u64 = 0xc0;
+const THREE_BYTE_LEAD: u64 = 0xe0;
+const FOUR_BYTE_LEAD: u64 = 0xf0;
+const CONTINUATION: u64 = 0x80;
+const PAYLOAD: u64 = 0x3f;
+const PAYLOAD_BITS: u32 = 6;
+
+fn push_scalar(inout dst: ChunkSeq[u8], scalar: u64) {
+    if scalar < ASCII_END {
+        dst.push(wrapping_u8(scalar));
+        return;
+    }
+    let lead = if scalar < THREE_BYTE_START {
+        TWO_BYTE_LEAD
+    } else if scalar < SUPPLEMENTARY {
+        THREE_BYTE_LEAD
+    } else {
+        FOUR_BYTE_LEAD
+    };
+    let mut shift = PAYLOAD_BITS;
+    if lead != TWO_BYTE_LEAD {
+        shift = shift +% PAYLOAD_BITS;
+    }
+    if lead == FOUR_BYTE_LEAD {
+        shift = shift +% PAYLOAD_BITS;
+    }
+    dst.push(wrapping_u8(lead | wrapping_shr_u64(scalar, shift)));
+    while shift > 0 {
+        shift = shift -% PAYLOAD_BITS;
+        dst.push(wrapping_u8(CONTINUATION | (wrapping_shr_u64(scalar, shift) & PAYLOAD)));
+    }
+}
+
+// Canonical compact strings use the high length bit to indicate
+// UTF-16. Even a Latin-1 string requires two-byte pointer alignment.
+fn decode_wide(
+    in mem: Slice[u8],
+    ptr: u64,
+    len: u64,
+    encoding: u8,
+    inout dst: ChunkSeq[u8],
+    emit: bool
+) eff [Fail[u64]] {
+    let tagged = encoding == COMPACT && (len & UTF16_TAG) != 0;
+    let wide = encoding == UTF16 || tagged;
+    let count = if tagged { len ^ UTF16_TAG } else { len };
+    let end = ptr +% (if wide { count *% UNIT_BYTES } else { count });
+    if ptr % UNIT_BYTES != 0 || end > mem.len() {
+        Fail::raise(BOUNDS);
+    }
+    let mut pos = ptr;
+    while pos < end {
+        let mut scalar = widen_u64(mem.try_get(pos).unwrap_or(0));
+        if wide {
+            scalar = widen_u64(mem.try_read_u16_le(pos).unwrap_or(0));
+            pos = pos +% UNIT_BYTES;
+            if scalar >= HIGH_START && scalar < LOW_END {
+                if scalar >= LOW_START || pos == end {
+                    Fail::raise(INVALID);
+                }
+                let low = widen_u64(mem.try_read_u16_le(pos).unwrap_or(0));
+                if low < LOW_START || low >= LOW_END {
+                    Fail::raise(INVALID);
+                }
+                scalar = SUPPLEMENTARY
+                    +% ((scalar -% HIGH_START) << SURROGATE_BITS)
+                    +% (low -% LOW_START);
+                pos = pos +% UNIT_BYTES;
+            }
+        } else {
+            pos = pos +% 1;
+        }
+        if emit {
+            push_scalar(inout dst, scalar);
+        }
+    }
+}
+
+pub fn check_string(in mem: Slice[u8], ptr: u64, len: u64, encoding: u8) eff [Fail[u64]] {
+    if encoding != UTF8 {
+        let mut discard = ChunkSeq::new[u8]();
+        decode_wide(in mem, ptr, len, encoding, inout discard, false);
+        return;
+    }
     let end = ptr +% len;
     if end > mem.len() {
         Fail::raise(BOUNDS);
@@ -332,11 +457,21 @@ pub fn floor(inout host.{floors, low, high}: Store, level: u64) -> u64 eff [Fail
     result
 }
 
-pub fn log(inout host: Store, in mem: Slice[u8], ptr: u64, len: u64) eff [Fail[u64]] {
-    if len > host.limit -% host.messages.len() {
-        Fail::raise(BOUNDS);
+pub fn log(inout host: Store, in mem: Slice[u8], ptr: u64, len: u64, encoding: u8) eff [Fail[u64]] {
+    let remaining = host.limit -% host.messages.len();
+    if encoding == UTF8 {
+        if len > remaining {
+            Fail::raise(BOUNDS);
+        }
+        check_string(in mem, ptr, len, encoding);
+        host.messages.extend(in mem[ptr..ptr +% len]);
+    } else {
+        let mut decoded = ChunkSeq::new[u8]();
+        decode_wide(in mem, ptr, len, encoding, inout decoded, true);
+        if decoded.len() > remaining {
+            Fail::raise(BOUNDS);
+        }
+        host.messages.extend(in decoded.as_slice());
     }
-    check_string(in mem, ptr, len);
-    host.messages.extend(in mem[ptr..ptr +% len]);
     host.logs = host.logs +% 1;
 }

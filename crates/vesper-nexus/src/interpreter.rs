@@ -78,13 +78,16 @@
 //! sharing supports a single externref or null-only funcref table in
 //! modules without linear memory or element segments.
 //!
-//! `wasm_plugin` accepts a binary component of the plugin WIT world and
-//! the two canonical run arguments. The host supplies separate slot and
-//! ticket arenas. Each invocation runs on a fresh core image. Use the
+//! `wasm_plugin`, `wasm_job` and `wasm_schedule` accept a binary plugin
+//! component or the UTF-8 text profile of `wasm_component_text`.
+//! For `wasm_plugin` supply the two canonical run arguments and separate
+//! slot and ticket arenas. Each call runs on a fresh core image. Use the
 //! reusable host to retain guest state.
 //!
 //! `wasm_host` compiles a reusable blob plugin with shared, bounded
-//! resource and ticket tables. Register additional plugins with
+//! resource and ticket tables. Both registration paths accept component
+//! binaries or the plugin text profile of `wasm_component_text`.
+//! Register additional plugins with
 //! `wasm_register_component` and pass the returned component index to
 //! `wasm_instantiate_component`. Index zero selects the initial plugin,
 //! as does `wasm_instantiate`. A host accepts at most one
@@ -125,7 +128,8 @@
 //! `PluginCall::deadline` to disable the epoch limit.
 //! It returns the event count. A short trace buffer yields `BOUNDS`.
 //!
-//! `wasm_kv` takes the plugin-kv binary component, either `run` or
+//! The plugin-kv and handles worlds accept binary or UTF-8 component text.
+//! `wasm_kv` takes the plugin-kv component, either `run` or
 //! `set-level`, a single argument, call fuel, the host's low and high
 //! floor results, and a buffer for UTF-8 messages. Each call instantiates
 //! a fresh one-page memory. A successful call can return a WIT error
@@ -137,25 +141,30 @@
 //! key-value store of up to 4,096 entries. Zero keeps the default read-only
 //! store. Each call has its own fuel and message budget. Guest traps and
 //! invalid lifted results poison the instance.
+//! `wasm_open_handles` links the handles world with a private resource
+//! table. `wasm_call_handles` passes a borrowed representation to inspect,
+//! an owned one to swap and a pair of an owner and a u32 to unpack. The
+//! output slice receives representations destroyed by guest drops.
 pub use crate::binding::{
-    CoreInstance, CoreStore, FilterRing, KvInstance, PluginHost, PluginJob, TenantRings,
+    CoreInstance, CoreStore, FilterRing, HandleInstance, KvInstance, PluginHost, PluginJob,
+    TenantRings,
     repr::{
-        BatchState, BlobSlot, FilterMetrics, JournalRun, KvRun, PluginCall, PluginEvent,
+        BatchState, BlobSlot, FilterMetrics, HandleRun, JournalRun, KvRun, PluginCall, PluginEvent,
         PluginRejection, PluginRequest, PluginState, RingLease, ScheduleResult, WasmRun,
     },
     wasm_add_filter, wasm_admit, wasm_apply_filter, wasm_attach_core, wasm_attach_member,
-    wasm_attach_pair, wasm_call, wasm_call_kv, wasm_cancel, wasm_core, wasm_core_text,
-    wasm_destroy, wasm_dispatch, wasm_filter_metrics, wasm_filter_ring, wasm_filter_text,
-    wasm_host, wasm_import_storage, wasm_install_elements, wasm_instantiate,
+    wasm_attach_pair, wasm_call, wasm_call_handles, wasm_call_kv, wasm_cancel, wasm_component_text,
+    wasm_core, wasm_core_text, wasm_destroy, wasm_dispatch, wasm_filter_metrics, wasm_filter_ring,
+    wasm_filter_text, wasm_host, wasm_import_storage, wasm_install_elements, wasm_instantiate,
     wasm_instantiate_component, wasm_invoke, wasm_invoke_member, wasm_invoke_shared, wasm_job,
     wasm_kv, wasm_kv_capacity, wasm_lease_slot, wasm_link_core, wasm_link_libraries,
-    wasm_open_core, wasm_open_kv, wasm_play_journal, wasm_plugin, wasm_poll, wasm_progress,
-    wasm_read_global, wasm_read_member, wasm_record_journal, wasm_register_component,
-    wasm_release_slot, wasm_replay, wasm_schedule, wasm_share_memory, wasm_share_table,
-    wasm_start_kv, wasm_state, wasm_take_rejections, wasm_tenant_add, wasm_tenant_apply,
-    wasm_tenant_free, wasm_tenant_id, wasm_tenant_lease, wasm_tenant_metrics, wasm_tenant_read,
-    wasm_tenant_release, wasm_tenant_remove, wasm_tenant_rings, wasm_tenant_write,
-    wasm_validate_core, wasm_values,
+    wasm_open_core, wasm_open_handles, wasm_open_kv, wasm_play_journal, wasm_plugin, wasm_poll,
+    wasm_progress, wasm_read_global, wasm_read_member, wasm_record_journal,
+    wasm_register_component, wasm_release_slot, wasm_replay, wasm_schedule, wasm_share_memory,
+    wasm_share_table, wasm_start_kv, wasm_state, wasm_take_rejections, wasm_tenant_add,
+    wasm_tenant_apply, wasm_tenant_free, wasm_tenant_id, wasm_tenant_lease, wasm_tenant_metrics,
+    wasm_tenant_read, wasm_tenant_release, wasm_tenant_remove, wasm_tenant_rings,
+    wasm_tenant_write, wasm_validate_core, wasm_values,
 };
 
 /// Blob host operations that can report table rejections.

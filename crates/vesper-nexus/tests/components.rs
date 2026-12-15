@@ -15,9 +15,10 @@ mod reusable {
     use vesper_nexus::interpreter::{
         BATCH_ACTIVE, BORROWED, CONFIG, FINISHED, LINK_ERROR, OK, OUT_OF_FUEL, POISONED, PREEMPTED,
         PluginHost, PluginRejection, PluginRequest, REJECT_CONSUME, REJECT_DROP, REJECT_PEEK_RAW,
-        REJECT_UNLEND, RESOURCE, TENANT_BUSY, UNREACHABLE, wasm_admit, wasm_call, wasm_destroy,
-        wasm_dispatch, wasm_host, wasm_instantiate, wasm_instantiate_component, wasm_progress,
-        wasm_register_component, wasm_state, wasm_take_rejections,
+        REJECT_UNLEND, RESOURCE, TENANT_BUSY, UNREACHABLE, wasm_admit, wasm_call,
+        wasm_component_text, wasm_destroy, wasm_dispatch, wasm_host, wasm_instantiate,
+        wasm_instantiate_component, wasm_progress, wasm_register_component, wasm_state,
+        wasm_take_rejections,
     };
     use vesper_nexus::table::{
         TABLE_STATUS_ACTIVE_BORROWS, TABLE_STATUS_INVALID_HANDLE, TABLE_STATUS_UNAUTHORIZED,
@@ -112,6 +113,342 @@ mod reusable {
                 wasm_call(&mut self.port, id, scenario::HAPPY, 0).status,
                 FINISHED
             );
+        }
+    }
+
+    #[test]
+    fn component_text_registers_and_executes_the_plugin_world() {
+        for text in [BLOB_PLUGIN, &split_blob_adapters()] {
+            let mut hosts = Hosts::new(text, 4);
+            let encoded = wasm_component_text(text.as_bytes()).unwrap();
+            hosts.engine.compile(&encoded).unwrap();
+            hosts.port = wasm_host(text.as_bytes(), 4).unwrap();
+            let mut guest = hosts.instantiate(A, FUEL);
+            hosts.run(&mut guest, scenario::HAPPY, 0);
+            let first = hosts.run(&mut guest, scenario::LEAK_RAW, 42);
+            hosts.run(&mut guest, scenario::PEEK_RAW, first);
+            hosts.run(&mut guest, scenario::LEND_UNLEND_DROP, 0);
+            let ticket = hosts.run(&mut guest, scenario::LEAK_LEND, 0);
+            hosts.run(&mut guest, scenario::UNLEND, ticket);
+            hosts.run(&mut guest, scenario::SPIN, 128);
+            hosts.run(&mut guest, scenario::DROP_WHILE_LENT, 0);
+            hosts.destroy(guest);
+            for mode in [
+                scenario::DOUBLE_DROP,
+                scenario::USE_AFTER_MOVE,
+                scenario::BORROW_AFTER_DROP,
+                scenario::FOREVER,
+            ] {
+                let mut guest = hosts.instantiate(B, 5000);
+                hosts.run(&mut guest, mode, 0);
+                assert!(guest.is_poisoned());
+                hosts.destroy(guest);
+            }
+        }
+    }
+
+    #[test]
+    fn component_text_start_failures_reclaim_the_only_slot() {
+        let mut hosts = Hosts::new(BLOB_PLUGIN, 1);
+        for (text, expected) in [(CTOR_THEN_TRAP, UNREACHABLE), (CTOR_NO_RUN, LINK_ERROR)] {
+            let encoded = wasm_component_text(text.as_bytes()).unwrap();
+            hosts.engine.compile(&encoded).unwrap();
+            let id = wasm_register_component(&mut hosts.port, text.as_bytes()).unwrap();
+            for tenant in [A, A, B] {
+                assert_eq!(
+                    wasm_instantiate_component(&mut hosts.port, id, tenant, FUEL),
+                    Err(expected)
+                );
+                let mut guest = hosts.instantiate(tenant, FUEL);
+                hosts.run(&mut guest, scenario::HAPPY, 0);
+                hosts.destroy(guest);
+            }
+        }
+    }
+
+    #[test]
+    fn component_text_lifts_post_return_and_retains_private_state() {
+        let mut hosts = Hosts::new(CLEANUP, 1);
+        let encoded = wasm_component_text(CLEANUP.as_bytes()).unwrap();
+        hosts.engine.compile(&encoded).unwrap();
+        hosts.port = wasm_host(CLEANUP.as_bytes(), 1).unwrap();
+        let mut guest = hosts.instantiate(A, FUEL);
+        for value in [0, 7, 12, 13] {
+            hosts.run(&mut guest, scenario::HAPPY, value);
+        }
+        hosts.destroy(guest);
+    }
+
+    #[test]
+    fn component_text_rejections_leave_the_registry_unchanged() {
+        let mut hosts = Hosts::new(BLOB_PLUGIN, 1);
+        for (before, after) in [
+            ("(own $blob)", "(borrow $blob)"),
+            ("resource.drop $blob", "resource.drop $missing"),
+            (
+                r#"canon lower (func $host "unlend")"#,
+                r#"canon lower (func $other "unlend")"#,
+            ),
+            ("(func $ctor (param i32)", "(func $ctor (param i64)"),
+            ("(func $tag (param i32)", "(func $ctor (param i32)"),
+            ("(instance $hi)", "(instance $unknown)"),
+            ("(instantiate $m", "(instantiate $other"),
+            ("(result s64)", "(result s32)"),
+            ("(core func $i", "(core func $invalid"),
+            ("(core module $m", "(core module $m (table 2 1 funcref)"),
+        ] {
+            let text = BLOB_PLUGIN.replacen(before, after, 1);
+            assert_ne!(text, BLOB_PLUGIN);
+            assert!(
+                wasm_register_component(&mut hosts.port, text.as_bytes()).is_err(),
+                "{text}"
+            );
+        }
+        for text in [
+            b"".as_slice(),
+            b"(component",
+            b"(component \xff)",
+            b"(component) ()",
+        ] {
+            assert!(wasm_register_component(&mut hosts.port, text).is_err());
+        }
+        assert_eq!(
+            wasm_register_component(&mut hosts.port, BLOB_PLUGIN.as_bytes()),
+            Ok(1)
+        );
+    }
+
+    fn split_blob_adapters() -> String {
+        let (prefix, rest) = BLOB_PLUGIN.split_once("(core instance $hi").unwrap();
+        let (_, suffix) = rest.split_once("(func (export \"run\")").unwrap();
+        let prefix = prefix
+            .replace(r#"(import "h" "ctor""#, r#"(import "new" "item""#)
+            .replace(r#"(import "h" "consume""#, r#"(import "take" "item""#)
+            .replace(r#"(import "h" "unlend""#, r#"(import "other" "unlend""#);
+        format!(
+            r#"{prefix}
+            (core instance $make (export "item" (func $ctor)))
+            (core instance $take (export "item" (func $consume)))
+            (core instance $rest
+                (export "tag" (func $tag))
+                (export "lend" (func $lend))
+                (export "raw" (func $raw))
+                (export "unlend" (func $unlend))
+                (export "peek" (func $peek))
+                (export "drop" (func $drop)))
+            (core instance $i (instantiate $m
+                (with "h" (instance $rest))
+                (with "take" (instance $take))
+                (with "other" (instance $rest))
+                (with "new" (instance $make))))
+            (func (export "run"){suffix}"#
+        )
+    }
+
+    #[test]
+    fn scoped_adapter_exports_resolve_by_argument_and_field() {
+        let source = split_blob_adapters();
+        let mut hosts = Hosts::new(&source, 8);
+        let mut a = hosts.instantiate(A, FUEL);
+        let mut b = hosts.instantiate(B, FUEL);
+        assert_eq!(hosts.run(&mut a, scenario::HAPPY, 0), 7007);
+        assert_eq!(hosts.run(&mut a, scenario::LEND_UNLEND_DROP, 0), 1);
+        let handle = hosts.run(&mut a, scenario::LEAK_RAW, 45);
+        assert_eq!(hosts.run(&mut b, scenario::PEEK_RAW, handle), u64::MAX);
+        assert_eq!(hosts.run(&mut a, scenario::PEEK_RAW, handle), 45);
+        hosts.run(&mut b, scenario::DROP_WHILE_LENT, 0);
+        hosts.destroy(a);
+        hosts.destroy(b);
+    }
+
+    #[test]
+    fn invalid_adapter_graphs_do_not_register() {
+        let source = split_blob_adapters();
+        let mut hosts = Hosts::new(BLOB_PLUGIN, 4);
+        for (before, after) in [
+            (r#"(with "new" (instance $make))"#, ""),
+            (
+                r#"(with "take" (instance $take))"#,
+                r#"(with "take" (instance $rest))"#,
+            ),
+            (r#"(with "new""#, r#"(with "other""#),
+            (r#"(export "lend""#, r#"(export "tag""#),
+            (r#"(import "new" "item""#, r#"(import "new" "tag""#),
+            (
+                r#"(export "item" (func $ctor))"#,
+                r#"(export "item" (func $drop))"#,
+            ),
+            (
+                r#"(with "h" (instance $rest))"#,
+                r#"(with "h" (instance 55))"#,
+            ),
+        ] {
+            let invalid = source.replacen(before, after, 1);
+            let bytes = wat::parse_str(&invalid).unwrap();
+            assert!(hosts.engine.compile(&bytes).is_err(), "{invalid}");
+            assert!(
+                wasm_register_component(&mut hosts.port, &bytes).is_err(),
+                "{invalid}"
+            );
+        }
+        // An unused adapter must not implicitly satisfy imports under
+        // the empty module name when no arguments were supplied.
+        let unbound = BLOB_PLUGIN
+            .replace(r#"(with "h" (instance $hi))"#, "")
+            .replace(r#"(import "h""#, r#"(import """#);
+        let invalid = wat::parse_str(unbound).unwrap();
+        assert!(hosts.engine.compile(&invalid).is_err());
+        assert!(wasm_register_component(&mut hosts.port, &invalid).is_err());
+        let bytes = wat::parse_str(&source).unwrap();
+        assert_eq!(wasm_register_component(&mut hosts.port, &bytes), Ok(1));
+    }
+
+    const CLEANUP: &str = r#"(component
+        (core module $m
+            (global $last (mut i64) (i64.const 0))
+            (func (export "step") (param i32 i64) (result i64)
+                (i64.add (local.get 1) (global.get $last)))
+            (func $bump (param i64)
+                (global.set $last (i64.add (local.get 0) (i64.const 1))))
+            (func (export "after") (param i64) (local $n i32)
+                (local.set $n (i32.const 64))
+                (loop
+                    (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+                    (br_if 0 (local.get $n)))
+                (call $bump (local.get 0))))
+        (core instance $i (instantiate $m))
+        (func (export "run") (param "scenario" u32) (param "arg" u64) (result s64)
+            (canon lift (core func $i "step") (post-return (core func $i "after")))))"#;
+
+    #[test]
+    fn post_return_preserves_the_lifted_result_across_preemption() {
+        const QUANTUM: u64 = 10;
+        let mut hosts = Hosts::new(CLEANUP, 1);
+        let mut guest = hosts.instantiate(A, FUEL);
+        assert_eq!(hosts.run(&mut guest, scenario::HAPPY, 3), 3);
+        let request = PluginRequest {
+            id: guest.instance_id(),
+            scenario: u64::from(scenario::HAPPY),
+            arg: 5,
+            quantum: QUANTUM,
+            deadline: u64::MAX,
+        };
+        wasm_admit(&mut hosts.port, &[request]).unwrap();
+        let value = hosts
+            .engine
+            .call_run(&mut guest, scenario::HAPPY, 5)
+            .unwrap();
+        assert_eq!(value, 9);
+        loop {
+            let event = wasm_dispatch(&mut hosts.port, 0).unwrap();
+            if event.status == PREEMPTED {
+                continue;
+            }
+            assert_eq!(event.status, OK);
+            assert!(event.slice > 1);
+            assert_eq!(event.value, value as u64);
+            break;
+        }
+        hosts.check(&guest);
+        assert_eq!(hosts.run(&mut guest, scenario::HAPPY, 2), 12);
+        hosts.destroy(guest);
+    }
+
+    #[test]
+    fn cleanup_spends_the_call_budget_and_traps_poison_the_guest() {
+        const SHORT_BUDGET: u64 = 50;
+        for (budget, body, status) in [
+            (SHORT_BUDGET, "(call $bump (local.get 0))", OUT_OF_FUEL),
+            (FUEL, "unreachable", UNREACHABLE),
+        ] {
+            let text = CLEANUP.replace("(call $bump (local.get 0))", body);
+            let mut hosts = Hosts::new(&text, 1);
+            let mut guest = hosts.instantiate(A, budget);
+            let id = guest.instance_id();
+            assert!(
+                hosts
+                    .engine
+                    .call_run(&mut guest, scenario::HAPPY, 5)
+                    .is_err()
+            );
+            let failure = wasm_call(&mut hosts.port, id, scenario::HAPPY, 5);
+            assert_eq!(failure.status, status);
+            hosts.check(&guest);
+            hosts.run(&mut guest, scenario::HAPPY, 5);
+            hosts.destroy(guest);
+        }
+    }
+
+    #[test]
+    fn malformed_post_return_is_rejected_before_admission() {
+        const OPTION: &str = r#"(post-return (core func $i "after"))"#;
+        let engine = NexusEngine::new(NexusConfig::default()).unwrap();
+        for replacement in [
+            format!("{OPTION} {OPTION}"),
+            r#"(post-return (core func $i "step"))"#.to_owned(),
+            r#"(post-return (core func $i "missing"))"#.to_owned(),
+        ] {
+            let bytes = wat::parse_str(CLEANUP.replace(OPTION, &replacement)).unwrap();
+            assert!(engine.compile(&bytes).is_err());
+            assert!(wasm_host(&bytes, 1).is_err());
+        }
+    }
+
+    const MULTI_EXPORT: &str = r#"(component
+        (core module $m
+            (global $sum (mut i64) (i64.const 0))
+            (func (export "step") (param i32 i64) (result i64)
+                (global.set $sum (i64.add (global.get $sum) (local.get 1)))
+                (global.get $sum))
+            (func (export "other") (param i32 i64) (result i64)
+                (i64.const 99))
+            (func (export "ping"))
+            (func (export "float") (param f32 f64) (result f64) (local.get 1))
+            (func (export "check") (param i32) (result i32) (local.get 0)))
+        (core instance $i (instantiate $m))
+        (type $action (func (param "mode" u32) (param "value" u64) (result s64)))
+        (alias core export $i "step" (core func $step))
+        (alias core export $i "other" (core func $other))
+        (func $a (type $action) (canon lift (core func $step)))
+        (func $b (type $action) (canon lift (core func $other)))
+        (export "backup" (func $b))
+        (func (export "notify") (canon lift (core func $i "ping")))
+        (func (export "sample") (param "in-a" f32) (param "in-b" f64) (result f64)
+            (canon lift (core func $i "float")))
+        (export "run" (func $a) (func (type $action)))
+        (func (export "check") (param "value" u8) (result bool)
+            (canon lift (core func $i "check"))))"#;
+
+    #[test]
+    fn run_is_selected_by_name_across_lifts_and_export_aliases() {
+        for (binding, values) in [("$a", [3, 8]), ("$b", [99, 99])] {
+            let source = MULTI_EXPORT.replace(
+                r#"(export "run" (func $a)"#,
+                &format!(r#"(export "run" (func {binding})"#),
+            );
+            let mut hosts = Hosts::new(&source, 4);
+            let mut instance = hosts.instantiate(A, FUEL);
+            assert_eq!(hosts.run(&mut instance, scenario::HAPPY, 3), values[0]);
+            assert_eq!(hosts.run(&mut instance, scenario::HAPPY, 5), values[1]);
+            hosts.destroy(instance);
+        }
+    }
+
+    #[test]
+    fn invalid_unused_lifts_and_duplicate_exports_are_rejected() {
+        let engine = NexusEngine::new(NexusConfig::default()).unwrap();
+        for (before, after) in [
+            (r#"(export "notify")"#, r#"(export "backup")"#),
+            (r#"(param "in-b" f64)"#, r#"(param "in-a" f64)"#),
+            (r#"(param "in-a" f32)"#, r#"(param "in-a" f64)"#),
+            ("(result bool)", "(result u64)"),
+            (r#"(core func $i "float")"#, r#"(core func $i "missing")"#),
+            (r#"(core func $i "ping")"#, r#"(core func $i "other")"#),
+        ] {
+            let source = MULTI_EXPORT.replacen(before, after, 1);
+            let bytes = wat::parse_str(&source).unwrap();
+            assert!(engine.compile(&bytes).is_err(), "{source}");
+            assert!(wasm_host(&bytes, 4).is_err(), "{source}");
         }
     }
 
@@ -213,44 +550,97 @@ mod reusable {
         let expected = hosts.run(&mut guest, scenario::SPIN, LOOPS);
         hosts.destroy(guest);
         let args = [u64::from(scenario::SPIN), LOOPS];
-        let direct = wasm_plugin(&bytes, &args, FUEL, A, &mut [], &mut []);
-        assert_eq!((direct.status, direct.value), (OK, expected));
-        let mut job = wasm_job(&bytes, &args, FUEL, A, QUANTUM).unwrap();
-        let mut slices = 0;
-        loop {
-            slices += 1;
-            let run = wasm_poll(&mut job, &mut [], &mut []);
-            if run.status != PREEMPTED {
-                assert_eq!(run, direct);
-                break;
+        let run = |input: &[u8]| {
+            let direct = wasm_plugin(input, &args, FUEL, A, &mut [], &mut []);
+            assert_eq!((direct.status, direct.value), (OK, expected));
+            let mut job = wasm_job(input, &args, FUEL, A, QUANTUM).unwrap();
+            let mut slices = 0;
+            loop {
+                slices += 1;
+                let run = wasm_poll(&mut job, &mut [], &mut []);
+                if run.status != PREEMPTED {
+                    assert_eq!(run, direct);
+                    break;
+                }
             }
-        }
-        assert!(slices > 1);
-        let calls = [A, B].map(|tenant| PluginCall {
-            tenant,
-            scenario: args[0],
-            arg: LOOPS,
+            assert!(slices > 1);
+            let calls = [A, B].map(|tenant| PluginCall {
+                tenant,
+                scenario: args[0],
+                arg: LOOPS,
+                budget: FUEL,
+                quantum: QUANTUM,
+                deadline: u64::MAX,
+            });
+            let mut events = [PluginEvent {
+                job: 0,
+                tenant: 0,
+                slice: 0,
+                consumed: 0,
+                value: 0,
+                status: 0,
+            }; MAX_EVENTS];
+            let result = wasm_schedule(input, &calls, 0, false, 0, &mut events);
+            assert_eq!(result.status, OK);
+            assert_eq!(result.count, calls.len() as u64 * slices);
+            for (event, tenant) in events[..result.count as usize].iter().rev().zip([B, A]) {
+                assert_eq!(event.tenant, tenant);
+                assert_eq!(
+                    (event.status, event.value, event.consumed),
+                    (OK, expected, direct.consumed)
+                );
+            }
+            (direct, events)
+        };
+        let oracle = run(&bytes);
+        assert_eq!(run(text.as_bytes()), oracle);
+        let encoded = wasm_component_text(text.as_bytes()).unwrap();
+        hosts.engine.compile(&encoded).unwrap();
+        assert_eq!(run(&encoded), oracle);
+        let unbounded = text.replace("(table 1 3 funcref)", "(table 1 funcref)");
+        let bytes = wat::parse_str(&unbounded).unwrap();
+        assert_eq!(run(unbounded.as_bytes()), run(&bytes));
+    }
+
+    #[test]
+    fn scheduling_text_errors_precede_resource_and_trace_changes() {
+        use vesper_nexus::interpreter::{
+            BlobSlot, PluginCall, PluginEvent, wasm_job, wasm_plugin, wasm_schedule,
+        };
+        let calls = [PluginCall {
+            tenant: A,
+            scenario: scenario::LEAK_RAW.into(),
+            arg: 42,
             budget: FUEL,
-            quantum: QUANTUM,
+            quantum: FUEL,
             deadline: u64::MAX,
-        });
-        let mut events = [PluginEvent {
-            job: 0,
-            tenant: 0,
-            slice: 0,
-            consumed: 0,
-            value: 0,
-            status: 0,
-        }; MAX_EVENTS];
-        let result = wasm_schedule(&bytes, &calls, 0, false, 0, &mut events);
-        assert_eq!(result.status, OK);
-        assert_eq!(result.count, calls.len() as u64 * slices);
-        for (event, tenant) in events[..result.count as usize].iter().rev().zip([B, A]) {
-            assert_eq!(event.tenant, tenant);
-            assert_eq!(
-                (event.status, event.value, event.consumed),
-                (OK, expected, direct.consumed)
-            );
+        }];
+        let args = [calls[0].scenario, calls[0].arg];
+        let sentinel = PluginEvent {
+            job: 7,
+            tenant: B,
+            slice: 3,
+            status: PREEMPTED,
+            consumed: 4,
+            value: 11,
+        };
+        let mut events = [sentinel];
+        let mut slots = [BlobSlot::vacant()];
+        let mut tickets = [BlobSlot::vacant()];
+        for input in [
+            b"(component".as_slice(),
+            b"(component (bogus))",
+            b"(component \xff)",
+        ] {
+            let expected = wasm_component_text(input).unwrap_err();
+            let run = wasm_plugin(input, &args, FUEL, A, &mut slots, &mut tickets);
+            assert_eq!((run.status, run.consumed), (expected, 0));
+            assert_eq!(slots, [BlobSlot::vacant()]);
+            assert_eq!(tickets, [BlobSlot::vacant()]);
+            assert_eq!(wasm_job(input, &args, FUEL, A, FUEL).unwrap_err(), expected);
+            let result = wasm_schedule(input, &calls, 1, false, 0, &mut events);
+            assert_eq!((result.status, result.count), (expected, 0));
+            assert_eq!(events, [sentinel]);
         }
     }
 
@@ -272,6 +662,10 @@ mod reusable {
             assert_eq!(wasm_instantiate(&mut hosts.port, A, FUEL), Err(BOUNDS));
             assert_eq!(
                 wasm_job(&bytes, &[0, 0], FUEL, A, FUEL).unwrap_err(),
+                BOUNDS
+            );
+            assert_eq!(
+                wasm_job(text.as_bytes(), &[0, 0], FUEL, A, FUEL).unwrap_err(),
                 BOUNDS
             );
         }
