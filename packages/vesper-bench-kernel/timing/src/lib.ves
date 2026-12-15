@@ -1,7 +1,10 @@
 // Wall-clock execution of a compiler-validated pair of linked images.
 // Both images stay live across the warmups and all measured epochs.
 use @vesper/bench::{PortError, Sample, fold_epoch};
-use @vesper/bench-pmu::{GroupRead, PerfGroup, WINDOW_OK, perf_begin_edge, perf_end_edge};
+use @vesper/bench-pmu::{
+    EV_OK, EventEdge, EventGroup, GroupRead, PerfGroup, WINDOW_OK, event_begin_edge, event_disable,
+    event_end_edge, perf_begin_edge, perf_end_edge
+};
 use @vesper/bench-kernel::{Kernel, KernelError, Scalar, invoke, unload, run_count};
 use @vesper/tool-bench-kit::{Arm, Completion, Config, Failure, Invocation, Report};
 use self::window::{FIRST_CANDIDATE, LAST_WINDOW, SECOND_CANDIDATE, WindowHost, run_abba};
@@ -11,6 +14,8 @@ use @vesper-std/process::monotonic_nanos;
 const CALLBACK_ERROR: u64 = 1;
 // Windows in one epoch: A B B A.
 const WINDOWS_PER_EPOCH: u64 = 4;
+// The members of a TMA event group (the others are alone).
+const EVENT_PAIRED: u32 = 2;
 
 pub enum Measurement {
     Timed(Report),
@@ -58,7 +63,13 @@ pub struct Observed {
     pub cycle_pairs: ChunkSeq[Sample],
     pub instruction_pairs: ChunkSeq[Sample],
     pub fault: Fault,
-    pub pair_error: Option[PortError]
+    pub pair_error: Option[PortError],
+    // The extended event windows, in schedule order: for each window the
+    // groups' events in the order the caller passed the groups, each with the
+    // PMU lib's EV_* status and errno.
+    pub event_values: ChunkSeq[u64],
+    pub event_status: ChunkSeq[u32],
+    pub event_errno: ChunkSeq[u32]
 }
 
 linear struct Images {
@@ -74,7 +85,55 @@ linear struct Images {
     instructions: ChunkSeq[u64],
     enabled: ChunkSeq[u64],
     running: ChunkSeq[u64],
-    fault: Fault
+    fault: Fault,
+    groups: ChunkSeq[EventGroup],
+    starts: ChunkSeq[EventEdge],
+    event_values: ChunkSeq[u64],
+    event_status: ChunkSeq[u32],
+    event_errno: ChunkSeq[u32]
+}
+
+// Before a window, each event group's read and enable. A group that fails
+// keeps its failure for the window's report; the window itself goes on.
+fn events_begin(inout images: Images) eff [Ffi[PerfSys]] {
+    images.starts.clear();
+    for i in 0..images.groups.len() {
+        match images.groups.try_get(i) {
+            Option::Some(g) => {
+                let edge = event_begin_edge(in g);
+                images.starts.push(edge);
+            },
+            Option::None => (),
+        }
+    }
+}
+
+// After a window, each group's counts since its start, or why not.
+fn events_end(inout images: Images) eff [Ffi[PerfSys]] {
+    for i in 0..images.groups.len() {
+        let group = match images.groups.try_get(i) {
+            Option::Some(g) => g,
+            Option::None => continue,
+        };
+        let start = match images.starts.try_get(i) {
+            Option::Some(e) => e,
+            Option::None => continue,
+        };
+        let edge = if start.status == EV_OK {
+            event_end_edge(in group, start.read)
+        } else {
+            start
+        };
+        images.event_values.push(edge.read.value0);
+        images.event_status.push(edge.status);
+        images.event_errno.push(edge.errno);
+        if group.members == EVENT_PAIRED {
+            images.event_values.push(edge.read.value1);
+            images.event_status.push(edge.status);
+            images.event_errno.push(edge.errno);
+        }
+        event_disable(in group);
+    }
 }
 
 fn call(inout images: Images, arm: Arm) -> Option[u64] eff [Ffi[BenchImage]] {
@@ -123,6 +182,7 @@ impl WindowHost for Images {
         invocation: Invocation,
         count: u64
     ) -> Option[u64] eff [Ffi[PerfSys]] {
+        events_begin(inout self);
         if !self.observing {
             return Option::None;
         }
@@ -141,9 +201,11 @@ impl WindowHost for Images {
 
     fn after_window(inout self, completion: Completion) -> Option[u64] eff [Ffi[PerfSys]] {
         if !self.observing {
+            events_end(inout self);
             return Option::None;
         }
         let edge = perf_end_edge(in self.group, self.start);
+        events_end(inout self);
         if edge.status != WINDOW_OK {
             self.fault = Fault { phase: PHASE_AFTER, status: edge.status, errno: edge.errno };
             return Option::Some(OBSERVER_ERROR);
@@ -218,7 +280,10 @@ fn observed_new() -> Observed {
         cycle_pairs: ChunkSeq::new[Sample](),
         instruction_pairs: ChunkSeq::new[Sample](),
         fault: Fault { phase: PHASE_NONE, status: WINDOW_OK, errno: 0 },
-        pair_error: Option::None
+        pair_error: Option::None,
+        event_values: ChunkSeq::new[u64](),
+        event_status: ChunkSeq::new[u32](),
+        event_errno: ChunkSeq::new[u32]()
     }
 }
 
@@ -239,7 +304,8 @@ pub fn measure_observed(
     sink right: Kernel,
     config: Config,
     observing: bool,
-    group: PerfGroup
+    group: PerfGroup,
+    in event_groups: Slice[EventGroup]
 ) -> Evidence eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
     let left_prior = run_count(in left);
     let right_prior = run_count(in right);
@@ -256,8 +322,14 @@ pub fn measure_observed(
         instructions: ChunkSeq::new[u64](),
         enabled: ChunkSeq::new[u64](),
         running: ChunkSeq::new[u64](),
-        fault: Fault { phase: PHASE_NONE, status: WINDOW_OK, errno: 0 }
+        fault: Fault { phase: PHASE_NONE, status: WINDOW_OK, errno: 0 },
+        groups: ChunkSeq::new[EventGroup](),
+        starts: ChunkSeq::new[EventEdge](),
+        event_values: ChunkSeq::new[u64](),
+        event_status: ChunkSeq::new[u32](),
+        event_errno: ChunkSeq::new[u32]()
     };
+    images.groups.extend(in event_groups);
     let measurement = guarded(inout images, config);
     let Images {
         left,
@@ -272,7 +344,12 @@ pub fn measure_observed(
         instructions,
         enabled,
         running,
-        fault
+        fault,
+        groups: _,
+        starts: _,
+        event_values,
+        event_status,
+        event_errno
     } = images;
     let a = finish(sink left, baseline, left_prior);
     let b = finish(sink right, candidate, right_prior);
@@ -308,6 +385,9 @@ pub fn measure_observed(
     observed.instructions = instructions;
     observed.enabled = enabled;
     observed.running = running;
+    observed.event_values = event_values;
+    observed.event_status = event_status;
+    observed.event_errno = event_errno;
     Evidence {
         measurement: measurement,
         baseline: a,
@@ -324,5 +404,13 @@ pub fn measure(
     sink right: Kernel,
     config: Config
 ) -> Evidence eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
-    measure_observed(sink left, sink right, config, false, unmeasured_group())
+    let no_events: ChunkSeq[EventGroup] = ChunkSeq::new[EventGroup]();
+    measure_observed(
+        sink left,
+        sink right,
+        config,
+        false,
+        unmeasured_group(),
+        in no_events.as_slice()
+    )
 }

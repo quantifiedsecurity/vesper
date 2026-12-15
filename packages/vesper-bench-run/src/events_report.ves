@@ -1,0 +1,475 @@
+// The `pmu_events` member and text of a timed report: `events_json` and
+// `events_text` of crates/vesper-tools/src/bench.rs, with the per-window
+// `PmuSampleWire` records.
+use @vesper/bench::{WireErr, backend_bound_bp, wire_encode, wire_from_values};
+use @vesper/bench-pmu::EV_OK;
+use @vesper/bench-time::Observed;
+use @vesper/tool-bench-kit::options::Options;
+use @vesper/tool-kit::push_decimal;
+use @vesper/tool-kit::json_out::{
+    JsonOut, begin_array, begin_object, end_array, end_object, item, key, string, string_bytes,
+    unsigned, boolean
+};
+use self::events::{
+    EVENT_BRANCH_MISPREDICTS, EVENT_L1D_READ_MISSES, EVENT_LLC_READ_MISSES, EVENT_REF_CYCLES,
+    EVENT_COUNT, EVENT_SIMD_OPERATIONS, EVENT_TMA_BACKEND_BOUND, EVENT_TMA_SLOTS, EVT_NOT_EXPOSED,
+    EventPlan, event_name, status_unavailable
+};
+use self::pmu::{Unavailable, unavailable_text, write_host, write_unavailable};
+
+// The windows of one epoch (A B B A).
+const WINDOWS_PER_EPOCH: u64 = 4;
+// How an event ended in the measured windows.
+const STATE_COUNTED: u32 = 0;
+const STATE_UNAVAILABLE: u32 = 1;
+const STATE_OVERFLOW: u32 = 2;
+// The fields of a `PmuSampleWire` record, in wire order, and the mask bit of
+// each is its index.
+const FIELD_COUNT: u64 = 9;
+const FIELD_REF_CYCLES: u64 = 0;
+const FIELD_INSTRUCTIONS: u64 = 1;
+const FIELD_L1D_READ_MISSES: u64 = 2;
+const FIELD_LLC_MISSES: u64 = 3;
+const FIELD_BRANCH_MISPREDICTS: u64 = 4;
+const FIELD_SIMD_VEC_UOPS: u64 = 5;
+const FIELD_TMA_BACKEND_BOUND_BP: u64 = 7;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_BITS: u64 = 4;
+const NIBBLE_MASK: u64 = 15;
+const BYTE_BITS: u64 = 8;
+const SAMPLE_SCHEMA: Str = "PmuSampleWire/64-byte little-endian (§41.2)";
+const SAMPLE_NOTE: Str = "fields outside available_mask are encoded as 0 and are not measurements; arena_bump_bytes and icache_rand_offset_bytes are never measured here (no region arena, no code-entry jitter)";
+const OVERFLOW_REASON: Str = "overflow or missing";
+
+// The names of the sample fields, in wire order.
+fn field_name(field: u64) -> Str {
+    if field == FIELD_REF_CYCLES {
+        "ref_cycles"
+    } else if field == FIELD_INSTRUCTIONS {
+        "instructions_retired"
+    } else if field == FIELD_L1D_READ_MISSES {
+        "l1d_read_misses"
+    } else if field == FIELD_LLC_MISSES {
+        "llc_misses"
+    } else if field == FIELD_BRANCH_MISPREDICTS {
+        "branch_mispredicts"
+    } else if field == FIELD_SIMD_VEC_UOPS {
+        "simd_vec_uops_retired"
+    } else if field == FIELD_ARENA_BYTES {
+        "arena_bump_bytes"
+    } else if field == FIELD_TMA_BACKEND_BOUND_BP {
+        "tma_backend_bound_slots_bp"
+    } else {
+        "icache_rand_offset_bytes"
+    }
+}
+
+const FIELD_ARENA_BYTES: u64 = 6;
+
+fn slot_of(in plan: EventPlan, index: u64) -> Option[u64] {
+    for k in 0..plan.slots.len() {
+        if plan.slots.try_get(k) == Option::Some(index) {
+            return Option::Some(k);
+        }
+    }
+    Option::None
+}
+
+fn failed_at(in plan: EventPlan, index: u64) -> Option[u64] {
+    for k in 0..plan.failed.len() {
+        if plan.failed.try_get(k) == Option::Some(index) {
+            return Option::Some(k);
+        }
+    }
+    Option::None
+}
+
+fn total_windows(in o: Options) -> u64 {
+    wrapping_mul(wrapping_add(o.warmup, o.epochs), WINDOWS_PER_EPOCH)
+}
+
+fn warmup_windows(in o: Options) -> u64 {
+    wrapping_mul(o.warmup, WINDOWS_PER_EPOCH)
+}
+
+// What one event did in window `w`: its count, or the status and errno that
+// say why not.
+fn window_event(
+    in plan: EventPlan,
+    in observed: Observed,
+    w: u64,
+    index: u64,
+    inout value: u64,
+    inout status: u32,
+    inout errno: u32
+) {
+    value = 0;
+    match failed_at(in plan, index) {
+        Option::Some(f) => {
+            status = match plan.failed_status.try_get(f) {
+                Option::Some(s) => s,
+                Option::None => EV_OK,
+            };
+            errno = match plan.failed_errno.try_get(f) {
+                Option::Some(e) => e,
+                Option::None => 0,
+            };
+            return;
+        },
+        Option::None => (),
+    }
+    let k = match slot_of(in plan, index) {
+        Option::Some(k) => k,
+        Option::None => {
+            status = EVT_NOT_EXPOSED;
+            errno = 0;
+            return;
+        },
+    };
+    let at = wrapping_add(wrapping_mul(w, plan.slots.len()), k);
+    value = match observed.event_values.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    status = match observed.event_status.try_get(at) {
+        Option::Some(s) => s,
+        Option::None => EV_OK,
+    };
+    errno = match observed.event_errno.try_get(at) {
+        Option::Some(e) => e,
+        Option::None => 0,
+    };
+}
+
+// The per-event total over the measured windows, or why it is unavailable (the
+// first failure), or that the sum overflowed.
+fn tally(
+    in plan: EventPlan,
+    in observed: Observed,
+    in o: Options,
+    index: u64,
+    inout total: u64,
+    inout status: u32,
+    inout errno: u32
+) -> u32 {
+    let mut state = STATE_COUNTED;
+    let mut overflowed = false;
+    total = 0;
+    for w in warmup_windows(in o)..total_windows(in o) {
+        let mut value: u64 = 0;
+        let mut st: u32 = EV_OK;
+        let mut err: u32 = 0;
+        window_event(in plan, in observed, w, index, inout value, inout st, inout err);
+        if st != EV_OK {
+            if state != STATE_UNAVAILABLE {
+                state = STATE_UNAVAILABLE;
+                status = st;
+                errno = err;
+            }
+        } else {
+            let sum = wrapping_add(total, value);
+            if sum < total {
+                overflowed = true;
+            }
+            total = sum;
+        }
+    }
+    if state == STATE_UNAVAILABLE {
+        return STATE_UNAVAILABLE;
+    }
+    if overflowed {
+        return STATE_OVERFLOW;
+    }
+    STATE_COUNTED
+}
+
+fn has_requested(in plan: EventPlan, index: u64) -> bool {
+    for i in 0..plan.requested.len() {
+        if plan.requested.try_get(i) == Option::Some(index) {
+            return true;
+        }
+    }
+    false
+}
+
+fn write_event(
+    inout w: JsonOut,
+    in plan: EventPlan,
+    in observed: Observed,
+    in o: Options,
+    index: u64
+) {
+    let mut total: u64 = 0;
+    let mut status: u32 = EV_OK;
+    let mut errno: u32 = 0;
+    let state = tally(in plan, in observed, in o, index, inout total, inout status, inout errno);
+    begin_object(inout w);
+    if state == STATE_COUNTED {
+        key(inout w, in "status");
+        string(inout w, in "counted");
+        key(inout w, in "total");
+        let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        push_decimal(inout digits, total);
+        string_bytes(inout w, in digits.as_slice());
+    } else if state == STATE_UNAVAILABLE {
+        key(inout w, in "status");
+        string(inout w, in "unavailable");
+        key(inout w, in "unavailable");
+        write_unavailable(inout w, in status_unavailable(status, errno, index));
+    } else {
+        key(inout w, in "reason");
+        string(inout w, in OVERFLOW_REASON);
+        key(inout w, in "status");
+        string(inout w, in "unavailable");
+    }
+    end_object(inout w);
+}
+
+// The events by name, as the Rust summary map orders them: the index of the
+// event at each position, as digits (branch-mispredicts, l1d-read-misses,
+// llc-read-misses, ref-cycles, simd-ops, tma-backend-bound, tma-slots).
+const NAME_ORDER: Str = "3120465";
+const ASCII_DIGIT_ZERO: u8 = 48;
+
+fn name_order(position: u64) -> u64 {
+    match NAME_ORDER.as_bytes().try_get(position) {
+        Option::Some(c) => widen_u64(widen_u32(wrapping_sub(c, ASCII_DIGIT_ZERO))),
+        Option::None => 0,
+    }
+}
+
+fn event_value(
+    in plan: EventPlan,
+    in observed: Observed,
+    w: u64,
+    index: u64,
+    inout value: u64
+) -> bool {
+    let mut v: u64 = 0;
+    let mut st: u32 = EV_OK;
+    let mut err: u32 = 0;
+    window_event(in plan, in observed, w, index, inout v, inout st, inout err);
+    value = v;
+    st == EV_OK
+}
+
+fn push_hex(inout hex: ChunkSeq[u8], byte: u8) {
+    let b = widen_u64(widen_u32(byte));
+    let digits = HEX_DIGITS.as_bytes();
+    match digits.try_get(wrapping_shr_u64(b, wrapping_u32(NIBBLE_BITS))) {
+        Option::Some(c) => hex.push(c),
+        Option::None => (),
+    }
+    match digits.try_get(b & NIBBLE_MASK) {
+        Option::Some(c) => hex.push(c),
+        Option::None => (),
+    }
+}
+
+fn encode_sample(in values: Slice[u64], present: u64, inout bytes: ChunkSeq[u8]) -> bool {
+    handle Fail[WireErr] in {
+        let wire = wire_from_values(in values, present);
+        bytes = wire_encode(in wire);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    }
+}
+
+fn write_samples(inout w: JsonOut, in plan: EventPlan, in observed: Observed, in o: Options) {
+    begin_array(inout w);
+    for window in 0..total_windows(in o) {
+        let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        values.resize(FIELD_COUNT, 0);
+        let mut present: u64 = 0;
+        // The instructions of the core counters, when `--pmu` also ran.
+        if o.pmu {
+            match observed.instructions.try_get(window) {
+                Option::Some(n) => {
+                    values.try_set(FIELD_INSTRUCTIONS, n);
+                    present = present | wrapping_shl_u64(1, wrapping_u32(FIELD_INSTRUCTIONS));
+                },
+                Option::None => (),
+            }
+        }
+        for pair in 0..SAMPLE_EVENTS {
+            let index = sample_event(pair);
+            let field = sample_field(pair);
+            let mut n: u64 = 0;
+            if event_value(in plan, in observed, window, index, inout n) {
+                values.try_set(field, n);
+                present = present | wrapping_shl_u64(1, wrapping_u32(field));
+            }
+        }
+        let mut backend: u64 = 0;
+        let mut slots: u64 = 0;
+        if event_value(in plan, in observed, window, EVENT_TMA_BACKEND_BOUND, inout backend)
+            && event_value(in plan, in observed, window, EVENT_TMA_SLOTS, inout slots)
+        {
+            match backend_bound_bp(backend, slots) {
+                Option::Some(bp) => {
+                    values.try_set(FIELD_TMA_BACKEND_BOUND_BP, bp);
+                    present = present
+                        | wrapping_shl_u64(1, wrapping_u32(FIELD_TMA_BACKEND_BOUND_BP));
+                },
+                Option::None => (),
+            }
+        }
+        let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !encode_sample(in values.as_slice(), present, inout bytes) {
+            continue;
+        }
+        let mut hex: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for i in 0..bytes.len() {
+            match bytes.try_get(i) {
+                Option::Some(b) => push_hex(inout hex, b),
+                Option::None => (),
+            }
+        }
+        item(inout w);
+        begin_object(inout w);
+        key(inout w, in "available_mask");
+        unsigned(inout w, present);
+        key(inout w, in "unavailable");
+        begin_array(inout w);
+        for field in 0..FIELD_COUNT {
+            if (present & wrapping_shl_u64(1, wrapping_u32(field))) == 0 {
+                item(inout w);
+                string(inout w, in field_name(field));
+            }
+        }
+        end_array(inout w);
+        key(inout w, in "warmup");
+        boolean(inout w, window < warmup_windows(in o));
+        key(inout w, in "window");
+        unsigned(inout w, window);
+        key(inout w, in "wire_hex");
+        string_bytes(inout w, in hex.as_slice());
+        end_object(inout w);
+    }
+    end_array(inout w);
+}
+
+// The events that fill a wire field directly are the first five, in order;
+// the field of each, as digits (ref_cycles, l1d_read_misses, llc_misses,
+// branch_mispredicts, simd_vec_uops_retired).
+const SAMPLE_EVENTS: u64 = 5;
+const SAMPLE_FIELDS: Str = "02345";
+
+fn sample_event(pair: u64) -> u64 {
+    pair
+}
+
+fn sample_field(pair: u64) -> u64 {
+    match SAMPLE_FIELDS.as_bytes().try_get(pair) {
+        Option::Some(c) => widen_u64(widen_u32(wrapping_sub(c, ASCII_DIGIT_ZERO))),
+        Option::None => 0,
+    }
+}
+
+// The `pmu_events` value: keys sorted.
+pub fn write_events(
+    inout w: JsonOut,
+    in plan: EventPlan,
+    in observed: Observed,
+    in o: Options
+) eff [Ffi[StdFs]] {
+    begin_object(inout w);
+    if plan.whole_status != EV_OK {
+        key(inout w, in "host");
+        write_host(inout w);
+        key(inout w, in "status");
+        string(inout w, in "unavailable");
+        key(inout w, in "unavailable");
+        write_unavailable(inout w, in status_unavailable(plan.whole_status, 0, 0));
+        end_object(inout w);
+        return;
+    }
+    key(inout w, in "events");
+    begin_object(inout w);
+    for position in 0..EVENT_COUNT {
+        let index = name_order(position);
+        if has_requested(in plan, index) {
+            key(inout w, in event_name(index));
+            write_event(inout w, in plan, in observed, in o, index);
+        }
+    }
+    end_object(inout w);
+    key(inout w, in "host");
+    write_host(inout w);
+    key(inout w, in "pmu_sample_wire");
+    begin_object(inout w);
+    key(inout w, in "note");
+    string(inout w, in SAMPLE_NOTE);
+    key(inout w, in "samples");
+    write_samples(inout w, in plan, in observed, in o);
+    key(inout w, in "schema");
+    string(inout w, in SAMPLE_SCHEMA);
+    end_object(inout w);
+    end_object(inout w);
+}
+
+fn reason_text(in u: Unavailable, inout text: ChunkSeq[u8]) {
+    let mut full: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    unavailable_text(in u, inout full);
+    // "PMU unavailable: " is the Display prefix; the events text omits it.
+    for i in PMU_PREFIX_BYTES..full.len() {
+        match full.try_get(i) {
+            Option::Some(b) => text.push(b),
+            Option::None => (),
+        }
+    }
+}
+
+const PMU_PREFIX_BYTES: u64 = 17;
+
+// `events_text`: a line per requested event, in the order they were asked.
+pub fn events_text(
+    in plan: EventPlan,
+    in observed: Observed,
+    in o: Options,
+    in asked: Slice[u64],
+    inout text: ChunkSeq[u8]
+) {
+    if plan.whole_status != EV_OK {
+        text.extend(in "PMU events: all unavailable: ".as_bytes());
+        reason_text(in status_unavailable(plan.whole_status, 0, 0), inout text);
+        text.push(LINE_FEED);
+        return;
+    }
+    for i in 0..asked.len() {
+        let index = match asked.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        let mut total: u64 = 0;
+        let mut status: u32 = EV_OK;
+        let mut errno: u32 = 0;
+        let state = tally(
+            in plan,
+            in observed,
+            in o,
+            index,
+            inout total,
+            inout status,
+            inout errno
+        );
+        text.extend(in "PMU event ".as_bytes());
+        text.extend(in event_name(index).as_bytes());
+        if state == STATE_COUNTED {
+            text.extend(in ": ".as_bytes());
+            push_decimal(inout text, total);
+            text.extend(in " in measured windows".as_bytes());
+        } else if state == STATE_UNAVAILABLE {
+            text.extend(in ": unavailable: ".as_bytes());
+            reason_text(in status_unavailable(status, errno, index), inout text);
+        } else {
+            text.extend(in ": unavailable: ".as_bytes());
+            text.extend(in OVERFLOW_REASON.as_bytes());
+        }
+        text.push(LINE_FEED);
+    }
+}
+
+const LINE_FEED: u8 = 10;

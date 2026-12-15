@@ -1086,6 +1086,327 @@ pub fn perf_group_close(g: PerfGroup) eff [Ffi[PerfSys]] {
     let _ = PerfSys::close(g.leader_fd);
 }
 
+// ---- the extended event sets (`--pmu-events`) ---------------------------------
+// One group of one or two events (a TMA pair shares a group, everything else
+// is alone), read with the group read format of the cycles pair. The Rust twin
+// is `PerfEventSet` in crates/vesper-bench-pmu/src/linux.rs.
+pub copy struct EventGroup {
+    pub leader_fd: i32,
+    pub member_fd: i32,
+    pub id0: u64,
+    pub id1: u64,
+    pub members: u32,
+}
+
+// What one read of an event group holds: its enabled and running time and the
+// counts of its events in the order they were opened.
+pub copy struct EventRead {
+    pub enabled: u64,
+    pub running: u64,
+    pub value0: u64,
+    pub value1: u64,
+}
+
+// Why an event group could not be opened, read or enabled, as the Rust
+// `Unavailable` (reason, operation) it is: EV_OPEN is an OS error of
+// "perf_event_open (extended event)", EV_ID of "PERF_EVENT_IOC_ID", EV_ZERO_ID
+// InvalidMetadata "zero event ID", EV_READ_OS an OS error of "extended group
+// read", EV_READ_LENGTH InvalidRead "extended group read length", EV_METADATA
+// InvalidMetadata "extended group metadata", EV_IDS InvalidMetadata "extended
+// group event IDs", EV_DUPLICATE InvalidMetadata "duplicate extended event ID",
+// EV_ENABLE and EV_DISABLE OS errors of "group enable" and "group disable",
+// EV_REGRESSION CounterRegression "extended event delta" and EV_NOT_SCHEDULED
+// NotFullyScheduled "extended event enabled/running".
+pub const EV_OK: u32 = 0;
+pub const EV_OPEN: u32 = 1;
+pub const EV_ID: u32 = 2;
+pub const EV_ZERO_ID: u32 = 3;
+pub const EV_READ_OS: u32 = 4;
+pub const EV_READ_LENGTH: u32 = 5;
+pub const EV_METADATA: u32 = 6;
+pub const EV_IDS: u32 = 7;
+pub const EV_DUPLICATE: u32 = 8;
+pub const EV_ENABLE: u32 = 9;
+pub const EV_DISABLE: u32 = 10;
+pub const EV_REGRESSION: u32 = 11;
+pub const EV_NOT_SCHEDULED: u32 = 12;
+
+pub copy struct EventOpen {
+    pub group: EventGroup,
+    pub status: u32,
+    pub errno: u32,
+}
+
+pub copy struct EventEdge {
+    pub read: EventRead,
+    pub status: u32,
+    pub errno: u32,
+}
+
+// The words of a group read: `nr`, enabled, running, then a value and an ID
+// per event.
+const EVENT_HEADER_BYTES: u64 = 24;
+const EVENT_RECORD_BYTES: u64 = 16;
+const EVENT_VALUE_OFFSET: u64 = 24;
+const EVENT_ID_OFFSET: u64 = 32;
+const EVENT_SECOND_VALUE_OFFSET: u64 = 40;
+const EVENT_SECOND_ID_OFFSET: u64 = 48;
+const EVENT_SINGLE: u32 = 1;
+const EVENT_PAIRED: u32 = 2;
+
+fn no_event_group() -> EventGroup {
+    EventGroup { leader_fd: -1, member_fd: -1, id0: 0, id1: 0, members: 0 }
+}
+
+fn zero_event_read() -> EventRead {
+    EventRead { enabled: 0, running: 0, value0: 0, value1: 0 }
+}
+
+fn event_open_failed(status: u32, errno: u32) -> EventOpen {
+    EventOpen { group: no_event_group(), status: status, errno: errno }
+}
+
+fn event_edge_failed(status: u32, errno: u32) -> EventEdge {
+    EventEdge { read: zero_event_read(), status: status, errno: errno }
+}
+
+// `open_encoded`: no pin (these events must not evict the cycles group), kernel
+// and hypervisor excluded, a leader starting disabled, `config1` in the
+// `bp_addr` union member.
+fn event_attr(event_type: u32, config: u64, config1: u64, is_leader: bool) -> PerfEventAttr {
+    let flags: u64 = if is_leader {
+        PERF_USER_ONLY | PERF_FLAG_DISABLED
+    } else {
+        PERF_USER_ONLY
+    };
+    PerfEventAttr {
+        event_type: event_type,
+        size: PERF_ATTR_SIZE,
+        config: config,
+        sample_period: 0,
+        sample_type: 0,
+        read_format: PERF_GROUP_READ_FORMAT,
+        flags: flags,
+        wakeup_events: 0,
+        bp_type: 0,
+        bp_addr: config1,
+    }
+}
+
+fn event_read_edge(in g: EventGroup) -> EventEdge eff [Ffi[PerfSys]] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buf.resize(READ_BUFFER_BYTES, 0);
+    let (n, e) = PerfSys::read(g.leader_fd, inout buf.as_slice_mut());
+    if n < 0 {
+        return event_edge_failed(EV_READ_OS, e);
+    }
+    let want = wrapping_add(
+        EVENT_HEADER_BYTES,
+        wrapping_mul(EVENT_RECORD_BYTES, widen_u64(g.members))
+    );
+    if n != wrapping_i64(want) {
+        return event_edge_failed(EV_READ_LENGTH, 0);
+    }
+    let bytes = buf.as_slice();
+    let nr = read_u64_le(in bytes, 0);
+    let enabled = read_u64_le(in bytes, ENABLED_OFFSET);
+    let running = read_u64_le(in bytes, RUNNING_OFFSET);
+    if nr != widen_u64(g.members) || running > enabled {
+        return event_edge_failed(EV_METADATA, 0);
+    }
+    let value_a = read_u64_le(in bytes, EVENT_VALUE_OFFSET);
+    let id_a = read_u64_le(in bytes, EVENT_ID_OFFSET);
+    if g.members == EVENT_SINGLE {
+        if id_a != g.id0 {
+            return event_edge_failed(EV_IDS, 0);
+        }
+        return EventEdge {
+            read: EventRead { enabled: enabled, running: running, value0: value_a, value1: 0 },
+            status: EV_OK,
+            errno: 0
+        };
+    }
+    let value_b = read_u64_le(in bytes, EVENT_SECOND_VALUE_OFFSET);
+    let id_b = read_u64_le(in bytes, EVENT_SECOND_ID_OFFSET);
+    let a_known = id_a == g.id0 || id_a == g.id1;
+    let b_known = id_b == g.id0 || id_b == g.id1;
+    if !a_known || !b_known {
+        return event_edge_failed(EV_IDS, 0);
+    }
+    if id_a == id_b {
+        return event_edge_failed(EV_DUPLICATE, 0);
+    }
+    let (first, second) = if id_a == g.id0 {
+        (value_a, value_b)
+    } else {
+        (value_b, value_a)
+    };
+    EventEdge {
+        read: EventRead { enabled: enabled, running: running, value0: first, value1: second },
+        status: EV_OK,
+        errno: 0
+    }
+}
+
+fn event_close_fds(leader_fd: i32, member_fd: i32) eff [Ffi[PerfSys]] {
+    if member_fd >= 0 {
+        let _ = PerfSys::close(member_fd);
+    }
+    let _ = PerfSys::close(leader_fd);
+}
+
+// Opens a group of `members` events (the second only when `members` is 2),
+// then reads it once, as `EventGroup::open` does.
+pub fn event_group_open(
+    sys_perf_event_open: i64,
+    type0: u32,
+    config0: u64,
+    extra0: u64,
+    members: u32,
+    type1: u32,
+    config1: u64,
+    extra1: u64
+) -> EventOpen eff [Ffi[PerfSys]] {
+    let leader_attr = event_attr(type0, config0, extra0, true);
+    let (fd0, e0) = PerfSys::perf_open_syscall(
+        sys_perf_event_open,
+        in leader_attr,
+        0,
+        -1,
+        -1,
+        PERF_OPEN_FLAGS
+    );
+    if fd0 < 0 {
+        return event_open_failed(EV_OPEN, e0);
+    }
+    let lfd = wrapping_i32(fd0);
+    let mut mfd: i32 = -1;
+    if members == EVENT_PAIRED {
+        let member_attr = event_attr(type1, config1, extra1, false);
+        let (fd1, e1) = PerfSys::perf_open_syscall(
+            sys_perf_event_open,
+            in member_attr,
+            0,
+            -1,
+            lfd,
+            PERF_OPEN_FLAGS
+        );
+        if fd1 < 0 {
+            event_close_fds(lfd, -1);
+            return event_open_failed(EV_OPEN, e1);
+        }
+        mfd = wrapping_i32(fd1);
+    }
+    let mut id0: u64 = 0;
+    let (r0, e2) = PerfSys::ioctl_u64(lfd, PerfSys::PERF_IOC_ID, inout id0);
+    if r0 != 0 {
+        event_close_fds(lfd, mfd);
+        return event_open_failed(EV_ID, e2);
+    }
+    if id0 == 0 {
+        event_close_fds(lfd, mfd);
+        return event_open_failed(EV_ZERO_ID, 0);
+    }
+    let mut id1: u64 = 0;
+    if mfd >= 0 {
+        let (r1, e3) = PerfSys::ioctl_u64(mfd, PerfSys::PERF_IOC_ID, inout id1);
+        if r1 != 0 {
+            event_close_fds(lfd, mfd);
+            return event_open_failed(EV_ID, e3);
+        }
+        if id1 == 0 {
+            event_close_fds(lfd, mfd);
+            return event_open_failed(EV_ZERO_ID, 0);
+        }
+    }
+    let g = EventGroup {
+        leader_fd: lfd,
+        member_fd: mfd,
+        id0: id0,
+        id1: id1,
+        members: if mfd >= 0 { EVENT_PAIRED } else { EVENT_SINGLE },
+    };
+    let first = event_read_edge(in g);
+    if first.status != EV_OK {
+        event_close_fds(lfd, mfd);
+        return event_open_failed(first.status, first.errno);
+    }
+    EventOpen { group: g, status: EV_OK, errno: 0 }
+}
+
+// Before a window: the disabled group's read, then enable.
+pub fn event_begin_edge(in g: EventGroup) -> EventEdge eff [Ffi[PerfSys]] {
+    let edge = event_read_edge(in g);
+    if edge.status != EV_OK {
+        return edge;
+    }
+    let (r, e) = PerfSys::ioctl(
+        g.leader_fd,
+        PerfSys::PERF_IOC_ENABLE,
+        PerfSys::PERF_IOC_FLAG_GROUP
+    );
+    if r != 0 {
+        return event_edge_failed(EV_ENABLE, e);
+    }
+    edge
+}
+
+// `group_delta`: both times and every count may only grow, and the group must
+// have run for exactly as long as it was enabled.
+fn event_delta(before: EventRead, after: EventRead, members: u32) -> EventEdge {
+    if after.enabled < before.enabled || after.running < before.running {
+        return event_edge_failed(EV_REGRESSION, 0);
+    }
+    let enabled = wrapping_sub(after.enabled, before.enabled);
+    let running = wrapping_sub(after.running, before.running);
+    if enabled == 0 || enabled != running {
+        return event_edge_failed(EV_NOT_SCHEDULED, 0);
+    }
+    if after.value0 < before.value0 || (members == EVENT_PAIRED && after.value1 < before.value1) {
+        return event_edge_failed(EV_REGRESSION, 0);
+    }
+    EventEdge {
+        read: EventRead {
+            enabled: enabled,
+            running: running,
+            value0: wrapping_sub(after.value0, before.value0),
+            value1: if members == EVENT_PAIRED {
+                wrapping_sub(after.value1, before.value1)
+            } else {
+                0
+            }
+        },
+        status: EV_OK,
+        errno: 0
+    }
+}
+
+// After a window: disable, read, and the counts since `before`.
+pub fn event_end_edge(in g: EventGroup, before: EventRead) -> EventEdge eff [Ffi[PerfSys]] {
+    let (r, e) = PerfSys::ioctl(
+        g.leader_fd,
+        PerfSys::PERF_IOC_DISABLE,
+        PerfSys::PERF_IOC_FLAG_GROUP
+    );
+    if r != 0 {
+        return event_edge_failed(EV_DISABLE, e);
+    }
+    let after = event_read_edge(in g);
+    if after.status != EV_OK {
+        return after;
+    }
+    event_delta(before, after.read, g.members)
+}
+
+// Best effort: never leave a group counting after a failed window.
+pub fn event_disable(in g: EventGroup) eff [Ffi[PerfSys]] {
+    let _ = PerfSys::ioctl(g.leader_fd, PerfSys::PERF_IOC_DISABLE, PerfSys::PERF_IOC_FLAG_GROUP);
+}
+
+pub fn event_group_close(g: EventGroup) eff [Ffi[PerfSys]] {
+    event_close_fds(g.leader_fd, g.member_fd);
+}
+
 pub fn perf_page_open(fd: i32, page_size: u64) -> Option[PerfPage] eff [Ffi[PerfSys]] {
     let (res, _) = PerfSys::mmap(0, page_size, PerfSys::PROT_READ, PerfSys::MAP_SHARED, fd, 0);
     res

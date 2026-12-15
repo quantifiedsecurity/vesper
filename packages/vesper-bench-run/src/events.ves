@@ -1,0 +1,568 @@
+// `--pmu-events`: the extended hardware events of `vesper bench` (#7829).
+// The Rust twin is `PerfEventSet` (crates/vesper-bench-pmu/src/linux.rs) with
+// the encodings of crates/vesper-bench-pmu/src/events.rs: each requested event
+// is resolved to a Linux generic encoding or a named sysfs alias of a core PMU
+// device, opened in a group of its own (the two TMA events share one), and read
+// around every window by @vesper/bench-time. An event the host cannot count is
+// reported, never an error.
+use @vesper/bench-pmu::{
+    EV_DISABLE, EV_DUPLICATE, EV_ENABLE, EV_ID, EV_IDS, EV_METADATA, EV_NOT_SCHEDULED, EV_OK,
+    EV_OPEN, EV_READ_LENGTH, EV_READ_OS, EV_REGRESSION, EV_ZERO_ID, EventGroup, EventOpen,
+    FormatTable, encode_sysfs_event, event_group_close, event_group_open, format_table_add,
+    format_table_new, generic_encoding, perf_linux
+};
+use @vesper-std/fs::{IoError, arch, arch_aarch64, arch_x86_64, read_path_limit};
+use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_start, list_dir_path};
+use self::pmu::{Reason, Unavailable, os_unavailable, perf_syscall_number, unavailable};
+
+// The sysfs tree of the PMU devices.
+const EVENT_SOURCE_DEVICES: Str = "/sys/bus/event_source/devices";
+const SLASH: u8 = 47;
+const TYPE_FILE: Str = "type";
+const EVENTS_DIR: Str = "events";
+const FORMAT_DIR: Str = "format";
+const CPU_PMU: Str = "cpu";
+const CPU_CORE_PMU: Str = "cpu_core";
+const ARMV8_PMUV3_PREFIX: Str = "armv8_pmuv3";
+// At most this many bytes of one sysfs file, and format terms of one device.
+const MAX_SYSFS_FILE_BYTES: u64 = 4096;
+const MAX_FORMAT_TERMS: u64 = 64;
+const ASCII_SPACE: u8 = 32;
+// Every event has at most two sysfs aliases.
+const ALIAS_COUNT: u64 = 2;
+// Members of an event group: a lone event or the TMA pair.
+const SINGLE_MEMBER: u32 = 1;
+const PAIRED_MEMBERS: u32 = 2;
+const ASCII_DIGIT_ZERO: u8 = 48;
+const ASCII_DIGIT_NINE: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
+const U32_MAX: u64 = 4294967295;
+// `ENOENT`, `ENODEV` and `EOPNOTSUPP`: no hardware PMU behind the event.
+const ENOENT: u32 = 2;
+const ENODEV: u32 = 19;
+const EOPNOTSUPP: u32 = 95;
+
+// The events, in `HardwareEvent::ALL` order.
+pub const EVENT_COUNT: u64 = 7;
+pub const EVENT_REF_CYCLES: u64 = 0;
+pub const EVENT_L1D_READ_MISSES: u64 = 1;
+pub const EVENT_LLC_READ_MISSES: u64 = 2;
+pub const EVENT_BRANCH_MISPREDICTS: u64 = 3;
+pub const EVENT_SIMD_OPERATIONS: u64 = 4;
+pub const EVENT_TMA_SLOTS: u64 = 5;
+pub const EVENT_TMA_BACKEND_BOUND: u64 = 6;
+
+// What went wrong before an event could be opened: the PMU lib's EV_* codes
+// cover opening and reading, these the resolution of the encoding.
+pub const EVT_NOT_EXPOSED: u32 = 100;
+pub const EVT_SYSFS_TYPE: u32 = 101;
+pub const EVT_SYSFS_FORMAT: u32 = 102;
+pub const EVT_SYSFS_EVENT: u32 = 103;
+// The whole set cannot open: this build has no Linux perf.
+pub const EVT_UNSUPPORTED: u32 = 104;
+
+pub fn event_name(index: u64) -> Str {
+    if index == EVENT_REF_CYCLES {
+        "ref-cycles"
+    } else if index == EVENT_L1D_READ_MISSES {
+        "l1d-read-misses"
+    } else if index == EVENT_LLC_READ_MISSES {
+        "llc-read-misses"
+    } else if index == EVENT_BRANCH_MISPREDICTS {
+        "branch-mispredicts"
+    } else if index == EVENT_SIMD_OPERATIONS {
+        "simd-ops"
+    } else if index == EVENT_TMA_SLOTS {
+        "tma-slots"
+    } else {
+        "tma-backend-bound"
+    }
+}
+
+// The sysfs aliases of an event, Intel first then Arm.
+fn alias_first(index: u64) -> Str {
+    if index == EVENT_TMA_SLOTS {
+        "slots"
+    } else if index == EVENT_TMA_BACKEND_BOUND {
+        "topdown-be-bound"
+    } else if index == EVENT_SIMD_OPERATIONS {
+        "ase_spec"
+    } else {
+        ""
+    }
+}
+
+fn alias_second(index: u64) -> Str {
+    if index == EVENT_TMA_SLOTS {
+        "stall_slot"
+    } else if index == EVENT_TMA_BACKEND_BOUND {
+        "stall_slot_backend"
+    } else if index == EVENT_SIMD_OPERATIONS {
+        "sve_inst_spec"
+    } else {
+        ""
+    }
+}
+
+fn is_tma(index: u64) -> bool {
+    index == EVENT_TMA_SLOTS || index == EVENT_TMA_BACKEND_BOUND
+}
+
+// One resolved event encoding for `perf_event_open`.
+pub copy struct Encoding {
+    pub event_type: u32,
+    pub config: u64,
+    pub extra: u64
+}
+
+// The events asked for, what opened and what did not. `slots` lists the event
+// of every counter of `groups`, group after group, which is the order in which
+// @vesper/bench-time records one window; `failed` lists the events that could
+// not be counted with the EV_*/EVT_* code and errno of why.
+pub struct EventPlan {
+    pub requested: ChunkSeq[u64],
+    pub groups: ChunkSeq[EventGroup],
+    pub slots: ChunkSeq[u64],
+    pub failed: ChunkSeq[u64],
+    pub failed_status: ChunkSeq[u32],
+    pub failed_errno: ChunkSeq[u32],
+    pub whole_status: u32
+}
+
+pub fn plan_new() -> EventPlan {
+    EventPlan {
+        requested: ChunkSeq::new[u64](),
+        groups: ChunkSeq::new[EventGroup](),
+        slots: ChunkSeq::new[u64](),
+        failed: ChunkSeq::new[u64](),
+        failed_status: ChunkSeq::new[u32](),
+        failed_errno: ChunkSeq::new[u32](),
+        whole_status: EV_OK
+    }
+}
+
+// The counters of one window of the plan.
+pub fn plan_slots(in plan: EventPlan) -> u64 {
+    plan.slots.len()
+}
+
+fn read_small(in path: Slice[u8], inout text: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        text = read_path_limit(in path, MAX_SYSFS_FILE_BYTES);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    }
+}
+
+fn list_names(in path: Slice[u8], inout names: Entries) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        names = list_dir_path(in path);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    }
+}
+
+// The text of a sysfs file as `read_small` returns it, trimmed.
+fn trim_range(in text: Slice[u8], inout start: u64, inout end: u64) {
+    start = 0;
+    end = text.len();
+    loop {
+        if start >= end {
+            break;
+        }
+        match text.try_get(start) {
+            Option::Some(b) => {
+                if b > ASCII_SPACE {
+                    break;
+                }
+            },
+            Option::None => break,
+        }
+        start = wrapping_add(start, 1);
+    }
+    loop {
+        if end <= start {
+            break;
+        }
+        match text.try_get(wrapping_sub(end, 1)) {
+            Option::Some(b) => {
+                if b > ASCII_SPACE {
+                    break;
+                }
+            },
+            Option::None => break,
+        }
+        end = wrapping_sub(end, 1);
+    }
+}
+
+// `u32::from_str`: decimal digits only, within range.
+fn parse_u32(in text: Slice[u8], start: u64, end: u64, inout value: u32) -> bool {
+    if end <= start {
+        return false;
+    }
+    let mut v: u64 = 0;
+    for i in start..end {
+        let c = match text.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => return false,
+        };
+        if c < ASCII_DIGIT_ZERO || c > ASCII_DIGIT_NINE {
+            return false;
+        }
+        v = wrapping_add(
+            wrapping_mul(v, DECIMAL_BASE),
+            widen_u64(widen_u32(wrapping_sub(c, ASCII_DIGIT_ZERO)))
+        );
+        if v > U32_MAX {
+            return false;
+        }
+    }
+    value = wrapping_u32(v);
+    true
+}
+
+fn device_dir(in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut p: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    p.extend(in EVENT_SOURCE_DEVICES.as_bytes());
+    p.push(SLASH);
+    p.extend(in name);
+    p
+}
+
+fn child(in dir: Slice[u8], in part: Slice[u8]) -> ChunkSeq[u8] {
+    let mut p: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    p.extend(in dir);
+    p.push(SLASH);
+    p.extend(in part);
+    p
+}
+
+fn same(in a: Slice[u8], in b: Str) -> bool {
+    let bytes = b.as_bytes();
+    if a.len() != bytes.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != bytes.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn starts_with(in a: Slice[u8], in prefix: Str) -> bool {
+    let bytes = prefix.as_bytes();
+    if a.len() < bytes.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if a.try_get(i) != bytes.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// `is_core_pmu`: `cpu`, the hybrid `cpu_core` and Arm's `armv8_pmuv3*`.
+fn is_core_pmu(in name: Slice[u8]) -> bool {
+    same(in name, in CPU_PMU)
+        || same(in name, in CPU_CORE_PMU)
+        || starts_with(in name, in ARMV8_PMUV3_PREFIX)
+}
+
+// The format files of one device: false when one is malformed.
+fn read_formats(in device: Slice[u8], inout table: FormatTable) -> bool eff [Ffi[StdFs]] {
+    let dir = child(in device, in FORMAT_DIR.as_bytes());
+    let mut names = Entries {
+        bytes: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        kinds: ChunkSeq::new[u32]()
+    };
+    if !list_names(in dir.as_slice(), inout names) {
+        return true;
+    }
+    let mut taken: u64 = 0;
+    for i in 0..entry_count(in names) {
+        if taken >= MAX_FORMAT_TERMS {
+            break;
+        }
+        taken = wrapping_add(taken, 1);
+        let term = names.bytes.as_slice()[entry_start(in names, i)..entry_end(in names, i)];
+        let path = child(in dir.as_slice(), in term);
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if read_small(in path.as_slice(), inout text) {
+            let mut a: u64 = 0;
+            let mut b: u64 = 0;
+            trim_range(in text.as_slice(), inout a, inout b);
+            if !format_table_add(inout table, in term, in text.as_slice()[a..b]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// `resolve_event`: the generic encoding first, then the first alias of a core
+// PMU device (in name order) that exists. EV_OK or why not.
+fn resolve(in index: u64, in devices: Entries, inout enc: Encoding) -> u32 eff [Ffi[StdFs]] {
+    let (generic, event_type, config) = generic_encoding(wrapping_u32(index));
+    if generic {
+        enc = Encoding { event_type: event_type, config: config, extra: 0 };
+        return EV_OK;
+    }
+    for d in 0..entry_count(in devices) {
+        let name = devices.bytes.as_slice()[entry_start(in devices, d)..entry_end(in devices, d)];
+        if !is_core_pmu(in name) {
+            continue;
+        }
+        let dir = device_dir(in name);
+        for attempt in 0..ALIAS_COUNT {
+            let alias = if attempt == 0 {
+                alias_first(index)
+            } else {
+                alias_second(index)
+            };
+            if alias.as_bytes().len() == 0 {
+                continue;
+            }
+            let events = child(in dir.as_slice(), in EVENTS_DIR.as_bytes());
+            let path = child(in events.as_slice(), in alias.as_bytes());
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !read_small(in path.as_slice(), inout text) {
+                continue;
+            }
+            let mut a: u64 = 0;
+            let mut b: u64 = 0;
+            trim_range(in text.as_slice(), inout a, inout b);
+            let type_path = child(in dir.as_slice(), in TYPE_FILE.as_bytes());
+            let mut type_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let mut device_type: u32 = 0;
+            let mut ta: u64 = 0;
+            let mut tb: u64 = 0;
+            if read_small(in type_path.as_slice(), inout type_text) {
+                trim_range(in type_text.as_slice(), inout ta, inout tb);
+            }
+            if !parse_u32(in type_text.as_slice(), ta, tb, inout device_type) {
+                return EVT_SYSFS_TYPE;
+            }
+            let mut table = format_table_new();
+            if !read_formats(in dir.as_slice(), inout table) {
+                return EVT_SYSFS_FORMAT;
+            }
+            match encode_sysfs_event(in text.as_slice()[a..b], in table) {
+                Option::Some((config0, config1)) => {
+                    enc = Encoding { event_type: device_type, config: config0, extra: config1 };
+                    return EV_OK;
+                },
+                Option::None => return EVT_SYSFS_EVENT,
+            }
+        }
+    }
+    EVT_NOT_EXPOSED
+}
+
+fn fail_event(inout plan: EventPlan, index: u64, status: u32, errno: u32) {
+    plan.failed.push(index);
+    plan.failed_status.push(status);
+    plan.failed_errno.push(errno);
+}
+
+fn sorted_events(in requested: Slice[u64]) -> ChunkSeq[u64] {
+    let mut sorted: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for index in 0..EVENT_COUNT {
+        for i in 0..requested.len() {
+            if requested.try_get(i) == Option::Some(index) {
+                sorted.push(index);
+                break;
+            }
+        }
+    }
+    sorted
+}
+
+fn opened(inout plan: EventPlan, open: EventOpen, first: u64, second: u64, paired: bool) {
+    plan.groups.push(open.group);
+    plan.slots.push(first);
+    if paired {
+        plan.slots.push(second);
+    }
+}
+
+// `PerfEventSet::open`: resolve every requested event, open the groups, and
+// keep why an event is missing. Opening never fails because one event is.
+pub fn open_events(in requested: Slice[u64], inout plan: EventPlan) eff [Ffi[StdFs], Ffi[PerfSys]] {
+    let sorted = sorted_events(in requested);
+    plan.requested.extend(in sorted.as_slice());
+    if !perf_linux() || (arch() != arch_x86_64() && arch() != arch_aarch64()) {
+        plan.whole_status = EVT_UNSUPPORTED;
+        return;
+    }
+    let mut devices = Entries {
+        bytes: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        kinds: ChunkSeq::new[u32]()
+    };
+    let _ = list_names(in EVENT_SOURCE_DEVICES.as_bytes(), inout devices);
+    // The resolved events: singles open alone, the TMA pair together.
+    let mut singles: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut single_encodings: ChunkSeq[Encoding] = ChunkSeq::new[Encoding]();
+    let mut tma: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut tma_encodings: ChunkSeq[Encoding] = ChunkSeq::new[Encoding]();
+    for i in 0..sorted.len() {
+        let index = match sorted.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        let mut enc = Encoding { event_type: 0, config: 0, extra: 0 };
+        let status = resolve(in index, in devices, inout enc);
+        if status != EV_OK {
+            fail_event(inout plan, index, status, 0);
+        } else if is_tma(index) {
+            tma.push(index);
+            tma_encodings.push(enc);
+        } else {
+            singles.push(index);
+            single_encodings.push(enc);
+        }
+    }
+    let syscall = perf_syscall_number();
+    for i in 0..singles.len() {
+        let index = match singles.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        let enc = match single_encodings.try_get(i) {
+            Option::Some(e) => e,
+            Option::None => continue,
+        };
+        let open = event_group_open(
+            syscall,
+            enc.event_type,
+            enc.config,
+            enc.extra,
+            SINGLE_MEMBER,
+            0,
+            0,
+            0
+        );
+        if open.status == EV_OK {
+            opened(inout plan, open, index, 0, false);
+        } else {
+            fail_event(inout plan, index, open.status, open.errno);
+        }
+    }
+    if tma.len() != 0 {
+        let first = match tma_encodings.try_get(0) {
+            Option::Some(e) => e,
+            Option::None => Encoding { event_type: 0, config: 0, extra: 0 },
+        };
+        let paired = tma.len() == widen_u64(PAIRED_MEMBERS);
+        let second = match tma_encodings.try_get(1) {
+            Option::Some(e) => e,
+            Option::None => Encoding { event_type: 0, config: 0, extra: 0 },
+        };
+        let open = event_group_open(
+            syscall,
+            first.event_type,
+            first.config,
+            first.extra,
+            if paired {
+                PAIRED_MEMBERS
+            } else {
+                SINGLE_MEMBER
+            },
+            second.event_type,
+            second.config,
+            second.extra
+        );
+        let lead = match tma.try_get(0) {
+            Option::Some(x) => x,
+            Option::None => EVENT_TMA_SLOTS,
+        };
+        let follow = match tma.try_get(1) {
+            Option::Some(x) => x,
+            Option::None => EVENT_TMA_BACKEND_BOUND,
+        };
+        if open.status == EV_OK {
+            opened(inout plan, open, lead, follow, paired);
+        } else {
+            fail_event(inout plan, lead, open.status, open.errno);
+            if paired {
+                fail_event(inout plan, follow, open.status, open.errno);
+            }
+        }
+    }
+}
+
+pub fn close_events(in plan: EventPlan) eff [Ffi[PerfSys]] {
+    for i in 0..plan.groups.len() {
+        match plan.groups.try_get(i) {
+            Option::Some(g) => event_group_close(g),
+            Option::None => (),
+        }
+    }
+}
+
+// The `Unavailable` of a failed event or window: `status` is an EV_* or EVT_*
+// code (EV_OPEN's errno means no hardware PMU for ENOENT, ENODEV and
+// EOPNOTSUPP).
+pub fn status_unavailable(status: u32, errno: u32, event: u64) -> Unavailable {
+    if status == EV_OPEN {
+        let mut u = os_unavailable(in "perf_event_open (extended event)", widen_u64(errno));
+        if errno == ENOENT || errno == ENODEV || errno == EOPNOTSUPP {
+            u.reason = Reason::NoHardwarePmu;
+        }
+        return u;
+    }
+    if status == EV_ID {
+        return os_unavailable(in "PERF_EVENT_IOC_ID", widen_u64(errno));
+    }
+    if status == EV_READ_OS {
+        return os_unavailable(in "extended group read", widen_u64(errno));
+    }
+    if status == EV_ENABLE {
+        return os_unavailable(in "group enable", widen_u64(errno));
+    }
+    if status == EV_DISABLE {
+        return os_unavailable(in "group disable", widen_u64(errno));
+    }
+    if status == EV_ZERO_ID {
+        return unavailable(Reason::InvalidMetadata, in "zero event ID");
+    }
+    if status == EV_READ_LENGTH {
+        return unavailable(Reason::InvalidRead, in "extended group read length");
+    }
+    if status == EV_METADATA {
+        return unavailable(Reason::InvalidMetadata, in "extended group metadata");
+    }
+    if status == EV_IDS {
+        return unavailable(Reason::InvalidMetadata, in "extended group event IDs");
+    }
+    if status == EV_DUPLICATE {
+        return unavailable(Reason::InvalidMetadata, in "duplicate extended event ID");
+    }
+    if status == EV_REGRESSION {
+        return unavailable(Reason::CounterRegression, in "extended event delta");
+    }
+    if status == EV_NOT_SCHEDULED {
+        return unavailable(Reason::NotFullyScheduled, in "extended event enabled/running");
+    }
+    if status == EVT_SYSFS_TYPE {
+        return unavailable(Reason::InvalidMetadata, in "sysfs pmu type");
+    }
+    if status == EVT_SYSFS_FORMAT {
+        return unavailable(Reason::InvalidMetadata, in "sysfs format");
+    }
+    if status == EVT_SYSFS_EVENT {
+        return unavailable(Reason::InvalidMetadata, in "sysfs event");
+    }
+    if status == EVT_UNSUPPORTED {
+        return unavailable(Reason::UnsupportedPlatform, in "perf_event_open (extended events)");
+    }
+    unavailable(Reason::EventNotExposed, in event_name(event))
+}
