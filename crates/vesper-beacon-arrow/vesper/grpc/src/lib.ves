@@ -117,6 +117,7 @@ pub struct Call {
     inbound: u64,
     accepts: u64,
     server: bool,
+    protected: bool,
     dynamic: bool,
     can_index: bool,
     indexed: bool,
@@ -186,6 +187,7 @@ fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
         inbound: IDENTITY,
         accepts: 0,
         server,
+        protected: false,
         dynamic,
         can_index: dynamic,
         indexed: false,
@@ -836,7 +838,10 @@ pub fn exchange_configure(
     OK
 }
 
-pub fn exchange_feed(inout x.{call, retired, waiting}: Exchange, in bytes: Slice[u8]) -> u64 {
+pub fn exchange_feed(
+    inout x.{call, retired, waiting}: Exchange,
+    in bytes: Slice[u8]
+) -> u64 eff [Ffi[Crypto]] {
     if x.retired {
         return RECONNECT;
     }
@@ -972,7 +977,7 @@ pub fn exchange_step(
     in batch: Slice[u8],
     in plaintext: Slice[u8],
     elapsed_ns: u64
-) -> u64 {
+) -> u64 eff [Ffi[Crypto]] {
     if x.retired {
         return RECONNECT;
     }
@@ -1147,10 +1152,33 @@ fn finish(
     OK
 }
 
-// Latched failures prevent partially parsed output from escaping.
-pub fn call_feed(inout c: Call, in bytes: Slice[u8]) -> u64 {
+// Supply the same nonempty comma-separated list of validated bearer tokens
+// on every read, including CONTINUATION frames. Denials queue status 16.
+pub fn call_feed_authorized(
+    inout c: Call,
+    in bytes: Slice[u8],
+    in tokens: Slice[u8]
+) -> u64 eff [Ffi[Crypto]] {
     if c.error == OK {
-        let code = receive(inout c, in bytes);
+        if !c.server || tokens.try_get(0) == Option::None || (!c.protected && c.response) {
+            c.error = BAD_STATE;
+            return c.error;
+        }
+        c.protected = true;
+        let code = receive(inout c, in bytes, in tokens);
+        c.error = code;
+    }
+    c.error
+}
+
+// Latched failures prevent partially parsed output from escaping.
+pub fn call_feed(inout c: Call, in bytes: Slice[u8]) -> u64 eff [Ffi[Crypto]] {
+    if c.error == OK {
+        if c.protected {
+            c.error = BAD_STATE;
+            return c.error;
+        }
+        let code = receive(inout c, in bytes, in EMPTY.as_bytes());
         c.error = code;
     }
     c.error

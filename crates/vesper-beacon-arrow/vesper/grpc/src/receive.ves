@@ -1,5 +1,6 @@
 use self::{
-    OK, BAD_FRAME, BAD_WINDOW, BAD_HEADERS, BAD_MESSAGE, OVER_LIMIT, PEER_RESET, RECONNECT, Call
+    OK, BAD_FRAME, BAD_WINDOW, BAD_HEADERS, BAD_MESSAGE, OVER_LIMIT, PEER_RESET, RECONNECT, Call,
+    call_reply, call_finish
 };
 use self::protocol::{
     PREFACE, METHOD_NAME, REQUEST_METHOD, SCHEME_NAME, SECURE_SCHEME, HOST_NAME, ROUTE_NAME,
@@ -122,6 +123,55 @@ fn grant(inout c.{connection, started, credit, reader}: Call, id: u32, in bytes:
         return BAD_FRAME;
     }
     OK
+}
+
+use @vesper/crypto::{ct_eq};
+
+const AUTH_HEADER: Str = "authorization";
+const SCHEME_LOWER: Str = "bearer ";
+const SCHEME_UPPER: Str = "BEARER ";
+const TOKEN_SEPARATOR: u8 = 0x2c;
+const UNAUTHENTICATED: u64 = 16;
+
+// RFC 6750 token bytes exclude commas. Compare every configured token,
+// including those following a match, without retaining the allowlist.
+fn accepts(in value: Slice[u8], in tokens: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    let prefix = SCHEME_LOWER.len();
+    if value.len() <= prefix {
+        return false;
+    }
+    for i in 0..prefix {
+        if value.try_get(i) != Option::Some(octet(in SCHEME_LOWER.as_bytes(), i))
+            && value.try_get(i) != Option::Some(octet(in SCHEME_UPPER.as_bytes(), i))
+        {
+            return false;
+        }
+    }
+    let mut start: u64 = 0;
+    let mut matched = false;
+    for end in 0..tokens.len() +% 1 {
+        if end == tokens.len() || tokens.try_get(end) == Option::Some(TOKEN_SEPARATOR) {
+            if start == end {
+                return false;
+            }
+            let equal = ct_eq(in value[prefix..value.len()], in tokens[start..end]);
+            matched = equal || matched;
+            start = end +% 1;
+        }
+    }
+    matched
+}
+
+fn authorized(in h: HpackHeaderBlock, in tokens: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    if tokens.try_get(0) == Option::None {
+        return true;
+    }
+    for field in h.fields.as_slice() {
+        if same(in h.bytes[field.name_start..field.value_start], in AUTH_HEADER.as_bytes()) {
+            return accepts(in h.bytes[field.value_start..field.value_end], in tokens);
+        }
+    }
+    false
 }
 
 fn request_headers(inout c.{response, route}: Call, in h: HpackHeaderBlock) -> u64 {
@@ -304,7 +354,7 @@ fn validate_messages(
     OK
 }
 
-fn stream_frame(inout c: Call, in bytes: Slice[u8]) -> u64 {
+fn stream_frame(inout c: Call, in bytes: Slice[u8], in tokens: Slice[u8]) -> u64 eff [Ffi[Crypto]] {
     let frame = match read_http2_stream_frame(inout c.reader, in bytes) {
         Result::Ok(Option::Some(v)) => v,
         _ => return BAD_FRAME,
@@ -321,6 +371,9 @@ fn stream_frame(inout c: Call, in bytes: Slice[u8]) -> u64 {
             return BAD_WINDOW;
         }
         c.consumed = c.consumed +% charged;
+        if c.server && c.status == UNAUTHENTICATED {
+            return OK;
+        }
         let limit = c.max_message +% FRAME_HEADER_BYTES +% MAX_READ;
         if c.cursor > 0 && c.body.len() +% n > limit {
             let mut pending = ChunkSeq::new[u8]();
@@ -367,6 +420,13 @@ fn stream_frame(inout c: Call, in bytes: Slice[u8]) -> u64 {
         if result != OK {
             return result;
         }
+        if c.server && !authorized(in h, in tokens) {
+            let reply = call_reply(inout c);
+            if reply != OK {
+                return reply;
+            }
+            return call_finish(inout c, UNAUTHENTICATED);
+        }
         if frame.end_stream {
             return validate_messages(inout c, true);
         }
@@ -374,7 +434,12 @@ fn stream_frame(inout c: Call, in bytes: Slice[u8]) -> u64 {
     OK
 }
 
-fn process(inout c: Call, f: Http2Frame, in bytes: Slice[u8]) -> u64 {
+fn process(
+    inout c: Call,
+    f: Http2Frame,
+    in bytes: Slice[u8],
+    in tokens: Slice[u8]
+) -> u64 eff [Ffi[Crypto]] {
     if !c.settings && f.kind != SETTINGS {
         return BAD_FRAME;
     }
@@ -443,12 +508,12 @@ fn process(inout c: Call, f: Http2Frame, in bytes: Slice[u8]) -> u64 {
         if f.stream_id != c.reader.stream_id || !c.started {
             return BAD_FRAME;
         }
-        return stream_frame(inout c, in bytes);
+        return stream_frame(inout c, in bytes, in tokens);
     }
     OK
 }
 
-pub fn receive(inout c: Call, in bytes: Slice[u8]) -> u64 {
+pub fn receive(inout c: Call, in bytes: Slice[u8], in tokens: Slice[u8]) -> u64 eff [Ffi[Crypto]] {
     if bytes.len() > MAX_READ || c.control.len() > MAX_READ {
         return OVER_LIMIT;
     }
@@ -472,7 +537,7 @@ pub fn receive(inout c: Call, in bytes: Slice[u8]) -> u64 {
             Result::Err(_) => return BAD_FRAME,
         };
         let end = at +% f.next;
-        let code = process(inout c, f, in input[at..end]);
+        let code = process(inout c, f, in input[at..end], in tokens);
         if code != OK {
             return code;
         }
