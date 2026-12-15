@@ -195,11 +195,13 @@ and stderr. They are recorded and replayed with no per-test glue:
 Measured at the tag: 714 tests in 145 binaries, 433 pass on the tag's Rust compiler
 (2,065 rows), 281 fail or time out there because they were written against the Stage 2
 compiler. Record with `<real vesper>` set to the shipped Stage 2 compiler instead: a test
-that passes there has validated every row it recorded. `tests/cli/recorded` replays 250 of
-the 2,065 rows (check, run, emit, build, forge, jit, lint, verify, lsp, fmt, test, graph).
+that passes there has validated every row it recorded. `tests/cli/recorded` replays 242 of
+the 2,057 rows (check, run, emit, build, forge, jit, lint, verify, lsp, fmt, test, graph).
 Rows that cannot replay faithfully, about 2%, are dropped: output that depends on a
-build cache (`--ui=ansi` progress), or on the name of the scratch directory (the default
-library name comes from it).
+build cache (`--ui=ansi` progress), on the name of the scratch directory (the default
+library name comes from it), or on which tools are installed (a `vesper-attest` "was not
+found next to the executable" answer, or Lean missing): the shipped installation has them.
+The shim also records nothing for a scratch directory with a symlink or a read-only file.
 
 Tests that inspect more than output (files the command wrote, a long-running server, a
 signal) need the interactive half of the black box (`start_piped`, `poll`); they are a

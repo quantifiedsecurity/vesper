@@ -1,9 +1,9 @@
 diff --git a/crates/vesper-port-harness/src/bin/vesper-cli-record.rs b/crates/vesper-port-harness/src/bin/vesper-cli-record.rs
 new file mode 100644
-index 00000000..98363935
+index 00000000..5df3ddf4
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/bin/vesper-cli-record.rs
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,88 @@
 +//! Records the cli tests (used only at the `rust-compiler-final` tag):
 +//!
 +//!   vesper-cli-record <shim> <real vesper> <repo> <out file> <test binary>...
@@ -17,6 +17,7 @@ index 00000000..98363935
 +
 +use std::fs::{self, OpenOptions};
 +use std::io::Write;
++use std::os::unix::process::CommandExt;
 +use std::path::{Path, PathBuf};
 +use std::process::{Command, Stdio};
 +use std::time::{Duration, Instant};
@@ -34,12 +35,15 @@ index 00000000..98363935
 +    let provenance = std::env::var("VESPER_RECORD_PROVENANCE").unwrap_or_default();
 +    fs::write(out, format!("#golden calls v1 cli\n#provenance {provenance}\n")).unwrap();
 +    let crate_dir = PathBuf::from(repo).join("crates/vesper-cli-tests");
-+    let (mut kept, mut dropped, mut rows) = (0usize, 0usize, 0usize);
++    let (mut kept, mut dropped, mut rows, mut test_number) = (0usize, 0usize, 0usize, 0usize);
 +    for binary in &args[4..] {
 +        let listed = Command::new(binary).args(["--list", "--format", "terse"]).current_dir(&crate_dir).output().unwrap();
 +        for line in String::from_utf8_lossy(&listed.stdout).lines() {
 +            let Some(name) = line.strip_suffix(": test") else { continue };
-+            let scratch = out.with_extension(format!("part{}", std::process::id()));
++            // One recording file per test, so a descendant that outlives a timed-out
++            // test can only write to a file nobody reads.
++            test_number += 1;
++            let scratch = out.with_extension(format!("part{}.{test_number}", std::process::id()));
 +            let _ = fs::remove_file(&scratch);
 +            let mut child = Command::new(binary)
 +                .args([name, "--exact", "--test-threads=1"])
@@ -48,6 +52,8 @@ index 00000000..98363935
 +                .env("VESPER_CLI_REAL", real)
 +                .env("VESPER_CLI_REPO", repo)
 +                .env("VESPER_CLI_RECORD_OUT", &scratch)
++                // Its own process group, so a timeout reaches the shim and the compiler too.
++                .process_group(0)
 +                .stdout(Stdio::null())
 +                .stderr(Stdio::null())
 +                .spawn()
@@ -58,6 +64,7 @@ index 00000000..98363935
 +                    break status.success();
 +                }
 +                if start.elapsed() > Duration::from_secs(TEST_SECONDS) {
++                    let _ = Command::new("kill").args(["-KILL", &format!("-{}", child.id())]).status();
 +                    let _ = child.kill();
 +                    let _ = child.wait();
 +                    break false;
@@ -75,16 +82,22 @@ index 00000000..98363935
 +                dropped += 1;
 +            }
 +            let _ = fs::remove_file(&scratch);
++            let skipped = format!("{}.skipped", scratch.display());
++            if let Ok(note) = fs::read(&skipped) {
++                let mut f = OpenOptions::new().create(true).append(true).open(format!("{}.skipped", out.display())).unwrap();
++                f.write_all(&note).unwrap();
++            }
++            let _ = fs::remove_file(&skipped);
 +        }
 +    }
 +    eprintln!("vesper-cli-record: {kept} passing tests recorded {rows} rows, {dropped} tests failed or timed out");
 +}
 diff --git a/crates/vesper-port-harness/src/bin/vesper-cli-shim.rs b/crates/vesper-port-harness/src/bin/vesper-cli-shim.rs
 new file mode 100644
-index 00000000..2f585548
+index 00000000..38f343cc
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/bin/vesper-cli-shim.rs
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,211 @@
 +//! Command-line recorder (used only at the `rust-compiler-final` tag): a
 +//! stand-in for the `vesper` the cli tests run. It runs the real compiler
 +//! with the same arguments, working directory, stdin and environment, passes
@@ -153,36 +166,58 @@ index 00000000..2f585548
 +    Some(tmp.join(first))
 +}
 +
-+fn snapshot(root: &Path) -> Option<Vec<(String, Vec<u8>)>> {
-+    fn walk(dir: &Path, root: &Path, total: &mut usize, out: &mut Vec<(String, Vec<u8>)>) -> bool {
-+        let Ok(entries) = fs::read_dir(dir) else { return true };
++/// Why a scratch directory cannot be replayed from a list of files.
++#[derive(Clone, Copy)]
++enum Unsupported {
++    TooLarge,
++    /// A symlink, or a file without write permission: the row would rebuild
++    /// the directory as something else.
++    FilesystemSemantics,
++}
++
++impl Unsupported {
++    fn text(self) -> &'static str {
++        match self {
++            Unsupported::TooLarge => "scratch directory too large",
++            Unsupported::FilesystemSemantics => "scratch directory holds a symlink or a read-only file",
++        }
++    }
++}
++
++fn snapshot(root: &Path) -> Result<Vec<(String, Vec<u8>)>, Unsupported> {
++    fn walk(dir: &Path, root: &Path, total: &mut usize, out: &mut Vec<(String, Vec<u8>)>) -> Result<(), Unsupported> {
++        let Ok(entries) = fs::read_dir(dir) else { return Ok(()) };
 +        let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
 +        entries.sort_by_key(|e| e.file_name());
 +        for e in entries {
 +            let path = e.path();
 +            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
++            if meta.file_type().is_symlink() {
++                return Err(Unsupported::FilesystemSemantics);
++            }
 +            if meta.is_dir() {
-+                if !walk(&path, root, total, out) {
-+                    return false;
-+                }
++                walk(&path, root, total, out)?;
 +            } else if meta.is_file() {
++                if meta.permissions().readonly() {
++                    return Err(Unsupported::FilesystemSemantics);
++                }
 +                if meta.len() > MAX_FILE {
-+                    return false;
++                    return Err(Unsupported::TooLarge);
 +                }
 +                let Ok(data) = fs::read(&path) else { continue };
 +                *total += data.len();
 +                if *total > MAX_TOTAL {
-+                    return false;
++                    return Err(Unsupported::TooLarge);
 +                }
 +                let rel = path.strip_prefix(root).unwrap().to_string_lossy().to_string();
 +                out.push((rel, data));
 +            }
 +        }
-+        true
++        Ok(())
 +    }
 +    let mut out = Vec::new();
 +    let mut total = 0;
-+    walk(root, root, &mut total, &mut out).then_some(out)
++    walk(root, root, &mut total, &mut out).map(|()| out)
 +}
 +
 +fn main() {
@@ -196,6 +231,10 @@ index 00000000..2f585548
 +    // The scratch directory.
 +    let mut roots: Vec<PathBuf> = Vec::new();
 +    for candidate in args.iter().map(|a| PathBuf::from(a)).chain(std::iter::once(cwd.clone())) {
++        // The repository is not a scratch directory, even when it sits under the temp directory.
++        if candidate.starts_with(&repo) {
++            continue;
++        }
 +        if let Some(root) = scratch_of(&candidate, &tmp) {
 +            if !roots.contains(&root) {
 +                roots.push(root);
@@ -205,7 +244,7 @@ index 00000000..2f585548
 +    let mut stdin = Vec::new();
 +    let _ = std::io::stdin().read_to_end(&mut stdin);
 +    let usable = roots.len() <= 1;
-+    let files = roots.first().and_then(|r| snapshot(r));
++    let files = roots.first().map(|r| snapshot(r));
 +
 +    let mut child = Command::new(&real)
 +        .args(&args)
@@ -235,8 +274,8 @@ index 00000000..2f585548
 +        };
 +        if !usable {
 +            skipped("several scratch directories");
-+        } else if roots.first().is_some() && files.is_none() {
-+            skipped("scratch directory too large");
++        } else if let Some(Err(why)) = &files {
++            skipped(why.text());
 +        } else {
 +            let root_bytes: Vec<u8> = roots.first().map(|r| r.as_os_str().as_bytes().to_vec()).unwrap_or_default();
 +            let repo_bytes = repo.as_os_str().as_bytes().to_vec();
@@ -248,7 +287,7 @@ index 00000000..2f585548
 +                argv.push(0);
 +            }
 +            let mut packed = Vec::new();
-+            for (rel, data) in files.unwrap_or_default() {
++            for (rel, data) in files.and_then(|f| f.ok()).unwrap_or_default() {
 +                packed.extend_from_slice(rel.as_bytes());
 +                packed.push(0);
 +                packed.extend_from_slice(data.len().to_string().as_bytes());
