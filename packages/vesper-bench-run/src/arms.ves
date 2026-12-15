@@ -3,6 +3,7 @@
 // `load_image`) and each arm named as the report names it.
 use @vesper/bench-compile::{Compiled, image_of};
 use @vesper/bench-kernel::{Kernel, KernelError, load_linked, unload};
+use @vesper/bench-time::{allocation_counters};
 use @vesper/bench-pmu::{PerfGroup, perf_group_close, perf_linux};
 use @vesper/tool-bench-kit::options::Provider;
 use @vesper/tool-bench-kit::options::Options;
@@ -30,13 +31,14 @@ const IMAGE_NOT_LOADED_SEPARATOR: Str = ": ";
 // arm's label.
 pub fn load_arm(
     in c: Compiled,
+    counters: bool,
     inout message: ChunkSeq[u8]
 ) -> Option[Kernel] eff [Ffi[BenchImage]] {
     let image = match image_of(in c, inout message) {
         Option::Some(i) => i,
         Option::None => return Option::None,
     };
-    match load_linked(in image.path.as_slice(), in image.symbol.as_slice(), image.kind) {
+    match load_linked(in image.path.as_slice(), in image.symbol.as_slice(), image.kind, counters) {
         Result::Ok(kernel) => Option::Some(kernel),
         Result::Err(e) => {
             message.clear();
@@ -126,11 +128,11 @@ pub fn measure_arms(
     inout outcome: Outcome,
     inout error: ChunkSeq[u8]
 ) -> Timed eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[StdFs], Ffi[PerfSys]] {
-    let baseline = match load_arm(in base, inout error) {
+    let baseline = match load_arm(in base, o.expect_zero_alloc, inout error) {
         Option::Some(k) => k,
         Option::None => return Timed::BaselineNotLoaded,
     };
-    let candidate = match load_arm(in cand, inout error) {
+    let candidate = match load_arm(in cand, o.expect_zero_alloc, inout error) {
         Option::Some(k) => k,
         Option::None => {
             let _ = unload(sink baseline);
@@ -166,6 +168,9 @@ pub fn measure_arms(
     if o.events.len() != 0 {
         open_events(in o.events.as_slice(), inout plan);
     }
+    // Allocation evidence needs the counters of both kernels; without them the
+    // run still goes ahead and the report says the evidence is unavailable.
+    let counting = o.expect_zero_alloc && allocation_counters(in baseline, in candidate);
     let base_info = arm_info(in base, in baseline_label);
     let cand_info = arm_info(in cand, in o.path.as_slice());
     let ran = run_time(
@@ -176,6 +181,7 @@ pub fn measure_arms(
         in cand_info,
         in baseline_label,
         group,
+        counting,
         in plan,
         in extras,
         inout outcome,

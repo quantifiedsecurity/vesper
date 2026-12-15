@@ -1,0 +1,167 @@
+// The allocation evidence of a timed report (`--expect-zero-alloc`):
+// `allocation_json` and the gate of crates/vesper-tools/src/bench.rs.
+//
+// Rust counts the measuring thread's allocator calls; this port reads the
+// cumulative counters of each kernel library built with `--alloc-stats`
+// (#7866) before and after every window. They count what the kernel's
+// sequence and box runtimes allocate, so the harness's own storage is outside
+// the evidence (the allocation thread's test proves the harness allocation
+// free). A library without the getters leaves the evidence unavailable, not
+// zero.
+use @vesper/bench-time::{
+    ALLOC_ALLOCATIONS, ALLOC_BYTES, ALLOC_FREES, ALLOC_REALLOCATIONS, ALLOC_WORDS, Observed
+};
+use @vesper/tool-bench-kit::options::Options;
+use @vesper/tool-kit::json_out::{JsonOut, begin_object, end_object, key, string, unsigned};
+use @vesper/tool-kit::push_decimal;
+use self::pmu::{Reason, unavailable, unavailable_text, write_unavailable};
+use self::report::decimal_string;
+use self::{Outcome, add_failure};
+
+// The windows of one epoch (A B B A).
+const WINDOWS_PER_EPOCH: u64 = 4;
+const STATUS_ZERO: Str = "zero";
+const STATUS_ALLOCATED: Str = "allocated";
+const STATUS_UNAVAILABLE: Str = "unavailable";
+const UNAVAILABLE_OPERATION: Str = "kernel allocation counters (--alloc-stats)";
+const NO_WINDOWS: Str = "no measured windows for allocation evidence";
+const SCOPE: Str = "kernel library allocation counters (sequence and box runtimes, built with --alloc-stats), read before and after each measured window after warmup; the harness's own storage is outside the counters";
+const GATE_PREFIX: Str = "--expect-zero-alloc: ";
+const UNAVAILABLE_GATE: Str = "--expect-zero-alloc: allocation evidence unavailable (";
+const CLOSE_PAREN: u8 = 41;
+const SUMMARY_LEAD: Str = "allocations in measured windows: ";
+const SUMMARY_OPEN: Str = " (";
+const SUMMARY_OF: Str = " of ";
+const SUMMARY_TAIL: Str = " windows allocated)";
+const PASSED: Str = "; zero-allocation gate passed\n";
+
+// What the measured windows allocated, over both arms.
+pub struct AllocTotals {
+    pub measured: u64,
+    pub allocating: u64,
+    pub allocations: u64,
+    pub reallocations: u64,
+    pub frees: u64,
+    pub bytes: u64
+}
+
+// Whether the run counted allocations: the windows carry four words each.
+pub fn alloc_counted(in observed: Observed) -> bool {
+    !observed.alloc_values.is_empty()
+}
+
+// The totals over the windows after warmup. A window allocates when it made
+// an allocation or a reallocation; frees are reported only.
+pub fn tally(in o: Options, in observed: Observed) -> AllocTotals {
+    let values = observed.alloc_values.as_slice();
+    let windows = values.len() / ALLOC_WORDS;
+    let mut t = AllocTotals {
+        measured: 0,
+        allocating: 0,
+        allocations: 0,
+        reallocations: 0,
+        frees: 0,
+        bytes: 0
+    };
+    for window in (o.warmup *% WINDOWS_PER_EPOCH)..windows {
+        let at = window *% ALLOC_WORDS;
+        let allocations = values.try_get(at +% ALLOC_ALLOCATIONS).unwrap_or(0);
+        let reallocations = values.try_get(at +% ALLOC_REALLOCATIONS).unwrap_or(0);
+        t.measured = t.measured +% 1;
+        if allocations != 0 || reallocations != 0 {
+            t.allocating = t.allocating +% 1;
+        }
+        t.allocations = t.allocations +% allocations;
+        t.reallocations = t.reallocations +% reallocations;
+        t.frees = t.frees +% values.try_get(at +% ALLOC_FREES).unwrap_or(0);
+        t.bytes = t.bytes +% values.try_get(at +% ALLOC_BYTES).unwrap_or(0);
+    }
+    t
+}
+
+// `evidence.zero_allocation`.
+pub fn alloc_status_name(in t: AllocTotals) -> Str {
+    if t.allocating == 0 {
+        STATUS_ZERO
+    } else {
+        STATUS_ALLOCATED
+    }
+}
+
+// `allocation` of a report that counted (keys sorted).
+pub fn write_allocation(inout w: JsonOut, in t: AllocTotals) {
+    begin_object(inout w);
+    key(inout w, in "allocating_windows");
+    unsigned(inout w, t.allocating);
+    key(inout w, in "allocations");
+    decimal_string(inout w, t.allocations);
+    key(inout w, in "bytes");
+    decimal_string(inout w, t.bytes);
+    key(inout w, in "deallocations");
+    decimal_string(inout w, t.frees);
+    key(inout w, in "measured_windows");
+    unsigned(inout w, t.measured);
+    key(inout w, in "reallocations");
+    decimal_string(inout w, t.reallocations);
+    key(inout w, in "scope");
+    string(inout w, in SCOPE);
+    key(inout w, in "status");
+    string(inout w, in alloc_status_name(in t));
+    end_object(inout w);
+}
+
+// `allocation` of a report whose kernels have no counters.
+pub fn write_allocation_unavailable(inout w: JsonOut) {
+    begin_object(inout w);
+    key(inout w, in "status");
+    string(inout w, in STATUS_UNAVAILABLE);
+    key(inout w, in "unavailable");
+    let why = unavailable(Reason::AllocatorNotInstalled, in UNAVAILABLE_OPERATION);
+    write_unavailable(inout w, in why);
+    end_object(inout w);
+}
+
+// Why there is no count, as the text and the gate say it.
+fn unavailable_summary(inout text: ChunkSeq[u8]) {
+    let why = unavailable(Reason::AllocatorNotInstalled, in UNAVAILABLE_OPERATION);
+    text.extend(in UNAVAILABLE_GATE.as_bytes());
+    unavailable_text(in why, inout text);
+    text.push(CLOSE_PAREN);
+}
+
+// The line after the report and the gate's failure: `allocations in measured
+// windows: N (K of M windows allocated)`, then "; zero-allocation gate
+// passed" or the failure; or the failure that the evidence is unavailable.
+pub fn attach_allocation(in o: Options, in observed: Observed, inout outcome: Outcome) {
+    if !o.expect_zero_alloc {
+        return;
+    }
+    if !alloc_counted(in observed) {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        unavailable_summary(inout message);
+        add_failure(inout outcome, in message.as_slice());
+        return;
+    }
+    let t = tally(in o, in observed);
+    if t.measured == 0 {
+        add_failure(inout outcome, in NO_WINDOWS.as_bytes());
+        return;
+    }
+    let mut summary: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    summary.extend(in SUMMARY_LEAD.as_bytes());
+    push_decimal(inout summary, t.allocations);
+    summary.extend(in SUMMARY_OPEN.as_bytes());
+    push_decimal(inout summary, t.allocating);
+    summary.extend(in SUMMARY_OF.as_bytes());
+    push_decimal(inout summary, t.measured);
+    summary.extend(in SUMMARY_TAIL.as_bytes());
+    if t.allocating == 0 {
+        outcome.text.extend(in summary.as_slice());
+        outcome.text.extend(in PASSED.as_bytes());
+    } else {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in GATE_PREFIX.as_bytes());
+        message.extend(in summary.as_slice());
+        add_failure(inout outcome, in message.as_slice());
+    }
+}

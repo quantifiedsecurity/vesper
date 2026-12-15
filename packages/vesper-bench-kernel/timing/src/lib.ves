@@ -5,7 +5,9 @@ use @vesper/bench-pmu::{
     EV_OK, EventEdge, EventGroup, GroupRead, PerfGroup, WINDOW_OK, event_begin_edge, event_disable,
     event_end_edge, perf_begin_edge, perf_end_edge
 };
-use @vesper/bench-kernel::{Kernel, KernelError, Scalar, invoke, unload, run_count};
+use @vesper/bench-kernel::{
+    AllocRead, Kernel, KernelError, Scalar, alloc_read, alloc_ready, invoke, run_count, unload
+};
 use @vesper/tool-bench-kit::{Arm, Completion, Config, Failure, Invocation, Report};
 use self::window::{FIRST_CANDIDATE, LAST_WINDOW, SECOND_CANDIDATE, WindowHost, run_abba};
 use @vesper-std/process::monotonic_nanos;
@@ -69,8 +71,19 @@ pub struct Observed {
     // PMU lib's EV_* status and errno.
     pub event_values: ChunkSeq[u64],
     pub event_status: ChunkSeq[u32],
-    pub event_errno: ChunkSeq[u32]
+    pub event_errno: ChunkSeq[u32],
+    // The allocation counters' change over each window, in schedule order
+    // (warmup windows included): four words per window, in the order of
+    // `ALLOC_WORDS`. Empty unless the run counted allocations.
+    pub alloc_values: ChunkSeq[u64]
 }
+
+// The words of an allocation reading, in the order `alloc_values` keeps them.
+pub const ALLOC_WORDS: u64 = 4;
+pub const ALLOC_ALLOCATIONS: u64 = 0;
+pub const ALLOC_REALLOCATIONS: u64 = 1;
+pub const ALLOC_FREES: u64 = 2;
+pub const ALLOC_BYTES: u64 = 3;
 
 linear struct Images {
     left: Kernel,
@@ -90,7 +103,37 @@ linear struct Images {
     starts: ChunkSeq[EventEdge],
     event_values: ChunkSeq[u64],
     event_status: ChunkSeq[u32],
-    event_errno: ChunkSeq[u32]
+    event_errno: ChunkSeq[u32],
+    alloc: bool,
+    alloc_start: AllocRead,
+    alloc_values: ChunkSeq[u64]
+}
+
+// The kernel that runs `arm`'s windows.
+fn alloc_now(in images: Images, arm: Arm) -> AllocRead eff [Ffi[BenchImage]] {
+    match arm {
+        Arm::Baseline => alloc_read(in images.left),
+        Arm::Candidate => alloc_read(in images.right),
+    }
+}
+
+// The innermost edge of a window's start: the arm's allocation counters.
+fn alloc_begin(inout images: Images, arm: Arm) eff [Ffi[BenchImage]] {
+    if images.alloc {
+        images.alloc_start = alloc_now(in images, arm);
+    }
+}
+
+// The innermost edge of a window's end: what the arm allocated since.
+fn alloc_end(inout images: Images, arm: Arm) eff [Ffi[BenchImage]] {
+    if images.alloc {
+        let end = alloc_now(in images, arm);
+        let start = images.alloc_start;
+        images.alloc_values.push(wrapping_sub(end.allocations, start.allocations));
+        images.alloc_values.push(wrapping_sub(end.reallocations, start.reallocations));
+        images.alloc_values.push(wrapping_sub(end.frees, start.frees));
+        images.alloc_values.push(wrapping_sub(end.bytes, start.bytes));
+    }
 }
 
 // Before a window, each event group's read and enable. A group that fails
@@ -181,9 +224,10 @@ impl WindowHost for Images {
         inout self,
         invocation: Invocation,
         count: u64
-    ) -> Option[u64] eff [Ffi[PerfSys]] {
+    ) -> Option[u64] eff [Ffi[PerfSys], Ffi[BenchImage]] {
         events_begin(inout self);
         if !self.observing {
+            alloc_begin(inout self, invocation.arm);
             return Option::None;
         }
         let edge = perf_begin_edge(in self.group);
@@ -192,6 +236,7 @@ impl WindowHost for Images {
             return Option::Some(OBSERVER_ERROR);
         }
         self.start = edge.read;
+        alloc_begin(inout self, invocation.arm);
         Option::None
     }
 
@@ -199,7 +244,11 @@ impl WindowHost for Images {
         call(inout self, arm)
     }
 
-    fn after_window(inout self, completion: Completion) -> Option[u64] eff [Ffi[PerfSys]] {
+    fn after_window(
+        inout self,
+        completion: Completion
+    ) -> Option[u64] eff [Ffi[PerfSys], Ffi[BenchImage]] {
+        alloc_end(inout self, completion.invocation.arm);
         if !self.observing {
             events_end(inout self);
             return Option::None;
@@ -283,7 +332,8 @@ fn observed_new() -> Observed {
         pair_error: Option::None,
         event_values: ChunkSeq::new[u64](),
         event_status: ChunkSeq::new[u32](),
-        event_errno: ChunkSeq::new[u32]()
+        event_errno: ChunkSeq::new[u32](),
+        alloc_values: ChunkSeq::new[u64]()
     }
 }
 
@@ -291,19 +341,31 @@ fn unmeasured_group() -> PerfGroup {
     PerfGroup { leader_fd: -1, member_fd: -1, id0: 0, id1: 0, last_errno: 0 }
 }
 
+fn no_alloc() -> AllocRead {
+    AllocRead { allocations: 0, reallocations: 0, frees: 0, bytes: 0 }
+}
+
 fn zero_read() -> GroupRead {
     GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 }
 }
 
+// Whether both kernels export the allocation getters: the precondition of
+// `measure_observed`'s `count_allocations`.
+pub fn allocation_counters(in left: Kernel, in right: Kernel) -> bool {
+    alloc_ready(in left) && alloc_ready(in right)
+}
+
 // Time, and with `observing` the group counters of `group` around every
-// window. The caller owns the group (and closes it), and must also check both
-// close results before publishing a successful report. No allocation or SIMD
-// evidence is inferred here.
+// window. With `count_allocations` (see `allocation_counters`) the arm's
+// allocation counters too. The caller owns the group (and closes it), and
+// must also check both close results before publishing a successful report.
+// No SIMD evidence is inferred here.
 pub fn measure_observed(
     sink left: Kernel,
     sink right: Kernel,
     config: Config,
     observing: bool,
+    count_allocations: bool,
     group: PerfGroup,
     in event_groups: Slice[EventGroup]
 ) -> Evidence eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
@@ -327,7 +389,10 @@ pub fn measure_observed(
         starts: ChunkSeq::new[EventEdge](),
         event_values: ChunkSeq::new[u64](),
         event_status: ChunkSeq::new[u32](),
-        event_errno: ChunkSeq::new[u32]()
+        event_errno: ChunkSeq::new[u32](),
+        alloc: count_allocations,
+        alloc_start: no_alloc(),
+        alloc_values: ChunkSeq::new[u64]()
     };
     images.groups.extend(in event_groups);
     let measurement = guarded(inout images, config);
@@ -349,7 +414,10 @@ pub fn measure_observed(
         starts: _,
         event_values,
         event_status,
-        event_errno
+        event_errno,
+        alloc: _,
+        alloc_start: _,
+        alloc_values
     } = images;
     let a = finish(sink left, baseline, left_prior);
     let b = finish(sink right, candidate, right_prior);
@@ -388,6 +456,7 @@ pub fn measure_observed(
     observed.event_values = event_values;
     observed.event_status = event_status;
     observed.event_errno = event_errno;
+    observed.alloc_values = alloc_values;
     Evidence {
         measurement: measurement,
         baseline: a,
@@ -409,6 +478,7 @@ pub fn measure(
         sink left,
         sink right,
         config,
+        false,
         false,
         unmeasured_group(),
         in no_events.as_slice()

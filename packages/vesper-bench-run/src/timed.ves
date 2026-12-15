@@ -13,6 +13,10 @@ use @vesper/tool-kit::push_decimal;
 use @vesper/tool-kit::json_out::{
     JsonOut, begin_object, end_object, json_out, key, string, string_bytes, unsigned
 };
+use self::alloc::{
+    alloc_counted, alloc_status_name, attach_allocation, tally, write_allocation,
+    write_allocation_unavailable
+};
 use self::errors::port_error_text;
 use self::events::EventPlan;
 use self::events_report::{events_text, write_events};
@@ -180,7 +184,7 @@ pub fn attach_listing(inout outcome: Outcome, in extras: Extras) {
     }
 }
 
-fn write_evidence(inout w: JsonOut, hardware: bool, in extras: Extras) {
+fn write_evidence(inout w: JsonOut, hardware: bool, zero_allocation: Str, in extras: Extras) {
     begin_object(inout w);
     key(inout w, in "hardware_pmu");
     if hardware {
@@ -191,7 +195,7 @@ fn write_evidence(inout w: JsonOut, hardware: bool, in extras: Extras) {
     key(inout w, in "vectorization");
     write_vectorization_status(inout w, in extras);
     key(inout w, in "zero_allocation");
-    string(inout w, in UNAVAILABLE);
+    string(inout w, in zero_allocation);
     end_object(inout w);
 }
 
@@ -233,7 +237,21 @@ pub fn time_outcome(
     let status = status_name(o.has_threshold, analysis.decision);
     let median = regression_bp_bounds(analysis.median_upper);
     let mut w = json_out(false);
+    // The allocation evidence, as `evidence.zero_allocation` names it.
+    let mut zero_allocation = UNAVAILABLE;
+    let counts = tally(in o, in observed);
+    if o.expect_zero_alloc && alloc_counted(in observed) {
+        zero_allocation = alloc_status_name(in counts);
+    }
     begin_object(inout w);
+    if o.expect_zero_alloc {
+        key(inout w, in "allocation");
+        if alloc_counted(in observed) {
+            write_allocation(inout w, in counts);
+        } else {
+            write_allocation_unavailable(inout w);
+        }
+    }
     key(inout w, in "analysis");
     write_analysis(inout w, in analysis, o.has_threshold, threshold, metric);
     write_asm_member(inout w, in extras);
@@ -270,7 +288,7 @@ pub fn time_outcome(
         decimal_string(inout w, report.elapsed);
     }
     key(inout w, in "evidence");
-    write_evidence(inout w, counted, in extras);
+    write_evidence(inout w, counted, zero_allocation, in extras);
     key(inout w, in "metric");
     string(inout w, in metric_name(metric));
     key(inout w, in "pairs");
@@ -345,15 +363,18 @@ pub fn time_outcome(
     outcome.data.extend(in w.bytes.as_slice());
     outcome.text.extend(in summary.as_slice());
     outcome.text.extend(in text.as_slice());
-    if plan.requested.len() != 0 {
-        events_text(in plan, in observed, in o, in o.events.as_slice(), inout outcome.text);
-    }
+    // The confidence gate's failure is the first; the allocation gate's joins
+    // it, so the gate is set before the allocation line.
     if o.has_threshold {
         match analysis.decision {
             Decision::Pass => (),
             Decision::Regression => set_failure(inout outcome, in GATE_REGRESSION.as_bytes()),
             Decision::Inconclusive => set_failure(inout outcome, in GATE_INCONCLUSIVE.as_bytes()),
         };
+    }
+    attach_allocation(in o, in observed, inout outcome);
+    if plan.requested.len() != 0 {
+        events_text(in plan, in observed, in o, in o.events.as_slice(), inout outcome.text);
     }
     attach_listing(inout outcome, in extras);
     true

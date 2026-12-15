@@ -6,6 +6,16 @@ pub const MAX_RUNS: u64 = 1000000;
 const WORD_BITS: u32 = 64;
 const ABSOLUTE_PATH: u8 = 47;
 
+// The getters of a library built with `vesper build --lib --alloc-stats`
+// (#7866): one no-argument function per word of `vesper_alloc_stats`, which
+// returns the cumulative count as an i64. The names are
+// `alloc_stats_getter_name` of @vesper/codegen-numeric, whose tree this
+// package does not carry.
+const GETTER_ALLOCATIONS: Str = "vesper_alloc_stats_allocations";
+const GETTER_REALLOCATIONS: Str = "vesper_alloc_stats_reallocations";
+const GETTER_FREES: Str = "vesper_alloc_stats_frees";
+const GETTER_BYTES: Str = "vesper_alloc_stats_bytes";
+
 pub copy enum Width {
     Bits8,
     Bits16,
@@ -52,12 +62,30 @@ copy enum Target {
     DoubleCall(DoubleEntry)
 }
 
+// The cumulative allocation counters of a kernel library, read at one
+// moment: the allocations, reallocations and frees its sequence and box
+// runtimes made, and the bytes the first two requested.
+pub copy struct AllocRead {
+    pub allocations: u64,
+    pub reallocations: u64,
+    pub frees: u64,
+    pub bytes: u64
+}
+
 // Keep the pointer private and the image alive throughout each exclusive
 // call. The image has exactly one owner and an explicit close operation.
+// `counted` says that all four allocation getters resolved; a getter that did
+// not resolve means the library has no counters (evidence unavailable, not
+// zero).
 pub linear struct Kernel {
     image: Image,
     target: Target,
-    runs: u64
+    runs: u64,
+    counted: bool,
+    allocations: Option[WordEntry],
+    reallocations: Option[WordEntry],
+    frees: Option[WordEntry],
+    bytes: Option[WordEntry]
 }
 
 fn resolve(
@@ -81,10 +109,28 @@ fn resolve(
     }
 }
 
+// The word entry the library exports under `name`, if it does.
+fn getter(in image: Image, in name: Str) -> Option[WordEntry] eff [Ffi[BenchImage]] {
+    match BenchImage::resolve_word(in image, in name.as_bytes()) {
+        Result::Ok(Option::Some(f)) => Option::Some(f),
+        _ => Option::None,
+    }
+}
+
+fn present(entry: Option[WordEntry]) -> bool {
+    match entry {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+// `counters` asks for the allocation getters too (a library built with
+// `--alloc-stats`); `alloc_ready` says whether they are all there.
 pub fn load_linked(
     in path: Slice[u8],
     in symbol: Slice[u8],
-    kind: ReturnKind
+    kind: ReturnKind,
+    counters: bool
 ) -> Result[Kernel, KernelError] eff [Ffi[BenchImage]] {
     if path.try_get(0) != Option::Some(ABSOLUTE_PATH) {
         return Result::Err(KernelError::ImageUnavailable);
@@ -95,7 +141,34 @@ pub fn load_linked(
         Result::Err(_) => return Result::Err(KernelError::ImageUnavailable),
     };
     match resolve(in image, in symbol, kind) {
-        Option::Some(target) => Result::Ok(Kernel { image, target, runs: 0 }),
+        Option::Some(target) => {
+            let none: Option[WordEntry] = Option::None;
+            let mut allocations = none;
+            let mut reallocations = none;
+            let mut frees = none;
+            let mut bytes = none;
+            if counters {
+                allocations = getter(in image, in GETTER_ALLOCATIONS);
+                reallocations = getter(in image, in GETTER_REALLOCATIONS);
+                frees = getter(in image, in GETTER_FREES);
+                bytes = getter(in image, in GETTER_BYTES);
+            }
+            let counted = counters
+                && present(allocations)
+                && present(reallocations)
+                && present(frees)
+                && present(bytes);
+            Result::Ok(Kernel {
+                image,
+                target,
+                runs: 0,
+                counted,
+                allocations,
+                reallocations,
+                frees,
+                bytes
+            })
+        },
         Option::None => {
             let _ = BenchImage::dlclose(sink image);
             Result::Err(KernelError::UnknownEntry)
@@ -104,7 +177,16 @@ pub fn load_linked(
 }
 
 pub fn unload(sink kernel: Kernel) -> Result[Unit, KernelError] eff [Ffi[BenchImage]] {
-    let Kernel { image, target, runs } = kernel;
+    let Kernel {
+        image,
+        target,
+        runs,
+        counted: _,
+        allocations: _,
+        reallocations: _,
+        frees: _,
+        bytes: _
+    } = kernel;
     if BenchImage::dlclose(sink image) != 0 {
         return Result::Err(KernelError::CloseFailed);
     }
@@ -167,5 +249,27 @@ pub fn invoke(inout kernel: Kernel) -> Result[Scalar, KernelError] eff [Ffi[Benc
         Target::WordCall(f, tag) => canonical(tag, BenchImage::WordEntry(f)),
         Target::SingleCall(f) => Result::Ok(Scalar::Float32(BenchImage::SingleEntry(f))),
         Target::DoubleCall(f) => Result::Ok(Scalar::Float(BenchImage::DoubleEntry(f))),
+    }
+}
+
+// Whether the library exports all four allocation getters.
+pub fn alloc_ready(in kernel: Kernel) -> bool {
+    kernel.counted
+}
+
+fn word_of(entry: Option[WordEntry]) -> u64 eff [Ffi[BenchImage]] {
+    match entry {
+        Option::Some(f) => wrapping_u64(BenchImage::WordEntry(f)),
+        Option::None => 0,
+    }
+}
+
+// The counters now. A kernel without them reads zero: check `alloc_ready`.
+pub fn alloc_read(in kernel: Kernel) -> AllocRead eff [Ffi[BenchImage]] {
+    AllocRead {
+        allocations: word_of(kernel.allocations),
+        reallocations: word_of(kernel.reallocations),
+        frees: word_of(kernel.frees),
+        bytes: word_of(kernel.bytes)
     }
 }
