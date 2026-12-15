@@ -244,7 +244,7 @@ impl LinkDescriptor {
     /// Compare concrete library bytes with the declared content digest. This
     /// establishes content equality only, not provenance, authority or safety.
     pub fn verify_artifact(&self, bytes: &[u8]) -> Result<(), ArtifactMismatch> {
-        let actual = *blake3::hash(bytes).as_bytes();
+        let actual = crate::blake3_digest(bytes);
         if actual == self.artifact_blake3 {
             Ok(())
         } else {

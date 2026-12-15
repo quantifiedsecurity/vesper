@@ -2031,7 +2031,7 @@ pub(super) fn parse(source: &str, limits: Limits) -> Result<LibraryDescriptor, E
         identity: DescriptorId([0; blake3::OUT_LEN]),
     };
     library.canonical = canonicalize(&library, limits.canonical_bytes)?;
-    library.identity = DescriptorId(*blake3::hash(&library.canonical).as_bytes());
+    library.identity = DescriptorId(crate::blake3_digest(&library.canonical));
     Ok(library)
 }
 

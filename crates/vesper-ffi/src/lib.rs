@@ -16,6 +16,24 @@ pub mod isolation;
 mod port;
 pub mod sys;
 
+/// BLAKE3 of `bytes`: the Vesper port where the host builds one, the `blake3`
+/// crate otherwise (wasm32, and the differential's reference).
+pub(crate) fn blake3_digest(bytes: &[u8]) -> [u8; blake3::OUT_LEN] {
+    #[cfg(vesper_port)]
+    {
+        port::blake3(bytes)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        blake3_reference(bytes)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn blake3_reference(bytes: &[u8]) -> [u8; blake3::OUT_LEN] {
+    *blake3::hash(bytes).as_bytes()
+}
+
 use std::{collections::BTreeMap, fmt};
 
 /// Bits in one byte of a wire buffer.
@@ -649,5 +667,75 @@ impl<'l> WireViewMut<'l, '_> {
         }
         self.write_integer(offset, integer, value as u64);
         Ok(())
+    }
+}
+
+#[cfg(all(test, vesper_port))]
+mod blake3_differential {
+    use super::{blake3_digest, blake3_reference};
+
+    /// Every length up to here is hashed: it crosses the 64-byte block and the
+    /// 1024-byte chunk boundaries and the first parent nodes.
+    const EXHAUSTIVE_LEN: usize = 4200;
+    /// Longer inputs: tree shapes around powers of two chunks.
+    const LONG_LENS: [usize; 8] = [8191, 8192, 8193, 16384, 31745, 65536, 65537, 100_000];
+    /// Linear congruential step that fills the inputs.
+    const FILL_MUL: u64 = 6364136223846793005;
+    const FILL_ADD: u64 = 1442695040888963407;
+    const FILL_SHIFT: u32 = 33;
+    /// Calls in one timed ABBA window, epochs, and the input length hashed.
+    const ABBA_WINDOW_CALLS: usize = 200;
+    const ABBA_EPOCHS: usize = 12;
+    const ABBA_LEN: usize = 4096;
+
+    fn input(len: usize) -> Vec<u8> {
+        let mut state = len as u64 ^ FILL_ADD;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(FILL_MUL).wrapping_add(FILL_ADD);
+                (state >> FILL_SHIFT) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn blake3_matches_the_rust_crate() {
+        let mut cases = 0u64;
+        let mut differences = 0u64;
+        for len in (0..=EXHAUSTIVE_LEN).chain(LONG_LENS) {
+            let data = input(len);
+            cases += 1;
+            differences += u64::from(blake3_digest(&data) != blake3_reference(&data));
+        }
+        println!("flip-gate differential differences={differences} cases={cases}");
+        assert_eq!(differences, 0, "the Vesper BLAKE3 differs from the crate");
+    }
+
+    fn window(f: impl Fn()) -> u64 {
+        let start = std::time::Instant::now();
+        for _ in 0..ABBA_WINDOW_CALLS {
+            f();
+        }
+        (start.elapsed().as_nanos() as u64).max(1)
+    }
+
+    #[test]
+    #[ignore = "timing; ABBA benchmark"]
+    fn abba_blake3() {
+        let data = input(ABBA_LEN);
+        let rust = || {
+            std::hint::black_box(blake3_reference(std::hint::black_box(&data)));
+        };
+        let vesper = || {
+            std::hint::black_box(blake3_digest(std::hint::black_box(&data)));
+        };
+        rust();
+        vesper();
+        let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+        for _ in 0..ABBA_EPOCHS {
+            let (r1, v1, v2, r2) = (window(rust), window(vesper), window(vesper), window(rust));
+            pairs.push(format!("{}:{}", r1 + r2, v1 + v2));
+        }
+        println!("flip-gate pairs blake3 {}", pairs.join(" "));
     }
 }

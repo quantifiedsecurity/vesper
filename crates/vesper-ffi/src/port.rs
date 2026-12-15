@@ -85,3 +85,10 @@ pub(crate) fn check_c_layout(
         _ => Err(vec![CLayoutMismatch::Malformed { line: 0 }]),
     }
 }
+
+pub(crate) fn blake3(bytes: &[u8]) -> [u8; blake3::OUT_LEN] {
+    let digest = binding::ffi_blake3(bytes);
+    let mut out = [0u8; blake3::OUT_LEN];
+    out.copy_from_slice(&digest);
+    out
+}

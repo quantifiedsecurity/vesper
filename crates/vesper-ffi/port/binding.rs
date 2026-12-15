@@ -11,6 +11,7 @@ unsafe extern "C" {
     fn vesper_ffi_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_ffi_seq_free(seq: i64) -> i64;
     fn vesper_ffi_live_allocations() -> i64;
+    fn vesper_ffi_ffi_blake3(data: *mut u64) -> i64;
     fn vesper_ffi_ffi_c_ident(s: *mut u64) -> i64;
     fn vesper_ffi_ffi_check_c_layout(output: *mut u64, wire_names: *mut u64, wire_meta: *mut u64, wire_size: i64, wire_align: i64) -> i64;
     fn vesper_ffi_ffi_header_valid(s: *mut u64) -> i64;
@@ -26,6 +27,15 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_ffi_live_allocations() }
+}
+
+/// Calls `ffi_blake3` of the Vesper library `ffi` (`vesper_ffi_ffi_blake3`).
+pub fn ffi_blake3(data: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_ffi_ffi_blake3` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(data, |view_data| unsafe { vesper_ffi_ffi_blake3(view_data) });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
 /// Calls `ffi_c_ident` of the Vesper library `ffi` (`vesper_ffi_ffi_c_ident`).
