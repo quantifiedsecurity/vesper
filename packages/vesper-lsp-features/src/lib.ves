@@ -18,7 +18,9 @@ use @vesper/span::{Limits, Position};
 use @vesper/span::Error as SpanError;
 use self::json::{put, put_bytes, put_u64, put_string, pack};
 use @vesper/check-data::input::{Ctx, Reader as CtxReader, read_ctx};
-use self::doc_links::{DocFacts, WordReader, doc_facts_new, doc_target, read_doc_facts};
+use self::doc_links::{
+    DocFacts, WordReader, doc_facts_new, doc_target, facts_from_source, read_doc_facts
+};
 use self::proof::{proof_models};
 pub use self::proof::{proof_models_bytes};
 use self::ownership::{lens_facts, lens_requests, lens_view};
@@ -338,7 +340,7 @@ fn definition_answer(
         }
         let mut err = ERR_NONE;
         target = doc_target(in index, in facts, at, inout err);
-        if target == 18446744073709551615 {
+        if target == NOT_FOUND_TARGET {
             put_error_answer(inout r#out, err, ix_span_err(in index));
             return;
         }
@@ -397,13 +399,24 @@ pub fn definition_json(
     if !cursor(inout index, line, character, inout at) {
         return false;
     }
-    let target = node_target(in index, at);
+    let mut target = node_target(in index, at);
     if target == 0 {
-        if in_doc_comment(in index, at) {
+        if !in_doc_comment(in index, at) {
+            put(inout r#out, in "null");
+            return true;
+        }
+        // The cursor is in a documentation comment: a local intra-doc
+        // reference names a declaration of the checked document.
+        let facts = facts_from_source(in index);
+        let mut err = ERR_NONE;
+        target = doc_target(in index, in facts, at, inout err);
+        if target == NOT_FOUND_TARGET {
             return false;
         }
-        put(inout r#out, in "null");
-        return true;
+        if target == 0 {
+            put(inout r#out, in "null");
+            return true;
+        }
     }
     let span = wrapping_sub(target, 1);
     let mut location = ChunkSeq::new[u8]();
@@ -418,6 +431,52 @@ pub fn definition_json(
         return false;
     }
     put_bytes(inout r#out, in location.as_slice());
+    true
+}
+
+// The error `textDocument/definition` answers for a cursor of a checked
+// document that the index refuses (a position inside a surrogate pair or a
+// line ending, a resource limit) or whose documentation link the analysis
+// refuses (a budget, an inventory the world refutes), written to `out` as the
+// JSON-RPC error object. False for every cursor that has an answer.
+pub fn definition_error(
+    in uri: Slice[u8],
+    in src: Slice[u8],
+    line: u32,
+    character: u32,
+    inout r#out: ChunkSeq[u8]
+) -> bool {
+    let uri_s = match String::from_utf8(in uri) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if !uri_ok(in uri_s) {
+        return false;
+    }
+    let src_s = match String::from_utf8(in src) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let limits = default_index_limits();
+    let mut index = index_new(sink src_s, in limits);
+    if ix_err(in index) != ERR_NONE {
+        put_error(inout r#out, ix_err(in index), ix_span_err(in index));
+        return true;
+    }
+    let mut at: u64 = 0;
+    if !cursor(inout index, line, character, inout at) {
+        put_error(inout r#out, ix_err(in index), ix_span_err(in index));
+        return true;
+    }
+    if node_target(in index, at) != 0 || !in_doc_comment(in index, at) {
+        return false;
+    }
+    let facts = facts_from_source(in index);
+    let mut err = ERR_NONE;
+    if doc_target(in index, in facts, at, inout err) != NOT_FOUND_TARGET {
+        return false;
+    }
+    put_error(inout r#out, err, ix_span_err(in index));
     true
 }
 
@@ -1000,6 +1059,9 @@ pub fn lsp_lint_preflight(in input: Str) -> ChunkSeq[u64] {
     }
     pack(in r#out.as_slice())
 }
+
+// `doc_target` answers this when the reference analysis failed (the error code is in `err`).
+const NOT_FOUND_TARGET: u64 = 18446744073709551615;
 
 // The answer tags `pack` carries: `R` a JSON-RPC result, `D` deferred to
 // the Rust side.

@@ -10,7 +10,7 @@
 // comment text. Both budgets of the Rust code are kept charge for charge,
 // with the Rust `size_of` of each value the charges count.
 
-use @vesper/ast::{TypeNode, list_len, list_at};
+use @vesper/ast::{TYPE_NAMED, TypeNode, list_len, list_at};
 use @vesper/front::lex::{token_end};
 use self::markdown::{analyze};
 use self::links::{Link, SIZE_LINK_TARGET, ident_byte, ident_start, link_new};
@@ -704,7 +704,7 @@ fn collect(inout inventory: Inv, in index: Ix, in facts: DocFacts) -> bool {
             let impl_node = impl_at(in index.ast, item.node);
             // `Type::name`: a named type's name, else "".
             let ty = type_node(in index, impl_node.ty);
-            if ty.kind == 1 {
+            if ty.kind == TYPE_NAMED {
                 let owner = name_text(in index, ty.a);
                 if owner.len() != 0 {
                     for j in 0..list_len(in index.ast, impl_node.methods) {
@@ -768,6 +768,111 @@ fn collect(inout inventory: Inv, in index: Ix, in facts: DocFacts) -> bool {
         }
     }
     true
+}
+
+// ------------------------------------------------------------ source facts
+
+fn facts_text(inout facts: DocFacts, in name: ChunkSeq[u8]) -> (u64, u64) {
+    let at = facts.pool.len();
+    facts.pool.extend(in name.as_slice());
+    (at, name.len())
+}
+
+// A function of the world under its path (`name`, or `Owner::name`).
+fn facts_function(
+    inout facts: DocFacts,
+    in name: ChunkSeq[u8],
+    in owner: ChunkSeq[u8],
+    has_owner: bool,
+    start: u64,
+    end: u64
+) {
+    let mut path = ChunkSeq::new[u8]();
+    if has_owner {
+        path.extend(in owner.as_slice());
+        path.push(58);
+        path.push(58);
+    }
+    path.extend(in name.as_slice());
+    let (at, len) = facts_text(inout facts, in path);
+    facts.fn_name_at.push(at);
+    facts.fn_name_len.push(len);
+    facts.fn_start.push(start);
+    facts.fn_end.push(end);
+}
+
+// The world facts of a document the checker accepted, read back from its own
+// source items: the world holds every declaration the source has, at the
+// span the source gives it (`vesper_check::World` is built from the same
+// module), and no generated function shares a source function's path. The
+// prelude's own declarations are not in these facts, which only sets the
+// size the lookups charge.
+pub fn facts_from_source(in index: Ix) -> DocFacts {
+    let mut facts = doc_facts_new();
+    let none = ChunkSeq::new[u8]();
+    for item_index in 0..index.ast.m_items.len() {
+        let item = item_at(in index.ast, u32_at(in index.ast.m_items, item_index));
+        if item.kind == ITEM_FUNCTION {
+            let node = fn_at(in index.ast, item.node);
+            let name = name_text(in index, node.name);
+            facts_function(inout facts, in name, in none, false, w(node.start), w(node.end));
+        } else if item.kind == ITEM_ADT {
+            let adt = adt_at(in index.ast, item.node);
+            let name = name_text(in index, adt.name);
+            let (at, len) = facts_text(inout facts, in name);
+            facts.adt_name_at.push(at);
+            facts.adt_name_len.push(len);
+            facts.adt_start.push(w(adt.start));
+            facts.adt_end.push(w(adt.end));
+        } else if item.kind == ITEM_EFFECT {
+            let eff_decl = effect_decl_at(in index.ast, item.node);
+            let name = name_text(in index, eff_decl.name);
+            let (at, len) = facts_text(inout facts, in name);
+            facts.eff_name_at.push(at);
+            facts.eff_name_len.push(len);
+            facts.eff_start.push(w(eff_decl.start));
+            facts.eff_end.push(w(eff_decl.end));
+            facts.eff_op_start.push(facts.op_name_at.len());
+            let ops = list_len(in index.ast, eff_decl.ops);
+            facts.eff_op_count.push(ops);
+            for j in 0..ops {
+                let op = fn_at(in index.ast, list_at(in index.ast, eff_decl.ops, j));
+                let op_name = name_text(in index, op.name);
+                let (op_at, op_len) = facts_text(inout facts, in op_name);
+                facts.op_name_at.push(op_at);
+                facts.op_name_len.push(op_len);
+                facts.op_start.push(w(op.start));
+                facts.op_end.push(w(op.end));
+            }
+        } else if item.kind == ITEM_IMPL {
+            let impl_node = impl_at(in index.ast, item.node);
+            let ty = type_node(in index, impl_node.ty);
+            if ty.kind == TYPE_NAMED {
+                let owner = name_text(in index, ty.a);
+                if owner.len() != 0 {
+                    for j in 0..list_len(in index.ast, impl_node.methods) {
+                        let node = fn_at(in index.ast, list_at(in index.ast, impl_node.methods, j));
+                        let name = name_text(in index, node.name);
+                        facts_function(
+                            inout facts,
+                            in name,
+                            in owner,
+                            true,
+                            w(node.start),
+                            w(node.end)
+                        );
+                    }
+                }
+            }
+        } else if item.kind == ITEM_TRAIT {
+            let trait_node = trait_at(in index.ast, item.node);
+            let name = name_text(in index, trait_node.name);
+            let (at, len) = facts_text(inout facts, in name);
+            facts.trait_name_at.push(at);
+            facts.trait_name_len.push(len);
+        }
+    }
+    facts
 }
 
 // ------------------------------------------------------------ target
