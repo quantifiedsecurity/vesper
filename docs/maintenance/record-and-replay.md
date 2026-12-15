@@ -108,6 +108,15 @@ library (and only that one) instead of checking it, so run it in a scratch workt
 function the recorder cannot record is left as it is and named in a build warning. The recording is repeatable: running it
 again gives the same file. Copy it to `crates/<name>/replay/data/<name>.calls`.
 
+When the Rust tests do not reach a boundary, record more inputs the same way. A test that reads its
+inputs from a file named by an environment variable (`tools/goldens/serde-float-boundaries.txt`, read
+by `crates/vesper-serde/tests/float_boundaries.rs` in `rust-recorder.patch`) makes the calls; `vesper-glue
+trim <in> <out> 100000 60000` keeps all its rows, and `vesper-glue merge <out> <in>...` joins it to
+the library's other trimmed recording (one header, each blob once). The serde float file has halfway
+cases of every shape (an exact tie that rounds to even at scale -4 to 23, a tie with a lone `1` far past
+the 19th digit), the subnormal edges (the shift reaches 63, 64 and 65 bits), the largest and smallest
+values, digit-count and exponent edges, and the bit patterns of doubles Grisu gives up on (Dragon decides).
+
 ## Replaying (the Vesper side)
 
 `crates/vesper-span/replay` is the template (`Loom.toml`, `src/main.ves`, `data/span.calls`,
@@ -172,7 +181,7 @@ Measured:
 | `vesper-span` | 10 | 8 | 1,555 | 8 of 8 pass | 3 of 3 caught |
 | `vesper-bench` | 40 | 38 | 499 (of 56,563) | 38 of 38 pass, 1.4 min | 2 of 2 caught |
 | `vesper-kinetic` | 76 | 46 | 495 (of 5.2 million) | 46 of 46 pass, 2.5 min | 1 of 1 caught |
-| `vesper-serde` | 40 | 35 (4 have no test calling them) | 490 (of 1.8 million), 201 in sessions | 1 test, 31 s, passes | 5 of 5 caught |
+| `vesper-serde` | 40 | 35 (4 have no test calling them) | 1,082 (of 1.8 million), 201 in sessions; 413 `number_decode` and 89 `value_write` rows (and 89 `value_size`) are float boundaries | 1 test, 36 s, passes | 8 of 8 caught |
 | `vesper-silicon` | 106 | 92 | 1,371 (of 1.9 million), 877 in sessions | 1 test, 43 s, passes | 8 of 8 caught |
 
 `vesper-bench` has `i64`, slices of structs and struct-payload enums; `vesper-kinetic` has
@@ -212,6 +221,13 @@ then fail (`fails`). `aspect acceptance test-goldens` applies each, runs the rep
 restores the file. The span mutants are the three divergence edits the Rust tests used
 to catch (`EDITS` in `crates/vesper-span/build.rs`); each fails exactly one replay test.
 A crate's replay is not done until the Rust tests' own divergence edits fail it.
+
+`vesper-serde`'s float rows were checked against 48 edits of `lemire.ves`, `grisu.ves` and
+`dragon.ves` (rounding and tie conditions, subnormal shift, Clinger and digit limits, Grisu's
+acceptance window, Dragon's rounding, the layout boundaries of the text): the rows fail 32 of them. The
+other 16 are an inequality flipped at a value that a 64-bit remainder equals only by chance (`<` for `<=`
+on `plus1rem < delta1`), a branch no input reaches (`lo <= 0` for `lo <= 1` in the halfway test; none of 60,000
+exact ties had `lo` of 1) or an edit with the same output; `mutants.json` holds three of the 32.
 
 ## Command-line tests (Anvil black box)
 

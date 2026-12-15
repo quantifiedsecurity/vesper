@@ -493,10 +493,10 @@ index 00000000..b6797044
 +}
 diff --git a/crates/vesper-port-harness/src/bin/vesper-glue.rs b/crates/vesper-port-harness/src/bin/vesper-glue.rs
 new file mode 100644
-index 00000000..e7469c57
+index 00000000..6cb7024a
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/bin/vesper-glue.rs
-@@ -0,0 +1,1650 @@
+@@ -0,0 +1,1684 @@
 +//! Replay glue generator (used only at the `rust-compiler-final` tag, next to
 +//! the recorder): writes the Vesper package that replays a recorded golden.
 +//!
@@ -559,6 +559,9 @@ index 00000000..e7469c57
 +const ARG_SESSION_BYTES: usize = 7;
 +/// `drop` lists its rows after the output path.
 +const ARG_FIRST_DROPPED_ROW: usize = 4;
++/// `merge <out> <in>...` lists its inputs after the output path.
++const ARG_MERGE_OUTPUT: usize = 2;
++const ARG_FIRST_MERGED_INPUT: usize = 3;
 +/// Program name plus arguments: `trim` takes a cap and up to three options, `generate` three paths.
 +const TRIM_MIN_ARGS: usize = ARG_CAP + 1;
 +const TRIM_MAX_ARGS: usize = ARG_SESSION_BYTES + 1;
@@ -1417,8 +1420,41 @@ index 00000000..e7469c57
 +    eprintln!("vesper-glue: dropped {} rows, kept {}", rows.len() - kept.len(), kept.len());
 +}
 +
++/// Joins several goldens of one library into one: the first header, every blob once, and the rows of
++/// each input in order (an input trimmed on its own keeps its own rows; nothing is cut here).
++fn merge_files(output: &Path, inputs: &[&Path]) {
++    let mut header: Vec<String> = Vec::new();
++    let mut blobs: BTreeMap<String, String> = BTreeMap::new();
++    let mut rows: Vec<String> = Vec::new();
++    for (n, input) in inputs.iter().enumerate() {
++        for line in fs::read_to_string(input).unwrap().lines() {
++            if line.starts_with('#') {
++                if n == 0 {
++                    header.push(line.to_string());
++                }
++            } else if let Some(rest) = line.strip_prefix('@') {
++                blobs.insert(rest.split_once(' ').unwrap().0.to_string(), line.to_string());
++            } else if !line.is_empty() {
++                rows.push(line.to_string());
++            }
++        }
++    }
++    let mut out = String::new();
++    for line in header.iter().chain(blobs.values()).chain(rows.iter()) {
++        out.push_str(line);
++        out.push('\n');
++    }
++    fs::write(output, out).unwrap();
++    eprintln!("vesper-glue: merged {} goldens: {} rows, {} blobs", inputs.len(), rows.len(), blobs.len());
++}
++
 +fn main() {
 +    let args: Vec<String> = std::env::args().collect();
++    if args.len() > ARG_FIRST_MERGED_INPUT && args[ARG_COMMAND] == "merge" {
++        let inputs: Vec<&Path> = args[ARG_FIRST_MERGED_INPUT..].iter().map(Path::new).collect();
++        merge_files(Path::new(&args[ARG_MERGE_OUTPUT]), &inputs);
++        return;
++    }
 +    if args.len() > ARG_FIRST_DROPPED_ROW && args[ARG_COMMAND] == "drop" {
 +        let rows: BTreeSet<usize> =
 +            args[ARG_FIRST_DROPPED_ROW..].iter().map(|a| a.parse().expect("row number")).collect();
@@ -1438,7 +1474,7 @@ index 00000000..e7469c57
 +        return;
 +    }
 +    if args.len() != GENERATE_ARGS {
-+        eprintln!("usage: vesper-glue <crate dir> <golden file> <out dir> | trim <in> <out> <cap>");
++        eprintln!("usage: vesper-glue <crate dir> <golden file> <out dir> | trim <in> <out> <cap> | merge <out> <in>... | drop <in> <out> <row>...");
 +        std::process::exit(2);
 +    }
 +    let (crate_dir, golden_path, out_dir) = (
@@ -2031,9 +2067,7 @@ index 00000000..e7469c57
 +    if need.word {
 +        g.push("decode_word");
 +    }
-+    if need.words || need.string || need.bytes {
-+        g.push("decode_words");
-+    }
++    g.push("words_arg");
 +    if need.bytes || need.string {
 +        g.push("decode_bytes");
 +    }
@@ -2072,7 +2106,7 @@ index 00000000..e7469c57
 +        let k = key(&Ty::Scalar(*sc));
 +        let _ = writeln!(out, "fn next_{k}(in w: Slice[u64], inout at: u64) -> {} {{\n    {}\n}}\n", sc.text(), sc.from_word("next_word(in w, inout at)"));
 +    }
-+    out.push_str("fn arg_words(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u64] {\n    let (a, b) = arg(in text, in ix, c, i);\n    decode_words(in text[a..b])\n}\n\n");
++    out.push_str("fn arg_words(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u64] {\n    words_arg(in text, in ix, c, i)\n}\n\n");
 +    if need.word {
 +        out.push_str("fn arg_word(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {\n    let (a, b) = arg(in text, in ix, c, i);\n    decode_word(in text[a..b])\n}\n\n");
 +    }
@@ -2589,6 +2623,56 @@ index 00000000..e6155884
 +        }
 +    }
 +    out
++}
+diff --git a/crates/vesper-serde/tests/float_boundaries.rs b/crates/vesper-serde/tests/float_boundaries.rs
+new file mode 100644
+index 00000000..84546c93
+--- /dev/null
++++ b/crates/vesper-serde/tests/float_boundaries.rs
+@@ -0,0 +1,44 @@
++//! Boundary inputs for the float paths (decode and encode), recorded as goldens: halfway cases,
++//! subnormals, the largest and smallest values, digit-count and exponent edges. The inputs are the
++//! lines of the file named by `VESPER_FLOAT_BOUNDARIES`: `d <text>` decodes the text, `e <hex bits>`
++//! encodes the value and checks the text with the standard parser.
++use vesper_serde::number::decode_f64;
++use vesper_serde::{EncodeLimits, Value, encode_into, encoded_size};
++
++const FILE_VARIABLE: &str = "VESPER_FLOAT_BOUNDARIES";
++const DECODE_TAG: &str = "d ";
++const ENCODE_TAG: &str = "e ";
++const HEX_RADIX: u32 = 16;
++const OUTPUT_BYTES: usize = 32;
++
++fn lines() -> Vec<String> {
++    let path = std::env::var(FILE_VARIABLE).expect("VESPER_FLOAT_BOUNDARIES names the inputs");
++    std::fs::read_to_string(path).unwrap().lines().map(str::to_string).collect()
++}
++
++#[test]
++fn boundary_texts_decode_like_the_standard_parser() {
++    for line in lines() {
++        let Some(text) = line.strip_prefix(DECODE_TAG) else { continue };
++        if let Some((got, _)) = decode_f64(text) {
++            if let Ok(want) = text.parse::<f64>() {
++                assert_eq!(got.to_bits(), want.to_bits(), "{text}");
++            }
++        }
++    }
++}
++
++#[test]
++fn boundary_values_encode_and_decode_back_exactly() {
++    for line in lines() {
++        let Some(hex) = line.strip_prefix(ENCODE_TAG) else { continue };
++        let bits = u64::from_str_radix(hex, HEX_RADIX).unwrap();
++        let value = Value::F64(f64::from_bits(bits));
++        let size = encoded_size(&value, EncodeLimits::default()).unwrap();
++        let mut output = vec![0u8; size.max(OUTPUT_BYTES)];
++        let written = encode_into(&value, &mut output, EncodeLimits::default()).unwrap();
++        assert_eq!(written, size);
++        let text = core::str::from_utf8(&output[..written]).unwrap();
++        assert_eq!(text.parse::<f64>().unwrap().to_bits(), bits, "{text}");
++    }
 +}
 diff --git a/crates/vesper-silicon/vesper/src/lib.ves b/crates/vesper-silicon/vesper/src/lib.ves
 index 69c15d8e..8532dd6a 100644

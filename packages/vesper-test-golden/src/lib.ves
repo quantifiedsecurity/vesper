@@ -34,6 +34,9 @@ const NIBBLE_MASK: u64 = 15;
 const NOT_A_DIGIT: u64 = 16;
 const ARROW_LEN: u64 = 2;
 const BYTE_HEX_DIGITS: u64 = 2;
+// A blob of words at least this many characters long is decoded once, when the golden is indexed:
+// a table every call passes (a power-of-five table of 1,300 words) is not parsed again per call.
+const SHARED_WORDS_CHARS: u64 = 1024;
 
 // The calls and blobs of a golden, as ranges of its text.
 pub struct Index {
@@ -41,7 +44,9 @@ pub struct Index {
     blob_starts: ChunkSeq[u64],
     blob_ends: ChunkSeq[u64],
     call_starts: ChunkSeq[u64],
-    call_ends: ChunkSeq[u64]
+    call_ends: ChunkSeq[u64],
+    shared_starts: ChunkSeq[u64],
+    shared_words: ChunkSeq[ChunkSeq[u64]]
 }
 
 // One recorded call: its line, without the line feed.
@@ -106,7 +111,9 @@ pub fn index(in text: Slice[u8]) -> Index {
         blob_starts: ChunkSeq::new[u64](),
         blob_ends: ChunkSeq::new[u64](),
         call_starts: ChunkSeq::new[u64](),
-        call_ends: ChunkSeq::new[u64]()
+        call_ends: ChunkSeq::new[u64](),
+        shared_starts: ChunkSeq::new[u64](),
+        shared_words: ChunkSeq::new[ChunkSeq[u64]]()
     };
     let n = text.len();
     let mut at: u64 = 0;
@@ -122,6 +129,13 @@ pub fn index(in text: Slice[u8]) -> Index {
                 ix.blob_ids.push(parse_hex(in text[wrapping_add(at, 1)..id_end]));
                 ix.blob_starts.push(wrapping_add(id_end, 1));
                 ix.blob_ends.push(end);
+                let body = wrapping_add(id_end, 1);
+                if wrapping_sub(end, body) >= SHARED_WORDS_CHARS
+                    && byte_at(in text, body) == WORDS_MARK
+                {
+                    ix.shared_starts.push(body);
+                    ix.shared_words.push(decode_words(in text[body..end]));
+                }
             } else if first != COMMENT_MARK {
                 ix.call_starts.push(at);
                 ix.call_ends.push(end);
@@ -275,6 +289,33 @@ pub fn decode_words(in tok: Slice[u8]) -> ChunkSeq[u64] {
     }
     words.push(parse_hex(in tok[start..n]));
     words
+}
+
+// The words of argument `i`: a long blob is decoded once at indexing and copied here.
+pub fn words_arg(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u64] {
+    let (a, b) = arg(in text, in ix, c, i);
+    for k in 0..ix.shared_starts.len() {
+        let start = match ix.shared_starts.try_get(k) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if start == a {
+            let mut copy = ChunkSeq::new[u64]();
+            match ix.shared_words.try_get(k) {
+                Option::Some(words) => {
+                    for j in 0..words.len() {
+                        copy.push(match words.try_get(j) {
+                            Option::Some(w) => w,
+                            Option::None => 0,
+                        });
+                    }
+                },
+                Option::None => {},
+            }
+            return copy;
+        }
+    }
+    decode_words(in text[a..b])
 }
 
 // The word of an `n` token (a `w` token's first word).
