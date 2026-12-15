@@ -1,20 +1,16 @@
 mod support;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs,
     path::PathBuf,
     process::Output,
     sync::atomic::{AtomicU64, Ordering},
 };
-use vesper_semver::{
-    Declaration, Effects, Fields, Function, Interface, Mode, Parameter, Pass, Primitive,
-    Projection, Type,
-};
 
 struct Fixture(PathBuf);
 impl Fixture {
-    fn new(old: &Interface, new: &Interface) -> Self {
+    fn new(old: &Value, new: &Value) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "vesper-release-cli-{}-{}",
@@ -54,47 +50,59 @@ impl Drop for Fixture {
     }
 }
 
-fn added_type() -> Interface {
-    let mut interface = Interface::default();
-    interface.exports.insert(
-        "@test/lib::type::Added".into(),
-        Declaration::Struct {
-            generics: vec![],
-            mode: Mode::Copy,
-            fields: Fields::Closed,
-        },
-    );
-    interface
+/// The interface schema and semantics versions the exporter writes.
+const SCHEMA_VERSION: u32 = 1;
+const SEMANTICS_VERSION: u32 = 2;
+
+fn interface(exports: Value) -> Value {
+    json!({
+        "schema_version": SCHEMA_VERSION,
+        "semantics_version": SEMANTICS_VERSION,
+        "exports": exports,
+        "external_types": {},
+    })
 }
 
-fn callback(pass: Pass) -> Interface {
-    let integer = Type::Primitive {
-        name: Primitive::I64,
-    };
-    let mut interface = Interface::default();
-    interface.exports.insert(
-        "@test/lib::fn::touch".into(),
-        Declaration::Function {
-            signature: Function {
-                generics: vec![],
-                mode: Mode::Copy,
-                parameters: vec![Parameter {
-                    pass,
-                    ty: integer.clone(),
-                    projection: Projection::All,
+fn empty_interface() -> Value {
+    interface(json!({}))
+}
+
+fn added_type() -> Value {
+    interface(json!({
+        "@test/lib::type::Added": {
+            "declaration": "struct",
+            "generics": [],
+            "mode": "copy",
+            "fields": { "visibility": "closed" },
+        },
+    }))
+}
+
+/// One function `touch(i64) -> i64` whose parameter is passed as `pass`.
+fn callback(pass: &str) -> Value {
+    let integer = json!({ "kind": "primitive", "name": "i64" });
+    interface(json!({
+        "@test/lib::fn::touch": {
+            "declaration": "function",
+            "signature": {
+                "generics": [],
+                "mode": "copy",
+                "parameters": [{
+                    "pass": pass,
+                    "ty": integer,
+                    "projection": { "selection": "all" },
                 }],
-                result: integer,
-                result_mode: Mode::Copy,
-                effects: Effects::default(),
+                "result": integer,
+                "result_mode": "copy",
+                "effects": { "capabilities": [], "row_variables": [] },
             },
         },
-    );
-    interface
+    }))
 }
 
 #[test]
 fn checks_numeric_bump_size_and_preserves_default_comparison_behavior() {
-    let empty = Interface::default();
+    let empty = empty_interface();
     let patch = Fixture::new(&empty, &empty);
     let report = patch.release("1.0.0", "1.0.1", true);
     assert_eq!(report["required_bump"], "patch");
@@ -124,7 +132,7 @@ fn checks_numeric_bump_size_and_preserves_default_comparison_behavior() {
 
 #[test]
 fn major_release_retains_required_migration_adapters() {
-    let fixture = Fixture::new(&callback(Pass::Inout), &callback(Pass::In));
+    let fixture = Fixture::new(&callback("inout"), &callback("in"));
     let report = fixture.release("1.0.0", "2.0.0", true);
     assert_eq!(report["comparison"]["classification"], "major");
     assert_eq!(
@@ -140,14 +148,10 @@ fn major_release_retains_required_migration_adapters() {
 
 #[test]
 fn unknown_interfaces_never_pass_even_with_a_major_bump() {
-    let mut interface = Interface::default();
-    interface.exports.insert(
-        "unknown".into(),
-        Declaration::Unsupported {
-            description: "unmodeled contract".into(),
-        },
-    );
-    let fixture = Fixture::new(&interface, &interface);
+    let unmodeled = interface(json!({
+        "unknown": { "declaration": "unsupported", "description": "unmodeled contract" },
+    }));
+    let fixture = Fixture::new(&unmodeled, &unmodeled);
     let report = fixture.release("1.0.0", "2.0.0", false);
     assert_eq!(report["comparison"]["classification"], "unknown");
     assert!(
@@ -161,7 +165,7 @@ fn unknown_interfaces_never_pass_even_with_a_major_bump() {
 
 #[test]
 fn release_order_ignores_build_metadata_and_prereleases_fail_closed() {
-    let empty = Interface::default();
+    let empty = empty_interface();
     let fixture = Fixture::new(&empty, &empty);
     for (old, new) in [
         ("1.0.0", "1.0.0"),
@@ -195,7 +199,7 @@ fn release_order_ignores_build_metadata_and_prereleases_fail_closed() {
 
 #[test]
 fn version_flags_are_paired_unique_and_well_formed() {
-    let empty = Interface::default();
+    let empty = empty_interface();
     let fixture = Fixture::new(&empty, &empty);
     for flags in [
         vec!["--old-version", "1.0.0"],
