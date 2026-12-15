@@ -1,0 +1,331 @@
+// A private reader thread serves MINOR faults from a sealed memfd
+// or MISSING faults from a borrowed immutable page table.
+// pthread_create publishes the input words. Only the worker writes
+// results and only the joining thread reads or frees them.
+use super::workers::{word, put, notify_stop};
+use super::events::{
+    FaultSession, NextFault, FaultError, READABLE, POLL_PAIR, PAGE_FAULT, EVENT_MASK, MINOR_FLAG,
+    MESSAGE_BYTES, EAGAIN
+};
+use super::record::WORD_BYTES;
+use super::userfaultfd::EINVAL;
+use super::snapshot::{RW, PAGE, PRIVATE_ANON};
+use super::trace::{MAP_FAILED, EINTR};
+use super::uffd::{
+    PageResolution, valid_session, CONTINUE, ZERO_PAGE, COPY, UNREGISTER, WAKE, EIO, EEXIST
+};
+
+pub copy struct FaultReader {
+    pub thread: u64,
+    pub context: u64,
+    pub stop: i32
+}
+
+pub copy enum ReaderResult {
+    Recorded(u64, u64, u64, u64),
+    FaultRejected(NextFault),
+    ResolutionRejected(PageResolution),
+    InvalidReader,
+    MapFailed(u32),
+    JoinFailed(i32)
+}
+
+// The first page contains both the job and the start of the fault
+// order. Allocate additional pages only when needed. Concurrent faults
+// can report one index multiple times, so a bitmap would lose events.
+enum Slot: _ {
+    Next = 0,
+    Fd = 8,
+    Stop = 16,
+    Base = 24,
+    Capacity = 32,
+    Granule = 40,
+    Budget = 48,
+    Races = 56,
+    Detail = 64,
+    Table = 72,
+    Copied = 80,
+    Zeroed = 88,
+    First = 96
+}
+
+enum Exit: _ {
+    Complete = 1,
+    Poll = 2,
+    Read = 3,
+    Short = 4,
+    Event = 5,
+    Budget = 6,
+    Outside = 7,
+    Resolve = 8,
+    Wake = 9,
+    Mapping = 10
+}
+
+fn fail(context: u64, reason: u64, detail: u64) -> u64 eff [Ffi[KvmHost]] {
+    put(context +% Slot::Detail, detail);
+    reason
+}
+
+fn decode(exit: u64, detail: u64) -> ReaderResult {
+    let err = wrapping_u32(detail);
+    if exit == Exit::Resolve {
+        return ReaderResult::ResolutionRejected(PageResolution::ResolveFailed(err));
+    }
+    if exit == Exit::Wake {
+        return ReaderResult::ResolutionRejected(PageResolution::WakeFailed(err));
+    }
+    let event = if exit == Exit::Poll {
+        NextFault::PollFailed(err)
+    } else if exit == Exit::Read {
+        NextFault::ReadFailed(err)
+    } else if exit == Exit::Short {
+        NextFault::TruncatedEvent
+    } else if exit == Exit::Event {
+        NextFault::WrongEvent(wrapping_u8(detail))
+    } else if exit == Exit::Budget {
+        NextFault::TargetError(FaultError::BudgetExhausted, detail)
+    } else if exit == Exit::Outside {
+        NextFault::TargetError(FaultError::OutsideRegion, detail)
+    } else {
+        return ReaderResult::InvalidReader;
+    };
+    ReaderResult::FaultRejected(event)
+}
+
+fn map_page(fd: i32, start: u64, length: u64, minor: bool, src: u64) -> u32 eff [Ffi[KvmHost]] {
+    if src != 0 {
+        let mut copy = UffdCopy { dst: start, src, length, mode: 0, copied: 0 };
+        let (rc, err) = KvmHost::resolve_copy(fd, COPY, inout copy);
+        if rc != 0 {
+            return err;
+        }
+        return if copy.copied == wrapping_i64(length) {
+            0
+        } else {
+            EIO
+        };
+    }
+    let request = if minor { CONTINUE } else { ZERO_PAGE };
+    let mut range = UffdRange { start, length, mode: 0, mapped: 0 };
+    let (rc, err) = KvmHost::resolve_range(fd, request, inout range);
+    if rc != 0 {
+        return err;
+    }
+    if range.mapped == wrapping_i64(length) {
+        0
+    } else {
+        EIO
+    }
+}
+
+// The retained callback accepts only scalar operations and wire
+// records. Decode its exit tag into the synchronous API's types on join.
+fn serve(context: u64, fd: i32, base: u64, length: u64) -> u64 eff [Ffi[KvmHost]] {
+    let stop = wrapping_i32(wrapping_i64(word(context +% Slot::Stop)));
+    let budget = word(context +% Slot::Budget);
+    let granule = word(context +% Slot::Granule);
+    let table = word(context +% Slot::Table);
+    let minor = table == 0;
+    let mut current = context;
+    let mut offset = Slot::First;
+    let mut served: u64 = 0;
+    let mut raced: u64 = 0;
+    let mut copied: u64 = 0;
+    let mut zeroed: u64 = 0;
+    let mut draining = false;
+    let mut stopping = false;
+    loop {
+        if !draining {
+            let mut items = FaultPoll {
+                fd,
+                events: READABLE,
+                revents: 0,
+                stop,
+                stop_events: READABLE,
+                stop_revents: 0
+            };
+            let (ready, err) = KvmHost::ppoll(inout items, POLL_PAIR, 0, 0);
+            if ready < 0 {
+                if err == EINTR {
+                    continue;
+                }
+                return fail(context, Exit::Poll, widen_u64(err));
+            }
+            stopping = items.stop_revents != 0;
+            if items.revents == 0 {
+                if stopping {
+                    break;
+                }
+                continue;
+            }
+            draining = true;
+        }
+        let mut message = UffdMessage { event: 0, flags: 0, address: 0, thread: 0 };
+        let (n, err) = KvmHost::next_fault(fd, inout message, MESSAGE_BYTES);
+        if n < 0 {
+            if err != EINTR && err != EAGAIN {
+                return fail(context, Exit::Read, widen_u64(err));
+            }
+            if stopping {
+                break;
+            }
+            draining = false;
+            continue;
+        }
+        if n != wrapping_i64(MESSAGE_BYTES) {
+            return Exit::Short;
+        }
+        let kind = message.event & EVENT_MASK;
+        if kind != PAGE_FAULT || ((message.flags & MINOR_FLAG) != 0) != minor {
+            return fail(context, Exit::Event, kind);
+        }
+        if served >= budget {
+            return fail(context, Exit::Budget, message.address);
+        }
+        let delta = message.address -% base;
+        if delta >= length {
+            return fail(context, Exit::Outside, message.address);
+        }
+        let start = message.address & ~(granule -% 1);
+        let index = delta / PAGE;
+        let src = if minor {
+            0
+        } else {
+            word(table +% index *% WORD_BYTES)
+        };
+        let resolve_err = map_page(fd, start, granule, minor, src);
+        if resolve_err == EEXIST {
+            let mut range = UffdRange { start, length: granule, mode: 0, mapped: 0 };
+            let (wake, wake_err) = KvmHost::resolve_range(fd, WAKE, inout range);
+            if wake != 0 {
+                return fail(context, Exit::Wake, widen_u64(wake_err));
+            }
+            raced = raced +% 1;
+        } else if resolve_err != 0 {
+            return fail(context, Exit::Resolve, widen_u64(resolve_err));
+        } else if src != 0 {
+            copied = copied +% 1;
+        } else if !minor {
+            zeroed = zeroed +% 1;
+        }
+        if offset == PAGE {
+            let (extra, map_err) = KvmHost::map_checked(0, PAGE, RW, PRIVATE_ANON, -1, 0);
+            if extra == MAP_FAILED {
+                return fail(context, Exit::Mapping, widen_u64(map_err));
+            }
+            put(current +% Slot::Next, extra);
+            current = extra;
+            offset = WORD_BYTES;
+        }
+        put(current +% offset, index);
+        offset = offset +% WORD_BYTES;
+        served = served +% 1;
+    }
+    put(context +% Slot::Races, raced);
+    put(context +% Slot::Copied, copied);
+    put(context +% Slot::Zeroed, zeroed);
+    put(context +% Slot::Detail, served);
+    Exit::Complete
+}
+
+fn reader(context: u64) -> u64 eff [Ffi[KvmHost]] {
+    let fd = wrapping_i32(wrapping_i64(word(context +% Slot::Fd)));
+    let base = word(context +% Slot::Base);
+    let length = word(context +% Slot::Capacity);
+    let result = serve(context, fd, base, length);
+    if result != Exit::Complete {
+        // Release blocked touchers before the caller can join.
+        let mut range = UffdRange { start: base, length, mode: 0, mapped: 0 };
+        let _ = KvmHost::resolve_range(fd, UNREGISTER, inout range);
+        let _ = KvmHost::resolve_range(fd, WAKE, inout range);
+    }
+    result
+}
+
+// A MISSING table holds one u64 per page. Each word is either zero for
+// ZEROPAGE or a readable page address for COPY. The caller must keep the
+// table and all referenced pages immutable and live through join_reader.
+pub fn start_reader(
+    session: FaultSession,
+    table: u64,
+    count: u64
+) -> Result[FaultReader, u32] eff [Ffi[KvmHost]] {
+    if !valid_session(session, 0) {
+        return Result::Err(EINVAL);
+    }
+    if session.minor {
+        if table != 0 || count != 0 {
+            return Result::Err(EINVAL);
+        }
+    } else if session.granule != PAGE
+        || count != session.capacity / PAGE
+        || table == 0
+        || table % WORD_BYTES != 0
+        || table +% count *% WORD_BYTES < table
+    {
+        return Result::Err(EINVAL);
+    }
+    let (context, err) = KvmHost::map_checked(0, PAGE, RW, PRIVATE_ANON, -1, 0);
+    if context == MAP_FAILED {
+        return Result::Err(err);
+    }
+    put(context +% Slot::Fd, wrapping_u64(widen_i64(session.fd)));
+    put(context +% Slot::Stop, wrapping_u64(widen_i64(session.stop)));
+    put(context +% Slot::Base, session.base);
+    put(context +% Slot::Capacity, session.capacity);
+    put(context +% Slot::Granule, session.granule);
+    put(context +% Slot::Budget, session.budget);
+    put(context +% Slot::Table, table);
+    let mut thread: u64 = 0;
+    let rc = KvmHost::pthread_create(inout thread, 0, reader, context);
+    if rc != 0 {
+        let _ = KvmHost::munmap(context, PAGE);
+        return Result::Err(wrapping_u32(widen_i64(rc)));
+    }
+    Result::Ok(FaultReader { thread, context, stop: session.stop })
+}
+
+// The caller joins exactly once before releasing the borrowed
+// descriptors. It then calls collect_reader, including on an error.
+pub fn join_reader(worker: FaultReader) -> ReaderResult eff [Ffi[KvmHost]] {
+    let _ = notify_stop(worker.stop);
+    let mut exit: u64 = 0;
+    let rc = KvmHost::pthread_join(worker.thread, inout exit);
+    if rc != 0 {
+        return ReaderResult::JoinFailed(rc);
+    }
+    let detail = word(worker.context +% Slot::Detail);
+    if exit == Exit::Complete {
+        ReaderResult::Recorded(
+            detail,
+            word(worker.context +% Slot::Races),
+            word(worker.context +% Slot::Copied),
+            word(worker.context +% Slot::Zeroed)
+        )
+    } else if exit == Exit::Mapping {
+        ReaderResult::MapFailed(wrapping_u32(detail))
+    } else {
+        decode(exit, detail)
+    }
+}
+
+// An empty destination discards records during unwind or after failure.
+pub fn collect_reader(worker: FaultReader, inout order: Slice[u64]) -> bool eff [Ffi[KvmHost]] {
+    let mut current = worker.context;
+    let valid = order.try_get(0) == Option::None || order.len() == word(current +% Slot::Detail);
+    let mut offset = Slot::First;
+    let mut index: u64 = 0;
+    while current != 0 {
+        let next = word(current +% Slot::Next);
+        while valid && offset < PAGE && index < order.len() {
+            order.try_set(index, word(current +% offset));
+            index = index +% 1;
+            offset = offset +% WORD_BYTES;
+        }
+        let _ = KvmHost::munmap(current, PAGE);
+        current = next;
+        offset = WORD_BYTES;
+    }
+    valid && index == order.len()
+}

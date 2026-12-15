@@ -16,6 +16,9 @@
 //! key, generation id, epoch and fresh [`CloneEntropy`].
 #![forbid(unsafe_code)]
 
+#[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+use crate::Error;
+use crate::PAGE_BYTES;
 use crate::entropy::CloneEntropy;
 use crate::fork::{
     ForkAuthority, ForkError, ReseededVaultEpoch, RootKey, SnapshotImage, SnapshotResumeTicket,
@@ -23,7 +26,6 @@ use crate::fork::{
 };
 use crate::host::{MinorRegion, SealedMemfd, Toucher, UffdError, UffdStats};
 use crate::hotset::HotSet;
-use crate::{Error, PAGE_BYTES};
 use std::sync::Arc;
 
 /// Faults the clone may take while the generation-id wire block is written
@@ -66,20 +68,25 @@ impl SealedSnapshot {
         Self::seal_with(image, true)
     }
     fn seal_with(image: &SnapshotImage, prefer_huge: bool) -> Result<Self, MappedForkError> {
-        let fill = |i: usize, page: &mut [u8; crate::PAGE_BYTES]| match image
-            .page_bytes(i)
-            .ok_or(Error::UnknownFault)?
-        {
-            Some(bytes) => {
-                page.copy_from_slice(bytes);
-                Ok(true)
+        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        let memfd = SealedMemfd::from_resident(&image.frozen_pages(), prefer_huge)?;
+        #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+        let memfd = {
+            let fill = |i: usize, page: &mut [u8; crate::PAGE_BYTES]| match image
+                .page_bytes(i)
+                .ok_or(Error::UnknownFault)?
+            {
+                Some(bytes) => {
+                    page.copy_from_slice(bytes);
+                    Ok(true)
+                }
+                None => Ok(false),
+            };
+            if prefer_huge {
+                SealedMemfd::build_preferring_huge(image.page_count(), fill)?
+            } else {
+                SealedMemfd::build(image.page_count(), fill)?
             }
-            None => Ok(false),
-        };
-        let memfd = if prefer_huge {
-            SealedMemfd::build_preferring_huge(image.page_count(), fill)?
-        } else {
-            SealedMemfd::build(image.page_count(), fill)?
         };
         Ok(Self {
             image: image.clone(),

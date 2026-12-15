@@ -79,6 +79,7 @@ LOOM_CRATES = {
             name = "kvm-abi_package",
             directory = "vesper/kvm-abi",
             deps = ["//crates/vesper-aether:host_package"],
+            vsys = ["atomic-linux.vsys"],
         ),
         struct(
             name = "mmio_package",

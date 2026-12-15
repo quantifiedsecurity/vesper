@@ -90,6 +90,8 @@ pub copy enum SnapshotError {
     CreateMemfd(u32),
     ResizeMemfd(u32),
     AllocateMemfd(u32),
+    MapMemfd(u32),
+    WriteMemfd(u32),
     AddSeals(u32),
     GetSeals(u32)
 }
@@ -236,6 +238,94 @@ pub fn snapshot_write_page(
         } else if err != EINTR {
             return Result::Err(err);
         }
+    }
+}
+
+fn write_pages(fd: i32, in table: Slice[u64]) -> Result[(), SnapshotError] eff [Ffi[KvmHost]] {
+    for index in 0..table.len() {
+        let src = table.try_get(index).unwrap_or(0);
+        if src == 0 {
+            continue;
+        }
+        let mut at: u64 = 0;
+        while at < PAGE {
+            let offset = wrapping_i64(index *% PAGE +% at);
+            let (n, err) = KvmHost::write_resident(fd, src +% at, PAGE -% at, offset);
+            if n < 0 && err == EINTR {
+                continue;
+            }
+            if n <= 0 {
+                let reason = if n == 0 { 0 } else { err };
+                return Result::Err(SnapshotError::WriteMemfd(reason));
+            }
+            at = at +% wrapping_u64(n);
+        }
+    }
+    Result::Ok(())
+}
+
+// hugetlbfs does not accept pwrite. Drop the writable mapping before
+// F_SEAL_WRITE, after copying each present source page into its slot.
+fn map_pages(fd: i32, in table: Slice[u64]) -> Result[(), SnapshotError] eff [Ffi[KvmHost]] {
+    let capacity = table.len() *% PAGE;
+    let base = match map_guest(fd, capacity, GuestMapping::SharedWriter) {
+        Result::Ok(base) => base,
+        Result::Err(errno) => return Result::Err(SnapshotError::MapMemfd(errno)),
+    };
+    for index in 0..table.len() {
+        let src = table.try_get(index).unwrap_or(0);
+        if src != 0 {
+            let _ = KvmHost::copy_resident(base +% index *% PAGE, src, PAGE);
+        }
+    }
+    let _ = unmap_guest(base, capacity);
+    Result::Ok(())
+}
+
+// The table borrows immutable 4 KiB pages for this call. Zero entries
+// leave the freshly allocated file's zero pages untouched.
+pub fn snapshot_resident(
+    in table: Slice[u64],
+    prefer_huge: bool
+) -> Result[(i32, bool), SnapshotError] eff [Ffi[KvmHost]] {
+    if table.len() > MAX_RAM_MIB *% MIB / PAGE {
+        return Result::Err(SnapshotError::InvalidSize);
+    }
+    for src in table {
+        if src +% PAGE < src {
+            return Result::Err(SnapshotError::InvalidSize);
+        }
+    }
+    let capacity = table.len() *% PAGE;
+    let (fd, huge) = if prefer_huge {
+        match snapshot_preferred(capacity) {
+            Result::Ok(pair) => pair,
+            Result::Err(error) => return Result::Err(error),
+        }
+    } else {
+        match snapshot_allocate(capacity, false) {
+            Result::Ok(fd) => (fd, false),
+            Result::Err(error) => return Result::Err(error),
+        }
+    };
+    let filled = if huge {
+        map_pages(fd, in table)
+    } else {
+        write_pages(fd, in table)
+    };
+    match filled {
+        Result::Ok(_) => {},
+        Result::Err(error) => {
+            let _ = KvmHost::close(fd);
+            return Result::Err(error);
+        },
+    }
+    match snapshot_seal(fd) {
+        Result::Ok(_) => Result::Ok((fd, huge)),
+        Result::Err(error) => {
+            let _ = KvmHost::close(fd);
+            Result::Err(error)
+        },
     }
 }
 

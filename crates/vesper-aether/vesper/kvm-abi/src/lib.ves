@@ -4,15 +4,18 @@
 use @vesper/aether-kvm::{
     DeviceOptions, NetworkOptions, SocketOptions, default_devices, disk_id, valid_disk,
     run_configured_image, replay_block_image, BootOptions, GuestRun, MAX_TRANSFER, copy_image,
-    Restore, CopyRun, BatchProgress, stage_copy_page, snapshot_preferred, snapshot_try_write,
-    frame_number, snapshot_copy_page, unmap_guest, FaultSession, FaultPhase, NextFault, next_fault,
-    PageResolution, resolve_page, cancel_faults, RegionError, register_memory, prefetch_minor,
-    prefetch_range, FaultError, fault_target, new_stop, notify_stop, snapshot_read_page,
-    snapshot_write_page, GuestMapping, map_guest, SnapshotError, snapshot_allocate, snapshot_seal,
-    snapshot_seals, FaultEvent, wait_faults, read_fault, UffdAction, uffd_register, uffd_range,
-    UffdProbe, UffdError, UffdRoute, probe_userfaultfd, free_huge_pages, ready_uffd, KvmError,
-    KvmHostLimits, PlannedRegion, capabilities, probe_kvm, replay_probe, run_pvh_guest,
-    replay_pvh_guest, run_port_write_guest, replay_port_write_guest
+    Restore, FaultReader, ReaderResult, start_reader, join_reader, collect_reader, PAGE,
+    MissingState, MissingStep, missing_begin, serve_missing, MinorBatch, serve_minor,
+    prefetch_resident, snapshot_resident, CopyRun, BatchProgress, stage_copy_page,
+    snapshot_preferred, snapshot_try_write, frame_number, snapshot_copy_page, unmap_guest,
+    FaultSession, FaultPhase, NextFault, next_fault, PageResolution, resolve_page, cancel_faults,
+    RegionError, register_memory, prefetch_minor, prefetch_range, FaultError, fault_target,
+    new_stop, notify_stop, snapshot_read_page, snapshot_write_page, GuestMapping, map_guest,
+    SnapshotError, snapshot_allocate, snapshot_seal, snapshot_seals, FaultEvent, wait_faults,
+    read_fault, UffdAction, uffd_register, uffd_range, UffdProbe, UffdError, UffdRoute,
+    probe_userfaultfd, free_huge_pages, ready_uffd, KvmError, KvmHostLimits, PlannedRegion,
+    capabilities, probe_kvm, replay_probe, run_pvh_guest, replay_pvh_guest, run_port_write_guest,
+    replay_port_write_guest
 };
 
 const PORT_SLOTS: u64 = 2;
@@ -220,6 +223,84 @@ fn copy_report(
     })
 }
 
+// The touching thread shares a live mapping with the fault service.
+// Pass its address, never a byte slice that implies exclusive access.
+// GCC libatomic memory order values match __ATOMIC_ACQUIRE / RELEASE.
+const ACQUIRE: i32 = 2;
+const RELEASE: i32 = 3;
+
+pub copy struct TouchRegion {
+    pub base: u64,
+    pub capacity: u64
+}
+
+fn touch_bounds(region: TouchRegion, offset: u64, len: u64) -> bool {
+    region.base != 0
+        && region.base +% region.capacity >= region.base
+        && offset <= region.capacity
+        && len <= region.capacity -% offset
+}
+
+pub fn host_touch_read(
+    region: TouchRegion,
+    offset: u64,
+    inout destination: Slice[u8]
+) -> bool eff [Ffi[Atomic]] {
+    if !touch_bounds(region, offset, destination.len()) {
+        return false;
+    }
+    let addr = region.base +% offset;
+    for i in 0..destination.len() {
+        destination.try_set(i, Atomic::load(addr +% i, ACQUIRE));
+    }
+    true
+}
+
+pub fn host_touch_page(
+    region: TouchRegion,
+    index: u64,
+    inout destination: Slice[u8]
+) -> bool eff [Ffi[Atomic]] {
+    destination.len() == PAGE
+        && index < region.capacity / PAGE
+        && host_touch_read(region, index *% PAGE, inout destination)
+}
+
+pub fn host_touch_write(
+    region: TouchRegion,
+    offset: u64,
+    in bytes: Slice[u8]
+) -> bool eff [Ffi[Atomic]] {
+    if !touch_bounds(region, offset, bytes.len()) {
+        return false;
+    }
+    let mut addr = region.base +% offset;
+    for value in bytes {
+        Atomic::store(addr, value, RELEASE);
+        addr = addr +% 1;
+    }
+    true
+}
+
+pub fn host_reader_start(
+    session: FaultSession,
+    table: u64,
+    count: u64
+) -> Result[FaultReader, u32] eff [Ffi[KvmHost]] {
+    start_reader(session, table, count)
+}
+
+pub fn host_reader_join(worker: FaultReader) -> ReaderResult eff [Ffi[KvmHost]] {
+    join_reader(worker)
+}
+
+pub fn host_reader_collect(
+    worker: FaultReader,
+    inout order: Slice[u64]
+) -> bool eff [Ffi[KvmHost]] {
+    collect_reader(worker, inout order)
+}
+
 pub fn host_uffd_probe() -> UffdProbe eff [Ffi[KvmHost], Ffi[StdFs]] {
     probe_userfaultfd()
 }
@@ -266,6 +347,13 @@ pub fn host_uffd_read(fd: i32, minor: bool) -> FaultEvent eff [Ffi[KvmHost]] {
 }
 
 // The successful allocation transfers a fresh descriptor to the caller.
+pub fn host_snapshot_resident(
+    in table: Slice[u64],
+    prefer_huge: bool
+) -> Result[(i32, bool), SnapshotError] eff [Ffi[KvmHost]] {
+    snapshot_resident(in table, prefer_huge)
+}
+
 pub fn host_snapshot_allocate(
     capacity: u64,
     huge: bool
@@ -344,6 +432,16 @@ pub fn host_prefetch_range(
     prefetch_range(fd, start, length, granule, action)
 }
 
+pub fn host_prefetch_resident(
+    fd: i32,
+    base: u64,
+    capacity: u64,
+    in table: Slice[u64],
+    in pages: Slice[u64]
+) -> Result[(u64, u64), u32] eff [Ffi[KvmHost]] {
+    prefetch_resident(fd, base, capacity, in table, in pages)
+}
+
 pub fn host_prefetch_minor(
     fd: i32,
     base: u64,
@@ -391,6 +489,27 @@ pub fn host_resolve_page(
 
 pub fn host_cancel_faults(fd: i32, base: u64, capacity: u64) -> bool eff [Ffi[KvmHost]] {
     cancel_faults(fd, base, capacity)
+}
+
+pub fn host_missing_begin() -> MissingState {
+    missing_begin()
+}
+
+pub fn host_serve_missing(
+    session: FaultSession,
+    inout state: MissingState,
+    fill: Option[UffdAction]
+) -> MissingStep eff [Ffi[KvmHost]] {
+    serve_missing(session, inout state, fill)
+}
+
+pub fn host_serve_minor(
+    session: FaultSession,
+    phase: FaultPhase,
+    served: u64,
+    inout order: Slice[u64]
+) -> MinorBatch eff [Ffi[KvmHost]] {
+    serve_minor(session, phase, served, inout order)
 }
 
 pub fn host_next_fault(

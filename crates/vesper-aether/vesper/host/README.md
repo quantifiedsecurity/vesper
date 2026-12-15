@@ -272,6 +272,21 @@ shared mappings, call `snapshot_seal(fd)` to apply and verify the four
 seals, or `snapshot_seals(fd)` to query them. Errors identify the
 operation and errno. The `vesper-port,uffd` adapter uses these calls
 for `SealedMemfd`, with Rust retaining the page source.
+
+For an immutable resident source, `SealedMemfd::from_source` calls
+`snapshot_resident` with one borrowed address per page. The Vesper
+host allocates the ordinary memfd, writes nonzero entries directly
+from their source pages, then applies and verifies the seals. A zero
+address leaves the corresponding preallocated page zeroed. The host
+closes the new descriptor on any write or seal error.
+
+`SealedSnapshot::seal` and `seal_preferring_huge` pass frozen
+`SnapshotImage` pages to the same function. A preferred huge-page
+allocation uses a writable shared mapping for population and drops
+it before sealing. If the allocation falls back to ordinary pages,
+the host uses the regular page writer. The frozen view is private
+to sealing. Mapped clones still require reseeding before serving.
+
 `snapshot_preferred` chooses huge pages only for an aligned capacity.
 A huge-page creation or allocation refusal retries on ordinary shmem
 before the first page-source callback. Truncation, population and sealing
@@ -346,6 +361,17 @@ Selecting `vesper-port,uffd` also routes `host::probe_userfaultfd`,
 Vesper. This path works without the `kvm` feature. Rust adopts the
 registered mapping and userfaultfd on success. On drop, it calls
 `unmap_guest` before closing the descriptor.
+
+On this path `Toucher` passes the live mapping's address and byte length
+to Vesper. The [ABI](../kvm-abi/src/lib.ves) checks the entire range before
+any access, including page-index multiplication and address overflow. It
+uses byte-wide acquire loads and release stores from
+[libatomic](../kvm-abi/atomic-linux.vsys). A page read is a sequence of
+atomic byte accesses. Concurrent writers can change later bytes during
+the read. No Rust byte slice aliases the mapped memory. The Linux x86-64
+host object links with `-latomic`, also when only `vesper-port,kvm` is
+enabled. The standalone runner uses the original Linux host package.
+
 The Vesper host checks that each range supports the required operations
 and issues COPY, ZEROPAGE, CONTINUE, WAKE and UNREGISTER. It checks
 the mapped byte count for each fault and prefetch run. COPY borrows the
@@ -373,6 +399,12 @@ set before issuing any operation. It widens each requested page to the
 containing granule and coalesces adjacent or overlapping ranges. The
 Rust adapter supplies one batch of indices for the whole mapping.
 
+`prefetch_resident` borrows the same source table as the MISSING
+reader. It validates all hot indices, groups adjacent pages into
+runs of at most 512 pages and stages COPY requests in a reusable
+2 MiB mapping. Each zero page clears its slot before each request.
+The host releases the temporary mapping on both success and failure.
+
 `wait_faults` uses ppoll for both the guest helper and the Rust-owned
 server thread. It waits for the helper’s pipe to close or the server’s
 eventfd to become readable. Both paths handle pending faults before
@@ -389,7 +421,55 @@ on the next call. A simultaneous stop moves the session to `Stopping`
 until the last queued fault is delivered. An empty queue at shutdown
 returns `Stopped` even when the budget has been exhausted.
 
-The Rust adapter owns the page source and serving thread. The
+`serve_minor` handles polling, draining, CONTINUE and wakeups for a
+registered MINOR session. Pass a nonempty slice to record the source
+page indices. `MorePages` fills that slice and returns the next phase
+and the number of races in this batch. Increase the cumulative served
+count by the slice length before calling again. `EndSession` returns
+the final count and races for the last, possibly empty batch.
+The synchronous batch API also serves as the oracle for synthetic
+event and simultaneous-stop tests.
+
+For `vesper-port,uffd`, `MinorRegion` and resident `LazyRegion` sources
+start a [Vesper reader thread](src/reader.ves) with `start_reader`.
+Pass live userfaultfd and eventfd descriptors, both nonblocking.
+MINOR takes a null table and a count of zero. For MISSING, pass a
+table of 64-bit addresses with one entry per 4 KiB page. The thread
+uses ZEROPAGE for a zero entry and COPY for a readable page address.
+Keep the table and referenced pages immutable, and keep the mapping
+and descriptors live until calling `join_reader` exactly once.
+The callback uses wire records and scalar operations, which the compiler
+can check for use on a fresh thread. It records page indices in private
+4 KiB mappings, allocating another page only when the current one fills.
+A failure unregisters the range and wakes blocked touchers before the
+reader exits.
+
+`join_reader` signals the stop descriptor and waits for the reader.
+Call `collect_reader` once after joining to copy the order and release
+the record pages. Pass an empty slice to discard the records. The Rust
+adapter follows this sequence before propagating a panic in the touching
+closure. If pthread_join itself fails, the adapter aborts the process
+because it cannot safely release memory the worker may still access.
+
+Reseeded `ForkClone` sources supply a borrowed page table through
+`PageSource::resident_pages`. Private pages override shared pages,
+including the clone's own generation block. The table contains no
+page contents. The kernel copies a page only on demand. An unseeded
+clone still returns `NotReseeded` on the first attempted fill.
+
+For sources with fallible or dynamic reads, including CAS pages
+verified on access, start a MISSING session with `missing_begin`.
+Pass the same session and
+state to `serve_missing`, initially with no fill. A `NeedFill` result
+returns the requested page index. The state retains the destination and
+the poll or drain phase. Supply one `ZeroPage` or `CopyFrom` action. A
+`Delivered` result updates the counters and releases the source buffer
+before the next poll. Copies and zero fills racing with another resolver
+wake the waiter and count as raced. The session rejects an unsolicited
+fill and a second poll while a fill is pending. A terminal event or
+resolution failure closes the state.
+
+For dynamic fills the Rust adapter owns the page source and serving thread. The
 Vesper host creates the nonblocking eventfd with `new_stop`. The Rust
 session guard calls `notify_stop` when dropped, including on unwind.
 That function writes a single event counter and retries on EINTR.
@@ -478,8 +558,31 @@ action to exercise EEXIST and WAKE. Registration, cancellation, checking
 all page bytes and teardown occur outside the timed windows. This runs
 without a guest or a fault-serving thread.
 
+The ignored `abba_minor_sessions` test measures a complete user-mode
+session on a private mapping of a sealed memfd. Both arms handle 256
+first touches and stop through an eventfd. The Rust arm uses a scoped
+thread and the reference poll, drain and CONTINUE operations. The Vesper
+arm starts a pthread and returns its recorded fault order. Mapping setup,
+teardown and checks of the fault order, counts and sampled bytes take
+place outside each timed window.
+
+`abba_missing_sessions` uses the same setup on fresh anonymous RAM.
+The page source alternates zero fills with copies from borrowed and
+owned buffers. Both arms check the same 256 bytes and page indices,
+128 copies and 128 zero fills.
+
+`abba_atomic_page` writes a 4 KiB page and reads it into a fresh buffer
+over already resident atomic bytes. It compares the complete contents
+against Rust `AtomicU8` accesses before timing. This test uses no
+userfaultfd registration.
+
 ```
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,kvm,uffd --lib abba_atomic_page -- --ignored --nocapture --test-threads=1
 VESPER_REQUIRE_UFFD=1 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_uffd_resolution -- --ignored --nocapture
+VESPER_REQUIRE_UFFD=1 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,kvm,uffd --lib abba_minor_sessions -- --ignored --nocapture
+VESPER_REQUIRE_UFFD=1 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,kvm,uffd --lib abba_missing_sessions -- --ignored --nocapture
+VESPER_REQUIRE_UFFD=1 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,kvm,uffd --lib abba_resident_sessions -- --ignored --nocapture
+VESPER_REQUIRE_UFFD=1 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,kvm,uffd --lib resident_bench -- --ignored --nocapture --test-threads=1
 ```
 
 The ABI tests compare the live result or refusal against the Rust host, exercise
@@ -502,6 +605,12 @@ Rust 1.100.0 throughout.
 | --- | ---: | ---: |
 | Live userfaultfd resolution | 1.059 | 1.011–1.112 |
 | Live userfaultfd resolution, reference compiler | 1.046 | 1.037–1.049 |
+| Live MINOR reader thread, 256 first touches | 0.998 | 0.992–1.004 |
+| Live dynamic MISSING session, 256 first touches | 1.046 | 1.035–1.050 |
+| Live resident MISSING reader thread, 256 first touches | 1.009 | 1.003–1.012 |
+| Seal a resident 2 MiB memfd | 1.010 | 0.999–1.015 |
+| Prefetch a resident 2 MiB batch | 2.796 | 2.733–2.871 |
+| Write and read 4 KiB through atomic bytes | 9.91 | 9.82–9.97 |
 | Stage a 2 MiB COPY batch | 1.25 | 1.21–1.30 |
 | Clone entropy mixing | 20.61 | 19.18–29.05 |
 | Fork epochs and nonces | 10.92 | 10.15–11.37 |
@@ -535,6 +644,13 @@ Rust 1.100.0 throughout.
 The host was also running builds. The wide intervals for virtqueue,
 seccomp evaluation and net reflect timing variability. No guest ran
 during these benchmarks. The host refused access to `/dev/kvm`.
+Both MISSING cases alternate copies and zero pages. The dynamic
+case mixes owned and borrowed pages. The resident case borrows all
+copy sources and includes table creation in the timing. All three
+session benchmarks include starting and joining the serving thread.
+The 2 MiB snapshot and prefetch cases alternate zero pages with
+borrowed data. The snapshot timing includes allocation and sealing.
+The prefetch timing includes staging space and a live COPY ioctl.
 The fork counter workload issues 256 epochs and 16 nonces per epoch.
 The overlay workload writes and reads a 16-page clone, preserving the
 first and last bytes. It starts each iteration without private pages.
@@ -616,7 +732,7 @@ fixture, which runs before the live probe.
 | Block | `block_port`, `device_features`, `boot`, replay queue 7 in both ring formats, read-only error and missing MQ negotiation | Validate the disk probe and per-queue completions with a real guest driver. |
 | Network | `net_port`, `device_features`, replay loopback, split-frame retry, invalid mergeable chains, multiqueue control and real local datagrams in both directions | Live guest-driver coverage remains. The host polls local frames at vCPU exits. |
 | Vsock and VM generation | `vsock_port`, `vmgenid_port`, replay stream and packet traffic with default and custom CIDs and ports, local host requests, shutdown and transport reset | Validate host controls with a live guest driver. VM generation updates are tested separately from KVM boot. |
-| Snapshot, fork and restore | `fork`, `fork_wire_port`, `snapshot`, `hotset`, `hotset_store`, `shared_memfd`, `huge_memfd`, `uffd`, host unit tests | Rust owns the CAS and fork orchestration and shared atomic byte access. Hardware limits for restore are listed above. |
+| Snapshot, fork and restore | `fork`, `fork_wire_port`, `snapshot`, `hotset`, `hotset_store`, `shared_memfd`, `huge_memfd`, `uffd`, host unit tests | Rust owns the CAS and fork orchestration. Hardware limits for restore are listed above. |
 | Sandbox and proof checks | `seccomp`, `lean_model` | The filter model and proof checks run separately from the Rust VMM thread's filter installation. |
 
 The existing [PVH benchmark](../../tests/abba_pvh.rs) parses the same
@@ -628,18 +744,10 @@ independently of KVM.
 
 The generated bindings and Rust reference implementations support
 comparison during the transition. The Rust API still owns descriptors,
-the lifetime of mapped memory, thread scheduling, unwind guards, atomic
-touches, page sources and callback buffers. It translates results and
+the lifetime of mapped memory, worker scheduling for dynamic fills, unwind guards,
+page sources and callback buffers. It translates results and
 reconstructs verified plans. These adapters remain necessary for current
 Rust callers. They do not establish a Vesper-only consumer path.
-
-`Toucher` accesses shared guest bytes through Rust `AtomicU8` with acquire
-loads and release stores. Both compilers reject `Slice[Atomic[u8]]` in
-the exported ABI because slice elements must be copyable. The byte-slice
-intrinsics checked in #7890 load 32 or 64 bits. They cannot implement
-a single-byte acquire load or release store. Borrowing the mapping as
-ordinary Rust bytes would also allow a concurrent mutation behind a
-shared byte reference.
 
 The default Linux implementation still uses `kvm-ioctls` and
 `kvm-bindings`. Linux AArch64 userfaultfd and the separate Windows

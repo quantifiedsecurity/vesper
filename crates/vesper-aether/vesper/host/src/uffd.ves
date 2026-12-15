@@ -5,21 +5,25 @@
 use super::{MAX_RAM_MIB, MIB, O_CLOEXEC};
 use super::snapshot::{Load, PAGE, HUGE_BYTES, RW, PRIVATE_ANON};
 use super::trace::{EINTR, MAP_FAILED};
-use super::events::{page_target, READABLE, HANGUP, EAGAIN, FaultEvent, wait_faults, read_fault};
-use super::hotset::RUN_WORDS;
+use super::events::{
+    FaultPhase, FaultSession, NextFault, next_fault, page_target, READABLE, HANGUP, EAGAIN,
+    FaultEvent, wait_faults, read_fault
+};
+use super::hotset::{RUN_WORDS, BATCH_PAGES, page_runs};
 use super::workers::{WORKERS, concurrent_touch};
 use super::record::{
-    UffdStats, FaultRecord, WORD_BYTES, ZEROED, RACED, expected, allocate, collect, account
+    UffdStats, FaultRecord, WORD_BYTES, ZEROED, RACED, expected, allocate, collect, account,
+    empty_stats
 };
 
 use super::userfaultfd::{UffdError, ready_uffd, MINOR_SHMEM, EINVAL, ENOSYS};
 
 const REGISTER: u64 = 0xc020aa00;
-const UNREGISTER: u64 = 0x8010aa01;
-const WAKE: u64 = 0x8010aa02;
-const CONTINUE: u64 = 0xc020aa07;
-const ZERO_PAGE: u64 = 0xc020aa04;
-const COPY: u64 = 0xc028aa03;
+pub const UNREGISTER: u64 = 0x8010aa01;
+pub const WAKE: u64 = 0x8010aa02;
+pub const CONTINUE: u64 = 0xc020aa07;
+pub const ZERO_PAGE: u64 = 0xc020aa04;
+pub const COPY: u64 = 0xc028aa03;
 const REGISTER_MINOR: u64 = 4;
 const REGISTER_MISSING: u64 = 1;
 const CONTINUE_OP: u64 = 0x80;
@@ -104,8 +108,8 @@ fn register(fd: i32, region: Region) -> Option[bool] eff [Ffi[KvmHost]] {
     }
 }
 
-const EIO: u32 = 5;
-const EEXIST: u32 = 17;
+pub const EIO: u32 = 5;
+pub const EEXIST: u32 = 17;
 
 copy enum Resolution {
     Mapped,
@@ -236,6 +240,146 @@ pub fn resolve_page(
     }
 }
 
+pub fn valid_session(session: FaultSession, served: u64) -> bool {
+    session.fd >= 0
+        && session.stop >= 0
+        && session.fd != session.stop
+        && served <= session.budget
+        && valid_range(session.base, session.capacity, session.granule)
+}
+
+// A MISSING session yields only to ask the page source for one fill.
+// Resolve synchronously before polling again so a borrowed COPY buffer
+// need only stay live for the duration of a single ioctl.
+pub copy enum MissingPhase {
+    AwaitEvent(FaultPhase),
+    AwaitFill(FaultPhase, u64),
+    SessionClosed
+}
+
+pub copy struct MissingState {
+    pub phase: MissingPhase,
+    pub stats: UffdStats
+}
+
+pub copy enum MissingStep {
+    NeedFill(u64),
+    Delivered,
+    Finished,
+    InvalidStep,
+    EventError(NextFault),
+    FillError(PageResolution)
+}
+
+pub fn missing_begin() -> MissingState {
+    MissingState { phase: MissingPhase::AwaitEvent(FaultPhase::Waiting), stats: empty_stats() }
+}
+
+pub fn serve_missing(
+    session: FaultSession,
+    inout state: MissingState,
+    fill: Option[UffdAction]
+) -> MissingStep eff [Ffi[KvmHost]] {
+    let served = state.stats.faults;
+    if session.minor || session.granule != PAGE || !valid_session(session, served) {
+        return MissingStep::InvalidStep;
+    }
+    match state.phase {
+        MissingPhase::SessionClosed => MissingStep::InvalidStep,
+        MissingPhase::AwaitEvent(phase) => {
+            match fill {
+                Option::Some(_) => return MissingStep::InvalidStep,
+                Option::None => (),
+            }
+            let event = next_fault(session, phase, served);
+            state.phase = MissingPhase::SessionClosed;
+            match event {
+                NextFault::PendingPage(index, dst, next) => {
+                    state.phase = MissingPhase::AwaitFill(next, dst);
+                    MissingStep::NeedFill(index)
+                },
+                NextFault::Stopped => MissingStep::Finished,
+                _ => MissingStep::EventError(event),
+            }
+        },
+        MissingPhase::AwaitFill(phase, dst) => {
+            if served >= session.budget
+                || dst < session.base
+                || dst -% session.base >= session.capacity
+            {
+                return MissingStep::InvalidStep;
+            }
+            let action = match fill {
+                Option::Some(UffdAction::CopyFrom(src)) => UffdAction::CopyFrom(src),
+                Option::Some(UffdAction::ZeroPage) => UffdAction::ZeroPage,
+                _ => return MissingStep::InvalidStep,
+            };
+            let outcome = resolve_page(session.fd, dst, PAGE, action);
+            match outcome {
+                PageResolution::Copied => state.stats.copied = state.stats.copied +% 1,
+                PageResolution::Zeroed => state.stats.zeroed = state.stats.zeroed +% 1,
+                PageResolution::Raced => state.stats.raced = state.stats.raced +% 1,
+                _ => {
+                    state.phase = MissingPhase::SessionClosed;
+                    return MissingStep::FillError(outcome);
+                },
+            }
+            state.stats.faults = served +% 1;
+            state.phase = MissingPhase::AwaitEvent(phase);
+            MissingStep::Delivered
+        },
+    }
+}
+
+// The caller lends storage for the observed page order. A full buffer
+// carries the drain phase into the next call, including a pending stop.
+pub copy enum MinorBatch {
+    MorePages(FaultPhase, u64),
+    EndSession(u64, u64),
+    InvalidSession,
+    FaultFailure(NextFault),
+    ContinueFailure(PageResolution)
+}
+
+pub fn serve_minor(
+    session: FaultSession,
+    phase: FaultPhase,
+    served: u64,
+    inout order: Slice[u64]
+) -> MinorBatch eff [Ffi[KvmHost]] {
+    let capacity = order.len();
+    if !session.minor || capacity == 0 || !valid_session(session, served) {
+        return MinorBatch::InvalidSession;
+    }
+    let mut current = phase;
+    let mut raced: u64 = 0;
+    for count in 0..capacity {
+        let event = next_fault(session, current, served +% count);
+        match event {
+            NextFault::Stopped => return MinorBatch::EndSession(count, raced),
+            NextFault::PendingPage(index, dst, next) => {
+                let outcome = resolve_page(
+                    session.fd,
+                    dst,
+                    session.granule,
+                    UffdAction::ContinueRange
+                );
+                match outcome {
+                    PageResolution::Continued => (),
+                    PageResolution::Raced => {
+                        raced = raced +% 1;
+                    },
+                    _ => return MinorBatch::ContinueFailure(outcome),
+                }
+                order.try_set(count, index);
+                current = next;
+            },
+            _ => return MinorBatch::FaultFailure(event),
+        }
+    }
+    MinorBatch::MorePages(current, raced)
+}
+
 // MINOR waiters can remain blocked after UNREGISTER. Always follow up
 // with WAKE, even when teardown was already in progress.
 pub fn cancel_faults(fd: i32, base: u64, capacity: u64) -> bool eff [Ffi[KvmHost]] {
@@ -361,6 +505,91 @@ pub fn prefetch_minor(
             Result::Err(err) => return Result::Err(err),
             Result::Ok((count, retries)) => {
                 mapped = mapped +% count;
+                raced = raced +% retries;
+            },
+        }
+        i = i +% RUN_WORDS;
+    }
+    Result::Ok((mapped, raced))
+}
+
+// Validate every index and source address before submitting the first
+// request. A zero entry is staged as zeros, exactly like a dynamic fill.
+pub fn prefetch_resident(
+    fd: i32,
+    base: u64,
+    capacity: u64,
+    in table: Slice[u64],
+    in pages: Slice[u64]
+) -> Result[(u64, u64), u32] eff [Ffi[KvmHost]] {
+    if !valid_range(base, capacity, PAGE)
+        || table.len() != capacity / PAGE
+        || pages.len() > table.len()
+    {
+        return Result::Err(EINVAL);
+    }
+    let mut next: u64 = 0;
+    for page in pages {
+        if page < next || page >= table.len() {
+            return Result::Err(EINVAL);
+        }
+        let src = table.try_get(page).unwrap_or(0);
+        if src +% PAGE < src {
+            return Result::Err(EINVAL);
+        }
+        next = page +% 1;
+    }
+    if pages.try_get(0) == Option::None {
+        return Result::Ok((0, 0));
+    }
+    let runs = match page_runs(in pages) {
+        Option::Some(runs) => runs,
+        Option::None => return Result::Err(EINVAL),
+    };
+    let bytes = BATCH_PAGES *% PAGE;
+    let (scratch, err) = KvmHost::map_checked(0, bytes, RW, PRIVATE_ANON, -1, 0);
+    if scratch == MAP_FAILED {
+        return Result::Err(err);
+    }
+    let result = copy_runs(fd, base, scratch, in table, in runs.as_slice());
+    let _ = KvmHost::munmap(scratch, bytes);
+    result
+}
+
+fn copy_runs(
+    fd: i32,
+    base: u64,
+    scratch: u64,
+    in table: Slice[u64],
+    in runs: Slice[u64]
+) -> Result[(u64, u64), u32] eff [Ffi[KvmHost]] {
+    let mut mapped: u64 = 0;
+    let mut raced: u64 = 0;
+    let mut i: u64 = 0;
+    while i < runs.len() {
+        let start = runs.try_get(i).unwrap_or(0);
+        let count = runs.try_get(i +% 1).unwrap_or(0);
+        if count == 0
+            || count > BATCH_PAGES
+            || start >= table.len()
+            || count > table.len() -% start
+        {
+            return Result::Err(EINVAL);
+        }
+        for offset in 0..count {
+            let dst = scratch +% offset *% PAGE;
+            let src = table.try_get(start +% offset).unwrap_or(0);
+            if src == 0 {
+                let _ = KvmHost::memset(dst, 0, PAGE);
+            } else {
+                let _ = KvmHost::copy_resident(dst, src, PAGE);
+            }
+        }
+        let dst = base +% start *% PAGE;
+        match prefetch_range(fd, dst, count *% PAGE, PAGE, UffdAction::CopyFrom(scratch)) {
+            Result::Err(err) => return Result::Err(err),
+            Result::Ok((new_pages, retries)) => {
+                mapped = mapped +% new_pages;
                 raced = raced +% retries;
             },
         }

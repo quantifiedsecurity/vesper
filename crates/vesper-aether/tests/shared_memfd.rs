@@ -219,6 +219,68 @@ fn first_write_to_an_unmapped_page_is_a_minor_fault_then_cow() {
 }
 
 #[test]
+fn minor_recording_preserves_the_budget_across_full_batches() {
+    const TEST: &str = "minor_recording_budget";
+    // Cross two pages of worker records and several synchronous batches.
+    const PAGES: usize = 1280;
+    if !available(TEST) {
+        return;
+    }
+    let memfd = Arc::new(SealedMemfd::from_source(&source(PAGES + 1)).unwrap());
+    let Some(region) = minor_available(TEST, &memfd) else {
+        return;
+    };
+    let touch = |t: &Toucher<'_>| {
+        for index in (0..PAGES).rev() {
+            t.read_u8(index * PAGE_BYTES).unwrap();
+        }
+    };
+    let ((), stats, order) = region.serve_recording(PAGES as u64, touch).unwrap();
+    assert_eq!(stats.faults, PAGES as u64);
+    assert_eq!(stats.continued, stats.faults);
+    assert_eq!(order, (0..PAGES).rev().collect::<Vec<_>>());
+    let overflow = MinorRegion::map_private(&memfd).unwrap();
+    assert_eq!(
+        overflow
+            .serve(PAGES as u64, |t| {
+                touch(t);
+                t.read_u8(PAGES * PAGE_BYTES)
+            })
+            .unwrap_err(),
+        UffdError::FaultBudget
+    );
+    assert_eq!(overflow.serve(1, |_| ()), Err(UffdError::InvalidRegion));
+}
+
+#[test]
+fn panicking_minor_toucher_joins_the_reader_before_reuse() {
+    const TEST: &str = "minor_panic";
+    if !available(TEST) {
+        return;
+    }
+    let memfd = Arc::new(SealedMemfd::from_source(&source(2)).unwrap());
+    let Some(region) = minor_available(TEST, &memfd) else {
+        return;
+    };
+    let panic = std::panic::catch_unwind(|| {
+        let _ = region.serve(1, |t| {
+            assert_eq!(t.read_u8(0), Some(patterned(0)[0]));
+            panic!("stop after first MINOR fault");
+        });
+    });
+    assert_eq!(
+        panic.unwrap_err().downcast_ref::<&str>(),
+        Some(&"stop after first MINOR fault")
+    );
+    let (byte, stats, order) = region
+        .serve_recording(1, |t| t.read_u8(PAGE_BYTES))
+        .unwrap();
+    assert_eq!(byte, Some(patterned(1)[0]));
+    assert_eq!(stats.continued, 1);
+    assert_eq!(order, [1]);
+}
+
+#[test]
 fn hot_set_prefetch_removes_first_touch_faults() {
     if !available("hot_set_prefetch") {
         return;
@@ -239,6 +301,8 @@ fn hot_set_prefetch_removes_first_touch_faults() {
         })
         .unwrap();
     assert_eq!(s1.faults, 701);
+    assert_eq!((s1.continued, s1.raced), (s1.faults, 0));
+    assert_eq!(order, working[..working.len() - 1]);
     let hot = HotSet::from_fault_order(n, &order, 4096).unwrap();
     assert_eq!(hot.len(), 701);
     let runs = hot.runs(512).unwrap();
@@ -473,6 +537,52 @@ fn clone_entropy_mixes_hardware_and_os_sources() {
     }
     assert!(!s.supplied);
     assert!(CloneEntropy::supplied([1; 32]).sources().supplied);
+}
+
+#[test]
+fn aligned_frozen_snapshot_seals_every_present_and_zero_page() {
+    let root = RootKey::new([0x33; 32]);
+    let mut auth = ForkAuthority::new(0xfeed);
+    let sealer = auth.boot_sealer(&root).unwrap();
+    let pages = (0..PAGES_PER_HUGE_PAGE)
+        .map(|i| (i % 3 != 1).then(|| patterned(i as u8)))
+        .collect();
+    let img = quiesce_and_snapshot(
+        sealer,
+        QuiescedMemory {
+            pages,
+            genid: VmGenIdLocation {
+                page: PAGES_PER_HUGE_PAGE - 1,
+                offset: PAGE_BYTES - VMGENID_WIRE_BYTES,
+            },
+            host_tsc_khz: 2_000_000,
+            virtio_mmio_count: 3,
+        },
+    )
+    .unwrap();
+    let ordinary = SealedSnapshot::seal(&img).unwrap();
+    let preferred = SealedSnapshot::seal_preferring_huge(&img).unwrap();
+    assert!(!ordinary.memfd().is_huge());
+    if !preferred.memfd().is_huge() {
+        assert!(
+            std::env::var_os("VESPER_REQUIRE_HUGEPAGES").is_none(),
+            "required huge-page image used ordinary shmem"
+        );
+        eprintln!("aligned frozen image used the 4 KiB fallback");
+    }
+    assert_eq!(
+        ordinary.memfd().seals().unwrap(),
+        preferred.memfd().seals().unwrap()
+    );
+    let zero = [0; PAGE_BYTES];
+    for sealed in [&ordinary, &preferred] {
+        assert_eq!(sealed.page_count(), img.page_count());
+        assert!(sealed.memfd().try_write().is_some());
+        for i in 0..img.page_count() {
+            let expected = img.page_bytes(i).unwrap().unwrap_or(&zero);
+            assert_eq!(sealed.memfd().read_page(i).unwrap().as_ref(), expected);
+        }
+    }
 }
 
 #[test]

@@ -27,6 +27,20 @@ pub trait PageSource {
     fn page_count(&self) -> usize;
     /// Out-of-range indices and unreadable pages are errors, never zero fills.
     fn fill(&self, index: usize) -> Result<PageFill<'_>, Error>;
+
+    /// An optional immutable, already resident view in page index order.
+    /// Each entry must agree with `fill`. A missing entry denotes a zero
+    /// page. Return `None` for the entire view if a read could fail or needs
+    /// a callback, for example to verify a CAS blob on demand.
+    #[cfg(all(
+        feature = "vesper-port",
+        feature = "uffd",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    fn resident_pages(&self) -> Option<Vec<Option<&[u8; PAGE_BYTES]>>> {
+        None
+    }
 }
 
 /// One VM slot of a validated [`SnapshotMap`], read from the CAS store. Every

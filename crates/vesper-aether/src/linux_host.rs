@@ -15,6 +15,16 @@
 #[path = "../port/kvm_binding.rs"]
 mod host_binding;
 
+// The Vesper host object uses libatomic for byte loads and stores on
+// mappings concurrently accessed by the fault server and touchers.
+#[cfg(all(
+    any(feature = "uffd", feature = "kvm"),
+    feature = "vesper-port",
+    target_arch = "x86_64"
+))]
+#[link(name = "atomic")]
+unsafe extern "C" {}
+
 #[cfg(all(feature = "uffd", feature = "vesper-port", target_arch = "x86_64"))]
 #[path = "port/uffd.rs"]
 mod uffd_port;
@@ -34,7 +44,9 @@ mod uffd {
     #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
     use std::os::unix::fs::FileExt;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    use std::sync::atomic::AtomicU8;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
     const UFFD_FEATURE_MINOR_HUGETLBFS: u64 = 1 << 9;
@@ -74,10 +86,7 @@ mod uffd {
     #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
     use super::uffd_port::{read_fault, wait_faults};
     #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
-    use rust_uffd::{
-        continue_range, copy_range, read_fault, register_range, unregister_range, wait_faults,
-        wake_range,
-    };
+    use rust_uffd::{continue_range, copy_range, register_range, unregister_range, wake_range};
 
     #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
     use super::uffd_port::{
@@ -786,6 +795,7 @@ mod uffd {
     }
 
     /// The backing storage remains borrowed until the resolver returns.
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
     #[derive(Clone, Copy)]
     pub(super) enum FaultPage<'a> {
         Zero,
@@ -794,9 +804,9 @@ mod uffd {
     }
 
     #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
-    use super::uffd_port::{cancel_faults, resolve_page};
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
-    use rust_resolve_page as resolve_page;
+    use super::uffd_port::cancel_faults;
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    use super::uffd_port::resolve_page;
 
     #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
     fn cancel_faults(fd: RawFd, base: u64, len: u64) {
@@ -912,7 +922,7 @@ mod uffd {
     #[test]
     #[ignore = "live userfaultfd benchmark, run in release with --ignored --nocapture"]
     fn abba_uffd_resolution() {
-        use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
+        use vesper_bench::{BenchCase, Invocation};
 
         const PAGE_PAIRS: usize = 128;
         const PAGES: usize = PAGE_PAIRS * 2;
@@ -979,6 +989,20 @@ mod uffd {
             eprintln!("UFFD resolution ABBA skipped, userfaultfd unavailable: {reason:?}");
             return;
         }
+        measure_uffd(
+            &format!("UFFD resolution {PAGES} pages plus {PAGES} races"),
+            Arm(rust_resolve_page),
+            Arm(resolve_page),
+        );
+    }
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    fn measure_uffd<A: vesper_bench::BenchCase<Error = UffdError>>(
+        workload: &str,
+        mut baseline: A,
+        mut candidate: A,
+    ) {
+        use vesper_bench::{RunConfig, analyze_pairs, run_abba};
         let config = RunConfig {
             epochs: 30,
             warmup_epochs: 2,
@@ -986,8 +1010,8 @@ mod uffd {
             max_elapsed_nanos: 120_000_000_000,
             ..RunConfig::default()
         };
-        let report = run_abba(config, &mut Arm(rust_resolve_page), &mut Arm(resolve_page))
-            .expect("live userfaultfd ABBA");
+        let report =
+            run_abba(config, &mut baseline, &mut candidate).expect("live userfaultfd ABBA");
         let pairs = report.pairs();
         let mut ratios: Vec<_> = pairs
             .iter()
@@ -999,7 +1023,7 @@ mod uffd {
             .interval
             .expect("median interval");
         println!(
-            "UFFD resolution {PAGES} pages plus {PAGES} races, Vesper/Rust median {:.3}x, 95% interval [{:.3}x, {:.3}x], n={}",
+            "{workload}, Vesper/Rust median {:.3}x, 95% interval [{:.3}x, {:.3}x], n={}",
             ratios[pairs.len() / 2],
             interval.lower.candidate_total() as f64 / interval.lower.baseline_total() as f64,
             interval.upper.candidate_total() as f64 / interval.upper.baseline_total() as f64,
@@ -1008,6 +1032,7 @@ mod uffd {
     }
 
     /// How one fault is resolved.
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
     trait Resolve: Sync {
         fn resolve(
             &self,
@@ -1019,7 +1044,9 @@ mod uffd {
     }
 
     /// MISSING faults: fill from a page source with UFFDIO_COPY/ZEROPAGE.
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
     struct CopyFrom<'s, S>(&'s S);
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
     impl<S: PageSource + Sync> Resolve for CopyFrom<'_, S> {
         fn resolve(
             &self,
@@ -1033,15 +1060,17 @@ mod uffd {
                 .fill(index)
                 .map_err(|error| UffdError::Source { index, error })?;
             let page = fill.bytes().map_or(FaultPage::Zero, FaultPage::Copy);
-            resolve_page(fd, dst, page, stats)
+            rust_resolve_page(fd, dst, page, stats)
         }
     }
 
     /// MINOR faults on a shared memfd: map the page-cache page in place, one
     /// granule (4 KiB, or 2 MiB on a huge-page memfd) at a time.
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
     struct ContinueShared {
         granule: u64,
     }
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
     impl Resolve for ContinueShared {
         fn resolve(
             &self,
@@ -1050,7 +1079,7 @@ mod uffd {
             dst: u64,
             stats: &mut UffdStats,
         ) -> Result<(), UffdError> {
-            resolve_page(fd, dst, FaultPage::Continue(self.granule), stats)
+            rust_resolve_page(fd, dst, FaultPage::Continue(self.granule), stats)
         }
     }
 
@@ -1109,8 +1138,6 @@ mod uffd {
 
     #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
     use super::uffd_port::fault_target;
-    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
-    use rust_fault_target as fault_target;
 
     #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
     fn rust_fault_target(
@@ -1300,6 +1327,7 @@ mod uffd {
 
         /// Runs a fault-serving thread while `touch` runs on the calling
         /// thread. Returns `touch`'s result, the counts and the fault order.
+        #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
         fn serve<Z, R, F>(
             &self,
             resolver: &Z,
@@ -1310,6 +1338,15 @@ mod uffd {
             Z: Resolve,
             F: FnOnce(&Toucher<'_>) -> R,
         {
+            self.scoped_session(touch, |stop| {
+                self.rust_server_loop(resolver, fault_budget, stop)
+            })
+        }
+
+        fn exclusive<R>(
+            &self,
+            run: impl FnOnce(RawFd) -> Result<R, UffdError>,
+        ) -> Result<R, UffdError> {
             if self.unregistered.load(Ordering::SeqCst) {
                 return Err(UffdError::InvalidRegion);
             }
@@ -1324,38 +1361,56 @@ mod uffd {
                 }
             }
             let _session = EndSession(&self.serving);
+            // A previous session can unregister between the fast-path
+            // check and acquisition of exclusive ownership.
+            if self.unregistered.load(Ordering::SeqCst) {
+                return Err(UffdError::InvalidRegion);
+            }
             let stop = new_stop()?;
-            let stop_fd = stop.as_raw_fd();
+            run(stop.as_raw_fd())
+        }
+
+        fn scoped_session<R, F, S>(
+            &self,
+            touch: F,
+            server_loop: S,
+        ) -> Result<(R, UffdStats, Vec<usize>), UffdError>
+        where
+            F: FnOnce(&Toucher<'_>) -> R,
+            S: FnOnce(RawFd) -> Result<(UffdStats, Vec<usize>), UffdError> + Send,
+        {
             struct StopOnDrop(RawFd);
             impl Drop for StopOnDrop {
                 fn drop(&mut self) {
                     let _ = notify_stop(self.0);
                 }
             }
-            std::thread::scope(|scope| {
-                let server = scope.spawn(|| {
-                    // A panicking resolver must still release the toucher:
-                    // unregister (waking it) before the panic propagates.
-                    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        self.server_loop(resolver, fault_budget, stop_fd)
-                    }));
-                    match served {
-                        Ok(result) => result,
-                        Err(panic) => {
-                            self.fail(UffdError::InvalidRegion);
-                            std::panic::resume_unwind(panic)
+            self.exclusive(|stop_fd| {
+                std::thread::scope(|scope| {
+                    let server = scope.spawn(|| {
+                        // A panicking resolver must still release the toucher:
+                        // unregister (waking it) before the panic propagates.
+                        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            server_loop(stop_fd)
+                        }));
+                        match served {
+                            Ok(result) => result,
+                            Err(panic) => {
+                                self.fail(UffdError::InvalidRegion);
+                                std::panic::resume_unwind(panic)
+                            }
                         }
-                    }
-                });
-                let result = {
-                    let _stop = StopOnDrop(stop_fd);
-                    touch(&self.toucher())
-                };
-                let (stats, order) = match server.join() {
-                    Ok(r) => r?,
-                    Err(panic) => std::panic::resume_unwind(panic),
-                };
-                Ok((result, stats, order))
+                    });
+                    let result = {
+                        let _stop = StopOnDrop(stop_fd);
+                        touch(&self.toucher())
+                    };
+                    let (stats, order) = match server.join() {
+                        Ok(r) => r?,
+                        Err(panic) => std::panic::resume_unwind(panic),
+                    };
+                    Ok((result, stats, order))
+                })
             })
         }
 
@@ -1368,39 +1423,37 @@ mod uffd {
         }
 
         #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
-        fn server_loop<Z: Resolve>(
-            &self,
-            resolver: &Z,
-            budget: u64,
-            stop_fd: RawFd,
-        ) -> Result<(UffdStats, Vec<usize>), UffdError> {
-            use super::uffd_port::{FaultPhase, FaultSession, next_fault};
-            let session = FaultSession {
+        fn fault_session(&self, stop: RawFd, budget: u64) -> super::uffd_port::FaultSession {
+            super::uffd_port::FaultSession {
                 fd: self.fd.as_raw_fd(),
-                stop: stop_fd,
+                stop,
                 minor: self.minor,
                 base: self.base as u64,
                 capacity: self.len as u64,
                 granule: self.granule as u64,
                 budget,
-            };
-            let mut phase = FaultPhase::Waiting;
-            let mut stats = UffdStats::default();
-            let mut order = Vec::new();
-            while let Some((index, dst)) =
-                next_fault(session, &mut phase, stats.faults).map_err(|error| self.fail(error))?
-            {
-                stats.faults += 1;
-                order.push(index);
-                resolver
-                    .resolve(session.fd, index, dst, &mut stats)
-                    .map_err(|error| self.fail(error))?;
             }
-            Ok((stats, order))
         }
 
-        #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
-        fn server_loop<Z: Resolve>(
+        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        fn serve<S, R, F>(
+            &self,
+            server: S,
+            budget: u64,
+            touch: F,
+        ) -> Result<(R, UffdStats, Vec<usize>), UffdError>
+        where
+            F: FnOnce(&Toucher<'_>) -> R,
+            S: FnOnce(super::uffd_port::FaultSession) -> Result<(UffdStats, Vec<usize>), UffdError>
+                + Send,
+        {
+            self.scoped_session(touch, |stop| {
+                server(self.fault_session(stop, budget)).map_err(|error| self.fail(error))
+            })
+        }
+
+        #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+        fn rust_server_loop<Z: Resolve>(
             &self,
             resolver: &Z,
             budget: u64,
@@ -1410,7 +1463,8 @@ mod uffd {
             let mut stats = UffdStats::default();
             let mut order = Vec::new();
             loop {
-                let (ready, stop) = wait_faults(fd, stop_fd).map_err(|error| self.fail(error))?;
+                let (ready, stop) =
+                    rust_uffd::wait_faults(fd, stop_fd).map_err(|error| self.fail(error))?;
                 if ready {
                     self.drain(resolver, budget, &mut stats, &mut order)
                         .map_err(|e| self.fail(e))?;
@@ -1421,7 +1475,7 @@ mod uffd {
             }
         }
 
-        #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+        #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
         fn drain<Z: Resolve>(
             &self,
             resolver: &Z,
@@ -1431,10 +1485,10 @@ mod uffd {
         ) -> Result<(), UffdError> {
             let fd = self.fd.as_raw_fd();
             loop {
-                let Some(address) = read_fault(fd, self.minor)? else {
+                let Some(address) = rust_uffd::read_fault(fd, self.minor)? else {
                     return Ok(());
                 };
-                let (index, dst) = fault_target(
+                let (index, dst) = rust_fault_target(
                     self.base,
                     self.len,
                     self.granule,
@@ -1461,6 +1515,211 @@ mod uffd {
                 libc::munmap(self.base as *mut libc::c_void, self.len);
             }
         }
+    }
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "live userfaultfd benchmark, run in release with --ignored --nocapture"]
+    fn abba_missing_sessions() {
+        measure_missing(false);
+    }
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "live userfaultfd benchmark, run in release with --ignored --nocapture"]
+    fn abba_resident_sessions() {
+        measure_missing(true);
+    }
+
+    // Include startup, source table creation, fault resolution and join.
+    // Mapping and verification are outside the measured section.
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    fn measure_missing(resident: bool) {
+        use crate::page_source::PageFill;
+        use vesper_bench::{BenchCase, Invocation};
+        const PAGES: usize = 256;
+        const BUDGET: u64 = PAGES as u64;
+        const BORROWED: [u8; PAGE_BYTES] = [0xa5; PAGE_BYTES];
+
+        #[derive(Clone, Copy)]
+        struct Alternating {
+            resident: bool,
+        }
+        impl PageSource for Alternating {
+            fn page_count(&self) -> usize {
+                PAGES
+            }
+            fn fill(&self, index: usize) -> Result<PageFill<'_>, Error> {
+                Ok(match index % 4 {
+                    1 => PageFill::Borrowed(&BORROWED),
+                    3 if self.resident => PageFill::Borrowed(&BORROWED),
+                    3 => PageFill::Owned(Box::new([index as u8; PAGE_BYTES])),
+                    _ => PageFill::Zero,
+                })
+            }
+            fn resident_pages(&self) -> Option<Vec<Option<&[u8; PAGE_BYTES]>>> {
+                self.resident.then(|| {
+                    (0..PAGES)
+                        .map(|i| (i % 2 == 1).then_some(&BORROWED))
+                        .collect()
+                })
+            }
+        }
+
+        enum Arm {
+            Rust(Alternating),
+            Vesper(Alternating),
+        }
+        impl BenchCase for Arm {
+            type Input = LazyRegion;
+            type Output = (LazyRegion, [u8; PAGES], UffdStats, Vec<usize>);
+            type Error = UffdError;
+
+            fn setup(&mut self, _: Invocation) -> Result<Self::Input, Self::Error> {
+                LazyRegion::new(PAGES)
+            }
+
+            fn run(&mut self, region: LazyRegion) -> Result<Self::Output, Self::Error> {
+                let touch = |memory: &Toucher<'_>| {
+                    std::array::from_fn(|i| memory.read_u8(i * PAGE_BYTES).unwrap())
+                };
+                let (data, stats, order) = match self {
+                    Self::Rust(source) => region.reg.scoped_session(touch, |stop| {
+                        region.reg.rust_server_loop(&CopyFrom(source), BUDGET, stop)
+                    }),
+                    Self::Vesper(source) => region.serve_recording(source, BUDGET, touch),
+                }?;
+                Ok((region, data, stats, order))
+            }
+
+            fn teardown(
+                &mut self,
+                (_, data, stats, order): Self::Output,
+            ) -> Result<(), Self::Error> {
+                assert_eq!(
+                    stats,
+                    UffdStats {
+                        faults: BUDGET,
+                        copied: BUDGET / 2,
+                        zeroed: BUDGET / 2,
+                        ..UffdStats::default()
+                    }
+                );
+                assert!(order.into_iter().eq(0..PAGES));
+                let (Self::Rust(source) | Self::Vesper(source)) = self;
+                for (i, byte) in data.into_iter().enumerate() {
+                    assert_eq!(
+                        byte,
+                        source.fill(i).unwrap().bytes().map_or(0, |page| page[0])
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        if let Err(UffdError::Unavailable(reason)) = LazyRegion::new(PAGES) {
+            assert!(
+                std::env::var_os("VESPER_REQUIRE_UFFD").is_none(),
+                "missing faults required: {reason:?}"
+            );
+            eprintln!("MISSING session ABBA skipped, userfaultfd unavailable: {reason:?}");
+            return;
+        }
+        let source = Alternating { resident };
+        let kind = if resident { "resident" } else { "dynamic" };
+        measure_uffd(
+            &format!("MISSING {kind} session {PAGES} faults"),
+            Arm::Rust(source),
+            Arm::Vesper(source),
+        );
+    }
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "live userfaultfd benchmark, run in release with --ignored --nocapture"]
+    fn abba_minor_sessions() {
+        use vesper_bench::{BenchCase, Invocation};
+        const PAGES: usize = 256;
+        const BUDGET: u64 = PAGES as u64;
+
+        struct RustContinue;
+        impl Resolve for RustContinue {
+            fn resolve(
+                &self,
+                fd: RawFd,
+                _: usize,
+                dst: u64,
+                stats: &mut UffdStats,
+            ) -> Result<(), UffdError> {
+                rust_resolve_page(fd, dst, FaultPage::Continue(PAGE_BYTES as u64), stats)
+            }
+        }
+
+        enum Arm<'a> {
+            Rust(&'a Arc<SealedMemfd>),
+            Vesper(&'a Arc<SealedMemfd>),
+        }
+        impl BenchCase for Arm<'_> {
+            type Input = MinorRegion;
+            type Output = (MinorRegion, [u8; PAGES], UffdStats, Vec<usize>);
+            type Error = UffdError;
+
+            fn setup(&mut self, _: Invocation) -> Result<Self::Input, Self::Error> {
+                let (Self::Rust(file) | Self::Vesper(file)) = self;
+                MinorRegion::map_private(file)
+            }
+
+            fn run(&mut self, region: MinorRegion) -> Result<Self::Output, Self::Error> {
+                let touch = |memory: &Toucher<'_>| {
+                    std::array::from_fn(|i| memory.read_u8(i * PAGE_BYTES).unwrap())
+                };
+                let (data, stats, order) = match self {
+                    Self::Rust(_) => region.reg.scoped_session(touch, |stop| {
+                        region.reg.rust_server_loop(&RustContinue, BUDGET, stop)
+                    }),
+                    Self::Vesper(_) => region.serve_recording(BUDGET, touch),
+                }?;
+                Ok((region, data, stats, order))
+            }
+
+            fn teardown(
+                &mut self,
+                (_, data, stats, order): Self::Output,
+            ) -> Result<(), Self::Error> {
+                assert_eq!(
+                    stats,
+                    UffdStats {
+                        faults: BUDGET,
+                        continued: BUDGET,
+                        ..UffdStats::default()
+                    }
+                );
+                assert!(order.into_iter().eq(0..PAGES));
+                assert_eq!(data, std::array::from_fn(|i| i as u8));
+                Ok(())
+            }
+        }
+
+        let backing = Arc::new(
+            SealedMemfd::build(PAGES, |i, page| {
+                page[0] = i as u8;
+                Ok(true)
+            })
+            .unwrap(),
+        );
+        if let Err(UffdError::Unavailable(reason)) = MinorRegion::map_private(&backing) {
+            assert!(
+                std::env::var_os("VESPER_REQUIRE_UFFD").is_none(),
+                "minor faults required: {reason:?}"
+            );
+            eprintln!("MINOR session ABBA skipped, userfaultfd unavailable: {reason:?}");
+            return;
+        }
+        measure_uffd(
+            &format!("MINOR session {PAGES} faults"),
+            Arm::Rust(&backing),
+            Arm::Vesper(&backing),
+        );
     }
 
     #[test]
@@ -1501,6 +1760,170 @@ mod uffd {
         drop(second);
         assert!(!mapped(b));
         assert_eq!(backing.seals().unwrap() & SNAPSHOT_SEALS, SNAPSHOT_SEALS);
+    }
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    mod resident_bench {
+        use super::*;
+        use crate::page_source::PageFill;
+        use vesper_bench::{BenchCase, Invocation};
+
+        const PAGES: usize = PREFETCH_BATCH_PAGES;
+        const BYTES: usize = PAGES * PAGE_BYTES;
+        const DATA: [u8; PAGE_BYTES] = [0x5a; PAGE_BYTES];
+        struct Alternating;
+        impl PageSource for Alternating {
+            fn page_count(&self) -> usize {
+                PAGES
+            }
+            fn fill(&self, index: usize) -> Result<PageFill<'_>, Error> {
+                Ok(if index.is_multiple_of(2) {
+                    PageFill::Zero
+                } else {
+                    PageFill::Borrowed(&DATA)
+                })
+            }
+            fn resident_pages(&self) -> Option<Vec<Option<&[u8; PAGE_BYTES]>>> {
+                Some((0..PAGES).map(|i| (i % 2 == 1).then_some(&DATA)).collect())
+            }
+        }
+
+        enum Snapshot {
+            Rust,
+            Vesper,
+        }
+        impl BenchCase for Snapshot {
+            type Input = ();
+            type Output = SealedMemfd;
+            type Error = UffdError;
+            fn setup(&mut self, _: Invocation) -> Result<(), UffdError> {
+                Ok(())
+            }
+            fn run(&mut self, _: ()) -> Result<SealedMemfd, UffdError> {
+                if matches!(self, Self::Vesper) {
+                    return SealedMemfd::from_source(&Alternating);
+                }
+                let file = rust_uffd::allocate_snapshot(BYTES as u64, false)?;
+                for i in 0..PAGES {
+                    let fill = Alternating.fill(i).unwrap();
+                    if let Some(bytes) = fill.bytes() {
+                        rust_uffd::snapshot_write_page(&file, i, bytes)?;
+                    }
+                }
+                rust_uffd::seal_snapshot(file.as_raw_fd())?;
+                Ok(SealedMemfd {
+                    file,
+                    pages: PAGES,
+                    huge: false,
+                })
+            }
+            fn teardown(&mut self, file: SealedMemfd) -> Result<(), UffdError> {
+                assert_eq!(file.seals()? & SNAPSHOT_SEALS, SNAPSHOT_SEALS);
+                for i in 0..PAGES {
+                    assert_eq!(
+                        file.read_page(i)?.as_ref(),
+                        Alternating
+                            .fill(i)
+                            .unwrap()
+                            .bytes()
+                            .unwrap_or(&[0; PAGE_BYTES])
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        #[test]
+        #[ignore = "live memfd benchmark, run in release with --ignored --nocapture"]
+        fn abba_resident_snapshot() {
+            measure_uffd(
+                "resident sealed memfd 2 MiB",
+                Snapshot::Rust,
+                Snapshot::Vesper,
+            );
+        }
+
+        enum Prefetch<'a> {
+            Rust(&'a HotSet),
+            Vesper(&'a HotSet),
+        }
+        impl BenchCase for Prefetch<'_> {
+            type Input = LazyRegion;
+            type Output = (LazyRegion, UffdStats);
+            type Error = UffdError;
+            fn setup(&mut self, _: Invocation) -> Result<LazyRegion, UffdError> {
+                LazyRegion::new(PAGES)
+            }
+            fn run(&mut self, region: LazyRegion) -> Result<Self::Output, UffdError> {
+                let stats = match self {
+                    Self::Vesper(hot) => region.prefetch(&Alternating, hot)?,
+                    Self::Rust(hot) => {
+                        let mut stats = UffdStats::default();
+                        let mut batch = vec![0; BYTES];
+                        for run in hot.runs_reference(PREFETCH_BATCH_PAGES).unwrap() {
+                            let (dst, len) = rust_prepare_copy(
+                                region.reg.base as u64,
+                                &Alternating,
+                                run,
+                                &mut batch,
+                            )?;
+                            let (mapped, raced) = rust_prefetch_range(
+                                region.reg.fd.as_raw_fd(),
+                                dst,
+                                len,
+                                PAGE_BYTES,
+                                Some(&batch[..len]),
+                            )
+                            .unwrap();
+                            stats.copied += mapped;
+                            stats.prefetched += mapped;
+                            stats.raced += raced;
+                        }
+                        stats
+                    }
+                };
+                Ok((region, stats))
+            }
+            fn teardown(&mut self, (region, stats): Self::Output) -> Result<(), UffdError> {
+                assert_eq!(
+                    stats,
+                    UffdStats {
+                        copied: PAGES as u64,
+                        prefetched: PAGES as u64,
+                        ..UffdStats::default()
+                    }
+                );
+                region.serve(&Alternating, 0, |memory| {
+                    for i in 0..PAGES {
+                        let expected = Alternating
+                            .fill(i)
+                            .unwrap()
+                            .bytes()
+                            .map_or(0, |page| page[0]);
+                        assert_eq!(memory.read_u8(i * PAGE_BYTES), Some(expected));
+                    }
+                })?;
+                Ok(())
+            }
+        }
+        #[test]
+        #[ignore = "live userfaultfd benchmark, run in release with --ignored --nocapture"]
+        fn abba_resident_prefetch() {
+            if let Err(UffdError::Unavailable(reason)) = LazyRegion::new(PAGES) {
+                assert!(
+                    std::env::var_os("VESPER_REQUIRE_UFFD").is_none(),
+                    "missing faults required: {reason:?}"
+                );
+                eprintln!("resident prefetch skipped, userfaultfd unavailable: {reason:?}");
+                return;
+            }
+            let hot = HotSet::new(PAGES, &(0..PAGES).collect::<Vec<_>>()).unwrap();
+            measure_uffd(
+                "resident prefetch 2 MiB",
+                Prefetch::Rust(&hot),
+                Prefetch::Vesper(&hot),
+            );
+        }
     }
 
     /// An anonymous private mapping registered for missing-page faults. Each
@@ -1632,7 +2055,25 @@ mod uffd {
             if source.page_count() != self.reg.pages {
                 return Err(UffdError::InvalidRegion);
             }
-            self.reg.serve(&CopyFrom(source), fault_budget, touch)
+            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            if let Some(pages) = source.resident_pages() {
+                if pages.len() != self.reg.pages {
+                    return Err(UffdError::InvalidRegion);
+                }
+                return self.reg.exclusive(|stop| {
+                    super::uffd_port::run_reader(
+                        self.reg.fault_session(stop, fault_budget),
+                        &self.reg.unregistered,
+                        &pages,
+                        || touch(&self.reg.toucher()),
+                    )
+                });
+            }
+            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            let server = |session| super::uffd_port::serve_missing(session, source);
+            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            let server = &CopyFrom(source);
+            self.reg.serve(server, fault_budget, touch)
         }
 
         /// Resolves the hot set before any touch: one `UFFDIO_COPY` per run of
@@ -1650,6 +2091,19 @@ mod uffd {
                 return Err(UffdError::InvalidRegion);
             }
             let fd = self.reg.fd.as_raw_fd();
+            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            if let Some(pages) = source.resident_pages() {
+                if pages.len() != self.reg.pages {
+                    return Err(UffdError::InvalidRegion);
+                }
+                return super::uffd_port::prefetch_resident(
+                    fd,
+                    self.reg.base,
+                    self.reg.len,
+                    &pages,
+                    hot,
+                );
+            }
             let mut stats = UffdStats::default();
             let runs = hot
                 .runs(PREFETCH_BATCH_PAGES)
@@ -1979,9 +2433,34 @@ mod uffd {
         pub fn is_huge(&self) -> bool {
             self.huge
         }
+
+        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        pub(crate) fn from_resident(
+            view: &[Option<&[u8; PAGE_BYTES]>],
+            prefer_huge: bool,
+        ) -> Result<Self, UffdError> {
+            let (fd, huge) = super::uffd_port::snapshot_resident(view, prefer_huge)?;
+            Ok(Self {
+                file: snapshot_file(fd)?,
+                pages: view.len(),
+                huge,
+            })
+        }
+
         /// A sealed copy of `source` (e.g. a CAS slot).
         pub fn from_source<S: PageSource>(source: &S) -> Result<Self, UffdError> {
-            Self::build(source.page_count(), |i, page| {
+            let pages = source.page_count();
+            if pages == 0 || pages > MAX_LAZY_PAGES {
+                return Err(UffdError::InvalidRegion);
+            }
+            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            if let Some(view) = source.resident_pages() {
+                if view.len() != pages {
+                    return Err(UffdError::InvalidRegion);
+                }
+                return Self::from_resident(&view, false);
+            }
+            Self::build(pages, |i, page| {
                 let fill = source.fill(i)?;
                 Ok(match fill.bytes() {
                     Some(b) => {
@@ -2086,13 +2565,24 @@ mod uffd {
         where
             F: FnOnce(&Toucher<'_>) -> R,
         {
-            self.reg.serve(
-                &ContinueShared {
+            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            {
+                self.reg.exclusive(|stop| {
+                    super::uffd_port::run_reader(
+                        self.reg.fault_session(stop, fault_budget),
+                        &self.reg.unregistered,
+                        &[],
+                        || touch(&self.reg.toucher()),
+                    )
+                })
+            }
+            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            {
+                let server = &ContinueShared {
                     granule: self.reg.granule as u64,
-                },
-                fault_budget,
-                touch,
-            )
+                };
+                self.reg.serve(server, fault_budget, touch)
+            }
         }
         /// Maps each coalesced range with one `UFFDIO_CONTINUE` before any touch.
         /// Already mapped pages are retried one granule at a time. On a
@@ -2181,6 +2671,123 @@ mod uffd {
         pub fn is_empty(&self) -> bool {
             self.len == 0
         }
+
+        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        fn region(&self) -> super::host_binding::TouchRegion {
+            // The mapping remains live for 'a. Pass only its address to
+            // Vesper, since the server may populate it during any touch.
+            super::host_binding::TouchRegion {
+                base: self.base as u64,
+                capacity: self.len as u64,
+            }
+        }
+        /// First touch of a missing page blocks until the server fills it.
+        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        pub fn read_u8(&self, offset: usize) -> Option<u8> {
+            let mut byte = [0];
+            super::host_binding::host_touch_read(self.region(), offset as u64, &mut byte)
+                .then_some(byte[0])
+        }
+        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        pub fn write_u8(&self, offset: usize, value: u8) -> bool {
+            self.write_bytes(offset, &[value])
+        }
+        /// An out-of-range write returns false and leaves the mapping unchanged.
+        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        pub fn write_bytes(&self, offset: usize, bytes: &[u8]) -> bool {
+            super::host_binding::host_touch_write(self.region(), offset as u64, bytes)
+        }
+        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        pub fn read_page(&self, index: usize) -> Option<Box<[u8; PAGE_BYTES]>> {
+            let mut page = Box::new([0; PAGE_BYTES]);
+            super::host_binding::host_touch_page(self.region(), index as u64, &mut page[..])
+                .then_some(page)
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn atomic_touches_match_individual_bytes_and_reject_whole_invalid_ranges() {
+        const LEN: usize = PAGE_BYTES * 2;
+        let storage = (0..LEN).map(|i| AtomicU8::new(i as u8)).collect::<Vec<_>>();
+        let touch = Toucher {
+            base: storage.as_ptr() as usize,
+            len: LEN,
+            _region: PhantomData,
+        };
+        let snapshot = || {
+            storage
+                .iter()
+                .map(|b| b.load(Ordering::Acquire))
+                .collect::<Vec<_>>()
+        };
+        let page = touch.read_page(0).unwrap();
+        assert_eq!(page[..], snapshot()[..PAGE_BYTES]);
+        assert!(touch.write_bytes(PAGE_BYTES - 1, &[0xaa, 0x55]));
+        assert_eq!(storage[PAGE_BYTES - 1].load(Ordering::Acquire), 0xaa);
+        assert_eq!(storage[PAGE_BYTES].load(Ordering::Acquire), 0x55);
+        assert!(touch.write_u8(LEN - 1, 0xf1));
+        assert_eq!(storage[LEN - 1].load(Ordering::Acquire), 0xf1);
+        storage[LEN - 1].store(0x42, Ordering::Release);
+        assert_eq!(touch.read_u8(LEN - 1), Some(0x42));
+        let before = snapshot();
+        assert_eq!(touch.read_page(1).unwrap()[..], before[PAGE_BYTES..]);
+        assert!(touch.write_bytes(LEN, &[]));
+        assert!(!touch.write_bytes(LEN - 1, &[1, 2]));
+        assert!(!touch.write_bytes(LEN + 1, &[]));
+        for offset in [LEN, usize::MAX] {
+            assert_eq!(touch.read_u8(offset), None);
+            assert!(!touch.write_u8(offset, 1));
+            assert!(!touch.write_bytes(offset, &[0, 1]));
+        }
+        for index in [LEN / PAGE_BYTES, usize::MAX / PAGE_BYTES + 1, usize::MAX] {
+            assert!(touch.read_page(index).is_none());
+        }
+        assert_eq!(snapshot(), before);
+    }
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "benchmark, run in release with --ignored --nocapture"]
+    fn abba_atomic_page() {
+        use std::hint::black_box;
+        let storage = (0..PAGE_BYTES)
+            .map(|_| AtomicU8::new(0))
+            .collect::<Vec<_>>();
+        let touch = Toucher {
+            base: storage.as_ptr() as usize,
+            len: PAGE_BYTES,
+            _region: PhantomData,
+        };
+        let input = (0..PAGE_BYTES).map(|i| i as u8).collect::<Vec<_>>();
+        let baseline = || {
+            for (cell, &value) in storage.iter().zip(black_box(&input)) {
+                cell.store(value, Ordering::Release);
+            }
+            let mut page = Box::new([0; PAGE_BYTES]);
+            for (value, cell) in page.iter_mut().zip(&storage) {
+                *value = cell.load(Ordering::Acquire);
+            }
+            page
+        };
+        let candidate = || {
+            assert!(touch.write_bytes(0, black_box(&input)));
+            touch.read_page(0).unwrap()
+        };
+        assert_eq!(baseline()[..], input);
+        for cell in &storage {
+            cell.store(0, Ordering::Release);
+        }
+        assert_eq!(candidate()[..], input);
+        crate::port_abba::gate(
+            "atomic_page",
+            || u64::from(black_box(baseline())[PAGE_BYTES - 1]),
+            || u64::from(black_box(candidate())[PAGE_BYTES - 1]),
+        );
+    }
+
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    impl Toucher<'_> {
         fn byte(&self, offset: usize) -> Option<&AtomicU8> {
             if offset >= self.len {
                 return None;

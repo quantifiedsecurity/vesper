@@ -239,6 +239,13 @@ fn forked_clones_restore_with_their_own_generation() {
         let (mut clone, ticket) = image.fork(&mut auth).unwrap();
         clone.write(3 * PAGE_BYTES + 9, &[marker]).unwrap();
         let unseeded = LazyRegion::new(4).unwrap();
+        #[cfg(all(
+            feature = "vesper-port",
+            feature = "uffd",
+            target_os = "linux",
+            target_arch = "x86_64"
+        ))]
+        assert!(clone.resident_pages().is_none());
         assert_eq!(
             unseeded.serve(&clone, 8, |t| t.read_u8(0)).unwrap_err(),
             UffdError::Source {
@@ -250,12 +257,42 @@ fn forked_clones_restore_with_their_own_generation() {
             .reseed_after_fork(&root, &mut clone, CloneEntropy::gather().unwrap())
             .unwrap();
         let region = LazyRegion::new(4).unwrap();
-        let (view, stats) = region
-            .serve(&clone, 8, |t| {
+        let (view, stats, order) = region
+            .serve_recording(&clone, 8, |t| {
                 (0..4).map(|i| t.read_page(i).unwrap()).collect::<Vec<_>>()
             })
             .unwrap();
+        assert_eq!(order, [0, 1, 2, 3]);
         assert_eq!((stats.copied, stats.zeroed), (3, 1));
+        #[cfg(all(
+            feature = "vesper-port",
+            feature = "uffd",
+            target_os = "linux",
+            target_arch = "x86_64"
+        ))]
+        {
+            // Force the callback path on exactly the same source. Both
+            // sessions must observe the private writes and the zero page.
+            struct Dynamic<'a>(&'a ForkClone);
+            impl PageSource for Dynamic<'_> {
+                fn page_count(&self) -> usize {
+                    self.0.page_count()
+                }
+                fn fill(&self, index: usize) -> Result<PageFill<'_>, Error> {
+                    self.0.fill(index)
+                }
+            }
+            assert_eq!(clone.resident_pages().unwrap().len(), clone.page_count());
+            let (other, counters, indices) = LazyRegion::new(clone.page_count())
+                .unwrap()
+                .serve_recording(&Dynamic(&clone), 8, |t| {
+                    (0..4).map(|i| t.read_page(i).unwrap()).collect::<Vec<_>>()
+                })
+                .unwrap();
+            assert_eq!(view, other);
+            assert_eq!(stats, counters);
+            assert_eq!(order, indices);
+        }
         let wire = VmGenIdWire::decode(&view[2][128..128 + VMGENID_WIRE_BYTES]).unwrap();
         assert_eq!(wire.vm_gen_lo, epoch.fork_epoch_id);
         assert_eq!(wire.vm_gen_hi, 0x1234_5678);
@@ -270,6 +307,158 @@ fn forked_clones_restore_with_their_own_generation() {
     for (_, s) in views {
         s.retire();
     }
+}
+
+#[cfg(all(
+    feature = "vesper-port",
+    feature = "uffd",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[test]
+fn resident_reader_validates_table_and_joins_before_unwind() {
+    if !available("resident_reader_validates_table_and_joins_before_unwind") {
+        return;
+    }
+    struct Resident {
+        page: Box<[u8; PAGE_BYTES]>,
+        entries: usize,
+    }
+    impl PageSource for Resident {
+        fn page_count(&self) -> usize {
+            3
+        }
+        fn fill(&self, _: usize) -> Result<PageFill<'_>, Error> {
+            panic!("resident reader requested a dynamic fill")
+        }
+        fn resident_pages(&self) -> Option<Vec<Option<&[u8; PAGE_BYTES]>>> {
+            let mut table = vec![None; self.entries];
+            table[1] = Some(self.page.as_ref());
+            Some(table)
+        }
+    }
+    let mut source = Resident {
+        page: patterned(7),
+        entries: 2,
+    };
+    let region = LazyRegion::new(source.page_count()).unwrap();
+    assert_eq!(
+        region
+            .serve(&source, 3, |_| panic!("invalid source accepted"))
+            .unwrap_err(),
+        UffdError::InvalidRegion
+    );
+    source.entries = source.page_count();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        region.serve(&source, 1, |t| {
+            assert_eq!(t.read_page(1).as_ref(), Some(&source.page));
+            panic!("after resident copy")
+        })
+    }));
+    assert_eq!(
+        panic.unwrap_err().downcast_ref::<&str>(),
+        Some(&"after resident copy")
+    );
+    let (value, stats, order) = region
+        .serve_recording(&source, 1, |t| {
+            assert_eq!(t.read_u8(PAGE_BYTES), Some(7));
+            t.read_u8(2 * PAGE_BYTES)
+        })
+        .unwrap();
+    assert_eq!(value, Some(0));
+    assert_eq!(
+        stats,
+        UffdStats {
+            faults: 1,
+            zeroed: 1,
+            ..UffdStats::default()
+        }
+    );
+    assert_eq!(order, [2]);
+    assert_eq!(
+        region.serve(&source, 0, |t| t.read_u8(0)).unwrap_err(),
+        UffdError::FaultBudget
+    );
+    assert_eq!(
+        region.serve(&source, 3, |_| ()).unwrap_err(),
+        UffdError::InvalidRegion
+    );
+}
+
+#[cfg(all(
+    feature = "vesper-port",
+    feature = "uffd",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[test]
+fn resident_snapshot_and_prefetch_match_the_dynamic_source_across_batch_boundaries() {
+    use vesper_aether::hotset::{HotSet, PREFETCH_BATCH_PAGES};
+
+    const PAGES: usize = PREFETCH_BATCH_PAGES + 4;
+    struct Source {
+        page: Box<[u8; PAGE_BYTES]>,
+        resident: bool,
+    }
+    impl Source {
+        fn at(&self, i: usize) -> Option<&[u8; PAGE_BYTES]> {
+            i.is_multiple_of(3).then_some(self.page.as_ref())
+        }
+    }
+    impl PageSource for Source {
+        fn page_count(&self) -> usize {
+            PAGES
+        }
+        fn fill(&self, index: usize) -> Result<PageFill<'_>, Error> {
+            assert!(!self.resident, "resident source requested dynamic fill");
+            Ok(self.at(index).map_or(PageFill::Zero, PageFill::Borrowed))
+        }
+        fn resident_pages(&self) -> Option<Vec<Option<&[u8; PAGE_BYTES]>>> {
+            self.resident
+                .then(|| (0..PAGES).map(|i| self.at(i)).collect())
+        }
+    }
+    let direct = Source {
+        page: patterned(9),
+        resident: true,
+    };
+    let dynamic = Source {
+        page: patterned(9),
+        resident: false,
+    };
+    let file = SealedMemfd::from_source(&direct).unwrap();
+    let expected = SealedMemfd::from_source(&dynamic).unwrap();
+    assert_eq!(file.seals().unwrap(), expected.seals().unwrap());
+    assert_eq!(file.try_write(), expected.try_write());
+    for i in 0..PAGES {
+        assert_eq!(file.read_page(i).unwrap(), expected.read_page(i).unwrap());
+    }
+    if !available("resident_snapshot_and_prefetch_match_the_dynamic_source_across_batch_boundaries")
+    {
+        return;
+    }
+    let cold = PAGES - 2;
+    let pages: Vec<_> = (0..PAGES).filter(|i| *i != cold).collect();
+    let hot = HotSet::new(PAGES, &pages).unwrap();
+    let run = |source: &Source| {
+        let region = LazyRegion::new(PAGES).unwrap();
+        let prefetched = region.prefetch(source, &hot).unwrap();
+        let repeated = region.prefetch(source, &hot).unwrap();
+        assert_eq!(prefetched.copied, pages.len() as u64);
+        assert_eq!(prefetched.prefetched, pages.len() as u64);
+        assert_eq!(repeated.raced, pages.len() as u64);
+        assert_eq!(repeated.prefetched, 0);
+        let ((), stats, order) = region
+            .serve_recording(source, 1, |memory| {
+                for i in 0..PAGES {
+                    assert_eq!(memory.read_page(i).unwrap(), expected.read_page(i).unwrap());
+                }
+            })
+            .unwrap();
+        assert_eq!(order, [cold]);
+        (prefetched, repeated, stats)
+    };
+    assert_eq!(run(&direct), run(&dynamic));
 }
 
 struct Panicking;

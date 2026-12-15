@@ -440,6 +440,16 @@ impl SnapshotImage {
     pub fn page_bytes(&self, index: usize) -> Option<Option<&Page>> {
         self.inner.pages.get(index).map(|p| p.as_deref())
     }
+    // For sealing only. A frozen image cannot serve guest touches.
+    #[cfg(all(
+        feature = "vesper-port",
+        feature = "uffd",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    pub(crate) fn frozen_pages(&self) -> Vec<Option<&Page>> {
+        self.inner.pages.iter().map(Option::as_deref).collect()
+    }
     pub fn genid_location(&self) -> VmGenIdLocation {
         self.inner.genid
     }
@@ -665,6 +675,22 @@ impl ForkClone {
 impl PageSource for ForkClone {
     fn page_count(&self) -> usize {
         self.image.pages.len()
+    }
+    #[cfg(all(
+        feature = "vesper-port",
+        feature = "uffd",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    fn resident_pages(&self) -> Option<Vec<Option<&Page>>> {
+        if !self.reseeded {
+            return None;
+        }
+        let mut pages: Vec<_> = self.image.pages.iter().map(Option::as_deref).collect();
+        for (index, page) in &self.private {
+            pages[*index] = Some(page);
+        }
+        Some(pages)
     }
     fn fill(&self, index: usize) -> Result<PageFill<'_>, Error> {
         if !self.reseeded {
