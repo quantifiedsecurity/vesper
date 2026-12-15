@@ -96,6 +96,49 @@ mod reusable {
             actual.value
         }
 
+        // These two fixtures have no startup failure except fuel exhaustion.
+        fn spin_with_budget(
+            &mut self,
+            budget: u64,
+            loops: u64,
+        ) -> Option<vesper_nexus::interpreter::WasmRun> {
+            let mut guest = match self
+                .engine
+                .instantiate_with_fuel(&self.component, A, budget)
+            {
+                Ok(guest) => guest,
+                Err(PluginError::Instantiate(_)) => {
+                    assert_eq!(
+                        wasm_instantiate(&mut self.port, A, budget),
+                        Err(OUT_OF_FUEL),
+                        "budget {budget}"
+                    );
+                    return None;
+                }
+                Err(e) => panic!("{e:?}"),
+            };
+            let id = wasm_instantiate(&mut self.port, A, budget).unwrap();
+            assert_eq!(id, guest.instance_id());
+            self.check(&guest);
+            let expected = self.engine.call_run(&mut guest, scenario::SPIN, loops);
+            let actual = wasm_call(&mut self.port, id, scenario::SPIN, loops);
+            match expected {
+                Ok(value) => assert_eq!(
+                    (actual.status, actual.value),
+                    (OK, value as u64),
+                    "budget {budget}"
+                ),
+                Err(PluginError::OutOfFuel) => {
+                    assert_eq!(actual.status, OUT_OF_FUEL, "budget {budget}")
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(actual.consumed, guest.fuel_consumed());
+            self.check(&guest);
+            self.destroy(guest);
+            Some(actual)
+        }
+
         fn destroy(&mut self, guest: PluginInstance) {
             let id = guest.instance_id();
             let state = wasm_state(&self.port, id).unwrap();
@@ -654,11 +697,20 @@ mod reusable {
         let mut hosts = Hosts::new(&text, 2);
         let mut guest = hosts.instantiate(A, FUEL);
         let expected = hosts.run(&mut guest, scenario::SPIN, LOOPS);
+        let hosted_consumed = guest.fuel_consumed();
         hosts.destroy(guest);
         let args = [u64::from(scenario::SPIN), LOOPS];
+        for budget in 0..=hosted_consumed {
+            let direct = wasm_plugin(&bytes, &args, budget, A, &mut [], &mut []);
+            match hosts.spin_with_budget(budget, LOOPS) {
+                Some(run) => assert_eq!(direct, run, "budget {budget}"),
+                None => assert_eq!((direct.status, direct.consumed), (OUT_OF_FUEL, budget)),
+            }
+        }
         let run = |input: &[u8]| {
             let direct = wasm_plugin(input, &args, FUEL, A, &mut [], &mut []);
             assert_eq!((direct.status, direct.value), (OK, expected));
+            assert_eq!(direct.consumed, hosted_consumed);
             let mut job = wasm_job(input, &args, FUEL, A, QUANTUM).unwrap();
             let mut slices = 0;
             loop {
@@ -706,6 +758,68 @@ mod reusable {
         let unbounded = text.replace("(table 1 3 funcref)", "(table 1 funcref)");
         let bytes = wat::parse_str(&unbounded).unwrap();
         assert_eq!(run(unbounded.as_bytes()), run(&bytes));
+    }
+
+    #[test]
+    fn blob_fuel_boundaries_match_through_calls_traps_and_returns() {
+        const MAX_BUDGET: u64 = 80;
+        const ARG: u64 = 2;
+        let mut hosts = Hosts::new(BLOB_PLUGIN, 2);
+        for scenario in scenario::HAPPY..=scenario::BORROW_AFTER_DROP {
+            for budget in 0..=MAX_BUDGET {
+                let mut guest = hosts.instantiate(A, budget);
+                hosts.run(&mut guest, scenario, ARG);
+                hosts.destroy(guest);
+            }
+        }
+    }
+
+    #[test]
+    fn initializer_entry_is_charged_once_even_when_start_yields() {
+        use vesper_nexus::interpreter::{wasm_job, wasm_plugin, wasm_poll};
+        const RUN: &str = r#"(func (export "run") (param $s i32)"#;
+        const START: &str = r#"
+            (func $start (local $i i32)
+                (loop $more
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $more (i32.lt_u (local.get $i) (i32.const 10)))))
+            (start $start)
+        "#;
+        const QUANTUM: u64 = 1;
+        const LOOPS: u64 = 2;
+        let text = BLOB_PLUGIN.replace(RUN, &format!("{START}{RUN}"));
+        let binary = wat::parse_str(&text).unwrap();
+        let mut hosts = Hosts::new(&text, 0);
+        let mut guest = hosts.instantiate(A, FUEL);
+        let start = guest.fuel_consumed();
+        let value = hosts.run(&mut guest, scenario::SPIN, LOOPS);
+        let total = guest.fuel_consumed();
+        hosts.destroy(guest);
+        let args = [u64::from(scenario::SPIN), LOOPS];
+        for budget in 0..=total {
+            let direct = wasm_plugin(&binary, &args, budget, A, &mut [], &mut []);
+            let mut job = wasm_job(&binary, &args, budget, A, QUANTUM).unwrap();
+            match hosts.spin_with_budget(budget, LOOPS) {
+                Some(run) => assert_eq!(direct, run, "budget {budget}"),
+                None => assert_eq!((direct.status, direct.consumed), (OUT_OF_FUEL, budget)),
+            }
+            let mut yielded_in_start = false;
+            loop {
+                let event = wasm_poll(&mut job, &mut [], &mut []);
+                if event.status != PREEMPTED {
+                    assert_eq!(event, direct);
+                    break;
+                }
+                yielded_in_start |= event.consumed < start;
+            }
+            if budget == total {
+                assert!(yielded_in_start);
+                assert_eq!(
+                    (direct.status, direct.value, direct.consumed),
+                    (OK, value, total)
+                );
+            }
+        }
     }
 
     #[test]

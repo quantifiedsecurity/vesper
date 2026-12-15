@@ -853,6 +853,7 @@ pub fn execute(
         inout mem,
         budget,
         inout consumed,
+        component,
         tenant,
         inout slots,
         inout tickets,
@@ -896,6 +897,7 @@ pub fn resume_guest(
     inout mem: Slice[u8],
     budget: u64,
     inout consumed: u64,
+    blob_host: bool,
     tenant: u64,
     inout slots: Slice[BlobSlot],
     inout tickets: Slice[BlobSlot],
@@ -909,6 +911,7 @@ pub fn resume_guest(
         inout mem,
         budget,
         inout consumed,
+        blob_host,
         tenant,
         inout slots,
         inout tickets,
@@ -965,6 +968,21 @@ fn host_args(
     }
 }
 
+// Wasmtime checks for an empty interval after charging the function
+// entry. Other callers retain their strict per-instruction budget.
+fn charge_entry(
+    inout charged: u64,
+    budget: u64,
+    blob_host: bool,
+    inout consumed: u64
+) eff [Fail[u64]] {
+    charge(inout charged, budget, ENTRY_COST, inout consumed);
+    if blob_host && charged == budget {
+        consumed = charged;
+        Fail::raise(OUT_OF_FUEL);
+    }
+}
+
 fn run(
     in module: Module,
     in program: Program,
@@ -972,6 +990,7 @@ fn run(
     inout mem: Slice[u8],
     budget: u64,
     inout consumed: u64,
+    blob_host: bool,
     tenant: u64,
     inout slots: Slice[BlobSlot],
     inout tickets: Slice[BlobSlot],
@@ -1015,6 +1034,11 @@ fn run(
         // A trap drops the active stack, never partial guest state.
         swap(inout vm, inout storage.idle);
         let first = if initializing {
+            // The blob host also pays for entering the module initializer.
+            // Resuming a suspended start bypasses this entire branch.
+            if blob_host {
+                charge_entry(inout charged, budget, blob_host, inout consumed);
+            }
             // Module startup calls the guest's start function. Wasmtime
             // meters that call separately from the guest's entry cost.
             charge(inout charged, budget, cost(CALL), inout consumed);
@@ -1031,7 +1055,7 @@ fn run(
             );
             module.entry
         };
-        charge(inout charged, budget, ENTRY_COST, inout consumed);
+        charge_entry(inout charged, budget, blob_host, inout consumed);
         enter(in module, in program, first, inout vm)
     };
     let mut token = timer.token;
@@ -1063,7 +1087,7 @@ fn run(
                                 vm.stack.push(value);
                                 vm.stack.push(value);
                                 timer.phase = POST_RETURN;
-                                charge(inout charged, budget, ENTRY_COST, inout consumed);
+                                charge_entry(inout charged, budget, blob_host, inout consumed);
                                 active = enter(in module, in program, module.post, inout vm);
                                 continue;
                             }
@@ -1080,7 +1104,7 @@ fn run(
                                 inout storage
                             );
                             active = enter(in module, in program, module.entry, inout vm);
-                            charge(inout charged, budget, ENTRY_COST, inout consumed);
+                            charge_entry(inout charged, budget, blob_host, inout consumed);
                             continue;
                         },
                     };
@@ -1107,7 +1131,14 @@ fn run(
         let op = inst.op;
         let mut checkpoint = op == LOOP;
         active.pc = active.pc +% 1;
-        charge(inout charged, budget, cost(op), inout consumed);
+        // Wasmtime batches scalar costs between fuel checks. A plugin can
+        // finish a straight-line block at zero remaining fuel. Guest entries
+        // and loop headers check the counter before executing another block.
+        if blob_host {
+            charged = fuel_charge(budget -% charged, charged, cost(op)).consumed;
+        } else {
+            charge(inout charged, budget, cost(op), inout consumed);
+        }
         // Calls and explicit traps publish pending fuel. Hardware traps
         // expose the last published counter in Wasmtime's Store.
         let tail = op == RETURN_CALL || op == RETURN_CALL_INDIRECT || op == RETURN_CALL_REF;
@@ -1369,7 +1400,7 @@ fn run(
         } else if op == RESUME {
             let mut next = claim(inout dormant, pop(inout vm.stack), inout gc.scratch);
             if !next.started {
-                charge(inout charged, budget, ENTRY_COST, inout consumed);
+                charge_entry(inout charged, budget, blob_host, inout consumed);
             }
             retained = retained -% weight(in next.fiber);
             swap(inout active, inout next.fiber.active);
@@ -1516,7 +1547,7 @@ fn run(
                     checkpoint = true;
                     let callee = inst.arg -% module.imports.len();
                     active = enter(in module, in program, callee, inout vm);
-                    charge(inout charged, budget, ENTRY_COST, inout consumed);
+                    charge_entry(inout charged, budget, blob_host, inout consumed);
                 },
             }
         } else if op == SIMD {
@@ -1647,6 +1678,10 @@ fn run(
             let b = pop(inout vm.stack);
             let a = pop(inout vm.stack);
             vm.stack.push(binary(op, a, b));
+        }
+        if blob_host && checkpoint && charged == budget {
+            consumed = charged;
+            return Fail::raise(OUT_OF_FUEL);
         }
         // Wasmtime checks the current fuel interval at loop headers
         // and guest function entries. A slice can therefore finish a
