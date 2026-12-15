@@ -36,6 +36,11 @@ const WIDTH: u64 = 120;
 const TOO_WIDE: u64 = 2147483648;
 const NODES: u64 = 4;
 const TYPED_LEN: u64 = 5;
+// Two edits made before either is drained keep their own text.
+const FIRST_EDIT: Str = "a";
+const SECOND_EDIT: Str = "ab";
+const FIRST_EDIT_LEN: u64 = 1;
+const SECOND_EDIT_LEN: u64 = 2;
 
 struct TreeBuf {
     words: ChunkSeq[u64],
@@ -133,7 +138,7 @@ fn tree(in label: Str, first: u64, second: u64, third: u64, enabled: u64, width:
 fn mount(inout ui: Gtk, in b: TreeBuf) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
     match render(inout ui, true, in b.words.as_slice(), in b.text.as_slice()) {
         Result::Ok(_) => {
-            pump(in ui);
+            pump(inout ui);
             audit(in ui, in b.words.as_slice(), in b.text.as_slice())
         },
         Result::Err(_) => false,
@@ -153,7 +158,7 @@ fn check_rejection(
             _ => return failure(in "the wide tree was rejected for the wrong reason"),
         },
     }
-    pump(in ui);
+    pump(inout ui);
     if !audit(in ui, in current.words.as_slice(), in current.text.as_slice()) {
         return failure(in "a rejected update changed the native tree");
     }
@@ -163,10 +168,10 @@ fn check_rejection(
 fn check_events(
     inout ui: Gtk
 ) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[StdFs], Ffi[AuraGobject]] {
-    if !click(in ui, BUTTON) {
+    if !click(inout ui, BUTTON) {
         return failure(in "the click was refused");
     }
-    pump(in ui);
+    pump(inout ui);
     match next_event(inout ui) {
         Option::Some(e) => {
             if e.handler != CLICK_HANDLER {
@@ -175,10 +180,10 @@ fn check_events(
         },
         Option::None => return failure(in "the click was not routed"),
     }
-    if !type_text(in ui, FIELD, in TYPED.as_bytes()) {
+    if !type_text(inout ui, FIELD, in TYPED.as_bytes()) {
         return failure(in "the edit was refused");
     }
-    pump(in ui);
+    pump(inout ui);
     match next_event(inout ui) {
         Option::Some(e) => {
             if e.handler != CHANGE_HANDLER || e.text_len != TYPED_LEN {
@@ -191,9 +196,35 @@ fn check_events(
         },
         Option::None => return failure(in "the edit was not routed"),
     }
-    match next_event(inout ui) {
-        Option::Some(_) => failure(in "an unexpected extra event was queued"),
-        Option::None => true,
+    if !type_text(inout ui, FIELD, in FIRST_EDIT.as_bytes())
+        || !type_text(inout ui, FIELD, in SECOND_EDIT.as_bytes())
+    {
+        return failure(in "a queued edit was refused");
+    }
+    // GTK replaces an entry's text as a delete then an insert, so each edit
+    // may emit an intermediate empty `changed` first; the texts that matter
+    // arrive in order.
+    if !edits_keep_their_text(inout ui) {
+        return failure(in "a queued edit lost the text it was emitted with");
+    }
+    true
+}
+
+fn edits_keep_their_text(inout ui: Gtk) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
+    let mut saw_first = false;
+    let mut saw_second = false;
+    loop {
+        match next_event(inout ui) {
+            Option::Some(e) => {
+                if e.text_len == FIRST_EDIT_LEN {
+                    saw_first = true;
+                }
+                if e.text_len == SECOND_EDIT_LEN && saw_first {
+                    saw_second = true;
+                }
+            },
+            Option::None => return saw_second,
+        }
     }
 }
 
@@ -225,7 +256,7 @@ fn run(inout ui: Gtk) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]
         Result::Ok(_) => (),
         Result::Err(_) => return failure(in "the unmount was refused"),
     }
-    pump(in ui);
+    pump(inout ui);
     if live_widgets(in ui) != 0 {
         return failure(in "widgets survived the unmount");
     }

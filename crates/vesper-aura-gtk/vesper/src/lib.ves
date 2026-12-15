@@ -184,6 +184,15 @@ pub linear struct Gtk {
     sub_widget: ChunkSeq[u64],
     sub_event: ChunkSeq[u64],
     sub_handle: ChunkSeq[u64],
+    // Signals collected from the queue, each with the text the entry held
+    // when it was collected: the subscription (0 once disconnected), where
+    // its text starts and its length.
+    pend_sub: ChunkSeq[u64],
+    pend_start: ChunkSeq[u64],
+    pend_len: ChunkSeq[u64],
+    pend_text: ChunkSeq[u8],
+    // The first pending signal `next_event` has not returned.
+    pend_head: u64,
     // The text of the event `next_event` returned last.
     event_text_bytes: ChunkSeq[u8]
 }
@@ -261,6 +270,11 @@ pub fn open(
         sub_widget: ChunkSeq::new[u64](),
         sub_event: ChunkSeq::new[u64](),
         sub_handle: ChunkSeq::new[u64](),
+        pend_sub: ChunkSeq::new[u64](),
+        pend_start: ChunkSeq::new[u64](),
+        pend_len: ChunkSeq::new[u64](),
+        pend_text: ChunkSeq::new[u8](),
+        pend_head: 0,
         event_text_bytes: ChunkSeq::new[u8]()
     })
 }
@@ -292,6 +306,11 @@ pub fn close(
         sub_widget,
         sub_event,
         sub_handle,
+        pend_sub,
+        pend_start,
+        pend_len,
+        pend_text,
+        pend_head,
         event_text_bytes
     } = ui;
     AuraGtk::gtk_window_set_child(window, NULL);
@@ -347,12 +366,14 @@ pub fn present(in ui: Gtk) eff [Ffi[AuraGtk]] {
 
 // Run the GLib main context until nothing is pending (bounded), so GTK
 // processes layout, signals and focus changes.
-pub fn pump(in ui: Gtk) eff [Ffi[AuraGlib]] {
+pub fn pump(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
     for _ in 0..DRAIN_ROUNDS {
         if AuraGlib::g_main_context_pending(NULL) == 0 {
             return;
         }
         let _ = AuraGlib::g_main_context_iteration(NULL, POLL_BLOCKING);
+        // Keep each signal's text as of the iteration that emitted it.
+        collect(inout ui);
     }
 }
 
@@ -852,10 +873,11 @@ fn replay(
                 put(inout ui.changed_id, serial, 0);
             }
         }
-        // A signal queued before the disconnect belongs to this subscription
+        // A signal emitted before the disconnect belongs to this subscription
         // generation: drop it so a replacement on the same object cannot
         // inherit it.
-        purge_queue(ui.queue, object);
+        collect(inout ui);
+        forget_pending(inout ui, o.a);
         put(inout ui.sub_object, o.a, NULL);
         return true;
     }
@@ -925,6 +947,8 @@ pub fn render(
     if ui.poisoned {
         return Result::Err(UiFault::Poisoned);
     }
+    // Signals emitted so far belong to the subscriptions they were emitted on.
+    collect(inout ui);
     let p = reconciler_prepare(in ui.core, has_tree, in words, in text);
     reconciler_reserve(inout ui.core, in p);
     match prepared_fault(in p) {
@@ -972,20 +996,49 @@ pub fn render(
 
 // ---- events ---------------------------------------------------------------
 
-// Remove every queued signal of `object`, keeping the order of the others.
-fn purge_queue(queue: u64, object: u64) eff [Ffi[AuraGlib]] {
-    let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    loop {
-        let queued = AuraGlib::g_async_queue_try_pop(queue);
-        if queued == NULL {
-            break;
-        }
-        if queued != object {
-            kept.push(queued);
-        }
+// Move every queued signal into the pending list, reading an entry's text
+// now so the event keeps the payload it was emitted with.
+fn collect(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
+    // Every pending signal was delivered: reclaim the buffers before adding more.
+    if ui.pend_head >= ui.pend_sub.len() {
+        ui.pend_sub.clear();
+        ui.pend_start.clear();
+        ui.pend_len.clear();
+        ui.pend_text.clear();
+        ui.pend_head = 0;
     }
-    for i in 0..kept.len() {
-        AuraGlib::g_async_queue_push(queue, word(in kept.as_slice(), i));
+    loop {
+        let object = AuraGlib::g_async_queue_try_pop(ui.queue);
+        if object == NULL {
+            return;
+        }
+        // GTK queued the emitting object: find the live subscription on it.
+        let subscription = subscription_of(in ui, object);
+        if subscription == NULL {
+            continue;
+        }
+        let start = ui.pend_text.len();
+        if word(in ui.sub_event.as_slice(), subscription) == EVENT_CHANGED {
+            let w = word(
+                in ui.widget.as_slice(),
+                word(in ui.sub_widget.as_slice(), subscription)
+            );
+            if let Option::Some(t) = AuraGtk::gtk_editable_get_text(w) {
+                ui.pend_text.extend(in t.as_slice());
+            }
+        }
+        ui.pend_sub.push(subscription);
+        ui.pend_start.push(start);
+        ui.pend_len.push(wrapping_sub(ui.pend_text.len(), start));
+    }
+}
+
+// Drop the pending signals of a subscription that was disconnected.
+fn forget_pending(inout ui: Gtk, subscription: u64) {
+    for i in ui.pend_head..ui.pend_sub.len() {
+        if word(in ui.pend_sub.as_slice(), i) == subscription {
+            put(inout ui.pend_sub, i, 0);
+        }
     }
 }
 
@@ -1004,28 +1057,33 @@ fn subscription_of(in ui: Gtk, object: u64) -> u64 {
 // readable through `event_text` until the next call. Run `pump` first so GTK
 // has emitted what the user did.
 pub fn next_event(inout ui: Gtk) -> Option[UiEvent] eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
+    collect(inout ui);
     loop {
-        let object = AuraGlib::g_async_queue_try_pop(ui.queue);
-        if object == NULL {
+        let at = ui.pend_head;
+        if at >= ui.pend_sub.len() {
+            ui.pend_sub.clear();
+            ui.pend_start.clear();
+            ui.pend_len.clear();
+            ui.pend_text.clear();
+            ui.pend_head = 0;
             return Option::None;
         }
-        // GTK queued the emitting object: find the live subscription on it.
-        // One disconnected after its signal was queued is stale.
-        let subscription = subscription_of(in ui, object);
-        if subscription == NULL {
+        ui.pend_head = wrapping_add(at, 1);
+        let subscription = word(in ui.pend_sub.as_slice(), at);
+        // A subscription disconnected after its signal was collected is stale.
+        if subscription == NULL || word(in ui.sub_object.as_slice(), subscription) == NULL {
             continue;
         }
         match recorder_dispatch(in ui.shadow, ui.session, subscription) {
             Result::Ok(handler) => {
                 ui.event_text_bytes.clear();
-                if word(in ui.sub_event.as_slice(), subscription) == EVENT_CHANGED {
-                    let w = word(
-                        in ui.widget.as_slice(),
-                        word(in ui.sub_widget.as_slice(), subscription)
-                    );
-                    if let Option::Some(t) = AuraGtk::gtk_editable_get_text(w) {
-                        ui.event_text_bytes.extend(in t.as_slice());
-                    }
+                let start = word(in ui.pend_start.as_slice(), at);
+                let len = word(in ui.pend_len.as_slice(), at);
+                for i in 0..len {
+                    ui.event_text_bytes.push(match ui.pend_text.try_get(wrapping_add(start, i)) {
+                        Option::Some(b) => b,
+                        Option::None => 0,
+                    });
                 }
                 return Option::Some(UiEvent {
                     subscription: subscription,
@@ -1049,7 +1107,7 @@ pub fn event_text(in ui: Gtk, inout buf: ChunkSeq[u8]) -> u64 {
 
 // Activate the button mounted for `key` as a click does. False if there is no
 // such button.
-pub fn click(in ui: Gtk, key: u64) -> bool eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+pub fn click(inout ui: Gtk, key: u64) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
     match reconciler_widget(in ui.core, key) {
         Option::Some(serial) => {
             if word(in ui.kind.as_slice(), serial) != KIND_BUTTON {
@@ -1057,10 +1115,12 @@ pub fn click(in ui: Gtk, key: u64) -> bool eff [Ffi[AuraGtk], Ffi[AuraGobject]] 
             }
             // What a user click ends in: the button emits `clicked`.
             let w = word(in ui.widget.as_slice(), serial);
-            match AuraGobject::g_signal_emit_by_name(w, in SIGNAL_CLICKED.as_bytes()) {
+            let emitted = match AuraGobject::g_signal_emit_by_name(w, in SIGNAL_CLICKED.as_bytes()) {
                 Result::Ok(_) => true,
                 Result::Err(_) => false,
-            }
+            };
+            collect(inout ui);
+            emitted
         },
         Option::None => false,
     }
@@ -1068,13 +1128,15 @@ pub fn click(in ui: Gtk, key: u64) -> bool eff [Ffi[AuraGtk], Ffi[AuraGobject]] 
 
 // Type `text` into the entry mounted for `key`, as a user edit (it emits
 // `changed`). False if there is no such entry.
-pub fn type_text(in ui: Gtk, key: u64, in text: Slice[u8]) -> bool eff [Ffi[AuraGtk]] {
+pub fn type_text(inout ui: Gtk, key: u64, in text: Slice[u8]) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
     match reconciler_widget(in ui.core, key) {
         Option::Some(serial) => {
             if word(in ui.kind.as_slice(), serial) != KIND_INPUT {
                 return false;
             }
-            set_text(word(in ui.widget.as_slice(), serial), in text)
+            let ok = set_text(word(in ui.widget.as_slice(), serial), in text);
+            collect(inout ui);
+            ok
         },
         Option::None => false,
     }
