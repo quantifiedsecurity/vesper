@@ -90,6 +90,18 @@ const PROP_LEN: u64 = 4;
 // SetRoot's `a` word when a root is present.
 const ROOT_PRESENT: u64 = 1;
 
+// Stylesheets: the largest one `load_css` takes, GTK_STYLE_PROVIDER_PRIORITY_USER,
+// and where the parse error handler reads: a GtkCssLocation (five size_t words)
+// holds the line at word two and the character in the line at word four; a
+// GError holds its message pointer after the domain and code.
+pub const MAX_CSS_BYTES: u64 = 65536;
+const CSS_PRIORITY_USER: u32 = 800;
+const CSS_LOCATION_LINES: u64 = 16;
+const CSS_LOCATION_LINE_CHARS: u64 = 32;
+const GERROR_MESSAGE: u64 = 8;
+const CSS_ERROR_SEPARATOR: Str = ": ";
+const CSS_POSITION_SEPARATOR: Str = ":";
+
 // Virtual lists. Most rows one may have: the model holds one small string per
 // row; row widgets exist only for the visible rows.
 pub const MAX_VIRTUAL_ROWS: u64 = 1000000;
@@ -110,6 +122,9 @@ const LIST_SCROLL_NONE: u32 = 0;
 const LIST_WIDGET_NAME: Str = "aura-virtual-list";
 // A row label is start aligned.
 const START_XALIGN: f32 = 0.0;
+const DECIMAL_BASE: u64 = 10;
+const MAX_POWER_OF_TEN: u64 = 1000000000000000000;
+const DIGIT_ZERO: u8 = 48;
 // No spec / not found.
 const NOT_FOUND: u64 = 18446744073709551615;
 // `settle`: the most rounds it waits for frames, and the pause between them.
@@ -141,6 +156,7 @@ const CONNECT_DEFAULT: i32 = 0;
 const SIGNAL_SETUP: Str = "setup";
 const SIGNAL_BIND: Str = "bind";
 const SIGNAL_UNBIND: Str = "unbind";
+const SIGNAL_PARSING_ERROR: Str = "parsing-error";
 const SIGNAL_CLICKED: Str = "clicked";
 const SIGNAL_CHANGED: Str = "changed";
 const SIGNAL_ENTER: Str = "enter";
@@ -175,6 +191,8 @@ pub copy enum UiFault {
     NoDisplay,
     // Every close decision number was used.
     CloseExhausted,
+    // A stylesheet had parse errors (see `css_errors`); nothing was loaded.
+    CssRejected,
     // A decoration does not fit the node it names (a layout on a
     // non-container) or is out of range.
     StyleMismatch,
@@ -304,7 +322,12 @@ pub linear struct Gtk {
     // Row texts the host has not supplied yet: spec and row, read from req_head.
     req_spec: ChunkSeq[u64],
     req_row: ChunkSeq[u64],
-    req_head: u64
+    req_head: u64,
+    // The stylesheets `load_css` added, and why the last one was refused:
+    // `line:column: message` texts separated by NUL.
+    css_providers: ChunkSeq[u64],
+    css_errors: ChunkSeq[u8],
+    css_error_count: u64
 }
 
 // What `close` reports: GTK widgets this backend created, and how many were
@@ -436,7 +459,10 @@ pub fn open(
         bnd_row: ChunkSeq::new[u64](),
         req_spec: ChunkSeq::new[u64](),
         req_row: ChunkSeq::new[u64](),
-        req_head: 0
+        req_head: 0,
+        css_providers: ChunkSeq::new[u64](),
+        css_errors: ChunkSeq::new[u8](),
+        css_error_count: 0
     })
 }
 
@@ -505,9 +531,13 @@ pub fn close(
         bnd_row,
         req_spec,
         req_row,
-        req_head
+        req_head,
+        css_providers,
+        css_errors,
+        css_error_count
     } = ui;
     AuraGtk::gtk_window_set_child(window, NULL);
+    drop_providers(window, in css_providers.as_slice());
     // Release the reference this backend holds on every widget it created and
     // did not destroy (each is owned by `widget` through g_object_ref_sink).
     for i in 0..widget.len() {
@@ -1339,6 +1369,144 @@ pub fn resolve_close(
     Result::Ok(())
 }
 
+// ---- stylesheets ------------------------------------------------------------
+
+// GTK calls this for each parse error while a stylesheet loads. The section and
+// error are only valid now, so queue what they say: the line, the column and a
+// copy of the message.
+fn css_error(
+    provider: u64,
+    section: u64,
+    error: u64,
+    queue: u64
+) eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraLibc]] {
+    let start = AuraGtk::gtk_css_section_get_start_location(section);
+    let line = AuraGlib::g_atomic_pointer_get(wrapping_add(start, CSS_LOCATION_LINES));
+    let column = AuraGlib::g_atomic_pointer_get(wrapping_add(start, CSS_LOCATION_LINE_CHARS));
+    let message = AuraLibc::strdup(AuraGlib::g_atomic_pointer_get(wrapping_add(
+        error,
+        GERROR_MESSAGE
+    )));
+    // One-based, as the Rust backend reports them (and never NULL).
+    AuraGlib::g_async_queue_push(queue, wrapping_add(line, 1));
+    AuraGlib::g_async_queue_push(queue, wrapping_add(column, 1));
+    AuraGlib::g_async_queue_push(queue, message);
+}
+
+// `n` in decimal, appended to `buf`.
+fn push_decimal(inout buf: ChunkSeq[u8], n: u64) {
+    let mut rest = n;
+    let mut ten: u64 = 1;
+    while ten < MAX_POWER_OF_TEN && rest >= wrapping_mul(ten, DECIMAL_BASE) {
+        ten = wrapping_mul(ten, DECIMAL_BASE);
+    }
+    loop {
+        let mut digit: u8 = 0;
+        while rest >= ten {
+            rest = wrapping_sub(rest, ten);
+            digit = wrapping_add(digit, 1);
+        }
+        buf.push(wrapping_add(DIGIT_ZERO, digit));
+        if ten == 1 {
+            return;
+        }
+        // The next lower power of ten.
+        let mut lower: u64 = 1;
+        while wrapping_mul(lower, DECIMAL_BASE) < ten {
+            lower = wrapping_mul(lower, DECIMAL_BASE);
+        }
+        ten = lower;
+    }
+}
+
+// Load `css` for the window's display at user priority. Any parse error
+// rejects the whole stylesheet: nothing stays loaded, and `css_errors` says why.
+pub fn load_css(
+    inout ui: Gtk,
+    in css: Slice[u8]
+) -> Result[Unit, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    ui.css_errors.clear();
+    ui.css_error_count = 0;
+    if css.len() > MAX_CSS_BYTES {
+        return Result::Err(UiFault::Unsupported);
+    }
+    let provider = AuraGtk::gtk_css_provider_new();
+    let queue = AuraGlib::g_async_queue_new();
+    let id = AuraGobject::connect_css(
+        provider,
+        intern(in SIGNAL_PARSING_ERROR.as_bytes()),
+        css_error,
+        queue,
+        NULL,
+        CONNECT_DEFAULT
+    );
+    let loaded = match AuraGtk::gtk_css_provider_load_from_string(provider, in css) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    AuraGobject::g_signal_handler_disconnect(provider, id);
+    loop {
+        let line = AuraGlib::g_async_queue_try_pop(queue);
+        if line == NULL {
+            break;
+        }
+        let column = AuraGlib::g_async_queue_try_pop(queue);
+        let message = AuraGlib::g_async_queue_try_pop(queue);
+        // The handler queued the one-based line and column.
+        push_decimal(inout ui.css_errors, line);
+        ui.css_errors.extend(in CSS_POSITION_SEPARATOR.as_bytes());
+        push_decimal(inout ui.css_errors, column);
+        ui.css_errors.extend(in CSS_ERROR_SEPARATOR.as_bytes());
+        if let Result::Ok(Option::Some(text)) = AuraLibc::text_at(message, in "".as_bytes()) {
+            ui.css_errors.extend(in text.as_slice());
+        }
+        ui.css_errors.push(0);
+        ui.css_error_count = wrapping_add(ui.css_error_count, 1);
+        AuraLibc::free(message);
+    }
+    AuraGlib::g_async_queue_unref(queue);
+    if !loaded {
+        AuraGobject::g_object_unref(provider);
+        return Result::Err(UiFault::Unsupported);
+    }
+    if ui.css_error_count != 0 {
+        AuraGobject::g_object_unref(provider);
+        return Result::Err(UiFault::CssRejected);
+    }
+    AuraGtk::gtk_style_context_add_provider_for_display(
+        AuraGtk::gtk_widget_get_display(ui.window),
+        provider,
+        CSS_PRIORITY_USER
+    );
+    ui.css_providers.push(provider);
+    Result::Ok(())
+}
+
+// Why the last `load_css` was refused: each error as `line:column: message`
+// followed by a NUL, appended to `texts`; returns how many.
+pub fn css_errors(in ui: Gtk, inout texts: ChunkSeq[u8]) -> u64 {
+    texts.extend(in ui.css_errors.as_slice());
+    ui.css_error_count
+}
+
+// Remove every stylesheet `load_css` added.
+pub fn clear_css(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    drop_providers(ui.window, in ui.css_providers.as_slice());
+    ui.css_providers.clear();
+}
+
+fn drop_providers(window: u64, in providers: Slice[u64]) eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    if providers.len() == 0 {
+        return;
+    }
+    let display = AuraGtk::gtk_widget_get_display(window);
+    for i in 0..providers.len() {
+        let provider = word(in providers, i);
+        AuraGtk::gtk_style_context_remove_provider_for_display(display, provider);
+        AuraGobject::g_object_unref(provider);
+    }
+}
+
 // ---- virtual lists ----------------------------------------------------------
 //
 // A key can host a virtual list: a `GtkListView` over a model of blank rows
@@ -1780,8 +1948,12 @@ pub fn supply_row(
     shown
 }
 
-// The recycling counters of the list at `key`.
-pub fn list_stats(in ui: Gtk, key: u64) -> Option[ListStats] eff [Ffi[AuraGlib]] {
+// The recycling counters of the list at `key`, after servicing the pending bind and unbind events.
+pub fn list_stats(
+    inout ui: Gtk,
+    key: u64
+) -> Option[ListStats] eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+    service_lists(inout ui);
     let s = spec_of(in ui, key);
     if s == NOT_FOUND || word(in ui.sp_serial.as_slice(), s) == 0 {
         return Option::None;

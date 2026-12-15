@@ -7,10 +7,10 @@ use @vesper/aura-gtk::{
     EVENT_CHANGED, EVENT_CLICK, EVENT_FOCUSED, Gtk, KIND_BUTTON, KIND_CONTAINER, KIND_INPUT,
     KIND_TEXT, LAYOUT_GRID, LAYOUT_HSTACK, LAYOUT_VSTACK, Layout, PROP_ENABLED, PROP_TEXT,
     PROP_VALUE, PROP_WIDTH, TAG_BOOL, TAG_INT, TAG_TEXT, UiFault, audit, click, close,
-    MAX_VIRTUAL_ROWS, close_coalesced, close_state, event_text, layout_none, list_stats,
-    live_widgets, next_event, next_row_request, open, present, press_close, pump, render,
-    resolve_close, scroll_virtual_list, set_style, set_virtual_list, settle, supply_row, take_close,
-    type_text, visible_rows
+    MAX_CSS_BYTES, MAX_VIRTUAL_ROWS, clear_css, close_coalesced, css_errors, load_css, close_state,
+    event_text, layout_none, list_stats, live_widgets, next_event, next_row_request, open, present,
+    press_close, pump, render, resolve_close, scroll_virtual_list, set_style, set_virtual_list,
+    settle, supply_row, take_close, type_text, visible_rows
 };
 
 const SUCCESS_MARKER: Str = "GTK mount, update, reorder, events, rejection and unmount passed\n";
@@ -74,6 +74,13 @@ const ROW_ZERO: Str = "row 0";
 const ITEM_ZERO: Str = "item 0";
 const DECIMAL_BASE_CHAR: u8 = 48;
 const LIST_SERVE_ROUNDS: u64 = 20;
+// Stylesheets.
+const CSS_GOOD: Str = "label { color: red; }";
+const CSS_BAD: Str = "label { color: ; }";
+const LINE_ONE: u8 = 49;
+const COLON: u8 = 58;
+const SPACE: u8 = 32;
+const CSS_WITH_NUL: Str = "label {\0}";
 // Session close states (Reconciler.close_state).
 const CLOSE_OPEN: u64 = 0;
 const CLOSE_PENDING: u64 = 1;
@@ -556,6 +563,51 @@ fn run(inout ui: Gtk) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]
     true
 }
 
+// A stylesheet loads, one with a parse error is refused with its position and
+// message, and the loaded ones can be cleared.
+fn check_css(
+    inout ui: Gtk
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    match load_css(inout ui, in CSS_GOOD.as_bytes()) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return failure(in "a valid stylesheet was refused"),
+    }
+    match load_css(inout ui, in CSS_BAD.as_bytes()) {
+        Result::Err(_) => (),
+        Result::Ok(_) => return failure(in "a stylesheet with a parse error was loaded"),
+    }
+    let mut texts: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let count = css_errors(in ui, inout texts);
+    if count == 0
+        || word_at(in texts.as_slice(), 0) != LINE_ONE
+        || word_at(in texts.as_slice(), 1) != COLON
+    {
+        return failure(in "the parse error has no position");
+    }
+    // Refused for other reasons, with no parse error to report.
+    match load_css(inout ui, in CSS_WITH_NUL.as_bytes()) {
+        Result::Err(_) => (),
+        Result::Ok(_) => return failure(in "a stylesheet with a NUL was accepted"),
+    }
+    let mut none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if css_errors(in ui, inout none) != 0 {
+        return failure(in "a stylesheet with a NUL reported a parse error");
+    }
+    let mut big: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _ in 0..wrapping_add(MAX_CSS_BYTES, 1) {
+        big.push(SPACE);
+    }
+    match load_css(inout ui, in big.as_slice()) {
+        Result::Err(_) => (),
+        Result::Ok(_) => return failure(in "an oversized stylesheet was accepted"),
+    }
+    clear_css(inout ui);
+    match load_css(inout ui, in CSS_GOOD.as_bytes()) {
+        Result::Ok(_) => true,
+        Result::Err(_) => failure(in "a stylesheet was refused after clear_css"),
+    }
+}
+
 // Virtual lists: rows are fetched for the visible rows only, recycled while
 // scrolling, and the host's text lands in the row labels.
 fn check_list(
@@ -576,7 +628,7 @@ fn check_list(
     if shown == 0 || !has_text(in texts.as_slice(), in ROW_ZERO, true) {
         return failure(in "the first visible row is not row 0");
     }
-    let stats = match list_stats(in ui, LIST_BOX) {
+    let stats = match list_stats(inout ui, LIST_BOX) {
         Option::Some(st) => st,
         Option::None => return failure(in "the list has no stats"),
     };
@@ -599,7 +651,7 @@ fn check_list(
     if !has_text(in tail.as_slice(), in LIST_LAST_ROW, false) {
         return failure(in "the last row is not shown after the scroll");
     }
-    let after = match list_stats(in ui, LIST_BOX) {
+    let after = match list_stats(inout ui, LIST_BOX) {
         Option::Some(st) => st,
         Option::None => return failure(in "the list lost its stats"),
     };
@@ -628,7 +680,7 @@ fn check_list(
     if !has_text(in few.as_slice(), in ITEM_ZERO, true) {
         return failure(in "the new row text did not reach the shown rows");
     }
-    match list_stats(in ui, LIST_BOX) {
+    match list_stats(inout ui, LIST_BOX) {
         Option::Some(st) => {
             if st.rows != LIST_FEW_ROWS {
                 return failure(in "the model kept the old row count");
@@ -665,7 +717,7 @@ fn list_session()
         Result::Ok(ui) => ui,
         Result::Err(_) => return failure(in "GTK could not open the list window"),
     };
-    let passed = check_list(inout ui);
+    let passed = check_css(inout ui) && check_list(inout ui);
     let report = close(sink ui);
     if !passed {
         return false;
