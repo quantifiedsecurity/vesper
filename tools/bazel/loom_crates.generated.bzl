@@ -152,12 +152,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-diagnostics": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-    ],
     "crates/vesper-ebpf": [
         struct(
             name = "port_package",
@@ -408,17 +402,6 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
-        ),
-    ],
-    "crates/vesper-lint": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = [
-                "//packages/vesper-ast:package",
-                "//packages/vesper-std/intern:package",
-                "//packages/vesper-std/sort:package",
-            ],
         ),
     ],
     "crates/vesper-loom-audit": [
