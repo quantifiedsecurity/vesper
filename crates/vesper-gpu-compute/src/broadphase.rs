@@ -65,10 +65,10 @@ pub const SOURCES: [(&str, &str); 4] = [
     (SCAN_KERNEL.entry, SCAN),
 ];
 
-const KEYS_SPV: &[u8] = include_bytes!("shaders/spirv/keys_main.spv");
-const SORT_SPV: &[u8] = include_bytes!("shaders/spirv/sort_main.spv");
-const SWEEP_SPV: &[u8] = include_bytes!("shaders/spirv/sweep_main.spv");
-const SCAN_SPV: &[u8] = include_bytes!("shaders/spirv/scan_main.spv");
+const KEYS_SPV: &[u8] = bundled_shader!("keys_main.spv");
+const SORT_SPV: &[u8] = bundled_shader!("sort_main.spv");
+const SWEEP_SPV: &[u8] = bundled_shader!("sweep_main.spv");
+const SCAN_SPV: &[u8] = bundled_shader!("scan_main.spv");
 
 const KEYS_KERNEL: KernelSpec = KernelSpec {
     entry: "keys_main",
@@ -262,7 +262,7 @@ impl GpuBroadphase {
             }));
         }
         let mut raw = vec![0u32; total * PAIR_BOXES];
-        self.pairs.read(0, &mut raw)?;
+        self.pairs.read_words(0, &mut raw)?;
         self.last
             .extend(raw.as_chunks::<PAIR_BOXES>().0.iter().map(|p| (p[0], p[1])));
         out.extend_from_slice(&self.last);
@@ -285,8 +285,8 @@ impl GpuBroadphase {
         }
         let mut keys = vec![0u32; n];
         let mut ids = vec![0u32; n];
-        self.keys.read(0, &mut keys)?;
-        self.ids.read(0, &mut ids)?;
+        self.keys.read_words(0, &mut keys)?;
+        self.ids.read_words(0, &mut ids)?;
         Ok(keys.into_iter().zip(ids).collect())
     }
 }

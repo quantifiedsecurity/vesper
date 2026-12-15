@@ -1978,6 +1978,95 @@ pub fn buffer_read(in b: Buf, offset: u64, inout r#out: Slice[u8]) eff [Ffi[LibC
     LibC::bcopy(b.ptr +% offset, inout r#out);
 }
 
+const GPU_WORD_BYTES: u64 = 4;
+const TRANSFER_WORDS: u64 = 1024;
+
+// Validate the entire transfer before changing host or device memory.
+fn word_range(in b: Buf, offset: u64, count: u64) eff [Fail[GpuErr]] {
+    if offset > b.len || count > (b.len -% offset) / GPU_WORD_BYTES {
+        fail(Kind::Shape, BadShape::BufferRange, 0);
+    }
+}
+
+// libc counts bytes while CSlice counts elements. Bound the staging buffer
+// independently of the size of the weights or the collision pair list.
+fn transfer_count(left: u64) -> u64 {
+    if left > TRANSFER_WORDS {
+        TRANSFER_WORDS
+    } else {
+        left
+    }
+}
+
+pub fn buffer_read_words(
+    in b: Buf,
+    offset: u64,
+    inout words: Slice[u32],
+) eff [Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    word_range(in b, offset, words.len());
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut first: u64 = 0;
+    while first < words.len() {
+        let count = transfer_count(words.len() - first);
+        bytes.resize(count * GPU_WORD_BYTES, 0);
+        buffer_read(in b, offset + first * GPU_WORD_BYTES, inout bytes.as_slice_mut());
+        for i in 0..count {
+            words.try_set(first + i, word_at(in bytes.as_slice(), i));
+        }
+        first = first + count;
+    }
+}
+
+pub fn buffer_read_floats(
+    in b: Buf,
+    offset: u64,
+    inout words: Slice[f32],
+) eff [Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    word_range(in b, offset, words.len());
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut first: u64 = 0;
+    while first < words.len() {
+        let count = transfer_count(words.len() - first);
+        bytes.resize(count * GPU_WORD_BYTES, 0);
+        buffer_read(in b, offset + first * GPU_WORD_BYTES, inout bytes.as_slice_mut());
+        for i in 0..count {
+            words.try_set(first + i, from_bits_f32(word_at(in bytes.as_slice(), i)));
+        }
+        first = first + count;
+    }
+}
+
+pub fn buffer_write_floats(
+    in b: Buf,
+    offset: u64,
+    in values: Slice[f32],
+) eff [Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    word_range(in b, offset, values.len());
+    let mut s = Scratch { base: 0, image: ChunkSeq::new[u8]() };
+    let mut first: u64 = 0;
+    while first < values.len() {
+        let count = transfer_count(values.len() - first);
+        s.image.resize(count * GPU_WORD_BYTES, 0);
+        for i in 0..count {
+            put32(inout s, i * GPU_WORD_BYTES, to_bits_f32(values[first + i]));
+        }
+        buffer_write(in b, offset + first * GPU_WORD_BYTES, in s.image.as_slice());
+        first = first + count;
+    }
+}
+
+pub fn buffer_write_word(
+    in b: Buf,
+    offset: u64,
+    value: u32,
+) eff [Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    word_range(in b, offset, 1);
+    let mut s = Scratch { base: 0, image: ChunkSeq::new[u8]() };
+    s.image.resize(GPU_WORD_BYTES, 0);
+    put32(inout s, 0, value);
+    buffer_write(in b, offset, in s.image.as_slice());
+}
+
 // Unmaps and frees a buffer no pending submission uses.
 pub fn buffer_free(in d: Dev, in b: Buf) eff [Ffi[Vk]] {
     Vk::PfnUnmapMemory(pfn_unmap_memory(d.library), d.device, b.memory);
@@ -2707,12 +2796,41 @@ pub fn rec_dispatch(
     gy: u32,
     gz: u32,
 ) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let empty = ChunkSeq::new[u32]();
     record_dispatch(
         in d,
         inout r,
         in k,
         in buffers,
         in immediates,
+        in empty.as_slice(),
+        gx,
+        gy,
+        gz,
+        Max::Bindings,
+        DescriptorType::StorageBuffer
+    )
+}
+
+// The typed path writes directly into the Vulkan command scratch buffer.
+// Keep the byte interface above for callers that already pack their layout.
+pub fn rec_dispatch_words(
+    in d: Dev,
+    inout r: Rec,
+    in k: Kern,
+    in buffers: Slice[u64],
+    in words: Slice[u32],
+    gx: u32,
+    gy: u32,
+    gz: u32,
+) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    record_dispatch(
+        in d,
+        inout r,
+        in k,
+        in buffers,
+        in "".as_bytes(),
+        in words,
         gx,
         gy,
         gz,
@@ -2730,12 +2848,14 @@ pub fn rec_dispatch_image(
     gy: u32,
     gz: u32
 ) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let empty = ChunkSeq::new[u32]();
     record_dispatch(
         in d,
         inout r,
         in k.kernel,
         in handles,
         in "".as_bytes(),
+        in empty.as_slice(),
         gx,
         gy,
         gz,
@@ -2750,6 +2870,7 @@ fn record_dispatch(
     in k: Kern,
     in buffers: Slice[u64],
     in immediates: Slice[u8],
+    in words: Slice[u32],
     gx: u32,
     gy: u32,
     gz: u32,
@@ -2762,7 +2883,13 @@ fn record_dispatch(
     if buffers.len() != k.bindings {
         return raise(Kind::Shape, BadShape::DispatchBuffers, 0);
     }
-    if immediates.len() != k.imm {
+    let byte_count = immediates.len();
+    let word_count = words.len();
+    if byte_count > Max::ImmediateBytes
+        || word_count > Max::ImmediateBytes / GPU_WORD_BYTES
+        || byte_count + word_count * GPU_WORD_BYTES != k.imm
+        || (byte_count > 0 && word_count > 0)
+    {
         return raise(Kind::Shape, BadShape::DispatchImmediates, 0);
     }
     if gx == 0 || gy == 0 || gz == 0 {
@@ -2804,6 +2931,9 @@ fn record_dispatch(
     );
     put64(inout s, DispatchBlock::Set, set);
     put_bytes(inout s, DispatchBlock::Immediates, in immediates);
+    for i in 0..words.len() {
+        put32(inout s, DispatchBlock::Immediates + i * GPU_WORD_BYTES, words[i]);
+    }
     flush(in s);
     Vk::PfnUpdateDescriptorSets(
         pfn_update_descriptor_sets(d.library),
@@ -2825,14 +2955,14 @@ fn record_dispatch(
         0,
         0
     );
-    if immediates.len() > 0 {
+    if k.imm > 0 {
         Vk::PfnCmdPushConstants(
             pfn_cmd_push_constants(d.library),
             r.cmd,
             k.layout,
             ShaderStage::Compute,
             0,
-            narrow_u32(immediates.len()),
+            narrow_u32(k.imm),
             addr(in s, DispatchBlock::Immediates)
         );
     }
@@ -3038,7 +3168,7 @@ const F32_EXPONENT: u32 = 2139095040;
 const F32_SIGN: u32 = 2147483648;
 
 fn word_at(in words: Slice[u8], i: u64) -> u32 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
-    let at = i * 4;
+    let at = i * GPU_WORD_BYTES;
     widen_u32(words[at])
         | (widen_u32(words[at + 1]) << 8)
         | (widen_u32(words[at + 2]) << 16)
@@ -3377,16 +3507,6 @@ fn groups_for(n: u64, per: u64) -> u32 eff [Fail[GpuErr], Fail[RuntimeError], Fa
     u32_of(g, OverLimit::Groups)
 }
 
-fn immediates(in words: Slice[u32]) -> ChunkSeq[u8] eff [Fail[RuntimeError], Fail[ArithOverflow]] {
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    r#out.resize(words.len() * 4, 0);
-    let mut s = Scratch { base: 0, image: r#out };
-    for i in 0..words.len() {
-        put32(inout s, i * 4, words[i]);
-    }
-    s.image
-}
-
 // With `dry`, every tensor function makes all of its checks and records
 // nothing, so a caller can report a shape error before an ownership one.
 fn dispatch(
@@ -3402,8 +3522,7 @@ fn dispatch(
     if dry {
         return;
     }
-    let bytes = immediates(in imm);
-    rec_dispatch(in d, inout r, in k, in buffers, in bytes.as_slice(), gx, gy, 1);
+    rec_dispatch_words(in d, inout r, in k, in buffers, in imm, gx, gy, 1);
 }
 
 fn handles3(in a: Buf, in b: Buf, in c: Buf) -> ChunkSeq[u64] {

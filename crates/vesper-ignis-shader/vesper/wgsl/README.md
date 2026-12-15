@@ -71,6 +71,18 @@ immediate 8
 
 Entry lines give stage, name and compute workgroup dimensions. A buffer line gives slot, access and record size in bytes. For runtime arrays the size is the element stride. Indented lines give member offsets, names and types, including array counts and strides. Image bindings give access and image type. Records include unused fields. The check compares the exact text, including its final newline. The declaration order of bindings can change without changing this layout.
 
+## Bundled compute kernels
+
+The `vesper-wgsl` Cargo feature on `vesper-gpu-compute` and `vesper-kinetic-gpu`
+selects the six tensor and four broadphase modules in
+`src/shaders/spirv/vesper/` under the compute crate. Both configurations embed
+the modules at build time. The default still selects naga output.
+
+`aspect acceptance test-wgsl` compares the ten files byte for byte with
+freshly compiled and validated Vesper output. To regenerate them, set
+`VESPER_WGSL_BLESS=1` when running that task and review the resulting diff.
+`VESPER_SPIRV_BLESS` remains specific to the naga outputs.
+
 ## Test with a software Vulkan device
 
 With Wasmtime and spirv-val on PATH, point `--driver` at the absolute path of the lavapipe ICD JSON. The dispatch test needs the Khronos validation layer, the Cargo port compiler or prebuilt port objects, and the repository's tensor models. Give Cargo enough scratch space through TMPDIR.
@@ -80,6 +92,6 @@ bazel build //:cli_wasm
 aspect acceptance test-wgsl --stage2 bazel-bin/vesper-cli.wasm --driver /usr/share/vulkan/icd.d/lvp_icd.json
 ```
 
-Use `--compiler /path/to/vesper` in place of the Stage 2 argument for a native build. Without a driver the task checks 27 modules with spirv-val, compares 14 reflected layouts and rejects 25 malformed or unsupported inputs and seven layout mismatches. The fixtures include standalone vertex and fragment modules, a sparse descriptor set and a three-dimensional workgroup. With a driver it first runs the GPU runtime and SPIR-V tests with naga, including the checked-in byte comparison. In a private copy it then replaces the embedded modules with Vesper output and runs the kernel, broadphase, generation, short-circuit, runtime and interface tests. The byte comparison only applies to the naga build. The deliberately unbounded shader and unsupported interface examples still come from naga. The task requires evidence of layer insertion and fails on Vulkan validation errors. The checked-in SPIR-V stays unchanged.
+Use `--compiler /path/to/vesper` in place of the Stage 2 argument for a native build. Without a driver the task checks 27 modules with spirv-val, compares 14 reflected layouts and rejects 25 malformed or unsupported inputs and seven layout mismatches. The fixtures include standalone vertex and fragment modules, a sparse descriptor set and a three-dimensional workgroup. With a driver it first runs the GPU runtime and SPIR-V tests with naga, including the checked-in byte comparison. The second pass enables `vesper-wgsl` and runs the kernel, broadphase, generation, short-circuit, runtime and interface tests. It retains the naga byte comparison and checks the selected bytes against the Vesper modules. The deliberately unbounded shader and unsupported interface examples still come from naga. The task requires evidence of layer insertion and fails on Vulkan validation errors. The checked-in SPIR-V stays unchanged.
 
-The short-circuit fixture counts storage writes from the right operand of `&&` and `||`. It checks skipped calls, a nested expression and the final condition of a loop. The nested-index fixture uses the maximum unsigned index for a workgroup array, a local array and two levels of a storage record, including a compound assignment. Both compiler builds passed 12 reference tests and 27 tests with the replacement modules on lavapipe.
+The short-circuit fixture counts storage writes from the right operand of `&&` and `||`. It checks skipped calls, a nested expression and the final condition of a loop. The nested-index fixture uses the maximum unsigned index for a workgroup array, a local array and two levels of a storage record, including a compound assignment. The Stage 2 dispatch check passed 12 reference and 28 candidate tests on lavapipe.

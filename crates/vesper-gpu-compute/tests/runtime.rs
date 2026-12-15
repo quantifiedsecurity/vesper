@@ -24,6 +24,90 @@ fn kernel(
 const ADD: &str = include_str!("support/add.wgsl");
 
 #[test]
+fn tensor_transfers_preserve_float_bits_and_reject_out_of_range_batches() {
+    let Some(ctx) = test_context() else { return };
+    let patterns = [
+        0,
+        0x8000_0000,
+        1,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fc1_2345,
+        0x7f81_2345,
+    ];
+    let bits: Vec<u32> = patterns.into_iter().cycle().take(2051).collect();
+    let values: Vec<f32> = bits.iter().copied().map(f32::from_bits).collect();
+    let mut buffer = ctx.buffer_from_floats(&values).unwrap();
+    assert_eq!(buffer.to_u32().unwrap(), bits);
+    assert!(matches!(
+        buffer.write_floats(1, &values),
+        Err(GpuError::Shape(_))
+    ));
+    assert_eq!(buffer.to_u32().unwrap(), bits);
+    let mut actual = vec![1.0; values.len()];
+    assert!(matches!(
+        buffer.read_floats(u64::MAX, &mut actual),
+        Err(GpuError::Shape(_))
+    ));
+    assert!(actual.iter().all(|&f| f == 1.0));
+    let n = values.len() - 1;
+    buffer.write_floats(1, &values[..n]).unwrap();
+    buffer.read_floats(1, &mut actual[..n]).unwrap();
+    assert_eq!(
+        actual[..n]
+            .iter()
+            .copied()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>(),
+        bits[..n]
+    );
+}
+
+#[test]
+fn word_readback_matches_bytes_and_refuses_partial_results() {
+    let Some(ctx) = test_context() else { return };
+    let bytes: Vec<u8> = (0..16388).map(|i| (i * 73 + 17) as u8).collect();
+    let buffer = ctx.buffer_from(&bytes).unwrap();
+    for offset in 0..=3 {
+        for len in [0, 1, 1023, 1024, 1025, 4096] {
+            let mut words = vec![0; len];
+            buffer.read_words(offset as u64, &mut words).unwrap();
+            for (word, chunk) in words.iter().zip(bytes[offset..].as_chunks::<4>().0) {
+                assert_eq!(*word, u32::from_le_bytes(*chunk));
+            }
+        }
+    }
+    buffer.read_words(buffer.len(), &mut []).unwrap();
+    for offset in [5, buffer.len(), u64::MAX] {
+        let mut words = vec![u32::MAX; 4096];
+        assert!(matches!(
+            buffer.read_words(offset, &mut words),
+            Err(GpuError::Shape(_))
+        ));
+        assert!(words.iter().all(|&word| word == u32::MAX));
+    }
+}
+
+#[test]
+fn rejected_push_constants_leave_the_recorder_usable() {
+    let Some(ctx) = test_context() else { return };
+    let kernel = kernel(&ctx, &wgsl::spirv(ADD, "add"), "add", 2, 8).unwrap();
+    let a = ctx.buffer_from(&[0u32, 1]).unwrap();
+    let b = ctx.buffer(8).unwrap();
+    let mut rec = ctx.record().unwrap();
+    for words in [&[][..], &[2], &[2, 1, 0], &[0; 33]] {
+        assert!(matches!(
+            rec.dispatch(&kernel, &[&a, &b], words, [1, 1, 1]),
+            Err(GpuError::Shape(_))
+        ));
+    }
+    rec.dispatch(&kernel, &[&a, &b], &[2, 0xffff_fffe], [1, 1, 1])
+        .unwrap();
+    rec.submit().unwrap().wait().unwrap();
+    assert_eq!(b.to_u32().unwrap(), [0xffff_fffe, u32::MAX]);
+}
+
+#[test]
 fn chained_submissions_complete_in_timeline_order() {
     let Some(ctx) = test_context() else { return };
     let kernel = kernel(&ctx, &wgsl::spirv(ADD, "add"), "add", 2, 8).unwrap();

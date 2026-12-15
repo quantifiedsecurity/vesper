@@ -2,7 +2,7 @@
 //!
 //! * [`runtime`]: a small Vulkan compute runtime (buffers, descriptor sets,
 //!   dispatches with immediates, timeline-semaphore submissions).
-//! * [`shader`]: SPIR-V kernels (WGSL compiled ahead of time by naga) and
+//! * [`shader`]: SPIR-V kernels (WGSL compiled ahead of time by naga or Vesper) and
 //!   their binding interface.
 //! * [`tensor`]: matmul, RMSNorm, RoPE and paged attention kernels and a
 //!   GPU decoder for `vesper-tensor`'s llama2.c models.
@@ -15,6 +15,18 @@
 //! Vesper library in `vesper/`; the only unsafe code is its generated
 //! binding (`port/binding.rs`), used by [`runtime`].
 #![deny(unsafe_code)]
+
+// Both paths embed validated, ahead-of-time SPIR-V. Missing modules are
+// build errors, so enabling the candidate cannot silently select naga.
+macro_rules! bundled_shader {
+    ($file:literal) => {{
+        #[cfg(feature = "vesper-wgsl")]
+        let bytes = include_bytes!(concat!("shaders/spirv/vesper/", $file));
+        #[cfg(not(feature = "vesper-wgsl"))]
+        let bytes = include_bytes!(concat!("shaders/spirv/", $file));
+        bytes
+    }};
+}
 
 pub mod broadphase;
 pub mod error;

@@ -271,12 +271,11 @@ def _dispatch(ctx, root, work, compiler, driver, modules):
     ]
     # First run the same fixtures with naga, including byte-for-byte verification.
     _vulkan(ctx, package, work, driver, cargo + ["--", "--nocapture"], _DISPATCH_SECONDS, "Vulkan naga reference")
-    # Missing Vesper output must not fall back to an embedded golden.
+    # The feature selects the verified tensor and broadphase modules.
+    # Only the standalone acceptance fixtures need temporary bytecode.
     generated = package + "/src/shaders/spirv/"
-    ctx.std.fs.remove_dir_all(generated)
-    ctx.std.fs.create_dir_all(generated)
-    for entry, output in modules.items():
-        ctx.std.fs.copy(output, generated + entry + ".spv")
+    for entry in _RUNTIME + [_LOGICAL]:
+        ctx.std.fs.copy(modules[entry], generated + entry + ".spv")
     test = "/tests/" + _LOGICAL + ".rs"
     ctx.std.fs.copy(root + "/" + _FRONTEND + test, package + test)
     # Keep naga for the differential oracle and deliberately unchecked
@@ -287,8 +286,7 @@ def _dispatch(ctx, root, work, compiler, driver, modules):
     ctx.std.fs.write(support + "wgsl.rs", '#[path = "oracle.rs"]\nmod oracle;\npub use oracle::*;\n' + checked)
     _vulkan(ctx, package, work, driver, cargo + [
         "--test", "kernels", "--test", "broadphase", "--test", "generation", "--test", _LOGICAL,
-        # The committed byte-for-byte reference is specific to naga.
-        "--", "--nocapture", "--skip", "committed_spirv_is_the_compiled_wgsl",
+        "--features", "vesper-wgsl", "--", "--nocapture",
     ], _DISPATCH_SECONDS, "Vulkan compute")
 
 def _validator(ctx):
@@ -304,6 +302,15 @@ def _run(ctx):
     work = scratch_dir(ctx, "vesper-wgsl-")
     compiler = package_compiler(ctx, root, work)
     modules = _validate(ctx, root, work, compiler, validator)
+    bundled = root + "/" + _SHADERS + "spirv/vesper/"
+    refresh = ctx.std.env.var("VESPER_WGSL_BLESS") == "1"
+    if refresh:
+        ctx.std.fs.create_dir_all(bundled)
+    for entry in _TENSOR + [stage + "_main" for stage in _BROADPHASE]:
+        path = bundled + entry + ".spv"
+        if refresh:
+            ctx.std.fs.copy(modules[entry], path)
+        check(ctx, "cmp", [modules[entry], path], root)
     if ctx.args.driver:
         _dispatch(ctx, root, work, compiler, root_path(ctx.std.env.current_dir(), ctx.args.driver), modules)
     return 0

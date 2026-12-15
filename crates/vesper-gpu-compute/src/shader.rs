@@ -1,7 +1,7 @@
 //! Kernels are SPIR-V 1.3 modules. The crate's own kernels are WGSL
-//! (`src/shaders/*.wgsl`) compiled ahead of time with naga into the committed
-//! `src/shaders/spirv/*.spv`, which `tests/spirv.rs` regenerates and checks;
-//! nothing compiles WGSL at run time. Before a pipeline is created, the
+//! (`src/shaders/*.wgsl`) compiled ahead of time with naga by default or
+//! Vesper with the `vesper-wgsl` feature. The acceptance task compares the
+//! Vesper output byte for byte. Before a pipeline is created, the
 //! Vesper library (`spirv_interface` in `vesper/src/lib.ves`) reads the
 //! module's binding interface and refuses one that differs from what the
 //! runtime binds.

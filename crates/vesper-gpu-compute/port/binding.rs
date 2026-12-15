@@ -332,7 +332,11 @@ unsafe extern "C" {
     fn vesper_gpu_buffer_free(d: *mut u64, b: *mut u64) -> i64;
     fn vesper_gpu_buffer_new(result: *mut u64, d: *mut u64, bytes: i64, fail: *mut u64) -> i64;
     fn vesper_gpu_buffer_read(b: *mut u64, offset: i64, out: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_gpu_buffer_read_floats(b: *mut u64, offset: i64, words: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_gpu_buffer_read_words(b: *mut u64, offset: i64, words: *mut u64, fail: *mut u64) -> i64;
     fn vesper_gpu_buffer_write(b: *mut u64, offset: i64, data: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_gpu_buffer_write_floats(b: *mut u64, offset: i64, values: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_gpu_buffer_write_word(b: *mut u64, offset: i64, value: i64, fail: *mut u64) -> i64;
     fn vesper_gpu_close(d: *mut u64) -> i64;
     fn vesper_gpu_completed(d: *mut u64, fail: *mut u64) -> i64;
     fn vesper_gpu_device_strings(d: *mut u64, fail: *mut u64) -> i64;
@@ -351,6 +355,7 @@ unsafe extern "C" {
     fn vesper_gpu_order_key(bits: i64) -> i64;
     fn vesper_gpu_rec_dispatch(d: *mut u64, r: *mut u64, k: *mut u64, buffers: *mut u64, immediates: *mut u64, gx: i64, gy: i64, gz: i64, fail: *mut u64) -> i64;
     fn vesper_gpu_rec_dispatch_image(d: *mut u64, r: *mut u64, k: *mut u64, handles: *mut u64, gx: i64, gy: i64, gz: i64, fail: *mut u64) -> i64;
+    fn vesper_gpu_rec_dispatch_words(d: *mut u64, r: *mut u64, k: *mut u64, buffers: *mut u64, words: *mut u64, gx: i64, gy: i64, gz: i64, fail: *mut u64) -> i64;
     fn vesper_gpu_rec_free(d: *mut u64, r: *mut u64, fail: *mut u64) -> i64;
     fn vesper_gpu_rec_new(result: *mut u64, d: *mut u64, fail: *mut u64) -> i64;
     fn vesper_gpu_rec_replay(d: *mut u64, r: *mut u64, previous: i64, fail: *mut u64) -> i64;
@@ -495,6 +500,58 @@ pub fn buffer_read(b: Buf, offset: u64, out: &mut [u8]) -> Result<(), GpuErr> {
     }
 }
 
+/// The errors `buffer_read_floats` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BufferReadFloatsError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `buffer_read_floats` of the Vesper library `gpu` (`vesper_gpu_buffer_read_floats`).
+pub fn buffer_read_floats(b: Buf, offset: u64, words: &mut [f32]) -> Result<(), BufferReadFloatsError> {
+    let mut arg_b = [0u64; <Buf as Abi>::WORDS];
+    Abi::put(&b, &mut arg_b);
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_buffer_read_floats` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(words, |view_words| unsafe { vesper_gpu_buffer_read_floats(arg_b.as_mut_ptr(), offset as i64, view_words, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(BufferReadFloatsError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(BufferReadFloatsError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(BufferReadFloatsError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_buffer_read_floats"),
+    }
+}
+
+/// The errors `buffer_read_words` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BufferReadWordsError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `buffer_read_words` of the Vesper library `gpu` (`vesper_gpu_buffer_read_words`).
+pub fn buffer_read_words(b: Buf, offset: u64, words: &mut [u32]) -> Result<(), BufferReadWordsError> {
+    let mut arg_b = [0u64; <Buf as Abi>::WORDS];
+    Abi::put(&b, &mut arg_b);
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_buffer_read_words` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(words, |view_words| unsafe { vesper_gpu_buffer_read_words(arg_b.as_mut_ptr(), offset as i64, view_words, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(BufferReadWordsError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(BufferReadWordsError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(BufferReadWordsError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_buffer_read_words"),
+    }
+}
+
 /// Calls `buffer_write` of the Vesper library `gpu` (`vesper_gpu_buffer_write`).
 pub fn buffer_write(b: Buf, offset: u64, data: &[u8]) -> Result<(), GpuErr> {
     let mut arg_b = [0u64; <Buf as Abi>::WORDS];
@@ -508,6 +565,58 @@ pub fn buffer_write(b: Buf, offset: u64, data: &[u8]) -> Result<(), GpuErr> {
         0 => Ok({ let _ = raw; }),
         1 => Err(<GpuErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_gpu_buffer_write"),
+    }
+}
+
+/// The errors `buffer_write_floats` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BufferWriteFloatsError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `buffer_write_floats` of the Vesper library `gpu` (`vesper_gpu_buffer_write_floats`).
+pub fn buffer_write_floats(b: Buf, offset: u64, values: &[f32]) -> Result<(), BufferWriteFloatsError> {
+    let mut arg_b = [0u64; <Buf as Abi>::WORDS];
+    Abi::put(&b, &mut arg_b);
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_buffer_write_floats` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(values, |view_values| unsafe { vesper_gpu_buffer_write_floats(arg_b.as_mut_ptr(), offset as i64, view_values, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(BufferWriteFloatsError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(BufferWriteFloatsError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(BufferWriteFloatsError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_buffer_write_floats"),
+    }
+}
+
+/// The errors `buffer_write_word` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BufferWriteWordError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `buffer_write_word` of the Vesper library `gpu` (`vesper_gpu_buffer_write_word`).
+pub fn buffer_write_word(b: Buf, offset: u64, value: u32) -> Result<(), BufferWriteWordError> {
+    let mut arg_b = [0u64; <Buf as Abi>::WORDS];
+    Abi::put(&b, &mut arg_b);
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_buffer_write_word` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_gpu_buffer_write_word(arg_b.as_mut_ptr(), offset as i64, value as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(BufferWriteWordError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(BufferWriteWordError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(BufferWriteWordError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_buffer_write_word"),
     }
 }
 
@@ -852,6 +961,34 @@ pub fn rec_dispatch_image(d: Dev, r: &mut Rec, k: ImageKernel, handles: &[u64], 
         2 => Err(RecDispatchImageError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
         3 => Err(RecDispatchImageError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
         status => panic!("invalid failure status {status} from vesper_gpu_rec_dispatch_image"),
+    }
+}
+
+/// The errors `rec_dispatch_words` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RecDispatchWordsError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `rec_dispatch_words` of the Vesper library `gpu` (`vesper_gpu_rec_dispatch_words`).
+pub fn rec_dispatch_words(d: Dev, r: &mut Rec, k: Kern, buffers: &[u64], words: &[u32], gx: u32, gy: u32, gz: u32) -> Result<(), RecDispatchWordsError> {
+    let mut arg_d = [0u64; <Dev as Abi>::WORDS];
+    Abi::put(&d, &mut arg_d);
+    let mut arg_k = [0u64; <Kern as Abi>::WORDS];
+    Abi::put(&k, &mut arg_k);
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_rec_dispatch_words` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(buffers, |view_buffers| vesper_port_abi::with_slice(words, |view_words| unsafe { vesper_gpu_rec_dispatch_words(arg_d.as_mut_ptr(), r.words.as_mut_ptr(), arg_k.as_mut_ptr(), view_buffers, view_words, gx as i64, gy as i64, gz as i64, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(RecDispatchWordsError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(RecDispatchWordsError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(RecDispatchWordsError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_rec_dispatch_words"),
     }
 }
 

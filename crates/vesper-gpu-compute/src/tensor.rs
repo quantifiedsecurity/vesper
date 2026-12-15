@@ -1,7 +1,7 @@
 //! Tensor kernels (design §28) on the Vulkan runtime, and a GPU decoder for
 //! `vesper-tensor`'s llama2.c models.
 //!
-//! The kernels are WGSL, compiled ahead of time with naga into the committed
+//! The kernels are WGSL, compiled ahead of time with naga or Vesper into the
 //! SPIR-V that [`SPIRV`] embeds ([`crate::shader`]): [`TensorKernels::matmul`]
 //! (row-major `[m, k] x [n, k]^T`, the llama2.c weight layout),
 //! [`TensorKernels::rms_norm`], [`TensorKernels::rope`],
@@ -66,12 +66,12 @@ pub const SOURCES: [(&str, &str); 6] = [
     (ATTENTION_KERNEL.entry, ATTENTION),
 ];
 
-const MATMUL_SPV: &[u8] = include_bytes!("shaders/spirv/matmul.spv");
-const RMS_NORM_SPV: &[u8] = include_bytes!("shaders/spirv/rms_norm.spv");
-const ROPE_SPV: &[u8] = include_bytes!("shaders/spirv/rope.spv");
-const SWIGLU_SPV: &[u8] = include_bytes!("shaders/spirv/swiglu.spv");
-const KV_WRITE_SPV: &[u8] = include_bytes!("shaders/spirv/kv_write.spv");
-const ATTENTION_SPV: &[u8] = include_bytes!("shaders/spirv/attention.spv");
+const MATMUL_SPV: &[u8] = bundled_shader!("matmul.spv");
+const RMS_NORM_SPV: &[u8] = bundled_shader!("rms_norm.spv");
+const ROPE_SPV: &[u8] = bundled_shader!("rope.spv");
+const SWIGLU_SPV: &[u8] = bundled_shader!("swiglu.spv");
+const KV_WRITE_SPV: &[u8] = bundled_shader!("kv_write.spv");
+const ATTENTION_SPV: &[u8] = bundled_shader!("attention.spv");
 
 const MATMUL_KERNEL: KernelSpec = KernelSpec {
     entry: "matmul",
@@ -321,7 +321,7 @@ impl TensorKernels {
     /// Paged grouped-query attention of `q` (`[query_heads, head_dim]`) over
     /// `tokens` tokens, writing `[query_heads, head_dim]` to `out`. Out-of-range
     /// page-table entries cannot read outside `keys`/`values` (the
-    /// kernels are compiled with naga's `Restrict` bounds checks, which clamp
+    /// kernels use bounds checks from both compilers that clamp
     /// every access); they read wrong data,
     /// which [`GpuModel`] rules out by construction.
     #[allow(clippy::too_many_arguments)]
@@ -457,15 +457,15 @@ impl GpuModel {
         let mut layers = Vec::with_capacity(model.layers().len());
         for l in model.layers() {
             layers.push(GpuLayer {
-                rms_attention: ctx.buffer_from(&l.rms_attention)?,
-                wq: ctx.buffer_from(f32_matrix(&l.wq)?)?,
-                wk: ctx.buffer_from(f32_matrix(&l.wk)?)?,
-                wv: ctx.buffer_from(f32_matrix(&l.wv)?)?,
-                wo: ctx.buffer_from(f32_matrix(&l.wo)?)?,
-                rms_ffn: ctx.buffer_from(&l.rms_ffn)?,
-                w1: ctx.buffer_from(f32_matrix(&l.w1)?)?,
-                w2: ctx.buffer_from(f32_matrix(&l.w2)?)?,
-                w3: ctx.buffer_from(f32_matrix(&l.w3)?)?,
+                rms_attention: ctx.buffer_from_floats(&l.rms_attention)?,
+                wq: ctx.buffer_from_floats(f32_matrix(&l.wq)?)?,
+                wk: ctx.buffer_from_floats(f32_matrix(&l.wk)?)?,
+                wv: ctx.buffer_from_floats(f32_matrix(&l.wv)?)?,
+                wo: ctx.buffer_from_floats(f32_matrix(&l.wo)?)?,
+                rms_ffn: ctx.buffer_from_floats(&l.rms_ffn)?,
+                w1: ctx.buffer_from_floats(f32_matrix(&l.w1)?)?,
+                w2: ctx.buffer_from_floats(f32_matrix(&l.w2)?)?,
+                w3: ctx.buffer_from_floats(f32_matrix(&l.w3)?)?,
             });
         }
         Ok(Self {
@@ -475,9 +475,9 @@ impl GpuModel {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             embedding: f32_matrix(model.embedding())?.to_vec(),
             layers,
-            rms_final: ctx.buffer_from(model.rms_final())?,
-            classifier: ctx.buffer_from(f32_matrix(model.classifier())?)?,
-            freqs: ctx.buffer_from(&rope_frequencies(config.head_dim(), ROPE_BASE)?)?,
+            rms_final: ctx.buffer_from_floats(model.rms_final())?,
+            classifier: ctx.buffer_from_floats(f32_matrix(model.classifier())?)?,
+            freqs: ctx.buffer_from_floats(&rope_frequencies(config.head_dim(), ROPE_BASE)?)?,
         })
     }
 
@@ -509,12 +509,12 @@ impl GpuModel {
         if position.is_multiple_of(TOKENS_PER_PAGE) {
             let page = cache.free.pop().ok_or(GpuError::Limit(KV_PAGES))?;
             let slot = position / TOKENS_PER_PAGE;
-            session.table.write((slot * WORD_BYTES) as u64, &[page])?;
+            session.table.write_word((slot * WORD_BYTES) as u64, page)?;
             session.pages.push(page);
         }
         session
             .x
-            .write(0, &self.embedding[token * c.dim..(token + 1) * c.dim])?;
+            .write_floats(0, &self.embedding[token * c.dim..(token + 1) * c.dim])?;
         let shape = AttentionShape {
             query_heads: c.heads,
             kv_heads: c.kv_heads,
@@ -602,7 +602,7 @@ impl GpuModel {
             },
         )?;
         rec.submit()?.wait()?;
-        session.logits.read(0, &mut session.host_logits)?;
+        session.logits.read_floats(0, &mut session.host_logits)?;
         if session.host_logits.iter().any(|v| !v.is_finite()) {
             return Err(GpuError::NonFinite);
         }
