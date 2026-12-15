@@ -222,9 +222,7 @@ fn replay_fetch_batches_checks_crc_limits_and_absolute_offsets() {
 
 #[test]
 fn transactional_prepare_registration_and_fencing() {
-    const ERROR: std::ops::Range<usize> = 26..28;
     const DUPLICATE: i16 = 46;
-    const FENCED: i16 = 90;
     let mut p = producer(true);
     assert!(producer_prepare(&mut p, TOPIC, 0, b"x", 0, 1, 0, 0).is_err());
     producer_begin(&mut p).unwrap();
@@ -252,7 +250,7 @@ fn transactional_prepare_registration_and_fencing() {
     }
     let mut reply = response(PRODUCE_REPLY).to_vec();
     assert_eq!(producer_ack(&mut p, &reply, 0), Ok(0));
-    reply[ERROR].copy_from_slice(&DUPLICATE.to_be_bytes());
+    reply[PRODUCE_ERROR].copy_from_slice(&DUPLICATE.to_be_bytes());
     assert_eq!(producer_ack(&mut p, &reply, 0), Ok(-1));
     assert!(!producer_end(&mut p, 6, b"c", true).unwrap().is_empty());
     producer_complete(&mut p, &[0; 6], false).unwrap();
@@ -262,10 +260,40 @@ fn transactional_prepare_registration_and_fencing() {
             .unwrap()
             .is_empty()
     );
-    reply[ERROR].copy_from_slice(&FENCED.to_be_bytes());
+    reply[PRODUCE_ERROR].copy_from_slice(&PRODUCER_FENCED.to_be_bytes());
     assert!(producer_ack(&mut p, &reply, 0).is_err());
     assert!(p.as_ref().fenced());
     assert!(producer_end(&mut p, 8, b"c", false).is_err());
+}
+
+const PRODUCE_ERROR: std::ops::Range<usize> = 26..28;
+const PRODUCER_FENCED: i16 = 90;
+
+#[test]
+fn delayed_batch_rejection_prevents_redelivery_and_commit() {
+    use vesper__flux_2wire__KwErr::BrokerCode;
+    const INVALID_PRODUCER_EPOCH: i16 = 47;
+    let mut p = producer(true);
+    producer_begin(&mut p).unwrap();
+    producer_registered(&mut p, TOPIC, 0, &[0; 8]).unwrap();
+    let held = producer_prepare(&mut p, TOPIC, 0, b"held", 0, 1, 0, 0).unwrap();
+    assert!(
+        producer_deliver(&p, 1, b"c", TOPIC, 0, &held)
+            .unwrap()
+            .ends_with(&held)
+    );
+    let mut reply = response(PRODUCE_REPLY).to_vec();
+    reply[PRODUCE_ERROR].copy_from_slice(&INVALID_PRODUCER_EPOCH.to_be_bytes());
+    assert!(
+        matches!(producer_ack(&mut p, &reply, 0), Err(BrokerCode { code, .. }) if code == i64::from(INVALID_PRODUCER_EPOCH))
+    );
+    assert!(p.as_ref().fenced());
+    for err in [
+        producer_deliver(&p, 2, b"c", TOPIC, 0, &held).unwrap_err(),
+        producer_end(&mut p, 3, b"c", true).unwrap_err(),
+    ] {
+        assert!(matches!(err, BrokerCode { code, .. } if code == i64::from(PRODUCER_FENCED)));
+    }
 }
 
 fn string(dst: &mut Vec<u8>, bytes: &[u8]) {

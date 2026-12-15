@@ -386,10 +386,33 @@ impl Connection {
         member
     }
 
+    fn prepare(
+        producer: &mut channel::vesper__flux_2client__Producer,
+        topic: &[u8],
+        value: &[u8],
+    ) -> Vec<u8> {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut raw = vec![0; value.len() + RECORD_OVERHEAD];
+        let n = wire::kw_encode_records(
+            value,
+            &[ts, -1, value.len() as i64, 0],
+            &[],
+            1,
+            ts,
+            &mut raw,
+        );
+        raw.truncate(n as usize);
+        let packed = wire::kw_gzip_encode(&raw);
+        channel::transaction_prepare(producer, topic, PARTITION, &packed, GZIP, 1, ts, ts).unwrap()
+    }
+
     fn transactions(&mut self, routes: &mut Routes, topic: &[u8], node: i64) -> i64 {
         let member = self.join(routes, topic, node);
-        let mut init = || {
-            self.channel
+        let init = |conn: &mut Self, routes: &mut Routes| {
+            conn.channel
                 .init_transaction(
                     routes,
                     topic,
@@ -403,9 +426,9 @@ impl Connection {
         };
         // Delay the original producer's registration until a new incarnation
         // has acquired the transactional ID. Only the first attempt goes on wire.
-        let mut stale = init();
+        let mut stale = init(self, routes);
         channel::transaction_begin(&mut stale).unwrap();
-        let mut producer = init();
+        let mut producer = init(self, routes);
         assert_eq!(stale.as_ref().id(), producer.as_ref().id());
         assert!(producer.as_ref().epoch() > stale.as_ref().epoch());
         const PRODUCER_FENCED: i64 = 90;
@@ -439,7 +462,91 @@ impl Connection {
             assert_eq!(self.channel.next_id(), before + i64::from(!local));
         }
 
-        let mut start = 0;
+        // Hold a fully prepared second batch while the broker aborts the
+        // open transaction and hands its transactional ID to a successor.
+        channel::transaction_begin(&mut producer).unwrap();
+        self.channel
+            .add_partition(
+                routes,
+                &mut producer,
+                topic,
+                PARTITION,
+                CLIENT_ID,
+                MAX_FRAME as u64,
+                START_TIMEOUT.as_millis() as u64,
+            )
+            .unwrap();
+
+        let first = Self::prepare(&mut producer, topic, b"superseded");
+        let start = self
+            .channel
+            .deliver(
+                &mut producer,
+                topic,
+                PARTITION,
+                &first,
+                CLIENT_ID,
+                MAX_FRAME as u64,
+            )
+            .unwrap();
+        let delayed = Self::prepare(&mut producer, topic, b"delayed");
+        assert_eq!(self.offset(topic, LATEST, true), start);
+        let mut zombie = producer;
+        let mut producer = init(self, routes);
+        assert!(
+            producer.as_ref().id() != zombie.as_ref().id()
+                || producer.as_ref().epoch() > zombie.as_ref().epoch()
+        );
+        const INVALID_PRODUCER_EPOCH: i64 = 47;
+        for local in [false, true] {
+            let before = self.channel.next_id();
+            let error = self
+                .channel
+                .deliver(
+                    &mut zombie,
+                    topic,
+                    PARTITION,
+                    &delayed,
+                    CLIENT_ID,
+                    MAX_FRAME as u64,
+                )
+                .unwrap_err();
+            let expected = if local {
+                PRODUCER_FENCED
+            } else {
+                INVALID_PRODUCER_EPOCH
+            };
+            assert!(
+                matches!(
+                    error,
+                    channel::ChannelError::ChannelWire {
+                        error: channel::vesper__flux_2wire__KwErr::BrokerCode { code, .. },
+                    } if code == expected
+                ),
+                "{error:?}"
+            );
+            assert!(zombie.as_ref().fenced());
+            assert_eq!(self.channel.next_id(), before + i64::from(!local));
+        }
+        let before = self.channel.next_id();
+        let error = self
+            .channel
+            .end_transaction(&mut zombie, true, CLIENT_ID, MAX_FRAME as u64)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                channel::ChannelError::ChannelWire {
+                    error: channel::vesper__flux_2wire__KwErr::BrokerCode {
+                        code: PRODUCER_FENCED,
+                        ..
+                    },
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(self.channel.next_id(), before);
+
         for commit in [false, true] {
             channel::transaction_begin(&mut producer).unwrap();
             self.channel
@@ -454,32 +561,7 @@ impl Connection {
                 )
                 .unwrap();
             let value: &[u8] = if commit { b"committed" } else { b"aborted" };
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as i64;
-            let mut raw = vec![0; value.len() + RECORD_OVERHEAD];
-            let n = wire::kw_encode_records(
-                value,
-                &[ts, -1, value.len() as i64, 0],
-                &[],
-                1,
-                ts,
-                &mut raw,
-            );
-            raw.truncate(n as usize);
-            let packed = wire::kw_gzip_encode(&raw);
-            let batch = channel::transaction_prepare(
-                &mut producer,
-                topic,
-                PARTITION,
-                &packed,
-                GZIP,
-                1,
-                ts,
-                ts,
-            )
-            .unwrap();
+            let batch = Self::prepare(&mut producer, topic, value);
             let mut deliver = || {
                 self.channel
                     .deliver(
@@ -494,9 +576,7 @@ impl Connection {
             };
             let first = deliver();
             assert!(first >= 0);
-            if !commit {
-                start = first;
-            }
+
             let duplicate = deliver();
             assert!(duplicate == first || duplicate == -1);
             self.channel
@@ -543,8 +623,8 @@ impl Connection {
     }
 
     fn verify_transactions(&mut self, topic: &[u8], start: i64) {
-        // Read through the abort marker to a later committed batch from
-        // the same producer. Hidden records and markers still advance end.
+        // Cross both abort markers before reading the successor's commit.
+        // A rejected delayed batch must be absent even without isolation.
         let deadline = Instant::now() + START_TIMEOUT;
         for committed in [true, false] {
             let result = loop {
@@ -585,7 +665,7 @@ impl Connection {
             if committed {
                 assert_eq!(values, [b"committed"]);
             } else {
-                assert_eq!(values, [b"aborted".as_slice(), b"committed"]);
+                assert_eq!(values, [b"superseded".as_slice(), b"aborted", b"committed"]);
             }
         }
     }
@@ -1057,7 +1137,7 @@ fn native_sasl_ssl_against_apache_kafka() {
             conn.release_prefix(topic, start);
         }
         eprintln!(
-            "Apache Kafka accepted native {mechanism}, discovery, reconnect, four compressed Produce/Fetch pairs, duplicate delivery, abort and commit"
+            "Apache Kafka accepted native {mechanism}, discovery, reconnect, four compressed Produce/Fetch pairs, delayed batch fencing, duplicate delivery, abort and commit"
         );
     }
 }
