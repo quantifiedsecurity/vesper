@@ -1,0 +1,311 @@
+// Ports of the malformed-input, cloned-graph and reference-evaluation tests
+// of `crates/vesper-fusion/tests/dsp_fusion.rs` (the fused-term tests wait
+// for `fuse`).
+test {
+    use self::dsp::{
+        Biquad, DspEnv, DspGraph, Signal, Stereo, biquad_new, dsp_env_new, dsp_graph_new, pan_gains,
+        stereo_filled, stereo_new
+    };
+    use self::error::{
+        Error, PARAMETER_BIQUAD_POLES, PARAMETER_PAN_POSITION, SHAPE_MIX_LENGTHS,
+        SHAPE_SOURCE_LENGTHS
+    };
+
+    const NAN_BITS: u32 = 2143289344;
+    const INF_BITS: u32 = 2139095040;
+
+    fn nan() -> f32 {
+        from_bits_f32(NAN_BITS)
+    }
+
+    fn inf() -> f32 {
+        from_bits_f32(INF_BITS)
+    }
+
+    fn is_poles(r: Result[Biquad, Error]) -> bool {
+        match r {
+            Result::Err(Error::BadParameter(PARAMETER_BIQUAD_POLES)) => true,
+            _ => false
+        }
+    }
+
+    fn is_err(r: Result[Signal, Error], want: Error) -> bool {
+        match r {
+            Result::Err(e) => e == want,
+            Result::Ok(_) => false
+        }
+    }
+
+    fn signal(r: Result[Signal, Error]) -> Signal {
+        match r {
+            Result::Ok(s) => s,
+            Result::Err(_) => Signal { owner: 0, index: 0 }
+        }
+    }
+
+    fn test_biquad_validation() -> bool {
+        let unit = is_poles(biquad_new(1.0, 0.0, 0.0, 0.0, 1.0));
+        let wide = is_poles(biquad_new(1.0, 0.0, 0.0, -2.1, 0.9));
+        let not_a_number = match biquad_new(nan(), 0.0, 0.0, 0.0, 0.0) {
+            Result::Err(Error::NotFinite) => true,
+            _ => false
+        };
+        let fine = match biquad_new(1.0, 0.5, 0.25, -0.5, 0.25) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false
+        };
+        unit && wide && not_a_number && fine
+    }
+
+    fn test_builders_reject_malformed_inputs() -> bool {
+        let mut g = dsp_graph_new(1);
+        let s = signal(g.source("in".as_bytes()));
+        let t = signal(g.source("other".as_bytes()));
+        let duplicate = is_err(g.source("in".as_bytes()), Error::BadName);
+        let empty = is_err(g.source("".as_bytes()), Error::BadName);
+        let punctuated = is_err(g.source("a-b".as_bytes()), Error::BadName);
+        let pan = is_err(g.pan(1.5, s), Error::BadParameter(PARAMETER_PAN_POSITION));
+        let pan_nan = is_err(g.pan(nan(), s), Error::BadParameter(PARAMETER_PAN_POSITION));
+        let gain = is_err(g.gain(inf(), s), Error::NotFinite);
+        // A `Biquad` built through its fields is checked again.
+        let unstable = Biquad { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 1.5 };
+        let poles = is_err(g.biquad(unstable, s), Error::BadParameter(PARAMETER_BIQUAD_POLES));
+        let mut other = dsp_graph_new(2);
+        let foreign = signal(other.source("x".as_bytes()));
+        let handle = is_err(g.gain(1.0, foreign), Error::BadNode);
+        let far = is_err(g.mix(s, Signal { owner: 1, index: 9 }), Error::BadNode);
+        let _ = t;
+        duplicate && empty && punctuated && pan && pan_nan && gain && poles && handle && far
+    }
+
+    fn eval_error(in g: DspGraph, root: Signal, in env: DspEnv) -> Option[Error] {
+        match g.evaluate(root, in env) {
+            Result::Err(e) => Option::Some(e),
+            Result::Ok(_) => Option::None
+        }
+    }
+
+    fn mix_graph() -> DspGraph {
+        let mut g = dsp_graph_new(1);
+        let s = signal(g.source("in".as_bytes()));
+        let t = signal(g.source("other".as_bytes()));
+        g.mix(s, t);
+        g
+    }
+
+    fn mix_root() -> Signal {
+        Signal { owner: 1, index: 2 }
+    }
+
+    fn test_missing_source_is_reported() -> bool {
+        let g = mix_graph();
+        let env = dsp_env_new();
+        match eval_error(in g, mix_root(), in env) {
+            Option::Some(Error::NoSource(_)) => true,
+            _ => false
+        }
+    }
+
+    fn test_mix_lengths_must_agree() -> bool {
+        let g = mix_graph();
+        let mut env = dsp_env_new();
+        env.source("in".as_bytes(), stereo_filled(4, 0.0, 0.0));
+        env.source("other".as_bytes(), stereo_filled(5, 0.0, 0.0));
+        eval_error(in g, mix_root(), in env) == Option::Some(Error::BadShape(SHAPE_MIX_LENGTHS))
+    }
+
+    fn test_source_channels_must_agree() -> bool {
+        let g = mix_graph();
+        let mut env = dsp_env_new();
+        env.source("in".as_bytes(), stereo_filled(4, 0.0, 0.0));
+        let mut ragged = stereo_filled(4, 0.0, 0.0);
+        ragged.right.pop();
+        env.source("other".as_bytes(), sink ragged);
+        eval_error(in g, mix_root(), in env) == Option::Some(Error::BadShape(SHAPE_SOURCE_LENGTHS))
+    }
+
+    fn test_non_finite_sources_are_rejected() -> bool {
+        let g = mix_graph();
+        let mut env = dsp_env_new();
+        env.source("in".as_bytes(), stereo_filled(4, 0.0, 0.0));
+        env.source("other".as_bytes(), stereo_filled(4, nan(), 0.0));
+        eval_error(in g, mix_root(), in env) == Option::Some(Error::NotFinite)
+    }
+
+    fn test_empty_sources_are_rejected() -> bool {
+        let g = mix_graph();
+        let mut env = dsp_env_new();
+        env.source("in".as_bytes(), stereo_filled(4, 0.0, 0.0));
+        env.source("other".as_bytes(), stereo_new());
+        eval_error(in g, mix_root(), in env) == Option::Some(Error::BadShape(SHAPE_SOURCE_LENGTHS))
+    }
+
+    fn test_cloned_graphs_do_not_share_handles() -> bool {
+        let mut a = dsp_graph_new(1);
+        let s = signal(a.source("in".as_bytes()));
+        let mut b = a.clone_with_owner(2);
+        let x = signal(a.gain(2.0, s));
+        let rejected = is_err(b.gain(3.0, s), Error::BadNode);
+        let mut env = dsp_env_new();
+        env.source("in".as_bytes(), stereo_filled(1, 1.0, 1.0));
+        let evaluated = eval_error(in b, x, in env) == Option::Some(Error::BadNode);
+        rejected && evaluated
+    }
+
+    // Unfused evaluation: gain, pan, a biquad and a mix, against the same
+    // stages written out sample by sample.
+    fn test_evaluate_matches_the_stage_formulas() -> bool {
+        let mut g = dsp_graph_new(7);
+        let src = signal(g.source("in".as_bytes()));
+        let scaled = signal(g.gain(0.5, src));
+        let panned = signal(g.pan(0.25, scaled));
+        let section = match biquad_new(0.5, 0.25, 0.125, -0.5, 0.25) {
+            Result::Ok(c) => c,
+            Result::Err(_) => Biquad { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }
+        };
+        let filtered = signal(g.biquad(section, panned));
+        let root = signal(g.mix(filtered, panned));
+        let mut input = stereo_new();
+        for i in 0..16 {
+            input.push(nearest_f32(i) * 0.125 - 1.0, 1.0 - nearest_f32(i) * 0.0625);
+        }
+        let mut env = dsp_env_new();
+        env.source("in".as_bytes(), input.copy_of());
+        let got = match g.evaluate(root, in env) {
+            Result::Ok(s) => s,
+            Result::Err(_) => return false
+        };
+        let p = pan_gains(0.25);
+        let mut s1l: f32 = 0.0;
+        let mut s2l: f32 = 0.0;
+        let mut s1r: f32 = 0.0;
+        let mut s2r: f32 = 0.0;
+        for t in 0..16 {
+            let l = p.left * (0.5 * at(in input.left, t));
+            let r = p.right * (0.5 * at(in input.right, t));
+            let yl = section.b0 * l + s1l;
+            s1l = section.b1 * l - section.a1 * yl + s2l;
+            s2l = section.b2 * l - section.a2 * yl;
+            let yr = section.b0 * r + s1r;
+            s1r = section.b1 * r - section.a1 * yr + s2r;
+            s2r = section.b2 * r - section.a2 * yr;
+            if to_bits_f32(at(in got.left, t)) != to_bits_f32(yl + l)
+                || to_bits_f32(at(in got.right, t)) != to_bits_f32(yr + r)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn at(in s: ChunkSeq[f32], i: u64) -> f32 {
+        match s.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0.0
+        }
+    }
+}
+
+test {
+    use self::dsp::{DspGraph, Signal, biquad_new, dsp_graph_new, dsp_rules};
+    use self::engine::{Mode, extracted_text, program_bytes, reader_new, run_words};
+    use self::terms::{syms_new};
+    use self::error::Error;
+
+    fn same_text(in a: Str, in b: Str) -> bool {
+        let x = a.as_bytes();
+        let y = b.as_bytes();
+        if x.len() != y.len() {
+            return false;
+        }
+        for i in 0..x.len() {
+            if x.try_get(i) != y.try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_bindings_text() -> bool {
+        let mut g = dsp_graph_new(1);
+        let s = match g.source("in".as_bytes()) {
+            Result::Ok(s) => s,
+            Result::Err(_) => return false
+        };
+        let a = match g.gain(0.5, s) {
+            Result::Ok(s) => s,
+            Result::Err(_) => return false
+        };
+        let text = g.bindings(a.index);
+        same_text(in text.as_str(), in "(let s0 (Src \"in\"))\n(let s1 (Gain 0 s0))\n")
+    }
+
+    fn test_engine_fuses_a_cascade() -> bool {
+        let mut g = dsp_graph_new(1);
+        let mut cur = match g.source("in".as_bytes()) {
+            Result::Ok(s) => s,
+            Result::Err(_) => return false
+        };
+        let c = match biquad_new(0.2, 0.1, 0.05, -0.3, 0.1) {
+            Result::Ok(c) => c,
+            Result::Err(_) => return false
+        };
+        for _ in 0..4 {
+            cur = match g.biquad(c, cur) {
+                Result::Ok(s) => s,
+                Result::Err(_) => return false
+            };
+        }
+        let mut program = String::new();
+        program.push_str(in dsp_rules());
+        let bound = g.bindings(cur.index);
+        program.push_str(in bound.as_str());
+        let mut root = String::new();
+        root.push_str(in "s4");
+        let words = match run_words(in program.as_str(), in root.as_str(), Mode::Saturate) {
+            Result::Ok(w) => w,
+            Result::Err(_) => return false
+        };
+        let mut syms = syms_new();
+        let mut r = reader_new(sink words, 4, program_bytes(in program.as_str()));
+        let e = match r.extracted(inout syms) {
+            Result::Ok(e) => e,
+            Result::Err(_) => return false
+        };
+        e.terms.count(in syms, "Cascade") == 1 && e.terms.count(in syms, "SCons") == 4
+    }
+}
+
+test {
+    use self::dsp::{biquad_new, dsp_graph_new, dsp_rules};
+    use self::fusion::fuse;
+    use self::witness::dsp_rewrite_names;
+
+    fn test_fuse_checks_a_cascade_witness() -> bool {
+        let mut g = dsp_graph_new(1);
+        let mut cur = match g.source("in".as_bytes()) {
+            Result::Ok(s) => s,
+            Result::Err(_) => return false
+        };
+        let c = match biquad_new(0.2, 0.1, 0.05, -0.3, 0.1) {
+            Result::Ok(c) => c,
+            Result::Err(_) => return false
+        };
+        for _ in 0..4 {
+            cur = match g.biquad(c, cur) {
+                Result::Ok(s) => s,
+                Result::Err(_) => return false
+            };
+        }
+        let bound = g.bindings(cur.index);
+        let f = match fuse(in dsp_rules(), in dsp_rewrite_names(), in bound.as_str(), in "s4") {
+            Result::Ok(f) => f,
+            Result::Err(_) => return false
+        };
+        f.count("Cascade") == 1
+            && f.count("SCons") == 4
+            && f.summary.steps > 0
+            && f.summary.steps == wrapping_add(f.summary.forward, f.summary.backward)
+            && f.before_cost > f.term.cost
+    }
+}

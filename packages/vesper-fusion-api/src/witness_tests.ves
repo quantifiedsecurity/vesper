@@ -1,0 +1,777 @@
+// Ports of `crates/vesper-fusion/tests/witness.rs` and
+// `tests/engine_edges.rs`: every fusion carries a checked chain of named
+// rewrites from the input graph to the fused term, every shipped rule shows
+// up in some witness, and tampered or foreign witnesses and unsound
+// rewrites are refused; names that spell the engine's keywords fuse and
+// shared unchanged subgraphs are not walked as trees.
+//
+// The Rust tests edit a `Witness` of `Vec<Step>`; the Vesper witness holds
+// flat tables, so `tampered` rebuilds one from its steps with a single edit.
+test {
+    use self::dsp::{Biquad, DspGraph, Signal, biquad_new, dsp_graph_new};
+    use self::engine::{Extracted, reader_new, program_bytes, run_words};
+    use self::error::Error;
+    use self::fused_dsp::{FusedDsp, dsp_fuse};
+    use self::fused_tensor::{FusedTensor, tensor_fuse, tensor_rules};
+    use self::fusion::{fuse, fuse_with};
+    use self::quant::Format;
+    use self::tensor::{Activation, DType, Tensor, TensorGraph, tensor_graph_new};
+    use self::terms::{Kind, Terms, at64, terms_new};
+    use self::witness::{
+        Dir, Summary, Witness, check, dsp_rewrite_names, lemma_table, rule_set_parse, source_term,
+        tensor_rewrite_names, witness_new
+    };
+    use self::dsp::dsp_rules;
+
+    // The rule sets' sizes.
+    const TENSOR_RULES: u64 = 8;
+    const DSP_RULES: u64 = 10;
+    // Rules, then lemmas: two words per rule in `lemma_table`.
+    const LEMMA_WORDS_PER_RULE: u64 = 2;
+
+    fn section() -> Biquad {
+        match biquad_new(0.2, 0.1, 0.05, -0.3, 0.1) {
+            Result::Ok(c) => c,
+            Result::Err(_) => Biquad { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }
+        }
+    }
+
+    fn tens(r: Result[Tensor, Error]) -> Tensor {
+        match r {
+            Result::Ok(t) => t,
+            Result::Err(_) => Tensor { owner: 0, index: 0 }
+        }
+    }
+
+    fn sig(r: Result[Signal, Error]) -> Signal {
+        match r {
+            Result::Ok(s) => s,
+            Result::Err(_) => Signal { owner: 0, index: 0 }
+        }
+    }
+
+    fn mat(r: Result[self::tensor::MatrixRef, Error]) -> self::tensor::MatrixRef {
+        match r {
+            Result::Ok(m) => m,
+            Result::Err(_) => self::tensor::MatrixRef { owner: 0, index: 0 }
+        }
+    }
+
+    // Tensor graphs that between them use every tensor rule.
+    fn tensor_cases() -> ChunkSeq[FusedTensor] {
+        let mut acc: ChunkSeq[FusedTensor] = ChunkSeq::new[FusedTensor]();
+        for format in [Format::F32, Format::Q8_0] {
+            let mut g = tensor_graph_new(1);
+            let x = tens(g.input("x".as_bytes(), DType::F32, 32));
+            let b = tens(g.input("b".as_bytes(), DType::F32, 8));
+            let w = mat(g.matrix("w".as_bytes(), 8, 32, format));
+            let y = tens(g.matvec(w, x));
+            let y = tens(g.add(y, b));
+            let y = tens(g.mul(y, b));
+            let y = tens(g.scale_f32(0.5, y));
+            let y = tens(g.activation(Activation::Silu, y));
+            match tensor_fuse(in g, y, 2) {
+                Result::Ok(f) => acc.push(sink f),
+                Result::Err(_) => {}
+            }
+        }
+        let mut g = tensor_graph_new(1);
+        let x = tens(g.input("x".as_bytes(), DType::F32, 32));
+        let n = tens(g.input("n".as_bytes(), DType::F32, 32));
+        let w = mat(g.matrix("w".as_bytes(), 16, 32, Format::F32));
+        let h = tens(g.rms_norm(x, n, 0.00001));
+        let y = tens(g.matvec(w, h));
+        let y = tens(g.activation(Activation::Relu, y));
+        match tensor_fuse(in g, y, 2) {
+            Result::Ok(f) => acc.push(sink f),
+            Result::Err(_) => {}
+        }
+        acc
+    }
+
+    // DSP chains that between them use every DSP rule.
+    fn dsp_cases() -> ChunkSeq[FusedDsp] {
+        let mut acc: ChunkSeq[FusedDsp] = ChunkSeq::new[FusedDsp]();
+        // gain, pan, compose, then a three-section cascade with a gain
+        // before it.
+        let mut g = dsp_graph_new(1);
+        let s = sig(g.source("in".as_bytes()));
+        let a = sig(g.gain(0.5, s));
+        let a = sig(g.pan(0.25, a));
+        let a = sig(g.gain(0.75, a));
+        let a = sig(g.mix(a, s));
+        let a = sig(g.gain(0.9, a));
+        let a = sig(g.biquad(section(), a));
+        let a = sig(g.biquad(section(), a));
+        let a = sig(g.biquad(section(), a));
+        match dsp_fuse(in g, a) {
+            Result::Ok(f) => acc.push(sink f),
+            Result::Err(_) => {}
+        }
+        // A gain after a cascade.
+        let mut g = dsp_graph_new(1);
+        let s = sig(g.source("in".as_bytes()));
+        let a = sig(g.biquad(section(), s));
+        let a = sig(g.biquad(section(), a));
+        let a = sig(g.gain(0.5, a));
+        match dsp_fuse(in g, a) {
+            Result::Ok(f) => acc.push(sink f),
+            Result::Err(_) => {}
+        }
+        // Two sends of one source.
+        let mut g = dsp_graph_new(1);
+        let s = sig(g.source("in".as_bytes()));
+        let a = sig(g.gain(0.3, s));
+        let b = sig(g.gain(0.6, s));
+        let m = sig(g.mix(a, b));
+        match dsp_fuse(in g, m) {
+            Result::Ok(f) => acc.push(sink f),
+            Result::Err(_) => {}
+        }
+        acc
+    }
+
+    fn refused(r: Result[Summary, Error]) -> bool {
+        match r {
+            Result::Err(Error::BadWitness(_, _)) => true,
+            _ => false
+        }
+    }
+
+    fn rules_refused(r: Result[self::witness::RuleSet, Error]) -> bool {
+        match r {
+            Result::Err(Error::BadWitness(_, _)) => true,
+            _ => false
+        }
+    }
+
+    // Marks the rules `s` used; false if it is inconsistent.
+    fn mark_used(in s: Summary, inout used: ChunkSeq[u8], rules: u64) -> bool {
+        if s.steps == 0 || s.steps != wrapping_add(s.forward, s.backward) {
+            return false;
+        }
+        let mut total: u64 = 0;
+        for i in 0..s.rule.len() {
+            let r = at64(in s.rule, i);
+            if r >= rules {
+                return false;
+            }
+            used.try_set(r, 1);
+            total = wrapping_add(total, at64(in s.count, i));
+        }
+        total == s.steps
+    }
+
+    fn same_summary(in a: Summary, in b: Summary) -> bool {
+        if a.steps != b.steps || a.forward != b.forward || a.backward != b.backward {
+            return false;
+        }
+        if a.rule.len() != b.rule.len() {
+            return false;
+        }
+        for i in 0..a.rule.len() {
+            if at64(in a.rule, i) != at64(in b.rule, i)
+                || at64(in a.count, i) != at64(in b.count, i)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn all_used(in used: ChunkSeq[u8]) -> bool {
+        for i in 0..used.len() {
+            if used.try_get(i) != Option::Some(1) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn flags(n: u64) -> ChunkSeq[u8] {
+        let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        v.resize(n, 0);
+        v
+    }
+
+    fn test_every_shipped_rule_appears_in_a_checked_witness() -> bool {
+        let tensors = tensor_cases();
+        let dsps = dsp_cases();
+        if tensors.len() != 3 || dsps.len() != 3 {
+            return false;
+        }
+        let mut t_used = flags(TENSOR_RULES);
+        let mut d_used = flags(DSP_RULES);
+        for i in 0..tensors.len() {
+            match tensors.try_get(i) {
+                Option::None => return false,
+                Option::Some(f) => {
+                    if !mark_used(in f.fusion.summary, inout t_used, TENSOR_RULES) {
+                        return false;
+                    }
+                    // Re-checking the stored witness gives the stored summary.
+                    match f.check_witness(in f.fusion.witness) {
+                        Result::Err(_) => return false,
+                        Result::Ok(again) => {
+                            if !same_summary(in again, in f.fusion.summary) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..dsps.len() {
+            match dsps.try_get(i) {
+                Option::None => return false,
+                Option::Some(f) => {
+                    if !mark_used(in f.fusion.summary, inout d_used, DSP_RULES) {
+                        return false;
+                    }
+                    match f.fusion.check_witness(in f.fusion.witness) {
+                        Result::Err(_) => return false,
+                        Result::Ok(again) => {
+                            if !same_summary(in again, in f.fusion.summary) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        all_used(in t_used) && all_used(in d_used)
+    }
+
+    // The words of `names`.
+    fn word_count(in text: Str) -> u64 {
+        let b = text.as_bytes();
+        let mut n: u64 = 0;
+        let mut in_word = false;
+        for i in 0..b.len() {
+            let blank = b.try_get(i) == Option::Some(32);
+            if !blank && !in_word {
+                n = wrapping_add(n, 1);
+            }
+            in_word = !blank;
+        }
+        n
+    }
+
+    fn test_rule_sets_name_every_rewrite_with_a_lemma() -> bool {
+        let tensor = match rule_set_parse(in tensor_rules(), in tensor_rewrite_names()) {
+            Result::Ok(s) => s,
+            Result::Err(_) => return false
+        };
+        let dsp = match rule_set_parse(in dsp_rules(), in dsp_rewrite_names()) {
+            Result::Ok(s) => s,
+            Result::Err(_) => return false
+        };
+        if tensor.rule_count() != TENSOR_RULES || dsp.rule_count() != DSP_RULES {
+            return false;
+        }
+        if word_count(lemma_table()) / LEMMA_WORDS_PER_RULE
+            != wrapping_add(TENSOR_RULES, DSP_RULES)
+        {
+            return false;
+        }
+        // One rewrite too many, a name without a lemma, an unbound
+        // right-side variable and a conditional rewrite: all refused.
+        let mut extra = String::new();
+        extra.push_str(in tensor_rules());
+        extra.push_str(in "(rewrite (Act a x) x)\n");
+        let too_many = rules_refused(rule_set_parse(in extra.as_str(), in tensor_rewrite_names()));
+        let no_lemma = rules_refused(rule_set_parse(
+            in tensor_rules(),
+            in "no-such-rule ew-add ew-mul ew-scale ew-inline matvec-epilogue dequant-into-matmul rmsnorm-prologue"
+        ));
+        let unbound = rules_refused(rule_set_parse(
+            in "(rewrite (Act a x) (Act a y))",
+            in "ew-act"
+        ));
+        let guarded = rules_refused(rule_set_parse(
+            in "(rewrite (Act a x) x :when ((= a 0)))",
+            in "ew-act"
+        ));
+        too_many && no_lemma && unbound && guarded
+    }
+
+    // The rewrite step `src` of `w` appended to `dst`, with the edit `case`
+    // applied when this is output position `pos` (`last`: the final one).
+    fn emit_step(in w: Witness, src: u64, case: u64, pos: u64, last: bool, inout dst: Witness) {
+        let mut rule = at64(in w.rule, src);
+        let mut dir = at64(in w.dir, src);
+        let mut path: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for k in 0..at64(in w.path_n, src) {
+            path.push(at64(in w.paths, wrapping_add(at64(in w.path_at, src), k)));
+        }
+        let mut vars: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut subs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for k in 0..at64(in w.sub_n, src) {
+            vars.push(at64(in w.sub_var, wrapping_add(at64(in w.sub_at, src), k)));
+            subs.push(at64(in w.sub_term, wrapping_add(at64(in w.sub_at, src), k)));
+        }
+        let first = pos == 0;
+        if first && case == CASE_RULE_NEXT {
+            let bumped = wrapping_add(rule, 1);
+            rule = if bumped >= TENSOR_RULES { 0 } else { bumped };
+        }
+        if first && case == CASE_RULE_UNKNOWN {
+            rule = 99;
+        }
+        if first && case == CASE_DIRECTION {
+            dir = if dir == Dir::Forward {
+                Dir::Backward
+            } else {
+                Dir::Forward
+            };
+        }
+        if last && case == CASE_PATH_ZERO {
+            path.push(0);
+        }
+        if last && case == CASE_PATH_SEVEN {
+            path.push(7);
+        }
+        if first && case == CASE_NO_SUBSTITUTION {
+            vars = ChunkSeq::new[u64]();
+            subs = ChunkSeq::new[u64]();
+        }
+        if first && case == CASE_DUPLICATE_VARIABLE {
+            vars.push(at64(in vars, 0));
+            subs.push(at64(in subs, 0));
+        }
+        if first && case == CASE_UNUSED_VARIABLE {
+            vars.push(first_head(in w.terms));
+            subs.push(0);
+        }
+        if first && case == CASE_TERM_OUT_OF_RANGE {
+            subs.try_set(0, w.terms.len());
+        }
+        if first && case == CASE_TERM_ELSEWHERE {
+            let t = at64(in subs, 0);
+            let next = wrapping_add(t, 1);
+            subs.try_set(0, if next >= w.terms.len() { 0 } else { next });
+        }
+        dst.rule.push(rule);
+        dst.dir.push(dir);
+        dst.path_at.push(dst.paths.len());
+        dst.path_n.push(path.len());
+        dst.paths.extend(in path.as_slice());
+        dst.sub_at.push(dst.sub_var.len());
+        dst.sub_n.push(vars.len());
+        dst.sub_var.extend(in vars.as_slice());
+        dst.sub_term.extend(in subs.as_slice());
+    }
+
+    // The head symbol of the first application of `t`.
+    fn first_head(in t: Terms) -> u64 {
+        for i in 0..t.len() {
+            if at64(in t.kind, i) == Kind::App {
+                return at64(in t.a, i);
+            }
+        }
+        0
+    }
+
+    fn terms_copy(in t: Terms) -> Terms {
+        let mut c = terms_new();
+        c.kind.extend(in t.kind.as_slice());
+        c.a.extend(in t.a.as_slice());
+        c.kid_at.extend(in t.kid_at.as_slice());
+        c.kid_n.extend(in t.kid_n.as_slice());
+        c.kids.extend(in t.kids.as_slice());
+        c
+    }
+
+    const CASE_CLEAR: u64 = 1;
+    const CASE_POP: u64 = 2;
+    const CASE_REMOVE_FIRST: u64 = 3;
+    const CASE_SWAP_ENDS: u64 = 4;
+    const CASE_REPEAT_FIRST: u64 = 5;
+    const CASE_RULE_NEXT: u64 = 6;
+    const CASE_RULE_UNKNOWN: u64 = 7;
+    const CASE_DIRECTION: u64 = 8;
+    const CASE_PATH_ZERO: u64 = 9;
+    const CASE_PATH_SEVEN: u64 = 10;
+    const CASE_NO_SUBSTITUTION: u64 = 11;
+    const CASE_DUPLICATE_VARIABLE: u64 = 12;
+    const CASE_UNUSED_VARIABLE: u64 = 13;
+    const CASE_TERM_OUT_OF_RANGE: u64 = 14;
+    const CASE_TERM_ELSEWHERE: u64 = 15;
+    const LAST_CASE: u64 = 15;
+
+    // `w` with one edit (`case`) to its steps.
+    fn tampered(in w: Witness, case: u64) -> Witness {
+        let n = w.steps();
+        let mut acc = witness_new(terms_copy(in w.terms));
+        if case == CASE_CLEAR {
+            return acc;
+        }
+        // The source step of each output position.
+        let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..n {
+            order.push(i);
+        }
+        if case == CASE_POP {
+            order = ChunkSeq::new[u64]();
+            for i in 0..wrapping_sub(n, 1) {
+                order.push(i);
+            }
+        }
+        if case == CASE_REMOVE_FIRST {
+            order = ChunkSeq::new[u64]();
+            for i in 1..n {
+                order.push(i);
+            }
+        }
+        if case == CASE_SWAP_ENDS {
+            order.try_set(0, wrapping_sub(n, 1));
+            order.try_set(wrapping_sub(n, 1), 0);
+        }
+        if case == CASE_REPEAT_FIRST {
+            order.push(0);
+        }
+        for pos in 0..order.len() {
+            let last = wrapping_add(pos, 1) == order.len();
+            emit_step(in w, at64(in order, pos), case, pos, last, inout acc);
+        }
+        acc
+    }
+
+    fn all_tampering_refused(in f: FusedTensor) -> bool {
+        if f.fusion.witness.steps() < 4 {
+            return false;
+        }
+        // The untouched witness is accepted (so the refusals are the edit's).
+        if refused(f.check_witness(in tampered(in f.fusion.witness, 0))) {
+            return false;
+        }
+        for case in 1..wrapping_add(LAST_CASE, 1) {
+            if !refused(f.check_witness(in tampered(in f.fusion.witness, case))) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_tampered_witnesses_are_refused() -> bool {
+        let cases = tensor_cases();
+        match cases.try_get(1) {
+            Option::Some(f) => all_tampering_refused(in f),
+            Option::None => false
+        }
+    }
+
+    // Is the witness of tensor case `from` refused by tensor case `on`?
+    fn tensor_foreign(in cases: ChunkSeq[FusedTensor], on: u64, from: u64) -> bool {
+        match cases.try_get(on) {
+            Option::None => false,
+            Option::Some(f) => match cases.try_get(from) {
+                Option::None => false,
+                Option::Some(g) => refused(f.check_witness(in g.fusion.witness))
+            }
+        }
+    }
+
+    fn dsp_foreign(in cases: ChunkSeq[FusedDsp], on: u64, from: u64) -> bool {
+        match cases.try_get(on) {
+            Option::None => false,
+            Option::Some(f) => match cases.try_get(from) {
+                Option::None => false,
+                Option::Some(g) => refused(f.fusion.check_witness(in g.fusion.witness))
+            }
+        }
+    }
+
+    fn test_a_witness_for_another_graph_is_refused() -> bool {
+        let tensors = tensor_cases();
+        let dsps = dsp_cases();
+        // Same shape, different matrix format: the dense witness does not
+        // reach the dequantized term.
+        tensor_foreign(in tensors, 1, 0)
+            && tensor_foreign(in tensors, 0, 2)
+            && dsp_foreign(in dsps, 0, 2)
+    }
+
+    fn test_checking_against_the_wrong_source_or_target_is_refused() -> bool {
+        let mut set = match rule_set_parse(in tensor_rules(), in tensor_rewrite_names()) {
+            Result::Ok(s) => s,
+            Result::Err(_) => return false
+        };
+        let (src, root) = match source_term(
+            in "(let t0 (In \"x\"))\n(let t1 (Act 0 t0))\n",
+            in "t1",
+            inout set.syms
+        ) {
+            Result::Ok(p) => p,
+            Result::Err(_) => return false
+        };
+        let (tgt, troot) = match source_term(
+            in "(let t0 (Fuse (EAct 0 (Lane (In \"x\")))))\n",
+            in "t0",
+            inout set.syms
+        ) {
+            Result::Ok(p) => p,
+            Result::Err(_) => return false
+        };
+        // No steps: only a term equal to the source is reached.
+        let empty = witness_new(terms_new());
+        match check(in set, in src, root, in src, root, in empty) {
+            Result::Ok(s) => {
+                if s.steps != 0 {
+                    return false;
+                }
+            }
+            Result::Err(_) => return false
+        }
+        if !refused(check(in set, in src, root, in tgt, troot, in empty)) {
+            return false;
+        }
+        // One honest ew-act step reaches the target, and nothing else.
+        let mut w = witness_new(terms_copy(in src));
+        w.terms.push_leaf(Kind::Int, 0);
+        let a = wrapping_sub(w.terms.len(), 1);
+        let mut x: u64 = 0;
+        for i in 0..src.len() {
+            if at64(in src.kind, i) == Kind::App && set.syms.is(at64(in src.a, i), "In") {
+                x = i;
+            }
+        }
+        w.rule.push(0);
+        w.dir.push(Dir::Forward);
+        w.path_at.push(0);
+        w.path_n.push(0);
+        w.sub_at.push(0);
+        w.sub_n.push(2);
+        w.sub_var.push(set.syms.intern_str("a"));
+        w.sub_term.push(a);
+        w.sub_var.push(set.syms.intern_str("x"));
+        w.sub_term.push(x);
+        match check(in set, in src, root, in tgt, troot, in w) {
+            Result::Err(_) => return false,
+            Result::Ok(s) => {
+                if s.steps != 1
+                    || s.rule.len() != 1
+                    || at64(in s.rule, 0) != 0
+                    || at64(in s.count, 0) != 1
+                {
+                    return false;
+                }
+            }
+        }
+        refused(check(in set, in tgt, troot, in tgt, troot, in w))
+            && refused(check(in set, in src, root, in src, root, in w))
+    }
+
+    fn test_an_unsound_rewrite_egglog_applies_is_refused() -> bool {
+        // egglog runs a rule set with an extra rewrite that drops
+        // activations (cheaper, so extraction uses it), but the checker only
+        // knows the named, lemma-backed rules.
+        let mut bogus = String::new();
+        bogus.push_str(in tensor_rules());
+        bogus.push_str(in "(rewrite (Act a x) x)\n");
+        let bindings = "(let t0 (In \"x\"))\n(let t1 (Act 0 t0))\n(let t2 (Add t1 t0))\n";
+        match fuse(in tensor_rules(), in tensor_rewrite_names(), in bindings, in "t2") {
+            Result::Ok(f) => {
+                if f.summary.steps == 0 {
+                    return false;
+                }
+            }
+            Result::Err(_) => return false
+        }
+        let unknown = match fuse_with(
+            in tensor_rules(),
+            in bogus.as_str(),
+            in tensor_rewrite_names(),
+            in bindings,
+            in "t2"
+        ) {
+            Result::Err(Error::BadWitness(_, _)) => true,
+            _ => false
+        };
+        // A rule set that does not match the text egglog runs is refused too.
+        let mismatched = match fuse_with(
+            in tensor_rules(),
+            in dsp_rules(),
+            in tensor_rewrite_names(),
+            in bindings,
+            in "t2"
+        ) {
+            Result::Err(_) => true,
+            Result::Ok(_) => false
+        };
+        // A rule set that names the extra rewrite has no lemma for it.
+        let unnamed = match fuse(
+            in bogus.as_str(),
+            in tensor_rewrite_names(),
+            in bindings,
+            in "t2"
+        ) {
+            Result::Err(Error::BadWitness(_, _)) => true,
+            _ => false
+        };
+        unknown && mismatched && unnamed
+    }
+
+    fn test_resource_names_may_contain_the_query_prefix() -> bool {
+        let mut g = tensor_graph_new(1);
+        let x = tens(g.input("fusionwitness0".as_bytes(), DType::F32, 8));
+        let y = tens(g.activation(Activation::Relu, x));
+        let y = tens(g.add(y, x));
+        match tensor_fuse(in g, y, 2) {
+            Result::Ok(f) => {
+                if f.fusion.summary.steps == 0 {
+                    return false;
+                }
+            }
+            Result::Err(_) => return false
+        }
+        // A binding identifier that would shadow the query is still refused.
+        match fuse(
+            in tensor_rules(),
+            in tensor_rewrite_names(),
+            in "(let fusionwitness0 (In \"x\"))\n",
+            in "fusionwitness0"
+        ) {
+            Result::Err(Error::BadWitness(_, _)) => true,
+            _ => false
+        }
+    }
+
+    // ------------------------------------------------------ engine edges
+
+    // Does an extracted string node hold `name`?
+    fn has_str(in e: Extracted, in set: self::witness::RuleSet, name: Str) -> bool {
+        for i in 0..e.terms.len() {
+            if at64(in e.terms.kind, i) == Kind::Str && set.syms.is(at64(in e.terms.a, i), name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Runs the engine on `bindings` alone (no saturation) and reads the
+    // extraction of `root`.
+    fn extract(
+        in bindings: Str,
+        in root: Str,
+        inout set: self::witness::RuleSet
+    ) -> Option[Extracted] {
+        let mut program = String::new();
+        program.push_str(in tensor_rules());
+        program.push_str(in bindings);
+        let words = match run_words(in program.as_str(), in root, 0) {
+            Result::Ok(w) => w,
+            Result::Err(_) => return Option::None
+        };
+        let mut r = reader_new(sink words, 4, program_bytes(in program.as_str()));
+        match r.extracted(inout set.syms) {
+            Result::Ok(e) => Option::Some(e),
+            Result::Err(_) => Option::None
+        }
+    }
+
+    // The engine's keywords (and a sort name) a resource may be called.
+    const KEYWORDS: u64 = 6;
+
+    fn keyword(i: u64) -> Str {
+        if i == 0 {
+            "sort"
+        } else if i == 1 {
+            "constructor"
+        } else if i == 2 {
+            "rewrite"
+        } else if i == 3 {
+            "let"
+        } else if i == 4 {
+            "i64"
+        } else {
+            "String"
+        }
+    }
+
+    fn test_names_that_spell_keywords_fuse() -> bool {
+        for k in 0..KEYWORDS {
+            let name = keyword(k);
+            let mut g = tensor_graph_new(1);
+            let x = tens(g.input(name.as_bytes(), DType::F32, 8));
+            let y = tens(g.activation(Activation::Relu, x));
+            let y = tens(g.add(y, x));
+            match tensor_fuse(in g, y, 2) {
+                Result::Ok(f) => {
+                    if f.fusion.summary.steps == 0 {
+                        return false;
+                    }
+                }
+                Result::Err(_) => return false
+            }
+            let mut d = dsp_graph_new(1);
+            let s = sig(d.source(name.as_bytes()));
+            let s = sig(d.gain(0.5, s));
+            match dsp_fuse(in d, s) {
+                Result::Ok(_) => {}
+                Result::Err(_) => return false
+            }
+            let mut text = String::new();
+            text.push_str(in "(let t0 (In \"");
+            text.push_str(in name);
+            text.push_str(in "\"))\n");
+            let mut set = match rule_set_parse(in tensor_rules(), in tensor_rewrite_names()) {
+                Result::Ok(s) => s,
+                Result::Err(_) => return false
+            };
+            match extract(in text.as_str(), in "t0", inout set) {
+                Option::Some(e) => {
+                    if !has_str(in e, in set, name) {
+                        return false;
+                    }
+                }
+                Option::None => return false
+            }
+        }
+        true
+    }
+
+    // The Rust test chains 50,000 bindings to show that extraction does not
+    // recurse natively; the evaluator runs 1,000.
+    fn test_deep_binding_chains_extract_without_native_recursion() -> bool {
+        let depth: u64 = 1000;
+        let mut b = String::new();
+        b.push_str(in "(let t0 (In \"x\"))\n");
+        for i in 1..wrapping_add(depth, 1) {
+            b.push_str(in "(let t");
+            push_u64_text(inout b, i);
+            b.push_str(in " (Act ");
+            push_u64_text(inout b, wrapping_sub(i, wrapping_mul(i / 4, 4)));
+            b.push_str(in " t");
+            push_u64_text(inout b, wrapping_sub(i, 1));
+            b.push_str(in "))\n");
+        }
+        let mut root = String::new();
+        root.push_str(in "t");
+        push_u64_text(inout root, depth);
+        let mut set = match rule_set_parse(in tensor_rules(), in tensor_rewrite_names()) {
+            Result::Ok(s) => s,
+            Result::Err(_) => return false
+        };
+        match extract(in b.as_str(), in root.as_str(), inout set) {
+            Option::Some(e) => e.terms.count(in set.syms, "Act") == depth,
+            Option::None => false
+        }
+    }
+
+    fn push_u64_text(inout s: String, v: u64) {
+        @vesper-std/fmt::text::push_u64(inout s, v);
+    }
+
+    fn test_shared_unchanged_subgraphs_are_not_walked_as_trees() -> bool {
+        let mut g = dsp_graph_new(1);
+        let mut s = sig(g.source("in".as_bytes()));
+        for _ in 0..40 {
+            s = sig(g.mix(s, s));
+        }
+        match dsp_fuse(in g, s) {
+            Result::Ok(f) => f.fusion.summary.steps == 0,
+            Result::Err(_) => false
+        }
+    }
+}

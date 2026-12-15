@@ -551,6 +551,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "both object entry points run in WASI_PROBES with CodegenProgress",
     ),
     (
+        "vesper-fusion-api",
+        "the host layer of vesper-fusion in Vesper (#7934): DSP graphs, fusion and the checked rewrite witness over @vesper/fusion's kernels, run by its own `vesper test` unit tests (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-fusion",
+        "the fusion kernels (engine, witness checker, float loops), replayed by tests/goldens/fusion and run through @vesper/fusion-api's `vesper test` unit tests",
+    ),
+    (
         "vesper-bench-facts",
         "benchmark facts built into @vesper/cli",
     ),

@@ -1,0 +1,114 @@
+// SiLU for the tensor graph: `v * sigmoid(v)` in the operation order of
+// `vesper_tensor::ops::silu`, `v * (1 / (1 + exp(-v)))`.
+//
+// `@vesper/tensor` takes `exp` from the platform libm through a foreign
+// library, which this package (capability ceiling `Fail`) cannot link, so
+// `expf` here is the algorithm libm's `expf` is (glibc and musl share it,
+// from the Arm optimized routines): `x` is scaled by `N / ln 2`, split into
+// the nearest multiple `k` of `1 / N` and a remainder `r` of at most half a
+// step, `2^(k / N)` comes from a 32-entry table plus an exponent shift, and
+// a quadratic in `r` finishes, all in binary64 and rounded once to binary32.
+// The binary64 result is accurate to about 2^-47, so the f32 it rounds to
+// differs from libm's only for an input whose exact value lies within that
+// of a rounding boundary; 600,000 inputs against glibc's `expf` found none,
+// and the recorded libm answers for 1,000 inputs, including the overflow,
+// underflow and subnormal ranges, are reproduced bit for bit
+// (data/expf_cases.golden, tests in silu_tests.ves).
+
+// `N` entries of `2^(i / N)`: the bits of each, less `i << 47`, which the
+// exponent shift of the `k` that selects it adds back.
+const TABLE_MASK: u64 = 31;
+// The shift that lines the table index up with the exponent field of a binary64.
+const EXPONENT_FIELD_SHIFT: u64 = 47;
+// `N / ln 2`, the `1.5 * 2^52` that rounds `x` to a multiple of 1 / N in
+// the low bits of a binary64 sum, and the quadratic's coefficients (`2^(r / N)`
+// to third order, scaled by `N`).
+const INV_LN2_N: f64 = 46.16624130844683;
+const SHIFT: f64 = 6755399441055744.0;
+const POLY_0: f64 = 1.6938359250920212e-06;
+const POLY_1: f64 = 0.00023459809789506923;
+const POLY_2: f64 = 0.021660849396613134;
+// The top 12 bits of an f32 (sign and exponent) of 88.0, of +Inf, and the
+// shift that gets them.
+const TOP12_SHIFT: u32 = 20;
+const TOP12_MASK: u32 = 2047;
+const TOP12_88: u32 = 1067;
+const TOP12_INFINITY: u32 = 2040;
+// Arguments beyond which the f32 result overflows to +Inf, or underflows to
+// zero (`log(2^128)` and `log(2^-150)`, as f32 bounds), and -Inf's bits.
+const OVERFLOW_ABOVE: f32 = 88.72283172607422;
+const UNDERFLOW_BELOW: f32 = -103.97207641601562;
+const NEGATIVE_INFINITY_BITS: u32 = 4286578688;
+const INFINITY_BITS: u32 = 2139095040;
+
+fn table(i: u64) -> u64 {
+    match i {
+        0 => 0x3ff0000000000000,
+        1 => 0x3fefd9b0d3158574,
+        2 => 0x3fefb5586cf9890f,
+        3 => 0x3fef9301d0125b51,
+        4 => 0x3fef72b83c7d517b,
+        5 => 0x3fef54873168b9aa,
+        6 => 0x3fef387a6e756238,
+        7 => 0x3fef1e9df51fdee1,
+        8 => 0x3fef06fe0a31b715,
+        9 => 0x3feef1a7373aa9cb,
+        10 => 0x3feedea64c123422,
+        11 => 0x3feece086061892d,
+        12 => 0x3feebfdad5362a27,
+        13 => 0x3feeb42b569d4f82,
+        14 => 0x3feeab07dd485429,
+        15 => 0x3feea47eb03a5585,
+        16 => 0x3feea09e667f3bcd,
+        17 => 0x3fee9f75e8ec5f74,
+        18 => 0x3feea11473eb0187,
+        19 => 0x3feea589994cce13,
+        20 => 0x3feeace5422aa0db,
+        21 => 0x3feeb737b0cdc5e5,
+        22 => 0x3feec49182a3f090,
+        23 => 0x3feed503b23e255d,
+        24 => 0x3feee89f995ad3ad,
+        25 => 0x3feeff76f2fb5e47,
+        26 => 0x3fef199bdd85529c,
+        27 => 0x3fef3720dcef9069,
+        28 => 0x3fef5818dcfba487,
+        29 => 0x3fef7c97337b9b5f,
+        30 => 0x3fefa4afa2a490da,
+        _ => 0x3fefd0765b6e4540
+    }
+}
+
+pub fn expf(x: f32) -> f32 {
+    let xb = to_bits_f32(x);
+    let abstop = bit_shr(xb, TOP12_SHIFT) & TOP12_MASK;
+    if abstop >= TOP12_88 {
+        if xb == NEGATIVE_INFINITY_BITS {
+            return 0.0;
+        }
+        if abstop >= TOP12_INFINITY {
+            // Infinity or NaN.
+            return x + x;
+        }
+        if x > OVERFLOW_ABOVE {
+            return from_bits_f32(INFINITY_BITS);
+        }
+        if x < UNDERFLOW_BELOW {
+            return 0.0;
+        }
+    }
+    let xd = widen_f64(x);
+    let z = INV_LN2_N * xd;
+    let kd = z + SHIFT;
+    let ki = to_bits_f64(kd);
+    let r = z - (kd - SHIFT);
+    let t = wrapping_add(table(ki & TABLE_MASK), bit_shl(ki, EXPONENT_FIELD_SHIFT));
+    let s = from_bits_f64(t);
+    let q = POLY_0 * r + POLY_1;
+    let r2 = r * r;
+    let y = (q * r2 + (POLY_2 * r + 1.0)) * s;
+    nearest_f32(y)
+}
+
+pub fn silu(v: f32) -> f32 {
+    v * (1.0 / (1.0 + expf(-v)))
+}

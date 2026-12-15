@@ -1,0 +1,415 @@
+// The fused term of a `DspGraph` and its evaluator (`FusedDsp` of
+// `crates/vesper-fusion/src/dsp.rs`): the term is split into materialized
+// passes (`fusion_dsp_plan`), a chain of unary stages above a source or a
+// mix is one loop that carries each sample through every stage in registers.
+
+use @vesper-std/fmt::text::push_u64;
+use @vesper/fusion::{fusion_count_live_non_inputs, fusion_dsp_plan};
+use self::dsp::{
+    DspEnv, DspGraph, Op, Signal, Stereo, add, at_f32, at_u32, at_u64, at_u8, dsp_rules, finite,
+    run_chain, source_block_of, stereo_new
+};
+use self::error::{
+    Error, EXTRACTION_EXPECTED_STR, EXTRACTION_PASS_KIND, EXTRACTION_PLAN_NODE, SHAPE_MIX_LENGTHS,
+    UNSUPPORTED_SEND_GAINS_RANGE
+};
+use self::fusion::{Fusion, fuse};
+use self::terms::{Kind, Syms, at64};
+use self::witness::dsp_rewrite_names;
+
+// `fusion_dsp_plan` node tags, constructor codes, pass kinds and status
+// codes (dsp.ves of the kernel).
+const PLAN_NODE_INT: u64 = 0;
+const PLAN_NODE_STR: u64 = 1;
+const PLAN_NODE_APP: u64 = 2;
+const PLAN_NODE_WORDS: u64 = 4;
+const PLAN_HEAD_OTHER: u64 = 16;
+const PLAN_OK: u64 = 0;
+const PLAN_ERR_UNSUPPORTED: u64 = 2;
+const PASS_SOURCE: u64 = 0;
+pub const PASS_MIX: u64 = 1;
+pub const PASS_CHAIN: u64 = 2;
+const SECTION_WORDS: u64 = 5;
+const STAGE_GAINS: u64 = 0;
+const STAGE_CASCADE: u64 = 1;
+
+// The constructor names of the DSP rule set, in the plan's head-code order.
+fn head_names() -> Str {
+    "Src Gain Pan Biquad Mix Stereo Cascade GP PanL PanR GMul GAdd Coef CScale SNil SCons"
+}
+
+// The plan's code for a constructor symbol.
+fn head_code(in syms: Syms, sym: u64) -> u64 {
+    let names = head_names();
+    let b = names.as_bytes();
+    let mut code: u64 = 0;
+    let mut start: u64 = 0;
+    loop {
+        if start >= b.len() {
+            break;
+        }
+        let mut end = start;
+        loop {
+            if end >= b.len() || b.try_get(end) == Option::Some(32) {
+                break;
+            }
+            end = wrapping_add(end, 1);
+        }
+        if syms.equals_range(sym, in b, start, wrapping_sub(end, start)) {
+            return code;
+        }
+        code = wrapping_add(code, 1);
+        start = wrapping_add(end, 1);
+    }
+    PLAN_HEAD_OTHER
+}
+
+// How the fused term computes the buffer of arena node `ids[i]`: a source
+// (`x` is the symbol of its name), a mix of buffers `x` and `y`, or a chain
+// of stages applied innermost first to the buffer `x`, the stages being
+// `stage_at[i]..stage_at[i] + stage_n[i]` of the stage tables. Stage `s` is
+// a `stage_kind` with `stage_a` left and `stage_b` right gains, or `stage_a`
+// sections, its parameters `stage_a + stage_b` (or five per section) words
+// of `params` from `stage_param[s]`.
+pub struct Plan {
+    pub ids: ChunkSeq[u64],
+    pub kind: ChunkSeq[u64],
+    pub x: ChunkSeq[u64],
+    pub y: ChunkSeq[u64],
+    pub stage_at: ChunkSeq[u64],
+    pub stage_n: ChunkSeq[u64],
+    pub stage_kind: ChunkSeq[u64],
+    pub stage_a: ChunkSeq[u64],
+    pub stage_b: ChunkSeq[u64],
+    pub stage_param: ChunkSeq[u64],
+    pub params: ChunkSeq[u32]
+}
+
+// Fusion statistics.
+pub copy struct Report {
+    // Cost of the input graph and of the extracted term.
+    pub cost_before: u64,
+    pub cost_after: u64,
+    // Buffer-writing passes of the unfused graph and of the fused term
+    // (sources excluded).
+    pub passes_before: u64,
+    pub passes_after: u64
+}
+
+// The extracted fused term of a `DspGraph`.
+pub struct FusedDsp {
+    pub fusion: Fusion,
+    pub unfused_passes: u64,
+    pub plan: Plan
+}
+
+fn plan_new() -> Plan {
+    Plan {
+        ids: ChunkSeq::new[u64](),
+        kind: ChunkSeq::new[u64](),
+        x: ChunkSeq::new[u64](),
+        y: ChunkSeq::new[u64](),
+        stage_at: ChunkSeq::new[u64](),
+        stage_n: ChunkSeq::new[u64](),
+        stage_kind: ChunkSeq::new[u64](),
+        stage_a: ChunkSeq::new[u64](),
+        stage_b: ChunkSeq::new[u64](),
+        stage_param: ChunkSeq::new[u64](),
+        params: ChunkSeq::new[u32]()
+    }
+}
+
+// Splits the term of `f` into materialized passes (`FusedDsp::plan`).
+fn plan_of(in f: Fusion, in g: DspGraph) -> Result[Plan, Error] {
+    let mut node_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut kids_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..f.term.terms.len() {
+        let kind = at64(in f.term.terms.kind, i);
+        if kind == Kind::Int {
+            node_words.push(PLAN_NODE_INT);
+            node_words.push(at64(in f.term.terms.a, i));
+            node_words.push(0);
+            node_words.push(0);
+        } else if kind == Kind::Str {
+            node_words.push(PLAN_NODE_STR);
+            node_words.push(0);
+            node_words.push(0);
+            node_words.push(0);
+        } else {
+            let start = kids_words.len();
+            let n = at64(in f.term.terms.kid_n, i);
+            for k in 0..n {
+                kids_words.push(f.term.terms.kid(i, k));
+            }
+            node_words.push(PLAN_NODE_APP);
+            node_words.push(head_code(in f.set.syms, at64(in f.term.terms.a, i)));
+            node_words.push(start);
+            node_words.push(n);
+        }
+    }
+    let mut gains: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..g.gains.len() {
+        gains.push(to_bits_f32(at_f32(in g.gains, i)));
+    }
+    let mut pans: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..g.pans.len() {
+        pans.push(to_bits_f32(at_f32(in g.pans, i)));
+    }
+    let mut sections: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..g.sections.len() {
+        sections.push(to_bits_f32(at_f32(in g.sections, i)));
+    }
+    let words = fusion_dsp_plan(
+        in node_words.as_slice(),
+        in kids_words.as_slice(),
+        f.term.root,
+        in gains.as_slice(),
+        in pans.as_slice(),
+        in sections.as_slice()
+    );
+    let status = match words.try_get(0) {
+        Option::Some(s) => s,
+        Option::None => 0
+    };
+    if status != PLAN_OK {
+        if status == PLAN_ERR_UNSUPPORTED {
+            return Result::Err(Error::NotSupported(UNSUPPORTED_SEND_GAINS_RANGE));
+        }
+        return Result::Err(Error::BadExtraction(EXTRACTION_PLAN_NODE));
+    }
+    let mut at: u64 = 1;
+    let pass_count = at64(in words, at);
+    at = wrapping_add(at, 1);
+    let mut plan = plan_new();
+    for _ in 0..pass_count {
+        let id = at64(in words, at);
+        let kind = at64(in words, wrapping_add(at, 1));
+        at = wrapping_add(at, 2);
+        plan.ids.push(id);
+        plan.kind.push(kind);
+        if kind == PASS_SOURCE {
+            let s_id = at64(in words, at);
+            at = wrapping_add(at, 1);
+            if at64(in f.term.terms.kind, s_id) != Kind::Str {
+                return Result::Err(Error::BadExtraction(EXTRACTION_EXPECTED_STR));
+            }
+            plan.x.push(at64(in f.term.terms.a, s_id));
+            plan.y.push(0);
+            plan.stage_at.push(plan.stage_kind.len());
+            plan.stage_n.push(0);
+        } else if kind == PASS_MIX {
+            plan.x.push(at64(in words, at));
+            plan.y.push(at64(in words, wrapping_add(at, 1)));
+            at = wrapping_add(at, 2);
+            plan.stage_at.push(plan.stage_kind.len());
+            plan.stage_n.push(0);
+        } else if kind == PASS_CHAIN {
+            plan.x.push(at64(in words, at));
+            let n_stages = at64(in words, wrapping_add(at, 1));
+            at = wrapping_add(at, 2);
+            plan.y.push(0);
+            plan.stage_at.push(plan.stage_kind.len());
+            plan.stage_n.push(n_stages);
+            for _ in 0..n_stages {
+                let skind = at64(in words, at);
+                let a = at64(in words, wrapping_add(at, 1));
+                let b = at64(in words, wrapping_add(at, 2));
+                at = wrapping_add(at, 3);
+                plan.stage_kind.push(skind);
+                plan.stage_a.push(a);
+                plan.stage_b.push(b);
+                plan.stage_param.push(plan.params.len());
+                let count = if skind == STAGE_GAINS {
+                    wrapping_add(a, b)
+                } else {
+                    wrapping_mul(a, SECTION_WORDS)
+                };
+                for _ in 0..count {
+                    plan.params.push(wrapping_u32(at64(in words, at)));
+                    at = wrapping_add(at, 1);
+                }
+            }
+        } else {
+            return Result::Err(Error::BadExtraction(EXTRACTION_PASS_KIND));
+        }
+    }
+    Result::Ok(plan)
+}
+
+// Saturates the graph rooted at `root` with the DSP rules and extracts the
+// cheapest equivalent term.
+pub fn dsp_fuse(in g: DspGraph, root: Signal) -> Result[FusedDsp, Error] {
+    let r = match g.index(root) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(i) => i
+    };
+    let bound = g.bindings(r);
+    let mut name = String::new();
+    name.push_str(in "s");
+    push_u64(inout name, r);
+    let f = match fuse(
+        in dsp_rules(),
+        in dsp_rewrite_names(),
+        in bound.as_str(),
+        in name.as_str()
+    ) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(f) => f
+    };
+    let live = g.reachable(r);
+    let mut is_source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..g.kind.len() {
+        is_source.push(
+            if at_u64(in g.kind, i) == Op::Source {
+                1
+            } else {
+                0
+            }
+        );
+    }
+    let unfused = fusion_count_live_non_inputs(in live.as_slice(), in is_source.as_slice());
+    let plan = match plan_of(in f, in g) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(p) => p
+    };
+    Result::Ok(FusedDsp { fusion: f, unfused_passes: unfused, plan: plan })
+}
+
+impl FusedDsp {
+    // Fusion statistics.
+    pub fn report(in self) -> Report {
+        let live: ChunkSeq[u8] = filled_u8(self.plan.ids.len(), 1);
+        let mut is_source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for i in 0..self.plan.kind.len() {
+            is_source.push(
+                if at64(in self.plan.kind, i) == PASS_SOURCE {
+                    1
+                } else {
+                    0
+                }
+            );
+        }
+        Report {
+            cost_before: self.fusion.before_cost,
+            cost_after: self.fusion.term.cost,
+            passes_before: self.unfused_passes,
+            passes_after: fusion_count_live_non_inputs(in live.as_slice(), in is_source.as_slice())
+        }
+    }
+
+    // The index of the pass whose arena node is `id`.
+    fn pass_of(in self, id: u64) -> u64 {
+        for i in 0..self.plan.ids.len() {
+            if at64(in self.plan.ids, i) == id {
+                return i;
+            }
+        }
+        self.plan.ids.len()
+    }
+
+    // Evaluates the fused term.
+    pub fn evaluate(in self, in env: DspEnv) -> Result[Stereo, Error] {
+        let n = self.plan.ids.len();
+        // The buffer of each pass, by pass index, once computed.
+        let mut done: ChunkSeq[Stereo] = ChunkSeq::with_capacity[Stereo](n);
+        let mut have: ChunkSeq[u8] = filled_u8(n, 0);
+        for _ in 0..n {
+            done.push(stereo_new());
+        }
+        let root = self.pass_of(self.fusion.term.root);
+        let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut ready: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        stack.push(root);
+        ready.push(0);
+        loop {
+            let id = match stack.pop() {
+                Option::Some(v) => v,
+                Option::None => break
+            };
+            let is_ready = match ready.pop() {
+                Option::Some(v) => v,
+                Option::None => 0
+            };
+            if at_u8(in have, id) != 0 {
+                continue;
+            }
+            let kind = at64(in self.plan.kind, id);
+            let x = self.pass_of(at64(in self.plan.x, id));
+            let y = self.pass_of(at64(in self.plan.y, id));
+            if is_ready == 0 {
+                stack.push(id);
+                ready.push(1);
+                if kind == PASS_MIX {
+                    if at_u8(in have, x) == 0 {
+                        stack.push(x);
+                        ready.push(0);
+                    }
+                    if at_u8(in have, y) == 0 {
+                        stack.push(y);
+                        ready.push(0);
+                    }
+                } else if kind == PASS_CHAIN {
+                    if at_u8(in have, x) == 0 {
+                        stack.push(x);
+                        ready.push(0);
+                    }
+                }
+                continue;
+            }
+            let built = if kind == PASS_SOURCE {
+                source_block_of(in self.fusion.set.syms, at64(in self.plan.x, id), in env)
+            } else if kind == PASS_MIX {
+                add(in done_at(in done, x), in done_at(in done, y))
+            } else {
+                self.chain_pass(id, in done_at(in done, x))
+            };
+            match built {
+                Result::Err(e) => return Result::Err(e),
+                Result::Ok(s) => {
+                    done.try_set(id, sink s);
+                    have.try_set(id, 1);
+                }
+            }
+        }
+        Result::Ok(done_at(in done, root))
+    }
+
+    // The loop of chain pass `id` over `input`.
+    fn chain_pass(in self, id: u64, in input: Stereo) -> Result[Stereo, Error] {
+        let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut params: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let first = at64(in self.plan.stage_at, id);
+        for s in 0..at64(in self.plan.stage_n, id) {
+            let st = wrapping_add(first, s);
+            let skind = at64(in self.plan.stage_kind, st);
+            let a = at64(in self.plan.stage_a, st);
+            let b = at64(in self.plan.stage_b, st);
+            words.push(skind);
+            words.push(a);
+            words.push(if skind == STAGE_GAINS { b } else { 0 });
+            let count = if skind == STAGE_GAINS {
+                wrapping_add(a, b)
+            } else {
+                wrapping_mul(a, SECTION_WORDS)
+            };
+            let p = at64(in self.plan.stage_param, st);
+            for k in 0..count {
+                params.push(at_u32(in self.plan.params, wrapping_add(p, k)));
+            }
+        }
+        run_chain(in input, in words, in params)
+    }
+}
+
+fn filled_u8(n: u64, v: u8) -> ChunkSeq[u8] {
+    let mut s: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
+    s.resize(n, v);
+    s
+}
+
+fn done_at(in done: ChunkSeq[Stereo], i: u64) -> Stereo {
+    match done.try_get(i) {
+        Option::Some(v) => v.copy_of(),
+        Option::None => stereo_new()
+    }
+}

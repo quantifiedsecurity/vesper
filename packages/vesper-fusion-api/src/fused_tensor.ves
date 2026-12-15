@@ -1,0 +1,715 @@
+// The fused term of a `TensorGraph` and its evaluator (`FusedTensor` of
+// `crates/vesper-fusion/src/tensor.rs`). A `Fuse` node is one pass that
+// computes its whole elementwise body per output lane, with a matrix row dot
+// product as a possible leaf.
+//
+// Exactness: every rule except `rmsnorm-prologue` keeps each lane's sequence
+// of FP32 (or checked `i32`) operations, so fused and unfused results are
+// bit-identical. `rmsnorm-prologue` factors the inverse RMS out of the dot
+// product, `inv * sum(W[c] * (w[c] * x[c]))` instead of
+// `sum(W[c] * (w[c] * (inv * x[c])))`; see `rmsnorm_tolerance`.
+
+use @vesper/fusion::{fusion_tensor_dot_f32, fusion_tensor_lengths, fusion_tensor_rms_prepare};
+use @vesper-std/fmt::text::push_u64;
+use self::dsp::{at_u64, at_u8};
+use self::error::{
+    Error, EXTRACTION_ACTIVATION, EXTRACTION_EXPECTED_APP, EXTRACTION_EXPECTED_INT,
+    EXTRACTION_EXPECTED_STR, EXTRACTION_FUSE_LENGTH, EXTRACTION_MALFORMED_NODE,
+    EXTRACTION_NOT_A_LANE, EXTRACTION_NOT_A_MATRIX, EXTRACTION_NOT_A_TENSOR,
+    EXTRACTION_PARAMETER_INDEX, EXTRACTION_PARAMETER_TYPE, EXTRACTION_ROOT_NOT_TENSOR,
+    EXTRACTION_UNDECLARED_MATRIX, PARAMETER_RMS_EPSILON, SHAPE_FUSED_LENGTHS, SHAPE_LANE_TYPE,
+    SHAPE_OPERAND_TYPES, SHAPE_RMS_MATVEC, SHAPE_SCALE_PARAMETER, UNSUPPORTED_SILU_I32
+};
+use self::fusion::{Fusion, fuse};
+use self::quant::{Format, Matrix, finite_bits};
+use self::silu::silu as silu_f32;
+use self::tensor::{
+    Activation, DType, ParamKind, Scalar, Tensor, TensorEnv, TensorGraph, Value, checked_matrix,
+    checked_slot, eval_act, eval_binary, eval_scale, f32_param, finite, input_value, int_at,
+    materialize, matvec_values, rms_norm_values, value_at, value_empty, word_at
+};
+use self::terms::{Kind, Syms, at64};
+use self::witness::{Summary, Witness, tensor_rewrite_names};
+
+// The tensor rule set (design 28.1 item 4), egglog text.
+pub fn tensor_rules() -> Str {
+    include_str("rules/tensor.egg")
+}
+
+// Constructor names of the rule set in the order of the kernel's head codes
+// (`T_HEAD_*` of `tensor.ves`); any other head is `HEAD_OTHER`.
+fn head_names() -> Str {
+    "Mat Deq QView In MatVec Dot RmsMatVec RmsNorm Act Scale EAct EScale Add Mul EAdd EMul Fuse Lane"
+}
+
+enum Head: _ {
+    Mat = 0,
+    Deq = 1,
+    QView = 2,
+    In = 3,
+    MatVec = 4,
+    Dot = 5,
+    RmsMatVec = 6,
+    RmsNorm = 7,
+    Act = 8,
+    Scale = 9,
+    EAct = 10,
+    EScale = 11,
+    Add = 12,
+    Mul = 13,
+    EAdd = 14,
+    EMul = 15,
+    Fuse = 16,
+    Lane = 17,
+    Other = 18
+}
+
+// `fusion_tensor_lengths`' node words and results.
+const NODE_WORDS: u64 = 6;
+const NODE_IS_APP: u64 = 1;
+const T_NONE: u64 = 18446744073709551615;
+const LEN_OK: u64 = 0;
+const LEN_ERR_SHAPE: u64 = 2;
+const LEN_ERR_NOT_TENSOR: u64 = 4;
+const LEN_HEADER_WORDS: u64 = 2;
+
+// `fusion_tensor_rms_prepare`'s packed answer: `(status << 32) | inv`.
+const RMS_OK: u64 = 0;
+const RMS_ERR_SHAPE: u64 = 1;
+const RMS_STATUS_SHIFT: u64 = 32;
+const RMS_BITS_MASK: u64 = 4294967295;
+
+// The bounds of an `i32` as an i64, for the overflow checks.
+const I32_MAX: i64 = 2147483647;
+const I32_MIN: i64 = -2147483648;
+
+// The passes of a fused term that write a whole vector.
+fn pass_names() -> Str {
+    "MatVec RmsNorm RmsMatVec Act Add Mul Scale Fuse"
+}
+
+// Fusion statistics.
+pub copy struct Report {
+    // egglog cost of the input graph and of the extracted term.
+    pub cost_before: u64,
+    pub cost_after: u64,
+    // Passes that write a vector in the unfused graph and in the fused term.
+    pub kernels_before: u64,
+    pub kernels_after: u64,
+    // Dequantized FP32 matrices the fused term still materializes.
+    pub materialized_dequant: u64
+}
+
+// The extracted fused term of a `TensorGraph`.
+pub struct FusedTensor {
+    // The graph's declarations (inputs, matrices, parameters).
+    pub graph: TensorGraph,
+    pub fusion: Fusion,
+    pub unfused_kernels: u64,
+    // The length of every vector node of the term (`T_NONE` otherwise).
+    pub lens: ChunkSeq[u64]
+}
+
+// The index of the constructor `sym` in `names`, or `Head::Other`.
+fn head_code(in syms: Syms, sym: u64) -> u64 {
+    let names = head_names();
+    let b = names.as_bytes();
+    let mut code: u64 = 0;
+    let mut start: u64 = 0;
+    loop {
+        if start >= b.len() {
+            break;
+        }
+        let mut end = start;
+        loop {
+            if end >= b.len() || b.try_get(end) == Option::Some(32) {
+                break;
+            }
+            end = wrapping_add(end, 1);
+        }
+        if syms.equals_range(sym, in b, start, wrapping_sub(end, start)) {
+            return code;
+        }
+        code = wrapping_add(code, 1);
+        start = wrapping_add(end, 1);
+    }
+    Head::Other
+}
+
+// Saturates the graph rooted at `root` with the tensor rules and extracts
+// the cheapest equivalent term.
+pub fn tensor_fuse(in g: TensorGraph, root: Tensor, owner: u64) -> Result[FusedTensor, Error] {
+    let r = g.index(root)?;
+    let bound = g.bindings(r);
+    let mut name = String::new();
+    name.push_str(in "t");
+    push_u64(inout name, r);
+    let f = fuse(
+        in tensor_rules(),
+        in tensor_rewrite_names(),
+        in bound.as_str(),
+        in name.as_str()
+    )?;
+    let kernels = g.kernels(root)?;
+    let mut fused = FusedTensor {
+        graph: g.clone_with_owner(owner),
+        fusion: f,
+        unfused_kernels: kernels,
+        lens: ChunkSeq::new[u64]()
+    };
+    // Reject a term outside the grammar now rather than at evaluation.
+    fused.lens = fused.lengths()?;
+    Result::Ok(fused)
+}
+
+impl FusedTensor {
+    // Checks `w` against this fusion's source and fused terms.
+    pub fn check_witness(in self, in w: Witness) -> Result[Summary, Error] {
+        self.fusion.check_witness(in w)
+    }
+
+    // The fused term as an s-expression.
+    pub fn term_text(in self) -> ChunkSeq[u8] {
+        self.fusion.term_text()
+    }
+
+    // Number of `name` constructor nodes in the fused term.
+    pub fn count(in self, name: Str) -> u64 {
+        self.fusion.count(name)
+    }
+
+    pub fn report(in self) -> Report {
+        let names = pass_names();
+        let b = names.as_bytes();
+        let mut passes: u64 = 0;
+        let mut start: u64 = 0;
+        loop {
+            if start >= b.len() {
+                break;
+            }
+            let mut end = start;
+            loop {
+                if end >= b.len() || b.try_get(end) == Option::Some(32) {
+                    break;
+                }
+                end = wrapping_add(end, 1);
+            }
+            let mut head = String::new();
+            for i in start..end {
+                head.push_char(widen_u32(match b.try_get(i) {
+                    Option::Some(c) => c,
+                    Option::None => 0
+                }));
+            }
+            passes = wrapping_add(passes, self.fusion.count(head.as_str()));
+            start = wrapping_add(end, 1);
+        }
+        Report {
+            cost_before: self.fusion.before_cost,
+            cost_after: self.fusion.term.cost,
+            kernels_before: self.unfused_kernels,
+            kernels_after: passes,
+            materialized_dequant: self.fusion.count("Deq")
+        }
+    }
+
+    // The head code of term node `id`, which must be an application.
+    fn head_of(in self, id: u64) -> Result[u64, Error] {
+        if at64(in self.fusion.term.terms.kind, id) != Kind::App {
+            return Result::Err(Error::BadExtraction(EXTRACTION_EXPECTED_APP));
+        }
+        Result::Ok(head_code(in self.fusion.set.syms, at64(in self.fusion.term.terms.a, id)))
+    }
+
+    // Child `i` of node `id`.
+    fn kid(in self, id: u64, i: u64) -> Result[u64, Error] {
+        if at64(in self.fusion.term.terms.kind, id) != Kind::App
+            || i >= at64(in self.fusion.term.terms.kid_n, id)
+        {
+            return Result::Err(Error::BadExtraction(EXTRACTION_MALFORMED_NODE));
+        }
+        Result::Ok(self.fusion.term.terms.kid(id, i))
+    }
+
+    fn kid_or_none(in self, id: u64, i: u64) -> u64 {
+        if at64(in self.fusion.term.terms.kind, id) != Kind::App
+            || i >= at64(in self.fusion.term.terms.kid_n, id)
+        {
+            return T_NONE;
+        }
+        self.fusion.term.terms.kid(id, i)
+    }
+
+    // The text of the string node `id`.
+    fn text_of(in self, id: u64) -> Result[ChunkSeq[u8], Error] {
+        if at64(in self.fusion.term.terms.kind, id) != Kind::Str {
+            return Result::Err(Error::BadExtraction(EXTRACTION_EXPECTED_STR));
+        }
+        let mut b: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        self.fusion.set.syms.append(at64(in self.fusion.term.terms.a, id), inout b);
+        Result::Ok(b)
+    }
+
+    // The integer of node `id`.
+    fn int_of(in self, id: u64) -> Result[u64, Error] {
+        if at64(in self.fusion.term.terms.kind, id) != Kind::Int {
+            return Result::Err(Error::BadExtraction(EXTRACTION_EXPECTED_INT));
+        }
+        Result::Ok(at64(in self.fusion.term.terms.a, id))
+    }
+
+    // The parameter index of node `id`.
+    fn param_of(in self, id: u64) -> Result[u64, Error] {
+        let p = self.int_of(id)?;
+        if p >= self.graph.p_kind.len() {
+            return Result::Err(Error::BadExtraction(EXTRACTION_PARAMETER_INDEX));
+        }
+        Result::Ok(p)
+    }
+
+    // Length of every `T`/`E` node (and checks the grammar).
+    fn lengths(in self) -> Result[ChunkSeq[u64], Error] {
+        let mut node_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut kids_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..self.fusion.term.terms.len() {
+            if at64(in self.fusion.term.terms.kind, i) != Kind::App {
+                node_words.push(0);
+                node_words.push(0);
+                node_words.push(0);
+                node_words.push(0);
+                node_words.push(T_NONE);
+                node_words.push(T_NONE);
+                continue;
+            }
+            let head = head_code(in self.fusion.set.syms, at64(in self.fusion.term.terms.a, i));
+            let n = at64(in self.fusion.term.terms.kid_n, i);
+            let start = kids_words.len();
+            for k in 0..n {
+                kids_words.push(self.fusion.term.terms.kid(i, k));
+            }
+            let mut decl_a = T_NONE;
+            let mut decl_b = T_NONE;
+            // The first child names an input or a matrix.
+            let named = if n > 0
+                && at64(in self.fusion.term.terms.kind, self.fusion.term.terms.kid(i, 0))
+                    == Kind::Str
+            {
+                let mut b: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                self.fusion.set.syms.append(
+                    at64(in self.fusion.term.terms.a, self.fusion.term.terms.kid(i, 0)),
+                    inout b
+                );
+                b
+            } else {
+                ChunkSeq::new[u8]()
+            };
+            let has_name = n > 0
+                && at64(in self.fusion.term.terms.kind, self.fusion.term.terms.kid(i, 0))
+                    == Kind::Str;
+            if has_name && head == Head::In {
+                let at = self.graph.find_input(in named.as_slice());
+                if at < self.graph.kind.len() {
+                    decl_a = at_u64(in self.graph.len, at);
+                }
+            } else if has_name && (head == Head::Mat || head == Head::Deq || head == Head::QView) {
+                let at = self.graph.find_matrix(in named.as_slice());
+                if at < self.graph.m_rows.len() {
+                    decl_a = at_u64(in self.graph.m_rows, at);
+                    decl_b = at_u64(in self.graph.m_cols, at);
+                }
+            }
+            node_words.push(NODE_IS_APP);
+            node_words.push(head);
+            node_words.push(start);
+            node_words.push(n);
+            node_words.push(decl_a);
+            node_words.push(decl_b);
+        }
+        let words = fusion_tensor_lengths(
+            in node_words.as_slice(),
+            in kids_words.as_slice(),
+            self.fusion.term.root
+        );
+        let status = match words.try_get(0) {
+            Option::Some(s) => s,
+            Option::None => 1
+        };
+        if status == LEN_OK {
+            let mut lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for i in LEN_HEADER_WORDS..words.len() {
+                lens.push(at64(in words, i));
+            }
+            return Result::Ok(lens);
+        }
+        if status == LEN_ERR_SHAPE {
+            return Result::Err(Error::BadShape(SHAPE_FUSED_LENGTHS));
+        }
+        if status == LEN_ERR_NOT_TENSOR {
+            return Result::Err(Error::BadExtraction(EXTRACTION_ROOT_NOT_TENSOR));
+        }
+        Result::Err(Error::BadExtraction(EXTRACTION_MALFORMED_NODE))
+    }
+
+    // The slot in `env` of the matrix named by the matrix node `m`, checked
+    // against its declaration (the lane loop borrows it, never copies it).
+    fn matrix_slot(in self, in env: TensorEnv, m: u64) -> Result[u64, Error] {
+        let head = self.head_of(m)?;
+        if head != Head::Mat && head != Head::Deq && head != Head::QView {
+            return Result::Err(Error::BadExtraction(EXTRACTION_NOT_A_MATRIX));
+        }
+        let name = self.text_of(self.kid(m, 0)?)?;
+        let decl = self.graph.find_matrix(in name.as_slice());
+        if decl >= self.graph.m_rows.len() {
+            return Result::Err(Error::BadExtraction(EXTRACTION_UNDECLARED_MATRIX));
+        }
+        let found = env.find_matrix(in name.as_slice());
+        checked_slot(in self.graph, in env, decl, found)
+    }
+
+    // The matrix declaration and the environment's matrix named by the
+    // matrix node `m`, with its head code.
+    fn matrix_of(in self, in env: TensorEnv, m: u64) -> Result[(u64, Matrix), Error] {
+        let head = self.head_of(m)?;
+        if head != Head::Mat && head != Head::Deq && head != Head::QView {
+            return Result::Err(Error::BadExtraction(EXTRACTION_NOT_A_MATRIX));
+        }
+        let name = self.text_of(self.kid(m, 0)?)?;
+        let decl = self.graph.find_matrix(in name.as_slice());
+        if decl >= self.graph.m_rows.len() {
+            return Result::Err(Error::BadExtraction(EXTRACTION_UNDECLARED_MATRIX));
+        }
+        let found = env.find_matrix(in name.as_slice());
+        let matrix = checked_matrix(in self.graph, in env, decl, found)?;
+        Result::Ok((head, matrix))
+    }
+
+    // Evaluates the fused term.
+    pub fn evaluate(in self, in env: TensorEnv) -> Result[Value, Error] {
+        let n = self.fusion.term.terms.len();
+        let mut st = EvalState {
+            values: ChunkSeq::with_capacity[Value](n),
+            have: ChunkSeq::with_capacity[u8](n),
+            row: ChunkSeq::new[u32]()
+        };
+        for _ in 0..n {
+            st.values.push(value_empty());
+            st.have.push(0);
+        }
+        self.tensor(in env, inout st, self.fusion.term.root)
+    }
+
+    fn tensor(in self, in env: TensorEnv, inout st: EvalState, id: u64) -> Result[Value, Error] {
+        if at_u8(in st.have, id) != 0 {
+            return Result::Ok(value_at(in st.values, id));
+        }
+        let head = self.head_of(id)?;
+        // Absent children are `T_NONE`, which no arena node has; the grammar
+        // check at fusion time makes them unreachable.
+        let k0 = self.kid_or_none(id, 0);
+        let k1 = self.kid_or_none(id, 1);
+        let k2 = self.kid_or_none(id, 2);
+        let v = if head == Head::In {
+            let name = self.text_of(self.kid(id, 0)?)?;
+            input_value(in self.graph, in env, in name.as_slice())?
+        } else if head == Head::MatVec {
+            let x = self.tensor(in env, inout st, k1)?;
+            let (kind, m) = self.matrix_of(in env, self.kid(id, 0)?)?;
+            if kind == Head::Deq {
+                let dense = materialize(in m)?;
+                finite(sink matvec_values(in dense, in x)?)?
+            } else {
+                // `Mat` or `QView`: dequantization happens inside the row
+                // loop.
+                finite(sink matvec_values(in m, in x)?)?
+            }
+        } else if head == Head::RmsNorm {
+            let x = self.tensor(in env, inout st, k0)?;
+            let w = self.tensor(in env, inout st, k1)?;
+            let e = f32_param(in self.graph, self.param_of(self.kid(id, 2)?)?);
+            finite(sink rms_norm_values(in x, in w, e)?)?
+        } else if head == Head::RmsMatVec {
+            let x = self.tensor(in env, inout st, k1)?;
+            let w = self.tensor(in env, inout st, k2)?;
+            let e = f32_param(in self.graph, self.param_of(self.kid(id, 3)?)?);
+            let (_, m) = self.matrix_of(in env, self.kid(id, 0)?)?;
+            finite(sink rms_matvec(in m, in x, in w, e, inout st.row)?)?
+        } else if head == Head::Act {
+            let a = self.activation_of(self.kid(id, 0)?)?;
+            let x = self.tensor(in env, inout st, k1)?;
+            eval_act(a, in x)?
+        } else if head == Head::Scale {
+            let c = self.scalar(self.kid(id, 0)?)?;
+            let x = self.tensor(in env, inout st, k1)?;
+            eval_scale(c, in x)?
+        } else if head == Head::Add || head == Head::Mul {
+            let a = self.tensor(in env, inout st, k0)?;
+            let b = self.tensor(in env, inout st, k1)?;
+            eval_binary(head == Head::Mul, in a, in b)?
+        } else if head == Head::Fuse {
+            let n = at_u64(in self.lens, id);
+            if n == T_NONE {
+                return Result::Err(Error::BadExtraction(EXTRACTION_FUSE_LENGTH));
+            }
+            let body = self.kid(id, 0)?;
+            self.prepare(in env, inout st, body)?;
+            let mut words: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+            let mut ints: ChunkSeq[i32] = ChunkSeq::new[i32]();
+            let mut is_int = false;
+            for i in 0..n {
+                let l = self.lane(in env, in st.values, inout st.row, body, i)?;
+                if i == 0 {
+                    is_int = l.is_int;
+                }
+                if l.is_int != is_int {
+                    return Result::Err(Error::BadShape(SHAPE_LANE_TYPE));
+                }
+                if is_int {
+                    ints.push(l.i);
+                } else {
+                    words.push(to_bits_f32(l.f));
+                }
+            }
+            if is_int {
+                Value { dtype: DType::I32, words: words, ints: ints }
+            } else {
+                Value { dtype: DType::F32, words: words, ints: ints }
+            }
+        } else {
+            return Result::Err(Error::BadExtraction(EXTRACTION_NOT_A_TENSOR));
+        };
+        st.values.try_set(id, v.copy_of());
+        st.have.try_set(id, 1);
+        Result::Ok(v)
+    }
+
+    fn activation_of(in self, id: u64) -> Result[u64, Error] {
+        let code = self.int_of(id)?;
+        if code != Activation::Relu && code != Activation::Silu {
+            return Result::Err(Error::BadExtraction(EXTRACTION_ACTIVATION));
+        }
+        Result::Ok(code)
+    }
+
+    fn scalar(in self, id: u64) -> Result[Scalar, Error] {
+        let p = self.param_of(id)?;
+        Result::Ok(self.graph.scalar(p))
+    }
+
+    // Evaluates every tensor a fused body reads, once, before the lane loop.
+    fn prepare(in self, in env: TensorEnv, inout st: EvalState, e: u64) -> Result[Unit, Error] {
+        let head = self.head_of(e)?;
+        if head == Head::Lane {
+            let k = self.kid(e, 0)?;
+            self.tensor(in env, inout st, k)?;
+            return Result::Ok(());
+        }
+        if head == Head::Dot {
+            let k = self.kid(e, 1)?;
+            self.tensor(in env, inout st, k)?;
+            return Result::Ok(());
+        }
+        if head == Head::EAct || head == Head::EScale {
+            let k = self.kid(e, 1)?;
+            return self.prepare(in env, inout st, k);
+        }
+        if head == Head::EAdd || head == Head::EMul {
+            let k0 = self.kid(e, 0)?;
+            let k1 = self.kid(e, 1)?;
+            self.prepare(in env, inout st, k0)?;
+            return self.prepare(in env, inout st, k1);
+        }
+        Result::Err(Error::BadExtraction(EXTRACTION_NOT_A_LANE))
+    }
+
+    // Lane `i` of the lane expression `e`.
+    fn lane(
+        in self,
+        in env: TensorEnv,
+        in values: ChunkSeq[Value],
+        inout row: ChunkSeq[u32],
+        e: u64,
+        i: u64
+    ) -> Result[Lane, Error] {
+        let head = self.head_of(e)?;
+        if head == Head::Lane {
+            return lane_of(in values, self.kid(e, 0)?, i);
+        }
+        if head == Head::Dot {
+            let slot = self.matrix_slot(in env, self.kid(e, 0)?)?;
+            // One row is dequantized into a scratch row and consumed
+            // immediately (`Mat`, `QView`; `Deq` never survives extraction
+            // because `QView` is cheaper).
+            match env.matrices.try_get(slot) {
+                Option::Some(m) => {
+                    row.resize(m.cols, 0);
+                    m.dequantize_row(i, inout row)?;
+                },
+                Option::None => return Result::Err(Error::NoSource(slot))
+            }
+            let sum = match values.try_get(self.kid(e, 1)?) {
+                Option::Some(x) => {
+                    if x.dtype != DType::F32 {
+                        return Result::Err(Error::BadShape(SHAPE_OPERAND_TYPES));
+                    }
+                    fusion_tensor_dot_f32(in row.as_slice(), in x.words.as_slice())
+                }
+                Option::None => return Result::Err(Error::BadExtraction(EXTRACTION_NOT_A_LANE))
+            };
+            return lane_f(from_bits_f32(sum));
+        }
+        if head == Head::EAct {
+            let a = self.activation_of(self.kid(e, 0)?)?;
+            let k = self.kid(e, 1)?;
+            let l = self.lane(in env, in values, inout row, k, i)?;
+            return act(a, l);
+        }
+        if head == Head::EScale {
+            let c = self.scalar(self.kid(e, 0)?)?;
+            let k = self.kid(e, 1)?;
+            let l = self.lane(in env, in values, inout row, k, i)?;
+            return scale(c, l);
+        }
+        if head == Head::EAdd || head == Head::EMul {
+            let k0 = self.kid(e, 0)?;
+            let k1 = self.kid(e, 1)?;
+            let a = self.lane(in env, in values, inout row, k0, i)?;
+            let b = self.lane(in env, in values, inout row, k1, i)?;
+            return if head == Head::EAdd {
+                add(a, b)
+            } else {
+                mul(a, b)
+            };
+        }
+        Result::Err(Error::BadExtraction(EXTRACTION_NOT_A_LANE))
+    }
+}
+
+// Evaluation state of one fused term: the value and the computed flag of
+// each arena node, and the scratch row of a dot product.
+pub struct EvalState {
+    pub values: ChunkSeq[Value],
+    pub have: ChunkSeq[u8],
+    pub row: ChunkSeq[u32]
+}
+
+// One lane of a vector.
+pub copy struct Lane {
+    pub is_int: bool,
+    pub f: f32,
+    pub i: i32
+}
+
+fn lane_f(v: f32) -> Result[Lane, Error] {
+    if finite_bits(to_bits_f32(v)) {
+        Result::Ok(Lane { is_int: false, f: v, i: 0 })
+    } else {
+        Result::Err(Error::NotFinite)
+    }
+}
+
+fn lane_i(v: i64) -> Result[Lane, Error] {
+    if v > I32_MAX || v < I32_MIN {
+        Result::Err(Error::Overflowed)
+    } else {
+        Result::Ok(Lane { is_int: true, f: 0.0, i: wrapping_i32(v) })
+    }
+}
+
+// Lane `i` of the value of node `id`.
+fn lane_of(in values: ChunkSeq[Value], id: u64, i: u64) -> Result[Lane, Error] {
+    match values.try_get(id) {
+        Option::Some(v) => {
+            if v.dtype == DType::F32 {
+                Result::Ok(Lane { is_int: false, f: from_bits_f32(word_at(in v.words, i)), i: 0 })
+            } else {
+                Result::Ok(Lane { is_int: true, f: 0.0, i: int_at(in v.ints, i) })
+            }
+        }
+        Option::None => Result::Err(Error::BadExtraction(EXTRACTION_NOT_A_LANE))
+    }
+}
+
+// The scalar semantics shared by both evaluators: fusion changes which pass
+// computes a lane, never the operation applied to it.
+fn act(a: u64, l: Lane) -> Result[Lane, Error] {
+    if a == Activation::Relu {
+        if l.is_int {
+            return Result::Ok(Lane { is_int: true, f: 0.0, i: if l.i > 0 { l.i } else { 0 } });
+        }
+        return Result::Ok(Lane { is_int: false, f: if l.f > 0.0 { l.f } else { 0.0 }, i: 0 });
+    }
+    if l.is_int {
+        return Result::Err(Error::NotSupported(UNSUPPORTED_SILU_I32));
+    }
+    lane_f(silu_f32(l.f))
+}
+
+fn scale(c: Scalar, l: Lane) -> Result[Lane, Error] {
+    if c.kind == ParamKind::F32 && !l.is_int {
+        return lane_f(from_bits_f32(c.bits) * l.f);
+    }
+    if c.kind == ParamKind::I32 && l.is_int {
+        return lane_i(wrapping_mul(widen_i64(c.int), widen_i64(l.i)));
+    }
+    Result::Err(Error::BadShape(SHAPE_SCALE_PARAMETER))
+}
+
+fn add(a: Lane, b: Lane) -> Result[Lane, Error] {
+    if !a.is_int && !b.is_int {
+        return lane_f(a.f + b.f);
+    }
+    if a.is_int && b.is_int {
+        return lane_i(wrapping_add(widen_i64(a.i), widen_i64(b.i)));
+    }
+    Result::Err(Error::BadShape(SHAPE_OPERAND_TYPES))
+}
+
+fn mul(a: Lane, b: Lane) -> Result[Lane, Error] {
+    if !a.is_int && !b.is_int {
+        return lane_f(a.f * b.f);
+    }
+    if a.is_int && b.is_int {
+        return lane_i(wrapping_mul(widen_i64(a.i), widen_i64(b.i)));
+    }
+    Result::Err(Error::BadShape(SHAPE_OPERAND_TYPES))
+}
+
+// The fused RMSNorm-prologue matvec:
+// `out[r] = inv * sum_c W[r, c] * (w[c] * x[c])` with
+// `inv = 1 / sqrt(sum(x^2) / n + eps)` computed exactly as the unfused
+// `rms_norm` does.
+fn rms_matvec(
+    in m: Matrix,
+    in x: Value,
+    in w: Value,
+    eps: f32,
+    inout row: ChunkSeq[u32]
+) -> Result[Value, Error] {
+    if x.dtype != DType::F32 || w.dtype != DType::F32 || x.words.len() != m.cols {
+        return Result::Err(Error::BadShape(SHAPE_RMS_MATVEC));
+    }
+    let mut wx: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](x.words.len());
+    wx.resize(x.words.len(), 0);
+    let packed = fusion_tensor_rms_prepare(
+        in x.words.as_slice(),
+        in w.words.as_slice(),
+        to_bits_f32(eps),
+        inout wx.as_slice_mut()
+    );
+    let status = packed >> RMS_STATUS_SHIFT;
+    if status != RMS_OK {
+        if status == RMS_ERR_SHAPE {
+            return Result::Err(Error::BadShape(SHAPE_RMS_MATVEC));
+        }
+        return Result::Err(Error::BadParameter(PARAMETER_RMS_EPSILON));
+    }
+    let inv = from_bits_f32(wrapping_u32(packed & RMS_BITS_MASK));
+    row.resize(m.cols, 0);
+    let mut res: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](m.rows);
+    for r in 0..m.rows {
+        m.dequantize_row(r, inout row)?;
+        let sum = from_bits_f32(fusion_tensor_dot_f32(in row.as_slice(), in wx.as_slice()));
+        res.push(to_bits_f32(inv * sum));
+    }
+    Result::Ok(Value { dtype: DType::F32, words: res, ints: ChunkSeq::new[i32]() })
+}

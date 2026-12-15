@@ -1,0 +1,664 @@
+// Ports of `crates/vesper-fusion/tests/tensor_fusion.rs`: the fused term is
+// compared with the unfused reference on pseudo-random inputs. Every rule
+// except `rmsnorm-prologue` must be bit-identical; `rmsnorm-prologue` must
+// stay within `rmsnorm_tolerance`. Vector lengths and repetition counts are
+// smaller than the Rust tests' (the evaluator runs these); the kernels they
+// reach are replayed in full by tests/goldens/fusion.
+test {
+    use self::error::Error;
+    use self::fused_tensor::{FusedTensor, tensor_fuse};
+    use self::quant::{Format, Matrix, matrix_f32};
+    use self::silu::silu;
+    use self::tensor::{
+        Activation, DType, MatrixRef, Tensor, TensorEnv, TensorGraph, Value, rmsnorm_tolerance,
+        tensor_env_new, tensor_graph_new, value_f32, value_i32
+    };
+
+    // The xorshift generator of tests/common/mod.rs.
+    struct Rng {
+        state: u64
+    }
+
+    fn next(inout r: Rng) -> u64 {
+        let mut x = r.state;
+        x = x ^ (x << 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x << 17);
+        r.state = x;
+        x
+    }
+
+    // Uniform in `[-scale, scale)`.
+    fn unit(inout r: Rng, scale: f32) -> f32 {
+        let bits = next(inout r) >> 40;
+        ((nearest_f32(bits) / 16777216.0) * 2.0 - 1.0) * scale
+    }
+
+    // Uniform in `[-1000, 1000]`.
+    fn int_in(inout r: Rng) -> i32 {
+        let v = next(inout r);
+        let rest = wrapping_sub(v, wrapping_mul(v / 2001, 2001));
+        wrapping_i32(wrapping_sub(widen_i64(wrapping_i32(rest)), 1000))
+    }
+
+    fn bits_vec(inout r: Rng, n: u64, scale: f32) -> ChunkSeq[u32] {
+        let mut v: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for _ in 0..n {
+            v.push(to_bits_f32(unit(inout r, scale)));
+        }
+        v
+    }
+
+    fn fvec(inout r: Rng, n: u64, scale: f32) -> Value {
+        let b = bits_vec(inout r, n, scale);
+        value_f32(in b.as_slice())
+    }
+
+    fn dense(inout r: Rng, rows: u64, cols: u64) -> Matrix {
+        let b = bits_vec(inout r, wrapping_mul(rows, cols), 0.5);
+        match matrix_f32(rows, cols, in b.as_slice()) {
+            Result::Ok(m) => m,
+            Result::Err(_) => empty_matrix()
+        }
+    }
+
+    fn empty_matrix() -> Matrix {
+        Matrix {
+            rows: 0,
+            cols: 0,
+            format: Format::F32,
+            values: ChunkSeq::new[u32](),
+            bytes: ChunkSeq::new[u8]()
+        }
+    }
+
+    fn quantized(in m: Matrix, format: u64) -> Matrix {
+        match m.quantize(format) {
+            Result::Ok(q) => q,
+            Result::Err(_) => empty_matrix()
+        }
+    }
+
+    fn tens(r: Result[Tensor, Error]) -> Tensor {
+        match r {
+            Result::Ok(t) => t,
+            Result::Err(_) => Tensor { owner: 0, index: 0 }
+        }
+    }
+
+    fn mref(r: Result[MatrixRef, Error]) -> MatrixRef {
+        match r {
+            Result::Ok(m) => m,
+            Result::Err(_) => MatrixRef { owner: 0, index: 0 }
+        }
+    }
+
+    fn fused(in g: TensorGraph, root: Tensor) -> Option[FusedTensor] {
+        match tensor_fuse(in g, root, 99) {
+            Result::Ok(f) => Option::Some(f),
+            Result::Err(_) => Option::None
+        }
+    }
+
+    fn eval(in g: TensorGraph, root: Tensor, in env: TensorEnv) -> Result[Value, Error] {
+        g.evaluate(root, in env)
+    }
+
+    // Do the unfused and the fused evaluation give the same bits?
+    fn agree(in g: TensorGraph, root: Tensor, in f: FusedTensor, in env: TensorEnv) -> bool {
+        match eval(in g, root, in env) {
+            Result::Err(_) => false,
+            Result::Ok(a) => match f.evaluate(in env) {
+                Result::Err(_) => false,
+                Result::Ok(b) => a.same_bits(in b)
+            }
+        }
+    }
+
+    // `act(W x + b)` with W in `format`: 24 x 64 in the Rust test, 8 x 32
+    // here.
+    fn mlp(format: u64, act: u64) -> (TensorGraph, Tensor) {
+        let mut g = tensor_graph_new(1);
+        let x = tens(g.input("x".as_bytes(), DType::F32, 32));
+        let b = tens(g.input("b".as_bytes(), DType::F32, 8));
+        let w = mref(g.matrix("w".as_bytes(), 8, 32, format));
+        let y = tens(g.matvec(w, x));
+        let y = tens(g.add(y, b));
+        let y = tens(g.activation(act, y));
+        (g, y)
+    }
+
+    fn test_matmul_bias_activation_is_one_kernel_and_bit_identical() -> bool {
+        let mut rng = Rng { state: 1592533009 };
+        for act in [Activation::Relu, Activation::Silu] {
+            let (g, root) = mlp(Format::F32, act);
+            let f = match fused(in g, root) {
+                Option::Some(f) => f,
+                Option::None => return false
+            };
+            let report = f.report();
+            if report.kernels_before != 3 || report.kernels_after != 1 {
+                return false;
+            }
+            if !(report.cost_after < report.cost_before) {
+                return false;
+            }
+            if f.count("Fuse") != 1 || f.count("Dot") != 1 || f.count("MatVec") != 0 {
+                return false;
+            }
+            for _ in 0..3 {
+                let mut env = tensor_env_new();
+                env.vector("x".as_bytes(), sink fvec(inout rng, 32, 2.0));
+                env.vector("b".as_bytes(), sink fvec(inout rng, 8, 1.0));
+                env.matrix("w".as_bytes(), sink dense(inout rng, 8, 32));
+                if !agree(in g, root, in f, in env) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn test_dequantize_into_matmul_is_exact_for_q8_and_q4() -> bool {
+        let mut rng = Rng { state: 1592533010 };
+        for format in [Format::Q8_0, Format::Q4_0] {
+            let (g, root) = mlp(format, Activation::Silu);
+            let f = match fused(in g, root) {
+                Option::Some(f) => f,
+                Option::None => return false
+            };
+            let report = f.report();
+            if report.materialized_dequant != 0
+                || f.count("QView") != 1
+                || report.kernels_after != 1
+            {
+                return false;
+            }
+            for _ in 0..2 {
+                let w = quantized(in dense(inout rng, 8, 32), format);
+                let mut env = tensor_env_new();
+                env.vector("x".as_bytes(), sink fvec(inout rng, 32, 3.0));
+                env.vector("b".as_bytes(), sink fvec(inout rng, 8, 1.0));
+                env.matrix("w".as_bytes(), sink w);
+                if !agree(in g, root, in f, in env) {
+                    return false;
+                }
+            }
+        }
+        // A bare quantized matvec also streams its dequantization.
+        let mut g = tensor_graph_new(1);
+        let x = tens(g.input("x".as_bytes(), DType::F32, 32));
+        let w = mref(g.matrix("w".as_bytes(), 8, 32, Format::Q4_0));
+        let y = tens(g.matvec(w, x));
+        let f = match fused(in g, y) {
+            Option::Some(f) => f,
+            Option::None => return false
+        };
+        if f.count("Deq") != 0 || f.count("QView") != 1 {
+            return false;
+        }
+        let mut env = tensor_env_new();
+        env.vector("x".as_bytes(), sink fvec(inout rng, 32, 1.0));
+        env.matrix("w".as_bytes(), sink quantized(in dense(inout rng, 8, 32), Format::Q4_0));
+        agree(in g, y, in f, in env)
+    }
+
+    fn test_elementwise_chain_collapses_to_one_pass_and_is_bit_identical() -> bool {
+        let mut g = tensor_graph_new(1);
+        let x = tens(g.input("x".as_bytes(), DType::F32, 33));
+        let y = tens(g.input("y".as_bytes(), DType::F32, 33));
+        let z = tens(g.input("z".as_bytes(), DType::F32, 33));
+        let a = tens(g.scale_f32(0.75, x));
+        let b = tens(g.add(a, y));
+        let c = tens(g.mul(b, z));
+        let d = tens(g.activation(Activation::Silu, c));
+        // `a` is shared: a diamond.
+        let e = tens(g.add(d, a));
+        let root = tens(g.activation(Activation::Relu, e));
+        let f = match fused(in g, root) {
+            Option::Some(f) => f,
+            Option::None => return false
+        };
+        let report = f.report();
+        if report.kernels_before != 6 || report.kernels_after != 1 {
+            return false;
+        }
+        let mut rng = Rng { state: 1592533011 };
+        for _ in 0..3 {
+            let mut env = tensor_env_new();
+            env.vector("x".as_bytes(), sink fvec(inout rng, 33, 4.0));
+            env.vector("y".as_bytes(), sink fvec(inout rng, 33, 4.0));
+            env.vector("z".as_bytes(), sink fvec(inout rng, 33, 4.0));
+            if !agree(in g, root, in f, in env) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // silu(W1 x) * (W3 x), then W2 of that, plus a residual.
+    fn test_swiglu_feed_forward_fuses_both_projections() -> bool {
+        let mut g = tensor_graph_new(1);
+        let x = tens(g.input("x".as_bytes(), DType::F32, 32));
+        let w1 = mref(g.matrix("w1".as_bytes(), 64, 32, Format::Q8_0));
+        let w3 = mref(g.matrix("w3".as_bytes(), 64, 32, Format::Q8_0));
+        let w2 = mref(g.matrix("w2".as_bytes(), 32, 64, Format::Q8_0));
+        let h1 = tens(g.matvec(w1, x));
+        let h1 = tens(g.activation(Activation::Silu, h1));
+        let h3 = tens(g.matvec(w3, x));
+        let h = tens(g.mul(h1, h3));
+        let o = tens(g.matvec(w2, h));
+        let root = tens(g.add(o, x));
+        let f = match fused(in g, root) {
+            Option::Some(f) => f,
+            Option::None => return false
+        };
+        // Two passes: the gated hidden vector, then W2 with the residual
+        // epilogue.
+        let report = f.report();
+        if report.kernels_before != 6 || report.kernels_after != 2 {
+            return false;
+        }
+        if f.count("Dot") != 3 || report.materialized_dequant != 0 {
+            return false;
+        }
+        let mut rng = Rng { state: 1592533012 };
+        let mut env = tensor_env_new();
+        env.vector("x".as_bytes(), sink fvec(inout rng, 32, 2.0));
+        env.matrix("w1".as_bytes(), sink quantized(in dense(inout rng, 64, 32), Format::Q8_0));
+        env.matrix("w3".as_bytes(), sink quantized(in dense(inout rng, 64, 32), Format::Q8_0));
+        env.matrix("w2".as_bytes(), sink quantized(in dense(inout rng, 32, 64), Format::Q8_0));
+        agree(in g, root, in f, in env)
+    }
+
+    fn abs(v: f32) -> f32 {
+        if v < 0.0 { 0.0 - v } else { v }
+    }
+
+    fn test_rmsnorm_prologue_fuses_within_the_stated_tolerance() -> bool {
+        let mut rng = Rng { state: 1592533013 };
+        let n: u64 = 64;
+        let rows: u64 = 8;
+        for format in [Format::F32, Format::Q4_0] {
+            let mut g = tensor_graph_new(1);
+            let x = tens(g.input("x".as_bytes(), DType::F32, n));
+            let nw = tens(g.input("nw".as_bytes(), DType::F32, n));
+            let w = mref(g.matrix("w".as_bytes(), rows, n, format));
+            let normed = tens(g.rms_norm(x, nw, 0.00001));
+            let root = tens(g.matvec(w, normed));
+            let f = match fused(in g, root) {
+                Option::Some(f) => f,
+                Option::None => return false
+            };
+            if f.count("RmsMatVec") != 1 || f.report().kernels_after != 1 {
+                return false;
+            }
+            for _ in 0..2 {
+                let xs = fvec(inout rng, n, 3.0);
+                let nws = fvec(inout rng, n, 1.5);
+                let m0 = dense(inout rng, rows, n);
+                let m = if format == Format::F32 {
+                    m0
+                } else {
+                    quantized(in m0, format)
+                };
+                let mut env = tensor_env_new();
+                env.vector("x".as_bytes(), sink xs.copy_of());
+                env.vector("nw".as_bytes(), sink nws.copy_of());
+                env.matrix("w".as_bytes(), sink m.copy_of());
+                let reference = match eval(in g, root, in env) {
+                    Result::Ok(v) => v,
+                    Result::Err(_) => return false
+                };
+                let got = match f.evaluate(in env) {
+                    Result::Ok(v) => v,
+                    Result::Err(_) => return false
+                };
+                let mut ss: f32 = 0.0;
+                for i in 0..n {
+                    ss = ss + xs.f32_at(i) * xs.f32_at(i);
+                }
+                let eps: f32 = 0.00001;
+                ss = ss / nearest_f32(n) + eps;
+                let inv = 1.0 / sqrt(ss);
+                let mut row: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                row.resize(n, 0);
+                for r in 0..rows {
+                    match m.dequantize_row(r, inout row) {
+                        Result::Err(_) => return false,
+                        Result::Ok(_) => {}
+                    }
+                    let mut abs_sum: f32 = 0.0;
+                    for c in 0..n {
+                        let wv = from_bits_f32(match row.try_get(c) {
+                            Option::Some(b) => b,
+                            Option::None => 0
+                        });
+                        abs_sum = abs_sum + abs(wv * nws.f32_at(c) * xs.f32_at(c));
+                    }
+                    let tol = rmsnorm_tolerance(abs_sum, inv, n);
+                    let diff = abs(reference.f32_at(r) - got.f32_at(r));
+                    if !(diff <= tol) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn test_integer_chains_agree_exactly_and_overflow_identically() -> bool {
+        let mut g = tensor_graph_new(1);
+        let a = tens(g.input("a".as_bytes(), DType::I32, 20));
+        let b = tens(g.input("b".as_bytes(), DType::I32, 20));
+        let s = tens(g.scale_i32(-3, a));
+        let t = tens(g.add(s, b));
+        let u = tens(g.mul(t, b));
+        let root = tens(g.activation(Activation::Relu, u));
+        let f = match fused(in g, root) {
+            Option::Some(f) => f,
+            Option::None => return false
+        };
+        if f.report().kernels_after != 1 {
+            return false;
+        }
+        let mut rng = Rng { state: 1592533014 };
+        for _ in 0..4 {
+            let mut av: ChunkSeq[i32] = ChunkSeq::new[i32]();
+            let mut bv: ChunkSeq[i32] = ChunkSeq::new[i32]();
+            for _ in 0..20 {
+                av.push(int_in(inout rng));
+                bv.push(int_in(inout rng));
+            }
+            let mut env = tensor_env_new();
+            env.vector("a".as_bytes(), sink value_i32(in av.as_slice()));
+            env.vector("b".as_bytes(), sink value_i32(in bv.as_slice()));
+            if !agree(in g, root, in f, in env) {
+                return false;
+            }
+        }
+        let mut big: ChunkSeq[i32] = ChunkSeq::new[i32]();
+        let mut one: ChunkSeq[i32] = ChunkSeq::new[i32]();
+        for _ in 0..20 {
+            big.push(1073741823);
+            one.push(1);
+        }
+        let mut env = tensor_env_new();
+        env.vector("a".as_bytes(), sink value_i32(in big.as_slice()));
+        env.vector("b".as_bytes(), sink value_i32(in one.as_slice()));
+        let unfused_overflows = match eval(in g, root, in env) {
+            Result::Err(Error::Overflowed) => true,
+            _ => false
+        };
+        let fused_overflows = match f.evaluate(in env) {
+            Result::Err(Error::Overflowed) => true,
+            _ => false
+        };
+        unfused_overflows && fused_overflows
+    }
+
+    fn test_malformed_graphs_are_typed_errors() -> bool {
+        let mut g = tensor_graph_new(1);
+        let x = tens(g.input("x".as_bytes(), DType::F32, 8));
+        let i = tens(g.input("i".as_bytes(), DType::I32, 8));
+        let dup = match g.input("x".as_bytes(), DType::F32, 8) {
+            Result::Err(Error::BadName) => true,
+            _ => false
+        };
+        let spaced = match g.input("bad name".as_bytes(), DType::F32, 8) {
+            Result::Err(Error::BadName) => true,
+            _ => false
+        };
+        let quoted = match g.input("q\"".as_bytes(), DType::F32, 8) {
+            Result::Err(Error::BadName) => true,
+            _ => false
+        };
+        let zero = match g.input("z".as_bytes(), DType::F32, 0) {
+            Result::Err(Error::OverLimit(_)) => true,
+            _ => false
+        };
+        let types = match g.add(x, i) {
+            Result::Err(Error::BadShape(_)) => true,
+            _ => false
+        };
+        let silu_i32 = match g.activation(Activation::Silu, i) {
+            Result::Err(Error::NotSupported(_)) => true,
+            _ => false
+        };
+        let nan = match g.scale_f32(from_bits_f32(2143289344), x) {
+            Result::Err(Error::NotFinite) => true,
+            _ => false
+        };
+        let epsilon = match g.rms_norm(x, x, 0.0) {
+            Result::Err(Error::BadParameter(_)) => true,
+            _ => false
+        };
+        let blocks = match g.matrix("q".as_bytes(), 4, 20, Format::Q8_0) {
+            Result::Err(Error::BadShape(_)) => true,
+            _ => false
+        };
+        let w = mref(g.matrix("w".as_bytes(), 4, 16, Format::F32));
+        let inner = match g.matvec(w, x) {
+            Result::Err(Error::BadShape(_)) => true,
+            _ => false
+        };
+        // A handle from another graph is rejected.
+        let mut other = tensor_graph_new(2);
+        let foreign = tens(other.input("x".as_bytes(), DType::F32, 8));
+        let foreign_add = match g.add(x, foreign) {
+            Result::Err(Error::BadNode) => true,
+            _ => false
+        };
+        let foreign_fuse = match tensor_fuse(in g, foreign, 3) {
+            Result::Err(Error::BadNode) => true,
+            _ => false
+        };
+        dup
+            && spaced
+            && quoted
+            && zero
+            && types
+            && silu_i32
+            && nan
+            && epsilon
+            && blocks
+            && inner
+            && foreign_add
+            && foreign_fuse
+    }
+
+    fn test_malformed_environments_are_typed_errors() -> bool {
+        let mut g = tensor_graph_new(1);
+        let x = tens(g.input("x".as_bytes(), DType::F32, 8));
+        let y = tens(g.add(x, x));
+        let f = match fused(in g, y) {
+            Option::Some(f) => f,
+            Option::None => return false
+        };
+        let mut env = tensor_env_new();
+        let missing_unfused = match eval(in g, y, in env) {
+            Result::Err(Error::NoSource(_)) => true,
+            _ => false
+        };
+        let missing_fused = match f.evaluate(in env) {
+            Result::Err(Error::NoSource(_)) => true,
+            _ => false
+        };
+        let mut short: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for _ in 0..7 {
+            short.push(to_bits_f32(1.0));
+        }
+        env.vector("x".as_bytes(), sink value_f32(in short.as_slice()));
+        let wrong_length = match f.evaluate(in env) {
+            Result::Err(Error::BadShape(_)) => true,
+            _ => false
+        };
+        let mut inf: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut huge: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for _ in 0..8 {
+            inf.push(2139095040);
+            huge.push(2139095039);
+        }
+        env.vector("x".as_bytes(), sink value_f32(in inf.as_slice()));
+        let infinite = match f.evaluate(in env) {
+            Result::Err(Error::NotFinite) => true,
+            _ => false
+        };
+        // f32::MAX + f32::MAX overflows to infinity.
+        env.vector("x".as_bytes(), sink value_f32(in huge.as_slice()));
+        let overflow_unfused = match eval(in g, y, in env) {
+            Result::Err(Error::NotFinite) => true,
+            _ => false
+        };
+        let overflow_fused = match f.evaluate(in env) {
+            Result::Err(Error::NotFinite) => true,
+            _ => false
+        };
+        let mut ints: ChunkSeq[i32] = ChunkSeq::new[i32]();
+        for _ in 0..8 {
+            ints.push(1);
+        }
+        env.vector("x".as_bytes(), sink value_i32(in ints.as_slice()));
+        let wrong_type = match f.evaluate(in env) {
+            Result::Err(Error::BadShape(_)) => true,
+            _ => false
+        };
+        missing_unfused
+            && missing_fused
+            && wrong_length
+            && infinite
+            && overflow_unfused
+            && overflow_fused
+            && wrong_type
+    }
+
+    // A matrix whose format differs from its declaration is rejected.
+    fn test_matrix_must_match_its_declaration() -> bool {
+        let mut g = tensor_graph_new(1);
+        let x = tens(g.input("x".as_bytes(), DType::F32, 32));
+        let w = mref(g.matrix("w".as_bytes(), 4, 32, Format::Q8_0));
+        let y = tens(g.matvec(w, x));
+        let f = match fused(in g, y) {
+            Option::Some(f) => f,
+            Option::None => return false
+        };
+        let mut env = tensor_env_new();
+        let mut half: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for _ in 0..32 {
+            half.push(to_bits_f32(0.5));
+        }
+        let mut weights: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for _ in 0..128 {
+            weights.push(to_bits_f32(0.1));
+        }
+        env.vector("x".as_bytes(), sink value_f32(in half.as_slice()));
+        match matrix_f32(4, 32, in weights.as_slice()) {
+            Result::Ok(m) => env.matrix("w".as_bytes(), sink m),
+            Result::Err(_) => return false
+        }
+        match f.evaluate(in env) {
+            Result::Err(Error::BadShape(_)) => true,
+            _ => false
+        }
+    }
+
+    fn test_long_chains_stay_within_budget() -> bool {
+        let mut g = tensor_graph_new(1);
+        let x = tens(g.input("x".as_bytes(), DType::F32, 16));
+        let mut cur = x;
+        for i in 0..60 {
+            let k = wrapping_sub(i, wrapping_mul(i / 3, 3));
+            cur = if k == 0 {
+                tens(g.scale_f32(0.999, cur))
+            } else if k == 1 {
+                tens(g.add(cur, x))
+            } else {
+                tens(g.activation(Activation::Relu, cur))
+            };
+        }
+        let f = match fused(in g, cur) {
+            Option::Some(f) => f,
+            Option::None => return false
+        };
+        if f.report().kernels_after != 1 {
+            return false;
+        }
+        let mut rng = Rng { state: 3 };
+        let mut env = tensor_env_new();
+        env.vector("x".as_bytes(), sink fvec(inout rng, 16, 1.0));
+        agree(in g, cur, in f, in env)
+    }
+
+    fn test_cloned_graphs_do_not_share_handles() -> bool {
+        let mut a = tensor_graph_new(1);
+        let x = tens(a.input("x".as_bytes(), DType::F32, 4));
+        let mut b = a.clone_with_owner(2);
+        let y = tens(a.scale_f32(2.0, x));
+        let scaled = match b.scale_f32(3.0, x) {
+            Result::Err(Error::BadNode) => true,
+            _ => false
+        };
+        let mut ones: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for _ in 0..4 {
+            ones.push(to_bits_f32(1.0));
+        }
+        let mut env = tensor_env_new();
+        env.vector("x".as_bytes(), sink value_f32(in ones.as_slice()));
+        let evaluated = match b.evaluate(y, in env) {
+            Result::Err(Error::BadNode) => true,
+            _ => false
+        };
+        let fusing = match tensor_fuse(in b, y, 5) {
+            Result::Err(Error::BadNode) => true,
+            _ => false
+        };
+        scaled && evaluated && fusing
+    }
+
+    // Quantizing then dequantizing stays within one quantization step.
+    fn test_quantized_rows_round_trip_within_a_step() -> bool {
+        let mut rng = Rng { state: 7 };
+        for format in [Format::Q8_0, Format::Q4_0] {
+            let m = dense(inout rng, 3, 64);
+            let q = quantized(in m, format);
+            let back = match q.to_f32() {
+                Result::Ok(b) => b,
+                Result::Err(_) => return false
+            };
+            // The largest magnitude of a block is at most 0.5, and a step is
+            // that over 127 (Q8_0) or 8 (Q4_0), plus the binary16 scale's
+            // rounding.
+            let q8: f32 = 0.5 / 127.0;
+            let q4: f32 = 0.5 / 8.0;
+            let step: f32 = if format == Format::Q8_0 { q8 } else { q4 };
+            for i in 0..192 {
+                let a = from_bits_f32(match m.values.try_get(i) {
+                    Option::Some(b) => b,
+                    Option::None => 0
+                });
+                let b = from_bits_f32(match back.try_get(i) {
+                    Option::Some(b) => b,
+                    Option::None => 0
+                });
+                if !(abs(a - b) <= step * 1.01) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn test_silu_matches_its_definition() -> bool {
+        // silu(0) = 0, silu(v) -> v for large v, silu(v) -> 0 for very
+        // negative v, and it dips below zero in between.
+        let zero = silu(0.0);
+        let large = silu(20.0);
+        let tiny = silu(-100.0);
+        let dip = silu(-1.0);
+        zero == 0.0
+            && abs(large - 20.0) < 0.001
+            && abs(tiny) < 0.000001
+            && dip < 0.0
+            && abs(dip + 0.26894143) < 0.00001
+    }
+}

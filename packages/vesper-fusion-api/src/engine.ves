@@ -1,0 +1,210 @@
+// Bounded equality saturation and extraction (`crates/vesper-fusion/src/engine.rs`):
+// a rule set is plain egglog text, the input graph is `let` bindings, and
+// the engine (`fusion_run`) saturates them and extracts the cheapest term of
+// the root. The output words are read back into a term arena.
+
+use @vesper/fusion::fusion_run;
+use self::error::{
+    Error, EXTRACTION_ARENA_ORDER, EXTRACTION_LITERAL_KIDS, EXTRACTION_NODE_KIND,
+    EXTRACTION_ROOT_SLOT, EXTRACTION_TEXT_RANGE, EXTRACTION_TRUNCATED, LIMIT_EGRAPH_NODES,
+    LIMIT_EXTRACTED_NODES, LIMIT_WITNESS_STEPS
+};
+use self::terms::{Kind, Syms, Terms, at64, render, terms_new};
+
+// Saturation iterations; every shipped rule set reaches a fixpoint sooner on
+// the graphs the tests use, and this caps work on adversarial graphs.
+pub const ITERATIONS: u64 = 24;
+
+// Maximum distinct nodes in an extracted term.
+pub const MAX_EXTRACTED: u64 = 65536;
+
+// Mode bits of `fusion_run`: bit 0 saturates, bit 1 explains, and the
+// iteration limit starts at bit 8.
+pub enum Mode: _ {
+    Saturate = 1,
+    Explain = 2,
+    LimitShift = 8
+}
+
+// Status codes of the engine output (`Code` in `fusion/src/engine.ves`).
+pub enum Code: _ {
+    Ok = 0,
+    Syntax = 1,
+    Command = 2,
+    Sort = 3,
+    Ctor = 4,
+    Arity = 5,
+    Type = 6,
+    Unbound = 7,
+    Dup = 8,
+    Root = 9,
+    Nodes = 10,
+    Steps = 11,
+    NoTerm = 13,
+    Int = 14,
+    Var = 15,
+    Lhs = 16
+}
+
+// The output header: status, the error's byte offset, the saturation
+// iterations and the e-node count.
+const HEADER_WORDS: u64 = 4;
+const HEADER_ERROR_AT: u64 = 1;
+
+// No status word at all: matches no code.
+const NO_STATUS: u64 = 18446744073709551615;
+
+// A node's kind in the output arenas (`Node` in `fusion/src/engine.ves`).
+enum NodeKind: _ {
+    Int = 0,
+    Str = 1,
+    Ctor = 2
+}
+
+// An extracted term: `root` is a node of `terms`.
+pub struct Extracted {
+    pub terms: Terms,
+    pub root: u64,
+    // The engine's tree cost of the term.
+    pub cost: u64
+}
+
+// Words returned by the engine, read front to back.
+pub struct Reader {
+    pub words: ChunkSeq[u64],
+    pub at: u64,
+    // The program text the words' ranges index.
+    pub program: ChunkSeq[u8],
+    // The first read past the end, if any.
+    pub truncated: bool
+}
+
+pub fn reader_new(sink words: ChunkSeq[u64], at: u64, sink program: ChunkSeq[u8]) -> Reader {
+    Reader { words: words, at: at, program: program, truncated: false }
+}
+
+impl Reader {
+    pub fn word(inout self) -> u64 {
+        match self.words.try_get(self.at) {
+            Option::Some(w) => {
+                self.at = wrapping_add(self.at, 1);
+                w
+            },
+            Option::None => {
+                self.truncated = true;
+                0
+            }
+        }
+    }
+
+    // A text range of the program as a symbol.
+    pub fn symbol(inout self, inout syms: Syms) -> u64 {
+        let start = self.word();
+        let len = self.word();
+        let end = wrapping_add(start, len);
+        if end < start || end > self.program.len() {
+            self.truncated = true;
+            return 0;
+        }
+        syms.intern(in self.program.as_slice(), start, len)
+    }
+
+    // An arena of up to `limit` nodes whose children precede their parents;
+    // the answer is the arena or the error.
+    pub fn arena(
+        inout self,
+        inout syms: Syms,
+        limit: u64,
+        limit_code: u64
+    ) -> Result[Terms, Error] {
+        let count = self.word();
+        if count > limit {
+            return Result::Err(Error::OverLimit(limit_code));
+        }
+        let mut t = terms_new();
+        for i in 0..count {
+            let kind = self.word();
+            if kind == NodeKind::Int {
+                let v = self.word();
+                self.word();
+                t.push_leaf(Kind::Int, v);
+            } else if kind == NodeKind::Str {
+                let sym = self.symbol(inout syms);
+                t.push_leaf(Kind::Str, sym);
+            } else if kind == NodeKind::Ctor {
+                let sym = self.symbol(inout syms);
+                t.push_app(sym);
+            } else {
+                return Result::Err(Error::BadExtraction(EXTRACTION_NODE_KIND));
+            }
+            let kids = self.word();
+            if kind != NodeKind::Ctor {
+                if kids != 0 {
+                    return Result::Err(Error::BadExtraction(EXTRACTION_LITERAL_KIDS));
+                }
+            } else {
+                for _ in 0..kids {
+                    let k = self.word();
+                    if k >= i {
+                        return Result::Err(Error::BadExtraction(EXTRACTION_ARENA_ORDER));
+                    }
+                    t.push_kid(k);
+                }
+            }
+            if self.truncated {
+                return Result::Err(Error::BadExtraction(EXTRACTION_TRUNCATED));
+            }
+        }
+        Result::Ok(t)
+    }
+
+    // The root's cost, its term and its slot.
+    pub fn extracted(inout self, inout syms: Syms) -> Result[Extracted, Error] {
+        let cost = self.word();
+        let t = match self.arena(inout syms, MAX_EXTRACTED, LIMIT_EXTRACTED_NODES) {
+            Result::Err(e) => return Result::Err(e),
+            Result::Ok(t) => t
+        };
+        let root = self.word();
+        if self.truncated {
+            return Result::Err(Error::BadExtraction(EXTRACTION_TRUNCATED));
+        }
+        if root >= t.len() {
+            return Result::Err(Error::BadExtraction(EXTRACTION_ROOT_SLOT));
+        }
+        Result::Ok(Extracted { terms: t, root: root, cost: cost })
+    }
+}
+
+// The engine's words for `program` and the root binding named `root`, or
+// the error its status names.
+pub fn run_words(in program: Str, in root: Str, mode: u64) -> Result[ChunkSeq[u64], Error] {
+    let words = fusion_run(in program, in root, mode | (ITERATIONS << Mode::LimitShift));
+    let status = match words.try_get(0) {
+        Option::Some(s) => s,
+        Option::None => NO_STATUS
+    };
+    if status == Code::Ok {
+        return Result::Ok(words);
+    }
+    if status == Code::Nodes {
+        return Result::Err(Error::OverLimit(LIMIT_EGRAPH_NODES));
+    }
+    if status == Code::Steps {
+        return Result::Err(Error::OverLimit(LIMIT_WITNESS_STEPS));
+    }
+    Result::Err(Error::EngineRefused(status, at64(in words, HEADER_ERROR_AT)))
+}
+
+// The program bytes as an owned buffer, for the reader.
+pub fn program_bytes(in program: Str) -> ChunkSeq[u8] {
+    let mut b: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for x in program.as_bytes() {
+        b.push(x);
+    }
+    b
+}
+
+pub fn extracted_text(in syms: Syms, in e: Extracted) -> ChunkSeq[u8] {
+    render(in syms, in e.terms, e.root)
+}

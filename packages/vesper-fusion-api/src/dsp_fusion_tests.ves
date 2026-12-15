@@ -1,0 +1,471 @@
+// Ports of `crates/vesper-fusion/tests/dsp_fusion.rs`: fused terms against
+// the unfused reference on pseudo-random blocks. Cascades of biquads and
+// gain or pan stages that are not composed are bit-identical; composed
+// gains, merged sends and gains folded into biquad coefficients stay within
+// the stated tolerances. The block lengths and repetition counts are
+// smaller than the Rust tests' (the evaluator runs these), the kernels they
+// reach are replayed in full by tests/goldens/fusion.
+test {
+    use self::dsp::{
+        Biquad, DspEnv, DspGraph, Signal, Stereo, biquad_new, dsp_env_new, dsp_graph_new,
+        filter_tolerance, gain_tolerance, pan_gains, stereo_new
+    };
+    use self::error::{Error, SHAPE_MIX_LENGTHS, SHAPE_SOURCE_LENGTHS};
+    use self::fused_dsp::{FusedDsp, dsp_fuse};
+    use self::schedule::Schedule;
+
+    // The xorshift generator of tests/common/mod.rs.
+    struct Rng {
+        state: u64
+    }
+
+    fn next(inout r: Rng) -> u64 {
+        let mut x = r.state;
+        x = x ^ (x << 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x << 17);
+        r.state = x;
+        x
+    }
+
+    // Uniform in `[-scale, scale)`.
+    fn unit(inout r: Rng, scale: f32) -> f32 {
+        let bits = next(inout r) >> 40;
+        ((nearest_f32(bits) / 16777216.0) * 2.0 - 1.0) * scale
+    }
+
+    fn block(inout r: Rng, n: u64) -> Stereo {
+        let mut s = stereo_new();
+        for _ in 0..n {
+            let l = unit(inout r, 1.0);
+            let rr = unit(inout r, 1.0);
+            s.push(l, rr);
+        }
+        s
+    }
+
+    // A random stable section with pole radius at most 0.99.
+    fn section(inout r: Rng) -> Biquad {
+        let radius = 0.3 + 0.69 * (unit(inout r, 1.0) * 0.5 + 0.5);
+        let theta = unit(inout r, 3.1415927);
+        let a1 = -2.0 * radius * cos_f32(theta);
+        let a2 = radius * radius;
+        let b0 = unit(inout r, 1.0);
+        let b1 = unit(inout r, 1.0);
+        let b2 = unit(inout r, 1.0);
+        match biquad_new(b0, b1, b2, a1, a2) {
+            Result::Ok(c) => c,
+            Result::Err(_) => Biquad { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }
+        }
+    }
+
+    fn sig(r: Result[Signal, Error]) -> Signal {
+        match r {
+            Result::Ok(s) => s,
+            Result::Err(_) => Signal { owner: 0, index: 0 }
+        }
+    }
+
+    fn fused(in g: DspGraph, root: Signal) -> Option[FusedDsp] {
+        match dsp_fuse(in g, root) {
+            Result::Ok(f) => Option::Some(f),
+            Result::Err(_) => Option::None
+        }
+    }
+
+    fn bits_equal(in a: Stereo, in b: Stereo) -> bool {
+        if a.left.len() != b.left.len() || a.right.len() != b.right.len() {
+            return false;
+        }
+        for i in 0..a.left.len() {
+            if to_bits_f32(at(in a.left, i)) != to_bits_f32(at(in b.left, i)) {
+                return false;
+            }
+        }
+        for i in 0..a.right.len() {
+            if to_bits_f32(at(in a.right, i)) != to_bits_f32(at(in b.right, i)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn at(in s: ChunkSeq[f32], i: u64) -> f32 {
+        match s.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0.0
+        }
+    }
+
+    fn abs(v: f32) -> f32 {
+        if v < 0.0 { 0.0 - v } else { v }
+    }
+
+    fn max_diff(in a: Stereo, in b: Stereo) -> f32 {
+        let mut m: f32 = 0.0;
+        for i in 0..a.left.len() {
+            let d = abs(at(in a.left, i) - at(in b.left, i));
+            if d > m {
+                m = d;
+            }
+            let e = abs(at(in a.right, i) - at(in b.right, i));
+            if e > m {
+                m = e;
+            }
+        }
+        m
+    }
+
+    fn peak(in a: Stereo) -> f32 {
+        let mut m: f32 = 0.0;
+        for i in 0..a.left.len() {
+            if abs(at(in a.left, i)) > m {
+                m = abs(at(in a.left, i));
+            }
+            if abs(at(in a.right, i)) > m {
+                m = abs(at(in a.right, i));
+            }
+        }
+        m
+    }
+
+    fn env_with(name: Str, sink b: Stereo) -> DspEnv {
+        let mut env = dsp_env_new();
+        env.source(name.as_bytes(), sink b);
+        env
+    }
+
+    fn evaluate(in g: DspGraph, root: Signal, in env: DspEnv) -> Stereo {
+        match g.evaluate(root, in env) {
+            Result::Ok(s) => s,
+            Result::Err(_) => stereo_new()
+        }
+    }
+
+    fn run_fused(in f: FusedDsp, in env: DspEnv) -> Stereo {
+        match f.evaluate(in env) {
+            Result::Ok(s) => s,
+            Result::Err(_) => stereo_new()
+        }
+    }
+
+    fn test_biquad_cascade_is_one_pass_and_bit_identical() -> bool {
+        let mut rng = Rng { state: 1592533009 };
+        for _ in 0..2 {
+            let mut g = dsp_graph_new(1);
+            let mut cur = sig(g.source("in".as_bytes()));
+            for _ in 0..4 {
+                let c = section(inout rng);
+                cur = sig(g.biquad(c, cur));
+            }
+            let f = match fused(in g, cur) {
+                Option::Some(f) => f,
+                Option::None => return false
+            };
+            let report = f.report();
+            if report.passes_before != 4 || report.passes_after != 1 {
+                return false;
+            }
+            if !(report.cost_after < report.cost_before) {
+                return false;
+            }
+            if f.fusion.count("Cascade") != 1 || f.fusion.count("SCons") != 4 {
+                return false;
+            }
+            let input = block(inout rng, 256);
+            let env = env_with("in", sink input);
+            if !bits_equal(evaluate(in g, cur, in env), run_fused(in f, in env)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_gain_and_pan_stages_compose_within_tolerance() -> bool {
+        let mut rng = Rng { state: 1592533010 };
+        for _ in 0..3 {
+            let mut g = dsp_graph_new(1);
+            let src = sig(g.source("in".as_bytes()));
+            let g1 = unit(inout rng, 2.0);
+            let p = unit(inout rng, 1.0);
+            let g2 = unit(inout rng, 2.0);
+            let a = sig(g.gain(g1, src));
+            let b = sig(g.pan(p, a));
+            let root = sig(g.gain(g2, b));
+            let f = match fused(in g, root) {
+                Option::Some(f) => f,
+                Option::None => return false
+            };
+            let report = f.report();
+            if report.passes_before != 3 || report.passes_after != 1 {
+                return false;
+            }
+            if f.fusion.count("Stereo") != 1 {
+                return false;
+            }
+            let input = block(inout rng, 64);
+            let env = env_with("in", sink input.copy_of());
+            let reference = evaluate(in g, root, in env);
+            let got = run_fused(in f, in env);
+            let pg = pan_gains(p);
+            for t in 0..64 {
+                let x = at(in input.left, t);
+                let y = at(in input.right, t);
+                let ml = abs(g1 * pg.left * g2 * x) * 2.0;
+                let mr = abs(g1 * pg.right * g2 * y) * 2.0;
+                if abs(at(in reference.left, t) - at(in got.left, t)) > gain_tolerance(4, ml) {
+                    return false;
+                }
+                if abs(at(in reference.right, t) - at(in got.right, t)) > gain_tolerance(4, mr) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // A gain before (`before`) or after two biquad sections folds into the
+    // first section's feed-forward coefficients.
+    fn folds(before: bool, seed: u64) -> bool {
+        let mut rng = Rng { state: seed };
+        for _ in 0..2 {
+            let mut g = dsp_graph_new(1);
+            let src = sig(g.source("in".as_bytes()));
+            let k = unit(inout rng, 3.0);
+            let root = if before {
+                let a = sig(g.gain(k, src));
+                let c1 = section(inout rng);
+                let b = sig(g.biquad(c1, a));
+                let c2 = section(inout rng);
+                sig(g.biquad(c2, b))
+            } else {
+                let c1 = section(inout rng);
+                let a = sig(g.biquad(c1, src));
+                let c2 = section(inout rng);
+                let b = sig(g.biquad(c2, a));
+                sig(g.gain(k, b))
+            };
+            let f = match fused(in g, root) {
+                Option::Some(f) => f,
+                Option::None => return false
+            };
+            let report = f.report();
+            if report.passes_before != 3 || report.passes_after != 1 {
+                return false;
+            }
+            if f.fusion.count("CScale") != 1 || f.fusion.count("Stereo") != 0 {
+                return false;
+            }
+            let input = block(inout rng, 512);
+            let env = env_with("in", sink input);
+            let reference = evaluate(in g, root, in env);
+            let got = run_fused(in f, in env);
+            if max_diff(in reference, in got) > filter_tolerance(peak(in reference)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_uniform_gain_before_the_first_section_folds() -> bool {
+        folds(true, 1592533011)
+    }
+
+    fn test_uniform_gain_after_the_cascade_folds() -> bool {
+        folds(false, 1592533012)
+    }
+
+    fn test_parallel_sends_of_one_source_merge() -> bool {
+        let mut rng = Rng { state: 1592533013 };
+        for _ in 0..3 {
+            let mut g = dsp_graph_new(1);
+            let src = sig(g.source("in".as_bytes()));
+            let ga = unit(inout rng, 1.0);
+            let gb = unit(inout rng, 1.0);
+            let a = sig(g.gain(ga, src));
+            let b = sig(g.gain(gb, src));
+            let root = sig(g.mix(a, b));
+            let f = match fused(in g, root) {
+                Option::Some(f) => f,
+                Option::None => return false
+            };
+            let report = f.report();
+            if report.passes_before != 3 || report.passes_after != 1 {
+                return false;
+            }
+            // One hash-consed node shared by both channels.
+            if f.fusion.count("GAdd") != 1 {
+                return false;
+            }
+            let input = block(inout rng, 64);
+            let env = env_with("in", sink input.copy_of());
+            let reference = evaluate(in g, root, in env);
+            let got = run_fused(in f, in env);
+            for t in 0..64 {
+                let ml = (abs(ga) + abs(gb)) * abs(at(in input.left, t)) * 2.0;
+                let mr = (abs(ga) + abs(gb)) * abs(at(in input.right, t)) * 2.0;
+                if abs(at(in reference.left, t) - at(in got.left, t)) > gain_tolerance(3, ml) {
+                    return false;
+                }
+                if abs(at(in reference.right, t) - at(in got.right, t)) > gain_tolerance(3, mr) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // Two strips: EQ (two sections), trim, pan; then a bus gain.
+    fn test_channel_strips_mix_in_fewer_passes() -> bool {
+        let mut rng = Rng { state: 1592533014 };
+        let mut g = dsp_graph_new(1);
+        let kick = sig(g.source("kick".as_bytes()));
+        let c1 = section(inout rng);
+        let k1 = sig(g.biquad(c1, kick));
+        let c2 = section(inout rng);
+        let k2 = sig(g.biquad(c2, k1));
+        let k3 = sig(g.gain(0.8, k2));
+        let p1 = unit(inout rng, 1.0);
+        let strip_a = sig(g.pan(p1, k3));
+        let snare = sig(g.source("snare".as_bytes()));
+        let c3 = section(inout rng);
+        let s1 = sig(g.biquad(c3, snare));
+        let c4 = section(inout rng);
+        let s2 = sig(g.biquad(c4, s1));
+        let s3 = sig(g.gain(0.8, s2));
+        let p2 = unit(inout rng, 1.0);
+        let strip_b = sig(g.pan(p2, s3));
+        let bus = sig(g.mix(strip_a, strip_b));
+        let root = sig(g.gain(0.5, bus));
+        let f = match fused(in g, root) {
+            Option::Some(f) => f,
+            Option::None => return false
+        };
+        let report = f.report();
+        // One loop per strip, the mix, and the bus gain.
+        if report.passes_before != 10 || report.passes_after != 4 {
+            return false;
+        }
+        // Linear-scan buffer reuse already keeps the unfused chain at a few
+        // buffers; fusion removes scheduled passes, and never adds buffers.
+        let before = match g.schedule(root) {
+            Result::Ok(s) => s,
+            Result::Err(_) => return false
+        };
+        let after = match f.schedule() {
+            Result::Ok(s) => s,
+            Result::Err(_) => return false
+        };
+        if after.buffer_count > before.buffer_count
+            || before.op_count != 12
+            || after.op_count != 6
+        {
+            return false;
+        }
+        let mut env = dsp_env_new();
+        env.source("kick".as_bytes(), block(inout rng, 256));
+        env.source("snare".as_bytes(), block(inout rng, 256));
+        let reference = evaluate(in g, root, in env);
+        let got = run_fused(in f, in env);
+        max_diff(in reference, in got) <= filter_tolerance(peak(in reference))
+    }
+
+    fn fused_error(in f: FusedDsp, in env: DspEnv) -> Option[Error] {
+        match f.evaluate(in env) {
+            Result::Err(e) => Option::Some(e),
+            Result::Ok(_) => Option::None
+        }
+    }
+
+    fn test_fused_evaluation_reports_typed_errors() -> bool {
+        let mut g = dsp_graph_new(1);
+        let s = sig(g.source("in".as_bytes()));
+        let t = sig(g.source("other".as_bytes()));
+        let root = sig(g.mix(s, t));
+        let f = match fused(in g, root) {
+            Option::Some(f) => f,
+            Option::None => return false
+        };
+        let mut env = dsp_env_new();
+        let missing = match fused_error(in f, in env) {
+            Option::Some(Error::NoSource(_)) => true,
+            _ => false
+        };
+        env.source("in".as_bytes(), block_of(4, 0.0, 0.0));
+        env.source("other".as_bytes(), block_of(5, 0.0, 0.0));
+        let lengths = fused_error(in f, in env) == Option::Some(Error::BadShape(SHAPE_MIX_LENGTHS));
+        let mut ragged = block_of(4, 0.0, 0.0);
+        ragged.right.pop();
+        env.source("other".as_bytes(), sink ragged);
+        let channels = fused_error(in f, in env)
+            == Option::Some(Error::BadShape(SHAPE_SOURCE_LENGTHS));
+        env.source("other".as_bytes(), block_of(4, from_bits_f32(2143289344), 0.0));
+        let non_finite = fused_error(in f, in env) == Option::Some(Error::NotFinite);
+        missing && lengths && channels && non_finite
+    }
+
+    fn block_of(n: u64, l: f32, r: f32) -> Stereo {
+        let mut s = stereo_new();
+        for _ in 0..n {
+            s.push(l, r);
+        }
+        s
+    }
+
+    // Overflowing product: 2^64 * 2^64 is infinite, but the staged result
+    // 2^-120 * 2^64 * 2^64 = 2^8 is finite. Underflowing product: 1e-30 *
+    // 1e-30 flushes to zero, but 1e30 * 1e-30 * 1e-30 is 1e-30.
+    fn range_case(gain: f32, x: f32, with_biquad: bool) -> bool {
+        let mut g = dsp_graph_new(1);
+        let src = sig(g.source("in".as_bytes()));
+        let mut cur = src;
+        if with_biquad {
+            let c = match biquad_new(1.0, 0.5, 0.25, -0.5, 0.25) {
+                Result::Ok(c) => c,
+                Result::Err(_) => return false
+            };
+            cur = sig(g.biquad(c, cur));
+        }
+        let a = sig(g.gain(gain, cur));
+        let root = sig(g.gain(gain, a));
+        let f = match fused(in g, root) {
+            Option::Some(f) => f,
+            Option::None => return false
+        };
+        if f.report().passes_after != 1 {
+            return false;
+        }
+        let mut input = stereo_new();
+        input.push(x, x);
+        input.push(0.0 - x, x);
+        input.push(0.0, x);
+        let env = env_with("in", sink input);
+        let reference = evaluate(in g, root, in env);
+        let got = run_fused(in f, in env);
+        peak(in reference) > 0.0 && max_diff(in reference, in got) <= 0.00001 * peak(in reference)
+    }
+
+    fn test_gain_composition_never_leaves_the_fp32_range() -> bool {
+        let big = from_bits_f32(1593835520);
+        let tiny = from_bits_f32(260046848);
+        range_case(big, tiny, false)
+            && range_case(big, tiny, true)
+            && range_case(
+                0.000000000000000000000000000001,
+                1000000000000000000000000000000.0,
+                false
+            )
+            && range_case(0.000000000000000000000000000001, 1000000000000000000000000000000.0, true)
+    }
+
+    fn test_fusing_through_a_foreign_handle_is_refused() -> bool {
+        let mut a = dsp_graph_new(1);
+        let s = sig(a.source("in".as_bytes()));
+        let mut b = a.clone_with_owner(2);
+        let x = sig(a.gain(2.0, s));
+        match dsp_fuse(in b, x) {
+            Result::Err(Error::BadNode) => true,
+            _ => false
+        }
+    }
+}

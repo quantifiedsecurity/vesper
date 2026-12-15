@@ -1,0 +1,229 @@
+// A checked fusion (`engine::fuse` of `crates/vesper-fusion/src/engine.rs`):
+// the unfused and fused extractions, the rewrite witness that connects
+// them, and what checking it established.
+
+use self::engine::{Extracted, Mode, extracted_text, program_bytes, reader_new, run_words};
+use self::error::{Error, WITNESS_COLLIDES};
+use self::terms::{Terms, at64};
+use self::witness::{
+    RuleSet, Summary, Witness, check, program_rewrites, read_witness, rule_set_parse, source_term
+};
+
+// Prefix reserved for binding identifiers (egglog's proof query named the
+// extracted term's shared subterms with it; the reservation is kept).
+const TARGET_PREFIX: Str = "fusionwitness";
+
+// The first bytes of `(let ` and the engine's header words.
+const LET_OPEN: Str = "(let ";
+const HEADER_WORDS: u64 = 4;
+
+pub struct Fusion {
+    // The rules and every symbol of the terms below.
+    pub set: RuleSet,
+    // The cost of the input graph extracted without saturation.
+    pub before_cost: u64,
+    // The cheapest term after saturation.
+    pub term: Extracted,
+    // The source term rebuilt from the bindings (not by the engine).
+    pub source: Terms,
+    pub source_root: u64,
+    // The rewrite chain from `source` to `term`.
+    pub witness: Witness,
+    // The result of `check`.
+    pub summary: Summary
+}
+
+// The ASCII blanks that separate the engine's tokens.
+const ASCII_TAB: u8 = 9;
+const ASCII_NEWLINE: u8 = 10;
+const ASCII_RETURN: u8 = 13;
+const ASCII_SPACE: u8 = 32;
+
+fn is_blank(b: u8) -> bool {
+    b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_NEWLINE || b == ASCII_RETURN
+}
+
+// Does a line of `bindings` start `(let ` and then `TARGET_PREFIX`?
+fn collides(in bindings: Str) -> bool {
+    let b = bindings.as_bytes();
+    let n = b.len();
+    let open = LET_OPEN.as_bytes();
+    let prefix = TARGET_PREFIX.as_bytes();
+    let mut line: u64 = 0;
+    loop {
+        if line >= n {
+            break;
+        }
+        // Skip leading blanks.
+        let mut at = line;
+        loop {
+            if at >= n {
+                break;
+            }
+            let c = match b.try_get(at) {
+                Option::Some(c) => c,
+                Option::None => 0
+            };
+            if c == ASCII_NEWLINE || !is_blank(c) {
+                break;
+            }
+            at = wrapping_add(at, 1);
+        }
+        let mut hit = true;
+        for i in 0..open.len() {
+            if b.try_get(wrapping_add(at, i)) != open.try_get(i) {
+                hit = false;
+            }
+        }
+        if hit {
+            let mut p = wrapping_add(at, open.len());
+            loop {
+                if p >= n {
+                    break;
+                }
+                let c = match b.try_get(p) {
+                    Option::Some(c) => c,
+                    Option::None => 0
+                };
+                if c == ASCII_NEWLINE || !is_blank(c) {
+                    break;
+                }
+                p = wrapping_add(p, 1);
+            }
+            let mut starts = true;
+            for i in 0..prefix.len() {
+                if b.try_get(wrapping_add(p, i)) != prefix.try_get(i) {
+                    starts = false;
+                }
+            }
+            if starts {
+                return true;
+            }
+        }
+        // The next line.
+        let mut e = line;
+        loop {
+            if e >= n {
+                break;
+            }
+            if b.try_get(e) == Option::Some(ASCII_NEWLINE) {
+                e = wrapping_add(e, 1);
+                break;
+            }
+            e = wrapping_add(e, 1);
+        }
+        line = e;
+    }
+    false
+}
+
+// Saturates `bindings` with `rules`, extracts `root`, explains why `root`
+// equals the extracted term as a `Witness` and checks the witness against
+// the source term rebuilt from `bindings` and the extracted term. Any
+// failure refuses the fusion. `names` names the rewrites of `rules`.
+pub fn fuse(in rules: Str, in names: Str, in bindings: Str, in root: Str) -> Result[Fusion, Error] {
+    fuse_with(in rules, in rules, in names, in bindings, in root)
+}
+
+// `fuse` with the rule set `set_rules` the witness is checked against kept
+// apart from the `rules` the engine runs: a rewrite the engine applies that
+// the set does not name is refused (`WITNESS_UNKNOWN_RULE`).
+pub fn fuse_with(
+    in set_rules: Str,
+    in rules: Str,
+    in names: Str,
+    in bindings: Str,
+    in root: Str
+) -> Result[Fusion, Error] {
+    // Only binding identifiers can collide with the query's bindings; input
+    // and matrix names appear as quoted strings and may contain anything.
+    if collides(in bindings) {
+        return Result::Err(Error::BadWitness(WITNESS_COLLIDES, 0));
+    }
+    let mut set = match rule_set_parse(in set_rules, in names) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(s) => s
+    };
+    let mut program = String::new();
+    program.push_str(in rules);
+    program.push_str(in bindings);
+    // The input graph, extracted without saturation.
+    let before_words = match run_words(in program.as_str(), in root, 0) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(w) => w
+    };
+    let mut before_reader = reader_new(
+        sink before_words,
+        HEADER_WORDS,
+        program_bytes(in program.as_str())
+    );
+    let before = match before_reader.extracted(inout set.syms) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(e) => e
+    };
+    let (source, source_root) = match source_term(in bindings, in root, inout set.syms) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(s) => s
+    };
+    let rewrites = match program_rewrites(in rules, inout set.syms) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(p) => p
+    };
+    let words = match run_words(in program.as_str(), in root, Mode::Saturate | Mode::Explain) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(w) => w
+    };
+    let mut r = reader_new(sink words, HEADER_WORDS, program_bytes(in program.as_str()));
+    let term = match r.extracted(inout set.syms) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(e) => e
+    };
+    let witness = match read_witness(inout r, inout set, in rewrites) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(w) => w
+    };
+    let summary = match check(
+        in set,
+        in source,
+        source_root,
+        in term.terms,
+        term.root,
+        in witness
+    ) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(s) => s
+    };
+    Result::Ok(Fusion {
+        set: set,
+        before_cost: before.cost,
+        term: term,
+        source: source,
+        source_root: source_root,
+        witness: witness,
+        summary: summary
+    })
+}
+
+impl Fusion {
+    // The fused term as an s-expression.
+    pub fn term_text(in self) -> ChunkSeq[u8] {
+        extracted_text(in self.set.syms, in self.term)
+    }
+
+    // Number of `name` constructor nodes in the fused term.
+    pub fn count(in self, name: Str) -> u64 {
+        self.term.terms.count(in self.set.syms, name)
+    }
+
+    // Checks `w` against this fusion's source and fused terms.
+    pub fn check_witness(in self, in w: Witness) -> Result[Summary, Error] {
+        check(
+            in self.set,
+            in self.source,
+            self.source_root,
+            in self.term.terms,
+            self.term.root,
+            in w
+        )
+    }
+}

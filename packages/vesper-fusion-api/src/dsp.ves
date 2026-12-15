@@ -1,0 +1,727 @@
+// The Resonance stereo chain fusion host layer (design §32.1 item 4;
+// `crates/vesper-fusion/src/dsp.rs`, slice 1: the graph builders and the
+// unfused reference evaluator).
+//
+// A `DspGraph` is a DAG of stereo stages over named sources: gain, pan
+// (constant-power law), a biquad section applied to both channels, and mix.
+// `evaluate` is the unfused reference: every stage is one pass over a whole
+// block that writes a new stereo buffer.
+
+use @vesper/fusion::{
+    fusion_check_handle, fusion_count_live_non_inputs, fusion_dsp_biquad_check,
+    fusion_dsp_filter_tolerance, fusion_dsp_gain_tolerance, fusion_dsp_pan_gains,
+    fusion_dsp_run_chain, fusion_has_capacity, fusion_reachable, fusion_valid_name
+};
+use @vesper-std/fmt::text::push_u64;
+use self::terms::Syms;
+use self::error::{
+    Error, LIMIT_GRAPH_NODES, LIMIT_GRAPH_PARAMETERS, MAX_ELEMENTS, MAX_NODES,
+    PARAMETER_BIQUAD_POLES, PARAMETER_CHAIN_STAGE, PARAMETER_PAN_POSITION, SHAPE_MIX_LENGTHS,
+    SHAPE_SOURCE_LENGTHS
+};
+
+// The DSP rule set (design 32.1 item 4), egglog text.
+pub fn dsp_rules() -> Str {
+    include_str("rules/dsp.egg")
+}
+
+// `fusion_dsp_biquad_check`'s answers.
+const BIQUAD_OK: u64 = 0;
+const BIQUAD_NON_FINITE: u64 = 1;
+
+// `fusion_dsp_run_chain`'s answers, and the stage encoding of its words:
+// `(kind, a, b)` per stage; a cascade stage's `a` sections of
+// `b0 b1 b2 a1 a2`.
+const CHAIN_OK: u64 = 0;
+const CHAIN_NON_FINITE: u64 = 1;
+const STAGE_CASCADE: u64 = 1;
+const SECTION_WORDS: u64 = 5;
+
+// `fusion_dsp_pan_gains` packs `cos | (sin << 32)`.
+const PAN_LOW_MASK: u64 = 4294967295;
+const PAN_HIGH_SHIFT: u64 = 32;
+
+// IEEE-754 binary32: the exponent field is all ones for infinities and NaNs.
+const F32_EXPONENT_MASK: u32 = 2139095040;
+
+// Node kinds of `DspGraph`; `a` and `b` are the operands (node indices),
+// or for a source the offset and length of its name in the name pool, or
+// for a gain, pan or biquad the parameter index and the operand.
+pub enum Op: _ {
+    Source = 0,
+    Gain = 1,
+    Pan = 2,
+    Biquad = 3,
+    Mix = 4
+}
+
+// An absent child in the child tables `fusion_reachable` walks.
+const NO_CHILD: u64 = 18446744073709551615;
+
+// A node handle of one graph: the graph's owner token and the node index.
+pub copy struct Signal {
+    pub owner: u64,
+    pub index: u64
+}
+
+// Normalized biquad coefficients (`a0 = 1`), transposed direct form II:
+// `y = b0 x + s1; s1 = b1 x - a1 y + s2; s2 = b2 x - a2 y`.
+pub copy struct Biquad {
+    pub b0: f32,
+    pub b1: f32,
+    pub b2: f32,
+    pub a1: f32,
+    pub a2: f32
+}
+
+// A stereo block.
+pub struct Stereo {
+    pub left: ChunkSeq[f32],
+    pub right: ChunkSeq[f32]
+}
+
+// Named stereo sources: the names in one pool, one range per block.
+pub struct DspEnv {
+    pool: ChunkSeq[u8],
+    starts: ChunkSeq[u64],
+    lens: ChunkSeq[u64],
+    blocks: ChunkSeq[Stereo]
+}
+
+pub fn f32_bits(v: f32) -> u32 {
+    to_bits_f32(v)
+}
+
+pub fn finite_f32(v: f32) -> bool {
+    (to_bits_f32(v) & F32_EXPONENT_MASK) != F32_EXPONENT_MASK
+}
+
+pub fn stereo_new() -> Stereo {
+    Stereo { left: ChunkSeq::new[f32](), right: ChunkSeq::new[f32]() }
+}
+
+pub fn stereo_filled(n: u64, l: f32, r: f32) -> Stereo {
+    let mut s = stereo_new();
+    for _ in 0..n {
+        s.left.push(l);
+        s.right.push(r);
+    }
+    s
+}
+
+impl Stereo {
+    pub fn len(in self) -> u64 {
+        self.left.len()
+    }
+
+    pub fn push(inout self, l: f32, r: f32) {
+        self.left.push(l);
+        self.right.push(r);
+    }
+
+    // A copy; the channels keep their own lengths.
+    pub fn copy_of(in self) -> Stereo {
+        let mut s = stereo_new();
+        for i in 0..self.left.len() {
+            s.left.push(at_f32(in self.left, i));
+        }
+        for i in 0..self.right.len() {
+            s.right.push(at_f32(in self.right, i));
+        }
+        s
+    }
+}
+
+pub fn at_f32(in s: ChunkSeq[f32], i: u64) -> f32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0.0
+    }
+}
+
+pub fn at_u64(in s: ChunkSeq[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0
+    }
+}
+
+pub fn at_u32(in s: ChunkSeq[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0
+    }
+}
+
+// Does `pool[start..start + len]` equal `name`?
+fn range_equals(in pool: Slice[u8], start: u64, len: u64, in name: Slice[u8]) -> bool {
+    if len != name.len() {
+        return false;
+    }
+    for i in 0..len {
+        if pool.try_get(wrapping_add(start, i)) != name.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Do two ranges of two pools hold the same bytes?
+fn ranges_equal(in p: Slice[u8], ps: u64, pn: u64, in q: Slice[u8], qs: u64, qn: u64) -> bool {
+    if pn != qn {
+        return false;
+    }
+    for i in 0..pn {
+        if p.try_get(wrapping_add(ps, i)) != q.try_get(wrapping_add(qs, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// The same bytes?
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn dsp_env_new() -> DspEnv {
+    DspEnv {
+        pool: ChunkSeq::new[u8](),
+        starts: ChunkSeq::new[u64](),
+        lens: ChunkSeq::new[u64](),
+        blocks: ChunkSeq::new[Stereo]()
+    }
+}
+
+impl DspEnv {
+    // Binds a source block (a later binding of the same name replaces the
+    // earlier one).
+    pub fn source(inout self, in name: Slice[u8], sink block: Stereo) {
+        let at = self.find(in name);
+        if at < self.starts.len() {
+            self.blocks.try_set(at, sink block);
+            return;
+        }
+        let start = self.pool.len();
+        self.pool.extend(in name);
+        self.starts.push(start);
+        self.lens.push(name.len());
+        self.blocks.push(sink block);
+    }
+
+    // The index of the binding named like source node `i` of `g`, or the
+    // number of bindings.
+    fn find_source(in self, in g: DspGraph, i: u64) -> u64 {
+        for j in 0..self.starts.len() {
+            let s = at_u64(in self.starts, j);
+            let n = at_u64(in self.lens, j);
+            if ranges_equal(
+                in self.pool.as_slice(),
+                s,
+                n,
+                in g.pool.as_slice(),
+                at_u64(in g.a, i),
+                at_u64(in g.b, i)
+            ) {
+                return j;
+            }
+        }
+        self.starts.len()
+    }
+
+    // The index of `name`, or the number of bindings.
+    fn find(in self, in name: Slice[u8]) -> u64 {
+        for i in 0..self.starts.len() {
+            let s = at_u64(in self.starts, i);
+            let n = at_u64(in self.lens, i);
+            if range_equals(in self.pool.as_slice(), s, n, in name) {
+                return i;
+            }
+        }
+        self.starts.len()
+    }
+}
+
+pub fn biquad_new(b0: f32, b1: f32, b2: f32, a1: f32, a2: f32) -> Result[Biquad, Error] {
+    // Validates finiteness and the stability triangle `|a2| < 1`,
+    // `|a1| < 1 + a2` (both poles strictly inside the unit circle).
+    let status = fusion_dsp_biquad_check(
+        to_bits_f32(b0),
+        to_bits_f32(b1),
+        to_bits_f32(b2),
+        to_bits_f32(a1),
+        to_bits_f32(a2)
+    );
+    if status == BIQUAD_OK {
+        return Result::Ok(Biquad { b0: b0, b1: b1, b2: b2, a1: a1, a2: a2 });
+    }
+    if status == BIQUAD_NON_FINITE {
+        return Result::Err(Error::NotFinite);
+    }
+    Result::Err(Error::BadParameter(PARAMETER_BIQUAD_POLES))
+}
+
+// Constant-power pan law: position `p` in `[-1, 1]` gives `(cos t, sin t)`
+// with `t = (p + 1) pi / 4`.
+pub copy struct PanGains {
+    pub left: f32,
+    pub right: f32
+}
+
+pub fn pan_gains(p: f32) -> PanGains {
+    let packed = fusion_dsp_pan_gains(to_bits_f32(p));
+    PanGains {
+        left: from_bits_f32(wrapping_u32(packed & PAN_LOW_MASK)),
+        right: from_bits_f32(wrapping_u32(packed >> PAN_HIGH_SHIFT))
+    }
+}
+
+// Tolerance for chains of gain, pan and mix stages only: with `k` rounded
+// products or sums on the longest path, `|fused - unfused| <= 2 k u M`
+// where `M` bounds the magnitudes of the partial products and
+// `u = 2^-24`.
+pub fn gain_tolerance(k: u64, magnitude: f32) -> f32 {
+    from_bits_f32(fusion_dsp_gain_tolerance(k, to_bits_f32(magnitude)))
+}
+
+// Engineering tolerance for chains containing biquads whose gains were
+// folded into coefficients: `1e-4 * max(1, peak)`, where `peak` is the
+// largest unfused output magnitude. Stated for stable sections with pole
+// radius at most 0.99 and blocks of at most 4096 samples, the regime the
+// tests exercise, not derived in general.
+pub fn filter_tolerance(peak: f32) -> f32 {
+    from_bits_f32(fusion_dsp_filter_tolerance(to_bits_f32(peak)))
+}
+
+// A stereo DSP graph.
+pub struct DspGraph {
+    pub owner: u64,
+    pub kind: ChunkSeq[u64],
+    pub a: ChunkSeq[u64],
+    pub b: ChunkSeq[u64],
+    // Source names, back to back.
+    pub pool: ChunkSeq[u8],
+    pub gains: ChunkSeq[f32],
+    pub pans: ChunkSeq[f32],
+    // Biquad sections: five coefficient words each (`b0 b1 b2 a1 a2`).
+    pub sections: ChunkSeq[f32]
+}
+
+// An empty graph. `owner` tags its handles so one graph's handles cannot
+// name another's nodes: give every graph, and every `graph_clone`, its own.
+pub fn dsp_graph_new(owner: u64) -> DspGraph {
+    DspGraph {
+        owner: owner,
+        kind: ChunkSeq::new[u64](),
+        a: ChunkSeq::new[u64](),
+        b: ChunkSeq::new[u64](),
+        pool: ChunkSeq::new[u8](),
+        gains: ChunkSeq::new[f32](),
+        pans: ChunkSeq::new[f32](),
+        sections: ChunkSeq::new[f32]()
+    }
+}
+
+impl DspGraph {
+    // A copy with a new owner token: the original's handles are
+    // `InvalidNode` on the copy.
+    pub fn clone_with_owner(in self, owner: u64) -> DspGraph {
+        let mut g = dsp_graph_new(owner);
+        g.kind.extend(in self.kind.as_slice());
+        g.a.extend(in self.a.as_slice());
+        g.b.extend(in self.b.as_slice());
+        g.pool.extend(in self.pool.as_slice());
+        g.gains.extend(in self.gains.as_slice());
+        g.pans.extend(in self.pans.as_slice());
+        g.sections.extend(in self.sections.as_slice());
+        g
+    }
+
+    pub fn node_count(in self) -> u64 {
+        self.kind.len()
+    }
+
+    pub fn index(in self, s: Signal) -> Result[u64, Error] {
+        if !fusion_check_handle(s.owner, self.owner, s.index, self.kind.len()) {
+            return Result::Err(Error::BadNode);
+        }
+        Result::Ok(s.index)
+    }
+
+    fn push(inout self, kind: u64, a: u64, b: u64) -> Result[Signal, Error] {
+        if !fusion_has_capacity(self.kind.len(), MAX_NODES) {
+            return Result::Err(Error::OverLimit(LIMIT_GRAPH_NODES));
+        }
+        self.kind.push(kind);
+        self.a.push(a);
+        self.b.push(b);
+        Result::Ok(Signal { owner: self.owner, index: wrapping_sub(self.kind.len(), 1) })
+    }
+
+    // Room for one more parameter in a list of `len`?
+    fn room(len: u64) -> Result[Unit, Error] {
+        if !fusion_has_capacity(len, MAX_NODES) {
+            return Result::Err(Error::OverLimit(LIMIT_GRAPH_PARAMETERS));
+        }
+        Result::Ok(())
+    }
+
+    // Is source node `i` called `name`?
+    fn source_is(in self, i: u64, in name: Slice[u8]) -> bool {
+        range_equals(in self.pool.as_slice(), at_u64(in self.a, i), at_u64(in self.b, i), in name)
+    }
+
+    // A named source.
+    pub fn source(inout self, in name: Slice[u8]) -> Result[Signal, Error] {
+        if !fusion_valid_name(in name) {
+            return Result::Err(Error::BadName);
+        }
+        for i in 0..self.kind.len() {
+            if at_u64(in self.kind, i) == Op::Source && self.source_is(i, in name) {
+                return Result::Err(Error::BadName);
+            }
+        }
+        let start = self.pool.len();
+        match self.push(Op::Source, start, name.len()) {
+            Result::Err(e) => Result::Err(e),
+            Result::Ok(s) => {
+                self.pool.extend(in name);
+                Result::Ok(s)
+            }
+        }
+    }
+
+    // Both channels times `g`.
+    pub fn gain(inout self, g: f32, s: Signal) -> Result[Signal, Error] {
+        let i = match self.index(s) {
+            Result::Err(e) => return Result::Err(e),
+            Result::Ok(i) => i
+        };
+        if !finite_f32(g) {
+            return Result::Err(Error::NotFinite);
+        }
+        match DspGraph::room(self.gains.len()) {
+            Result::Err(e) => return Result::Err(e),
+            Result::Ok(_) => {}
+        }
+        let p = self.gains.len();
+        self.gains.push(g);
+        self.push(Op::Gain, p, i)
+    }
+
+    // Left times `pan_gains(position).left`, right times `.right`.
+    pub fn pan(inout self, position: f32, s: Signal) -> Result[Signal, Error] {
+        let i = match self.index(s) {
+            Result::Err(e) => return Result::Err(e),
+            Result::Ok(i) => i
+        };
+        if !(position >= -1.0 && position <= 1.0) {
+            return Result::Err(Error::BadParameter(PARAMETER_PAN_POSITION));
+        }
+        match DspGraph::room(self.pans.len()) {
+            Result::Err(e) => return Result::Err(e),
+            Result::Ok(_) => {}
+        }
+        let p = self.pans.len();
+        self.pans.push(position);
+        self.push(Op::Pan, p, i)
+    }
+
+    // One biquad section on each channel (zero initial state).
+    pub fn biquad(inout self, c: Biquad, s: Signal) -> Result[Signal, Error] {
+        let i = match self.index(s) {
+            Result::Err(e) => return Result::Err(e),
+            Result::Ok(i) => i
+        };
+        // A `Biquad` built through its fields is checked again.
+        match biquad_new(c.b0, c.b1, c.b2, c.a1, c.a2) {
+            Result::Err(e) => return Result::Err(e),
+            Result::Ok(_) => {}
+        }
+        match DspGraph::room(self.sections.len() / SECTION_WORDS) {
+            Result::Err(e) => return Result::Err(e),
+            Result::Ok(_) => {}
+        }
+        let p = self.sections.len() / SECTION_WORDS;
+        self.sections.push(c.b0);
+        self.sections.push(c.b1);
+        self.sections.push(c.b2);
+        self.sections.push(c.a1);
+        self.sections.push(c.a2);
+        self.push(Op::Biquad, p, i)
+    }
+
+    // Channel-wise `a + b`.
+    pub fn mix(inout self, a: Signal, b: Signal) -> Result[Signal, Error] {
+        let x = match self.index(a) {
+            Result::Err(e) => return Result::Err(e),
+            Result::Ok(i) => i
+        };
+        let y = match self.index(b) {
+            Result::Err(e) => return Result::Err(e),
+            Result::Ok(i) => i
+        };
+        self.push(Op::Mix, x, y)
+    }
+
+    // The nodes `root` reads, itself included (1 = reachable).
+    pub fn reachable(in self, root: u64) -> ChunkSeq[u8] {
+        let n = self.kind.len();
+        let mut c0: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut c1: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..n {
+            let k = at_u64(in self.kind, i);
+            if k == Op::Source {
+                c0.push(NO_CHILD);
+                c1.push(NO_CHILD);
+            } else if k == Op::Mix {
+                c0.push(at_u64(in self.a, i));
+                c1.push(at_u64(in self.b, i));
+            } else {
+                c0.push(at_u64(in self.b, i));
+                c1.push(NO_CHILD);
+            }
+        }
+        let mut seen: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
+        seen.resize(n, 0);
+        fusion_reachable(in c0.as_slice(), in c1.as_slice(), root, inout seen.as_slice_mut());
+        seen
+    }
+
+    // The `let` bindings of the live nodes (`s{i}` names node `i`).
+    pub fn bindings(in self, root: u64) -> String {
+        let live = self.reachable(root);
+        let mut text = String::new();
+        for i in 0..self.kind.len() {
+            if at_u8(in live, i) == 0 {
+                continue;
+            }
+            let k = at_u64(in self.kind, i);
+            let a = at_u64(in self.a, i);
+            let b = at_u64(in self.b, i);
+            text.push_str(in "(let s");
+            push_u64(inout text, i);
+            text.push_str(in " ");
+            if k == Op::Source {
+                text.push_str(in "(Src \"");
+                for j in 0..b {
+                    let c = match self.pool.try_get(wrapping_add(a, j)) {
+                        Option::Some(c) => c,
+                        Option::None => 0
+                    };
+                    text.push_char(widen_u32(c));
+                }
+                text.push_str(in "\")");
+            } else if k == Op::Mix {
+                text.push_str(in "(Mix s");
+                push_u64(inout text, a);
+                text.push_str(in " s");
+                push_u64(inout text, b);
+                text.push_str(in ")");
+            } else {
+                text.push_str(
+                    in if k == Op::Gain {
+                        "(Gain "
+                    } else if k == Op::Pan {
+                        "(Pan "
+                    } else {
+                        "(Biquad "
+                    }
+                );
+                push_u64(inout text, a);
+                text.push_str(in " s");
+                push_u64(inout text, b);
+                text.push_str(in ")");
+            }
+            text.push_str(in ")\n");
+        }
+        text
+    }
+
+    // Unfused reference evaluation of `root`.
+    pub fn evaluate(in self, root: Signal, in env: DspEnv) -> Result[Stereo, Error] {
+        let r = match self.index(root) {
+            Result::Err(e) => return Result::Err(e),
+            Result::Ok(i) => i
+        };
+        let live = self.reachable(r);
+        let n = self.kind.len();
+        let mut values: ChunkSeq[Stereo] = ChunkSeq::with_capacity[Stereo](n);
+        for i in 0..n {
+            let mut v = stereo_new();
+            if at_u8(in live, i) != 0 {
+                let k = at_u64(in self.kind, i);
+                let a = at_u64(in self.a, i);
+                let b = at_u64(in self.b, i);
+                let built = if k == Op::Source {
+                    source_block(in self, in env, i)
+                } else if k == Op::Gain {
+                    let g = at_f32(in self.gains, a);
+                    scale(in values_at(in values, b), g, g)
+                } else if k == Op::Pan {
+                    let p = pan_gains(at_f32(in self.pans, a));
+                    scale(in values_at(in values, b), p.left, p.right)
+                } else if k == Op::Biquad {
+                    cascade(in values_at(in values, b), in self.sections, a)
+                } else {
+                    add(in values_at(in values, a), in values_at(in values, b))
+                };
+                match built {
+                    Result::Err(e) => return Result::Err(e),
+                    Result::Ok(s) => {
+                        v = s;
+                    }
+                }
+            }
+            values.push(sink v);
+        }
+        Result::Ok(values_at(in values, r).copy_of())
+    }
+}
+
+pub fn at_u8(in s: ChunkSeq[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0
+    }
+}
+
+pub fn values_at(in values: ChunkSeq[Stereo], i: u64) -> Stereo {
+    match values.try_get(i) {
+        Option::Some(v) => v.copy_of(),
+        Option::None => stereo_new()
+    }
+}
+
+// The block bound to the source named by symbol `name` of `syms`.
+pub fn source_block_of(in syms: Syms, name: u64, in env: DspEnv) -> Result[Stereo, Error] {
+    for j in 0..env.starts.len() {
+        let s = at_u64(in env.starts, j);
+        let n = at_u64(in env.lens, j);
+        if syms.equals_range(name, in env.pool.as_slice(), s, n) {
+            let b = values_at(in env.blocks, j);
+            return checked_source(sink b);
+        }
+    }
+    Result::Err(Error::NoSource(name))
+}
+
+// A source block is well-formed: equal non-empty channels within the limit,
+// all finite.
+fn checked_source(sink s: Stereo) -> Result[Stereo, Error] {
+    if s.left.len() != s.right.len() || s.left.len() == 0 || s.left.len() > MAX_ELEMENTS {
+        return Result::Err(Error::BadShape(SHAPE_SOURCE_LENGTHS));
+    }
+    finite(sink s)
+}
+
+// The block bound to source node `i`, if it is well-formed.
+pub fn source_block(in g: DspGraph, in env: DspEnv, i: u64) -> Result[Stereo, Error] {
+    let at = env.find_source(in g, i);
+    if at >= env.starts.len() {
+        return Result::Err(Error::NoSource(i));
+    }
+    let s = values_at(in env.blocks, at);
+    if s.left.len() != s.right.len() || s.left.len() == 0 || s.left.len() > MAX_ELEMENTS {
+        return Result::Err(Error::BadShape(SHAPE_SOURCE_LENGTHS));
+    }
+    finite(sink s)
+}
+
+pub fn finite(sink s: Stereo) -> Result[Stereo, Error] {
+    for i in 0..s.left.len() {
+        if !finite_f32(at_f32(in s.left, i)) || !finite_f32(at_f32(in s.right, i)) {
+            return Result::Err(Error::NotFinite);
+        }
+    }
+    Result::Ok(s)
+}
+
+// Both channels scaled: left by `gl`, right by `gr`.
+fn scale(in s: Stereo, gl: f32, gr: f32) -> Result[Stereo, Error] {
+    let mut o = stereo_new();
+    for i in 0..s.left.len() {
+        o.push(gl * at_f32(in s.left, i), gr * at_f32(in s.right, i));
+    }
+    finite(sink o)
+}
+
+// Channel-wise `a + b`.
+pub fn add(in a: Stereo, in b: Stereo) -> Result[Stereo, Error] {
+    if a.left.len() != b.left.len() {
+        return Result::Err(Error::BadShape(SHAPE_MIX_LENGTHS));
+    }
+    let mut o = stereo_new();
+    for i in 0..a.left.len() {
+        o.push(
+            at_f32(in a.left, i) + at_f32(in b.left, i),
+            at_f32(in a.right, i) + at_f32(in b.right, i)
+        );
+    }
+    finite(sink o)
+}
+
+// One biquad section per channel, through the kernel's chain runner.
+fn cascade(in s: Stereo, in sections: ChunkSeq[f32], section: u64) -> Result[Stereo, Error] {
+    let mut params: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..SECTION_WORDS {
+        params.push(to_bits_f32(at_f32(
+            in sections,
+            wrapping_add(wrapping_mul(section, SECTION_WORDS), i)
+        )));
+    }
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    words.push(STAGE_CASCADE);
+    words.push(1);
+    words.push(0);
+    run_chain(in s, in words, in params)
+}
+
+// One loop over the block; each sample passes through every stage before
+// the next sample is read. `words` is `(kind, a, b)` per stage: a gains
+// stage's `a` left then `b` right multipliers, a cascade stage's `a`
+// sections of `b0 b1 b2 a1 a2`; `params` holds their bits, stage by stage.
+pub fn run_chain(
+    in s: Stereo,
+    in words: ChunkSeq[u64],
+    in params: ChunkSeq[u32]
+) -> Result[Stereo, Error] {
+    let n = s.left.len();
+    let mut left_in: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    let mut right_in: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    for i in 0..n {
+        left_in.push(to_bits_f32(at_f32(in s.left, i)));
+        right_in.push(to_bits_f32(at_f32(in s.right, i)));
+    }
+    let mut left_out: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    left_out.resize(n, 0);
+    let mut right_out: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    right_out.resize(n, 0);
+    let status = fusion_dsp_run_chain(
+        in left_in.as_slice(),
+        in right_in.as_slice(),
+        in words.as_slice(),
+        in params.as_slice(),
+        inout left_out.as_slice_mut(),
+        inout right_out.as_slice_mut()
+    );
+    if status == CHAIN_NON_FINITE {
+        return Result::Err(Error::NotFinite);
+    }
+    if status != CHAIN_OK {
+        return Result::Err(Error::BadParameter(PARAMETER_CHAIN_STAGE));
+    }
+    let mut o = stereo_new();
+    for i in 0..n {
+        o.push(from_bits_f32(at_u32(in left_out, i)), from_bits_f32(at_u32(in right_out, i)));
+    }
+    Result::Ok(o)
+}

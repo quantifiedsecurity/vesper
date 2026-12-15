@@ -1,0 +1,1070 @@
+// Tensor graph fusion, slice 1: the graph builders and the unfused reference
+// evaluator (design §28.1 item 4 and §28.5; `crates/vesper-fusion/src/tensor.rs`).
+//
+// A `TensorGraph` is a DAG of vector operations over named inputs and
+// declared weight matrices. `evaluate` is the unfused reference: every node
+// writes a whole intermediate vector, a matrix-vector product reads a whole
+// FP32 matrix, and a quantized matrix is dequantized into one first.
+// `fused_tensor` saturates the same graph with the tensor rules and runs the
+// extracted term.
+//
+// An FP32 vector is a sequence of bit patterns (`Value::words`), an `i32`
+// vector a sequence of `i32`; every operation is a kernel of `@vesper/fusion`.
+
+use @vesper/fusion::{
+    fusion_check_activation, fusion_check_binary_shape, fusion_check_handle,
+    fusion_count_live_non_inputs, fusion_has_capacity, fusion_reachable, fusion_tensor_all_finite,
+    fusion_tensor_binary_f32, fusion_tensor_binary_i32, fusion_tensor_dot_f32,
+    fusion_tensor_relu_f32, fusion_tensor_relu_i32, fusion_tensor_rmsnorm_tolerance,
+    fusion_tensor_scale_f32, fusion_tensor_scale_i32, fusion_valid_dim, fusion_valid_matrix_dims,
+    fusion_valid_name
+};
+use @vesper-std/fmt::text::push_u64;
+use self::dsp::{at_u64, at_u8};
+use self::error::{
+    Error, LIMIT_GRAPH_NODES, LIMIT_GRAPH_PARAMETERS, LIMIT_MATRIX_SIZE, LIMIT_VECTOR_LENGTH,
+    MAX_ELEMENTS, MAX_NODES, PARAMETER_RMS_EPSILON, SHAPE_INPUT_DECLARATION, SHAPE_MATRIX_BLOCKS,
+    SHAPE_MATRIX_DECLARATION, SHAPE_MATVEC_INNER, SHAPE_OPERAND_LENGTHS, SHAPE_OPERAND_TYPES,
+    SHAPE_EXPECTED_F32, SHAPE_MATVEC_OPERANDS, EXTRACTION_UNDECLARED_INPUT, SHAPE_RMS_WEIGHT,
+    SHAPE_SCALE_F32_OF_I32, SHAPE_SCALE_I32_OF_F32, SHAPE_SCALE_PARAMETER, UNSUPPORTED_MATVEC_I32,
+    UNSUPPORTED_RMS_NORM_I32, UNSUPPORTED_SILU_I32
+};
+use self::quant::{BLOCK, Format, Matrix, finite_bits, matrix_f32};
+use self::silu::silu as silu_f32;
+
+// Element type of a vector.
+pub enum DType: _ {
+    F32 = 0,
+    I32 = 1
+}
+
+// Elementwise activation (the integer of the `Act` and `EAct` constructors).
+pub enum Activation: _ {
+    Relu = 0,
+    Silu = 1
+}
+
+// Node kinds of `TensorGraph`. The operands `a`, `b`, `c` are: for an input
+// the offset and length of its name in the name pool; for a matvec the
+// matrix and the vector; for an RMSNorm the vector, the weight and the
+// epsilon parameter; for an activation its code and the vector; for an add
+// or a mul the two vectors; for a scale the parameter and the vector.
+pub enum Op: _ {
+    Input = 0,
+    MatVec = 1,
+    RmsNorm = 2,
+    Act = 3,
+    Add = 4,
+    Mul = 5,
+    Scale = 6
+}
+
+// A scale parameter's type.
+pub enum ParamKind: _ {
+    F32 = 0,
+    I32 = 1
+}
+
+// `fusion_check_binary_shape`'s answers, `fusion_valid_matrix_dims`'s answers
+// and the kernels' status words.
+const SHAPE_OK: u64 = 0;
+const SHAPE_DTYPE_MISMATCH: u64 = 1;
+const MATRIX_OK: u64 = 0;
+const MATRIX_LIMIT: u64 = 1;
+const OP_OK: u64 = 0;
+const OP_NON_FINITE: u64 = 1;
+const OP_OVERFLOW: u64 = 2;
+
+// An absent child in the child tables `fusion_reachable` walks.
+const NO_CHILD: u64 = 18446744073709551615;
+
+// The bounds of an `i32` as an i64, for the overflow checks.
+const I32_MAX: i64 = 2147483647;
+const I32_MIN: i64 = -2147483648;
+
+// A node handle of one graph.
+pub copy struct Tensor {
+    pub owner: u64,
+    pub index: u64
+}
+
+// A declared weight matrix of one graph.
+pub copy struct MatrixRef {
+    pub owner: u64,
+    pub index: u64
+}
+
+// A vector value: FP32 bit patterns in `words`, or `i32` lanes in `ints`
+// (the other is empty).
+pub struct Value {
+    pub dtype: u64,
+    pub words: ChunkSeq[u32],
+    pub ints: ChunkSeq[i32]
+}
+
+pub fn value_f32(in data: Slice[u32]) -> Value {
+    let mut w: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](data.len());
+    w.extend(in data);
+    Value { dtype: DType::F32, words: w, ints: ChunkSeq::new[i32]() }
+}
+
+pub fn value_empty() -> Value {
+    Value { dtype: DType::F32, words: ChunkSeq::new[u32](), ints: ChunkSeq::new[i32]() }
+}
+
+pub fn value_i32(in data: Slice[i32]) -> Value {
+    let mut v: ChunkSeq[i32] = ChunkSeq::with_capacity[i32](data.len());
+    v.extend(in data);
+    Value { dtype: DType::I32, words: ChunkSeq::new[u32](), ints: v }
+}
+
+pub fn word_at(in s: ChunkSeq[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0
+    }
+}
+
+pub fn int_at(in s: ChunkSeq[i32], i: u64) -> i32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0
+    }
+}
+
+impl Value {
+    pub fn len(in self) -> u64 {
+        if self.dtype == DType::F32 {
+            self.words.len()
+        } else {
+            self.ints.len()
+        }
+    }
+
+    pub fn copy_of(in self) -> Value {
+        let mut v = Value {
+            dtype: self.dtype,
+            words: ChunkSeq::new[u32](),
+            ints: ChunkSeq::new[i32]()
+        };
+        v.words.extend(in self.words.as_slice());
+        v.ints.extend(in self.ints.as_slice());
+        v
+    }
+
+    // The FP32 element `i`.
+    pub fn f32_at(in self, i: u64) -> f32 {
+        from_bits_f32(word_at(in self.words, i))
+    }
+
+    // Are the two values the same type with the same bits?
+    pub fn same_bits(in self, in other: Value) -> bool {
+        if self.dtype != other.dtype || self.len() != other.len() {
+            return false;
+        }
+        for i in 0..self.words.len() {
+            if word_at(in self.words, i) != word_at(in other.words, i) {
+                return false;
+            }
+        }
+        for i in 0..self.ints.len() {
+            if int_at(in self.ints, i) != int_at(in other.ints, i) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub fn same_name(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Named input vectors and weight matrices.
+pub struct TensorEnv {
+    pub vector_names: ChunkSeq[u8],
+    pub vector_start: ChunkSeq[u64],
+    pub vector_len: ChunkSeq[u64],
+    pub vectors: ChunkSeq[Value],
+    pub matrix_names: ChunkSeq[u8],
+    pub matrix_start: ChunkSeq[u64],
+    pub matrix_len: ChunkSeq[u64],
+    pub matrices: ChunkSeq[Matrix]
+}
+
+pub fn tensor_env_new() -> TensorEnv {
+    TensorEnv {
+        vector_names: ChunkSeq::new[u8](),
+        vector_start: ChunkSeq::new[u64](),
+        vector_len: ChunkSeq::new[u64](),
+        vectors: ChunkSeq::new[Value](),
+        matrix_names: ChunkSeq::new[u8](),
+        matrix_start: ChunkSeq::new[u64](),
+        matrix_len: ChunkSeq::new[u64](),
+        matrices: ChunkSeq::new[Matrix]()
+    }
+}
+
+impl TensorEnv {
+    // The index of the vector called `name`, or the number of vectors.
+    pub fn find_vector(in self, in name: Slice[u8]) -> u64 {
+        for i in 0..self.vectors.len() {
+            if self.vector_is(i, in name) {
+                return i;
+            }
+        }
+        self.vectors.len()
+    }
+
+    fn vector_is(in self, i: u64, in name: Slice[u8]) -> bool {
+        let s = at_u64(in self.vector_start, i);
+        let n = at_u64(in self.vector_len, i);
+        if n != name.len() {
+            return false;
+        }
+        for j in 0..n {
+            if self.vector_names.try_get(wrapping_add(s, j)) != name.try_get(j) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn find_matrix(in self, in name: Slice[u8]) -> u64 {
+        for i in 0..self.matrices.len() {
+            if self.matrix_is(i, in name) {
+                return i;
+            }
+        }
+        self.matrices.len()
+    }
+
+    fn matrix_is(in self, i: u64, in name: Slice[u8]) -> bool {
+        let s = at_u64(in self.matrix_start, i);
+        let n = at_u64(in self.matrix_len, i);
+        if n != name.len() {
+            return false;
+        }
+        for j in 0..n {
+            if self.matrix_names.try_get(wrapping_add(s, j)) != name.try_get(j) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Binds an input vector (a later binding of the name replaces the
+    // earlier one).
+    pub fn vector(inout self, in name: Slice[u8], sink v: Value) {
+        let at = self.find_vector(in name);
+        if at < self.vectors.len() {
+            self.vectors.try_set(at, sink v);
+            return;
+        }
+        let start = self.vector_names.len();
+        self.vector_names.extend(in name);
+        self.vector_start.push(start);
+        self.vector_len.push(name.len());
+        self.vectors.push(sink v);
+    }
+
+    // Binds a weight matrix.
+    pub fn matrix(inout self, in name: Slice[u8], sink m: Matrix) {
+        let at = self.find_matrix(in name);
+        if at < self.matrices.len() {
+            self.matrices.try_set(at, sink m);
+            return;
+        }
+        let start = self.matrix_names.len();
+        self.matrix_names.extend(in name);
+        self.matrix_start.push(start);
+        self.matrix_len.push(name.len());
+        self.matrices.push(sink m);
+    }
+}
+
+// A tensor dataflow graph and its declarations.
+pub struct TensorGraph {
+    pub owner: u64,
+    pub kind: ChunkSeq[u64],
+    pub a: ChunkSeq[u64],
+    pub b: ChunkSeq[u64],
+    pub c: ChunkSeq[u64],
+    pub dtype: ChunkSeq[u64],
+    pub len: ChunkSeq[u64],
+    // Input and matrix names, back to back.
+    pub pool: ChunkSeq[u8],
+    // Declared matrices: name range, shape and format.
+    pub m_start: ChunkSeq[u64],
+    pub m_len: ChunkSeq[u64],
+    pub m_rows: ChunkSeq[u64],
+    pub m_cols: ChunkSeq[u64],
+    pub m_format: ChunkSeq[u64],
+    // Parameters: a type, and the FP32 bits or the `i32`.
+    pub p_kind: ChunkSeq[u64],
+    pub p_bits: ChunkSeq[u32],
+    pub p_int: ChunkSeq[i32]
+}
+
+// An empty graph; `owner` tags its handles (give every graph and every
+// clone its own).
+pub fn tensor_graph_new(owner: u64) -> TensorGraph {
+    TensorGraph {
+        owner: owner,
+        kind: ChunkSeq::new[u64](),
+        a: ChunkSeq::new[u64](),
+        b: ChunkSeq::new[u64](),
+        c: ChunkSeq::new[u64](),
+        dtype: ChunkSeq::new[u64](),
+        len: ChunkSeq::new[u64](),
+        pool: ChunkSeq::new[u8](),
+        m_start: ChunkSeq::new[u64](),
+        m_len: ChunkSeq::new[u64](),
+        m_rows: ChunkSeq::new[u64](),
+        m_cols: ChunkSeq::new[u64](),
+        m_format: ChunkSeq::new[u64](),
+        p_kind: ChunkSeq::new[u64](),
+        p_bits: ChunkSeq::new[u32](),
+        p_int: ChunkSeq::new[i32]()
+    }
+}
+
+fn range_is(in pool: ChunkSeq[u8], start: u64, len: u64, in name: Slice[u8]) -> bool {
+    if len != name.len() {
+        return false;
+    }
+    for j in 0..len {
+        if pool.try_get(wrapping_add(start, j)) != name.try_get(j) {
+            return false;
+        }
+    }
+    true
+}
+
+// A pool range as owned bytes.
+fn range_bytes(in pool: ChunkSeq[u8], start: u64, len: u64) -> ChunkSeq[u8] {
+    let mut b: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](len);
+    for j in 0..len {
+        match pool.try_get(wrapping_add(start, j)) {
+            Option::Some(v) => b.push(v),
+            Option::None => b.push(0)
+        }
+    }
+    b
+}
+
+impl TensorGraph {
+    // A copy with a new owner token: the original's handles are `BadNode`
+    // on the copy.
+    pub fn clone_with_owner(in self, owner: u64) -> TensorGraph {
+        let mut g = tensor_graph_new(owner);
+        g.kind.extend(in self.kind.as_slice());
+        g.a.extend(in self.a.as_slice());
+        g.b.extend(in self.b.as_slice());
+        g.c.extend(in self.c.as_slice());
+        g.dtype.extend(in self.dtype.as_slice());
+        g.len.extend(in self.len.as_slice());
+        g.pool.extend(in self.pool.as_slice());
+        g.m_start.extend(in self.m_start.as_slice());
+        g.m_len.extend(in self.m_len.as_slice());
+        g.m_rows.extend(in self.m_rows.as_slice());
+        g.m_cols.extend(in self.m_cols.as_slice());
+        g.m_format.extend(in self.m_format.as_slice());
+        g.p_kind.extend(in self.p_kind.as_slice());
+        g.p_bits.extend(in self.p_bits.as_slice());
+        g.p_int.extend(in self.p_int.as_slice());
+        g
+    }
+
+    pub fn node_count(in self) -> u64 {
+        self.kind.len()
+    }
+
+    // The index of `t`, or `BadNode` for another graph's handle.
+    pub fn index(in self, t: Tensor) -> Result[u64, Error] {
+        if !fusion_check_handle(t.owner, self.owner, t.index, self.kind.len()) {
+            return Result::Err(Error::BadNode);
+        }
+        Result::Ok(t.index)
+    }
+
+    fn matrix_index(in self, m: MatrixRef) -> Result[u64, Error] {
+        if !fusion_check_handle(m.owner, self.owner, m.index, self.m_rows.len()) {
+            return Result::Err(Error::BadNode);
+        }
+        Result::Ok(m.index)
+    }
+
+    fn push(
+        inout self,
+        kind: u64,
+        a: u64,
+        b: u64,
+        c: u64,
+        dtype: u64,
+        len: u64
+    ) -> Result[Tensor, Error] {
+        if !fusion_has_capacity(self.kind.len(), MAX_NODES) {
+            return Result::Err(Error::OverLimit(LIMIT_GRAPH_NODES));
+        }
+        self.kind.push(kind);
+        self.a.push(a);
+        self.b.push(b);
+        self.c.push(c);
+        self.dtype.push(dtype);
+        self.len.push(len);
+        Result::Ok(Tensor { owner: self.owner, index: wrapping_sub(self.kind.len(), 1) })
+    }
+
+    // Adds a parameter and returns its index.
+    fn param(inout self, kind: u64, bits: u32, int: i32) -> Result[u64, Error] {
+        if !fusion_has_capacity(self.p_kind.len(), MAX_NODES) {
+            return Result::Err(Error::OverLimit(LIMIT_GRAPH_PARAMETERS));
+        }
+        self.p_kind.push(kind);
+        self.p_bits.push(bits);
+        self.p_int.push(int);
+        Result::Ok(wrapping_sub(self.p_kind.len(), 1))
+    }
+
+    // The input node called `name`, or the number of nodes.
+    pub fn find_input(in self, in name: Slice[u8]) -> u64 {
+        for i in 0..self.kind.len() {
+            if at_u64(in self.kind, i) == Op::Input
+                && range_is(in self.pool, at_u64(in self.a, i), at_u64(in self.b, i), in name)
+            {
+                return i;
+            }
+        }
+        self.kind.len()
+    }
+
+    // The matrix declaration called `name`, or the number of matrices.
+    pub fn find_matrix(in self, in name: Slice[u8]) -> u64 {
+        for i in 0..self.m_rows.len() {
+            if range_is(
+                in self.pool,
+                at_u64(in self.m_start, i),
+                at_u64(in self.m_len, i),
+                in name
+            ) {
+                return i;
+            }
+        }
+        self.m_rows.len()
+    }
+
+    // Declares a named input vector.
+    pub fn input(inout self, in name: Slice[u8], dtype: u64, len: u64) -> Result[Tensor, Error] {
+        if !fusion_valid_name(in name) {
+            return Result::Err(Error::BadName);
+        }
+        if !fusion_valid_dim(len, MAX_ELEMENTS) {
+            return Result::Err(Error::OverLimit(LIMIT_VECTOR_LENGTH));
+        }
+        if self.find_input(in name) < self.kind.len() {
+            return Result::Err(Error::BadName);
+        }
+        let start = self.pool.len();
+        let t = self.push(Op::Input, start, name.len(), 0, dtype, len)?;
+        self.pool.extend(in name);
+        Result::Ok(t)
+    }
+
+    // Declares a named `[rows, cols]` weight matrix.
+    pub fn matrix(
+        inout self,
+        in name: Slice[u8],
+        rows: u64,
+        cols: u64,
+        format: u64
+    ) -> Result[MatrixRef, Error] {
+        if !fusion_valid_name(in name) {
+            return Result::Err(Error::BadName);
+        }
+        let status = fusion_valid_matrix_dims(
+            rows,
+            cols,
+            MAX_ELEMENTS,
+            BLOCK,
+            format != Format::F32
+        );
+        if status == MATRIX_LIMIT {
+            return Result::Err(Error::OverLimit(LIMIT_MATRIX_SIZE));
+        }
+        if status != MATRIX_OK {
+            return Result::Err(Error::BadShape(SHAPE_MATRIX_BLOCKS));
+        }
+        if self.find_matrix(in name) < self.m_rows.len()
+            || !fusion_has_capacity(self.m_rows.len(), MAX_NODES)
+        {
+            return Result::Err(Error::BadName);
+        }
+        let start = self.pool.len();
+        self.pool.extend(in name);
+        self.m_start.push(start);
+        self.m_len.push(name.len());
+        self.m_rows.push(rows);
+        self.m_cols.push(cols);
+        self.m_format.push(format);
+        Result::Ok(MatrixRef { owner: self.owner, index: wrapping_sub(self.m_rows.len(), 1) })
+    }
+
+    // `res[r] = sum_c W[r, c] * x[c]` (FP32 activations).
+    pub fn matvec(inout self, m: MatrixRef, x: Tensor) -> Result[Tensor, Error] {
+        let mi = self.matrix_index(m)?;
+        let xi = self.index(x)?;
+        if at_u64(in self.dtype, xi) != DType::F32 {
+            return Result::Err(Error::NotSupported(UNSUPPORTED_MATVEC_I32));
+        }
+        if at_u64(in self.len, xi) != at_u64(in self.m_cols, mi) {
+            return Result::Err(Error::BadShape(SHAPE_MATVEC_INNER));
+        }
+        let rows = at_u64(in self.m_rows, mi);
+        self.push(Op::MatVec, mi, xi, 0, DType::F32, rows)
+    }
+
+    // `rms_norm(x, weight, epsilon)`.
+    pub fn rms_norm(inout self, x: Tensor, weight: Tensor, epsilon: f32) -> Result[Tensor, Error] {
+        let xi = self.index(x)?;
+        let wi = self.index(weight)?;
+        if at_u64(in self.dtype, xi) != DType::F32 || at_u64(in self.dtype, wi) != DType::F32 {
+            return Result::Err(Error::NotSupported(UNSUPPORTED_RMS_NORM_I32));
+        }
+        let n = at_u64(in self.len, xi);
+        if fusion_check_binary_shape(DType::F32, n, DType::F32, at_u64(in self.len, wi))
+            != SHAPE_OK
+        {
+            return Result::Err(Error::BadShape(SHAPE_RMS_WEIGHT));
+        }
+        if !(finite_bits(to_bits_f32(epsilon)) && epsilon > 0.0) {
+            return Result::Err(Error::BadParameter(PARAMETER_RMS_EPSILON));
+        }
+        let e = self.param(ParamKind::F32, to_bits_f32(epsilon), 0)?;
+        self.push(Op::RmsNorm, xi, wi, e, DType::F32, n)
+    }
+
+    fn binary(inout self, a: Tensor, b: Tensor, op: u64) -> Result[Tensor, Error] {
+        let ai = self.index(a)?;
+        let bi = self.index(b)?;
+        let status = fusion_check_binary_shape(
+            at_u64(in self.dtype, ai),
+            at_u64(in self.len, ai),
+            at_u64(in self.dtype, bi),
+            at_u64(in self.len, bi)
+        );
+        if status == SHAPE_DTYPE_MISMATCH {
+            return Result::Err(Error::BadShape(SHAPE_OPERAND_TYPES));
+        }
+        if status != SHAPE_OK {
+            return Result::Err(Error::BadShape(SHAPE_OPERAND_LENGTHS));
+        }
+        let dtype = at_u64(in self.dtype, ai);
+        let len = at_u64(in self.len, ai);
+        self.push(op, ai, bi, 0, dtype, len)
+    }
+
+    // Elementwise `a + b`.
+    pub fn add(inout self, a: Tensor, b: Tensor) -> Result[Tensor, Error] {
+        self.binary(a, b, Op::Add)
+    }
+
+    // Elementwise `a * b`.
+    pub fn mul(inout self, a: Tensor, b: Tensor) -> Result[Tensor, Error] {
+        self.binary(a, b, Op::Mul)
+    }
+
+    // Elementwise `c * x` for an FP32 vector.
+    pub fn scale_f32(inout self, c: f32, x: Tensor) -> Result[Tensor, Error] {
+        let xi = self.index(x)?;
+        if at_u64(in self.dtype, xi) != DType::F32 {
+            return Result::Err(Error::BadShape(SHAPE_SCALE_F32_OF_I32));
+        }
+        if !finite_bits(to_bits_f32(c)) {
+            return Result::Err(Error::NotFinite);
+        }
+        let p = self.param(ParamKind::F32, to_bits_f32(c), 0)?;
+        let len = at_u64(in self.len, xi);
+        self.push(Op::Scale, p, xi, 0, DType::F32, len)
+    }
+
+    // Elementwise checked `c * x` for an `i32` vector.
+    pub fn scale_i32(inout self, c: i32, x: Tensor) -> Result[Tensor, Error] {
+        let xi = self.index(x)?;
+        if at_u64(in self.dtype, xi) != DType::I32 {
+            return Result::Err(Error::BadShape(SHAPE_SCALE_I32_OF_F32));
+        }
+        let p = self.param(ParamKind::I32, 0, c)?;
+        let len = at_u64(in self.len, xi);
+        self.push(Op::Scale, p, xi, 0, DType::I32, len)
+    }
+
+    // Elementwise activation.
+    pub fn activation(inout self, act: u64, x: Tensor) -> Result[Tensor, Error] {
+        let xi = self.index(x)?;
+        let dtype = at_u64(in self.dtype, xi);
+        if !fusion_check_activation(act == Activation::Silu, dtype) {
+            return Result::Err(Error::NotSupported(UNSUPPORTED_SILU_I32));
+        }
+        let len = at_u64(in self.len, xi);
+        self.push(Op::Act, act, xi, 0, dtype, len)
+    }
+
+    // Element type and length of `t`.
+    pub fn shape(in self, t: Tensor) -> Result[(u64, u64), Error] {
+        let i = self.index(t)?;
+        Result::Ok((at_u64(in self.dtype, i), at_u64(in self.len, i)))
+    }
+
+    // The nodes `root` reads, itself included (1 = reachable).
+    pub fn reachable(in self, root: u64) -> ChunkSeq[u8] {
+        let n = self.kind.len();
+        let mut c0: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut c1: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..n {
+            let k = at_u64(in self.kind, i);
+            if k == Op::Input {
+                c0.push(NO_CHILD);
+                c1.push(NO_CHILD);
+            } else if k == Op::MatVec || k == Op::Act || k == Op::Scale {
+                c0.push(at_u64(in self.b, i));
+                c1.push(NO_CHILD);
+            } else {
+                c0.push(at_u64(in self.a, i));
+                c1.push(at_u64(in self.b, i));
+            }
+        }
+        let mut seen: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
+        seen.resize(n, 0);
+        fusion_reachable(in c0.as_slice(), in c1.as_slice(), root, inout seen.as_slice_mut());
+        seen
+    }
+
+    // The `let` bindings of the live nodes (`t{i}` names node `i`).
+    pub fn bindings(in self, root: u64) -> String {
+        let live = self.reachable(root);
+        let mut text = String::new();
+        for i in 0..self.kind.len() {
+            if at_u8(in live, i) == 0 {
+                continue;
+            }
+            let k = at_u64(in self.kind, i);
+            let a = at_u64(in self.a, i);
+            let b = at_u64(in self.b, i);
+            text.push_str(in "(let t");
+            push_u64(inout text, i);
+            text.push_str(in " ");
+            if k == Op::Input {
+                text.push_str(in "(In \"");
+                push_name(inout text, in self.pool, a, b);
+                text.push_str(in "\")");
+            } else if k == Op::MatVec {
+                let quantized = at_u64(in self.m_format, a) != Format::F32;
+                text.push_str(
+                    in if quantized {
+                        "(MatVec (Deq \""
+                    } else {
+                        "(MatVec (Mat \""
+                    }
+                );
+                push_name(
+                    inout text,
+                    in self.pool,
+                    at_u64(in self.m_start, a),
+                    at_u64(in self.m_len, a)
+                );
+                text.push_str(in "\") t");
+                push_u64(inout text, b);
+                text.push_str(in ")");
+            } else if k == Op::RmsNorm {
+                text.push_str(in "(RmsNorm t");
+                push_u64(inout text, a);
+                text.push_str(in " t");
+                push_u64(inout text, b);
+                text.push_str(in " ");
+                push_u64(inout text, at_u64(in self.c, i));
+                text.push_str(in ")");
+            } else if k == Op::Act {
+                text.push_str(in "(Act ");
+                push_u64(inout text, a);
+                text.push_str(in " t");
+                push_u64(inout text, b);
+                text.push_str(in ")");
+            } else if k == Op::Scale {
+                text.push_str(in "(Scale ");
+                push_u64(inout text, a);
+                text.push_str(in " t");
+                push_u64(inout text, b);
+                text.push_str(in ")");
+            } else {
+                text.push_str(in if k == Op::Add { "(Add t" } else { "(Mul t" });
+                push_u64(inout text, a);
+                text.push_str(in " t");
+                push_u64(inout text, b);
+                text.push_str(in ")");
+            }
+            text.push_str(in ")\n");
+        }
+        text
+    }
+
+    // Kernel count of the unfused graph rooted at `root`: every reachable
+    // non-input node writes one intermediate vector.
+    pub fn kernels(in self, root: Tensor) -> Result[u64, Error] {
+        let r = self.index(root)?;
+        let live = self.reachable(r);
+        let mut is_input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for i in 0..self.kind.len() {
+            is_input.push(
+                if at_u64(in self.kind, i) == Op::Input {
+                    1
+                } else {
+                    0
+                }
+            );
+        }
+        Result::Ok(fusion_count_live_non_inputs(in live.as_slice(), in is_input.as_slice()))
+    }
+
+    // The scale parameter `p` as a scalar.
+    pub fn scalar(in self, p: u64) -> Scalar {
+        Scalar {
+            kind: at_u64(in self.p_kind, p),
+            bits: word_at(in self.p_bits, p),
+            int: int_at(in self.p_int, p)
+        }
+    }
+
+    // Unfused reference evaluation of `root`.
+    pub fn evaluate(in self, root: Tensor, in env: TensorEnv) -> Result[Value, Error] {
+        let r = self.index(root)?;
+        let live = self.reachable(r);
+        let n = self.kind.len();
+        let mut values: ChunkSeq[Value] = ChunkSeq::with_capacity[Value](n);
+        for i in 0..n {
+            let mut v = value_empty();
+            if at_u8(in live, i) != 0 {
+                let k = at_u64(in self.kind, i);
+                let a = at_u64(in self.a, i);
+                let b = at_u64(in self.b, i);
+                v = if k == Op::Input {
+                    let name = range_bytes(in self.pool, a, b);
+                    input_value(in self, in env, in name.as_slice())?
+                } else if k == Op::MatVec {
+                    let name = range_bytes(
+                        in self.pool,
+                        at_u64(in self.m_start, a),
+                        at_u64(in self.m_len, a)
+                    );
+                    let found = env.find_matrix(in name.as_slice());
+                    let dense = materialize(in checked_matrix(in self, in env, a, found)?)?;
+                    finite(sink matvec_values(in dense, in value_at(in values, b))?)?
+                } else if k == Op::RmsNorm {
+                    let x = value_at(in values, a);
+                    let w = value_at(in values, b);
+                    let e = f32_param(in self, at_u64(in self.c, i));
+                    finite(sink rms_norm_values(in x, in w, e)?)?
+                } else if k == Op::Act {
+                    eval_act(a, in value_at(in values, b))?
+                } else if k == Op::Scale {
+                    eval_scale(self.scalar(a), in value_at(in values, b))?
+                } else {
+                    eval_binary(k == Op::Mul, in value_at(in values, a), in value_at(in values, b))?
+                };
+            }
+            values.push(sink v);
+        }
+        Result::Ok(value_at(in values, r))
+    }
+}
+
+fn push_name(inout text: String, in pool: ChunkSeq[u8], start: u64, len: u64) {
+    for j in 0..len {
+        let c = match pool.try_get(wrapping_add(start, j)) {
+            Option::Some(c) => c,
+            Option::None => 0
+        };
+        text.push_char(widen_u32(c));
+    }
+}
+
+pub fn value_at(in values: ChunkSeq[Value], i: u64) -> Value {
+    match values.try_get(i) {
+        Option::Some(v) => v.copy_of(),
+        Option::None => value_empty()
+    }
+}
+
+// A scale parameter.
+pub copy struct Scalar {
+    pub kind: u64,
+    pub bits: u32,
+    pub int: i32
+}
+
+// The FP32 parameter `p` (the epsilon of an RMSNorm).
+pub fn f32_param(in g: TensorGraph, p: u64) -> f32 {
+    from_bits_f32(word_at(in g.p_bits, p))
+}
+
+// The named input of `env` as declared in `g`.
+pub fn input_value(
+    in g: TensorGraph,
+    in env: TensorEnv,
+    in name: Slice[u8]
+) -> Result[Value, Error] {
+    let node = g.find_input(in name);
+    if node >= g.kind.len() {
+        return Result::Err(Error::BadExtraction(EXTRACTION_UNDECLARED_INPUT));
+    }
+    let at = env.find_vector(in name);
+    if at >= env.vectors.len() {
+        return Result::Err(Error::NoSource(node));
+    }
+    let dtype = at_u64(in g.dtype, node);
+    let len = at_u64(in g.len, node);
+    match env.vectors.try_get(at) {
+        Option::None => Result::Err(Error::NoSource(node)),
+        Option::Some(v) => {
+            if v.dtype != dtype || v.len() != len {
+                return Result::Err(Error::BadShape(SHAPE_INPUT_DECLARATION));
+            }
+            if dtype == DType::F32 {
+                if !fusion_tensor_all_finite(in v.words.as_slice()) {
+                    return Result::Err(Error::NotFinite);
+                }
+            }
+            Result::Ok(v.copy_of())
+        }
+    }
+}
+
+// The slot of the environment's matrix for declaration `decl` (found at
+// `found`), checked against the declaration, so a caller can borrow the
+// matrix instead of copying it.
+pub fn checked_slot(
+    in g: TensorGraph,
+    in env: TensorEnv,
+    decl: u64,
+    found: u64
+) -> Result[u64, Error] {
+    if found >= env.matrices.len() {
+        return Result::Err(Error::NoSource(decl));
+    }
+    match env.matrices.try_get(found) {
+        Option::None => Result::Err(Error::NoSource(decl)),
+        Option::Some(m) => {
+            if m.rows != at_u64(in g.m_rows, decl)
+                || m.cols != at_u64(in g.m_cols, decl)
+                || m.format != at_u64(in g.m_format, decl)
+            {
+                return Result::Err(Error::BadShape(SHAPE_MATRIX_DECLARATION));
+            }
+            Result::Ok(found)
+        }
+    }
+}
+
+// The environment's matrix for declaration `decl`, a copy that has been
+// checked against the declaration.
+pub fn checked_matrix(
+    in g: TensorGraph,
+    in env: TensorEnv,
+    decl: u64,
+    found: u64
+) -> Result[Matrix, Error] {
+    let slot = checked_slot(in g, in env, decl, found)?;
+    match env.matrices.try_get(slot) {
+        Option::Some(m) => Result::Ok(m.copy_of()),
+        Option::None => Result::Err(Error::NoSource(decl))
+    }
+}
+
+// The unfused dequantization step: a whole FP32 copy of the matrix.
+pub fn materialize(in m: Matrix) -> Result[Matrix, Error] {
+    if m.format == Format::F32 {
+        return Result::Ok(m.copy_of());
+    }
+    let all = m.to_f32()?;
+    matrix_f32(m.rows, m.cols, in all.as_slice())
+}
+
+// `res[r] = sum_c W[r, c] * x[c]`, accumulated in ascending column order.
+pub fn matvec_values(in m: Matrix, in x: Value) -> Result[Value, Error] {
+    if x.dtype != DType::F32 {
+        return Result::Err(Error::BadShape(SHAPE_EXPECTED_F32));
+    }
+    if x.words.len() != m.cols {
+        return Result::Err(Error::BadShape(SHAPE_MATVEC_OPERANDS));
+    }
+    let mut row: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](m.cols);
+    row.resize(m.cols, 0);
+    let mut res: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](m.rows);
+    for r in 0..m.rows {
+        m.dequantize_row(r, inout row)?;
+        res.push(fusion_tensor_dot_f32(in row.as_slice(), in x.words.as_slice()));
+    }
+    Result::Ok(Value { dtype: DType::F32, words: res, ints: ChunkSeq::new[i32]() })
+}
+
+// `rms_norm`: `res[i] = w[i] * (inv * x[i])` with
+// `inv = 1 / sqrt(sum(x^2) / n + eps)`.
+pub fn rms_norm_values(in x: Value, in w: Value, eps: f32) -> Result[Value, Error] {
+    if x.dtype != DType::F32 || w.dtype != DType::F32 {
+        return Result::Err(Error::BadShape(SHAPE_EXPECTED_F32));
+    }
+    let n = x.words.len();
+    if n == 0 || w.words.len() != n {
+        return Result::Err(Error::BadShape(SHAPE_RMS_WEIGHT));
+    }
+    if !(finite_bits(to_bits_f32(eps)) && eps > 0.0) {
+        return Result::Err(Error::BadParameter(PARAMETER_RMS_EPSILON));
+    }
+    let mut ss: f32 = 0.0;
+    for i in 0..n {
+        let v = x.f32_at(i);
+        ss = ss + v * v;
+    }
+    ss = ss / nearest_f32(n);
+    ss = ss + eps;
+    let inv = 1.0 / sqrt(ss);
+    let mut res: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    for i in 0..n {
+        res.push(to_bits_f32(w.f32_at(i) * (inv * x.f32_at(i))));
+    }
+    Result::Ok(Value { dtype: DType::F32, words: res, ints: ChunkSeq::new[i32]() })
+}
+
+// A value that must be finite if it is FP32.
+pub fn finite(sink v: Value) -> Result[Value, Error] {
+    if v.dtype == DType::F32 {
+        if !fusion_tensor_all_finite(in v.words.as_slice()) {
+            return Result::Err(Error::NotFinite);
+        }
+    }
+    Result::Ok(v)
+}
+
+// The error of a kernel status.
+fn op_error(status: u64, shape: u64) -> Error {
+    if status == OP_NON_FINITE {
+        Error::NotFinite
+    } else if status == OP_OVERFLOW {
+        Error::Overflowed
+    } else {
+        Error::BadShape(shape)
+    }
+}
+
+fn f32_value(sink words: ChunkSeq[u32]) -> Value {
+    Value { dtype: DType::F32, words: words, ints: ChunkSeq::new[i32]() }
+}
+
+fn i32_value(sink ints: ChunkSeq[i32]) -> Value {
+    Value { dtype: DType::I32, words: ChunkSeq::new[u32](), ints: ints }
+}
+
+pub fn eval_act(act: u64, in x: Value) -> Result[Value, Error] {
+    if act == Activation::Relu {
+        if x.dtype == DType::F32 {
+            let mut res: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](x.words.len());
+            res.resize(x.words.len(), 0);
+            let st = fusion_tensor_relu_f32(in x.words.as_slice(), inout res.as_slice_mut());
+            if st != OP_OK {
+                return Result::Err(op_error(st, SHAPE_OPERAND_LENGTHS));
+            }
+            return Result::Ok(f32_value(sink res));
+        }
+        let mut res: ChunkSeq[i32] = ChunkSeq::with_capacity[i32](x.ints.len());
+        res.resize(x.ints.len(), 0);
+        let st = fusion_tensor_relu_i32(in x.ints.as_slice(), inout res.as_slice_mut());
+        if st != OP_OK {
+            return Result::Err(op_error(st, SHAPE_OPERAND_LENGTHS));
+        }
+        return Result::Ok(i32_value(sink res));
+    }
+    if x.dtype != DType::F32 {
+        return Result::Err(Error::NotSupported(UNSUPPORTED_SILU_I32));
+    }
+    let mut res: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](x.words.len());
+    for i in 0..x.words.len() {
+        let y = silu_f32(x.f32_at(i));
+        if !finite_bits(to_bits_f32(y)) {
+            return Result::Err(Error::NotFinite);
+        }
+        res.push(to_bits_f32(y));
+    }
+    Result::Ok(f32_value(sink res))
+}
+
+pub fn eval_scale(c: Scalar, in x: Value) -> Result[Value, Error] {
+    if c.kind == ParamKind::F32 && x.dtype == DType::F32 {
+        let mut res: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](x.words.len());
+        res.resize(x.words.len(), 0);
+        let st = fusion_tensor_scale_f32(c.bits, in x.words.as_slice(), inout res.as_slice_mut());
+        if st != OP_OK {
+            return Result::Err(op_error(st, SHAPE_SCALE_PARAMETER));
+        }
+        return Result::Ok(f32_value(sink res));
+    }
+    if c.kind == ParamKind::I32 && x.dtype == DType::I32 {
+        let mut res: ChunkSeq[i32] = ChunkSeq::with_capacity[i32](x.ints.len());
+        res.resize(x.ints.len(), 0);
+        let st = fusion_tensor_scale_i32(c.int, in x.ints.as_slice(), inout res.as_slice_mut());
+        if st != OP_OK {
+            return Result::Err(op_error(st, SHAPE_SCALE_PARAMETER));
+        }
+        return Result::Ok(i32_value(sink res));
+    }
+    Result::Err(Error::BadShape(SHAPE_SCALE_PARAMETER))
+}
+
+pub fn eval_binary(is_mul: bool, in a: Value, in b: Value) -> Result[Value, Error] {
+    if a.len() != b.len() {
+        return Result::Err(Error::BadShape(SHAPE_OPERAND_LENGTHS));
+    }
+    if a.dtype == DType::F32 && b.dtype == DType::F32 {
+        let mut res: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](a.words.len());
+        res.resize(a.words.len(), 0);
+        let st = fusion_tensor_binary_f32(
+            is_mul,
+            in a.words.as_slice(),
+            in b.words.as_slice(),
+            inout res.as_slice_mut()
+        );
+        if st != OP_OK {
+            return Result::Err(op_error(st, SHAPE_OPERAND_LENGTHS));
+        }
+        return Result::Ok(f32_value(sink res));
+    }
+    if a.dtype == DType::I32 && b.dtype == DType::I32 {
+        let mut res: ChunkSeq[i32] = ChunkSeq::with_capacity[i32](a.ints.len());
+        res.resize(a.ints.len(), 0);
+        let st = fusion_tensor_binary_i32(
+            is_mul,
+            in a.ints.as_slice(),
+            in b.ints.as_slice(),
+            inout res.as_slice_mut()
+        );
+        if st != OP_OK {
+            return Result::Err(op_error(st, SHAPE_OPERAND_LENGTHS));
+        }
+        return Result::Ok(i32_value(sink res));
+    }
+    Result::Err(Error::BadShape(SHAPE_OPERAND_TYPES))
+}
+
+// Error bound used by the tests for `rmsnorm-prologue`: for output row `r`,
+// `|fused - unfused| <= 4 (n + 4) u * inv * sum_c |W[r,c]| |w[c]| |x[c]|`
+// with `u = 2^-24` and `n` the row length.
+pub fn rmsnorm_tolerance(abs_sum: f32, inv: f32, n: u64) -> f32 {
+    from_bits_f32(fusion_tensor_rmsnorm_tolerance(to_bits_f32(abs_sum), to_bits_f32(inv), n))
+}

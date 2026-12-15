@@ -1,0 +1,815 @@
+// Rewrite witnesses (`crates/vesper-fusion/src/witness.rs`, COMP-03).
+//
+// Equality saturation decides that the extracted term is equal to the input
+// graph, but the extraction alone does not say why. Before a fused term is
+// used, the engine explains `root = extracted` as a `Witness` with one step
+// per applied rewrite, and `check` replays it with the independent checker
+// of `@vesper/fusion` (`fusion_check_witness`), which does not use the
+// saturation engine:
+//
+// - the source term is rebuilt from the graph's own `let` bindings
+//   (`source_term`), not taken from the saturation engine;
+// - every step names a rule of the `RuleSet`, and every rule has a
+//   refinement lemma in `lean/FusionRules.lean` (`lemma_table`);
+// - every step's substitution binds exactly the rule's variables, the rule's
+//   left side (right side for a backward step) instantiated with it is the
+//   subterm at the step's position, and the subterm is replaced by the other
+//   side instantiated with the same substitution;
+// - the replay ends at the extracted term the fused evaluator runs.
+
+use @vesper/fusion::{fusion_check_witness, fusion_parse_rewrites, fusion_source_term};
+use self::engine::{Reader, reader_new};
+use self::error::{
+    Error, LIMIT_WITNESS_DEPTH, LIMIT_WITNESS_STEPS, LIMIT_WITNESS_TERMS, WITNESS_ARENA_ORDER,
+    WITNESS_BAD_BINDING, WITNESS_BELOW_LITERAL, WITNESS_BINDING_ATOM, WITNESS_BINDING_NO_CTOR,
+    WITNESS_CHECKER_STATUS, WITNESS_DUPLICATE_RULE, WITNESS_ENGINE_DIRECTION, WITNESS_ENGINE_PATH,
+    WITNESS_ENGINE_RULE_INDEX, WITNESS_ESCAPE, WITNESS_GOAL_MISMATCH, WITNESS_NOT_CTOR_REWRITE,
+    WITNESS_NOT_LET, WITNESS_NODE_TAG, WITNESS_NO_CONSTRUCTOR, WITNESS_NO_LEMMA, WITNESS_NO_NAME,
+    WITNESS_NO_ROOT, WITNESS_NUMERIC_HEAD, WITNESS_PARSER_STATUS, WITNESS_PATTERN_TAG,
+    WITNESS_POSITION_RANGE, WITNESS_REWRITE_ARITY, WITNESS_ROOT_RANGE, WITNESS_RULE_COUNT,
+    WITNESS_SUBST_MISMATCH, WITNESS_SUBTERM_MISMATCH, WITNESS_SUMMARY_TRUNCATED, WITNESS_TERM_RANGE,
+    WITNESS_TOO_DEEP, WITNESS_TOP_LEVEL_ATOM, WITNESS_TRUNCATED, WITNESS_UNBALANCED,
+    WITNESS_UNBOUND_BINDING, WITNESS_UNBOUND_VAR, WITNESS_UNKNOWN_RULE, WITNESS_UNTERMINATED,
+    WITNESS_VAR_TWICE
+};
+use self::terms::{Kind, Syms, Terms, at64, syms_new, terms_new};
+
+// Maximum steps in one witness, nodes in one witness term arena, and depth
+// of a step position.
+pub const MAX_STEPS: u64 = 262144;
+pub const MAX_TERMS: u64 = 262144;
+pub const MAX_DEPTH: u64 = 4096;
+
+// An absent index.
+const NONE: u64 = 18446744073709551615;
+
+// Wire protocol constants shared with `fusion/src/witness.ves`.
+enum ParseMode: _ {
+    Program = 0,
+    RuleSet = 1
+}
+
+enum ParseStatus: _ {
+    Ok = 0,
+    TooDeep = 1,
+    Unbalanced = 2,
+    Escape = 3,
+    Unterminated = 4,
+    TopLevelAtom = 5,
+    RewriteArity = 6,
+    NoConstructor = 7,
+    NumericHead = 8,
+    NotCtorRewrite = 9
+}
+
+enum SourceStatus: _ {
+    Ok = 0,
+    TooDeep = 1,
+    Unbalanced = 2,
+    Escape = 3,
+    Unterminated = 4,
+    BindingAtom = 5,
+    NotLet = 6,
+    BadBinding = 7,
+    Unbound = 8,
+    NoCtor = 9,
+    NoRoot = 10,
+    LimitTerms = 11
+}
+
+enum CheckStatus: _ {
+    Ok = 0,
+    LimitSteps = 1,
+    LimitTerms = 2,
+    LimitDepth = 3,
+    RootOob = 4,
+    ArenaOrder = 5,
+    UnknownRule = 6,
+    TermOob = 7,
+    VarTwice = 8,
+    SubstMismatch = 9,
+    UnboundVar = 10,
+    BelowLiteral = 11,
+    PosOob = 12,
+    SubtermMismatch = 13,
+    GoalMismatch = 14
+}
+
+// A pattern node's tag in the encodings.
+enum PatTag: _ {
+    Var = 0,
+    Int = 1,
+    Str = 2,
+    App = 3
+}
+
+// A term node's tag in the encodings.
+enum NodeTag: _ {
+    Int = 0,
+    Str = 1,
+    App = 2
+}
+
+// A step's direction word; the engine's explanations use it too.
+pub enum Dir: _ {
+    Forward = 0,
+    Backward = 1
+}
+
+const PARSE_HEADER_WORDS: u64 = 3;
+const PARSE_WORD_DETAIL: u64 = 1;
+const PARSE_WORD_COUNT: u64 = 2;
+const SOURCE_HEADER_WORDS: u64 = 5;
+const SOURCE_WORD_SPAN_START: u64 = 1;
+const SOURCE_WORD_SPAN_LEN: u64 = 2;
+const SOURCE_WORD_ROOT_ID: u64 = 3;
+const SOURCE_WORD_NODE_COUNT: u64 = 4;
+const CHECK_SUMMARY_HEADER_WORDS: u64 = 3;
+const CHECK_WORD_DETAIL: u64 = 1;
+const CHECK_WORD_FORWARD: u64 = 1;
+const CHECK_WORD_BACKWARD: u64 = 2;
+
+// Rule name and the Lean theorem in `lean/FusionRules.lean` that refines
+// it, as `name lemma` pairs separated by spaces.
+pub fn lemma_table() -> Str {
+    "ew-act ew_act_refines ew-add ew_add_refines ew-mul ew_mul_refines ew-scale ew_scale_refines ew-inline ew_inline_refines matvec-epilogue matvec_epilogue_refines dequant-into-matmul dequant_into_matmul_refines rmsnorm-prologue rmsnorm_prologue_refines gain-stereo gain_stereo_refines pan-stereo pan_stereo_refines stereo-compose stereo_compose_refines biquad-cascade biquad_cascade_refines cascade-merge cascade_merge_refines cascade-append-nil cascade_append_nil_refines cascade-append-cons cascade_append_cons_refines gain-into-biquad gain_into_biquad_refines gain-before-biquad gain_before_biquad_refines mix-sends mix_sends_refines"
+}
+
+// The names of the tensor and DSP rewrites, in rule-set order.
+pub fn tensor_rewrite_names() -> Str {
+    "ew-act ew-add ew-mul ew-scale ew-inline matvec-epilogue dequant-into-matmul rmsnorm-prologue"
+}
+
+pub fn dsp_rewrite_names() -> Str {
+    "gain-stereo pan-stereo stereo-compose biquad-cascade cascade-merge cascade-append-nil cascade-append-cons gain-into-biquad gain-before-biquad mix-sends"
+}
+
+// Patterns, back to back in `words`: pattern `j` is
+// `words[at[j]..at[j] + len[j]]`, post-order, as `[count, node...]` with
+// a node `[tag, ...]`: a variable or string `[tag, symbol]`, an integer
+// `[tag, value]`, an application `[tag, head, kids, kid ids...]`.
+pub struct Pats {
+    pub words: ChunkSeq[u64],
+    pub at: ChunkSeq[u64],
+    pub len: ChunkSeq[u64]
+}
+
+pub fn pats_new() -> Pats {
+    Pats { words: ChunkSeq::new[u64](), at: ChunkSeq::new[u64](), len: ChunkSeq::new[u64]() }
+}
+
+impl Pats {
+    pub fn count(in self) -> u64 {
+        self.at.len()
+    }
+
+    // Do pattern `i` of `self` and pattern `j` of `other` have the same words?
+    pub fn same(in self, i: u64, in other: Pats, j: u64) -> bool {
+        let n = at64(in self.len, i);
+        if n != at64(in other.len, j) {
+            return false;
+        }
+        let a = at64(in self.at, i);
+        let b = at64(in other.at, j);
+        for k in 0..n {
+            if at64(in self.words, wrapping_add(a, k)) != at64(in other.words, wrapping_add(b, k)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Appends the encoding of pattern `i` to `dst`.
+    pub fn append(in self, i: u64, inout dst: ChunkSeq[u64]) {
+        let a = at64(in self.at, i);
+        for k in 0..at64(in self.len, i) {
+            dst.push(at64(in self.words, wrapping_add(a, k)));
+        }
+    }
+}
+
+// The rewrites of a rule set, parsed from its egglog text, with the symbols
+// every term and witness checked against it share.
+pub struct RuleSet {
+    pub syms: Syms,
+    // Pattern `2r` is rule `r`'s left side, `2r + 1` its right side.
+    pub pats: Pats,
+    pub names: ChunkSeq[u64],
+    pub lemmas: ChunkSeq[u64]
+}
+
+impl RuleSet {
+    pub fn rule_count(in self) -> u64 {
+        self.names.len()
+    }
+
+    // The rule whose sides equal rewrite `k` of `rewrites` (the pairs of a
+    // program), or `NONE`.
+    pub fn find(in self, in rewrites: Pats, k: u64) -> u64 {
+        for r in 0..self.names.len() {
+            if self.pats.same(wrapping_mul(r, 2), in rewrites, wrapping_mul(k, 2))
+                && self.pats.same(
+                    wrapping_add(wrapping_mul(r, 2), 1),
+                    in rewrites,
+                    wrapping_add(wrapping_mul(k, 2), 1)
+                )
+            {
+                return r;
+            }
+        }
+        NONE
+    }
+}
+
+fn witness_err(code: u64) -> Error {
+    Error::BadWitness(code, 0)
+}
+
+// The parse status of the s-expression layer as an error.
+fn parse_error(status: u64) -> Error {
+    if status == ParseStatus::TooDeep {
+        return witness_err(WITNESS_TOO_DEEP);
+    }
+    if status == ParseStatus::Unbalanced {
+        return witness_err(WITNESS_UNBALANCED);
+    }
+    if status == ParseStatus::Escape {
+        return witness_err(WITNESS_ESCAPE);
+    }
+    if status == ParseStatus::Unterminated {
+        return witness_err(WITNESS_UNTERMINATED);
+    }
+    if status == ParseStatus::TopLevelAtom {
+        return witness_err(WITNESS_TOP_LEVEL_ATOM);
+    }
+    if status == ParseStatus::RewriteArity {
+        return witness_err(WITNESS_REWRITE_ARITY);
+    }
+    if status == ParseStatus::NoConstructor {
+        return witness_err(WITNESS_NO_CONSTRUCTOR);
+    }
+    if status == ParseStatus::NumericHead {
+        return witness_err(WITNESS_NUMERIC_HEAD);
+    }
+    witness_err(WITNESS_PARSER_STATUS)
+}
+
+// One pattern of the parser's pre-order words, appended to `nodes` in
+// post-order. The answer is the node id, or `NONE` for a bad tag.
+fn pat_post(
+    inout r: Reader,
+    inout syms: Syms,
+    inout nodes: ChunkSeq[u64],
+    inout count: u64
+) -> u64 {
+    let tag = r.word();
+    if tag == PatTag::Var {
+        let sym = r.symbol(inout syms);
+        nodes.push(PatTag::Var);
+        nodes.push(sym);
+    } else if tag == PatTag::Int {
+        let v = r.word();
+        nodes.push(PatTag::Int);
+        nodes.push(v);
+    } else if tag == PatTag::Str {
+        let sym = r.symbol(inout syms);
+        nodes.push(PatTag::Str);
+        nodes.push(sym);
+    } else if tag == PatTag::App {
+        let head = r.symbol(inout syms);
+        let n = r.word();
+        let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..n {
+            let id = pat_post(inout r, inout syms, inout nodes, inout count);
+            if id == NONE {
+                return NONE;
+            }
+            ids.push(id);
+        }
+        nodes.push(PatTag::App);
+        nodes.push(head);
+        nodes.push(n);
+        for i in 0..ids.len() {
+            nodes.push(at64(in ids, i));
+        }
+    } else {
+        return NONE;
+    }
+    let id = count;
+    count = wrapping_add(count, 1);
+    id
+}
+
+// The `(lhs, rhs)` pattern pairs of the rewrites of `text` (`mode` 0: a
+// program, 1: a rule set), in order.
+fn parse_pairs(in text: Str, mode: u64, inout syms: Syms) -> Result[(Pats, u64), Error] {
+    let words = fusion_parse_rewrites(in text, mode);
+    let status = match words.try_get(0) {
+        Option::Some(s) => s,
+        Option::None => 18446744073709551615
+    };
+    let detail = at64(in words, PARSE_WORD_DETAIL);
+    if status != ParseStatus::Ok {
+        if status == ParseStatus::NotCtorRewrite {
+            return Result::Err(Error::BadWitness(WITNESS_NOT_CTOR_REWRITE, detail));
+        }
+        return Result::Err(parse_error(status));
+    }
+    let count = at64(in words, PARSE_WORD_COUNT);
+    let mut program: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for b in text.as_bytes() {
+        program.push(b);
+    }
+    let mut r = reader_new(sink words, PARSE_HEADER_WORDS, sink program);
+    let mut pats = pats_new();
+    for _ in 0..wrapping_mul(count, 2) {
+        let mut nodes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut n: u64 = 0;
+        let id = pat_post(inout r, inout syms, inout nodes, inout n);
+        if id == NONE {
+            return Result::Err(witness_err(WITNESS_PATTERN_TAG));
+        }
+        if r.truncated {
+            return Result::Err(witness_err(WITNESS_TRUNCATED));
+        }
+        pats.at.push(pats.words.len());
+        pats.len.push(wrapping_add(nodes.len(), 1));
+        pats.words.push(n);
+        for i in 0..nodes.len() {
+            pats.words.push(at64(in nodes, i));
+        }
+    }
+    Result::Ok((pats, count))
+}
+
+// The `(lhs, rhs)` patterns of every rewrite of a program text, in order
+// (how the engine numbers the rules of its steps).
+pub fn program_rewrites(in text: Str, inout syms: Syms) -> Result[Pats, Error] {
+    match parse_pairs(in text, ParseMode::Program, inout syms) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok((pats, _)) => Result::Ok(pats)
+    }
+}
+
+// The next space-separated word of `s` from `at`: its start and length.
+fn next_word(in s: Str, at: u64) -> (u64, u64) {
+    let b = s.as_bytes();
+    let mut start = at;
+    loop {
+        if start >= b.len() {
+            break;
+        }
+        if b.try_get(start) != Option::Some(32) {
+            break;
+        }
+        start = wrapping_add(start, 1);
+    }
+    let mut end = start;
+    loop {
+        if end >= b.len() {
+            break;
+        }
+        if b.try_get(end) == Option::Some(32) {
+            break;
+        }
+        end = wrapping_add(end, 1);
+    }
+    (start, wrapping_sub(end, start))
+}
+
+// The lemma of the rule called `name` in `lemma_table`, as a symbol, or
+// `NONE`.
+fn lemma_of(inout syms: Syms, in name: Slice[u8], start: u64, len: u64) -> u64 {
+    let table = lemma_table();
+    let mut at: u64 = 0;
+    loop {
+        let (ns, nl) = next_word(in table, at);
+        if nl == 0 {
+            return NONE;
+        }
+        let (ls, ll) = next_word(in table, wrapping_add(ns, nl));
+        if nl == len {
+            let mut same = true;
+            for i in 0..len {
+                if table.as_bytes().try_get(wrapping_add(ns, i))
+                    != name.try_get(wrapping_add(start, i))
+                {
+                    same = false;
+                }
+            }
+            if same {
+                return syms.intern(in table.as_bytes(), ls, ll);
+            }
+        }
+        at = wrapping_add(ls, ll);
+    }
+    NONE
+}
+
+// Parses every `(rewrite lhs rhs)` command of `text`, naming them with
+// `names` (space-separated) in order. Fails unless there is exactly one
+// name per rewrite, every name has a lemma, no rewrite carries options and
+// no name repeats.
+pub fn rule_set_parse(in text: Str, in names: Str) -> Result[RuleSet, Error] {
+    let mut syms = syms_new();
+    let (pats, count) = match parse_pairs(in text, ParseMode::RuleSet, inout syms) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(p) => p
+    };
+    let mut set = RuleSet {
+        syms: syms,
+        pats: pats,
+        names: ChunkSeq::new[u64](),
+        lemmas: ChunkSeq::new[u64]()
+    };
+    let mut at: u64 = 0;
+    for index in 0..count {
+        let (ns, nl) = next_word(in names, at);
+        if nl == 0 {
+            return Result::Err(Error::BadWitness(WITNESS_NO_NAME, index));
+        }
+        at = wrapping_add(ns, nl);
+        let lemma = lemma_of(inout set.syms, in names.as_bytes(), ns, nl);
+        if lemma == NONE {
+            return Result::Err(Error::BadWitness(WITNESS_NO_LEMMA, index));
+        }
+        let name = set.syms.intern(in names.as_bytes(), ns, nl);
+        for j in 0..set.names.len() {
+            if at64(in set.names, j) == name {
+                return Result::Err(Error::BadWitness(WITNESS_DUPLICATE_RULE, index));
+            }
+        }
+        set.names.push(name);
+        set.lemmas.push(lemma);
+    }
+    let (extra, extra_len) = next_word(in names, at);
+    if extra_len != 0 {
+        return Result::Err(Error::BadWitness(WITNESS_RULE_COUNT, count));
+    }
+    Result::Ok(set)
+}
+
+// ------------------------------------------------------------ source term
+
+// The term named `root` from egglog `(let name expr)` bindings, as a
+// hash-consed arena (children precede parents) and its root. This is the
+// checker's view of the input graph; it does not run the saturation engine.
+pub fn source_term(
+    in bindings: Str,
+    in root: Str,
+    inout syms: Syms
+) -> Result[(Terms, u64), Error] {
+    let words = fusion_source_term(in bindings, in root);
+    let status = match words.try_get(0) {
+        Option::Some(s) => s,
+        Option::None => 18446744073709551615
+    };
+    if status != SourceStatus::Ok {
+        let span = at64(in words, SOURCE_WORD_SPAN_START);
+        if status == SourceStatus::TooDeep {
+            return Result::Err(witness_err(WITNESS_TOO_DEEP));
+        }
+        if status == SourceStatus::Unbalanced {
+            return Result::Err(witness_err(WITNESS_UNBALANCED));
+        }
+        if status == SourceStatus::Escape {
+            return Result::Err(witness_err(WITNESS_ESCAPE));
+        }
+        if status == SourceStatus::Unterminated {
+            return Result::Err(witness_err(WITNESS_UNTERMINATED));
+        }
+        if status == SourceStatus::BindingAtom {
+            return Result::Err(witness_err(WITNESS_BINDING_ATOM));
+        }
+        if status == SourceStatus::NotLet {
+            return Result::Err(witness_err(WITNESS_NOT_LET));
+        }
+        if status == SourceStatus::BadBinding {
+            return Result::Err(Error::BadWitness(WITNESS_BAD_BINDING, span));
+        }
+        if status == SourceStatus::Unbound {
+            return Result::Err(Error::BadWitness(WITNESS_UNBOUND_BINDING, span));
+        }
+        if status == SourceStatus::NoCtor {
+            return Result::Err(witness_err(WITNESS_BINDING_NO_CTOR));
+        }
+        if status == SourceStatus::NoRoot {
+            return Result::Err(witness_err(WITNESS_NO_ROOT));
+        }
+        if status == SourceStatus::LimitTerms {
+            return Result::Err(Error::OverLimit(LIMIT_WITNESS_TERMS));
+        }
+        return Result::Err(witness_err(WITNESS_PARSER_STATUS));
+    }
+    if words.len() < SOURCE_HEADER_WORDS {
+        return Result::Err(witness_err(WITNESS_TRUNCATED));
+    }
+    let root_id = at64(in words, SOURCE_WORD_ROOT_ID);
+    let node_count = at64(in words, SOURCE_WORD_NODE_COUNT);
+    let mut program: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for b in bindings.as_bytes() {
+        program.push(b);
+    }
+    let mut r = reader_new(sink words, SOURCE_HEADER_WORDS, sink program);
+    let mut t = terms_new();
+    for _ in 0..node_count {
+        let tag = r.word();
+        if tag == NodeTag::Int {
+            let v = r.word();
+            t.push_leaf(Kind::Int, v);
+        } else if tag == NodeTag::Str {
+            let sym = r.symbol(inout syms);
+            t.push_leaf(Kind::Str, sym);
+        } else if tag == NodeTag::App {
+            let head = r.symbol(inout syms);
+            t.push_app(head);
+            let k = r.word();
+            for _ in 0..k {
+                let kid = r.word();
+                t.push_kid(kid);
+            }
+        } else {
+            return Result::Err(witness_err(WITNESS_NODE_TAG));
+        }
+        if r.truncated {
+            return Result::Err(witness_err(WITNESS_TRUNCATED));
+        }
+    }
+    Result::Ok((t, root_id))
+}
+
+// ----------------------------------------------------------------- witness
+
+// A rewrite chain from the source term to the extracted term, one step per
+// applied rewrite. Step `i` of the lists: `rule` is an index of the
+// `RuleSet`, `dir` a `Dir`, the path is `paths[path_at[i]..][..path_n[i]]`
+// (child indices from the root of the current term to the rewritten
+// subterm), and the substitution binds variables (`sub_var`, symbols,
+// sorted by text) to `terms` (`sub_term`).
+pub struct Witness {
+    pub terms: Terms,
+    pub rule: ChunkSeq[u64],
+    pub dir: ChunkSeq[u64],
+    pub path_at: ChunkSeq[u64],
+    pub path_n: ChunkSeq[u64],
+    pub paths: ChunkSeq[u64],
+    pub sub_at: ChunkSeq[u64],
+    pub sub_n: ChunkSeq[u64],
+    pub sub_var: ChunkSeq[u64],
+    pub sub_term: ChunkSeq[u64]
+}
+
+pub fn witness_new(sink terms: Terms) -> Witness {
+    Witness {
+        terms: terms,
+        rule: ChunkSeq::new[u64](),
+        dir: ChunkSeq::new[u64](),
+        path_at: ChunkSeq::new[u64](),
+        path_n: ChunkSeq::new[u64](),
+        paths: ChunkSeq::new[u64](),
+        sub_at: ChunkSeq::new[u64](),
+        sub_n: ChunkSeq::new[u64](),
+        sub_var: ChunkSeq::new[u64](),
+        sub_term: ChunkSeq::new[u64]()
+    }
+}
+
+impl Witness {
+    pub fn steps(in self) -> u64 {
+        self.rule.len()
+    }
+}
+
+// What a checked witness establishes: steps, how many ran each way, and for
+// each rule a step used, its index in the `RuleSet` and its step count
+// (rules no step used are left dst).
+pub struct Summary {
+    pub steps: u64,
+    pub forward: u64,
+    pub backward: u64,
+    pub rule: ChunkSeq[u64],
+    pub count: ChunkSeq[u64]
+}
+
+// Reads the engine's witness: the terms, the source slot (unused: the
+// checker rebuilds the source from the bindings) and the steps, each rule
+// mapped from the program's rewrite order to the `RuleSet`.
+pub fn read_witness(
+    inout r: Reader,
+    inout set: RuleSet,
+    in rewrites: Pats
+) -> Result[Witness, Error] {
+    let terms = match r.arena(inout set.syms, MAX_TERMS, LIMIT_WITNESS_TERMS) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(t) => t
+    };
+    r.word();
+    let count = r.word();
+    if count > MAX_STEPS {
+        return Result::Err(Error::OverLimit(LIMIT_WITNESS_STEPS));
+    }
+    let mut w = witness_new(sink terms);
+    for _ in 0..count {
+        let k = r.word();
+        if k >= rewrites.count() / 2 {
+            return Result::Err(witness_err(WITNESS_ENGINE_RULE_INDEX));
+        }
+        let rule = set.find(in rewrites, k);
+        if rule == NONE {
+            return Result::Err(Error::BadWitness(WITNESS_UNKNOWN_RULE, k));
+        }
+        let dir = r.word();
+        if dir != Dir::Forward && dir != Dir::Backward {
+            return Result::Err(witness_err(WITNESS_ENGINE_DIRECTION));
+        }
+        let depth = r.word();
+        if depth > MAX_DEPTH {
+            return Result::Err(Error::OverLimit(LIMIT_WITNESS_DEPTH));
+        }
+        w.rule.push(rule);
+        w.dir.push(dir);
+        w.path_at.push(w.paths.len());
+        w.path_n.push(depth);
+        for _ in 0..depth {
+            let p = r.word();
+            if p > 4294967295 {
+                return Result::Err(witness_err(WITNESS_ENGINE_PATH));
+            }
+            w.paths.push(p);
+        }
+        let nv = r.word();
+        let first = w.sub_var.len();
+        w.sub_at.push(first);
+        w.sub_n.push(nv);
+        for _ in 0..nv {
+            let var = r.symbol(inout set.syms);
+            let term = r.word();
+            w.sub_var.push(var);
+            w.sub_term.push(term);
+        }
+        // Sorted by variable name.
+        let mut i = wrapping_add(first, 1);
+        loop {
+            if i >= w.sub_var.len() {
+                break;
+            }
+            let mut j = i;
+            loop {
+                if j <= first {
+                    break;
+                }
+                let prev = wrapping_sub(j, 1);
+                if set.syms.compare(at64(in w.sub_var, j), at64(in w.sub_var, prev)) != 0 {
+                    break;
+                }
+                let a = at64(in w.sub_var, j);
+                let b = at64(in w.sub_term, j);
+                w.sub_var.try_set(j, at64(in w.sub_var, prev));
+                w.sub_term.try_set(j, at64(in w.sub_term, prev));
+                w.sub_var.try_set(prev, a);
+                w.sub_term.try_set(prev, b);
+                j = prev;
+            }
+            i = wrapping_add(i, 1);
+        }
+        if r.truncated {
+            return Result::Err(witness_err(WITNESS_TRUNCATED));
+        }
+    }
+    Result::Ok(w)
+}
+
+// ----------------------------------------------------------------- checker
+
+fn encode_nodes(in t: Terms, inout dst: ChunkSeq[u64]) {
+    dst.push(t.len());
+    for i in 0..t.len() {
+        let kind = at64(in t.kind, i);
+        if kind == Kind::Int {
+            dst.push(NodeTag::Int);
+            dst.push(at64(in t.a, i));
+        } else if kind == Kind::Str {
+            dst.push(NodeTag::Str);
+            dst.push(at64(in t.a, i));
+        } else {
+            dst.push(NodeTag::App);
+            dst.push(at64(in t.a, i));
+            let n = at64(in t.kid_n, i);
+            dst.push(n);
+            for k in 0..n {
+                dst.push(t.kid(i, k));
+            }
+        }
+    }
+}
+
+// Replays `w` from `source` and checks that it ends at `target`; both are
+// `(arena, root)` pairs whose children precede parents.
+pub fn check(
+    in set: RuleSet,
+    in source: Terms,
+    source_root: u64,
+    in target: Terms,
+    target_root: u64,
+    in w: Witness
+) -> Result[Summary, Error] {
+    if w.steps() > MAX_STEPS {
+        return Result::Err(Error::OverLimit(LIMIT_WITNESS_STEPS));
+    }
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    words.push(set.rule_count());
+    for i in 0..wrapping_mul(set.rule_count(), 2) {
+        set.pats.append(i, inout words);
+    }
+    encode_nodes(in source, inout words);
+    words.push(source_root);
+    encode_nodes(in target, inout words);
+    words.push(target_root);
+    encode_nodes(in w.terms, inout words);
+    words.push(w.steps());
+    for i in 0..w.steps() {
+        words.push(at64(in w.rule, i));
+        words.push(at64(in w.dir, i));
+        let n = at64(in w.path_n, i);
+        words.push(n);
+        for k in 0..n {
+            words.push(at64(in w.paths, wrapping_add(at64(in w.path_at, i), k)));
+        }
+        let nv = at64(in w.sub_n, i);
+        words.push(nv);
+        for k in 0..nv {
+            let at = wrapping_add(at64(in w.sub_at, i), k);
+            words.push(at64(in w.sub_var, at));
+            words.push(at64(in w.sub_term, at));
+        }
+    }
+    let dst = fusion_check_witness(in words.as_slice());
+    let status = match dst.try_get(0) {
+        Option::Some(s) => s,
+        Option::None => 18446744073709551615
+    };
+    let detail = at64(in dst, CHECK_WORD_DETAIL);
+    if status == CheckStatus::Ok {
+        if dst.len() < wrapping_add(CHECK_SUMMARY_HEADER_WORDS, set.rule_count()) {
+            return Result::Err(witness_err(WITNESS_SUMMARY_TRUNCATED));
+        }
+        let mut s = Summary {
+            steps: w.steps(),
+            forward: at64(in dst, CHECK_WORD_FORWARD),
+            backward: at64(in dst, CHECK_WORD_BACKWARD),
+            rule: ChunkSeq::new[u64](),
+            count: ChunkSeq::new[u64]()
+        };
+        for r in 0..set.rule_count() {
+            let n = at64(in dst, wrapping_add(CHECK_SUMMARY_HEADER_WORDS, r));
+            if n > 0 {
+                s.rule.push(r);
+                s.count.push(n);
+            }
+        }
+        return Result::Ok(s);
+    }
+    if status == CheckStatus::LimitSteps {
+        return Result::Err(Error::OverLimit(LIMIT_WITNESS_STEPS));
+    }
+    if status == CheckStatus::LimitTerms {
+        return Result::Err(Error::OverLimit(LIMIT_WITNESS_TERMS));
+    }
+    if status == CheckStatus::LimitDepth {
+        return Result::Err(Error::OverLimit(LIMIT_WITNESS_DEPTH));
+    }
+    if status == CheckStatus::RootOob {
+        return Result::Err(witness_err(WITNESS_ROOT_RANGE));
+    }
+    if status == CheckStatus::ArenaOrder {
+        return Result::Err(witness_err(WITNESS_ARENA_ORDER));
+    }
+    if status == CheckStatus::UnknownRule {
+        return Result::Err(Error::BadWitness(WITNESS_UNKNOWN_RULE, detail));
+    }
+    if status == CheckStatus::TermOob {
+        return Result::Err(Error::BadWitness(WITNESS_TERM_RANGE, detail));
+    }
+    if status == CheckStatus::VarTwice {
+        return Result::Err(Error::BadWitness(WITNESS_VAR_TWICE, detail));
+    }
+    if status == CheckStatus::SubstMismatch {
+        return Result::Err(Error::BadWitness(WITNESS_SUBST_MISMATCH, detail));
+    }
+    if status == CheckStatus::UnboundVar {
+        return Result::Err(witness_err(WITNESS_UNBOUND_VAR));
+    }
+    if status == CheckStatus::BelowLiteral {
+        return Result::Err(witness_err(WITNESS_BELOW_LITERAL));
+    }
+    if status == CheckStatus::PosOob {
+        return Result::Err(witness_err(WITNESS_POSITION_RANGE));
+    }
+    if status == CheckStatus::SubtermMismatch {
+        return Result::Err(Error::BadWitness(WITNESS_SUBTERM_MISMATCH, detail));
+    }
+    if status == CheckStatus::GoalMismatch {
+        return Result::Err(witness_err(WITNESS_GOAL_MISMATCH));
+    }
+    Result::Err(witness_err(WITNESS_CHECKER_STATUS))
+}

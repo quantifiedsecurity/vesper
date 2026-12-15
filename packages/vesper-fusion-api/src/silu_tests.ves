@@ -1,0 +1,114 @@
+// `expf` and `silu` against libm: `data/expf_cases.golden` holds, for 1,000
+// f32 inputs (grids, the overflow, underflow and subnormal-result ranges,
+// infinities, signed zeros and random bit patterns), the bits of glibc's
+// `expf(x)` and of `x * (1 / (1 + expf(-x)))` computed in f32 steps, the
+// operation order of `vesper_tensor::ops::silu` (which calls `f32::exp`,
+// that is libm's `expf`). Lines are `x expf silu`, each 8 hex digits; a NaN
+// answer is `7fc00000` and matches any NaN.
+test {
+    use self::silu::{expf, silu};
+
+    const NEWLINE: u8 = 10;
+    const SPACE: u8 = 32;
+    const ASCII_ZERO: u8 = 48;
+    const ASCII_LOWER_A: u8 = 97;
+    const HEX: u32 = 16;
+    const HEX_LETTER_BASE: u32 = 10;
+    const FIELD_DIGITS: u64 = 8;
+    // The sign and exponent of a quiet NaN, and the exponent field's top.
+    const QUIET_NAN: u32 = 2143289344;
+    const EXPONENT_MASK: u32 = 2139095040;
+    const FRACTION_MASK: u32 = 8388607;
+
+    fn data() -> Str {
+        include_str("data/expf_cases.golden")
+    }
+
+    fn byte(in b: Slice[u8], i: u64) -> u8 {
+        match b.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => 0
+        }
+    }
+
+    fn hex_word(in b: Slice[u8], at: u64) -> u32 {
+        let mut v: u32 = 0;
+        for i in 0..FIELD_DIGITS {
+            let c = byte(in b, wrapping_add(at, i));
+            let digit = if c >= ASCII_LOWER_A {
+                wrapping_add(widen_u32(wrapping_sub(c, ASCII_LOWER_A)), HEX_LETTER_BASE)
+            } else {
+                widen_u32(wrapping_sub(c, ASCII_ZERO))
+            };
+            v = wrapping_add(wrapping_mul(v, HEX), digit);
+        }
+        v
+    }
+
+    fn is_nan_bits(bits: u32) -> bool {
+        (bits & EXPONENT_MASK) == EXPONENT_MASK && (bits & FRACTION_MASK) != 0
+    }
+
+    // Does `got` equal the recorded bits `want` (any NaN for the NaN mark)?
+    fn same(got: f32, want: u32) -> bool {
+        let bits = to_bits_f32(got);
+        if want == QUIET_NAN {
+            is_nan_bits(bits)
+        } else {
+            bits == want
+        }
+    }
+
+    fn replay(first: u64, end: u64, silu_too: bool) -> bool {
+        let d = data();
+        let b = d.as_bytes();
+        let n = b.len();
+        let mut line: u64 = 0;
+        let mut case: u64 = 0;
+        loop {
+            if line >= n || case >= end {
+                break;
+            }
+            if case >= first {
+                let x = from_bits_f32(hex_word(in b, line));
+                let want_exp = hex_word(in b, wrapping_add(line, wrapping_add(FIELD_DIGITS, 1)));
+                let want_silu = hex_word(
+                    in b,
+                    wrapping_add(line, wrapping_mul(wrapping_add(FIELD_DIGITS, 1), 2))
+                );
+                if silu_too {
+                    if !same(silu(x), want_silu) {
+                        return false;
+                    }
+                } else if !same(expf(x), want_exp) {
+                    return false;
+                }
+            }
+            case = wrapping_add(case, 1);
+            line = wrapping_add(
+                line,
+                wrapping_add(
+                    wrapping_mul(wrapping_add(FIELD_DIGITS, 1), 2),
+                    wrapping_add(FIELD_DIGITS, 1)
+                )
+            );
+        }
+        case == end
+    }
+
+    fn test_expf_matches_libm_bit_for_bit_1() -> bool {
+        replay(0, 500, false)
+    }
+
+    fn test_expf_matches_libm_bit_for_bit_2() -> bool {
+        replay(500, 1000, false)
+    }
+
+    fn test_silu_matches_the_recorded_f32_steps_1() -> bool {
+        replay(0, 500, true)
+    }
+
+    fn test_silu_matches_the_recorded_f32_steps_2() -> bool {
+        replay(500, 1000, true)
+    }
+}

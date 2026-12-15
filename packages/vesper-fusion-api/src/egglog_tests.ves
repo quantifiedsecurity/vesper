@@ -1,0 +1,271 @@
+// Port of `crates/vesper-fusion/tests/egglog_differential.rs` (the Vesper
+// saturation engine against egglog 3, the library it replaced). egglog is
+// not linked any more: `data/egglog_cases.golden` holds its answers, recorded
+// at tag `rust-compiler-final` by the Rust test's own case generators
+// (the crate's fixed graphs and 80 generated tensor and DSP graphs, seed
+// 0x9e3779b97f4a7c15), and every case is replayed here through `fuse`.
+//
+// A line is `kind TAB root TAB bindings TAB plain TAB saturated`: `kind` is
+// `T` (tensor rules) or `D` (DSP rules), `bindings` has `|` for each newline,
+// and the two answers are `cost exact text`. `exact` says the Rust port
+// extracted the very same arena as egglog (otherwise an equal-cost tie);
+// `text` is egglog's extraction as an s-expression, `-` past 3000 bytes.
+// Costs must always be equal; terms must be equal where recorded exact.
+// The Rust test's `speed_abba` benchmark is not kept (speed is recorded, not
+// enforced).
+test {
+    use self::dsp::dsp_rules;
+    use self::engine::{extracted_text, program_bytes, reader_new, run_words};
+    use self::error::Error;
+    use self::fused_tensor::tensor_rules;
+    use self::fusion::fuse;
+    use self::terms::syms_new;
+    use self::witness::{dsp_rewrite_names, tensor_rewrite_names};
+
+    const TAB: u8 = 9;
+    const NEWLINE: u8 = 10;
+    const SPACE: u8 = 32;
+    const DASH: u8 = 45;
+    const PIPE: u8 = 124;
+    const ASCII_ZERO: u8 = 48;
+    const ASCII_ONE: u8 = 49;
+    const KIND_TENSOR: u8 = 84;
+    // Two answers per case; a case whose saturated answer is an equal-cost
+    // tie (egglog with proofs breaks it differently from the port) has one
+    // term to compare.
+    const ANSWERS_PER_CASE: u64 = 2;
+    // `answer_matches` results.
+    const MISMATCH: u64 = 0;
+    const MATCHED: u64 = 1;
+    const SKIPPED: u64 = 2;
+    // Decimal digits' base.
+    const DECIMAL: u64 = 10;
+
+    fn data() -> Str {
+        include_str("data/egglog_cases.golden")
+    }
+
+    fn byte(in b: Slice[u8], i: u64) -> u8 {
+        match b.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => 0
+        }
+    }
+
+    // The first position in `from..end` holding `stop`, or `end`.
+    fn stop_at(in b: Slice[u8], from: u64, end: u64, stop: u8) -> u64 {
+        let mut i = from;
+        loop {
+            if i >= end || byte(in b, i) == stop {
+                return i;
+            }
+            i = wrapping_add(i, 1);
+        }
+        end
+    }
+
+    fn text_of(in b: Slice[u8], a: u64, e: u64) -> String {
+        match String::from_utf8(in b[a..e]) {
+            Option::Some(s) => s,
+            Option::None => String::new()
+        }
+    }
+
+    // `a..e` with each `|` turned into a newline, and a final newline.
+    fn bindings_of(in b: Slice[u8], a: u64, e: u64) -> String {
+        let mut res = String::new();
+        let mut from = a;
+        loop {
+            let to = stop_at(in b, from, e, PIPE);
+            let piece = text_of(in b, from, to);
+            res.push_str(in piece.as_str());
+            res.push_str(in "\n");
+            if to >= e {
+                break;
+            }
+            from = wrapping_add(to, 1);
+        }
+        res
+    }
+
+    // The value of the decimal digit `c`.
+    fn digit(c: u8) -> u64 {
+        let mut d: u64 = 0;
+        let mut k: u8 = ASCII_ZERO;
+        loop {
+            if k == c || d >= DECIMAL {
+                return d;
+            }
+            k = wrapping_add(k, 1);
+            d = wrapping_add(d, 1);
+        }
+        d
+    }
+
+    fn bytes_equal(in x: ChunkSeq[u8], in b: Slice[u8], a: u64, e: u64) -> bool {
+        if x.len() != wrapping_sub(e, a) {
+            return false;
+        }
+        for i in 0..x.len() {
+            if x.try_get(i) != Option::Some(byte(in b, wrapping_add(a, i))) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // The unsaturated extraction of `root`, as text.
+    fn plain_text(in rules: Str, in bindings: Str, in root: Str) -> ChunkSeq[u8] {
+        let mut program = String::new();
+        program.push_str(in rules);
+        program.push_str(in bindings);
+        let words = match run_words(in program.as_str(), in root, 0) {
+            Result::Ok(w) => w,
+            Result::Err(_) => return ChunkSeq::new[u8]()
+        };
+        let mut syms = syms_new();
+        let mut r = reader_new(sink words, 4, program_bytes(in program.as_str()));
+        match r.extracted(inout syms) {
+            Result::Ok(e) => extracted_text(in syms, in e),
+            Result::Err(_) => ChunkSeq::new[u8]()
+        }
+    }
+
+    // One recorded answer `cost exact text` in `a..e`: does the port agree
+    // on `cost` and, where egglog's term is recorded exact, on `text`?
+    // Returns MISMATCH, MATCHED (the term was compared) or SKIPPED (an
+    // accepted equal-cost tie, or a term too long to record).
+    fn answer_matches(in b: Slice[u8], a: u64, e: u64, cost: u64, in text: ChunkSeq[u8]) -> u64 {
+        let mut at = a;
+        let mut want: u64 = 0;
+        loop {
+            let c = byte(in b, at);
+            if c == SPACE {
+                break;
+            }
+            want = wrapping_add(wrapping_mul(want, DECIMAL), digit(c));
+            at = wrapping_add(at, 1);
+        }
+        if want != cost {
+            return MISMATCH;
+        }
+        let exact = byte(in b, wrapping_add(at, 1)) == ASCII_ONE;
+        let start = wrapping_add(at, 3);
+        let elided = wrapping_add(start, 1) == e && byte(in b, start) == DASH;
+        if !exact || elided {
+            return SKIPPED;
+        }
+        if bytes_equal(in text, in b, start, e) {
+            MATCHED
+        } else {
+            MISMATCH
+        }
+    }
+
+    // Replays cases `first..end` of the data file; `ties` of them are
+    // recorded as equal-cost ties.
+    fn replay(first: u64, end: u64, ties: u64) -> bool {
+        let d = data();
+        let b = d.as_bytes();
+        let n = b.len();
+        let mut line: u64 = 0;
+        let mut case: u64 = 0;
+        let mut compared: u64 = 0;
+        loop {
+            if line >= n || case >= end {
+                break;
+            }
+            let eol = stop_at(in b, line, n, NEWLINE);
+            if case >= first {
+                let t1 = stop_at(in b, line, eol, TAB);
+                let t2 = stop_at(in b, wrapping_add(t1, 1), eol, TAB);
+                let t3 = stop_at(in b, wrapping_add(t2, 1), eol, TAB);
+                let t4 = stop_at(in b, wrapping_add(t3, 1), eol, TAB);
+                let tensor = byte(in b, line) == KIND_TENSOR;
+                let root = text_of(in b, wrapping_add(t1, 1), t2);
+                let bindings = bindings_of(in b, wrapping_add(t2, 1), t3);
+                let rules = if tensor { tensor_rules() } else { dsp_rules() };
+                let names = if tensor {
+                    tensor_rewrite_names()
+                } else {
+                    dsp_rewrite_names()
+                };
+                let fusion = match fuse(
+                    in rules,
+                    in names,
+                    in bindings.as_str(),
+                    in root.as_str()
+                ) {
+                    Result::Ok(f) => f,
+                    Result::Err(_) => return false
+                };
+                let plain = plain_text(in rules, in bindings.as_str(), in root.as_str());
+                let first_answer = answer_matches(
+                    in b,
+                    wrapping_add(t3, 1),
+                    t4,
+                    fusion.before_cost,
+                    in plain
+                );
+                let second_answer = answer_matches(
+                    in b,
+                    wrapping_add(t4, 1),
+                    eol,
+                    fusion.term.cost,
+                    in fusion.term_text()
+                );
+                if first_answer == MISMATCH || second_answer == MISMATCH {
+                    return false;
+                }
+                if first_answer == MATCHED {
+                    compared = wrapping_add(compared, 1);
+                }
+                if second_answer == MATCHED {
+                    compared = wrapping_add(compared, 1);
+                }
+            }
+            case = wrapping_add(case, 1);
+            line = wrapping_add(eol, 1);
+        }
+        case == end
+            && compared
+                == wrapping_sub(wrapping_mul(wrapping_sub(end, first), ANSWERS_PER_CASE), ties)
+    }
+
+    // Cases 0..9 are the crate's fixed graphs, 9 the 200-step activation
+    // chain, 10 the DSP cascade, then 40 generated tensor/DSP pairs.
+    fn test_egglog_fixed_graphs() -> bool {
+        replay(0, 9, 0)
+    }
+
+    fn test_egglog_long_activation_chain() -> bool {
+        replay(9, 10, 0)
+    }
+
+    fn test_egglog_generated_graphs_1() -> bool {
+        replay(10, 26, 0)
+    }
+
+    fn test_egglog_generated_graphs_2() -> bool {
+        replay(26, 39, 0)
+    }
+
+    fn test_egglog_generated_graphs_3() -> bool {
+        replay(39, 52, 0)
+    }
+
+    // Case 54's saturated term is a tie.
+    fn test_egglog_generated_graphs_4() -> bool {
+        replay(52, 65, 1)
+    }
+
+    // Case 72's is.
+    fn test_egglog_generated_graphs_5() -> bool {
+        replay(65, 78, 1)
+    }
+
+    // Case 78's is.
+    fn test_egglog_generated_graphs_6() -> bool {
+        replay(78, 91, 1)
+    }
+}

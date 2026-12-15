@@ -1,0 +1,131 @@
+"""Audit lean/FusionRules.lean against the fusion rule sets and their lemma table.
+
+The Rust test `lean_model_source_audit` of vesper-fusion moved here with the
+crate (#7934). The audit runs on the Lean source as text, with no Lean
+installed: one refinement lemma per egglog rewrite in the lemma table of
+packages/vesper-fusion-api/src/witness.ves, every rewrite named in a rule set,
+every theorem's axioms printed, and no `sorry`, `admit`, `partial`, `unsafe`
+or new axioms. Compiling the model and checking its axiom report is
+`aspect ci model-audit`, which covers every file under lean/.
+"""
+
+_MODEL = "lean/FusionRules.lean"
+_LEMMAS = "packages/vesper-fusion-api/src/witness.ves"
+_RULE_SETS = [
+    "packages/vesper-fusion-api/rules/tensor.egg",
+    "packages/vesper-fusion-api/rules/dsp.egg",
+]
+_LEMMA_FUNCTION = "pub fn lemma_table() -> Str {"
+_NAMESPACE = "Vesper.FusionRules"
+_MODEL_ID = 'def modelId : String := "vesper.fusion.rules-model/1"'
+_DISCLAIMER = "not a proof about the Rust implementation"
+# Theorems beyond the per-rule lemmas.
+_EXTRA_THEOREMS = ["cascade_fused_eq_seq"]
+_FORBIDDEN = ["sorry", "admit", "native_decide", "bv_decide", "ofReduceBool", "partial ", "unsafe "]
+_REWRITE = "(rewrite "
+_PRINT_AXIOMS = "\n#print axioms "
+_BLOCK_OPEN = "/-"
+_BLOCK_CLOSE = "-/"
+_LINE_COMMENT = "--"
+
+# The (rule, lemma) pairs: the string the lemma table returns, split into
+# words, two to a rule.
+def _lemma_pairs(source: str) -> list:
+    at = source.find(_LEMMA_FUNCTION)
+    if at < 0:
+        fail("%s has no lemma_table" % _LEMMAS)
+    body = source[at + len(_LEMMA_FUNCTION):]
+    first = body.find('"')
+    last = body.find('"', first + 1)
+    words = body[first + 1:last].split(" ")
+    if not words or len(words) % 2 != 0:
+        fail("lemma_table is not rule and lemma pairs")
+    return [(words[i], words[i + 1]) for i in range(0, len(words), 2)]
+
+# The Lean source without `--` line comments and nested `/- -/` block comments.
+def _strip_comments(source: str) -> str:
+    kept = []
+    depth = 0
+    skip = False
+    count = len(source)
+    for i in range(count):
+        if skip:
+            skip = False
+            continue
+        pair = source[i:i + 2]
+        if pair == _BLOCK_OPEN:
+            depth += 1
+            skip = True
+        elif depth > 0 and pair == _BLOCK_CLOSE:
+            depth -= 1
+            skip = True
+        elif depth == 0 and pair == _LINE_COMMENT:
+            # Drop the rest of the line: mark it by skipping until a newline.
+            kept.append("\x00")
+        elif depth == 0:
+            kept.append(source[i])
+    # A line comment left a marker; remove everything from it to the newline.
+    lines = "".join(kept).split("\n")
+    return "\n".join([line.split("\x00")[0] for line in lines])
+
+def _is_declared(source: str, name: str) -> bool:
+    declaration = "theorem " + name
+    start = 0
+    for _ in range(len(source) + 1):
+        at = source.find(declaration, start)
+        if at < 0:
+            return False
+        after = source[at + len(declaration):at + len(declaration) + 1]
+        if after == "" or after in [" ", "\t", "\n", "\r"]:
+            return True
+        start = at + 1
+    return False
+
+def _audit(model: str, pairs: list, rule_sets: list) -> list:
+    errors = []
+    rules = "".join(rule_sets)
+    if rules.count(_REWRITE) != len(pairs):
+        errors.append("one lemma per rewrite: %d rewrites, %d lemmas" % (rules.count(_REWRITE), len(pairs)))
+    for rule, _ in pairs:
+        if rule not in rules:
+            errors.append("rule %s is not named in a rule set comment" % rule)
+    if _MODEL_ID not in model:
+        errors.append("the model identifier is missing")
+    if _DISCLAIMER not in model:
+        errors.append("the model does not disclaim a proof about the implementation")
+    names = [lemma for _, lemma in pairs] + _EXTRA_THEOREMS
+    if model.count(_PRINT_AXIOMS) != len(names):
+        errors.append("every theorem's axioms are printed, and nothing else: %d prints, %d theorems" % (model.count(_PRINT_AXIOMS), len(names)))
+    for rule, _ in pairs:
+        if "`" + rule + "`" not in model:
+            errors.append("rule %s is not cited in the model" % rule)
+    for name in names:
+        if not _is_declared(model, name):
+            errors.append("missing theorem " + name)
+        if (_PRINT_AXIOMS[1:] + _NAMESPACE + "." + name + "\n") not in model:
+            errors.append("axioms of %s not printed" % name)
+    code = _strip_comments(model)
+    for word in _FORBIDDEN:
+        if word in code:
+            errors.append("model uses " + word.strip())
+    for line in code.split("\n"):
+        if line.lstrip().startswith("axiom "):
+            errors.append("model declares an axiom")
+    return errors
+
+def _test_fusion_model(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    pairs = _lemma_pairs(ctx.std.fs.read_to_string(root + "/" + _LEMMAS))
+    rule_sets = [ctx.std.fs.read_to_string(root + "/" + path) for path in _RULE_SETS]
+    errors = _audit(ctx.std.fs.read_to_string(root + "/" + _MODEL), pairs, rule_sets)
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    ctx.std.io.stdout.write("fusion model audit: %d rule(s), %d error(s)\n" % (len(pairs), len(errors)))
+    return 1 if errors else 0
+
+test_fusion_model = task(
+    kind = "test-fusion-model",
+    group = ["acceptance"],
+    summary = "Audit lean/FusionRules.lean against the fusion rule sets and lemma table",
+    implementation = _test_fusion_model,
+)

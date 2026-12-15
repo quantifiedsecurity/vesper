@@ -1,0 +1,245 @@
+use @vesper-std/fmt::write_i64;
+
+// Symbols and term arenas: the text and the shapes the engine and the
+// witness checker exchange (`Node` and `Extracted` of `engine.rs`).
+
+// Interned text: a symbol is the index of its bytes in the pool.
+pub struct Syms {
+    pool: ChunkSeq[u8],
+    starts: ChunkSeq[u64],
+    lens: ChunkSeq[u64]
+}
+
+pub fn syms_new() -> Syms {
+    Syms { pool: ChunkSeq::new[u8](), starts: ChunkSeq::new[u64](), lens: ChunkSeq::new[u64]() }
+}
+
+pub fn at64(in s: ChunkSeq[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0
+    }
+}
+
+fn at8(in s: ChunkSeq[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0
+    }
+}
+
+// Is `a[a_start..a_start + len]` the same as `b[b_start..b_start + len]`?
+fn same_range(in a: Slice[u8], a_start: u64, in b: Slice[u8], b_start: u64, len: u64) -> bool {
+    for i in 0..len {
+        if a.try_get(wrapping_add(a_start, i)) != b.try_get(wrapping_add(b_start, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+impl Syms {
+    pub fn len(in self) -> u64 {
+        self.starts.len()
+    }
+
+    // The symbol of `text[start..start + len]`.
+    pub fn intern(inout self, in text: Slice[u8], start: u64, len: u64) -> u64 {
+        for i in 0..self.starts.len() {
+            if at64(in self.lens, i) == len
+                && same_range(in self.pool.as_slice(), at64(in self.starts, i), in text, start, len)
+            {
+                return i;
+            }
+        }
+        let at = self.pool.len();
+        for i in 0..len {
+            self.pool.push(match text.try_get(wrapping_add(start, i)) {
+                Option::Some(b) => b,
+                Option::None => 0
+            });
+        }
+        self.starts.push(at);
+        self.lens.push(len);
+        wrapping_sub(self.starts.len(), 1)
+    }
+
+    pub fn intern_str(inout self, in s: Str) -> u64 {
+        self.intern(in s.as_bytes(), 0, s.as_bytes().len())
+    }
+
+    // Is symbol `id` the text `s`?
+    pub fn is(in self, id: u64, in s: Str) -> bool {
+        let n = s.as_bytes().len();
+        at64(in self.lens, id) == n
+            && same_range(in self.pool.as_slice(), at64(in self.starts, id), in s.as_bytes(), 0, n)
+    }
+
+    // Is symbol `id` the bytes `pool[start..start + len]`?
+    pub fn equals_range(in self, id: u64, in pool: Slice[u8], start: u64, len: u64) -> bool {
+        at64(in self.lens, id) == len
+            && same_range(in self.pool.as_slice(), at64(in self.starts, id), in pool, start, len)
+    }
+
+    // The bytes of symbol `id` are those of `pool[start..start + len]` of
+    // another table: the range of symbol `id` in this one.
+    pub fn start_of(in self, id: u64) -> u64 {
+        at64(in self.starts, id)
+    }
+
+    pub fn len_of(in self, id: u64) -> u64 {
+        at64(in self.lens, id)
+    }
+
+    // Orders two symbols by their bytes: 0 when `a` is first, 1 when equal,
+    // 2 when `a` is last.
+    pub fn compare(in self, a: u64, b: u64) -> u64 {
+        let la = at64(in self.lens, a);
+        let lb = at64(in self.lens, b);
+        let sa = at64(in self.starts, a);
+        let sb = at64(in self.starts, b);
+        let mut i: u64 = 0;
+        loop {
+            if i >= la || i >= lb {
+                break;
+            }
+            let x = at8(in self.pool, wrapping_add(sa, i));
+            let y = at8(in self.pool, wrapping_add(sb, i));
+            if x < y {
+                return 0;
+            }
+            if x > y {
+                return 2;
+            }
+            i = wrapping_add(i, 1);
+        }
+        if la < lb {
+            return 0;
+        }
+        if la > lb {
+            return 2;
+        }
+        1
+    }
+
+    // Appends the text of `id` to `dst`.
+    pub fn append(in self, id: u64, inout dst: ChunkSeq[u8]) {
+        let s = at64(in self.starts, id);
+        for i in 0..at64(in self.lens, id) {
+            dst.push(at8(in self.pool, wrapping_add(s, i)));
+        }
+    }
+}
+
+// An arena node's kind (`Node` of `engine.rs`).
+pub enum Kind: _ {
+    Int = 0,
+    Str = 1,
+    App = 2
+}
+
+// A hash-consed term arena: children precede parents. `a` is the integer
+// of an `Int` node and the symbol of a `Str` node or an `App` head.
+pub struct Terms {
+    pub kind: ChunkSeq[u64],
+    pub a: ChunkSeq[u64],
+    pub kid_at: ChunkSeq[u64],
+    pub kid_n: ChunkSeq[u64],
+    pub kids: ChunkSeq[u64]
+}
+
+pub fn terms_new() -> Terms {
+    Terms {
+        kind: ChunkSeq::new[u64](),
+        a: ChunkSeq::new[u64](),
+        kid_at: ChunkSeq::new[u64](),
+        kid_n: ChunkSeq::new[u64](),
+        kids: ChunkSeq::new[u64]()
+    }
+}
+
+impl Terms {
+    pub fn len(in self) -> u64 {
+        self.kind.len()
+    }
+
+    pub fn push_leaf(inout self, kind: u64, a: u64) {
+        self.kind.push(kind);
+        self.a.push(a);
+        self.kid_at.push(self.kids.len());
+        self.kid_n.push(0);
+    }
+
+    // Starts an application; push its children with `push_kid`.
+    pub fn push_app(inout self, head: u64) {
+        self.kind.push(Kind::App);
+        self.a.push(head);
+        self.kid_at.push(self.kids.len());
+        self.kid_n.push(0);
+    }
+
+    // Adds a child to the last node.
+    pub fn push_kid(inout self, kid: u64) {
+        let last = wrapping_sub(self.kind.len(), 1);
+        self.kids.push(kid);
+        self.kid_n.try_set(last, wrapping_add(at64(in self.kid_n, last), 1));
+    }
+
+    pub fn kid(in self, node: u64, i: u64) -> u64 {
+        at64(in self.kids, wrapping_add(at64(in self.kid_at, node), i))
+    }
+
+    // Number of applications headed `name`.
+    pub fn count(in self, in syms: Syms, name: Str) -> u64 {
+        let mut n: u64 = 0;
+        for i in 0..self.kind.len() {
+            if at64(in self.kind, i) == Kind::App && syms.is(at64(in self.a, i), in name) {
+                n = wrapping_add(n, 1);
+            }
+        }
+        n
+    }
+}
+
+// The bound on a rendered term (a shared DAG printed as a tree can be
+// exponentially larger than the arena).
+const RENDER_BUDGET: u64 = 4096;
+
+fn push_text(inout dst: ChunkSeq[u8], in s: Str) {
+    for b in s.as_bytes() {
+        dst.push(b);
+    }
+}
+
+fn render_node(in syms: Syms, in t: Terms, id: u64, inout dst: ChunkSeq[u8]) {
+    if dst.len() > RENDER_BUDGET {
+        return;
+    }
+    let k = at64(in t.kind, id);
+    if k == Kind::Int {
+        // Integers are signed 64-bit words.
+        write_i64(inout dst, wrapping_i64(at64(in t.a, id)));
+    } else if k == Kind::Str {
+        dst.push(34);
+        syms.append(at64(in t.a, id), inout dst);
+        dst.push(34);
+    } else {
+        dst.push(40);
+        syms.append(at64(in t.a, id), inout dst);
+        for i in 0..at64(in t.kid_n, id) {
+            dst.push(32);
+            render_node(in syms, in t, t.kid(id, i), inout dst);
+        }
+        dst.push(41);
+    }
+}
+
+// `root` printed as an s-expression, elided past the budget.
+pub fn render(in syms: Syms, in t: Terms, root: u64) -> ChunkSeq[u8] {
+    let mut dst: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    render_node(in syms, in t, root, inout dst);
+    if dst.len() > RENDER_BUDGET {
+        push_text(inout dst, in " ...");
+    }
+    dst
+}

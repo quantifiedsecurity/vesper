@@ -1,0 +1,147 @@
+// Delay-compensated Resonance schedules of a graph or of its fused term
+// (`DspGraph::schedule` and `FusedDsp::schedule`): one PDC node, and one
+// buffer, per materialized pass. The schedule is the PDC compiler's words
+// (`@vesper/resonance`'s `compile_schedule`), summarized.
+
+use @vesper/resonance::compile_schedule;
+use self::dsp::{DspGraph, Op, Signal, at_u64, at_u8};
+use self::error::Error;
+use self::fused_dsp::{FusedDsp, PASS_CHAIN, PASS_MIX};
+use self::terms::at64;
+
+// The schedule's header words and the graph's record sizes (pdc.ves).
+const HEADER_STATUS: u64 = 0;
+const HEADER_BUFFER_COUNT: u64 = 1;
+const HEADER_OP_COUNT: u64 = 2;
+const HEADER_LINE_COUNT: u64 = 3;
+const STATUS_OK: u64 = 0;
+const INPUT_FORWARD: u64 = 0;
+// A node's latency: every stage is sample-aligned.
+const NODE_LATENCY: u64 = 0;
+
+// A compiled schedule: its sizes, and the compiler's words.
+pub struct Schedule {
+    pub buffer_count: u64,
+    pub op_count: u64,
+    pub line_count: u64,
+    pub words: ChunkSeq[u64]
+}
+
+// A graph being described to the PDC compiler: nodes in spec order, then
+// their inputs back to back.
+struct Spec {
+    nodes: ChunkSeq[u64],
+    inputs: ChunkSeq[u64],
+    count: u64,
+    first: u64
+}
+
+fn spec_new() -> Spec {
+    Spec { nodes: ChunkSeq::new[u64](), inputs: ChunkSeq::new[u64](), count: 0, first: 0 }
+}
+
+impl Spec {
+    // Adds node `id` with the forward inputs `from` (up to two).
+    fn node(inout self, id: u64, from_a: u64, from_b: u64, count: u64) {
+        self.nodes.push(id);
+        self.nodes.push(NODE_LATENCY);
+        self.nodes.push(self.first);
+        self.nodes.push(count);
+        if count > 0 {
+            self.inputs.push(INPUT_FORWARD);
+            self.inputs.push(from_a);
+            self.inputs.push(0);
+        }
+        if count > 1 {
+            self.inputs.push(INPUT_FORWARD);
+            self.inputs.push(from_b);
+            self.inputs.push(0);
+        }
+        self.first = wrapping_add(self.first, count);
+        self.count = wrapping_add(self.count, 1);
+    }
+
+    fn compile(in self) -> Result[Schedule, Error] {
+        let mut graph: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..self.nodes.len() {
+            graph.push(at64(in self.nodes, i));
+        }
+        for i in 0..self.inputs.len() {
+            graph.push(at64(in self.inputs, i));
+        }
+        let words = compile_schedule(in graph.as_slice(), self.count);
+        let status = at64(in words, HEADER_STATUS);
+        if status != STATUS_OK {
+            return Result::Err(Error::BadSchedule(status, at64(in words, 1)));
+        }
+        Result::Ok(Schedule {
+            buffer_count: at64(in words, HEADER_BUFFER_COUNT),
+            op_count: at64(in words, HEADER_OP_COUNT),
+            line_count: at64(in words, HEADER_LINE_COUNT),
+            words: words
+        })
+    }
+}
+
+impl DspGraph {
+    // Delay-compensated schedule of the unfused graph: one PDC node (and
+    // buffer) per reachable stage.
+    pub fn schedule(in self, root: Signal) -> Result[Schedule, Error] {
+        let r = match self.index(root) {
+            Result::Err(e) => return Result::Err(e),
+            Result::Ok(i) => i
+        };
+        let live = self.reachable(r);
+        let mut spec = spec_new();
+        for i in 0..self.kind.len() {
+            if at_u8(in live, i) == 0 {
+                continue;
+            }
+            let k = at_u64(in self.kind, i);
+            if k == Op::Source {
+                spec.node(i, 0, 0, 0);
+            } else if k == Op::Mix {
+                spec.node(i, at_u64(in self.a, i), at_u64(in self.b, i), 2);
+            } else {
+                spec.node(i, at_u64(in self.b, i), 0, 1);
+            }
+        }
+        spec.compile()
+    }
+}
+
+impl FusedDsp {
+    // Delay-compensated schedule of the fused term: one PDC node (and
+    // buffer) per materialized pass, in order of arena node.
+    pub fn schedule(in self) -> Result[Schedule, Error] {
+        let mut spec = spec_new();
+        let n = self.plan.ids.len();
+        // Ascending arena node, as the passes are keyed.
+        let mut last: u64 = 0;
+        let mut started = false;
+        for _ in 0..n {
+            let mut pick = n;
+            for i in 0..n {
+                let id = at64(in self.plan.ids, i);
+                if (!started || id > last) && (pick == n || id < at64(in self.plan.ids, pick)) {
+                    pick = i;
+                }
+            }
+            if pick == n {
+                break;
+            }
+            let id = at64(in self.plan.ids, pick);
+            last = id;
+            started = true;
+            let kind = at64(in self.plan.kind, pick);
+            if kind == PASS_MIX {
+                spec.node(id, at64(in self.plan.x, pick), at64(in self.plan.y, pick), 2);
+            } else if kind == PASS_CHAIN {
+                spec.node(id, at64(in self.plan.x, pick), 0, 1);
+            } else {
+                spec.node(id, 0, 0, 0);
+            }
+        }
+        spec.compile()
+    }
+}
