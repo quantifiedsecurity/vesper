@@ -256,6 +256,8 @@ pub struct Tc {
     passing_mode_fault: Option[(Ex, u8)],
     projected_args_remaining: u64,
     callable_fault: Option[Ex],
+    // A sequence or slice passed where a `Str` is expected.
+    text_fault: Option[(Ex, u32)],
     projection_fault: Option[ProjectionFault],
     projection_child: u64,
     sequence_match_subject: u64,
@@ -347,6 +349,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         passing_mode_fault: Option::None,
         projected_args_remaining: 0,
         callable_fault: Option::None,
+        text_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
         sequence_match_subject: NONE64,
@@ -3177,6 +3180,33 @@ test {
     }
 }
 
+// The byte that ends a diagnostic line.
+const NEWLINE_BYTE: u8 = 10;
+
+// The message of a sequence or slice passed where a `Str` is expected.
+const TEXT_ARGUMENT_FAULT: Str = "E0200 a sequence or slice cannot be passed where a Str is expected at ";
+
+// A `Str` parameter takes text. A sequence or slice (`names[a..b]`) has a
+// different layout, so native code would read its header as the text. The
+// checker rejects it (`expected Str, found Slice[u8]`); this keeps Stage 2
+// from compiling it where no checker ran (the compiler's own packages).
+fn check_text_argument(inout tc: Tc, callee: u32, expected: u32, actual: u32, site: Ex) {
+    if !tc.text_fault.is_none() || expected == NONE32 || actual == NONE32 {
+        return;
+    }
+    let k = tc.world.k;
+    if tc.types.kind(expected) != TyKind::Named
+        || tc.types.name(expected) != k.str_
+        || tc.types.kind(actual) != TyKind::Named
+    {
+        return;
+    }
+    let name = tc.types.name(actual);
+    if name == k.slice || name == k.chunk_seq {
+        tc.text_fault = Option::Some((site, callee));
+    }
+}
+
 fn check_exclusive_type(inout tc: Tc, pm: Pm, expected: u32, actual: u32, site: Ex) {
     if pm.pass == TyPass::Inout
         && pm.proj_count == 0
@@ -3512,6 +3542,7 @@ fn check_fn_call(
                 check_sequence_view(inout tc, in a, f, receiver, e, ai, pm, pm.ty, at);
                 check_region_call_argument(inout tc, pm.ty, at, a.ex(av));
                 check_exclusive_type(inout tc, pm, pm.ty, at, a.ex(av));
+                check_text_argument(inout tc, f.name, pm.ty, at, a.ex(av));
                 constrain_literals(inout tc, in a, av, pm.ty);
             } else {
                 let _at = check_expr(inout tc, in a, av, tc.infer_ty);
@@ -3626,6 +3657,7 @@ fn check_fn_call(
                     check_sequence_view(inout tc, in a, f, receiver, e, ai, pm, target, at);
                     check_region_call_argument(inout tc, target, at, a.ex(av));
                     check_exclusive_type(inout tc, pm, target, at, a.ex(av));
+                    check_text_argument(inout tc, f.name, target, at, a.ex(av));
                     constrain_literals(inout tc, in a, av, target);
                 },
                 Option::None => {
@@ -7357,6 +7389,7 @@ fn check_fn_with_literal_typing(
     let or_pattern_fault = tc.or_pattern_fault;
     let passing_mode_fault = tc.passing_mode_fault;
     let callable_fault = tc.callable_fault;
+    let text_fault = tc.text_fault;
     let projection_fault = tc.projection_fault;
     // The trait calls the run records, dropped with its spans on a rerun.
     let n_tcalls = (
@@ -7385,6 +7418,7 @@ fn check_fn_with_literal_typing(
         tc.or_pattern_fault = or_pattern_fault;
         tc.passing_mode_fault = passing_mode_fault;
         tc.callable_fault = callable_fault;
+        tc.text_fault = text_fault;
         tc.projection_fault = projection_fault;
         check_fn_body(inout tc, in a, f);
         if !settle_lit_hints(inout tc) {
@@ -7406,6 +7440,7 @@ fn check_fn_with_literal_typing(
     tc.or_pattern_fault = or_pattern_fault;
     tc.passing_mode_fault = passing_mode_fault;
     tc.callable_fault = callable_fault;
+    tc.text_fault = text_fault;
     tc.projection_fault = projection_fault;
     check_fn_body(inout tc, in a, f);
     tc.lit_hints.clear();
@@ -7459,6 +7494,7 @@ fn dummy_tc(k: Known) -> Tc {
         passing_mode_fault: Option::None,
         projected_args_remaining: 0,
         callable_fault: Option::None,
+        text_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
         sequence_match_subject: NONE64,
@@ -7695,6 +7731,7 @@ fn copy_checked_rows(
         passing_mode_fault: tc_passing_mode_fault,
         projected_args_remaining: tc_projected_args_remaining,
         callable_fault: tc_callable_fault,
+        text_fault: tc_text_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
         sequence_match_subject: tc_sequence_match_subject,
@@ -7817,6 +7854,7 @@ fn copy_checked_rows(
         passing_mode_fault: tc_passing_mode_fault,
         projected_args_remaining: tc_projected_args_remaining,
         callable_fault: tc_callable_fault,
+        text_fault: tc_text_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
         sequence_match_subject: tc_sequence_match_subject,
@@ -8019,6 +8057,7 @@ pub fn typecheck_ast_traits(
             || tc.or_pattern_fault.is_some()
             || tc.passing_mode_fault.is_some()
             || tc.callable_fault.is_some()
+            || tc.text_fault.is_some()
             || tc.projection_fault.is_some()
         {
             // The diagnostic payload was allocated during this function.
@@ -8252,6 +8291,17 @@ pub fn typecheck_ast_traits(
         push_decimal(inout region_errors, fault.s1);
         region_errors.push(10);
     }
+    if let Option::Some((fault, callee)) = tc.text_fault {
+        region_errors.extend(in TEXT_ARGUMENT_FAULT.as_bytes());
+        push_decimal(inout region_errors, fault.s0);
+        region_errors.extend(in "..".as_bytes());
+        push_decimal(inout region_errors, fault.s1);
+        region_errors.extend(in " in function ".as_bytes());
+        context.names.write(tc.cur_fn, inout region_errors);
+        region_errors.extend(in ", argument of ".as_bytes());
+        context.names.write(callee, inout region_errors);
+        region_errors.push(NEWLINE_BYTE);
+    }
     if let Option::Some((site, kind)) = tc.passing_mode_fault {
         write_passing_mode_fault(site, kind, inout region_errors);
     } else {
@@ -8471,6 +8521,35 @@ test {
             Option::Some(f) => f.kind == ProjectionError::SequenceIndex && f.span.s0 == 16,
             Option::None => false,
         }
+    }
+
+    fn test_text_parameter_rejects_slices_and_sequences() -> bool {
+        let mut names = names_new();
+        let known = @vesper/check-data::world::known_new(inout names);
+        let types = types_new(inout names);
+        let mut tc = tc_new(sink names, sink types, sink world_new(known), sink empty_inputs());
+        let site = Ex { kind: X_NAME, s0: 3, s1: 8, a: 0, b: 0, c: 0, n: 0, m: 0, x: 0 };
+        let text = tc.str_ty;
+        let word = tc.u64_ty;
+        check_text_argument(inout tc, 0, text, text, site);
+        check_text_argument(inout tc, 0, text, word, site);
+        if tc.text_fault.is_some() {
+            return false;
+        }
+        let view = named1(inout tc, known.slice, word);
+        check_text_argument(inout tc, 0, word, view, site);
+        if tc.text_fault.is_some() {
+            return false;
+        }
+        check_text_argument(inout tc, 0, text, view, site);
+        match tc.text_fault {
+            Option::Some((fault, _)) if fault.s0 == 3 => (),
+            _ => return false,
+        }
+        tc.text_fault = Option::None;
+        let owned = named1(inout tc, known.chunk_seq, word);
+        check_text_argument(inout tc, 0, text, owned, site);
+        tc.text_fault.is_some()
     }
 
     fn finish(inout value: u64) {
