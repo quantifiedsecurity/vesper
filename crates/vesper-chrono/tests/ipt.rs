@@ -1,11 +1,36 @@
 //! Intel PT packet decoding and flow reconstruction against streams built by
 //! an encoder written here from the SDM packet tables, independently of the
-//! decoder. No hardware-captured trace is used (the host has no `intel_pt`).
+//! decoder. Opt in to the LLDB recording with `VESPER_LLDB_INTELPT`.
 
 use vesper_chrono::ipt::{
-    IpCompression, IpPacketKind, PSB_BYTES, PtDecoder, PtError, PtPacket, Tnt, decode_packets,
+    IpCompression, IpPacketKind, PSB_BYTES, PtDecoder, PtError, PtPacket, PtPacketAt, Tnt,
 };
-use vesper_chrono::ipt_flow::{BranchKind, CodeImage, FlowError, FlowLimits, reconstruct};
+use vesper_chrono::ipt_flow::{BranchKind, CodeImage, FlowError, FlowLimits, FlowTrace};
+
+// Pass Vesper's typed result on to the existing reconstruction tests.
+// Check the complete Rust result first, including failures.
+fn decode_packets(bytes: &[u8]) -> Result<Vec<PtPacketAt>, PtError> {
+    let actual = vesper_chrono::trace::decode_packets(bytes, false);
+    assert_eq!(
+        actual,
+        vesper_chrono::ipt::decode_packets(bytes),
+        "{bytes:02x?}"
+    );
+    actual
+}
+
+fn reconstruct(
+    packets: &[PtPacketAt],
+    image: &CodeImage<'_>,
+    limits: FlowLimits,
+) -> Result<FlowTrace, FlowError> {
+    let actual = vesper_chrono::trace::reconstruct_pt(packets, image, limits);
+    assert_eq!(
+        actual,
+        vesper_chrono::ipt_flow::reconstruct(packets, image, limits)
+    );
+    actual
+}
 
 /// Packet encoder (Intel SDM Vol. 3C, Intel PT packet definitions).
 #[derive(Default)]
@@ -762,4 +787,110 @@ fn packetless_branches_keep_a_conservative_lower_timestamp() {
         .unwrap();
     assert_eq!(call.tsc_lo, Some(100));
     assert!(call.tsc_hi >= Some(500));
+}
+
+#[test]
+fn sync_fup_and_matching_enable_refer_to_the_same_first_instruction() {
+    let code = [0x75, 0, 0xff, 0xe0]; // jne next, jmp rax
+    let image = CodeImage::single(BASE, &code);
+    let walk = |stream: &Enc| {
+        reconstruct(
+            &decode_packets(&stream.0).unwrap(),
+            &image,
+            FlowLimits::default(),
+        )
+    };
+    let mut e = Enc::default();
+    e.psb()
+        .ip(FUP, 6, BASE)
+        .tsc(40)
+        .psbend()
+        .pad()
+        .tsc(50)
+        .ip(PGE, 6, BASE)
+        .tnt(&[false])
+        .ip(PGD, 0, 0);
+    let flow = walk(&e).unwrap();
+    assert_eq!(flow.instructions, 2);
+    assert_eq!(flow.branches[0].packet_index, 6);
+    assert_eq!(flow.branches[0].tsc_lo, Some(50));
+    assert_eq!(
+        summary(&flow),
+        [
+            (BASE, Some(BASE), BranchKind::Enable),
+            (
+                BASE,
+                Some(BASE + 2),
+                BranchKind::Conditional { taken: false }
+            ),
+            (BASE + 2, None, BranchKind::Disable),
+        ]
+    );
+
+    let mut without_enable = Enc::default();
+    without_enable
+        .psb()
+        .ip(FUP, 6, BASE)
+        .psbend()
+        .tnt(&[false])
+        .ip(PGD, 0, 0);
+    assert_eq!(
+        summary(&walk(&without_enable).unwrap()),
+        summary(&flow)[1..]
+    );
+
+    // Only merge when PSBEND separates the packets and both IPs agree.
+    for (end_sync, address) in [(false, BASE), (true, BASE + 2)] {
+        let mut wrong = Enc::default();
+        wrong.psb().ip(FUP, 6, BASE);
+        if end_sync {
+            wrong.psbend();
+        }
+        wrong.ip(PGE, 6, address);
+        assert!(matches!(
+            walk(&wrong),
+            Err(FlowError::ExpectedTnt { ip: BASE, .. })
+        ));
+    }
+}
+
+// LLDB test/API/commands/trace/intelpt-trace at llvmorg-20.1.8. Read the
+// executable as a mapped code image only. Never launch it.
+#[test]
+#[ignore = "set VESPER_LLDB_INTELPT to the llvmorg-20.1.8 intelpt-trace fixture directory"]
+fn replay_recorded_intel_pt() {
+    let root = std::path::PathBuf::from(std::env::var_os("VESPER_LLDB_INTELPT").unwrap());
+    let trace = std::fs::read(root.join("3842849.trace")).unwrap();
+    let executable = std::fs::read(root.join("a.out")).unwrap();
+    const TRACE_BLAKE3: &str = "50b2f29f5dd6c4c1c58a2a33e0961301655a30509b22337a42f4cc8e31deab50";
+    const ELF_BLAKE3: &str = "3086e55ff97b91c8f4ae5dbabe57dda401f8f6640572a2a41d1d91752b8804f0";
+    assert_eq!(blake3::hash(&trace).to_hex().as_str(), TRACE_BLAKE3);
+    assert_eq!(blake3::hash(&executable).to_hex().as_str(), ELF_BLAKE3);
+    let packets = vesper_chrono::trace::decode_packets(&trace, true).unwrap();
+    assert_eq!(
+        packets,
+        PtDecoder::sync(&trace)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    );
+    const LOAD_ADDRESS: u64 = 0x400000;
+    let image = CodeImage::single(LOAD_ADDRESS, &executable);
+    let flow = reconstruct(&packets, &image, FlowLimits::default()).unwrap();
+    // LLDB's TestTraceDumpInstructions.py lists the initial instruction,
+    // the resumed setup and four iterations before the final fallthrough.
+    use BranchKind::{Conditional, DirectJump, Disable, Enable};
+    let mut expected = vec![
+        (0x400511, Some(0x400511), Enable),
+        (0x400518, None, Disable),
+        (0x400518, Some(0x400518), Enable),
+        (0x40051f, Some(0x400529), DirectJump),
+    ];
+    expected.extend([(0x40052d, Some(0x400521), Conditional { taken: true }); 4]);
+    expected.push((0x40052d, Some(0x40052f), Conditional { taken: false }));
+    expected.push((0x40052f, None, Disable));
+    assert_eq!(summary(&flow), expected);
+    assert_eq!(flow.instructions, 21);
+    assert_eq!(flow.stopped_at, None);
+    assert_eq!(flow.overflows, 0);
 }

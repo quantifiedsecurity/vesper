@@ -2,6 +2,8 @@
 
 use self::ete::{EteElement, EteElementAt, InstructionSet};
 
+const A64_INSN_BYTES: u64 = 4;
+
 pub struct CodeSegment {
     pub base: u64,
     pub bytes: ChunkSeq[u8],
@@ -23,7 +25,7 @@ pub fn single_code_image(base: u64, inout bytes: ChunkSeq[u8]) -> CodeImage {
     CodeImage { segments: segs }
 }
 
-pub enum BranchKind {
+pub copy enum BranchKind {
     Conditional {
         taken: bool,
     },
@@ -40,7 +42,7 @@ pub enum BranchKind {
     Disable,
 }
 
-pub struct Branch {
+pub copy struct Branch {
     pub from: u64,
     pub to: Option[u64],
     pub kind: BranchKind,
@@ -68,7 +70,7 @@ pub struct FlowTrace {
     pub stopped_at: Option[u64],
 }
 
-pub enum A64Flow {
+pub copy enum A64Flow {
     Sequential,
     Direct {
         target: u64,
@@ -84,7 +86,7 @@ pub enum A64Flow {
     A64ExceptionReturn,
 }
 
-pub enum EteFlowError {
+pub copy enum EteFlowError {
     BadSegment {
         base: u64,
     },
@@ -125,9 +127,9 @@ fn shl(x: u64, s: u64) -> u64 {
 }
 
 fn sext_u64(value: u64, bits: u64) -> u64 {
-    let mask = wrapping_sub(shl(1, bits), 1);
+    let mask = shl(1, bits) -% 1;
     let v = value & mask;
-    let sign_bit = shl(1, wrapping_sub(bits, 1));
+    let sign_bit = shl(1, bits -% 1);
     if (v & sign_bit) != 0 {
         v | bit_not_u64(mask)
     } else {
@@ -136,7 +138,7 @@ fn sext_u64(value: u64, bits: u64) -> u64 {
 }
 
 fn rel_target(pc: u64, imm: u64, bits: u64) -> u64 {
-    wrapping_add(pc, wrapping_mul(sext_u64(imm, bits), 4))
+    pc +% (sext_u64(imm, bits) *% A64_INSN_BYTES)
 }
 
 pub fn classify(pc: u64, insn: u32) -> Option[A64Flow] {
@@ -189,7 +191,7 @@ fn byte_at(in b: Slice[u8], idx: u64) -> u8 {
 }
 
 fn seg_overlaps(in s: CodeSegment, base: u64, end: u64) -> bool {
-    let s_end = wrapping_add(s.base, s.bytes.len());
+    let s_end = s.base +% s.bytes.len();
     base < s_end && s.base < end
 }
 
@@ -199,10 +201,10 @@ pub fn add_segment(
     inout bytes: ChunkSeq[u8]
 ) -> Result[u64, EteFlowError] {
     let len = bytes.len();
-    if wrapping_sub(0xffff_ffff_ffff_ffff, base) < len {
+    if (0xffff_ffff_ffff_ffff -% base) < len {
         return Result::Err(EteFlowError::BadSegment { base: base });
     }
-    let end = wrapping_add(base, len);
+    let end = base +% len;
     let mut ok = true;
     let mut tmp: ChunkSeq[CodeSegment] = ChunkSeq::new();
     loop {
@@ -259,14 +261,14 @@ fn seg_read_byte(in seg: CodeSegment, ip: u64) -> Option[u8] {
     if ip < seg.base {
         return Option::None;
     }
-    let off = wrapping_sub(ip, seg.base);
+    let off = ip -% seg.base;
     if off >= seg.bytes.len() {
         return Option::None;
     }
     Option::Some(byte_at(in seg.bytes.as_slice(), off))
 }
 
-fn image_read_byte(in segs: Slice[CodeSegment], ip: u64) -> Option[u8] {
+pub fn image_read_byte(in segs: Slice[CodeSegment], ip: u64) -> Option[u8] {
     let mut i: u64 = 0;
     loop {
         if i >= segs.len() {
@@ -282,7 +284,7 @@ fn image_read_byte(in segs: Slice[CodeSegment], ip: u64) -> Option[u8] {
             Option::Some(val) => return Option::Some(val),
             Option::None => {}
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     Option::None
 }
@@ -303,7 +305,7 @@ fn read_insn_u32(in img: CodeImage, ip: u64, element_index: u64) -> Result[u32, 
             });
         }
     };
-    let b1 = match image_read_byte(in img.segments.as_slice(), wrapping_add(ip, 1)) {
+    let b1 = match image_read_byte(in img.segments.as_slice(), ip +% 1) {
         Option::Some(v) => v,
         Option::None => {
             return Result::Err(EteFlowError::IpOutsideImage {
@@ -312,7 +314,7 @@ fn read_insn_u32(in img: CodeImage, ip: u64, element_index: u64) -> Result[u32, 
             });
         }
     };
-    let b2 = match image_read_byte(in img.segments.as_slice(), wrapping_add(ip, 2)) {
+    let b2 = match image_read_byte(in img.segments.as_slice(), ip +% 2) {
         Option::Some(v) => v,
         Option::None => {
             return Result::Err(EteFlowError::IpOutsideImage {
@@ -321,7 +323,7 @@ fn read_insn_u32(in img: CodeImage, ip: u64, element_index: u64) -> Result[u32, 
             });
         }
     };
-    let b3 = match image_read_byte(in img.segments.as_slice(), wrapping_add(ip, 3)) {
+    let b3 = match image_read_byte(in img.segments.as_slice(), ip +% 3) {
         Option::Some(v) => v,
         Option::None => {
             return Result::Err(EteFlowError::IpOutsideImage {
@@ -360,29 +362,15 @@ struct Walker {
 }
 
 pub fn clone_opt_u64(in o: Option[u64]) -> Option[u64] {
-    match o {
-        Option::Some(v) => Option::Some(v),
-        Option::None => Option::None,
-    }
+    o
 }
 
 pub fn clone_branch_kind(in k: BranchKind) -> BranchKind {
-    match k {
-        BranchKind::Conditional { taken } => BranchKind::Conditional { taken: taken },
-        BranchKind::DirectJump => BranchKind::DirectJump,
-        BranchKind::DirectCall => BranchKind::DirectCall,
-        BranchKind::IndirectJump => BranchKind::IndirectJump,
-        BranchKind::IndirectCall => BranchKind::IndirectCall,
-        BranchKind::Return { compressed } => BranchKind::Return { compressed: compressed },
-        BranchKind::Far => BranchKind::Far,
-        BranchKind::Async => BranchKind::Async,
-        BranchKind::Enable => BranchKind::Enable,
-        BranchKind::Disable => BranchKind::Disable,
-    }
+    k
 }
 
 fn walker_step(inout w: Walker) -> Result[u64, EteFlowError] {
-    w.instructions = wrapping_add(w.instructions, 1);
+    w.instructions = w.instructions +% 1;
     if w.instructions > w.max_instructions {
         return Result::Err(EteFlowError::InstructionBudget {
             limit: w.max_instructions,
@@ -409,29 +397,22 @@ fn walker_push(
 }
 
 fn flush_open(inout w: Walker, ts: Option[u64]) {
-    let mut rev: ChunkSeq[Branch] = ChunkSeq::new();
-    loop {
-        match w.open.pop() {
-            Option::Some(b) => rev.push(sink b),
-            Option::None => break,
-        }
-    }
-    loop {
-        match rev.pop() {
+    for i in 0..w.open.len() {
+        match w.open.try_get(i) {
             Option::Some(b) => {
-                let b2 = Branch {
+                w.branches.push(Branch {
                     from: b.from,
                     to: b.to,
                     kind: b.kind,
                     tsc_lo: b.tsc_lo,
-                    tsc_hi: clone_opt_u64(in ts),
+                    tsc_hi: ts,
                     packet_index: b.packet_index,
-                };
-                w.branches.push(sink b2);
-            }
+                });
+            },
             Option::None => break,
         }
     }
+    w.open = ChunkSeq::new();
 }
 
 fn walker_push_pending(inout w: Walker, from: u64, to: u64, in kind: BranchKind, i: u64) {
@@ -486,7 +467,7 @@ fn walk_to_branch(
                 return Result::Err(EteFlowError::UnsupportedInsn { ip: ip, insn: insn }),
         };
         if is_sequential(in flow) {
-            ip = wrapping_add(ip, 4);
+            ip = ip +% A64_INSN_BYTES;
         } else {
             return Result::Ok(WalkOut { ip: ip, flow: flow });
         }
@@ -510,7 +491,7 @@ fn walker_atom(
             let to = if executed {
                 target
             } else {
-                wrapping_add(ip, 4)
+                ip +% A64_INSN_BYTES
             };
             walker_push(
                 inout w,
@@ -604,7 +585,7 @@ fn walker_exception(
                             Result::Ok(_) => {}
                             Result::Err(e) => return Result::Err(e),
                         }
-                        ip = wrapping_add(ip, 4);
+                        ip = ip +% A64_INSN_BYTES;
                     }
                     _ => {
                         return Result::Err(EteFlowError::ExceptionPastBranch {
@@ -713,7 +694,7 @@ fn process_element(
             Result::Ok(0)
         }
         EteElement::StreamOverflow => {
-            w.overflows = wrapping_add(w.overflows, 1);
+            w.overflows = w.overflows +% 1;
             w.pc = Option::None;
             w.waiting = Waiting::WaitNothing;
             Result::Ok(0)
@@ -750,17 +731,15 @@ pub fn reconstruct(
         if i >= elements.len() {
             break;
         }
-        let step_res = handle Fail[RuntimeError] in {
-            process_element(inout w, in image, in elements[i].element, i)
-        } with {
-            return x => x,
-            raise(e, k) => Result::Ok(0),
+        let item = match elements.try_get(i) {
+            Option::Some(value) => value,
+            Option::None => break,
         };
-        match step_res {
+        match process_element(inout w, in image, in item.element, i) {
             Result::Ok(_) => {}
             Result::Err(e) => return Result::Err(e),
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     flush_open(inout w, Option::None);
     let stopped_at = match w.waiting {

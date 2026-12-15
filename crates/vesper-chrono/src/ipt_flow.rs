@@ -52,6 +52,11 @@ impl<'a> CodeImage<'a> {
             segments: vec![CodeSegment { base, bytes }],
         }
     }
+    #[cfg(vesper_port)]
+    pub(crate) fn segments(&self) -> &[CodeSegment<'a>] {
+        &self.segments
+    }
+
     /// Add a segment; overlapping or address-overflowing segments are rejected.
     pub fn add(&mut self, base: u64, bytes: &'a [u8]) -> Result<(), FlowError> {
         if !Self::can_add_segment(&self.segments, base, bytes.len() as u64) {
@@ -438,7 +443,26 @@ impl Walker<'_, '_> {
                     kind: IpPacketKind::Fup,
                     ip: Some(ip),
                     ..
-                } => return Ok(Some(ip)),
+                } => {
+                    // A PSB+ FUP can name the same first IP as an explicit
+                    // TIP.PGE after PSBEND. Let the enable packet own that
+                    // transition, without walking the instruction twice.
+                    let after_fup = self.next;
+                    if let Some(j) = self.peek_flow()?
+                        && let PtPacket::Ip {
+                            kind: IpPacketKind::TipPge,
+                            ip: Some(target),
+                            ..
+                        } = self.packets[j].packet
+                        && target == ip
+                        && self.packets[after_fup..j]
+                            .iter()
+                            .any(|p| p.packet == PtPacket::PsbEnd)
+                    {
+                        continue;
+                    }
+                    return Ok(Some(ip));
+                }
                 // A disable while already disabled carries no flow.
                 PtPacket::Ip {
                     kind: IpPacketKind::TipPgd,

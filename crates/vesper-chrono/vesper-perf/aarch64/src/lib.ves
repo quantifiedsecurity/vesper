@@ -40,13 +40,32 @@ const U32_MASK: u64 = 4294967295;
 const BYTE_BITS: u64 = 8;
 const WORD_BYTES: u64 = 8;
 
-// `perf_aux_plan` fills this many words of its `w`.
-const PLAN_HEAD: u64 = 0;
-const PLAN_AT: u64 = 1;
-const PLAN_TRUNCATED: u64 = 2;
+// mmap lengths and file offsets have to fit a positive signed machine word.
+const MAX_MAPPING: u64 = 9223372036854775807;
+
+pub copy struct RingMap {
+    base: u64,
+    aux: u64,
+    data_offset: u64,
+    data_size: u64,
+    aux_size: u64
+}
+
+pub copy enum PerfSetup {
+    Ready(RingMap),
+    BadGeometry,
+    DataFailed(i64),
+    AuxFailed(i64)
+}
+
+pub copy struct AuxWindow {
+    head: u64,
+    count: u64,
+    truncated: bool
+}
 
 fn neg_errno(e: u32) -> i64 {
-    wrapping_i64(wrapping_sub(0, widen_u64(e)))
+    wrapping_i64(0 -% widen_u64(e))
 }
 
 fn read_word(address: u64, size: u64) -> u64 eff [Ffi[ChronoPerfSys]] {
@@ -64,9 +83,9 @@ fn write_u64(address: u64, value: u64) eff [Ffi[ChronoPerfSys]] {
 // A little-endian u64 at `at` of the data ring: one read when it lies inside
 // the ring, byte by byte when it straddles the end.
 fn data_u64(base: u64, data_offset: u64, data_size: u64, at: u64) -> u64 eff [Ffi[ChronoPerfSys]] {
-    let start = at & wrapping_sub(data_size, 1);
-    if wrapping_add(start, WORD_BYTES) <= data_size {
-        return read_word(wrapping_add(base, wrapping_add(data_offset, start)), WORD_BYTES);
+    let start = at & (data_size -% 1);
+    if (start +% WORD_BYTES) <= data_size {
+        return read_word(base +% data_offset +% start, WORD_BYTES);
     }
     let mut v: u64 = 0;
     let mut i: u64 = 0;
@@ -74,10 +93,11 @@ fn data_u64(base: u64, data_offset: u64, data_size: u64, at: u64) -> u64 eff [Ff
         if i >= WORD_BYTES {
             break;
         }
-        let pos = wrapping_add(data_offset, wrapping_add(at, i) & wrapping_sub(data_size, 1));
-        let b = read_word(wrapping_add(base, pos), 1);
-        v = v | wrapping_shl_u64(b, wrapping_u32(wrapping_mul(BYTE_BITS, i)));
-        i = wrapping_add(i, 1);
+        let pos = data_offset +% (at +% i & (data_size -% 1));
+        let address = base +% pos;
+        let b = read_word(address, 1);
+        v = v | wrapping_shl_u64(b, wrapping_u32(BYTE_BITS *% i));
+        i = i +% 1;
     }
     v
 }
@@ -96,16 +116,17 @@ pub fn perf_open(
 ) -> i64 eff [Ffi[ChronoPerfSys]] {
     let mut flags = FLAG_DISABLED | FLAG_ENABLE_ON_EXEC;
     if user_only != 0 {
-        flags = flags | FLAG_EXCLUDE_KERNEL | FLAG_EXCLUDE_HV;
+        let user_mask = FLAG_EXCLUDE_KERNEL | FLAG_EXCLUDE_HV;
+        flags = flags | user_mask;
     }
     let attr = PerfAttr {
         event_type: wrapping_u32(event_type),
         size: ATTR_SIZE,
-        config: config,
+        config,
         sample_period: 0,
         sample_type: 0,
         read_format: 0,
-        flags: flags,
+        flags,
         wakeup_events: 0,
         bp_type: 0,
         config1: 0,
@@ -167,70 +188,77 @@ pub fn perf_close(fd: u64) eff [Ffi[ChronoPerfSys]] {
     let _ = ChronoPerfSys::close(wrapping_i32(wrapping_i64(fd)));
 }
 
-// Tell the kernel where the AUX area is (the header fields it reads at
-// the AUX mmap).
-pub fn perf_set_aux(base: u64, aux_offset: u64, aux_size: u64) eff [Ffi[ChronoPerfSys]] {
-    write_u64(wrapping_add(base, AUX_OFFSET), aux_offset);
-    write_u64(wrapping_add(base, AUX_SIZE), aux_size);
+fn power_of_two(n: u64) -> bool {
+    count_ones_u64(n) == 1
 }
 
-// Where to read the AUX area from: `w` gets the head, the first unread
-// position (the tail, or the oldest byte kept when the kernel lapped it)
-// and whether it lapped it.
-pub fn perf_aux_plan(base: u64, aux_size: u64, inout w: Slice[u64]) eff [Ffi[ChronoPerfSys]] {
-    let head = read_word(wrapping_add(base, AUX_HEAD), WORD_BYTES);
+// Acquire both maps or release the first one on failure. The caller keeps
+// the event fd alive until perf_release, including when child setup fails.
+pub fn perf_setup(fd: u64, data_pages: u64, aux_pages: u64) -> PerfSetup eff [Ffi[ChronoPerfSys]] {
+    let page = perf_page_size();
+    if !power_of_two(page) || page < (AUX_SIZE +% WORD_BYTES) {
+        return PerfSetup::BadGeometry;
+    }
+    if !power_of_two(data_pages) || !power_of_two(aux_pages) {
+        return PerfSetup::BadGeometry;
+    }
+    // Products of powers of two wrap to zero on overflow.
+    let data_size = data_pages *% page;
+    let aux_size = aux_pages *% page;
+    if data_size == 0 || aux_size == 0 || data_size > (MAX_MAPPING -% page) {
+        return PerfSetup::BadGeometry;
+    }
+    let base_len = page +% data_size;
+    if aux_size > (MAX_MAPPING -% base_len) {
+        return PerfSetup::BadGeometry;
+    }
+    let data_map = perf_map(fd, base_len, 0);
+    if data_map < 0 {
+        return PerfSetup::DataFailed(data_map);
+    }
+    let base = wrapping_u64(data_map);
+    // The kernel reads these two fields when the AUX area is mapped.
+    write_u64(base +% AUX_OFFSET, base_len);
+    write_u64(base +% AUX_SIZE, aux_size);
+    let aux_map = perf_map(fd, aux_size, base_len);
+    if aux_map < 0 {
+        perf_unmap(base, base_len);
+        return PerfSetup::AuxFailed(aux_map);
+    }
+    PerfSetup::Ready(RingMap {
+        base,
+        aux: wrapping_u64(aux_map),
+        data_offset: page,
+        data_size,
+        aux_size
+    })
+}
+
+pub fn perf_release(rings: RingMap) eff [Ffi[ChronoPerfSys]] {
+    perf_unmap(rings.aux, rings.aux_size);
+    perf_unmap(rings.base, (rings.data_offset +% rings.data_size));
+}
+
+// Snapshot the published head once. The host grows its result by exactly
+// count bytes. A producer advancing the head meanwhile is drained next time.
+pub fn perf_snapshot(rings: RingMap) -> AuxWindow eff [Ffi[ChronoPerfSys]] {
+    let head = read_word(rings.base +% AUX_HEAD, WORD_BYTES);
     ChronoPerfSys::ring_fence();
-    let mut at = read_word(wrapping_add(base, AUX_TAIL), WORD_BYTES);
-    let mut truncated: u64 = 0;
-    if head > at && wrapping_sub(head, at) > aux_size {
-        truncated = 1;
-        at = wrapping_sub(head, aux_size);
-    }
-    w.try_set(PLAN_HEAD, head);
-    w.try_set(PLAN_AT, at);
-    w.try_set(PLAN_TRUNCATED, truncated);
-}
-
-// Copy the contiguous run of the AUX area that starts at `at` (and ends at
-// the wrap, `head` or the room in `out`): the bytes copied.
-pub fn perf_aux_copy(
-    aux: u64,
-    aux_size: u64,
-    at: u64,
-    head: u64,
-    inout r#out: Slice[u8]
-) -> u64 eff [Ffi[ChronoPerfSys]] {
-    if at >= head {
-        return 0;
-    }
-    let off = at & wrapping_sub(aux_size, 1);
-    let mut run = wrapping_sub(aux_size, off);
-    let left = wrapping_sub(head, at);
-    if left < run {
-        run = left;
-    }
-    if r#out.len() < run {
-        run = r#out.len();
-    }
-    ChronoPerfSys::get_bytes(wrapping_add(aux, off), inout r#out[0..run]);
-    run
-}
-
-// Hand the AUX bytes up to `head` back to the kernel.
-pub fn perf_aux_commit(base: u64, head: u64) eff [Ffi[ChronoPerfSys]] {
-    ChronoPerfSys::ring_fence();
-    write_u64(wrapping_add(base, AUX_TAIL), head);
+    let at = read_word(rings.base +% AUX_TAIL, WORD_BYTES);
+    let count = if at < head { (head -% at) } else { 0 };
+    let lapped = count > rings.aux_size;
+    AuxWindow { head, count: if lapped { rings.aux_size } else { count }, truncated: lapped }
 }
 
 // Consume the data ring's records: 1 when one reports a truncated AUX
 // record or lost records.
-pub fn perf_data_scan(base: u64, data_offset: u64, data_size: u64) -> u64 eff [Ffi[ChronoPerfSys]] {
-    let head = read_word(wrapping_add(base, DATA_HEAD), WORD_BYTES);
+fn perf_data_scan(base: u64, data_offset: u64, data_size: u64) -> u64 eff [Ffi[ChronoPerfSys]] {
+    let head = read_word(base +% DATA_HEAD, WORD_BYTES);
     ChronoPerfSys::ring_fence();
-    let mut at = read_word(wrapping_add(base, DATA_TAIL), WORD_BYTES);
+    let mut at = read_word(base +% DATA_TAIL, WORD_BYTES);
     let mut truncated: u64 = 0;
     loop {
-        if wrapping_add(at, RECORD_HEADER_BYTES) > head {
+        if at >= head || (head -% at) < RECORD_HEADER_BYTES {
             break;
         }
         let header = data_u64(base, data_offset, data_size, at);
@@ -240,12 +268,7 @@ pub fn perf_data_scan(base: u64, data_offset: u64, data_size: u64) -> u64 eff [F
             break;
         }
         if kind == PERF_RECORD_AUX && size >= AUX_RECORD_MIN_SIZE {
-            let flags = data_u64(
-                base,
-                data_offset,
-                data_size,
-                wrapping_add(at, AUX_RECORD_FLAGS_AT)
-            );
+            let flags = data_u64(base, data_offset, data_size, (at +% AUX_RECORD_FLAGS_AT));
             if (flags & PERF_AUX_FLAG_TRUNCATED) != 0 {
                 truncated = 1;
             }
@@ -253,9 +276,42 @@ pub fn perf_data_scan(base: u64, data_offset: u64, data_size: u64) -> u64 eff [F
         if kind == PERF_RECORD_LOST {
             truncated = 1;
         }
-        at = wrapping_add(at, size);
+        if size >= (head -% at) {
+            at = head;
+            break;
+        }
+        at = at +% size;
     }
     ChronoPerfSys::ring_fence();
-    write_u64(wrapping_add(base, DATA_TAIL), if at < head { at } else { head });
+    write_u64(base +% DATA_TAIL, if at < head { at } else { head });
     truncated
+}
+
+// A retained AUX window spans at most two contiguous runs. On a short
+// destination reject the request without consuming either ring.
+pub fn perf_drain(
+    rings: RingMap,
+    window: AuxWindow,
+    inout dst: Slice[u8]
+) -> Option[bool] eff [Ffi[ChronoPerfSys]] {
+    let count = window.count;
+    if count > rings.aux_size || count > window.head || count != dst.len() {
+        return Option::None;
+    }
+    if count != 0 {
+        let at = window.head -% count;
+        let off = at & (rings.aux_size -% 1);
+        let room = rings.aux_size -% off;
+        let start = rings.aux +% off;
+        if count <= room {
+            ChronoPerfSys::get_bytes(start, inout dst);
+        } else {
+            ChronoPerfSys::get_bytes(start, inout dst[0..room]);
+            ChronoPerfSys::get_bytes(rings.aux, inout dst[room..count]);
+        }
+    }
+    ChronoPerfSys::ring_fence();
+    write_u64(rings.base +% AUX_TAIL, window.head);
+    let lost = perf_data_scan(rings.base, rings.data_offset, rings.data_size);
+    Option::Some(window.truncated || lost != 0)
 }

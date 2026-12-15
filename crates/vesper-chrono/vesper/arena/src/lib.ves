@@ -1,0 +1,461 @@
+// Shared arena storage and snapshot epochs for write tracking and replay.
+const WORD_BITS: u64 = 64;
+const MAX_SHARDS: u64 = 4294967295;
+const MIN_SHARD_LEN: u64 = 64;
+const MAX_SHARD_LEN: u64 = 1048576;
+const BAD_GEOMETRY: u32 = 1;
+const OUT_OF_BOUNDS: u32 = 2;
+const SHAPE_MISMATCH: u32 = 3;
+const EPOCH_MISMATCH: u32 = 4;
+const BAD_SHARD: u32 = 8;
+
+// TrackedRegion::take_dirty reports ascending page indices. Merge with the
+// pending shards from any interrupted shared snapshot. Adjacent pages in
+// one shard yield one entry, without scanning the clean part of an arena.
+pub fn dirty_shards(
+    shard_count: u64,
+    pages_per_shard: u64,
+    in pending: Slice[u32],
+    in pages: Slice[u64]
+) -> ChunkSeq[u32] {
+    let mut result = ChunkSeq::new[u32]();
+    if count_ones_u64(pages_per_shard) != 1 || shard_count > MAX_SHARDS {
+        return result;
+    }
+    let shift = trailing_zeros_u64(pages_per_shard);
+    let mut prior: u64 = 0;
+    let mut fresh: u64 = 0;
+    let mut last = shard_count;
+    loop {
+        let retry = match pending.try_get(prior) {
+            Option::Some(index) => widen_u64(index),
+            Option::None => shard_count,
+        };
+        let dirty = match pages.try_get(fresh) {
+            Option::Some(page) => wrapping_shr_u64(page, shift),
+            Option::None => shard_count,
+        };
+        let next = if retry < dirty { retry } else { dirty };
+        if next >= shard_count {
+            break;
+        }
+        if next != last {
+            result.push(wrapping_u32(next));
+            last = next;
+        }
+        if retry == next {
+            prior = prior +% 1;
+        }
+        if dirty == next {
+            fresh = fresh +% 1;
+        }
+    }
+    result
+}
+
+pub copy struct ArenaStats {
+    pub checkpoints: u64,
+    pub shard_copies: u64,
+    pub shards_dirtied: u64,
+}
+
+// Flat shard storage. Sharing flags account for the logical copy-on-write
+// operations while retained checkpoints own their byte images.
+pub struct ShardArena {
+    pub len: u64,
+    pub shard_len: u64,
+    pub shard_count: u64,
+    data: ChunkSeq[u8],
+    shared: ChunkSeq[bool],
+    dirty: ChunkSeq[bool],
+    pub dirty_list: ChunkSeq[u32],
+    pub epoch: u64,
+    pub stats: ArenaStats,
+}
+
+pub struct ArenaCheckpoint {
+    pub epoch: u64,
+    pub len: u64,
+    pub shard_len: u64,
+    pub shard_count: u64,
+    data: ChunkSeq[u8],
+    pub dirty: ChunkSeq[u32],
+}
+
+pub struct ArenaDelta {
+    pub keyframe: bool,
+    pub epoch: u64,
+    pub len: u64,
+    pub shard_len: u32,
+    pub shard_ids: ChunkSeq[u32],
+    pub shard_bytes: ChunkSeq[u8],
+}
+
+pub fn is_power_of_two(x: u64) -> bool {
+    count_ones_u64(x) == 1
+}
+
+pub fn byte_at(in b: Slice[u8], i: u64) -> u8 {
+    b.try_get(i).unwrap_or(0)
+}
+
+fn bool_at(in b: Slice[bool], i: u64) -> bool {
+    b.try_get(i).unwrap_or(false)
+}
+
+pub fn u32_at_seq(in s: Slice[u32], i: u64) -> u32 {
+    s.try_get(i).unwrap_or(0)
+}
+
+pub fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    let (q, rem) = div_rem_u64(a, b);
+    if rem != 0 { q +% 1 } else { q }
+}
+
+pub fn div_rem_u64(a: u64, b: u64) -> (u64, u64) {
+    if b == 0 {
+        return (0, 0);
+    }
+    let mut q: u64 = 0;
+    let mut rem: u64 = 0;
+    let mut bit = WORD_BITS;
+    loop {
+        if bit == 0 {
+            break;
+        }
+        bit = bit -% 1;
+        rem = wrapping_shl_u64(rem, 1) | (wrapping_shr_u64(a, wrapping_u32(bit)) & 1);
+        q = wrapping_shl_u64(q, 1);
+        if rem >= b {
+            rem = rem -% b;
+            q = q | 1;
+        }
+    }
+    (q, rem)
+}
+
+pub fn new_arena(len: u64, shard_len: u64) -> Result[ShardArena, u32] {
+    if !is_power_of_two(shard_len)
+        || shard_len < MIN_SHARD_LEN
+        || shard_len > MAX_SHARD_LEN
+        || len == 0
+    {
+        return Result::Err(BAD_GEOMETRY);
+    }
+    let count = div_ceil_u64(len, shard_len);
+    if count > MAX_SHARDS {
+        return Result::Err(1);
+    }
+    let total_bytes = count *% shard_len;
+    let mut data: ChunkSeq[u8] = ChunkSeq::new();
+    let mut i: u64 = 0;
+    loop {
+        if i >= total_bytes {
+            break;
+        }
+        data.push(0);
+        i = i +% 1;
+    }
+    let mut shared: ChunkSeq[bool] = ChunkSeq::new();
+    let mut dirty: ChunkSeq[bool] = ChunkSeq::new();
+    let mut s: u64 = 0;
+    loop {
+        if s >= count {
+            break;
+        }
+        shared.push(true);
+        dirty.push(false);
+        s = s +% 1;
+    }
+    Result::Ok(ShardArena {
+        len,
+        shard_len,
+        shard_count: count,
+        data,
+        shared,
+        dirty,
+        dirty_list: ChunkSeq::new(),
+        epoch: 0,
+        stats: ArenaStats {
+            checkpoints: 0,
+            shard_copies: 0,
+            shards_dirtied: 0,
+        },
+    })
+}
+
+fn mark_shard_dirty(
+    inout arena.{dirty, dirty_list, shared, stats.shard_copies, stats.shards_dirtied}: ShardArena,
+    index: u64
+) {
+    if !bool_at(in arena.dirty.as_slice(), index) {
+        let _ = arena.dirty.try_set(index, true);
+        arena.dirty_list.push(wrapping_u32(index));
+        arena.stats.shards_dirtied = arena.stats.shards_dirtied +% 1;
+    }
+    if bool_at(in arena.shared.as_slice(), index) {
+        let _ = arena.shared.try_set(index, false);
+        arena.stats.shard_copies = arena.stats.shard_copies +% 1;
+    }
+}
+
+pub fn read_arena(in arena: ShardArena, offset: u64, len: u64) -> Result[ChunkSeq[u8], u32] {
+    if offset > arena.len || len > (arena.len -% offset) {
+        return Result::Err(OUT_OF_BOUNDS);
+    }
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new();
+    let mut i: u64 = 0;
+    loop {
+        if i >= len {
+            break;
+        }
+        r#out.push(byte_at(in arena.data.as_slice(), (offset +% i)));
+        i = i +% 1;
+    }
+    Result::Ok(r#out)
+}
+
+pub fn write_arena(
+    inout arena
+        .{
+            data,
+            dirty,
+            dirty_list,
+            len,
+            shard_len,
+            shared,
+            stats.shard_copies,
+            stats.shards_dirtied
+        }: ShardArena,
+    offset: u64,
+    in bytes: Slice[u8]
+) -> u32 {
+    let n = bytes.len();
+    if offset > arena.len || n > (arena.len -% offset) {
+        return OUT_OF_BOUNDS;
+    }
+    let mut done: u64 = 0;
+    loop {
+        if done >= n {
+            break;
+        }
+        let at = offset +% done;
+        let (idx, off) = div_rem_u64(at, arena.shard_len);
+        let avail = arena.shard_len -% off;
+        let rem = n -% done;
+        let chunk = if avail < rem { avail } else { rem };
+        mark_shard_dirty(inout arena, idx);
+        let mut k: u64 = 0;
+        loop {
+            if k >= chunk {
+                break;
+            }
+            let _ = arena.data.try_set(
+                (at +% k),
+                byte_at(in bytes, (done +% k)),
+            );
+            k = k +% 1;
+        }
+        done = done +% chunk;
+    }
+    0
+}
+
+pub fn checkpoint_arena(
+    inout arena
+        .{
+            data,
+            dirty,
+            dirty_list,
+            epoch,
+            len,
+            shard_count,
+            shard_len,
+            shared,
+            stats.checkpoints
+        }: ShardArena
+) -> ArenaCheckpoint {
+    arena.epoch = arena.epoch +% 1;
+    arena.stats.checkpoints = arena.stats.checkpoints +% 1;
+    let dirty = replace(inout arena.dirty_list, ChunkSeq::new[u32]());
+    let mut s: u64 = 0;
+    loop {
+        if s >= arena.shard_count {
+            break;
+        }
+        let _ = arena.dirty.try_set(s, false);
+        let _ = arena.shared.try_set(s, true);
+        s = s +% 1;
+    }
+    let mut snap_data: ChunkSeq[u8] = ChunkSeq::new();
+    let ds = arena.data.as_slice();
+    let mut i: u64 = 0;
+    loop {
+        if i >= ds.len() {
+            break;
+        }
+        snap_data.push(byte_at(in ds, i));
+        i = i +% 1;
+    }
+    ArenaCheckpoint {
+        epoch: arena.epoch,
+        len: arena.len,
+        shard_len: arena.shard_len,
+        shard_count: arena.shard_count,
+        data: snap_data,
+        dirty,
+    }
+}
+
+pub fn restore_arena(
+    inout arena.{data, dirty, dirty_list, epoch, len, shard_count, shard_len, shared}: ShardArena,
+    in cp: ArenaCheckpoint
+) -> u32 {
+    if cp.len != arena.len || cp.shard_len != arena.shard_len {
+        return SHAPE_MISMATCH;
+    }
+    let ds = cp.data.as_slice();
+    let mut i: u64 = 0;
+    loop {
+        if i >= ds.len() {
+            break;
+        }
+        let _ = arena.data.try_set(i, byte_at(in ds, i));
+        i = i +% 1;
+    }
+    let mut s: u64 = 0;
+    loop {
+        if s >= arena.shard_count {
+            break;
+        }
+        let _ = arena.dirty.try_set(s, false);
+        let _ = arena.shared.try_set(s, true);
+        s = s +% 1;
+    }
+    arena.dirty_list = ChunkSeq::new();
+    arena.epoch = cp.epoch;
+    0
+}
+
+pub fn checkpoint_delta(in cp: ArenaCheckpoint) -> ArenaDelta {
+    let mut ids: ChunkSeq[u32] = ChunkSeq::new();
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    let dlist = cp.dirty.as_slice();
+    let ds = cp.data.as_slice();
+    let mut k: u64 = 0;
+    loop {
+        if k >= dlist.len() {
+            break;
+        }
+        let idx = u32_at_seq(in dlist, k);
+        ids.push(idx);
+        let base = (widen_u64(idx) *% cp.shard_len);
+        let mut i: u64 = 0;
+        loop {
+            if i >= cp.shard_len {
+                break;
+            }
+            bytes.push(byte_at(in ds, (base +% i)));
+            i = i +% 1;
+        }
+        k = k +% 1;
+    }
+    ArenaDelta {
+        keyframe: false,
+        epoch: cp.epoch,
+        len: cp.len,
+        shard_len: wrapping_u32(cp.shard_len),
+        shard_ids: ids,
+        shard_bytes: bytes,
+    }
+}
+
+pub fn checkpoint_keyframe(in cp: ArenaCheckpoint) -> ArenaDelta {
+    let mut ids: ChunkSeq[u32] = ChunkSeq::new();
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    let ds = cp.data.as_slice();
+    let mut k: u64 = 0;
+    loop {
+        if k >= cp.shard_count {
+            break;
+        }
+        ids.push(wrapping_u32(k));
+        k = k +% 1;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= ds.len() {
+            break;
+        }
+        bytes.push(byte_at(in ds, i));
+        i = i +% 1;
+    }
+    ArenaDelta {
+        keyframe: true,
+        epoch: cp.epoch,
+        len: cp.len,
+        shard_len: wrapping_u32(cp.shard_len),
+        shard_ids: ids,
+        shard_bytes: bytes,
+    }
+}
+
+pub fn apply_delta(
+    in d: ArenaDelta,
+    inout arena
+        .{
+            data,
+            dirty,
+            dirty_list,
+            epoch,
+            len,
+            shard_count,
+            shard_len,
+            shared,
+            stats.shard_copies,
+            stats.shards_dirtied
+        }: ShardArena
+) -> u32 {
+    if d.len != arena.len || widen_u64(d.shard_len) != arena.shard_len {
+        return SHAPE_MISMATCH;
+    }
+    if d.keyframe {
+        if d.epoch == 0 {
+            return EPOCH_MISMATCH;
+        }
+        arena.epoch = d.epoch -% 1;
+    }
+    let expected = arena.epoch +% 1;
+    if d.epoch != expected {
+        return EPOCH_MISMATCH;
+    }
+    let ids = d.shard_ids.as_slice();
+    let sbytes = d.shard_bytes.as_slice();
+    let slen = arena.shard_len;
+    let mut k: u64 = 0;
+    loop {
+        if k >= ids.len() {
+            break;
+        }
+        let idx = widen_u64(u32_at_seq(in ids, k));
+        if idx >= arena.shard_count {
+            return BAD_SHARD;
+        }
+        mark_shard_dirty(inout arena, idx);
+        let dst_base = idx *% slen;
+        let src_base = k *% slen;
+        let mut i: u64 = 0;
+        loop {
+            if i >= slen {
+                break;
+            }
+            let _ = arena.data.try_set(
+                (dst_base +% i),
+                byte_at(in sbytes, (src_base +% i)),
+            );
+            i = i +% 1;
+        }
+        k = k +% 1;
+    }
+    0
+}

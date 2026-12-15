@@ -20,19 +20,1215 @@ impl Abi for ArenaDeltaCheckResult {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CheckpointHeader { pub fiber_id: u64, pub generation: u64, pub park: vesper__chrono__checkpoint__ParkPoint, pub anchor: Option<u64>, pub has_image: bool }
+
+impl Abi for CheckpointHeader {
+    const WORDS: usize = 10;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.fiber_id, &mut out[0..]);
+        Abi::put(&self.generation, &mut out[1..]);
+        Abi::put(&self.park, &mut out[2..]);
+        Abi::put(&self.anchor, &mut out[7..]);
+        Abi::put(&self.has_image, &mut out[9..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        CheckpointHeader { fiber_id: Abi::get(&words[0..]), generation: Abi::get(&words[1..]), park: Abi::get(&words[2..]), anchor: Abi::get(&words[7..]), has_image: Abi::get(&words[9..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlowSummary { pub instructions: u64, pub overflows: u64, pub stopped_at: Option<u64> }
+
+impl Abi for FlowSummary {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.instructions, &mut out[0..]);
+        Abi::put(&self.overflows, &mut out[1..]);
+        Abi::put(&self.stopped_at, &mut out[2..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        FlowSummary { instructions: Abi::get(&words[0..]), overflows: Abi::get(&words[1..]), stopped_at: Abi::get(&words[2..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JournalHeader { pub park: vesper__chrono__checkpoint__ParkPoint, pub tag: u8, pub value: u64, pub len: u64 }
+
+impl Abi for JournalHeader {
+    const WORDS: usize = 8;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.park, &mut out[0..]);
+        Abi::put(&self.tag, &mut out[5..]);
+        Abi::put(&self.value, &mut out[6..]);
+        Abi::put(&self.len, &mut out[7..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        JournalHeader { park: Abi::get(&words[0..]), tag: Abi::get(&words[5..]), value: Abi::get(&words[6..]), len: Abi::get(&words[7..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RestoreFault {
+    Diverged { index: u64, expected: vesper__chrono__checkpoint__ParkPoint, found: vesper__chrono__checkpoint__ParkPoint },
+    FrameSize { expected: u64, found: u64 },
+    ParkMismatch,
+    GenerationMismatch,
+    FrameMismatch,
+    DeliverySizeMismatch,
+    ShapeMismatch,
+    Relocated { captured: u64, restored: u64 },
+    AddressUnknown,
+}
+
+impl Abi for RestoreFault {
+    const WORDS: usize = 12;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            RestoreFault::Diverged { index: f0, expected: f1, found: f2 } => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+                Abi::put(f2, &mut out[7..]);
+            }
+            RestoreFault::FrameSize { expected: f0, found: f1 } => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            RestoreFault::ParkMismatch => {
+                out[0] = 2;
+            }
+            RestoreFault::GenerationMismatch => {
+                out[0] = 3;
+            }
+            RestoreFault::FrameMismatch => {
+                out[0] = 4;
+            }
+            RestoreFault::DeliverySizeMismatch => {
+                out[0] = 5;
+            }
+            RestoreFault::ShapeMismatch => {
+                out[0] = 6;
+            }
+            RestoreFault::Relocated { captured: f0, restored: f1 } => {
+                out[0] = 7;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            RestoreFault::AddressUnknown => {
+                out[0] = 8;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => RestoreFault::Diverged { index: Abi::get(&words[1..]), expected: Abi::get(&words[2..]), found: Abi::get(&words[7..]) },
+            1 => RestoreFault::FrameSize { expected: Abi::get(&words[1..]), found: Abi::get(&words[2..]) },
+            2 => RestoreFault::ParkMismatch,
+            3 => RestoreFault::GenerationMismatch,
+            4 => RestoreFault::FrameMismatch,
+            5 => RestoreFault::DeliverySizeMismatch,
+            6 => RestoreFault::ShapeMismatch,
+            7 => RestoreFault::Relocated { captured: Abi::get(&words[1..]), restored: Abi::get(&words[2..]) },
+            8 => RestoreFault::AddressUnknown,
+            tag => panic!("invalid RestoreFault tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__checkpoint__CheckpointFault {
+    Short { needed: u64, available: u64 },
+    BadMagic,
+    Version(u16),
+    Corrupt,
+    TrailingBytes(u64),
+    TooLarge { what: vesper__chrono__checkpoint__LimitField, len: u64, max: u64 },
+    BadResumeTag(u8),
+    BadFlag(u8),
+    NoSuchEpoch(u32),
+}
+
+impl Abi for vesper__chrono__checkpoint__CheckpointFault {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__checkpoint__CheckpointFault::Short { needed: f0, available: f1 } => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__checkpoint__CheckpointFault::BadMagic => {
+                out[0] = 1;
+            }
+            vesper__chrono__checkpoint__CheckpointFault::Version(f0) => {
+                out[0] = 2;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__checkpoint__CheckpointFault::Corrupt => {
+                out[0] = 3;
+            }
+            vesper__chrono__checkpoint__CheckpointFault::TrailingBytes(f0) => {
+                out[0] = 4;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__checkpoint__CheckpointFault::TooLarge { what: f0, len: f1, max: f2 } => {
+                out[0] = 5;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+                Abi::put(f2, &mut out[3..]);
+            }
+            vesper__chrono__checkpoint__CheckpointFault::BadResumeTag(f0) => {
+                out[0] = 6;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__checkpoint__CheckpointFault::BadFlag(f0) => {
+                out[0] = 7;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__checkpoint__CheckpointFault::NoSuchEpoch(f0) => {
+                out[0] = 8;
+                Abi::put(f0, &mut out[1..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__checkpoint__CheckpointFault::Short { needed: Abi::get(&words[1..]), available: Abi::get(&words[2..]) },
+            1 => vesper__chrono__checkpoint__CheckpointFault::BadMagic,
+            2 => vesper__chrono__checkpoint__CheckpointFault::Version(Abi::get(&words[1..])),
+            3 => vesper__chrono__checkpoint__CheckpointFault::Corrupt,
+            4 => vesper__chrono__checkpoint__CheckpointFault::TrailingBytes(Abi::get(&words[1..])),
+            5 => vesper__chrono__checkpoint__CheckpointFault::TooLarge { what: Abi::get(&words[1..]), len: Abi::get(&words[2..]), max: Abi::get(&words[3..]) },
+            6 => vesper__chrono__checkpoint__CheckpointFault::BadResumeTag(Abi::get(&words[1..])),
+            7 => vesper__chrono__checkpoint__CheckpointFault::BadFlag(Abi::get(&words[1..])),
+            8 => vesper__chrono__checkpoint__CheckpointFault::NoSuchEpoch(Abi::get(&words[1..])),
+            tag => panic!("invalid vesper__chrono__checkpoint__CheckpointFault tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono__checkpoint__CheckpointLimits { pub max_data_bytes: u64, pub max_journal: u64, pub max_stack_words: u64, pub max_image_bytes: u64 }
+
+impl Abi for vesper__chrono__checkpoint__CheckpointLimits {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.max_data_bytes, &mut out[0..]);
+        Abi::put(&self.max_journal, &mut out[1..]);
+        Abi::put(&self.max_stack_words, &mut out[2..]);
+        Abi::put(&self.max_image_bytes, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono__checkpoint__CheckpointLimits { max_data_bytes: Abi::get(&words[0..]), max_journal: Abi::get(&words[1..]), max_stack_words: Abi::get(&words[2..]), max_image_bytes: Abi::get(&words[3..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__checkpoint__LimitField {
+    Frame,
+    StackWords,
+    Journal,
+    JournalFrame,
+    Image,
+}
+
+impl Abi for vesper__chrono__checkpoint__LimitField {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__checkpoint__LimitField::Frame => {
+                out[0] = 0;
+            }
+            vesper__chrono__checkpoint__LimitField::StackWords => {
+                out[0] = 1;
+            }
+            vesper__chrono__checkpoint__LimitField::Journal => {
+                out[0] = 2;
+            }
+            vesper__chrono__checkpoint__LimitField::JournalFrame => {
+                out[0] = 3;
+            }
+            vesper__chrono__checkpoint__LimitField::Image => {
+                out[0] = 4;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__checkpoint__LimitField::Frame,
+            1 => vesper__chrono__checkpoint__LimitField::StackWords,
+            2 => vesper__chrono__checkpoint__LimitField::Journal,
+            3 => vesper__chrono__checkpoint__LimitField::JournalFrame,
+            4 => vesper__chrono__checkpoint__LimitField::Image,
+            tag => panic!("invalid vesper__chrono__checkpoint__LimitField tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono__checkpoint__ParkPoint { pub evidence_depth: u32, pub op: u32, pub flags: u32, pub arg0: u64, pub arg1: u64 }
+
+impl Abi for vesper__chrono__checkpoint__ParkPoint {
+    const WORDS: usize = 5;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.evidence_depth, &mut out[0..]);
+        Abi::put(&self.op, &mut out[1..]);
+        Abi::put(&self.flags, &mut out[2..]);
+        Abi::put(&self.arg0, &mut out[3..]);
+        Abi::put(&self.arg1, &mut out[4..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono__checkpoint__ParkPoint { evidence_depth: Abi::get(&words[0..]), op: Abi::get(&words[1..]), flags: Abi::get(&words[2..]), arg0: Abi::get(&words[3..]), arg1: Abi::get(&words[4..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono__checkpoint__StackWord { pub slot: u64, pub target: u64 }
+
+impl Abi for vesper__chrono__checkpoint__StackWord {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.slot, &mut out[0..]);
+        Abi::put(&self.target, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono__checkpoint__StackWord { slot: Abi::get(&words[0..]), target: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__ete_1flow__A64Flow {
+    Sequential,
+    Direct { target: u64, call: bool },
+    Conditional { target: u64 },
+    Indirect { call: bool },
+    A64Return,
+    A64ExceptionReturn,
+}
+
+impl Abi for vesper__chrono__ete_1flow__A64Flow {
+    const WORDS: usize = 3;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__ete_1flow__A64Flow::Sequential => {
+                out[0] = 0;
+            }
+            vesper__chrono__ete_1flow__A64Flow::Direct { target: f0, call: f1 } => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ete_1flow__A64Flow::Conditional { target: f0 } => {
+                out[0] = 2;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ete_1flow__A64Flow::Indirect { call: f0 } => {
+                out[0] = 3;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ete_1flow__A64Flow::A64Return => {
+                out[0] = 4;
+            }
+            vesper__chrono__ete_1flow__A64Flow::A64ExceptionReturn => {
+                out[0] = 5;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__ete_1flow__A64Flow::Sequential,
+            1 => vesper__chrono__ete_1flow__A64Flow::Direct { target: Abi::get(&words[1..]), call: Abi::get(&words[2..]) },
+            2 => vesper__chrono__ete_1flow__A64Flow::Conditional { target: Abi::get(&words[1..]) },
+            3 => vesper__chrono__ete_1flow__A64Flow::Indirect { call: Abi::get(&words[1..]) },
+            4 => vesper__chrono__ete_1flow__A64Flow::A64Return,
+            5 => vesper__chrono__ete_1flow__A64Flow::A64ExceptionReturn,
+            tag => panic!("invalid vesper__chrono__ete_1flow__A64Flow tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono__ete_1flow__Branch { pub from: u64, pub to: Option<u64>, pub kind: vesper__chrono__ete_1flow__BranchKind, pub tsc_lo: Option<u64>, pub tsc_hi: Option<u64>, pub packet_index: u64 }
+
+impl Abi for vesper__chrono__ete_1flow__Branch {
+    const WORDS: usize = 10;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.from, &mut out[0..]);
+        Abi::put(&self.to, &mut out[1..]);
+        Abi::put(&self.kind, &mut out[3..]);
+        Abi::put(&self.tsc_lo, &mut out[5..]);
+        Abi::put(&self.tsc_hi, &mut out[7..]);
+        Abi::put(&self.packet_index, &mut out[9..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono__ete_1flow__Branch { from: Abi::get(&words[0..]), to: Abi::get(&words[1..]), kind: Abi::get(&words[3..]), tsc_lo: Abi::get(&words[5..]), tsc_hi: Abi::get(&words[7..]), packet_index: Abi::get(&words[9..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__ete_1flow__BranchKind {
+    Conditional { taken: bool },
+    DirectJump,
+    DirectCall,
+    IndirectJump,
+    IndirectCall,
+    Return { compressed: bool },
+    Far,
+    Async,
+    Enable,
+    Disable,
+}
+
+impl Abi for vesper__chrono__ete_1flow__BranchKind {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__ete_1flow__BranchKind::Conditional { taken: f0 } => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ete_1flow__BranchKind::DirectJump => {
+                out[0] = 1;
+            }
+            vesper__chrono__ete_1flow__BranchKind::DirectCall => {
+                out[0] = 2;
+            }
+            vesper__chrono__ete_1flow__BranchKind::IndirectJump => {
+                out[0] = 3;
+            }
+            vesper__chrono__ete_1flow__BranchKind::IndirectCall => {
+                out[0] = 4;
+            }
+            vesper__chrono__ete_1flow__BranchKind::Return { compressed: f0 } => {
+                out[0] = 5;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ete_1flow__BranchKind::Far => {
+                out[0] = 6;
+            }
+            vesper__chrono__ete_1flow__BranchKind::Async => {
+                out[0] = 7;
+            }
+            vesper__chrono__ete_1flow__BranchKind::Enable => {
+                out[0] = 8;
+            }
+            vesper__chrono__ete_1flow__BranchKind::Disable => {
+                out[0] = 9;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__ete_1flow__BranchKind::Conditional { taken: Abi::get(&words[1..]) },
+            1 => vesper__chrono__ete_1flow__BranchKind::DirectJump,
+            2 => vesper__chrono__ete_1flow__BranchKind::DirectCall,
+            3 => vesper__chrono__ete_1flow__BranchKind::IndirectJump,
+            4 => vesper__chrono__ete_1flow__BranchKind::IndirectCall,
+            5 => vesper__chrono__ete_1flow__BranchKind::Return { compressed: Abi::get(&words[1..]) },
+            6 => vesper__chrono__ete_1flow__BranchKind::Far,
+            7 => vesper__chrono__ete_1flow__BranchKind::Async,
+            8 => vesper__chrono__ete_1flow__BranchKind::Enable,
+            9 => vesper__chrono__ete_1flow__BranchKind::Disable,
+            tag => panic!("invalid vesper__chrono__ete_1flow__BranchKind tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__ete_1flow__EteFlowError {
+    BadSegment { base: u64 },
+    NoAddress { element_index: u64 },
+    IpOutsideImage { ip: u64, element_index: u64 },
+    UnexpectedNotTaken { ip: u64, element_index: u64 },
+    UnsupportedInsn { ip: u64, insn: u32 },
+    ExceptionPastBranch { ip: u64, preferred_return: u64, element_index: u64 },
+    NotA64 { element_index: u64 },
+    InstructionBudget { limit: u64 },
+}
+
+impl Abi for vesper__chrono__ete_1flow__EteFlowError {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__ete_1flow__EteFlowError::BadSegment { base: f0 } => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ete_1flow__EteFlowError::NoAddress { element_index: f0 } => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ete_1flow__EteFlowError::IpOutsideImage { ip: f0, element_index: f1 } => {
+                out[0] = 2;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ete_1flow__EteFlowError::UnexpectedNotTaken { ip: f0, element_index: f1 } => {
+                out[0] = 3;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ete_1flow__EteFlowError::UnsupportedInsn { ip: f0, insn: f1 } => {
+                out[0] = 4;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ete_1flow__EteFlowError::ExceptionPastBranch { ip: f0, preferred_return: f1, element_index: f2 } => {
+                out[0] = 5;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+                Abi::put(f2, &mut out[3..]);
+            }
+            vesper__chrono__ete_1flow__EteFlowError::NotA64 { element_index: f0 } => {
+                out[0] = 6;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ete_1flow__EteFlowError::InstructionBudget { limit: f0 } => {
+                out[0] = 7;
+                Abi::put(f0, &mut out[1..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__ete_1flow__EteFlowError::BadSegment { base: Abi::get(&words[1..]) },
+            1 => vesper__chrono__ete_1flow__EteFlowError::NoAddress { element_index: Abi::get(&words[1..]) },
+            2 => vesper__chrono__ete_1flow__EteFlowError::IpOutsideImage { ip: Abi::get(&words[1..]), element_index: Abi::get(&words[2..]) },
+            3 => vesper__chrono__ete_1flow__EteFlowError::UnexpectedNotTaken { ip: Abi::get(&words[1..]), element_index: Abi::get(&words[2..]) },
+            4 => vesper__chrono__ete_1flow__EteFlowError::UnsupportedInsn { ip: Abi::get(&words[1..]), insn: Abi::get(&words[2..]) },
+            5 => vesper__chrono__ete_1flow__EteFlowError::ExceptionPastBranch { ip: Abi::get(&words[1..]), preferred_return: Abi::get(&words[2..]), element_index: Abi::get(&words[3..]) },
+            6 => vesper__chrono__ete_1flow__EteFlowError::NotA64 { element_index: Abi::get(&words[1..]) },
+            7 => vesper__chrono__ete_1flow__EteFlowError::InstructionBudget { limit: Abi::get(&words[1..]) },
+            tag => panic!("invalid vesper__chrono__ete_1flow__EteFlowError tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono__ete__EteContext { pub el: u8, pub sixty_four: bool, pub non_secure: bool, pub vmid: Option<u32>, pub context_id: Option<u32> }
+
+impl Abi for vesper__chrono__ete__EteContext {
+    const WORDS: usize = 7;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.el, &mut out[0..]);
+        Abi::put(&self.sixty_four, &mut out[1..]);
+        Abi::put(&self.non_secure, &mut out[2..]);
+        Abi::put(&self.vmid, &mut out[3..]);
+        Abi::put(&self.context_id, &mut out[5..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono__ete__EteContext { el: Abi::get(&words[0..]), sixty_four: Abi::get(&words[1..]), non_secure: Abi::get(&words[2..]), vmid: Abi::get(&words[3..]), context_id: Abi::get(&words[5..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__ete__EteElement {
+    Sync,
+    TraceInfo { info: u64, key: u64, spec: u64, cyct: u64 },
+    TraceOn,
+    Timestamp { timestamp: u64, cycle_count: Option<u64> },
+    Context(vesper__chrono__ete__EteContext),
+    Address { address: u64, isa: vesper__chrono__ete__InstructionSet },
+    Atom { executed: bool },
+    Exception { exception_type: u16, preferred_return: u64, isa: vesper__chrono__ete__InstructionSet },
+    ExceptionReturn,
+    Event { mask: u8 },
+    StreamOverflow,
+    Discard,
+}
+
+impl Abi for vesper__chrono__ete__EteElement {
+    const WORDS: usize = 8;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__ete__EteElement::Sync => {
+                out[0] = 0;
+            }
+            vesper__chrono__ete__EteElement::TraceInfo { info: f0, key: f1, spec: f2, cyct: f3 } => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+                Abi::put(f2, &mut out[3..]);
+                Abi::put(f3, &mut out[4..]);
+            }
+            vesper__chrono__ete__EteElement::TraceOn => {
+                out[0] = 2;
+            }
+            vesper__chrono__ete__EteElement::Timestamp { timestamp: f0, cycle_count: f1 } => {
+                out[0] = 3;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ete__EteElement::Context(f0) => {
+                out[0] = 4;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ete__EteElement::Address { address: f0, isa: f1 } => {
+                out[0] = 5;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ete__EteElement::Atom { executed: f0 } => {
+                out[0] = 6;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ete__EteElement::Exception { exception_type: f0, preferred_return: f1, isa: f2 } => {
+                out[0] = 7;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+                Abi::put(f2, &mut out[3..]);
+            }
+            vesper__chrono__ete__EteElement::ExceptionReturn => {
+                out[0] = 8;
+            }
+            vesper__chrono__ete__EteElement::Event { mask: f0 } => {
+                out[0] = 9;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ete__EteElement::StreamOverflow => {
+                out[0] = 10;
+            }
+            vesper__chrono__ete__EteElement::Discard => {
+                out[0] = 11;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__ete__EteElement::Sync,
+            1 => vesper__chrono__ete__EteElement::TraceInfo { info: Abi::get(&words[1..]), key: Abi::get(&words[2..]), spec: Abi::get(&words[3..]), cyct: Abi::get(&words[4..]) },
+            2 => vesper__chrono__ete__EteElement::TraceOn,
+            3 => vesper__chrono__ete__EteElement::Timestamp { timestamp: Abi::get(&words[1..]), cycle_count: Abi::get(&words[2..]) },
+            4 => vesper__chrono__ete__EteElement::Context(Abi::get(&words[1..])),
+            5 => vesper__chrono__ete__EteElement::Address { address: Abi::get(&words[1..]), isa: Abi::get(&words[2..]) },
+            6 => vesper__chrono__ete__EteElement::Atom { executed: Abi::get(&words[1..]) },
+            7 => vesper__chrono__ete__EteElement::Exception { exception_type: Abi::get(&words[1..]), preferred_return: Abi::get(&words[2..]), isa: Abi::get(&words[3..]) },
+            8 => vesper__chrono__ete__EteElement::ExceptionReturn,
+            9 => vesper__chrono__ete__EteElement::Event { mask: Abi::get(&words[1..]) },
+            10 => vesper__chrono__ete__EteElement::StreamOverflow,
+            11 => vesper__chrono__ete__EteElement::Discard,
+            tag => panic!("invalid vesper__chrono__ete__EteElement tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono__ete__EteElementAt { pub offset: u64, pub element: vesper__chrono__ete__EteElement }
+
+impl Abi for vesper__chrono__ete__EteElementAt {
+    const WORDS: usize = 9;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.offset, &mut out[0..]);
+        Abi::put(&self.element, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono__ete__EteElementAt { offset: Abi::get(&words[0..]), element: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__ete__EteError {
+    Truncated { offset: u64, needed: u64, available: u64 },
+    NotSynchronized { offset: u64 },
+    NoSync,
+    MalformedExtension { offset: u64 },
+    Unsupported { offset: u64, header: u8 },
+    Reserved { offset: u64, header: u8 },
+    FieldTooLong { offset: u64 },
+    ExceptionWithoutAddress { offset: u64 },
+    EmptyAddressHistory { offset: u64 },
+}
+
+impl Abi for vesper__chrono__ete__EteError {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__ete__EteError::Truncated { offset: f0, needed: f1, available: f2 } => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+                Abi::put(f2, &mut out[3..]);
+            }
+            vesper__chrono__ete__EteError::NotSynchronized { offset: f0 } => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ete__EteError::NoSync => {
+                out[0] = 2;
+            }
+            vesper__chrono__ete__EteError::MalformedExtension { offset: f0 } => {
+                out[0] = 3;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ete__EteError::Unsupported { offset: f0, header: f1 } => {
+                out[0] = 4;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ete__EteError::Reserved { offset: f0, header: f1 } => {
+                out[0] = 5;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ete__EteError::FieldTooLong { offset: f0 } => {
+                out[0] = 6;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ete__EteError::ExceptionWithoutAddress { offset: f0 } => {
+                out[0] = 7;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ete__EteError::EmptyAddressHistory { offset: f0 } => {
+                out[0] = 8;
+                Abi::put(f0, &mut out[1..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__ete__EteError::Truncated { offset: Abi::get(&words[1..]), needed: Abi::get(&words[2..]), available: Abi::get(&words[3..]) },
+            1 => vesper__chrono__ete__EteError::NotSynchronized { offset: Abi::get(&words[1..]) },
+            2 => vesper__chrono__ete__EteError::NoSync,
+            3 => vesper__chrono__ete__EteError::MalformedExtension { offset: Abi::get(&words[1..]) },
+            4 => vesper__chrono__ete__EteError::Unsupported { offset: Abi::get(&words[1..]), header: Abi::get(&words[2..]) },
+            5 => vesper__chrono__ete__EteError::Reserved { offset: Abi::get(&words[1..]), header: Abi::get(&words[2..]) },
+            6 => vesper__chrono__ete__EteError::FieldTooLong { offset: Abi::get(&words[1..]) },
+            7 => vesper__chrono__ete__EteError::ExceptionWithoutAddress { offset: Abi::get(&words[1..]) },
+            8 => vesper__chrono__ete__EteError::EmptyAddressHistory { offset: Abi::get(&words[1..]) },
+            tag => panic!("invalid vesper__chrono__ete__EteError tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__ete__InstructionSet {
+    Is0,
+    Is1,
+}
+
+impl Abi for vesper__chrono__ete__InstructionSet {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__ete__InstructionSet::Is0 => {
+                out[0] = 0;
+            }
+            vesper__chrono__ete__InstructionSet::Is1 => {
+                out[0] = 1;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__ete__InstructionSet::Is0,
+            1 => vesper__chrono__ete__InstructionSet::Is1,
+            tag => panic!("invalid vesper__chrono__ete__InstructionSet tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__ete__VmidWidth {
+    Bits8,
+    Bits16,
+    Bits32,
+}
+
+impl Abi for vesper__chrono__ete__VmidWidth {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__ete__VmidWidth::Bits8 => {
+                out[0] = 0;
+            }
+            vesper__chrono__ete__VmidWidth::Bits16 => {
+                out[0] = 1;
+            }
+            vesper__chrono__ete__VmidWidth::Bits32 => {
+                out[0] = 2;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__ete__VmidWidth::Bits8,
+            1 => vesper__chrono__ete__VmidWidth::Bits16,
+            2 => vesper__chrono__ete__VmidWidth::Bits32,
+            tag => panic!("invalid vesper__chrono__ete__VmidWidth tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__ipt_1flow__PtFlowError {
+    InvalidSegment { base: u64 },
+    OutsideImage { ip: u64, packet_index: u64 },
+    BadInstruction { ip: u64 },
+    ExpectedTnt { ip: u64, found: u64 },
+    ExpectedTip { ip: u64, found: u64 },
+    BadCompressedReturn { ip: u64 },
+    UnexpectedPacket { packet_index: u64 },
+    Desynchronized { expected: u64, found: u64, packet_index: u64 },
+    SuppressedTarget { packet_index: u64 },
+    Transaction,
+    TransactionInsn { ip: u64 },
+    Budget { limit: u64 },
+    UnusedTnt { bits: u64 },
+}
+
+impl Abi for vesper__chrono__ipt_1flow__PtFlowError {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__ipt_1flow__PtFlowError::InvalidSegment { base: f0 } => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ipt_1flow__PtFlowError::OutsideImage { ip: f0, packet_index: f1 } => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ipt_1flow__PtFlowError::BadInstruction { ip: f0 } => {
+                out[0] = 2;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ipt_1flow__PtFlowError::ExpectedTnt { ip: f0, found: f1 } => {
+                out[0] = 3;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ipt_1flow__PtFlowError::ExpectedTip { ip: f0, found: f1 } => {
+                out[0] = 4;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ipt_1flow__PtFlowError::BadCompressedReturn { ip: f0 } => {
+                out[0] = 5;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ipt_1flow__PtFlowError::UnexpectedPacket { packet_index: f0 } => {
+                out[0] = 6;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ipt_1flow__PtFlowError::Desynchronized { expected: f0, found: f1, packet_index: f2 } => {
+                out[0] = 7;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+                Abi::put(f2, &mut out[3..]);
+            }
+            vesper__chrono__ipt_1flow__PtFlowError::SuppressedTarget { packet_index: f0 } => {
+                out[0] = 8;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ipt_1flow__PtFlowError::Transaction => {
+                out[0] = 9;
+            }
+            vesper__chrono__ipt_1flow__PtFlowError::TransactionInsn { ip: f0 } => {
+                out[0] = 10;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ipt_1flow__PtFlowError::Budget { limit: f0 } => {
+                out[0] = 11;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ipt_1flow__PtFlowError::UnusedTnt { bits: f0 } => {
+                out[0] = 12;
+                Abi::put(f0, &mut out[1..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__ipt_1flow__PtFlowError::InvalidSegment { base: Abi::get(&words[1..]) },
+            1 => vesper__chrono__ipt_1flow__PtFlowError::OutsideImage { ip: Abi::get(&words[1..]), packet_index: Abi::get(&words[2..]) },
+            2 => vesper__chrono__ipt_1flow__PtFlowError::BadInstruction { ip: Abi::get(&words[1..]) },
+            3 => vesper__chrono__ipt_1flow__PtFlowError::ExpectedTnt { ip: Abi::get(&words[1..]), found: Abi::get(&words[2..]) },
+            4 => vesper__chrono__ipt_1flow__PtFlowError::ExpectedTip { ip: Abi::get(&words[1..]), found: Abi::get(&words[2..]) },
+            5 => vesper__chrono__ipt_1flow__PtFlowError::BadCompressedReturn { ip: Abi::get(&words[1..]) },
+            6 => vesper__chrono__ipt_1flow__PtFlowError::UnexpectedPacket { packet_index: Abi::get(&words[1..]) },
+            7 => vesper__chrono__ipt_1flow__PtFlowError::Desynchronized { expected: Abi::get(&words[1..]), found: Abi::get(&words[2..]), packet_index: Abi::get(&words[3..]) },
+            8 => vesper__chrono__ipt_1flow__PtFlowError::SuppressedTarget { packet_index: Abi::get(&words[1..]) },
+            9 => vesper__chrono__ipt_1flow__PtFlowError::Transaction,
+            10 => vesper__chrono__ipt_1flow__PtFlowError::TransactionInsn { ip: Abi::get(&words[1..]) },
+            11 => vesper__chrono__ipt_1flow__PtFlowError::Budget { limit: Abi::get(&words[1..]) },
+            12 => vesper__chrono__ipt_1flow__PtFlowError::UnusedTnt { bits: Abi::get(&words[1..]) },
+            tag => panic!("invalid vesper__chrono__ipt_1flow__PtFlowError tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__ipt__IpCompression {
+    Suppressed,
+    Update16,
+    Update32,
+    Sext48,
+    Update48,
+    Full,
+}
+
+impl Abi for vesper__chrono__ipt__IpCompression {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__ipt__IpCompression::Suppressed => {
+                out[0] = 0;
+            }
+            vesper__chrono__ipt__IpCompression::Update16 => {
+                out[0] = 1;
+            }
+            vesper__chrono__ipt__IpCompression::Update32 => {
+                out[0] = 2;
+            }
+            vesper__chrono__ipt__IpCompression::Sext48 => {
+                out[0] = 3;
+            }
+            vesper__chrono__ipt__IpCompression::Update48 => {
+                out[0] = 4;
+            }
+            vesper__chrono__ipt__IpCompression::Full => {
+                out[0] = 5;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__ipt__IpCompression::Suppressed,
+            1 => vesper__chrono__ipt__IpCompression::Update16,
+            2 => vesper__chrono__ipt__IpCompression::Update32,
+            3 => vesper__chrono__ipt__IpCompression::Sext48,
+            4 => vesper__chrono__ipt__IpCompression::Update48,
+            5 => vesper__chrono__ipt__IpCompression::Full,
+            tag => panic!("invalid vesper__chrono__ipt__IpCompression tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__ipt__IpPacketKind {
+    Tip,
+    TipPge,
+    TipPgd,
+    Fup,
+}
+
+impl Abi for vesper__chrono__ipt__IpPacketKind {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__ipt__IpPacketKind::Tip => {
+                out[0] = 0;
+            }
+            vesper__chrono__ipt__IpPacketKind::TipPge => {
+                out[0] = 1;
+            }
+            vesper__chrono__ipt__IpPacketKind::TipPgd => {
+                out[0] = 2;
+            }
+            vesper__chrono__ipt__IpPacketKind::Fup => {
+                out[0] = 3;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__ipt__IpPacketKind::Tip,
+            1 => vesper__chrono__ipt__IpPacketKind::TipPge,
+            2 => vesper__chrono__ipt__IpPacketKind::TipPgd,
+            3 => vesper__chrono__ipt__IpPacketKind::Fup,
+            tag => panic!("invalid vesper__chrono__ipt__IpPacketKind tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__ipt__PtError {
+    PtTruncated { offset: u64, needed: u64, available: u64 },
+    PtNotSynchronized { offset: u64 },
+    NoPsb,
+    UnknownPacket { offset: u64, byte: u8 },
+    UnknownExtended { offset: u64, opcode: u8 },
+    MalformedPsb { offset: u64 },
+    ReservedIpBytes { offset: u64, ip_bytes: u8 },
+    EmptyTnt { offset: u64 },
+    ReservedMode { offset: u64, leaf: u8 },
+    CycOverflow { offset: u64 },
+    ReservedBits { offset: u64 },
+}
+
+impl Abi for vesper__chrono__ipt__PtError {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__ipt__PtError::PtTruncated { offset: f0, needed: f1, available: f2 } => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+                Abi::put(f2, &mut out[3..]);
+            }
+            vesper__chrono__ipt__PtError::PtNotSynchronized { offset: f0 } => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ipt__PtError::NoPsb => {
+                out[0] = 2;
+            }
+            vesper__chrono__ipt__PtError::UnknownPacket { offset: f0, byte: f1 } => {
+                out[0] = 3;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ipt__PtError::UnknownExtended { offset: f0, opcode: f1 } => {
+                out[0] = 4;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ipt__PtError::MalformedPsb { offset: f0 } => {
+                out[0] = 5;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ipt__PtError::ReservedIpBytes { offset: f0, ip_bytes: f1 } => {
+                out[0] = 6;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ipt__PtError::EmptyTnt { offset: f0 } => {
+                out[0] = 7;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ipt__PtError::ReservedMode { offset: f0, leaf: f1 } => {
+                out[0] = 8;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ipt__PtError::CycOverflow { offset: f0 } => {
+                out[0] = 9;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ipt__PtError::ReservedBits { offset: f0 } => {
+                out[0] = 10;
+                Abi::put(f0, &mut out[1..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__ipt__PtError::PtTruncated { offset: Abi::get(&words[1..]), needed: Abi::get(&words[2..]), available: Abi::get(&words[3..]) },
+            1 => vesper__chrono__ipt__PtError::PtNotSynchronized { offset: Abi::get(&words[1..]) },
+            2 => vesper__chrono__ipt__PtError::NoPsb,
+            3 => vesper__chrono__ipt__PtError::UnknownPacket { offset: Abi::get(&words[1..]), byte: Abi::get(&words[2..]) },
+            4 => vesper__chrono__ipt__PtError::UnknownExtended { offset: Abi::get(&words[1..]), opcode: Abi::get(&words[2..]) },
+            5 => vesper__chrono__ipt__PtError::MalformedPsb { offset: Abi::get(&words[1..]) },
+            6 => vesper__chrono__ipt__PtError::ReservedIpBytes { offset: Abi::get(&words[1..]), ip_bytes: Abi::get(&words[2..]) },
+            7 => vesper__chrono__ipt__PtError::EmptyTnt { offset: Abi::get(&words[1..]) },
+            8 => vesper__chrono__ipt__PtError::ReservedMode { offset: Abi::get(&words[1..]), leaf: Abi::get(&words[2..]) },
+            9 => vesper__chrono__ipt__PtError::CycOverflow { offset: Abi::get(&words[1..]) },
+            10 => vesper__chrono__ipt__PtError::ReservedBits { offset: Abi::get(&words[1..]) },
+            tag => panic!("invalid vesper__chrono__ipt__PtError tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__ipt__PtPacket {
+    Pad,
+    Psb,
+    PsbEnd,
+    Tnt { tnt: vesper__chrono__ipt__Tnt, long: bool },
+    Ip { kind: vesper__chrono__ipt__IpPacketKind, compression: vesper__chrono__ipt__IpCompression, ip: Option<u64> },
+    Pip { cr3: u64, non_root: bool },
+    ModeExec { cs_l: bool, cs_d: bool },
+    ModeTsx { in_tx: bool, tx_abort: bool },
+    Cbr { ratio: u8 },
+    Tsc { tsc: u64 },
+    Mtc { ctc: u8 },
+    Cyc { cycles: u64 },
+    Tma { ctc: u16, fast_counter: u16 },
+    Ovf,
+    TraceStop,
+}
+
+impl Abi for vesper__chrono__ipt__PtPacket {
+    const WORDS: usize = 5;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__ipt__PtPacket::Pad => {
+                out[0] = 0;
+            }
+            vesper__chrono__ipt__PtPacket::Psb => {
+                out[0] = 1;
+            }
+            vesper__chrono__ipt__PtPacket::PsbEnd => {
+                out[0] = 2;
+            }
+            vesper__chrono__ipt__PtPacket::Tnt { tnt: f0, long: f1 } => {
+                out[0] = 3;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[3..]);
+            }
+            vesper__chrono__ipt__PtPacket::Ip { kind: f0, compression: f1, ip: f2 } => {
+                out[0] = 4;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+                Abi::put(f2, &mut out[3..]);
+            }
+            vesper__chrono__ipt__PtPacket::Pip { cr3: f0, non_root: f1 } => {
+                out[0] = 5;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ipt__PtPacket::ModeExec { cs_l: f0, cs_d: f1 } => {
+                out[0] = 6;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ipt__PtPacket::ModeTsx { in_tx: f0, tx_abort: f1 } => {
+                out[0] = 7;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ipt__PtPacket::Cbr { ratio: f0 } => {
+                out[0] = 8;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ipt__PtPacket::Tsc { tsc: f0 } => {
+                out[0] = 9;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ipt__PtPacket::Mtc { ctc: f0 } => {
+                out[0] = 10;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ipt__PtPacket::Cyc { cycles: f0 } => {
+                out[0] = 11;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__ipt__PtPacket::Tma { ctc: f0, fast_counter: f1 } => {
+                out[0] = 12;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            vesper__chrono__ipt__PtPacket::Ovf => {
+                out[0] = 13;
+            }
+            vesper__chrono__ipt__PtPacket::TraceStop => {
+                out[0] = 14;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__ipt__PtPacket::Pad,
+            1 => vesper__chrono__ipt__PtPacket::Psb,
+            2 => vesper__chrono__ipt__PtPacket::PsbEnd,
+            3 => vesper__chrono__ipt__PtPacket::Tnt { tnt: Abi::get(&words[1..]), long: Abi::get(&words[3..]) },
+            4 => vesper__chrono__ipt__PtPacket::Ip { kind: Abi::get(&words[1..]), compression: Abi::get(&words[2..]), ip: Abi::get(&words[3..]) },
+            5 => vesper__chrono__ipt__PtPacket::Pip { cr3: Abi::get(&words[1..]), non_root: Abi::get(&words[2..]) },
+            6 => vesper__chrono__ipt__PtPacket::ModeExec { cs_l: Abi::get(&words[1..]), cs_d: Abi::get(&words[2..]) },
+            7 => vesper__chrono__ipt__PtPacket::ModeTsx { in_tx: Abi::get(&words[1..]), tx_abort: Abi::get(&words[2..]) },
+            8 => vesper__chrono__ipt__PtPacket::Cbr { ratio: Abi::get(&words[1..]) },
+            9 => vesper__chrono__ipt__PtPacket::Tsc { tsc: Abi::get(&words[1..]) },
+            10 => vesper__chrono__ipt__PtPacket::Mtc { ctc: Abi::get(&words[1..]) },
+            11 => vesper__chrono__ipt__PtPacket::Cyc { cycles: Abi::get(&words[1..]) },
+            12 => vesper__chrono__ipt__PtPacket::Tma { ctc: Abi::get(&words[1..]), fast_counter: Abi::get(&words[2..]) },
+            13 => vesper__chrono__ipt__PtPacket::Ovf,
+            14 => vesper__chrono__ipt__PtPacket::TraceStop,
+            tag => panic!("invalid vesper__chrono__ipt__PtPacket tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono__ipt__PtPacketAt { pub offset: u64, pub len: u64, pub packet: vesper__chrono__ipt__PtPacket }
+
+impl Abi for vesper__chrono__ipt__PtPacketAt {
+    const WORDS: usize = 7;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.offset, &mut out[0..]);
+        Abi::put(&self.len, &mut out[1..]);
+        Abi::put(&self.packet, &mut out[2..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono__ipt__PtPacketAt { offset: Abi::get(&words[0..]), len: Abi::get(&words[1..]), packet: Abi::get(&words[2..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono__ipt__Tnt { pub bits: u64, pub count: u8 }
+
+impl Abi for vesper__chrono__ipt__Tnt {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.bits, &mut out[0..]);
+        Abi::put(&self.count, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono__ipt__Tnt { bits: Abi::get(&words[0..]), count: Abi::get(&words[1..]) }
+    }
+}
+
 const _: () = assert!(<ArenaDeltaCheckResult as Abi>::WORDS == 3);
+const _: () = assert!(<CheckpointHeader as Abi>::WORDS == 10);
+const _: () = assert!(<FlowSummary as Abi>::WORDS == 4);
+const _: () = assert!(<JournalHeader as Abi>::WORDS == 8);
+const _: () = assert!(<Option<RestoreFault> as Abi>::WORDS == 13);
+const _: () = assert!(<Option<vesper__chrono__ete_1flow__A64Flow> as Abi>::WORDS == 4);
+const _: () = assert!(<Option<vesper__chrono__ete__EteError> as Abi>::WORDS == 5);
+const _: () = assert!(<Option<vesper__chrono__ipt__PtError> as Abi>::WORDS == 5);
+const _: () = assert!(<RestoreFault as Abi>::WORDS == 12);
+const _: () = assert!(<Result<CheckpointHeader, vesper__chrono__checkpoint__CheckpointFault> as Abi>::WORDS == 11);
+const _: () = assert!(<Result<FlowSummary, vesper__chrono__ete_1flow__EteFlowError> as Abi>::WORDS == 5);
+const _: () = assert!(<Result<FlowSummary, vesper__chrono__ipt_1flow__PtFlowError> as Abi>::WORDS == 5);
+const _: () = assert!(<Result<u64, RestoreFault> as Abi>::WORDS == 13);
+const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u32 as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__chrono__checkpoint__CheckpointFault as Abi>::WORDS == 4);
+const _: () = assert!(<vesper__chrono__checkpoint__CheckpointLimits as Abi>::WORDS == 4);
+const _: () = assert!(<vesper__chrono__checkpoint__LimitField as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__chrono__checkpoint__ParkPoint as Abi>::WORDS == 5);
+const _: () = assert!(<vesper__chrono__checkpoint__StackWord as Abi>::WORDS == 2);
+const _: () = assert!(<vesper__chrono__ete_1flow__A64Flow as Abi>::WORDS == 3);
+const _: () = assert!(<vesper__chrono__ete_1flow__Branch as Abi>::WORDS == 10);
+const _: () = assert!(<vesper__chrono__ete_1flow__BranchKind as Abi>::WORDS == 2);
+const _: () = assert!(<vesper__chrono__ete_1flow__EteFlowError as Abi>::WORDS == 4);
+const _: () = assert!(<vesper__chrono__ete__EteContext as Abi>::WORDS == 7);
+const _: () = assert!(<vesper__chrono__ete__EteElement as Abi>::WORDS == 8);
+const _: () = assert!(<vesper__chrono__ete__EteElementAt as Abi>::WORDS == 9);
+const _: () = assert!(<vesper__chrono__ete__EteError as Abi>::WORDS == 4);
+const _: () = assert!(<vesper__chrono__ete__InstructionSet as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__chrono__ete__VmidWidth as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__chrono__ipt_1flow__PtFlowError as Abi>::WORDS == 4);
+const _: () = assert!(<vesper__chrono__ipt__IpCompression as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__chrono__ipt__IpPacketKind as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__chrono__ipt__PtError as Abi>::WORDS == 4);
+const _: () = assert!(<vesper__chrono__ipt__PtPacket as Abi>::WORDS == 5);
+const _: () = assert!(<vesper__chrono__ipt__PtPacketAt as Abi>::WORDS == 7);
+const _: () = assert!(<vesper__chrono__ipt__Tnt as Abi>::WORDS == 2);
 
 unsafe extern "C" {
     fn vesper_chrono_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_chrono_seq_free(seq: i64) -> i64;
     fn vesper_chrono_live_allocations() -> i64;
     fn vesper_chrono_chrono_capture_parse_format(text: *mut u64) -> i64;
+    fn vesper_chrono_chrono_checkpoint_decode(result: *mut u64, bytes: *mut u64, limits: *mut u64, parked: *mut u64, data: *mut u64, words: *mut u64, entries: *mut u64, frames: *mut u64, image: *mut u64) -> i64;
+    fn vesper_chrono_chrono_checkpoint_encode(header: *mut u64, parked: *mut u64, data: *mut u64, words: *mut u64, entries: *mut u64, frames: *mut u64, image: *mut u64, bytes: *mut u64) -> i64;
+    fn vesper_chrono_chrono_classify_a64(result: *mut u64, pc: i64, insn: i64) -> i64;
     fn vesper_chrono_chrono_code_image_can_add(existing: *mut u64, base: i64, len: i64) -> i64;
     fn vesper_chrono_chrono_code_image_locate(existing: *mut u64, ip: i64) -> i64;
+    fn vesper_chrono_chrono_decode_ete(result: *mut u64, bytes: *mut u64, resync: i64, width: *mut u64, decoded: *mut u64) -> i64;
+    fn vesper_chrono_chrono_decode_pt(result: *mut u64, bytes: *mut u64, resync: i64, decoded: *mut u64) -> i64;
+    fn vesper_chrono_chrono_reconstruct_ete(result: *mut u64, elements: *mut u64, layout: *mut u64, bytes: *mut u64, max_instructions: i64, max_call_depth: i64, branches: *mut u64) -> i64;
+    fn vesper_chrono_chrono_reconstruct_pt(result: *mut u64, packets: *mut u64, layout: *mut u64, bytes: *mut u64, max_instructions: i64, max_call_depth: i64, branches: *mut u64) -> i64;
+    fn vesper_chrono_chrono_stack_displacement(result: *mut u64, original: *mut u64, rebuilt: *mut u64, fixed: i64) -> i64;
     fn vesper_chrono_chrono_tracked_arena_delta_check(result: *mut u64, arena_len: i64, arena_shard_len: i64, arena_shard_count: i64, arena_epoch: i64, delta_len: i64, delta_shard_len: i64, delta_epoch: i64, is_keyframe: i64, require_keyframe: i64, shard_pairs: *mut u64) -> i64;
+    fn vesper_chrono_chrono_tracked_arena_dirty(shard_count: i64, pages_per_shard: i64, pending: *mut u64, pages: *mut u64) -> i64;
     fn vesper_chrono_chrono_tracked_arena_geometry(len: i64, shard_len: i64, page: i64, min_shard_len: i64, max_shard_len: i64) -> i64;
+    fn vesper_chrono_chrono_verify_journal(result: *mut u64, index: i64, entry: *mut u64, found: *mut u64, data_len: i64) -> i64;
+    fn vesper_chrono_chrono_verify_rebuilt(result: *mut u64, saved: *mut u64, saved_frame: *mut u64, saved_size: i64, saved_words: *mut u64, current: *mut u64, current_frame: *mut u64, current_size: i64, current_words: *mut u64) -> i64;
     fn vesper_chrono_deformat(bytes: *mut u64, mode: i64, max_output: i64, data: *mut u64, runs: *mut u64, w: *mut u64) -> i64;
     fn vesper_chrono_hello_chrono() -> i64;
     fn vesper_chrono_x86_decode(bytes: *mut u64, bitness: i64, ip: i64, w: *mut u64) -> i64;
@@ -59,6 +1255,39 @@ pub fn chrono_capture_parse_format(text: &[u8]) -> u64 {
     raw as u64
 }
 
+/// Calls `chrono_checkpoint_decode` of the Vesper library `chrono` (`vesper_chrono_chrono_checkpoint_decode`).
+pub fn chrono_checkpoint_decode(bytes: &[u8], limits: vesper__chrono__checkpoint__CheckpointLimits, parked: &mut Vec<u8>, data: &mut Vec<u8>, words: &mut Vec<vesper__chrono__checkpoint__StackWord>, entries: &mut Vec<JournalHeader>, frames: &mut Vec<u8>, image: &mut Vec<u8>) -> Result<CheckpointHeader, vesper__chrono__checkpoint__CheckpointFault> {
+    let mut result = [0u64; 11];
+    let mut arg_limits = [0u64; <vesper__chrono__checkpoint__CheckpointLimits as Abi>::WORDS];
+    Abi::put(&limits, &mut arg_limits);
+    // SAFETY: `vesper_chrono_chrono_checkpoint_decode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_seq_mut(RUNTIME, parked, |seq_parked| vesper_port_abi::with_seq_mut(RUNTIME, data, |seq_data| vesper_port_abi::with_seq_mut(RUNTIME, words, |seq_words| vesper_port_abi::with_seq_mut(RUNTIME, entries, |seq_entries| vesper_port_abi::with_seq_mut(RUNTIME, frames, |seq_frames| vesper_port_abi::with_seq_mut(RUNTIME, image, |seq_image| unsafe { vesper_chrono_chrono_checkpoint_decode(result.as_mut_ptr(), view_bytes, arg_limits.as_mut_ptr(), seq_parked, seq_data, seq_words, seq_entries, seq_frames, seq_image) })))))));
+    <Result<CheckpointHeader, vesper__chrono__checkpoint__CheckpointFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_checkpoint_encode` of the Vesper library `chrono` (`vesper_chrono_chrono_checkpoint_encode`).
+pub fn chrono_checkpoint_encode(header: CheckpointHeader, parked: &[u8], data: &[u8], words: &[vesper__chrono__checkpoint__StackWord], entries: &[JournalHeader], frames: &[u8], image: &[u8], bytes: &mut Vec<u8>) -> bool {
+    let mut arg_header = [0u64; <CheckpointHeader as Abi>::WORDS];
+    Abi::put(&header, &mut arg_header);
+    // SAFETY: `vesper_chrono_chrono_checkpoint_encode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(parked, |view_parked| vesper_port_abi::with_slice(data, |view_data| vesper_port_abi::with_slice(words, |view_words| vesper_port_abi::with_slice(entries, |view_entries| vesper_port_abi::with_slice(frames, |view_frames| vesper_port_abi::with_slice(image, |view_image| vesper_port_abi::with_seq_mut(RUNTIME, bytes, |seq_bytes| unsafe { vesper_chrono_chrono_checkpoint_encode(arg_header.as_mut_ptr(), view_parked, view_data, view_words, view_entries, view_frames, view_image, seq_bytes) })))))));
+    raw != 0
+}
+
+/// Calls `chrono_classify_a64` of the Vesper library `chrono` (`vesper_chrono_chrono_classify_a64`).
+pub fn chrono_classify_a64(pc: u64, insn: u32) -> Option<vesper__chrono__ete_1flow__A64Flow> {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_chrono_chrono_classify_a64` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_classify_a64(result.as_mut_ptr(), pc as i64, insn as i64) };
+    <Option<vesper__chrono__ete_1flow__A64Flow> as Abi>::get(&result[0..])
+}
+
 /// Calls `chrono_code_image_can_add` of the Vesper library `chrono` (`vesper_chrono_chrono_code_image_can_add`).
 pub fn chrono_code_image_can_add(existing: &[u64], base: u64, len: u64) -> u64 {
     // SAFETY: `vesper_chrono_chrono_code_image_can_add` has exactly this signature in the export ABI; every
@@ -77,6 +1306,62 @@ pub fn chrono_code_image_locate(existing: &[u64], ip: u64) -> u64 {
     raw as u64
 }
 
+/// Calls `chrono_decode_ete` of the Vesper library `chrono` (`vesper_chrono_chrono_decode_ete`).
+pub fn chrono_decode_ete(bytes: &[u8], resync: bool, width: vesper__chrono__ete__VmidWidth, decoded: &mut Vec<vesper__chrono__ete__EteElementAt>) -> Option<vesper__chrono__ete__EteError> {
+    let mut result = [0u64; 5];
+    let mut arg_width = [0u64; <vesper__chrono__ete__VmidWidth as Abi>::WORDS];
+    Abi::put(&width, &mut arg_width);
+    // SAFETY: `vesper_chrono_chrono_decode_ete` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_seq_mut(RUNTIME, decoded, |seq_decoded| unsafe { vesper_chrono_chrono_decode_ete(result.as_mut_ptr(), view_bytes, resync as i64, arg_width.as_mut_ptr(), seq_decoded) }));
+    <Option<vesper__chrono__ete__EteError> as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_decode_pt` of the Vesper library `chrono` (`vesper_chrono_chrono_decode_pt`).
+pub fn chrono_decode_pt(bytes: &[u8], resync: bool, decoded: &mut Vec<vesper__chrono__ipt__PtPacketAt>) -> Option<vesper__chrono__ipt__PtError> {
+    let mut result = [0u64; 5];
+    // SAFETY: `vesper_chrono_chrono_decode_pt` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_seq_mut(RUNTIME, decoded, |seq_decoded| unsafe { vesper_chrono_chrono_decode_pt(result.as_mut_ptr(), view_bytes, resync as i64, seq_decoded) }));
+    <Option<vesper__chrono__ipt__PtError> as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_reconstruct_ete` of the Vesper library `chrono` (`vesper_chrono_chrono_reconstruct_ete`).
+pub fn chrono_reconstruct_ete(elements: &[vesper__chrono__ete__EteElementAt], layout: &[u64], bytes: &[u8], max_instructions: u64, max_call_depth: u64, branches: &mut Vec<vesper__chrono__ete_1flow__Branch>) -> Result<FlowSummary, vesper__chrono__ete_1flow__EteFlowError> {
+    let mut result = [0u64; 5];
+    // SAFETY: `vesper_chrono_chrono_reconstruct_ete` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(elements, |view_elements| vesper_port_abi::with_slice(layout, |view_layout| vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_seq_mut(RUNTIME, branches, |seq_branches| unsafe { vesper_chrono_chrono_reconstruct_ete(result.as_mut_ptr(), view_elements, view_layout, view_bytes, max_instructions as i64, max_call_depth as i64, seq_branches) }))));
+    <Result<FlowSummary, vesper__chrono__ete_1flow__EteFlowError> as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_reconstruct_pt` of the Vesper library `chrono` (`vesper_chrono_chrono_reconstruct_pt`).
+pub fn chrono_reconstruct_pt(packets: &[vesper__chrono__ipt__PtPacketAt], layout: &[u64], bytes: &[u8], max_instructions: u64, max_call_depth: u64, branches: &mut Vec<vesper__chrono__ete_1flow__Branch>) -> Result<FlowSummary, vesper__chrono__ipt_1flow__PtFlowError> {
+    let mut result = [0u64; 5];
+    // SAFETY: `vesper_chrono_chrono_reconstruct_pt` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(packets, |view_packets| vesper_port_abi::with_slice(layout, |view_layout| vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_seq_mut(RUNTIME, branches, |seq_branches| unsafe { vesper_chrono_chrono_reconstruct_pt(result.as_mut_ptr(), view_packets, view_layout, view_bytes, max_instructions as i64, max_call_depth as i64, seq_branches) }))));
+    <Result<FlowSummary, vesper__chrono__ipt_1flow__PtFlowError> as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_stack_displacement` of the Vesper library `chrono` (`vesper_chrono_chrono_stack_displacement`).
+pub fn chrono_stack_displacement(original: Option<u64>, rebuilt: Option<u64>, fixed: bool) -> Result<u64, RestoreFault> {
+    let mut result = [0u64; 13];
+    let mut arg_original = [0u64; <Option<u64> as Abi>::WORDS];
+    Abi::put(&original, &mut arg_original);
+    let mut arg_rebuilt = [0u64; <Option<u64> as Abi>::WORDS];
+    Abi::put(&rebuilt, &mut arg_rebuilt);
+    // SAFETY: `vesper_chrono_chrono_stack_displacement` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_stack_displacement(result.as_mut_ptr(), arg_original.as_mut_ptr(), arg_rebuilt.as_mut_ptr(), fixed as i64) };
+    <Result<u64, RestoreFault> as Abi>::get(&result[0..])
+}
+
 /// Calls `chrono_tracked_arena_delta_check` of the Vesper library `chrono` (`vesper_chrono_chrono_tracked_arena_delta_check`).
 pub fn chrono_tracked_arena_delta_check(arena_len: u64, arena_shard_len: u64, arena_shard_count: u64, arena_epoch: u64, delta_len: u64, delta_shard_len: u64, delta_epoch: u64, is_keyframe: bool, require_keyframe: bool, shard_pairs: &[u64]) -> ArenaDeltaCheckResult {
     let mut result = [0u64; 3];
@@ -87,6 +1372,15 @@ pub fn chrono_tracked_arena_delta_check(arena_len: u64, arena_shard_len: u64, ar
     <ArenaDeltaCheckResult as Abi>::get(&result[0..])
 }
 
+/// Calls `chrono_tracked_arena_dirty` of the Vesper library `chrono` (`vesper_chrono_chrono_tracked_arena_dirty`).
+pub fn chrono_tracked_arena_dirty(shard_count: u64, pages_per_shard: u64, pending: &[u32], pages: &[u64]) -> Vec<u32> {
+    // SAFETY: `vesper_chrono_chrono_tracked_arena_dirty` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pending, |view_pending| vesper_port_abi::with_slice(pages, |view_pages| unsafe { vesper_chrono_chrono_tracked_arena_dirty(shard_count as i64, pages_per_shard as i64, view_pending, view_pages) }));
+    unsafe { vesper_port_abi::seq_take::<u32>(RUNTIME, raw as u64) }
+}
+
 /// Calls `chrono_tracked_arena_geometry` of the Vesper library `chrono` (`vesper_chrono_chrono_tracked_arena_geometry`).
 pub fn chrono_tracked_arena_geometry(len: u64, shard_len: u64, page: u64, min_shard_len: u64, max_shard_len: u64) -> u64 {
     // SAFETY: `vesper_chrono_chrono_tracked_arena_geometry` has exactly this signature in the export ABI; every
@@ -94,6 +1388,34 @@ pub fn chrono_tracked_arena_geometry(len: u64, shard_len: u64, page: u64, min_sh
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_chrono_chrono_tracked_arena_geometry(len as i64, shard_len as i64, page as i64, min_shard_len as i64, max_shard_len as i64) };
     raw as u64
+}
+
+/// Calls `chrono_verify_journal` of the Vesper library `chrono` (`vesper_chrono_chrono_verify_journal`).
+pub fn chrono_verify_journal(index: u64, entry: JournalHeader, found: vesper__chrono__checkpoint__ParkPoint, data_len: u64) -> Option<RestoreFault> {
+    let mut result = [0u64; 13];
+    let mut arg_entry = [0u64; <JournalHeader as Abi>::WORDS];
+    Abi::put(&entry, &mut arg_entry);
+    let mut arg_found = [0u64; <vesper__chrono__checkpoint__ParkPoint as Abi>::WORDS];
+    Abi::put(&found, &mut arg_found);
+    // SAFETY: `vesper_chrono_chrono_verify_journal` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_verify_journal(result.as_mut_ptr(), index as i64, arg_entry.as_mut_ptr(), arg_found.as_mut_ptr(), data_len as i64) };
+    <Option<RestoreFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_verify_rebuilt` of the Vesper library `chrono` (`vesper_chrono_chrono_verify_rebuilt`).
+pub fn chrono_verify_rebuilt(saved: CheckpointHeader, saved_frame: &[u8], saved_size: u64, saved_words: &[vesper__chrono__checkpoint__StackWord], current: CheckpointHeader, current_frame: &[u8], current_size: u64, current_words: &[vesper__chrono__checkpoint__StackWord]) -> Option<RestoreFault> {
+    let mut result = [0u64; 13];
+    let mut arg_saved = [0u64; <CheckpointHeader as Abi>::WORDS];
+    Abi::put(&saved, &mut arg_saved);
+    let mut arg_current = [0u64; <CheckpointHeader as Abi>::WORDS];
+    Abi::put(&current, &mut arg_current);
+    // SAFETY: `vesper_chrono_chrono_verify_rebuilt` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(saved_frame, |view_saved_frame| vesper_port_abi::with_slice(saved_words, |view_saved_words| vesper_port_abi::with_slice(current_frame, |view_current_frame| vesper_port_abi::with_slice(current_words, |view_current_words| unsafe { vesper_chrono_chrono_verify_rebuilt(result.as_mut_ptr(), arg_saved.as_mut_ptr(), view_saved_frame, saved_size as i64, view_saved_words, arg_current.as_mut_ptr(), view_current_frame, current_size as i64, view_current_words) }))));
+    <Option<RestoreFault> as Abi>::get(&result[0..])
 }
 
 /// Calls `deformat` of the Vesper library `chrono` (`vesper_chrono_deformat`).

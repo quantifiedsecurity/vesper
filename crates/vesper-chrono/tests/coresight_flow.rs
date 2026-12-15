@@ -4,10 +4,41 @@
 //! decoders. No trace captured on Arm hardware is used.
 
 use vesper_chrono::BranchTimeline;
-use vesper_chrono::ete::decode_elements;
-use vesper_chrono::ete_flow::{A64Flow, EteFlowError, classify, reconstruct};
+use vesper_chrono::ete::{EteElementAt, EteError};
+use vesper_chrono::ete_flow::{A64Flow, EteFlowError};
 use vesper_chrono::formatter::{FSYNC, FormatterError, FormatterLimits, FormatterMode, deformat};
-use vesper_chrono::ipt_flow::{BranchKind, CodeImage, FlowLimits};
+use vesper_chrono::ipt_flow::{BranchKind, CodeImage, FlowLimits, FlowTrace};
+
+// Pass Vesper's typed result on to the existing reconstruction tests.
+// Check the complete Rust result first, including failures.
+fn decode_elements(bytes: &[u8]) -> Result<Vec<EteElementAt>, EteError> {
+    let actual = vesper_chrono::trace::decode_elements(bytes, false);
+    assert_eq!(
+        actual,
+        vesper_chrono::ete::decode_elements(bytes),
+        "{bytes:02x?}"
+    );
+    actual
+}
+
+fn classify(pc: u64, insn: u32) -> Option<A64Flow> {
+    let actual = vesper_chrono::trace::classify_a64(pc, insn);
+    assert_eq!(actual, vesper_chrono::ete_flow::classify(pc, insn));
+    actual
+}
+
+fn reconstruct(
+    elements: &[EteElementAt],
+    image: &CodeImage<'_>,
+    limits: &FlowLimits,
+) -> Result<FlowTrace, EteFlowError> {
+    let actual = vesper_chrono::trace::reconstruct_ete(elements, image, limits);
+    assert_eq!(
+        actual,
+        vesper_chrono::ete_flow::reconstruct(elements, image, limits)
+    );
+    actual
+}
 
 // ---- formatter encoder -------------------------------------------------
 

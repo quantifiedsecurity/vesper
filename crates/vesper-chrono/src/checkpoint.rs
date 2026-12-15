@@ -57,6 +57,9 @@ use std::fmt;
 use crate::bundle::Bundle;
 use crate::ring::{FlightRecorder, RecordError};
 
+#[cfg(vesper_port)]
+pub mod vesper;
+
 /// Image magic and format version.
 pub const CHECKPOINT_MAGIC: [u8; 8] = *b"VCHKPT\0\x01";
 pub const CHECKPOINT_VERSION: u16 = 2;
@@ -807,6 +810,38 @@ mod native {
             fresh: Fiber,
             policy: AddressPolicy,
         ) -> Result<Restored, CheckpointError> {
+            self.restore_with(fresh, policy, verify_entry, verify_rebuilt, displacement)
+        }
+
+        /// Replay the journal with the Vesper park, frame and stack checks.
+        /// The native runtime owns the fresh fiber and cancellation.
+        #[cfg(vesper_port)]
+        pub fn restore_vesper(
+            &self,
+            fresh: Fiber,
+            policy: AddressPolicy,
+        ) -> Result<Restored, CheckpointError> {
+            self.restore_with(
+                fresh,
+                policy,
+                vesper::verify_entry,
+                vesper::verify_rebuilt,
+                vesper::displacement,
+            )
+        }
+
+        fn restore_with(
+            &self,
+            fresh: Fiber,
+            policy: AddressPolicy,
+            check_entry: impl Fn(usize, &JournalEntry, ParkPoint, usize) -> Result<(), CheckpointError>,
+            check_rebuilt: impl Fn(&Self, &Self) -> Result<(), CheckpointError>,
+            check_placement: impl Fn(
+                Option<u64>,
+                Option<u64>,
+                AddressPolicy,
+            ) -> Result<i64, CheckpointError>,
+        ) -> Result<Restored, CheckpointError> {
             let mut step = RecordedActivation::start(fresh)?;
             for (i, entry) in self.journal.iter().enumerate() {
                 let mut a = match step {
@@ -822,25 +857,8 @@ mod native {
                     Ok(p) => p,
                     Err(e) => return Err(cancel(a, e)),
                 };
-                if found != entry.park {
-                    return Err(cancel(
-                        a,
-                        CheckpointError::Diverged {
-                            park_index: i,
-                            expected: entry.park,
-                            found,
-                        },
-                    ));
-                }
-                if a.parked.data().len() != entry.data.len() {
-                    let found = a.parked.data().len();
-                    return Err(cancel(
-                        a,
-                        CheckpointError::DataSize {
-                            expected: entry.data.len(),
-                            found,
-                        },
-                    ));
+                if let Err(e) = check_entry(i, entry, found, a.parked.data().len()) {
+                    return Err(cancel(a, e));
                 }
                 a.data_mut().copy_from_slice(&entry.data);
                 let r = match resumption(&a.parked, entry) {
@@ -868,51 +886,85 @@ mod native {
                 Ok(c) => c,
                 Err(e) => return Err(cancel(a, e)),
             };
-            let check = |what: &'static str, ok: bool| {
-                if ok {
-                    Ok(())
-                } else {
-                    Err(CheckpointError::Mismatch(what))
-                }
-            };
-            let verified = check("park", rebuilt.park == self.park)
-                .and_then(|_| check("generation", rebuilt.generation == self.generation))
-                .and_then(|_| check("data frame", rebuilt.data_at_park == self.data_at_park))
-                .and_then(|_| check("data frame size", rebuilt.data.len() == self.data.len()))
-                .and_then(|_| {
-                    check(
-                        "stack shape",
-                        rebuilt.stack.as_ref().map(|s| &s.words)
-                            == self.stack.as_ref().map(|s| &s.words),
-                    )
-                });
-            if let Err(e) = verified {
+            if let Err(e) = check_rebuilt(self, &rebuilt) {
                 return Err(cancel(a, e));
             }
             // Re-apply what the resumer had delivered at this park.
             let mut a = a;
             a.data_mut().copy_from_slice(&self.data);
-            let displacement = match (&self.stack, &rebuilt.stack) {
-                (Some(c), Some(r)) => r.anchor.wrapping_sub(c.anchor) as i64,
-                _ => 0,
+            let displacement = match check_placement(
+                self.stack.as_ref().map(|s| s.anchor),
+                rebuilt.stack.as_ref().map(|s| s.anchor),
+                policy,
+            ) {
+                Ok(offset) => offset,
+                Err(e) => return Err(cancel(a, e)),
             };
-            if policy == AddressPolicy::SameAddress {
-                match (&self.stack, &rebuilt.stack) {
-                    (Some(c), Some(r)) if c.anchor != r.anchor => {
-                        let error = CheckpointError::Relocated {
-                            captured: c.anchor,
-                            restored: r.anchor,
-                        };
-                        return Err(cancel(a, error));
-                    }
-                    (Some(_), Some(_)) => {}
-                    _ => return Err(cancel(a, CheckpointError::AddressUnknown)),
-                }
-            }
             Ok(Restored {
                 activation: a,
                 stack_displacement: displacement,
             })
+        }
+    }
+
+    pub(crate) fn verify_entry(
+        index: usize,
+        entry: &JournalEntry,
+        found: ParkPoint,
+        data_len: usize,
+    ) -> Result<(), CheckpointError> {
+        if found != entry.park {
+            return Err(CheckpointError::Diverged {
+                park_index: index,
+                expected: entry.park,
+                found,
+            });
+        }
+        if data_len != entry.data.len() {
+            return Err(CheckpointError::DataSize {
+                expected: entry.data.len(),
+                found: data_len,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_rebuilt(
+        saved: &ActivationCheckpoint,
+        rebuilt: &ActivationCheckpoint,
+    ) -> Result<(), CheckpointError> {
+        if rebuilt.park != saved.park {
+            return Err(CheckpointError::Mismatch("park"));
+        }
+        if rebuilt.generation != saved.generation {
+            return Err(CheckpointError::Mismatch("generation"));
+        }
+        if rebuilt.data_at_park != saved.data_at_park {
+            return Err(CheckpointError::Mismatch("data frame"));
+        }
+        if rebuilt.data.len() != saved.data.len() {
+            return Err(CheckpointError::Mismatch("data frame size"));
+        }
+        if rebuilt.stack.as_ref().map(|s| &s.words) != saved.stack.as_ref().map(|s| &s.words) {
+            return Err(CheckpointError::Mismatch("stack shape"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn displacement(
+        original: Option<u64>,
+        rebuilt: Option<u64>,
+        policy: AddressPolicy,
+    ) -> Result<i64, CheckpointError> {
+        match (original, rebuilt) {
+            (Some(captured), Some(restored)) => {
+                if policy == AddressPolicy::SameAddress && captured != restored {
+                    return Err(CheckpointError::Relocated { captured, restored });
+                }
+                Ok(restored.wrapping_sub(captured) as i64)
+            }
+            _ if policy == AddressPolicy::SameAddress => Err(CheckpointError::AddressUnknown),
+            _ => Ok(0),
         }
     }
 

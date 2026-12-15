@@ -5,7 +5,7 @@ use std::hint::black_box;
 use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
 
 use crate::formatter::{self, FRAME_LEN, FSYNC, FormatterLimits, FormatterMode};
-use crate::x86;
+use crate::{checkpoint, ete, ete_flow, ipt, ipt_flow, trace, x86};
 
 /// xorshift64*, so every run sees the same inputs.
 struct Rng(u64);
@@ -89,6 +89,7 @@ fn capture(r: &mut Rng, mode: FormatterMode, frames: usize) -> Vec<u8> {
 #[test]
 #[ignore = "point VESPER_OPENCSD_SNAPSHOTS at the pinned OpenCSD snapshot directory"]
 fn replay_recorded_coresight_frames() {
+    const A57: &str = "a57_single_step/CSTMC_TRACE_FIFO.bin";
     const SNAPSHOTS: [(&str, &str, usize); 3] = [
         (
             "Snowball/cstrace.bin",
@@ -101,7 +102,7 @@ fn replay_recorded_coresight_frames() {
             4,
         ),
         (
-            "a57_single_step/CSTMC_TRACE_FIFO.bin",
+            A57,
             "b1a9d22c6e8b05add149476864bf7ebf8fb1f2ae660d8c04c0d0bc27809be06f",
             1,
         ),
@@ -120,6 +121,84 @@ fn replay_recorded_coresight_frames() {
             reference,
             "{name}"
         );
+        for (id, stream) in &reference.streams {
+            let decoded = ete::EteDecoder::sync(stream).and_then(Iterator::collect);
+            assert_eq!(
+                trace::decode_elements(stream, true),
+                decoded,
+                "{name} source {id}"
+            );
+            if name == A57 {
+                // OpenCSD a57_single_step/device2.ini records ETM4.1,
+                // TRCIDR2=0x20001088 (32-bit VMID), trace source 0x10.
+                assert_eq!(*id, 0x10);
+                let elements =
+                    trace::decode_elements_with_vmid(stream, true, trace::VmidWidth::Bits32)
+                        .unwrap();
+                let context = ete::EteElement::Context(ete::EteContext {
+                    el: 2,
+                    sixty_four: true,
+                    non_secure: true,
+                    vmid: Some(0),
+                    context_id: Some(0),
+                });
+                let expected = [
+                    (0, ete::EteElement::Sync),
+                    (
+                        12,
+                        ete::EteElement::TraceInfo {
+                            info: 0,
+                            key: 0,
+                            spec: 0,
+                            cyct: 0,
+                        },
+                    ),
+                    (14, ete::EteElement::TraceOn),
+                    (15, context),
+                    (
+                        25,
+                        ete::EteElement::Address {
+                            address: 0xfffe_b448,
+                            isa: ete::InstructionSet::Is0,
+                        },
+                    ),
+                    (
+                        34,
+                        ete::EteElement::Exception {
+                            exception_type: 1,
+                            preferred_return: 0xfffe_b44c,
+                            isa: ete::InstructionSet::Is0,
+                        },
+                    ),
+                    (45, context),
+                    (
+                        55,
+                        ete::EteElement::Timestamp {
+                            timestamp: 49_369_280,
+                            cycle_count: None,
+                        },
+                    ),
+                ];
+                assert_eq!(
+                    elements,
+                    expected.map(|(offset, element)| ete::EteElementAt { offset, element })
+                );
+                // The only executed instruction, from the first word of
+                // a57_single_step/mem_Cortex-A57_0.bin at the device1.ini base.
+                const START: u64 = 0xfffe_b448;
+                const WORD: u32 = 0xf940_07e0;
+                let code = WORD.to_le_bytes();
+                let image = ipt_flow::CodeImage::single(START, &code);
+                let limits = ipt_flow::FlowLimits::default();
+                let flow = trace::reconstruct_ete(&elements, &image, &limits).unwrap();
+                assert_eq!(
+                    flow,
+                    ete_flow::reconstruct(&elements, &image, &limits).unwrap()
+                );
+                assert_eq!(flow.instructions, 1);
+                assert_eq!(flow.stopped_at, Some(0xfffe_b44c));
+            }
+        }
         let bytes = reference.streams.values().map(Vec::len).sum::<usize>();
         let short = FormatterLimits {
             max_output: bytes - 1,
@@ -253,6 +332,665 @@ fn abba_formatter() {
         run,
         || deformat_run(black_box(&bytes), false),
         || deformat_run(black_box(&bytes), true),
+    );
+}
+
+#[test]
+fn a64_classes_and_disjoint_segments_match_rust() {
+    const ALIGN_MASK: u64 = 3;
+    const LOW_BITS: u32 = 16;
+    let mut rng = Rng(0x64_a64);
+    for high in 0..=u16::MAX {
+        let pc = rng.next() & !ALIGN_MASK;
+        let word = (u32::from(high) << LOW_BITS) | u32::from(rng.next() as u16);
+        assert_eq!(
+            trace::classify_a64(pc, word),
+            ete_flow::classify(pc, word),
+            "{pc:#x}: {word:#x}"
+        );
+    }
+
+    const BASE: u64 = 0x2000;
+    const ADDRESS: ete::EteElementAt = ete::EteElementAt {
+        offset: 0,
+        element: ete::EteElement::Address {
+            address: BASE,
+            isa: ete::InstructionSet::Is0,
+        },
+    };
+    const NOP: u32 = 0xd503_201f;
+    const CONDITIONAL: u32 = 0x5400_0040;
+    const DIRECT: u32 = 0x1400_0001;
+    const CALL: u32 = 0x9400_0001;
+    const RET: u32 = 0xd65f_03c0;
+    const UNSUPPORTED: u32 = 0xd6bf_03e0;
+    let limits = ipt_flow::FlowLimits::default();
+    for word in [CONDITIONAL, DIRECT, CALL, RET, UNSUPPORTED] {
+        let code = [NOP.to_le_bytes(), word.to_le_bytes()].concat();
+        for split in 1..code.len() {
+            for gap in [0, 1] {
+                let mut image = ipt_flow::CodeImage::new();
+                image.add(BASE, &code[..split]).unwrap();
+                image
+                    .add(BASE + split as u64 + gap, &code[split..])
+                    .unwrap();
+                for executed in [false, true] {
+                    let stream = [
+                        ADDRESS,
+                        ete::EteElementAt {
+                            offset: 1,
+                            element: ete::EteElement::Atom { executed },
+                        },
+                    ];
+                    assert_eq!(
+                        trace::reconstruct_ete(&stream, &image, &limits),
+                        ete_flow::reconstruct(&stream, &image, &limits),
+                        "word {word:#x}, split {split}, gap {gap}, executed {executed}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "benchmark; run in release with --ignored --nocapture"]
+fn abba_ete_flow() {
+    const BASE: u64 = 0x4000;
+    const BRANCH_TO_SELF: u32 = 0x1400_0000;
+    const ATOMS: usize = 256;
+    let code = BRANCH_TO_SELF.to_le_bytes();
+    let image = ipt_flow::CodeImage::single(BASE, &code);
+    let limits = ipt_flow::FlowLimits::default();
+    let mut stream = vec![ete::EteElementAt {
+        offset: 0,
+        element: ete::EteElement::Address {
+            address: BASE,
+            isa: ete::InstructionSet::Is0,
+        },
+    }];
+    stream.extend((1..=ATOMS).map(|offset| ete::EteElementAt {
+        offset,
+        element: ete::EteElement::Atom { executed: true },
+    }));
+    let reference = ete_flow::reconstruct(&stream, &image, &limits).unwrap();
+    assert_eq!(reference.instructions, ATOMS as u64);
+    assert_eq!(
+        trace::reconstruct_ete(&stream, &image, &limits).unwrap(),
+        reference
+    );
+    report(
+        "ete_flow",
+        batch_benchmark(),
+        || {
+            ete_flow::reconstruct(black_box(&stream), &image, &limits)
+                .unwrap()
+                .instructions
+        },
+        || {
+            trace::reconstruct_ete(black_box(&stream), &image, &limits)
+                .unwrap()
+                .instructions
+        },
+    );
+}
+
+fn batch_benchmark() -> RunConfig {
+    RunConfig {
+        epochs: 30,
+        warmup_epochs: 2,
+        operations_per_window: 8,
+        max_total_calls: 100_000,
+        max_elapsed_nanos: 600_000_000_000,
+        layout_seed: 1,
+    }
+}
+
+fn pt_ip(kind: ipt::IpPacketKind, ip: Option<u64>) -> ipt::PtPacket {
+    ipt::PtPacket::Ip {
+        kind,
+        ip,
+        compression: if ip.is_some() {
+            ipt::IpCompression::Full
+        } else {
+            ipt::IpCompression::Suppressed
+        },
+    }
+}
+
+fn pt_stream(packets: impl IntoIterator<Item = ipt::PtPacket>) -> Vec<ipt::PtPacketAt> {
+    packets
+        .into_iter()
+        .enumerate()
+        .map(|(index, packet)| ipt::PtPacketAt {
+            packet,
+            // Reconstruction uses the packet index, independent of byte layout.
+            offset: index,
+            len: 1,
+        })
+        .collect()
+}
+
+#[test]
+fn pt_flow_packet_combinations_match_rust() {
+    use ipt::IpPacketKind::{Fup, Tip, TipPgd, TipPge};
+    use ipt::PtPacket::*;
+    const BASE: u64 = 0x2000;
+    // jne self; call rax; jmp rax; ret; xabort 0.
+    let code = [0x75, 0xfe, 0xff, 0xd0, 0xff, 0xe0, 0xc3, 0xc6, 0xf8, 0];
+    let image = ipt_flow::CodeImage::single(BASE, &code);
+    let short = |bits, count| Tnt {
+        tnt: ipt::Tnt { bits, count },
+        long: false,
+    };
+    let choices = [
+        short(0, 1),
+        short(1, 1),
+        short(2, 3),
+        Psb,
+        PsbEnd,
+        Ovf,
+        pt_ip(Fup, Some(BASE)),
+        pt_ip(Tip, Some(BASE + 6)),
+        pt_ip(Tip, Some(BASE + 7)),
+        pt_ip(TipPgd, Some(BASE)),
+        pt_ip(TipPgd, None),
+        pt_ip(Tip, None),
+        ModeExec {
+            cs_l: false,
+            cs_d: true,
+        },
+        ModeExec {
+            cs_l: false,
+            cs_d: false,
+        },
+        ModeTsx {
+            in_tx: true,
+            tx_abort: false,
+        },
+        Tsc { tsc: 301 },
+    ];
+    let limits = ipt_flow::FlowLimits {
+        max_instructions: 32,
+        max_call_depth: 2,
+    };
+    // Every four-packet suffix drawn from these sixteen kinds and payloads.
+    for a in choices {
+        for b in choices {
+            for c in choices {
+                for d in choices {
+                    let packets = pt_stream([pt_ip(TipPge, Some(BASE)), a, b, c, d]);
+                    assert_eq!(
+                        trace::reconstruct_pt(&packets, &image, limits),
+                        ipt_flow::reconstruct(&packets, &image, limits),
+                        "{packets:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pt_flow_return_stack_wraps_and_evicts_oldest() {
+    const BASE: u64 = 0x3000;
+    // Three nested near calls. The innermost RET returns to a RET,
+    // which returns to another RET. The final jmp needs a TIP.
+    let code = [
+        0xe8, 2, 0, 0, 0, 0xff, 0xe0, 0xe8, 1, 0, 0, 0, 0xc3, 0xe8, 1, 0, 0, 0, 0xc3, 0xc3,
+    ];
+    let image = ipt_flow::CodeImage::single(BASE, &code);
+    let packets = pt_stream([
+        pt_ip(ipt::IpPacketKind::TipPge, Some(BASE)),
+        ipt::PtPacket::Tnt {
+            tnt: ipt::Tnt { bits: 7, count: 3 },
+            long: false,
+        },
+    ]);
+    for max_call_depth in 0..=4 {
+        let limits = ipt_flow::FlowLimits {
+            max_call_depth,
+            ..Default::default()
+        };
+        let observed = trace::reconstruct_pt(&packets, &image, limits);
+        assert_eq!(observed, ipt_flow::reconstruct(&packets, &image, limits));
+        if max_call_depth < 3 {
+            assert_eq!(
+                observed,
+                Err(ipt_flow::FlowError::BadCompressedReturn {
+                    ip: BASE + [19, 18, 12][max_call_depth]
+                })
+            );
+        } else {
+            assert_eq!(observed.unwrap().stopped_at, Some(BASE + 5));
+        }
+    }
+}
+
+#[test]
+#[ignore = "benchmark; run in release with --ignored --nocapture"]
+fn abba_pt_flow() {
+    const BASE: u64 = 0x4000;
+    const BRANCH_TO_SELF: [u8; 2] = [0x75, 0xfe];
+    const PACKETS: usize = 16;
+    const BITS_PER_PACKET: u8 = 16;
+    let image = ipt_flow::CodeImage::single(BASE, &BRANCH_TO_SELF);
+    let packet = ipt::PtPacket::Tnt {
+        tnt: ipt::Tnt {
+            bits: (1 << BITS_PER_PACKET) - 1,
+            count: BITS_PER_PACKET,
+        },
+        long: true,
+    };
+    let stream = pt_stream(
+        std::iter::once(pt_ip(ipt::IpPacketKind::TipPge, Some(BASE))).chain([packet; PACKETS]),
+    );
+    let limits = ipt_flow::FlowLimits::default();
+    let reference = ipt_flow::reconstruct(&stream, &image, limits).unwrap();
+    assert_eq!(
+        reference.instructions,
+        PACKETS as u64 * u64::from(BITS_PER_PACKET) + 1
+    );
+    assert_eq!(
+        trace::reconstruct_pt(&stream, &image, limits).unwrap(),
+        reference
+    );
+    report(
+        "pt_flow",
+        batch_benchmark(),
+        || {
+            ipt_flow::reconstruct(black_box(&stream), &image, limits)
+                .unwrap()
+                .instructions
+        },
+        || {
+            trace::reconstruct_pt(black_box(&stream), &image, limits)
+                .unwrap()
+                .instructions
+        },
+    );
+}
+
+fn activation(rng: &mut Rng) -> checkpoint::ActivationCheckpoint {
+    use checkpoint::{ActivationCheckpoint, JournalEntry, ParkPoint, ResumeTag, StackShape};
+    const MAX_WORDS: u64 = 8;
+    const MAX_ENTRIES: u64 = 8;
+    const MAX_FRAME: u64 = 64;
+    const MAX_IMAGE: u64 = 2048;
+    const TAGS: [ResumeTag; 3] = [ResumeTag::Value, ResumeTag::Error, ResumeTag::Cancelled];
+
+    fn park(rng: &mut Rng) -> ParkPoint {
+        ParkPoint {
+            evidence_depth: rng.next() as u32,
+            op: rng.next() as u32,
+            flags: rng.next() as u32,
+            arg0: rng.next(),
+            arg1: rng.next(),
+        }
+    }
+    fn frame(rng: &mut Rng, max: u64) -> Vec<u8> {
+        (0..rng.below(max + 1)).map(|_| rng.next() as u8).collect()
+    }
+    ActivationCheckpoint {
+        fiber_id: rng.next(),
+        generation: rng.next(),
+        park: park(rng),
+        data_at_park: frame(rng, MAX_FRAME),
+        data: frame(rng, MAX_FRAME),
+        stack: (rng.next() & 1 != 0).then(|| StackShape {
+            anchor: rng.next(),
+            words: (0..rng.below(MAX_WORDS + 1))
+                .map(|_| (rng.next(), rng.next() as i64))
+                .collect(),
+        }),
+        journal: (0..rng.below(MAX_ENTRIES + 1))
+            .map(|_| JournalEntry {
+                park: park(rng),
+                data: frame(rng, MAX_FRAME),
+                tag: TAGS[rng.below(TAGS.len() as u64) as usize],
+                value: rng.next(),
+            })
+            .collect(),
+        image: (rng.next() & 1 != 0).then(|| frame(rng, MAX_IMAGE)),
+    }
+}
+
+#[test]
+fn checkpoint_codec_matches_layout_and_exact_failures() {
+    use checkpoint::{ActivationCheckpoint, CheckpointLimits, vesper};
+    const CASES: usize = 1024;
+    let mut rng = Rng(0xca11_ab1e);
+    let limits = CheckpointLimits::default();
+    for _ in 0..CASES {
+        let cp = activation(&mut rng);
+        let bytes = vesper::encode(&cp).unwrap();
+        assert_eq!(bytes, cp.encode());
+        assert_eq!(vesper::decode(&bytes, &limits).unwrap(), cp);
+        let tight = CheckpointLimits {
+            max_data_bytes: rng.below(96) as usize,
+            max_stack_words: rng.below(10) as usize,
+            max_journal: rng.below(10) as usize,
+            max_image_bytes: rng.below(2048) as usize,
+        };
+        assert_eq!(
+            vesper::decode(&bytes, &tight),
+            ActivationCheckpoint::decode(&bytes, &tight)
+        );
+    }
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", target_arch = "x86_64")
+))]
+#[test]
+fn restore_checks_match_rust_at_every_boundary() {
+    use checkpoint::{AddressPolicy, StackShape, vesper};
+    const CASES: usize = 1024;
+    let mut rng = Rng(0xf1be_1234);
+    for _ in 0..CASES {
+        let saved = activation(&mut rng);
+        for (index, entry) in saved.journal.iter().enumerate() {
+            let original = entry.park;
+            let mut changed = original;
+            changed.evidence_depth ^= 1;
+            for found in [original, changed] {
+                for len in [entry.data.len(), entry.data.len() + 1] {
+                    assert_eq!(
+                        vesper::verify_entry(index, entry, found, len),
+                        checkpoint::verify_entry(index, entry, found, len)
+                    );
+                }
+            }
+        }
+
+        let check = |current: &checkpoint::ActivationCheckpoint| {
+            assert_eq!(
+                vesper::verify_rebuilt(&saved, current),
+                checkpoint::verify_rebuilt(&saved, current)
+            );
+        };
+        let mut current = saved.clone();
+        current.fiber_id ^= 1;
+        if let Some(stack) = &mut current.stack {
+            stack.anchor = rng.next();
+        }
+        // These changes are valid after re-execution. Only relative words matter.
+        check(&current);
+        current.park.flags ^= 1;
+        check(&current);
+        current.park.flags ^= 1;
+        current.generation ^= 1;
+        check(&current);
+        current.generation ^= 1;
+        current.data_at_park.push(1);
+        check(&current);
+        current.data_at_park.pop();
+        current.data.push(1);
+        check(&current);
+        current.data.pop();
+        if let Some(stack) = &current.stack
+            && !stack.words.is_empty()
+        {
+            let mut modified = current.clone();
+            modified.stack.as_mut().unwrap().words[0].1 ^= 1;
+            check(&modified);
+            modified.stack.as_mut().unwrap().words[0].0 ^= 1;
+            modified.stack.as_mut().unwrap().words[0].1 ^= 1;
+            check(&modified);
+        }
+        if let Some(stack) = &mut current.stack {
+            stack.words.push((0, i64::MIN));
+            check(&current);
+            current.stack = None;
+        } else {
+            current.stack = Some(StackShape {
+                anchor: 0,
+                words: vec![],
+            });
+        }
+        check(&current);
+    }
+    let addresses = [
+        None,
+        Some(0),
+        Some(1),
+        Some(i64::MIN as u64),
+        Some(u64::MAX),
+    ];
+    for captured in addresses {
+        for restored in addresses {
+            for policy in [AddressPolicy::Reexecuted, AddressPolicy::SameAddress] {
+                assert_eq!(
+                    vesper::displacement(captured, restored, policy),
+                    checkpoint::displacement(captured, restored, policy)
+                );
+            }
+        }
+    }
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", target_arch = "x86_64")
+))]
+#[test]
+#[ignore = "benchmark; run in release with --ignored --nocapture"]
+fn abba_restore_validation() {
+    use checkpoint::{AddressPolicy, StackShape, vesper};
+    const FRAME_BYTES: usize = 1024;
+    const WORDS: u64 = 128;
+    const WORD_BYTES: u64 = size_of::<u64>() as u64;
+    const CAPTURED: u64 = 0x7000_0000;
+    const RESTORED: u64 = 0x7001_0000;
+    let mut saved = activation(&mut Rng(0xfeed_0123));
+    saved.data_at_park = vec![0xab; FRAME_BYTES];
+    saved.stack = Some(StackShape {
+        anchor: CAPTURED,
+        words: (0..WORDS).map(|i| (i * WORD_BYTES, -(i as i64))).collect(),
+    });
+    let mut current = saved.clone();
+    current.stack.as_mut().unwrap().anchor = RESTORED;
+    let run = |port: bool| {
+        let saved = black_box(&saved);
+        let current = black_box(&current);
+        let policy = AddressPolicy::Reexecuted;
+        if port {
+            vesper::verify_rebuilt(saved, current).unwrap();
+            vesper::displacement(Some(CAPTURED), Some(RESTORED), policy).unwrap() as u64
+        } else {
+            checkpoint::verify_rebuilt(saved, current).unwrap();
+            checkpoint::displacement(Some(CAPTURED), Some(RESTORED), policy).unwrap() as u64
+        }
+    };
+    assert_eq!(run(false), run(true));
+    report(
+        "restore_validation",
+        RunConfig {
+            operations_per_window: 128,
+            ..batch_benchmark()
+        },
+        || run(false),
+        || run(true),
+    );
+}
+
+#[test]
+fn checkpoint_parser_reaches_fields_with_valid_digest() {
+    use checkpoint::{ActivationCheckpoint, CheckpointLimits, vesper};
+    let limits = CheckpointLimits::default();
+    let mut rng = Rng(0xcafe);
+    let mut cp = activation(&mut rng);
+    cp.stack = Some(checkpoint::StackShape {
+        anchor: 0,
+        words: vec![(0, -8)],
+    });
+    cp.image = Some(vec![0; 8]);
+    let bytes = cp.encode();
+    let body = &bytes[..bytes.len() - blake3::OUT_LEN];
+    let compare = |mut mutated: Vec<u8>| {
+        let digest = blake3::hash(&mutated);
+        mutated.extend_from_slice(digest.as_bytes());
+        assert_eq!(
+            vesper::decode(&mutated, &limits),
+            ActivationCheckpoint::decode(&mutated, &limits)
+        );
+    };
+    for i in 0..body.len() {
+        compare(body[..i].to_vec());
+        let mut changed = body.to_vec();
+        changed[i] ^= u8::MAX;
+        compare(changed);
+    }
+    let mut trailing = body.to_vec();
+    trailing.push(0);
+    compare(trailing);
+}
+
+#[test]
+#[ignore = "benchmark; run in release with --ignored --nocapture"]
+fn abba_checkpoint() {
+    use checkpoint::{ActivationCheckpoint, CheckpointLimits, vesper};
+    const IMAGE_BYTES: usize = 4096;
+    let mut cp = activation(&mut Rng(0xa110_cafe));
+    cp.image = Some(vec![0xa5; IMAGE_BYTES]);
+    let limits = CheckpointLimits::default();
+    let encoded = vesper::encode(&cp).unwrap();
+    assert_eq!(encoded, cp.encode());
+    assert_eq!(vesper::decode(&encoded, &limits).unwrap(), cp);
+    report(
+        "checkpoint",
+        batch_benchmark(),
+        || {
+            let bytes = black_box(&cp).encode();
+            ActivationCheckpoint::decode(&bytes, &limits)
+                .unwrap()
+                .generation
+        },
+        || {
+            let bytes = vesper::encode(black_box(&cp)).unwrap();
+            vesper::decode(&bytes, &limits).unwrap().generation
+        },
+    );
+}
+
+const ASYNC_SYNC: [u8; ete::ASYNC_LEN] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80];
+
+#[test]
+fn ete_uses_the_configured_vmid_width_before_context_id() {
+    use trace::VmidWidth;
+    for (width, count, vmid) in [
+        (VmidWidth::Bits8, 1, 0x12),
+        (VmidWidth::Bits16, 2, 0x3412),
+        (VmidWidth::Bits32, 4, 0x78563412),
+    ] {
+        let mut bytes = ASYNC_SYNC.to_vec();
+        bytes.extend_from_slice(&[0x81, 0xf2]);
+        bytes.extend_from_slice(&[0x12, 0x34, 0x56, 0x78][..count]);
+        bytes.extend_from_slice(&[0xef, 0xcd, 0xab, 0x89]);
+        let items = trace::decode_elements_with_vmid(&bytes, false, width).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[1].element,
+            ete::EteElement::Context(ete::EteContext {
+                el: 2,
+                sixty_four: true,
+                non_secure: true,
+                vmid: Some(vmid),
+                context_id: Some(0x89ab_cdef),
+            })
+        );
+        for cut in ete::ASYNC_LEN + 1..bytes.len() {
+            assert!(matches!(
+                trace::decode_elements_with_vmid(&bytes[..cut], false, width),
+                Err(ete::EteError::Truncated { .. })
+            ));
+        }
+    }
+}
+
+/// Every pair of leading bytes after synchronization, both alone and
+/// followed by continuation bytes. Check strict and mid-buffer decoding.
+#[test]
+fn pt_and_ete_header_pairs_match_rust() {
+    let mut rng = Rng(0x8000_0282);
+    const PREFIX: [u8; 3] = [0xaa, 0xbb, 0xcc];
+    const TAIL_BYTES: usize = 16;
+    for header in 0..=u16::MAX {
+        let bytes = header.to_le_bytes();
+        let tail = std::array::from_fn::<_, TAIL_BYTES, _>(|_| rng.next() as u8);
+        let pt = [PREFIX.as_slice(), &ipt::PSB_BYTES, &bytes, &tail].concat();
+        let arm = [PREFIX.as_slice(), &ASYNC_SYNC, &bytes, &tail].concat();
+        for cut in [0, TAIL_BYTES] {
+            let pt = &pt[..pt.len() - cut];
+            let arm = &arm[..arm.len() - cut];
+            let packets = ipt::PtDecoder::sync(pt).and_then(Iterator::collect);
+            let elements = ete::EteDecoder::sync(arm).and_then(Iterator::collect);
+            assert_eq!(trace::decode_packets(pt, true), packets, "PT {pt:02x?}");
+            assert_eq!(
+                trace::decode_elements(arm, true),
+                elements,
+                "ETE {arm:02x?}"
+            );
+        }
+        assert_eq!(
+            trace::decode_packets(&bytes, false),
+            ipt::decode_packets(&bytes),
+            "PT {bytes:02x?}"
+        );
+        assert_eq!(
+            trace::decode_elements(&bytes, false),
+            ete::decode_elements(&bytes),
+            "ETE {bytes:02x?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "benchmark; run in release with --ignored --nocapture"]
+fn abba_trace_decoders() {
+    const RECORDS: usize = 128;
+    let mut pt = ipt::PSB_BYTES.to_vec();
+    let mut arm = ASYNC_SYNC.to_vec();
+    for _ in 0..RECORDS {
+        pt.extend_from_slice(&[0x02, 0x23, 0x19, 1, 2, 3, 4, 5, 6, 7, 0x2d, 1, 2, 0x1e]);
+        arm.extend_from_slice(&[0x04, 0x02, 0x01, 0x9a, 0x10, 0, 0, 0, 0xda, 0xf7]);
+    }
+    let packets = ipt::decode_packets(&pt).unwrap();
+    let elements = ete::decode_elements(&arm).unwrap();
+    assert_eq!(trace::decode_packets(&pt, false).unwrap(), packets);
+    assert_eq!(trace::decode_elements(&arm, false).unwrap(), elements);
+    let run = RunConfig {
+        epochs: 30,
+        warmup_epochs: 2,
+        operations_per_window: 8,
+        max_total_calls: 100_000,
+        max_elapsed_nanos: 600_000_000_000,
+        layout_seed: 1,
+    };
+    report(
+        "pt",
+        run,
+        || ipt::decode_packets(black_box(&pt)).unwrap().len() as u64,
+        || trace::decode_packets(black_box(&pt), false).unwrap().len() as u64,
+    );
+    report(
+        "ete",
+        run,
+        || ete::decode_elements(black_box(&arm)).unwrap().len() as u64,
+        || {
+            trace::decode_elements(black_box(&arm), false)
+                .unwrap()
+                .len() as u64
+        },
     );
 }
 
@@ -473,38 +1211,151 @@ fn x86_decoder_matches_seed_on_this_binary() {
     }
 }
 
+/// Exhaust all pending and dirty sets in a small mapping. These are
+/// ascending, as returned by TrackedRegion::take_dirty and checkpoint_shared.
+#[test]
+fn tracked_checkpoint_merges_pending_and_new_dirty_shards() {
+    const PAGE_COUNT: u64 = 8;
+    for per_shard in [1u64, 2, 4, 8] {
+        let count = PAGE_COUNT / per_shard;
+        for old in 0..1u64 << count {
+            let pending: Vec<_> = (0..count as u32).filter(|&i| old & (1 << i) != 0).collect();
+            for written in 0..1u64 << PAGE_COUNT {
+                let pages: Vec<_> = (0..PAGE_COUNT)
+                    .filter(|&i| written & (1 << i) != 0)
+                    .collect();
+                let mut dirty = vec![false; count as usize];
+                for &index in &pending {
+                    dirty[index as usize] = true;
+                }
+                for &page in &pages {
+                    dirty[(page / per_shard) as usize] = true;
+                }
+                let expected: Vec<_> = (0..count as u32).filter(|&i| dirty[i as usize]).collect();
+                let actual = crate::port::vesper::chrono_tracked_arena_dirty(
+                    count, per_shard, &pending, &pages,
+                );
+                assert_eq!(
+                    actual, expected,
+                    "{per_shard} pages per shard, pending {old}, written {written}"
+                );
+            }
+        }
+    }
+}
+
 /// Frozen iced-x86 1.21.0 answers for one glibc .text, with no decoder
 /// options. Hash the same record format as the randomized differential.
 /// The input is supplied separately to avoid redistributing a system DSO.
 #[test]
 #[ignore = "set VESPER_CHRONO_LIBC to the recorded x86-64 libc ELF image"]
 fn x86_decoder_matches_iced_on_libc() {
-    const TEXT_DIGEST: &str = "587ac2922b5f3cd54eb773d443e3c2b76e7bc752aef9f695d038f76be22ad714";
-    const ICED_DIGEST: &str = "59455547e0e8eb238b3972fefdf8917200eecce37a975695103b20a32825e506";
-    const TEXT_BASE: u64 = 0x287c0;
-    const INSTRUCTIONS: usize = 392_444;
-    const BITNESS: u32 = 64;
     let path = std::env::var_os("VESPER_CHRONO_LIBC").expect("VESPER_CHRONO_LIBC is required");
-    let image = std::fs::read(path).unwrap();
-    let (base, text) = elf_text(&image).expect("expected ELF64 with a .text section");
-    assert_eq!(base, TEXT_BASE);
+    verify_iced_image(
+        path,
+        &TextOracle {
+            filename: "libc.so.6",
+            base: 0x287c0,
+            instructions: 392_444,
+            text_digest: "587ac2922b5f3cd54eb773d443e3c2b76e7bc752aef9f695d038f76be22ad714",
+            iced_digest: "59455547e0e8eb238b3972fefdf8917200eecce37a975695103b20a32825e506",
+        },
+    );
+}
+
+struct TextOracle {
+    filename: &'static str,
+    base: u64,
+    instructions: usize,
+    text_digest: &'static str,
+    iced_digest: &'static str,
+}
+
+fn verify_iced_image(path: impl AsRef<std::path::Path>, fixture: &TextOracle) {
+    const BITNESS: u32 = 64;
+    let name = fixture.filename;
+    let image = std::fs::read(path).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let (base, code) = elf_text(&image).expect("expected ELF64 with a .text section");
+    assert_eq!(base, fixture.base, "{name}");
     assert_eq!(
-        blake3::hash(text).to_hex().as_str(),
-        TEXT_DIGEST,
-        "wrong libc image"
+        blake3::hash(code).to_hex().as_str(),
+        fixture.text_digest,
+        "{name}"
     );
     let mut digest = blake3::Hasher::new();
     let mut at = 0;
-    for _ in 0..INSTRUCTIONS {
-        let bytes = &text[at..(at + MAX_INSN_LEN).min(text.len())];
-        let insn =
-            check_x86(BITNESS, bytes, base + at as u64).expect("iced decoded this instruction");
+    for _ in 0..fixture.instructions {
+        let bytes = &code[at..(at + MAX_INSN_LEN).min(code.len())];
+        let ip = base + at as u64;
+        let insn = check_x86(BITNESS, bytes, ip)
+            .unwrap_or_else(|| panic!("{name} at {ip:#x} decoded successfully with iced-x86"));
         digest.update(&[insn.len, insn.flow as u8, u8::from(insn.far)]);
         digest.update(&insn.target.to_le_bytes());
         at += usize::from(insn.len);
     }
-    assert_eq!(at, text.len());
-    assert_eq!(digest.finalize().to_hex().as_str(), ICED_DIGEST);
+    assert_eq!(at, code.len(), "{name}");
+    assert_eq!(
+        digest.finalize().to_hex().as_str(),
+        fixture.iced_digest,
+        "{name}"
+    );
+}
+
+/// Recorded independently with iced-x86 1.21.0 (DecoderOptions::NONE).
+/// All instructions decoded successfully. The digest checks every byte of .text.
+#[test]
+#[ignore = "set VESPER_CHRONO_ELF_DIR to the directory of pinned x86-64 DSOs"]
+fn x86_decoder_matches_iced_on_linux_libraries() {
+    const CORPUS: &[TextOracle] = &[
+        TextOracle {
+            filename: "libm.so.6",
+            base: 0x12600,
+            instructions: 144_129,
+            text_digest: "6a8ca9846f9c5f08b95a1fff2a380140a8f51ae62b84c038e91c68b28930a7ad",
+            iced_digest: "62b04ecfc102896c98e20f3fd5dfcb9917a7bed673b35676aab134e1b1f15431",
+        },
+        TextOracle {
+            filename: "libsqlite3.so.0",
+            base: 0x206c0,
+            instructions: 281_493,
+            text_digest: "ef61631afb495146e0288ac52e2a805569280e2897a5de39b99ff93536c4d2a9",
+            iced_digest: "6b6ecc3d1b8113e817ea2d6b7825a8cd4e6520d40ec0e9d6cb42fc8baa3c496a",
+        },
+        TextOracle {
+            filename: "libzstd.so.1",
+            base: 0x4400,
+            instructions: 169_322,
+            text_digest: "0aa2302abdf8544e10297feb4d8c363bccebf7ed963b1de768bd867991f8eb03",
+            iced_digest: "df852a9ad802179beae9234eb1e80138ff2de0d52ae4d06a882eb79c9c47eee4",
+        },
+        TextOracle {
+            filename: "libstdc++.so.6",
+            base: 0xab7c0,
+            instructions: 331_036,
+            text_digest: "292392fb6df68c45b4fc4002f522db57e49f7ab8076a44a69ad4a72d9865f640",
+            iced_digest: "bbafae81df7c0a881d3038c0b9868c472c3c4ac5cface39643f3bf7d93acb687",
+        },
+        TextOracle {
+            filename: "libvulkan_lvp.so",
+            base: 0x51380,
+            instructions: 1_201_287,
+            text_digest: "86376d749abdac5d673f6417976b9d17885a8b525eb48928b39dcad980136784",
+            iced_digest: "358b642361ccd7a0f9e4fa3f93a6dac3e9ec7821c651c51990df9fd5b7be7c2b",
+        },
+        TextOracle {
+            filename: "libLLVM.so.22.1",
+            base: 0x4c12100,
+            instructions: 17_320_409,
+            text_digest: "67db840867df6f0cfee3fff712ae584b48694eaa368c2115eb34e07f726e3b52",
+            iced_digest: "40a0f74b98cbcbf60e3afca0393ca4c9caff378c16609534ca7b18b53e27587e",
+        },
+    ];
+    let root = std::path::PathBuf::from(
+        std::env::var_os("VESPER_CHRONO_ELF_DIR").expect("VESPER_CHRONO_ELF_DIR is required"),
+    );
+    for fixture in CORPUS {
+        verify_iced_image(root.join(fixture.filename), fixture);
+    }
 }
 
 /// Decode a code image front to back with one of the decoders.

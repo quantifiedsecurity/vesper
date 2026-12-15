@@ -192,9 +192,14 @@ LOOM_CRATES = {
             name = "package",
             directory = "",
             deps = [
+                "//crates/vesper-chrono/vesper:arena_package",
                 "//crates/vesper-chrono/vesper:bundle_package",
                 "//packages/vesper-std/hash:package",
             ],
+        ),
+        struct(
+            name = "arena_package",
+            directory = "arena",
         ),
         struct(
             name = "bundle_package",
@@ -204,6 +209,7 @@ LOOM_CRATES = {
         struct(
             name = "write-watch_package",
             directory = "write-watch",
+            deps = ["//crates/vesper-chrono/vesper:arena_package"],
             vsys = ["watch-linux.vsys"],
         ),
     ],

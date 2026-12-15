@@ -18,6 +18,8 @@ const DATA_HEAD: usize = 1024;
 const DATA_TAIL: usize = 1032;
 const AUX_HEAD: usize = 1056;
 const AUX_TAIL: usize = 1064;
+const AUX_OFFSET: usize = 1072;
+const AUX_SIZE: usize = 1080;
 const PERF_RECORD_LOST: u64 = 2;
 const PERF_RECORD_AUX: u64 = 11;
 const CASES: usize = 20_000;
@@ -102,6 +104,15 @@ impl Case {
     }
     fn data_size(&self) -> u64 {
         (self.data_pages * PAGE) as u64
+    }
+    fn rings(&self) -> perf::repr::RingMap {
+        perf::repr::RingMap {
+            base: self.base.ptr as u64,
+            aux: self.aux.ptr as u64,
+            aux_size: self.aux_size(),
+            data_offset: PAGE as u64,
+            data_size: self.data_size(),
+        }
     }
     fn copy_from(&self, other: &Case) {
         bytes_mut(&self.base).copy_from_slice(bytes_mut(&other.base));
@@ -189,18 +200,106 @@ fn drain_rust(case: &Case) -> (Vec<u8>, bool) {
 }
 
 fn drain_port(case: &Case) -> (Vec<u8>, bool) {
-    let mut rings = linux_vesper::Rings {
-        base: case.base.ptr as u64,
-        aux: case.aux.ptr as u64,
-        aux_size: case.aux_size(),
-        data_offset: PAGE as u64,
-        data_size: case.data_size(),
-        bytes: Vec::new(),
-        truncated: false,
-        chunk: Vec::new(),
-    };
-    rings.drain();
+    let mut rings = linux_vesper::Rings::default();
+    rings.drain(&case.rings());
     (rings.bytes, rings.truncated)
+}
+
+#[test]
+fn snapshot_stops_at_published_head_and_short_drain_is_retryable() {
+    let case = Case::new(1, 1);
+    let rings = case.rings();
+    let boundary = case.aux_size();
+    bytes_mut(&case.aux)[PAGE - 2..].copy_from_slice(&[10, 20]);
+    bytes_mut(&case.aux)[..3].copy_from_slice(&[30, 40, 50]);
+    put_u64(&case.base, AUX_TAIL, boundary - 2);
+    put_u64(&case.base, AUX_HEAD, boundary + 1);
+    let window = perf::perf_snapshot(&rings);
+    assert_eq!(window.count, 3);
+    put_u64(&case.base, AUX_HEAD, boundary + 3);
+    let before = bytes_mut(&case.base).to_vec();
+    let mut bytes = [0; 3];
+    assert_eq!(perf::perf_drain(&rings, &window, &mut bytes[..2]), None);
+    assert_eq!(&before, bytes_mut(&case.base));
+    assert_eq!(bytes, [0; 3]);
+    assert_eq!(perf::perf_drain(&rings, &window, &mut bytes), Some(false));
+    assert_eq!(bytes, [10, 20, 30]);
+    assert_eq!(drain_port(&case), (vec![40, 50], false));
+    assert_eq!(drain_port(&case), (vec![], false));
+}
+
+#[test]
+fn data_record_ending_at_max_head_does_not_wrap() {
+    let case = Case::new(1, 1);
+    let tail = u64::MAX - 8;
+    put_u64(&case.base, DATA_HEAD, u64::MAX);
+    put_u64(&case.base, DATA_TAIL, tail);
+    write_ring(&case, tail, PERF_RECORD_LOST | (8 << 48));
+    assert_eq!(drain_port(&case), (vec![], true));
+    assert_eq!(
+        &bytes_mut(&case.base)[DATA_TAIL..DATA_TAIL + 8],
+        &u64::MAX.to_le_bytes()
+    );
+    assert_eq!(drain_port(&case), (vec![], false));
+}
+
+#[test]
+fn ring_setup_rejects_invalid_geometry_before_mapping() {
+    let bad_fd = u64::MAX;
+    for pages in [0, 3, 1 << 63] {
+        assert_eq!(
+            perf::perf_setup(bad_fd, pages, 1),
+            perf::PerfSetup::BadGeometry
+        );
+        assert_eq!(
+            perf::perf_setup(bad_fd, 1, pages),
+            perf::PerfSetup::BadGeometry
+        );
+    }
+    assert_eq!(
+        perf::perf_setup(bad_fd, 1, 1),
+        perf::PerfSetup::DataFailed(-i64::from(libc::EBADF))
+    );
+}
+
+#[test]
+fn file_backed_setup_publishes_aux_layout_and_drains_mapped_bytes() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+    let path =
+        std::env::temp_dir().join(format!("vesper-chrono-perf-setup-{}", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let page = perf::perf_page_size();
+    let offset = 3 * page;
+    let size = 4 * page;
+    file.set_len(offset + size).unwrap();
+    let perf::PerfSetup::Ready(map) = perf::perf_setup(file.as_raw_fd() as u64, 2, 4) else {
+        panic!("expected both mappings");
+    };
+    let rings = perf::repr::RingMap::from_value(&map);
+    let read_header = |at: usize| {
+        let mut word = [0; 8];
+        file.read_exact_at(&mut word, at as u64).unwrap();
+        u64::from_le_bytes(word)
+    };
+    assert_eq!(read_header(AUX_OFFSET), offset);
+    assert_eq!(read_header(AUX_SIZE), size);
+    let trace = b"recorded AUX bytes";
+    file.write_all_at(trace, offset).unwrap();
+    file.write_all_at(&(trace.len() as u64).to_le_bytes(), AUX_HEAD as u64)
+        .unwrap();
+    let mut result = linux_vesper::Rings::default();
+    result.drain(&rings);
+    perf::perf_release(&rings);
+    assert_eq!(result.bytes, trace);
+    assert!(!result.truncated);
+    assert_eq!(read_header(AUX_TAIL), trace.len() as u64);
 }
 
 #[test]

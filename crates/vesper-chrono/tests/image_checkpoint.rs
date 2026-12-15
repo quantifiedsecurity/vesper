@@ -3,6 +3,8 @@
 //! re-execution, detect a different entry argument or code, survive a
 //! snapshot-epoch round trip, and keep decoding version-1 images.
 
+mod checkpoint_support;
+use checkpoint_support::{decode, encode};
 use vesper_chrono::checkpoint::{CHECKPOINT_MAGIC, CHECKPOINT_VERSION_1};
 use vesper_chrono::{ActivationCheckpoint, CheckpointError, CheckpointLimits, ParkPoint};
 
@@ -24,7 +26,7 @@ fn version_one_images_still_decode_without_a_byte_image() {
         journal: vec![],
         image: None,
     };
-    let v2 = c.encode();
+    let v2 = encode(&c);
     // A version-1 body is the version-2 body without the image flag byte.
     let mut v1 = v2[..v2.len() - 32 - 1].to_vec();
     v1[8..10].copy_from_slice(&CHECKPOINT_VERSION_1.to_le_bytes());
@@ -32,8 +34,8 @@ fn version_one_images_still_decode_without_a_byte_image() {
     v1.extend_from_slice(digest.as_bytes());
     assert_eq!(&v1[..8], &CHECKPOINT_MAGIC);
     let limits = CheckpointLimits::default();
-    assert_eq!(ActivationCheckpoint::decode(&v1, &limits).unwrap(), c);
-    assert_eq!(ActivationCheckpoint::decode(&v2, &limits).unwrap(), c);
+    assert_eq!(decode(&v1, &limits).unwrap(), c);
+    assert_eq!(decode(&v2, &limits).unwrap(), c);
     let tight = CheckpointLimits {
         max_image_bytes: 3,
         ..limits
@@ -43,7 +45,7 @@ fn version_one_images_still_decode_without_a_byte_image() {
         ..c
     };
     assert!(matches!(
-        ActivationCheckpoint::decode(&with_image.encode(), &tight),
+        decode(&encode(&with_image), &tight),
         Err(CheckpointError::TooLarge { what: "image", .. })
     ));
 }
@@ -127,10 +129,10 @@ mod native {
 
             let mut a = parked(RecordedActivation::start(spawn(ARG)).unwrap());
             let tracking = a.take_dirty_stack_pages().is_ok();
-            let c1 = a.checkpoint().unwrap();
+            let c1 = checkpoint_support::round_trip(a.checkpoint().unwrap());
             assert!(c1.image.is_some());
             let a = parked(resume_value(a, 0));
-            let c2 = a.checkpoint().unwrap();
+            let c2 = checkpoint_support::round_trip(a.checkpoint().unwrap());
             assert!(c2.image.is_some());
             assert_eq!(finish_read(a), expected, "{opt:?} live");
             assert_eq!(unsafe { *clock }, 1);
@@ -175,7 +177,7 @@ mod native {
                 .unwrap(),
         );
         let a = parked(resume_value(a, 0));
-        let c = a.checkpoint().unwrap();
+        let c = checkpoint_support::round_trip(a.checkpoint().unwrap());
         let expected = finish_read(a);
 
         let err = c
@@ -278,7 +280,7 @@ mod native {
             )
             .unwrap(),
         );
-        let c = a.checkpoint().unwrap();
+        let c = checkpoint_support::round_trip(a.checkpoint().unwrap());
         assert_eq!(c.image, None);
         let err = c.restore_image(template).unwrap_err();
         assert_eq!(err, CheckpointError::NoImage);
@@ -303,7 +305,7 @@ mod native {
                 .unwrap(),
         );
         let a = parked(resume_value(a, 0));
-        let c = a.checkpoint().unwrap();
+        let c = checkpoint_support::round_trip(a.checkpoint().unwrap());
         let expected = finish_read(a);
 
         let epoch = capture_epoch(&mut recorder, 5, &c).unwrap();

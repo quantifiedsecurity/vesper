@@ -3,8 +3,20 @@
 //! on Arm hardware is used.
 
 use vesper_chrono::ete::{
-    ASYNC_LEN, EteContext, EteDecoder, EteElement, EteError, InstructionSet, decode_elements,
+    ASYNC_LEN, EteContext, EteDecoder, EteElement, EteElementAt, EteError, InstructionSet,
 };
+
+// Pass Vesper's typed result on to the existing reconstruction tests.
+// Check the complete Rust result first, including failures.
+fn decode_elements(bytes: &[u8]) -> Result<Vec<EteElementAt>, EteError> {
+    let actual = vesper_chrono::trace::decode_elements(bytes, false);
+    assert_eq!(
+        actual,
+        vesper_chrono::ete::decode_elements(bytes),
+        "{bytes:02x?}"
+    );
+    actual
+}
 
 #[derive(Default)]
 struct Enc(Vec<u8>);

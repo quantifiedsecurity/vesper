@@ -26,6 +26,8 @@ pub mod replay;
 pub mod ring;
 pub mod simpulse;
 pub mod timeline;
+#[cfg(vesper_port)]
+pub mod trace;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod tracked_arena;
 pub mod wire;
@@ -56,9 +58,8 @@ pub use wire::{ChronoLayouts, EventHeader, TraceCursor};
 /// reports why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unavailable {
-    /// Intel PT / CoreSight capture on real hardware (§31.1 item 3). The
-    /// decoders (`ipt`, `ipt_flow`, `ete`) and the gated `capture` module
-    /// exist; no hardware trace has been captured or decoded.
+    /// Live Intel PT / CoreSight acquisition (§31.1 item 3). CoreSight tests
+    /// also decode independently recorded snapshots.
     HardwareBranchTrace,
     /// Optional kernel facilities vary by host. See `arena::probe_write_tracking`.
     KernelWriteTracking,
@@ -75,7 +76,7 @@ impl Unavailable {
     pub fn reason(self) -> &'static str {
         match self {
             Self::HardwareBranchTrace => {
-                "Intel PT / CoreSight decoding is tested only on independently encoded streams; capture needs an intel_pt, cs_etm or arm_spe PMU, which the development and CI hosts lack"
+                "Live branch capture requires an intel_pt, cs_etm or arm_spe PMU and perf event access"
             }
             Self::KernelWriteTracking => {
                 "The portable backend uses mprotect or Windows write watches. Linux async WP needs kernel support and permission. Mach page snapshots require macOS. Probe each host before use."

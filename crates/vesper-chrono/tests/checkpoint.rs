@@ -4,6 +4,8 @@
 //! resume to the same result, reject relocation under `SameAddress`, and
 //! store checkpoints as Chrono snapshot epochs.
 
+mod checkpoint_support;
+use checkpoint_support::{decode, encode};
 use vesper_chrono::checkpoint::CHECKPOINT_MAGIC;
 use vesper_chrono::{ActivationCheckpoint, CheckpointError, CheckpointLimits, ResumeTag};
 
@@ -40,32 +42,26 @@ fn image_round_trips_and_rejects_damage() {
         image: Some(vec![7; 24]),
     };
     let limits = CheckpointLimits::default();
-    let bytes = c.encode();
+    let bytes = encode(&c);
     assert_eq!(&bytes[..8], &CHECKPOINT_MAGIC);
-    assert_eq!(ActivationCheckpoint::decode(&bytes, &limits).unwrap(), c);
+    assert_eq!(decode(&bytes, &limits).unwrap(), c);
     for i in 0..bytes.len() {
         let mut bad = bytes.clone();
         bad[i] ^= 0x40;
-        assert!(
-            ActivationCheckpoint::decode(&bad, &limits).is_err(),
-            "byte {i}"
-        );
+        assert!(decode(&bad, &limits).is_err(), "byte {i}");
     }
     for n in 0..bytes.len() {
-        assert!(ActivationCheckpoint::decode(&bytes[..n], &limits).is_err());
+        assert!(decode(&bytes[..n], &limits).is_err());
     }
     let tight = CheckpointLimits {
         max_data_bytes: 3,
         ..limits
     };
     assert!(matches!(
-        ActivationCheckpoint::decode(&bytes, &tight),
+        decode(&bytes, &tight),
         Err(CheckpointError::TooLarge { what: "data", .. })
     ));
-    assert_eq!(
-        ActivationCheckpoint::decode(&[0; 64], &limits),
-        Err(CheckpointError::BadMagic)
-    );
+    assert_eq!(decode(&[0; 64], &limits), Err(CheckpointError::BadMagic));
 }
 
 #[cfg(any(
@@ -184,9 +180,9 @@ mod native {
             // Live run, checkpointing at both parks.
             let a = parked(RecordedActivation::start(fiber(&jit, ARG)).unwrap());
             assert_eq!(a.parked().request().op, prototype::OP_YIELD);
-            let c1 = a.checkpoint().unwrap();
+            let c1 = checkpoint_support::round_trip(a.checkpoint().unwrap());
             let a = parked(resume_value(a, 0));
-            let c2 = a.checkpoint().unwrap();
+            let c2 = checkpoint_support::round_trip(a.checkpoint().unwrap());
             assert_eq!(c2.journal.len(), 1);
             assert!(
                 c2.stack.is_some(),
@@ -224,11 +220,64 @@ mod native {
     }
 
     #[test]
+    fn vesper_replay_rejects_divergence_and_resumes_the_rebuilt_park() {
+        for opt in opts() {
+            let jit = JitPrototype::new(opt).unwrap();
+            let a = parked(RecordedActivation::start(fiber(&jit, ARG)).unwrap());
+            let mut a = parked(resume_value(a, 0));
+            a.data_mut()[prototype::INBOX..prototype::INBOX + INBOX.len()].copy_from_slice(&INBOX);
+            let c = checkpoint_support::round_trip(a.checkpoint().unwrap());
+            let rejection = |wrong: &ActivationCheckpoint| {
+                let reference = wrong
+                    .restore(fiber(&jit, ARG), AddressPolicy::Reexecuted)
+                    .unwrap_err();
+                let observed = wrong
+                    .restore_vesper(fiber(&jit, ARG), AddressPolicy::Reexecuted)
+                    .unwrap_err();
+                assert_eq!(observed, reference);
+            };
+
+            let mut changed = c.clone();
+            changed.journal[0].park.arg1 ^= 1;
+            rejection(&changed);
+            let mut changed = c.clone();
+            changed.journal[0].data.push(1);
+            rejection(&changed);
+            let mut changed = c.clone();
+            changed.generation ^= 1;
+            rejection(&changed);
+            let mut changed = c.clone();
+            changed.data_at_park[0] ^= 1;
+            rejection(&changed);
+            let mut changed = c.clone();
+            changed.stack.as_mut().unwrap().words.clear();
+            rejection(&changed);
+
+            // The captured activation remains live, forcing stack relocation.
+            assert!(matches!(
+                c.restore_vesper(fiber(&jit, ARG), AddressPolicy::SameAddress),
+                Err(CheckpointError::Relocated { .. })
+            ));
+            let rebuilt = c
+                .restore_vesper(fiber(&jit, ARG), AddressPolicy::Reexecuted)
+                .unwrap();
+            assert_ne!(rebuilt.stack_displacement, 0);
+            assert_eq!(rebuilt.activation.parked().data(), a.parked().data());
+            let observed = resume_value(rebuilt.activation, INBOX.len() as u64)
+                .exited()
+                .unwrap();
+            let live = resume_value(a, INBOX.len() as u64).exited().unwrap();
+            assert_eq!(observed.result, live.result);
+            assert!(observed.completed());
+        }
+    }
+
+    #[test]
     fn divergent_or_unsuitable_restores_are_rejected() {
         let jit = JitPrototype::new(OptLevel::Speed).unwrap();
         let a = parked(RecordedActivation::start(fiber(&jit, ARG)).unwrap());
         let a = parked(resume_value(a, 0));
-        let c = a.checkpoint().unwrap();
+        let c = checkpoint_support::round_trip(a.checkpoint().unwrap());
 
         // The journal names a different park than the code reaches.
         let mut wrong = c.clone();
@@ -293,7 +342,7 @@ mod native {
         let a = parked(RecordedActivation::start(fiber(&jit, ARG)).unwrap());
         let mut a = parked(resume_value(a, 0));
         a.data_mut()[prototype::INBOX..prototype::INBOX + 8].copy_from_slice(&INBOX);
-        let c = a.checkpoint().unwrap();
+        let c = checkpoint_support::round_trip(a.checkpoint().unwrap());
         assert_ne!(c.data, c.data_at_park);
         let r = c
             .restore(fiber(&jit, ARG), AddressPolicy::Reexecuted)
@@ -323,7 +372,12 @@ mod native {
         rec.record_effect(id, 10, EFFECT_ASYNC, 0, &0u64.to_le_bytes())
             .unwrap();
         let mut a = parked(resume_value(a, 0));
-        let epoch = capture_epoch(&mut rec, 20, &a.checkpoint().unwrap()).unwrap();
+        let epoch = capture_epoch(
+            &mut rec,
+            20,
+            &checkpoint_support::round_trip(a.checkpoint().unwrap()),
+        )
+        .unwrap();
         let mut payload = 8u64.to_le_bytes().to_vec();
         payload.extend_from_slice(&INBOX);
         rec.record_effect(id, 30, EFFECT_NET, 0, &payload).unwrap();

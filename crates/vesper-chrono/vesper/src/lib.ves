@@ -2,8 +2,144 @@
 // #1409). The modules are the whole crate's logic; the functions below are
 // the exports the Rust crate calls (the port-backed package; the compiler
 // links the Rust seed copy, crates/vesper-chrono/seed).
+use @vesper/chrono-arena::dirty_shards;
 use self::formatter::deformat_into as formatter_deformat_into;
 use self::x86::x86_decode as x86_decode_into;
+
+use self::ipt_flow::{PtFlowError, reconstruct_pt};
+use self::ipt::{PtError, PtPacketAt, decode_packets, decode_packets_from_psb};
+use self::ete::{EteError, EteElementAt, VmidWidth, decode_configured};
+
+use self::ete_flow::{
+    A64Flow, Branch, CodeImage, CodeSegment, EteFlowError, FlowLimits, classify,
+    reconstruct as reconstruct_a64
+};
+
+pub copy struct FlowSummary {
+    instructions: u64,
+    overflows: u64,
+    stopped_at: Option[u64]
+}
+
+pub fn chrono_classify_a64(pc: u64, insn: u32) -> Option[A64Flow] {
+    classify(pc, insn)
+}
+
+// The host adapter borrows each validated segment from CodeImage and
+// concatenates bytes in ascending base order. Preserve segment boundaries
+// so that a fetch can span adjacent segments but never a gap.
+fn image_from_segments(in layout: Slice[u64], in bytes: Slice[u8]) -> Result[CodeImage, u64] {
+    let mut segments = ChunkSeq::new[CodeSegment]();
+    let mut at: u64 = 0;
+    if layout.len() % CHRONO_PAIR_STRIDE != 0 {
+        return Result::Err(chrono_u64_at(in layout, layout.len() -% 1));
+    }
+    let count = layout.len() / CHRONO_PAIR_STRIDE;
+    for i in 0..count {
+        let field = i *% CHRONO_PAIR_STRIDE;
+        let base = chrono_u64_at(in layout, field);
+        let size = chrono_u64_at(in layout, field +% 1);
+        if size > bytes.len() -% at {
+            return Result::Err(base);
+        }
+        let mut data = ChunkSeq::new[u8]();
+        for j in 0..size {
+            data.push(cap_byte_at(in bytes, at +% j));
+        }
+        segments.push(CodeSegment { base, bytes: data });
+        at = at +% size;
+    }
+    if at != bytes.len() {
+        return Result::Err(0);
+    }
+    Result::Ok(CodeImage { segments })
+}
+
+pub fn chrono_reconstruct_ete(
+    in elements: Slice[EteElementAt],
+    in layout: Slice[u64],
+    in bytes: Slice[u8],
+    max_instructions: u64,
+    max_call_depth: u64,
+    inout branches: ChunkSeq[Branch]
+) -> Result[FlowSummary, EteFlowError] {
+    let image = match image_from_segments(in layout, in bytes) {
+        Result::Ok(value) => value,
+        Result::Err(base) => return Result::Err(EteFlowError::BadSegment { base }),
+    };
+    let limits = FlowLimits { max_instructions, max_call_depth };
+    match reconstruct_a64(in elements, in image, in limits) {
+        Result::Ok(data) => {
+            branches = data.branches;
+            Result::Ok(FlowSummary {
+                instructions: data.instructions,
+                overflows: data.overflows,
+                stopped_at: data.stopped_at
+            })
+        },
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+pub fn chrono_reconstruct_pt(
+    in packets: Slice[PtPacketAt],
+    in layout: Slice[u64],
+    in bytes: Slice[u8],
+    max_instructions: u64,
+    max_call_depth: u64,
+    inout branches: ChunkSeq[Branch]
+) -> Result[FlowSummary, PtFlowError] {
+    let image = match image_from_segments(in layout, in bytes) {
+        Result::Ok(value) => value,
+        Result::Err(base) => return Result::Err(PtFlowError::InvalidSegment { base }),
+    };
+    let limits = FlowLimits { max_instructions, max_call_depth };
+    match reconstruct_pt(in packets, in image, in limits) {
+        Result::Ok(data) => {
+            branches = data.branches;
+            Result::Ok(FlowSummary {
+                instructions: data.instructions,
+                overflows: data.overflows,
+                stopped_at: data.stopped_at
+            })
+        },
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+pub fn chrono_decode_pt(
+    in bytes: Slice[u8],
+    resync: bool,
+    inout decoded: ChunkSeq[PtPacketAt]
+) -> Option[PtError] {
+    let outcome = if resync {
+        decode_packets_from_psb(in bytes)
+    } else {
+        decode_packets(in bytes)
+    };
+    match outcome {
+        Result::Ok(items) => {
+            decoded = items;
+            Option::None
+        },
+        Result::Err(error) => Option::Some(error),
+    }
+}
+
+pub fn chrono_decode_ete(
+    in bytes: Slice[u8],
+    resync: bool,
+    width: VmidWidth,
+    inout decoded: ChunkSeq[EteElementAt]
+) -> Option[EteError] {
+    match decode_configured(in bytes, resync, width) {
+        Result::Ok(items) => {
+            decoded = items;
+            Option::None
+        },
+        Result::Err(error) => Option::Some(error),
+    }
+}
 
 pub fn hello_chrono() -> u32 {
     0
@@ -46,7 +182,7 @@ pub fn chrono_tracked_arena_geometry(
     min_shard_len: u64,
     max_shard_len: u64
 ) -> u64 {
-    if len == 0 || shard_len == 0 || (shard_len & wrapping_sub(shard_len, 1)) != 0 {
+    if len == 0 || shard_len == 0 || count_ones_u64(shard_len) != 1 {
         return 0;
     }
     let mut min_req: u64 = min_shard_len;
@@ -56,34 +192,34 @@ pub fn chrono_tracked_arena_geometry(
     if shard_len < min_req || shard_len > max_shard_len {
         return 0;
     }
-    let mut shift: u32 = 0;
-    let mut s: u64 = shard_len;
-    loop {
-        if s <= 1 {
-            break;
-        }
-        s = wrapping_shr_u64(s, 1);
-        shift = wrapping_add(shift, 1);
-    }
-    let count: u64 = wrapping_add(wrapping_shr_u64(wrapping_sub(len, 1), shift), 1);
+    let count = wrapping_shr_u64(len -% 1, trailing_zeros_u64(shard_len)) +% 1;
     if count > CHRONO_U32_MAX {
         return 0;
     }
     count
 }
 
+pub fn chrono_tracked_arena_dirty(
+    shard_count: u64,
+    pages_per_shard: u64,
+    in pending: Slice[u32],
+    in pages: Slice[u64]
+) -> ChunkSeq[u32] {
+    dirty_shards(shard_count, pages_per_shard, in pending, in pages)
+}
+
 // `CodeImage::add`: returns 1 if `[base, base + len)` does not overflow or overlap `existing` `[base, len]` pairs.
 pub fn chrono_code_image_can_add(in existing: Slice[u64], base: u64, len: u64) -> u64 {
-    if len > wrapping_sub(CHRONO_U64_MAX, base) {
+    if len > (CHRONO_U64_MAX -% base) {
         return 0;
     }
-    let end: u64 = wrapping_add(base, len);
+    let end: u64 = base +% len;
     let pairs: u64 = existing.len() / CHRONO_PAIR_STRIDE;
     for i in 0..pairs {
-        let idx: u64 = wrapping_mul(i, CHRONO_PAIR_STRIDE);
+        let idx: u64 = i *% CHRONO_PAIR_STRIDE;
         let s_base: u64 = chrono_u64_at(in existing, idx);
-        let s_len: u64 = chrono_u64_at(in existing, wrapping_add(idx, 1));
-        let s_end: u64 = wrapping_add(s_base, s_len);
+        let s_len: u64 = chrono_u64_at(in existing, (idx +% 1));
+        let s_end: u64 = s_base +% s_len;
         if base < s_end && s_base < end {
             return 0;
         }
@@ -95,11 +231,11 @@ pub fn chrono_code_image_can_add(in existing: Slice[u64], base: u64, len: u64) -
 pub fn chrono_code_image_locate(in existing: Slice[u64], ip: u64) -> u64 {
     let pairs: u64 = existing.len() / CHRONO_PAIR_STRIDE;
     for i in 0..pairs {
-        let idx: u64 = wrapping_mul(i, CHRONO_PAIR_STRIDE);
+        let idx: u64 = i *% CHRONO_PAIR_STRIDE;
         let s_base: u64 = chrono_u64_at(in existing, idx);
-        let s_len: u64 = chrono_u64_at(in existing, wrapping_add(idx, 1));
-        if ip >= s_base && wrapping_sub(ip, s_base) < s_len {
-            return wrapping_add(i, 1);
+        let s_len: u64 = chrono_u64_at(in existing, (idx +% 1));
+        if ip >= s_base && (ip -% s_base) < s_len {
+            return i +% 1;
         }
     }
     0
@@ -141,7 +277,7 @@ pub fn chrono_tracked_arena_delta_check(
         };
     }
     if !require_keyframe {
-        let expected: u64 = wrapping_add(arena_epoch, 1);
+        let expected: u64 = arena_epoch +% 1;
         if !is_keyframe && delta_epoch != expected {
             return ArenaDeltaCheckResult {
                 status: DELTA_EPOCH_MISMATCH,
@@ -159,9 +295,9 @@ pub fn chrono_tracked_arena_delta_check(
     }
     let pairs: u64 = shard_pairs.len() / CHRONO_PAIR_STRIDE;
     for i in 0..pairs {
-        let idx: u64 = wrapping_mul(i, CHRONO_PAIR_STRIDE);
+        let idx: u64 = i *% CHRONO_PAIR_STRIDE;
         let shard_idx: u64 = chrono_u64_at(in shard_pairs, idx);
-        let shard_bytes_len: u64 = chrono_u64_at(in shard_pairs, wrapping_add(idx, 1));
+        let shard_bytes_len: u64 = chrono_u64_at(in shard_pairs, (idx +% 1));
         if shard_idx >= arena_shard_count || shard_bytes_len != arena_shard_len {
             return ArenaDeltaCheckResult {
                 status: DELTA_BAD_SHARD,
@@ -206,7 +342,7 @@ fn cap_is_ws(b: u8) -> bool {
 fn cap_parse_u32_dec(in s: Slice[u8], start: u64, end: u64) -> u64 {
     let mut s0: u64 = start;
     if s0 < end && cap_byte_at(in s, s0) == CAP_ASCII_PLUS {
-        s0 = wrapping_add(s0, 1);
+        s0 = s0 +% 1;
     }
     if s0 >= end {
         return CHRONO_U64_MAX;
@@ -217,11 +353,11 @@ fn cap_parse_u32_dec(in s: Slice[u8], start: u64, end: u64) -> u64 {
         if b < CAP_ASCII_ZERO || b > CAP_ASCII_NINE {
             return CHRONO_U64_MAX;
         }
-        let d: u64 = widen_u64(wrapping_sub(b, CAP_ASCII_ZERO));
-        if acc > wrapping_sub(wrapping_sub(CHRONO_U32_MAX, d), 0) / CAP_DECIMAL_BASE {
+        let d: u64 = widen_u64(b -% CAP_ASCII_ZERO);
+        if acc > (CHRONO_U32_MAX -% d) / CAP_DECIMAL_BASE {
             return CHRONO_U64_MAX;
         }
-        acc = wrapping_add(wrapping_mul(acc, CAP_DECIMAL_BASE), d);
+        acc = acc *% CAP_DECIMAL_BASE +% d;
         if acc > CHRONO_U32_MAX {
             return CHRONO_U64_MAX;
         }
@@ -237,28 +373,28 @@ pub fn chrono_capture_parse_format(in text: Slice[u8]) -> u64 {
         if !(start < end && cap_is_ws(cap_byte_at(in text, start))) {
             break;
         }
-        start = wrapping_add(start, 1);
+        start = start +% 1;
     }
     loop {
-        if !(end > start && cap_is_ws(cap_byte_at(in text, wrapping_sub(end, 1)))) {
+        if !(end > start && cap_is_ws(cap_byte_at(in text, (end -% 1)))) {
             break;
         }
-        end = wrapping_sub(end, 1);
+        end = end -% 1;
     }
-    if wrapping_sub(end, start) < CAP_CONFIG_PREFIX_LEN {
+    if (end -% start) < CAP_CONFIG_PREFIX_LEN {
         return 0;
     }
     let is_prefix: bool = cap_byte_at(in text, start) == CAP_ASCII_C
-        && cap_byte_at(in text, wrapping_add(start, 1)) == CAP_ASCII_O
-        && cap_byte_at(in text, wrapping_add(start, 2)) == CAP_ASCII_N
-        && cap_byte_at(in text, wrapping_add(start, 3)) == CAP_ASCII_F
-        && cap_byte_at(in text, wrapping_add(start, 4)) == CAP_ASCII_I
-        && cap_byte_at(in text, wrapping_add(start, 5)) == CAP_ASCII_G
-        && cap_byte_at(in text, wrapping_add(start, 6)) == CAP_ASCII_COLON;
+        && cap_byte_at(in text, (start +% 1)) == CAP_ASCII_O
+        && cap_byte_at(in text, (start +% 2)) == CAP_ASCII_N
+        && cap_byte_at(in text, (start +% 3)) == CAP_ASCII_F
+        && cap_byte_at(in text, (start +% 4)) == CAP_ASCII_I
+        && cap_byte_at(in text, (start +% 5)) == CAP_ASCII_G
+        && cap_byte_at(in text, (start +% 6)) == CAP_ASCII_COLON;
     if !is_prefix {
         return 0;
     }
-    let p: u64 = wrapping_add(start, CAP_CONFIG_PREFIX_LEN);
+    let p: u64 = start +% CAP_CONFIG_PREFIX_LEN;
     let mut dash: u64 = end;
     let mut found_dash: bool = false;
     for j in p..end {
@@ -272,7 +408,7 @@ pub fn chrono_capture_parse_format(in text: Slice[u8]) -> u64 {
     let mut hi: u64 = 0;
     if found_dash {
         lo = cap_parse_u32_dec(in text, p, dash);
-        hi = cap_parse_u32_dec(in text, wrapping_add(dash, 1), end);
+        hi = cap_parse_u32_dec(in text, (dash +% 1), end);
     } else {
         lo = cap_parse_u32_dec(in text, p, end);
         hi = lo;
@@ -283,10 +419,283 @@ pub fn chrono_capture_parse_format(in text: Slice[u8]) -> u64 {
     if lo > hi || hi >= CAP_U64_BITS {
         return 0;
     }
-    let width: u64 = wrapping_add(wrapping_sub(hi, lo), 1);
+    let width: u64 = (hi -% lo) +% 1;
     let mut mask: u64 = CHRONO_U64_MAX;
     if width != CAP_U64_BITS {
-        mask = wrapping_sub(wrapping_shl_u64(1, wrapping_u32(width)), 1);
+        mask = wrapping_shl_u64(1, wrapping_u32(width)) -% 1;
     }
     wrapping_shl_u64(mask, wrapping_u32(lo))
+}
+
+use self::checkpoint::{
+    ParkPoint, StackWord, StackShape, ActivationCheckpoint, CheckpointLimits, CheckpointFault,
+    JournalEntry, CANCELLED, decode_checked, encode_checkpoint, slice_copy as checkpoint_frame
+};
+
+// The native ABI supports flat slices. The two live frames, stack words,
+// and image stay separate. Journal bytes are concatenated in entry order.
+pub copy struct CheckpointHeader {
+    fiber_id: u64,
+    generation: u64,
+    park: ParkPoint,
+    anchor: Option[u64],
+    has_image: bool
+}
+
+pub copy struct JournalHeader {
+    park: ParkPoint,
+    tag: u8,
+    value: u64,
+    len: u64
+}
+
+pub fn chrono_checkpoint_decode(
+    in bytes: Slice[u8],
+    limits: CheckpointLimits,
+    inout parked: ChunkSeq[u8],
+    inout data: ChunkSeq[u8],
+    inout words: ChunkSeq[StackWord],
+    inout entries: ChunkSeq[JournalHeader],
+    inout frames: ChunkSeq[u8],
+    inout image: ChunkSeq[u8]
+) -> Result[CheckpointHeader, CheckpointFault] {
+    let cp = decode_checked(in bytes, limits)?;
+    let journal = cp.journal.as_slice();
+    let mut headers = ChunkSeq::new[JournalHeader]();
+    let mut contents = ChunkSeq::new[u8]();
+    for i in 0..journal.len() {
+        match journal.try_get(i) {
+            Option::Some(entry) => {
+                headers.push(JournalHeader {
+                    park: entry.park,
+                    tag: entry.tag,
+                    value: entry.value,
+                    len: entry.data.len()
+                });
+                for j in 0..entry.data.len() {
+                    contents.push(cap_byte_at(in entry.data.as_slice(), j));
+                }
+            },
+            Option::None => break,
+        }
+    }
+    let header = CheckpointHeader {
+        fiber_id: cp.fiber_id,
+        generation: cp.generation,
+        park: cp.park,
+        anchor: if cp.has_stack {
+            Option::Some(cp.stack.anchor)
+        } else {
+            Option::None
+        },
+        has_image: cp.has_image
+    };
+    parked = cp.data_at_park;
+    data = cp.data;
+    words = cp.stack.words;
+    entries = headers;
+    frames = contents;
+    image = cp.image;
+    Result::Ok(header)
+}
+
+pub fn chrono_checkpoint_encode(
+    header: CheckpointHeader,
+    in parked: Slice[u8],
+    in data: Slice[u8],
+    in words: Slice[StackWord],
+    in entries: Slice[JournalHeader],
+    in frames: Slice[u8],
+    in image: Slice[u8],
+    inout bytes: ChunkSeq[u8]
+) -> bool {
+    if parked.len() > CHRONO_U32_MAX
+        || data.len() > CHRONO_U32_MAX
+        || words.len() > CHRONO_U32_MAX
+        || entries.len() > CHRONO_U32_MAX
+        || image.len() > CHRONO_U32_MAX
+    {
+        return false;
+    }
+    if (header.anchor == Option::None && words.len() > 0)
+        || (!header.has_image && image.len() > 0)
+    {
+        return false;
+    }
+    let mut saved = ChunkSeq::new[StackWord]();
+    for i in 0..words.len() {
+        match words.try_get(i) {
+            Option::Some(word) => saved.push(word),
+            Option::None => return false,
+        }
+    }
+    let anchor = match header.anchor {
+        Option::Some(address) => address,
+        Option::None => 0,
+    };
+    let mut journal = ChunkSeq::new[JournalEntry]();
+    let mut at: u64 = 0;
+    for i in 0..entries.len() {
+        let entry = match entries.try_get(i) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if entry.tag > CANCELLED || entry.len > CHRONO_U32_MAX || entry.len > frames.len() -% at {
+            return false;
+        }
+        journal.push(JournalEntry {
+            park: entry.park,
+            tag: entry.tag,
+            value: entry.value,
+            data: checkpoint_frame(in frames, at, entry.len)
+        });
+        at = at +% entry.len;
+    }
+    if at != frames.len() {
+        return false;
+    }
+    let cp = ActivationCheckpoint {
+        fiber_id: header.fiber_id,
+        generation: header.generation,
+        park: header.park,
+        data_at_park: checkpoint_frame(in parked, 0, parked.len()),
+        data: checkpoint_frame(in data, 0, data.len()),
+        has_stack: header.anchor != Option::None,
+        stack: StackShape { anchor, words: saved },
+        journal,
+        has_image: header.has_image,
+        image: checkpoint_frame(in image, 0, image.len())
+    };
+    bytes = encode_checkpoint(in cp);
+    true
+}
+
+// Verify the rebuilt continuation before copying deliveries for the current
+// park. The host retains the live fiber and cancels it on any failed check.
+pub copy enum RestoreFault {
+    Diverged {
+        index: u64,
+        expected: ParkPoint,
+        found: ParkPoint
+    },
+    FrameSize {
+        expected: u64,
+        found: u64
+    },
+    ParkMismatch,
+    GenerationMismatch,
+    FrameMismatch,
+    DeliverySizeMismatch,
+    ShapeMismatch,
+    Relocated {
+        captured: u64,
+        restored: u64
+    },
+    AddressUnknown,
+}
+
+fn same_park(a: ParkPoint, b: ParkPoint) -> bool {
+    a.evidence_depth == b.evidence_depth
+        && a.op == b.op
+        && a.flags == b.flags
+        && a.arg0 == b.arg0
+        && a.arg1 == b.arg1
+}
+
+pub fn chrono_verify_journal(
+    index: u64,
+    entry: JournalHeader,
+    found: ParkPoint,
+    data_len: u64
+) -> Option[RestoreFault] {
+    if !same_park(entry.park, found) {
+        return Option::Some(RestoreFault::Diverged { index, expected: entry.park, found });
+    }
+    if entry.len != data_len {
+        return Option::Some(RestoreFault::FrameSize { expected: entry.len, found: data_len });
+    }
+    Option::None
+}
+
+fn same_words(in a: Slice[StackWord], in b: Slice[StackWord]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        let left = match a.try_get(i) {
+            Option::Some(word) => word,
+            Option::None => return false,
+        };
+        let right = match b.try_get(i) {
+            Option::Some(word) => word,
+            Option::None => return false,
+        };
+        if left.slot != right.slot || left.target != right.target {
+            return false;
+        }
+    }
+    true
+}
+
+// Re-execution assigns a new fiber identity. Compare only what must survive
+// rebuilding on a fresh stack, including every self-relative stack word.
+pub fn chrono_verify_rebuilt(
+    saved: CheckpointHeader,
+    in saved_frame: Slice[u8],
+    saved_size: u64,
+    in saved_words: Slice[StackWord],
+    current: CheckpointHeader,
+    in current_frame: Slice[u8],
+    current_size: u64,
+    in current_words: Slice[StackWord]
+) -> Option[RestoreFault] {
+    if !same_park(saved.park, current.park) {
+        return Option::Some(RestoreFault::ParkMismatch);
+    }
+    if saved.generation != current.generation {
+        return Option::Some(RestoreFault::GenerationMismatch);
+    }
+    if saved_frame.len() != current_frame.len() {
+        return Option::Some(RestoreFault::FrameMismatch);
+    }
+    for i in 0..saved_frame.len() {
+        if saved_frame.try_get(i) != current_frame.try_get(i) {
+            return Option::Some(RestoreFault::FrameMismatch);
+        }
+    }
+    if saved_size != current_size {
+        return Option::Some(RestoreFault::DeliverySizeMismatch);
+    }
+    if (saved.anchor == Option::None) != (current.anchor == Option::None)
+        || !same_words(in saved_words, in current_words)
+    {
+        return Option::Some(RestoreFault::ShapeMismatch);
+    }
+    Option::None
+}
+
+// Placement is checked after restoring the resumer's deliveries. Cancellation
+// must see those bytes even when same-address restoration rejects a move.
+pub fn chrono_stack_displacement(
+    original: Option[u64],
+    rebuilt: Option[u64],
+    fixed: bool
+) -> Result[u64, RestoreFault] {
+    let unknown: Result[u64, RestoreFault] = if fixed {
+        Result::Err(RestoreFault::AddressUnknown)
+    } else {
+        Result::Ok(0)
+    };
+    let captured = match original {
+        Option::Some(address) => address,
+        Option::None => return unknown,
+    };
+    let restored = match rebuilt {
+        Option::Some(address) => address,
+        Option::None => return unknown,
+    };
+    if fixed && captured != restored {
+        return Result::Err(RestoreFault::Relocated { captured, restored });
+    }
+    Result::Ok(restored -% captured)
 }

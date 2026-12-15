@@ -1,0 +1,668 @@
+// Intel PT control flow. TNT bits are consumed oldest first. Timing packets
+// close intervals on branches already reported. A direct transfer may have
+// executed before the latest TSC, so it keeps the last flow packet's bound.
+
+use self::ipt::{IpPacketKind, PtPacket, PtPacketAt, is_timing};
+use self::ete_flow::{Branch, BranchKind, CodeImage, FlowLimits, FlowTrace, image_read_byte};
+use self::x86::{
+    Decoded, decode_insn, FLOW_CALL, FLOW_COND, FLOW_UNCOND, FLOW_NEXT, FLOW_INDIRECT, FLOW_RETURN,
+    FLOW_INDIRECT_CALL, FLOW_TSX, max_insn_len
+};
+
+const MODE_16: u64 = 16;
+const MODE_32: u64 = 32;
+const MODE_64: u64 = 64;
+
+pub copy enum PtFlowError {
+    InvalidSegment {
+        base: u64
+    },
+    OutsideImage {
+        ip: u64,
+        packet_index: u64
+    },
+    BadInstruction {
+        ip: u64
+    },
+    ExpectedTnt {
+        ip: u64,
+        found: u64
+    },
+    ExpectedTip {
+        ip: u64,
+        found: u64
+    },
+    BadCompressedReturn {
+        ip: u64
+    },
+    UnexpectedPacket {
+        packet_index: u64
+    },
+    Desynchronized {
+        expected: u64,
+        found: u64,
+        packet_index: u64
+    },
+    SuppressedTarget {
+        packet_index: u64
+    },
+    Transaction,
+    TransactionInsn {
+        ip: u64
+    },
+    Budget {
+        limit: u64
+    },
+    UnusedTnt {
+        bits: u64
+    },
+}
+
+struct PtWalker {
+    next: u64,
+    tsc: Option[u64],
+    flow_tsc: Option[u64],
+    bits: u64,
+    remaining: u64,
+    source: u64,
+    bit_tsc: Option[u64],
+    bitness: u64,
+    window: ChunkSeq[u8],
+    calls: ChunkSeq[u64],
+    depth: u64,
+    head: u64,
+    call_limit: u64,
+    limit: u64,
+    instructions: u64,
+    overflows: u64,
+    branches: ChunkSeq[Branch],
+    open: u64,
+    stopped_at: Option[u64],
+}
+
+fn note_tsc(inout w: PtWalker, tsc: u64) {
+    for i in w.open..w.branches.len() {
+        match w.branches.try_get(i) {
+            Option::Some(mut_branch) => {
+                let mut b = mut_branch;
+                b.tsc_hi = Option::Some(tsc);
+                let _ = w.branches.try_set(i, b);
+            },
+            Option::None => break,
+        }
+    }
+    w.open = w.branches.len();
+    w.tsc = Option::Some(tsc);
+}
+
+fn report(
+    inout w: PtWalker,
+    from: u64,
+    to: Option[u64],
+    kind: BranchKind,
+    packet_index: u64,
+    tsc_lo: Option[u64]
+) {
+    w.branches.push(Branch { from, to, kind, tsc_lo, tsc_hi: Option::None, packet_index });
+}
+
+fn consume(inout w: PtWalker) {
+    w.next = w.next +% 1;
+    w.flow_tsc = w.tsc;
+}
+
+// A bounded ring keeps only the newest return addresses. Allocate entries on
+// first use so an untrusted depth limit does not preallocate unbounded space.
+fn call_push(inout w: PtWalker, address: u64) {
+    if w.call_limit == 0 {
+        return;
+    }
+    if w.head == w.calls.len() {
+        w.calls.push(address);
+    } else {
+        let _ = w.calls.try_set(w.head, address);
+    }
+    w.head = w.head +% 1;
+    if w.head == w.call_limit {
+        w.head = 0;
+    }
+    if w.depth < w.call_limit {
+        w.depth = w.depth +% 1;
+    }
+}
+
+fn call_pop(inout w: PtWalker) -> Option[u64] {
+    if w.depth == 0 {
+        return Option::None;
+    }
+    w.depth = w.depth -% 1;
+    if w.head == 0 {
+        w.head = w.call_limit;
+    }
+    w.head = w.head -% 1;
+    w.calls.try_get(w.head)
+}
+
+fn overflow(inout w: PtWalker) {
+    w.overflows = w.overflows +% 1;
+    w.depth = 0;
+    w.head = 0;
+    w.remaining = 0;
+}
+
+fn bookkeep(inout w: PtWalker, packet: PtPacket) -> Result[bool, PtFlowError] {
+    match packet {
+        PtPacket::Tsc { tsc } => note_tsc(inout w, tsc),
+        PtPacket::ModeExec { cs_l, cs_d } => {
+            w.bitness = if cs_l {
+                MODE_64
+            } else if cs_d {
+                MODE_32
+            } else {
+                MODE_16
+            };
+        },
+        PtPacket::ModeTsx { in_tx, tx_abort } => {
+            if in_tx || tx_abort {
+                return Result::Err(PtFlowError::Transaction);
+            }
+        },
+        PtPacket::Pip { cr3: _, non_root: _ } | PtPacket::PsbEnd => {},
+        _ => return Result::Ok(is_timing(in packet)),
+    }
+    Result::Ok(true)
+}
+
+fn peek(inout w: PtWalker, in packets: Slice[PtPacketAt]) -> Result[Option[PtPacket], PtFlowError] {
+    loop {
+        let item = match packets.try_get(w.next) {
+            Option::Some(value) => value,
+            Option::None => break,
+        };
+        let skip = bookkeep(inout w, item.packet)?;
+        if !skip {
+            return Result::Ok(Option::Some(item.packet));
+        }
+        w.next = w.next +% 1;
+    }
+    Result::Ok(Option::None)
+}
+
+// A PSB+ FUP and the first TIP.PGE after PSBEND may name the same
+// instruction. Keep the explicit enable packet as the transition.
+fn followed_by_enable(
+    inout w: PtWalker,
+    in packets: Slice[PtPacketAt],
+    at: u64
+) -> Result[bool, PtFlowError] {
+    let after_fup = w.next;
+    let next = peek(inout w, in packets)?;
+    let packet = match next {
+        Option::Some(value) => value,
+        Option::None => return Result::Ok(false),
+    };
+    match packet {
+        PtPacket::Ip { kind, ip, compression: _ } => {
+            match kind {
+                IpPacketKind::TipPge => {},
+                _ => return Result::Ok(false),
+            }
+            if ip != Option::Some(at) {
+                return Result::Ok(false);
+            }
+        },
+        _ => return Result::Ok(false),
+    }
+    for i in after_fup..w.next {
+        match packets.try_get(i) {
+            Option::Some(item) => match item.packet {
+                PtPacket::PsbEnd => return Result::Ok(true),
+                _ => {},
+            },
+            Option::None => break,
+        }
+    }
+    Result::Ok(false)
+}
+
+fn resume_point(
+    inout w: PtWalker,
+    in packets: Slice[PtPacketAt]
+) -> Result[Option[u64], PtFlowError] {
+    loop {
+        let next = peek(inout w, in packets)?;
+        let packet = match next {
+            Option::Some(value) => value,
+            Option::None => break,
+        };
+        let packet_index = w.next;
+        consume(inout w);
+        match packet {
+            PtPacket::Ovf => overflow(inout w),
+            PtPacket::Psb | PtPacket::TraceStop => {},
+            PtPacket::Ip { kind, compression: _, ip } => {
+                match kind {
+                    IpPacketKind::TipPgd => {},
+                    IpPacketKind::Tip =>
+                        return Result::Err(PtFlowError::UnexpectedPacket { packet_index }),
+                    _ => {
+                        let at = match ip {
+                            Option::Some(address) => address,
+                            Option::None =>
+                                return Result::Err(PtFlowError::UnexpectedPacket { packet_index }),
+                        };
+                        match kind {
+                            IpPacketKind::TipPge => {
+                                let tsc = w.tsc;
+                                report(inout w, at, ip, BranchKind::Enable, packet_index, tsc);
+                            },
+                            IpPacketKind::Fup => {
+                                let repeated = followed_by_enable(inout w, in packets, at)?;
+                                if repeated {
+                                    continue;
+                                }
+                            },
+                            _ => {},
+                        }
+                        return Result::Ok(ip);
+                    },
+                }
+            },
+            _ => return Result::Err(PtFlowError::UnexpectedPacket { packet_index }),
+        }
+    }
+    Result::Ok(Option::None)
+}
+
+fn transfer(
+    inout w: PtWalker,
+    in packets: Slice[PtPacketAt],
+    ip: u64,
+    reason: BranchKind,
+    next_ip: u64
+) -> Result[Option[u64], PtFlowError] {
+    if w.remaining != 0 {
+        return Result::Err(PtFlowError::ExpectedTip { ip, found: w.source });
+    }
+    let next = peek(inout w, in packets)?;
+    let packet_index = w.next;
+    let packet = match next {
+        Option::Some(value) => value,
+        Option::None => {
+            match reason {
+                BranchKind::Async => {},
+                _ => {
+                    w.stopped_at = Option::Some(ip);
+                },
+            }
+            return Result::Ok(Option::None);
+        },
+    };
+    let wrong = PtFlowError::ExpectedTip { ip, found: packet_index };
+    match packet {
+        PtPacket::Ip { kind, compression: _, ip: to } => {
+            let disable = match kind {
+                IpPacketKind::Tip => false,
+                IpPacketKind::TipPgd => true,
+                _ => return Result::Err(wrong),
+            };
+            consume(inout w);
+            match reason {
+                BranchKind::IndirectCall => call_push(inout w, next_ip),
+                BranchKind::Return { compressed: _ } => {
+                    let _ = call_pop(inout w);
+                },
+                _ => {},
+            }
+            let tsc = w.tsc;
+            if disable {
+                report(inout w, ip, to, BranchKind::Disable, packet_index, tsc);
+                return resume_point(inout w, in packets);
+            }
+            if to == Option::None {
+                return Result::Err(PtFlowError::SuppressedTarget { packet_index });
+            }
+            report(inout w, ip, to, reason, packet_index, tsc);
+            Result::Ok(to)
+        },
+        _ => Result::Err(wrong),
+    }
+}
+
+// A RET can use the next TIP instead of consuming a TNT bit. Only the
+// compressed form requires a taken bit and a saved return address.
+fn conditional(
+    inout w: PtWalker,
+    in packets: Slice[PtPacketAt],
+    ip: u64,
+    next_ip: u64,
+    target: u64,
+    returning: bool
+) -> Result[Option[u64], PtFlowError] {
+    if w.remaining == 0 {
+        let next = peek(inout w, in packets)?;
+        let packet = match next {
+            Option::Some(value) => value,
+            Option::None => {
+                w.stopped_at = Option::Some(ip);
+                return Result::Ok(Option::None);
+            },
+        };
+        match packet {
+            PtPacket::Tnt { tnt, long: _ } => {
+                w.bits = tnt.bits;
+                w.remaining = widen_u64(tnt.count);
+                w.bit_tsc = w.tsc;
+                w.source = w.next;
+                consume(inout w);
+                if w.remaining == 0 {
+                    if returning {
+                        return Result::Err(PtFlowError::BadCompressedReturn { ip });
+                    }
+                    w.stopped_at = Option::Some(ip);
+                    return Result::Ok(Option::None);
+                }
+            },
+            _ => {
+                if returning {
+                    return transfer(
+                        inout w,
+                        in packets,
+                        ip,
+                        BranchKind::Return { compressed: false },
+                        next_ip
+                    );
+                }
+                return Result::Err(PtFlowError::ExpectedTnt { ip, found: w.next });
+            },
+        }
+    }
+    w.remaining = w.remaining -% 1;
+    let taken = (wrapping_shr_u64(w.bits, wrapping_u32(w.remaining)) & 1) != 0;
+    let lo = w.bit_tsc;
+    let source = w.source;
+    if returning {
+        let to = call_pop(inout w);
+        if !taken || to == Option::None {
+            return Result::Err(PtFlowError::BadCompressedReturn { ip });
+        }
+        report(inout w, ip, to, BranchKind::Return { compressed: true }, source, lo);
+        return Result::Ok(to);
+    }
+    let to = Option::Some(if taken { target } else { next_ip });
+    report(inout w, ip, to, BranchKind::Conditional { taken }, source, lo);
+    Result::Ok(to)
+}
+
+fn fetch(inout w: PtWalker, in image: CodeImage, ip: u64) -> Result[Decoded, PtFlowError] {
+    if w.instructions == w.limit {
+        return Result::Err(PtFlowError::Budget { limit: w.limit });
+    }
+    // Reuse the instruction window, including when the fetch crosses
+    // adjacent segments. Stop at the first missing byte.
+    for i in 0..max_insn_len() {
+        let address = ip +% i;
+        let available = if address < ip {
+            Option::None
+        } else {
+            image_read_byte(in image.segments.as_slice(), address)
+        };
+        match available {
+            Option::Some(byte) => {
+                if i == w.window.len() {
+                    w.window.push(byte);
+                } else {
+                    let _ = w.window.try_set(i, byte);
+                }
+            },
+            Option::None => {
+                loop {
+                    if w.window.len() <= i {
+                        break;
+                    }
+                    let _ = w.window.pop();
+                }
+                break;
+            },
+        }
+    }
+    if w.window.try_get(0) == Option::None {
+        return Result::Err(PtFlowError::OutsideImage { ip, packet_index: w.next });
+    }
+    let decoded = decode_insn(in w.window.as_slice(), w.bitness, ip);
+    if decoded.len == 0 {
+        return Result::Err(PtFlowError::BadInstruction { ip });
+    }
+    w.instructions = w.instructions +% 1;
+    Result::Ok(decoded)
+}
+
+// A PSB+ FUP can name the IP after a run of packetless instructions.
+// Stop at a branch requiring a packet so the caller can diagnose desync.
+fn direct(inout w: PtWalker, ip: u64, in insn: Decoded) -> Option[u64] {
+    if insn.far != 0 {
+        return Option::None;
+    }
+    let next_ip = ip +% insn.len;
+    if insn.flow == FLOW_NEXT {
+        return Option::Some(next_ip);
+    }
+    let kind = if insn.flow == FLOW_CALL {
+        call_push(inout w, next_ip);
+        BranchKind::DirectCall
+    } else if insn.flow == FLOW_UNCOND {
+        BranchKind::DirectJump
+    } else {
+        return Option::None;
+    };
+    let packet_index = w.next;
+    let lo = w.flow_tsc;
+    let to = Option::Some(insn.target);
+    report(inout w, ip, to, kind, packet_index, lo);
+    to
+}
+
+fn resync(
+    inout w: PtWalker,
+    in packets: Slice[PtPacketAt],
+    in image: CodeImage,
+    start: u64
+) -> Result[u64, PtFlowError] {
+    let mut ip = start;
+    loop {
+        let packet_index = w.next;
+        let item = match packets.try_get(packet_index) {
+            Option::Some(value) => value,
+            Option::None => break,
+        };
+        match item.packet {
+            PtPacket::PsbEnd => {
+                w.next = w.next +% 1;
+                break;
+            },
+            PtPacket::Ip { kind, ip: target, compression: _ } => {
+                match kind {
+                    IpPacketKind::Fup => {},
+                    _ => return Result::Err(PtFlowError::UnexpectedPacket { packet_index }),
+                }
+                match target {
+                    Option::Some(found) => {
+                        let expected = ip;
+                        loop {
+                            if ip == found {
+                                break;
+                            }
+                            let insn = fetch(inout w, in image, ip)?;
+                            ip = match direct(inout w, ip, in insn) {
+                                Option::Some(next) => next,
+                                Option::None =>
+                                    return Result::Err(PtFlowError::Desynchronized {
+                                        expected,
+                                        found,
+                                        packet_index
+                                    }),
+                            };
+                        }
+                    },
+                    Option::None => {},
+                }
+            },
+            _ => {
+                let skip = bookkeep(inout w, item.packet)?;
+                if !skip {
+                    return Result::Err(PtFlowError::UnexpectedPacket { packet_index });
+                }
+            },
+        }
+        w.next = w.next +% 1;
+    }
+    Result::Ok(ip)
+}
+
+fn interrupt(
+    inout w: PtWalker,
+    in packets: Slice[PtPacketAt],
+    in image: CodeImage,
+    start: u64
+) -> Result[Option[u64], PtFlowError] {
+    let mut ip = start;
+    loop {
+        if w.remaining != 0 {
+            break;
+        }
+        let next = peek(inout w, in packets)?;
+        let packet = match next {
+            Option::Some(value) => value,
+            Option::None => break,
+        };
+        let packet_index = w.next;
+        match packet {
+            PtPacket::Psb => {
+                consume(inout w);
+                ip = resync(inout w, in packets, in image, ip)?;
+            },
+            PtPacket::Ovf => {
+                consume(inout w);
+                overflow(inout w);
+                return resume_point(inout w, in packets);
+            },
+            PtPacket::Ip { kind, ip: address, compression: _ } => {
+                if address != Option::Some(ip) {
+                    break;
+                }
+                match kind {
+                    IpPacketKind::Fup => {
+                        consume(inout w);
+                        return transfer(inout w, in packets, ip, BranchKind::Async, ip);
+                    },
+                    IpPacketKind::TipPgd => {
+                        consume(inout w);
+                        let tsc = w.tsc;
+                        report(inout w, ip, address, BranchKind::Disable, packet_index, tsc);
+                        return resume_point(inout w, in packets);
+                    },
+                    _ => break,
+                }
+            },
+            _ => break,
+        }
+    }
+    Result::Ok(Option::Some(ip))
+}
+
+fn execute(
+    inout w: PtWalker,
+    in packets: Slice[PtPacketAt],
+    in image: CodeImage,
+    ip: u64
+) -> Result[Option[u64], PtFlowError] {
+    let insn = fetch(inout w, in image, ip)?;
+    match direct(inout w, ip, in insn) {
+        Option::Some(to) => return Result::Ok(Option::Some(to)),
+        Option::None => {},
+    }
+    let next_ip = ip +% insn.len;
+    if insn.far != 0 {
+        return transfer(inout w, in packets, ip, BranchKind::Far, next_ip);
+    }
+    if insn.flow == FLOW_COND || insn.flow == FLOW_RETURN {
+        return conditional(inout w, in packets, ip, next_ip, insn.target, insn.flow == FLOW_RETURN);
+    }
+    if insn.flow == FLOW_TSX {
+        return Result::Err(PtFlowError::TransactionInsn { ip });
+    }
+    let reason = if insn.flow == FLOW_INDIRECT {
+        BranchKind::IndirectJump
+    } else if insn.flow == FLOW_INDIRECT_CALL {
+        BranchKind::IndirectCall
+    } else {
+        // Interrupts and exceptions also consume a TIP.
+        BranchKind::Far
+    };
+    transfer(inout w, in packets, ip, reason, next_ip)
+}
+
+pub fn reconstruct_pt(
+    in packets: Slice[PtPacketAt],
+    in image: CodeImage,
+    in limits: FlowLimits
+) -> Result[FlowTrace, PtFlowError] {
+    let mut w = PtWalker {
+        next: 0,
+        tsc: Option::None,
+        flow_tsc: Option::None,
+        bits: 0,
+        remaining: 0,
+        source: 0,
+        bit_tsc: Option::None,
+        bitness: MODE_64,
+        window: ChunkSeq::new(),
+        calls: ChunkSeq::new(),
+        depth: 0,
+        head: 0,
+        call_limit: limits.max_call_depth,
+        limit: limits.max_instructions,
+        instructions: 0,
+        overflows: 0,
+        branches: ChunkSeq::new(),
+        open: 0,
+        stopped_at: Option::None,
+    };
+    let mut current = resume_point(inout w, in packets)?;
+    loop {
+        let ip = match current {
+            Option::Some(value) => value,
+            Option::None => break,
+        };
+        let next = interrupt(inout w, in packets, in image, ip)?;
+        current = if next == current {
+            execute(inout w, in packets, in image, ip)?
+        } else {
+            next
+        };
+    }
+    // A final TSC may still bound the last group of transfers.
+    loop {
+        let next = peek(inout w, in packets)?;
+        match next {
+            Option::Some(packet) => {
+                match packet {
+                    PtPacket::Psb | PtPacket::TraceStop => {
+                        w.next = w.next +% 1;
+                    },
+                    _ => break,
+                }
+            },
+            Option::None => break,
+        }
+    }
+    if w.remaining != 0 {
+        return Result::Err(PtFlowError::UnusedTnt { bits: w.remaining });
+    }
+    Result::Ok(FlowTrace {
+        instructions: w.instructions,
+        overflows: w.overflows,
+        stopped_at: w.stopped_at,
+        branches: w.branches,
+    })
+}

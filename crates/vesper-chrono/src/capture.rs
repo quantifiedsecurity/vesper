@@ -610,18 +610,6 @@ pub(crate) mod linux_vesper {
     use super::{CaptureConfig, CaptureError, CapturedTrace, PmuProbe};
     use crate::port::perf;
 
-    /// Bytes of AUX data copied per call into Vesper.
-    const COPY_CHUNK_BYTES: usize = 64 * 1024;
-    /// `perf_aux_plan` words: head, first unread position, lapped flag.
-    const PLAN_WORDS: usize = 3;
-    const PLAN_HEAD: usize = 0;
-    const PLAN_AT: usize = 1;
-    const PLAN_LAPPED: usize = 2;
-    /// A `-errno` result: every value in `-4095..0`.
-    fn failed(result: i64) -> Option<i32> {
-        (result < 0).then(|| (-result) as i32)
-    }
-
     struct Fd(u64);
     impl Drop for Fd {
         fn drop(&mut self) {
@@ -629,61 +617,29 @@ pub(crate) mod linux_vesper {
         }
     }
 
-    struct Mapping {
-        address: u64,
-        len: u64,
-    }
+    struct Mapping(perf::repr::RingMap);
+
     impl Drop for Mapping {
         fn drop(&mut self) {
-            perf::perf_unmap(self.address, self.len);
+            perf::perf_release(&self.0);
         }
     }
 
-    fn map(fd: &Fd, len: u64, offset: u64, call: &'static str) -> Result<Mapping, CaptureError> {
-        let address = perf::perf_map(fd.0, len, offset);
-        match failed(address) {
-            Some(errno) => Err(CaptureError::Os { call, errno }),
-            None => Ok(Mapping {
-                address: address as u64,
-                len,
-            }),
-        }
-    }
-
-    /// The two rings of an open event.
+    /// The result allocation belongs to the host. Vesper chooses the exact
+    /// extent and consumes both rings in one call, even across the wrap.
+    #[derive(Default)]
     pub(crate) struct Rings {
-        pub(crate) base: u64,
-        pub(crate) aux: u64,
-        pub(crate) aux_size: u64,
-        pub(crate) data_offset: u64,
-        pub(crate) data_size: u64,
         pub(crate) bytes: Vec<u8>,
         pub(crate) truncated: bool,
-        /// Scratch for `perf_aux_copy`, kept between drains.
-        pub(crate) chunk: Vec<u8>,
     }
 
     impl Rings {
-        /// Copy new AUX bytes and consume data-ring records.
-        pub(crate) fn drain(&mut self) {
-            let mut plan = [0u64; PLAN_WORDS];
-            perf::perf_aux_plan(self.base, self.aux_size, &mut plan);
-            self.truncated |= plan[PLAN_LAPPED] != 0;
-            let head = plan[PLAN_HEAD];
-            let mut at = plan[PLAN_AT];
-            self.chunk.resize(COPY_CHUNK_BYTES, 0);
-            while at < head {
-                let copied =
-                    perf::perf_aux_copy(self.aux, self.aux_size, at, head, &mut self.chunk);
-                if copied == 0 {
-                    break;
-                }
-                self.bytes.extend_from_slice(&self.chunk[..copied as usize]);
-                at += copied;
-            }
-            perf::perf_aux_commit(self.base, head);
-            self.truncated |=
-                perf::perf_data_scan(self.base, self.data_offset, self.data_size) != 0;
+        pub(crate) fn drain(&mut self, map: &perf::repr::RingMap) {
+            let snapshot = perf::perf_snapshot(map);
+            let end = self.bytes.len();
+            self.bytes.resize(end + snapshot.count as usize, 0);
+            self.truncated |= perf::perf_drain(map, &snapshot, &mut self.bytes[end..])
+                .expect("destination sized to AUX snapshot");
         }
     }
 
@@ -713,31 +669,32 @@ pub(crate) mod linux_vesper {
             u64::from(config.user_only),
             u64::from(child.id()),
         );
-        if let Some(errno) = failed(opened) {
-            return Err(open_error(errno));
+        if opened < 0 {
+            return Err(open_error((-opened) as i32));
         }
         let fd = Fd(opened as u64);
-        let page = perf::perf_page_size();
-        let base_len = (1 + config.data_pages as u64) * page;
-        let aux_len = config.aux_pages as u64 * page;
-        let base = map(&fd, base_len, 0, "mmap(perf data)")?;
-        perf::perf_set_aux(base.address, base_len, aux_len);
-        let aux = map(&fd, aux_len, base_len, "mmap(perf aux)")?;
-
-        // Release the child into `exec`, which enables the event.
-        release_child(child)?;
-        let mut ring = Rings {
-            base: base.address,
-            aux: aux.address,
-            aux_size: aux_len,
-            data_offset: page,
-            data_size: config.data_pages as u64 * page,
-            bytes: Vec::new(),
-            truncated: false,
-            chunk: Vec::new(),
+        let map = match perf::perf_setup(fd.0, config.data_pages as u64, config.aux_pages as u64) {
+            perf::PerfSetup::Ready(rings) => Mapping(perf::repr::RingMap::from_value(&rings)),
+            perf::PerfSetup::BadGeometry => {
+                return Err(CaptureError::InvalidConfig("invalid perf ring layout"));
+            }
+            perf::PerfSetup::DataFailed(error) => {
+                return Err(CaptureError::Os {
+                    call: "mmap(perf data)",
+                    errno: (-error) as i32,
+                });
+            }
+            perf::PerfSetup::AuxFailed(error) => {
+                return Err(CaptureError::Os {
+                    call: "mmap(perf aux)",
+                    errno: (-error) as i32,
+                });
+            }
         };
+        release_child(child)?;
+        let mut ring = Rings::default();
         let status = loop {
-            ring.drain();
+            ring.drain(&map.0);
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => std::thread::sleep(DRAIN_PAUSE),
@@ -749,14 +706,11 @@ pub(crate) mod linux_vesper {
             }
         };
         perf::perf_disable(fd.0);
-        ring.drain();
-        let (bytes, wrapped) = (std::mem::take(&mut ring.bytes), ring.truncated);
-        drop(aux);
-        drop(base);
+        ring.drain(&map.0);
         Ok(CapturedTrace {
             pmu: probe.pmu,
-            aux: bytes,
-            wrapped,
+            aux: ring.bytes,
+            wrapped: ring.truncated,
             exit_code: status.code(),
         })
     }
