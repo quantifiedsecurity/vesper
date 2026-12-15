@@ -379,3 +379,450 @@ pub fn measure_aarch64(in code: Slice[u64], at: u64, len: u64) -> Measured {
     }
     measured
 }
+
+// riscv64 encodings (crates/vesper-silicon/src/prologue.rs: `measure_riscv64`,
+// `decode_riscv`). Cranelift emits the prologue in the 32-bit base encodings
+// or their compressed (Zca/Zcd) forms; both are decoded to one instruction
+// shape. `jal`/`jalr` write `ra`, so the call pushes nothing.
+const RV_REG_COUNT: u64 = 32;
+const RV_ZERO: u64 = 0;
+const RV_RA: u64 = 1;
+const RV_SP: u64 = 2;
+const RV_S0: u64 = 8;
+const RVC_LEN: u64 = 2;
+const RV32_LEN: u64 = 4;
+// The two low bits are the compressed quadrant; 0b11 marks a 32-bit or
+// longer encoding, and 0b11111 in the five low bits one longer than 32 bits.
+const RV_QUADRANT_MASK: u64 = 3;
+const RV_BASE_QUADRANT: u64 = 3;
+const RV_LONG_MASK: u64 = 31;
+const RV_HALF_SHIFT: u32 = 8;
+const RV_WORD_SHIFT_2: u32 = 16;
+const RV_WORD_SHIFT_3: u32 = 24;
+// Base-encoding fields (R, I, S and U formats).
+const RV_OPCODE_MASK: u64 = 127;
+const RV_REG_MASK: u64 = 31;
+const RV_FUNCT3_MASK: u64 = 7;
+const RV_RD_SHIFT: u32 = 7;
+const RV_FUNCT3_SHIFT: u32 = 12;
+const RV_RS1_SHIFT: u32 = 15;
+const RV_RS2_SHIFT: u32 = 20;
+const RV_FUNCT7_SHIFT: u32 = 25;
+const RV_IMM12_BITS: u32 = 12;
+const RV_IMM_U_MASK: u64 = 0xfffff000;
+const RV_IMM_U_SHIFT: u32 = 12;
+const RV_WORD_BITS: u32 = 32;
+const RV_OP_IMM: u64 = 0x13;
+const RV_OP_IMM_32: u64 = 0x1b;
+const RV_STORE: u64 = 0x23;
+const RV_STORE_FP: u64 = 0x27;
+const RV_OP: u64 = 0x33;
+const RV_LUI: u64 = 0x37;
+const RV_FUNCT3_ADD: u64 = 0;
+const RV_FUNCT3_WORD: u64 = 2;
+const RV_FUNCT3_DOUBLE: u64 = 3;
+const RV_FUNCT7_ADD: u64 = 0;
+const RV_FUNCT7_SUB: u64 = 0x20;
+// Compressed encodings: funct3 in bits 15:13.
+const RVC_FUNCT3_SHIFT: u32 = 13;
+const RVC_RS2_SHIFT: u32 = 2;
+const RVC_Q1: u64 = 1;
+const RVC_Q2: u64 = 2;
+const RVC_ADDI: u64 = 0;
+const RVC_ADDIW: u64 = 1;
+const RVC_LI: u64 = 2;
+const RVC_LUI_ADDI16SP: u64 = 3;
+const RVC_MV_ADD: u64 = 4;
+const RVC_FSDSP: u64 = 5;
+const RVC_SWSP: u64 = 6;
+const RVC_SDSP: u64 = 7;
+const RVC_ADD_BIT: u32 = 12;
+const RVC_IMM6_BITS: u32 = 6;
+const RVC_IMM6_HIGH_SHIFT: u32 = 7;
+const RVC_IMM6_HIGH_MASK: u64 = 0x20;
+const RVC_IMM6_LOW_SHIFT: u32 = 2;
+const RVC_IMM6_LOW_MASK: u64 = 0x1f;
+const RVC_ADDI16SP_IMM_BITS: u32 = 10;
+// `c.addi16sp`'s scattered immediate: (field >> shift or << shift) & mask.
+const RVC_ADDI16SP_9_SHIFT: u32 = 3;
+const RVC_ADDI16SP_9_MASK: u64 = 0x200;
+const RVC_ADDI16SP_4_SHIFT: u32 = 2;
+const RVC_ADDI16SP_4_MASK: u64 = 0x10;
+const RVC_ADDI16SP_6_SHIFT: u32 = 1;
+const RVC_ADDI16SP_6_MASK: u64 = 0x40;
+const RVC_ADDI16SP_78_SHIFT: u32 = 4;
+const RVC_ADDI16SP_78_MASK: u64 = 0x180;
+const RVC_ADDI16SP_5_SHIFT: u32 = 3;
+const RVC_ADDI16SP_5_MASK: u64 = 0x20;
+// The sign bit of a 64-bit two's complement value.
+const SIGN_BIT_64: u64 = 9223372036854775808;
+
+// Instruction kinds.
+const RV_END: u64 = 0;
+const RV_ADD_IMM: u64 = 1;
+const RV_ADD_REG: u64 = 2;
+const RV_LUI_KIND: u64 = 3;
+const RV_STORE_KIND: u64 = 4;
+const RV_OTHER: u64 = 5;
+
+// A decoded riscv64 instruction (`RvInst`): its kind and length, the
+// destination and source registers, the sign-extended immediate (or `lui`
+// value) as 64-bit two's complement, and the one flag the kind has (`word`
+// for add-immediate, `sub` for add, `float` for store).
+struct RvInst {
+    kind: u64,
+    len: u64,
+    rd: u64,
+    rs1: u64,
+    rs2: u64,
+    imm: u64,
+    flag: bool,
+}
+
+fn rv_inst(kind: u64, len: u64) -> RvInst {
+    RvInst { kind: kind, len: len, rd: 0, rs1: 0, rs2: 0, imm: 0, flag: false }
+}
+
+// `value` (of `bits` bits) as 64-bit two's complement.
+fn sext(value: u64, bits: u32) -> u64 {
+    let range = wrapping_shl_u64(1, bits);
+    let low = value & wrapping_sub(range, 1);
+    if (low & wrapping_shr_u64(range, 1)) != 0 {
+        return wrapping_sub(low, range);
+    }
+    low
+}
+
+fn rvc_imm6(half: u64) -> u64 {
+    let high = wrapping_shr_u64(half, RVC_IMM6_HIGH_SHIFT) & RVC_IMM6_HIGH_MASK;
+    let low = wrapping_shr_u64(half, RVC_IMM6_LOW_SHIFT) & RVC_IMM6_LOW_MASK;
+    sext(high | low, RVC_IMM6_BITS)
+}
+
+fn decode_rv32(w: u64) -> RvInst {
+    let opcode = w & RV_OPCODE_MASK;
+    let rd = wrapping_shr_u64(w, RV_RD_SHIFT) & RV_REG_MASK;
+    let funct3 = wrapping_shr_u64(w, RV_FUNCT3_SHIFT) & RV_FUNCT3_MASK;
+    let rs1 = wrapping_shr_u64(w, RV_RS1_SHIFT) & RV_REG_MASK;
+    let rs2 = wrapping_shr_u64(w, RV_RS2_SHIFT) & RV_REG_MASK;
+    let funct7 = wrapping_shr_u64(w, RV_FUNCT7_SHIFT);
+    let mut inst = rv_inst(RV_OTHER, RV32_LEN);
+    inst.rd = rd;
+    inst.rs1 = rs1;
+    inst.rs2 = rs2;
+    if (opcode == RV_OP_IMM || opcode == RV_OP_IMM_32) && funct3 == RV_FUNCT3_ADD {
+        inst.kind = RV_ADD_IMM;
+        inst.imm = sext(wrapping_shr_u64(w, RV_RS2_SHIFT), RV_IMM12_BITS);
+        inst.flag = opcode == RV_OP_IMM_32;
+    } else if opcode == RV_LUI {
+        inst.kind = RV_LUI_KIND;
+        inst.imm = sext(w & RV_IMM_U_MASK, RV_WORD_BITS);
+    } else if opcode == RV_OP
+        && funct3 == RV_FUNCT3_ADD
+        && (funct7 == RV_FUNCT7_ADD || funct7 == RV_FUNCT7_SUB)
+    {
+        inst.kind = RV_ADD_REG;
+        inst.flag = funct7 == RV_FUNCT7_SUB;
+    } else if (opcode == RV_STORE || opcode == RV_STORE_FP)
+        && (funct3 == RV_FUNCT3_WORD || funct3 == RV_FUNCT3_DOUBLE)
+    {
+        inst.kind = RV_STORE_KIND;
+        inst.flag = opcode == RV_STORE_FP;
+    }
+    inst
+}
+
+fn decode_rvc(half: u64) -> RvInst {
+    let op = half & RV_QUADRANT_MASK;
+    let funct3 = wrapping_shr_u64(half, RVC_FUNCT3_SHIFT);
+    let rd = wrapping_shr_u64(half, RV_RD_SHIFT) & RV_REG_MASK;
+    let rs2 = wrapping_shr_u64(half, RVC_RS2_SHIFT) & RV_REG_MASK;
+    let mut inst = rv_inst(RV_OTHER, RVC_LEN);
+    if op == RVC_Q1 && funct3 == RVC_ADDI {
+        // c.addi (c.nop when rd is zero)
+        inst.kind = RV_ADD_IMM;
+        inst.rd = rd;
+        inst.rs1 = rd;
+        inst.imm = rvc_imm6(half);
+    } else if op == RVC_Q1 && funct3 == RVC_ADDIW && rd != RV_ZERO {
+        inst.kind = RV_ADD_IMM;
+        inst.rd = rd;
+        inst.rs1 = rd;
+        inst.imm = rvc_imm6(half);
+        inst.flag = true;
+    } else if op == RVC_Q1 && funct3 == RVC_LI {
+        inst.kind = RV_ADD_IMM;
+        inst.rd = rd;
+        inst.rs1 = RV_ZERO;
+        inst.imm = rvc_imm6(half);
+    } else if op == RVC_Q1 && funct3 == RVC_LUI_ADDI16SP && rd == RV_SP {
+        // c.addi16sp
+        let nz = (wrapping_shr_u64(half, RVC_ADDI16SP_9_SHIFT) & RVC_ADDI16SP_9_MASK)
+            | (wrapping_shr_u64(half, RVC_ADDI16SP_4_SHIFT) & RVC_ADDI16SP_4_MASK)
+            | (wrapping_shl_u64(half, RVC_ADDI16SP_6_SHIFT) & RVC_ADDI16SP_6_MASK)
+            | (wrapping_shl_u64(half, RVC_ADDI16SP_78_SHIFT) & RVC_ADDI16SP_78_MASK)
+            | (wrapping_shl_u64(half, RVC_ADDI16SP_5_SHIFT) & RVC_ADDI16SP_5_MASK);
+        inst.kind = RV_ADD_IMM;
+        inst.rd = RV_SP;
+        inst.rs1 = RV_SP;
+        inst.imm = sext(nz, RVC_ADDI16SP_IMM_BITS);
+    } else if op == RVC_Q1 && funct3 == RVC_LUI_ADDI16SP && rd != RV_ZERO {
+        // c.lui
+        inst.kind = RV_LUI_KIND;
+        inst.rd = rd;
+        inst.imm = wrapping_shl_u64(rvc_imm6(half), RV_IMM_U_SHIFT);
+    } else if op == RVC_Q2 && funct3 == RVC_MV_ADD && rs2 != RV_ZERO && rd != RV_ZERO {
+        // c.mv / c.add (c.jr / c.jalr / c.ebreak when rs2 is zero)
+        inst.kind = RV_ADD_REG;
+        inst.rd = rd;
+        inst.rs2 = rs2;
+        if (wrapping_shr_u64(half, RVC_ADD_BIT) & 1) == 1 {
+            inst.rs1 = rd;
+        } else {
+            inst.rs1 = RV_ZERO;
+        }
+    } else if op == RVC_Q2 && (funct3 == RVC_FSDSP || funct3 == RVC_SWSP || funct3 == RVC_SDSP) {
+        // c.fsdsp / c.swsp / c.sdsp
+        inst.kind = RV_STORE_KIND;
+        inst.rs1 = RV_SP;
+        inst.rs2 = rs2;
+        inst.flag = funct3 == RVC_FSDSP;
+    }
+    inst
+}
+
+// The instruction at byte `i`, or an RV_END one when the bytes run out or an
+// encoding longer than 32 bits starts (Cranelift emits none).
+fn decode_at(in code: Slice[u64], at: u64, len: u64, i: u64) -> RvInst {
+    if wrapping_add(i, RVC_LEN) > len {
+        return rv_inst(RV_END, 0);
+    }
+    let half = byte(in code, at, len, i)
+        | wrapping_shl_u64(byte(in code, at, len, wrapping_add(i, 1)), RV_HALF_SHIFT);
+    if (half & RV_QUADRANT_MASK) != RV_BASE_QUADRANT {
+        return decode_rvc(half);
+    }
+    if (half & RV_LONG_MASK) == RV_LONG_MASK || wrapping_add(i, RV32_LEN) > len {
+        return rv_inst(RV_END, 0);
+    }
+    let upper = wrapping_shl_u64(byte(in code, at, len, wrapping_add(i, 2)), RV_WORD_SHIFT_2)
+        | wrapping_shl_u64(byte(in code, at, len, wrapping_add(i, 3)), RV_WORD_SHIFT_3);
+    decode_rv32(half | upper)
+}
+
+fn is_ra_store_to_sp(inst: RvInst) -> bool {
+    inst.kind == RV_STORE_KIND && inst.rs1 == RV_SP && inst.rs2 == RV_RA && !inst.flag
+}
+
+// `measure_riscv64`: `addi sp,sp,-16; sd ra,8(sp); sd fp,0(sp); mv fp,sp;
+// addi sp,sp,-n | lui/addi t6 + add sp,sp,t6; sd/fsd ...(sp)`. The first SP
+// decrement is the frame record when the next instruction stores `ra`
+// relative to SP; every later decrement is `sp_sub`. Constants are tracked
+// through `lui`/`addi`/`addiw`/`c.lui`/`c.li`/`c.addi` into any integer
+// register, so `add sp, sp, rX` and `sub sp, sp, rX` are measured only when
+// `rX` holds a known value; otherwise decoding stops and the caller's layout
+// cross-check rejects the function.
+pub fn measure_riscv64(in code: Slice[u64], at: u64, len: u64) -> Measured {
+    let mut measured = Measured {
+        call_push: 0,
+        frame_record: 0,
+        clobber: 0,
+        sp_sub: 0,
+    };
+    let mut known = ChunkSeq::new[u64]();
+    known.resize(RV_REG_COUNT, 0);
+    let mut value = ChunkSeq::new[u64]();
+    value.resize(RV_REG_COUNT, 0);
+    let ok = known.try_set(RV_ZERO, 1);
+    let mut decrements: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        let inst = decode_at(in code, at, len, i);
+        if inst.kind == RV_END {
+            break;
+        }
+        let next = decode_at(in code, at, len, wrapping_add(i, inst.len));
+        let mut has_delta = false;
+        let mut delta: u64 = 0;
+        if inst.kind == RV_ADD_IMM && inst.rd == RV_SP && inst.rs1 == RV_SP && !inst.flag {
+            has_delta = true;
+            delta = inst.imm;
+        } else if inst.kind == RV_ADD_REG && inst.rd == RV_SP && inst.rs1 == RV_SP {
+            if known.try_get(inst.rs2).unwrap_or(0) == 0 {
+                break;
+            }
+            let v = value.try_get(inst.rs2).unwrap_or(0);
+            has_delta = true;
+            if inst.flag {
+                delta = wrapping_sub(0, v);
+            } else {
+                delta = v;
+            }
+        } else if inst.kind == RV_ADD_IMM
+            && inst.rd == RV_S0
+            && inst.rs1 == RV_SP
+            && inst.imm == 0
+            && !inst.flag
+        {
+            // mv fp, sp
+        } else if inst.kind == RV_ADD_REG
+            && inst.rd == RV_S0
+            && inst.rs1 == RV_ZERO
+            && inst.rs2 == RV_SP
+            && !inst.flag
+        {
+            // mv fp, sp (c.mv)
+        } else if inst.kind == RV_STORE_KIND && inst.rs1 == RV_SP {
+            // a store relative to SP
+        } else if inst.kind == RV_LUI_KIND && inst.rd != RV_SP && inst.rd != RV_ZERO {
+            let ok = known.try_set(inst.rd, 1);
+            let ok = value.try_set(inst.rd, inst.imm);
+        } else if inst.kind == RV_ADD_IMM
+            && inst.rd != RV_SP
+            && inst.rd != RV_ZERO
+            && inst.rd != RV_S0
+        {
+            if known.try_get(inst.rs1).unwrap_or(0) == 0 {
+                break;
+            }
+            let sum = wrapping_add(value.try_get(inst.rs1).unwrap_or(0), inst.imm);
+            let mut result = sum;
+            if inst.flag {
+                result = sext(sum, RV_WORD_BITS);
+            }
+            let ok = known.try_set(inst.rd, 1);
+            let ok = value.try_set(inst.rd, result);
+        } else {
+            break;
+        }
+        if has_delta {
+            // SP increments belong to an epilogue, not a prologue.
+            if (delta & SIGN_BIT_64) == 0 {
+                break;
+            }
+            let bytes = wrapping_sub(0, delta);
+            if bytes > U32_MAX {
+                break;
+            }
+            if decrements == 0 && is_ra_store_to_sp(next) {
+                measured.frame_record = sat32(measured.frame_record, bytes);
+            } else {
+                measured.sp_sub = sat32(measured.sp_sub, bytes);
+            }
+            decrements = wrapping_add(decrements, 1);
+        }
+        i = wrapping_add(i, inst.len);
+    }
+    measured
+}
+
+test {
+    fn bytes_of(in words: Slice[u32]) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        for word in words {
+            bytes.push(wrapping_u8(word));
+            bytes.push(wrapping_u8(wrapping_shr_u32(word, RV_HALF_SHIFT)));
+            bytes.push(wrapping_u8(wrapping_shr_u32(word, RV_WORD_SHIFT_2)));
+            bytes.push(wrapping_u8(wrapping_shr_u32(word, RV_WORD_SHIFT_3)));
+        }
+        bytes
+    }
+
+    fn measure_words(in words: Slice[u32]) -> Measured {
+        let code = bytes_of(in words);
+        let packed = pack(in code.as_slice());
+        measure_riscv64(in packed.as_slice(), 0, code.len())
+    }
+
+    fn measure_bytes(in code: Slice[u8]) -> Measured {
+        let packed = pack(in code);
+        measure_riscv64(in packed.as_slice(), 0, code.len())
+    }
+
+    // The frame record: addi sp,sp,-16; sd ra,8(sp); sd fp,0(sp); mv fp,sp.
+    fn record_words() -> ChunkSeq[u32] {
+        let mut words = ChunkSeq::new[u32]();
+        words.push(0xff010113);
+        words.push(0x00113423);
+        words.push(0x00813023);
+        words.push(0x00010413);
+        words
+    }
+
+    fn test_riscv64_base_sequences() -> bool {
+        // ...; addi sp,sp,-32
+        let mut words = record_words();
+        words.push(0xfe010113);
+        let m = measure_words(in words.as_slice());
+        // ...; lui t6,-17; addi t6,t6,-368; add sp,sp,t6 (70 000 bytes)
+        let mut big = record_words();
+        big.push(0xfffeffb7);
+        big.push(0xe90f8f93);
+        big.push(0x01f10133);
+        let b = measure_words(in big.as_slice());
+        // add sp,sp,t6 with an unknown t6 stops decoding; so does an SP
+        // increment (an epilogue).
+        let mut unknown = ChunkSeq::new[u32]();
+        unknown.push(0x01f10133);
+        let u = measure_words(in unknown.as_slice());
+        let mut epilogue = ChunkSeq::new[u32]();
+        epilogue.push(0x02010113);
+        let e = measure_words(in epilogue.as_slice());
+        m.frame_record == 16
+            && m.sp_sub == 32
+            && m.call_push == 0
+            && b.frame_record == 16
+            && b.sp_sub == 70000
+            && u.frame_record == 0
+            && u.sp_sub == 0
+            && e.frame_record == 0
+            && e.sp_sub == 0
+    }
+
+    fn test_riscv64_compressed_sequences() -> bool {
+        // c.addi16sp sp,-16; c.sdsp ra,8(sp); c.sdsp s0,0(sp); c.mv s0,sp;
+        // c.addi16sp sp,-32
+        let mut code = ChunkSeq::new[u8]();
+        let record: [u8; 10] = [0x7d, 0x71, 0x06, 0xe4, 0x22, 0xe0, 0x0a, 0x84, 0x3d, 0x71];
+        for b in record {
+            code.push(b);
+        }
+        let m = measure_bytes(in code.as_slice());
+        // c.lui t6,-1; addi t6,t6,1088; c.add sp,t6 (3008 bytes)
+        let mut big = ChunkSeq::new[u8]();
+        let wide: [u8; 16] = [
+            0x7d, 0x71, 0x06, 0xe4, 0x22, 0xe0, 0x0a, 0x84, 0xfd, 0x7f, 0x93, 0x8f, 0x0f, 0x44,
+            0x7e, 0x91
+        ];
+        for b in wide {
+            big.push(b);
+        }
+        let n = measure_bytes(in big.as_slice());
+        // c.addi16sp sp,16 (0x6141) is an increment: the decoder sees AddImm
+        // sp,sp,+16.
+        let inc = decode_rvc(0x6141);
+        m.frame_record == 16
+            && m.sp_sub == 32
+            && n.sp_sub == 3008
+            && inc.kind == RV_ADD_IMM
+            && inc.rd == RV_SP
+            && inc.rs1 == RV_SP
+            && inc.imm == 16
+            && !inc.flag
+    }
+
+    // A decrement larger than a frame (more than 32 bits) stops decoding, as
+    // does a prologue that never stores ra after the first decrement.
+    fn test_riscv64_decrement_shapes() -> bool {
+        // addi sp,sp,-16 with no ra store after it is plain stack, not a record.
+        let mut words = ChunkSeq::new[u32]();
+        words.push(0xff010113);
+        let m = measure_words(in words.as_slice());
+        // sub sp,sp,t6 with t6 = 4096 (lui t6,1): 4096 bytes of stack.
+        let mut sub = ChunkSeq::new[u32]();
+        sub.push(0x00001fb7);
+        sub.push(0x41f10133);
+        let s = measure_words(in sub.as_slice());
+        m.frame_record == 0 && m.sp_sub == 16 && s.sp_sub == 4096
+    }
+}
