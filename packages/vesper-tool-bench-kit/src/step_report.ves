@@ -12,6 +12,8 @@ const RADIX: u64 = 10;
 const ZERO: u8 = 48;
 const MINUS: u8 = 45;
 const END_OBJECT: u8 = 125;
+const NEWLINE: u8 = 10;
+const FAILURE_JOIN: Str = "; ";
 const FAILURE: Str = "deterministic step gate detected a regression";
 const SCOPE: Str = "exact step count of Vesper's reference evaluator on the unoptimized IR (one unit per evaluator step), cross-checked against the native result; a deterministic cost model, not cycles or retired instructions";
 
@@ -19,6 +21,27 @@ pub struct SourceLabel {
     path: ChunkSeq[u8],
     entry: ChunkSeq[u8],
     source_blake3: ChunkSeq[u8]
+}
+
+// What `--asm` and `--expect-vectorized` add to a report: the candidate's
+// status for `evidence.vectorization`, the `vectorization` and `asm`
+// documents (already JSON), the text listings, and the gate's failure.
+pub struct StepExtras {
+    pub status: ChunkSeq[u8],
+    pub vectorization: ChunkSeq[u8],
+    pub asm: ChunkSeq[u8],
+    pub listing: ChunkSeq[u8],
+    pub vector_failure: ChunkSeq[u8]
+}
+
+pub fn step_extras_new() -> StepExtras {
+    StepExtras {
+        status: ChunkSeq::new[u8](),
+        vectorization: ChunkSeq::new[u8](),
+        asm: ChunkSeq::new[u8](),
+        listing: ChunkSeq::new[u8](),
+        vector_failure: ChunkSeq::new[u8]()
+    }
 }
 
 pub struct StepOutput {
@@ -78,16 +101,26 @@ pub fn step_json(
     inout o: ChunkSeq[u8],
     in report: StepReport,
     in base: SourceLabel,
-    in cand: SourceLabel
+    in cand: SourceLabel,
+    in extras: StepExtras
 ) {
-    put(inout o, in "{\"baseline\":");
+    put(inout o, in "{");
+    if extras.asm.len() != 0 {
+        put(inout o, in "\"asm\":");
+        o.extend(in extras.asm.as_slice());
+        put(inout o, in ",");
+    }
+    put(inout o, in "\"baseline\":");
     arm_json(inout o, in base, in report.baseline);
     put(inout o, in ",\"candidate\":");
     arm_json(inout o, in cand, in report.candidate);
-    put(
-        inout o,
-        in ",\"evidence\":{\"hardware_pmu\":\"unavailable\",\"vectorization\":\"unavailable\",\"zero_allocation\":\"unavailable\"},\"gate_decision\":"
-    );
+    put(inout o, in ",\"evidence\":{\"hardware_pmu\":\"unavailable\",\"vectorization\":");
+    if extras.status.len() != 0 {
+        json_string(inout o, in extras.status.as_slice());
+    } else {
+        put(inout o, in "\"unavailable\"");
+    }
+    put(inout o, in ",\"zero_allocation\":\"unavailable\"},\"gate_decision\":");
     match report.gate {
         StepGate::StepsMeasured => put(inout o, in "null"),
         StepGate::StepsPassed => put(inout o, in "\"Pass\""),
@@ -115,6 +148,10 @@ pub fn step_json(
         inout o,
         in ",\"unit\":\"evaluator steps per call\",\"variance\":\"0: every repetition gave the same count\""
     );
+    if extras.vectorization.len() != 0 {
+        put(inout o, in ",\"vectorization\":");
+        o.extend(in extras.vectorization.as_slice());
+    }
     o.push(END_OBJECT);
 }
 
@@ -146,22 +183,34 @@ pub fn render_steps(
     in report: StepReport,
     in base: SourceLabel,
     in cand: SourceLabel,
-    json: bool
+    json: bool,
+    in extras: StepExtras
 ) -> StepOutput {
     let mut stdout = ChunkSeq::new[u8]();
     if json {
-        step_json(inout stdout, in report, in base, in cand);
+        step_json(inout stdout, in report, in base, in cand, in extras);
         put(inout stdout, in "\n");
     } else {
         step_text(inout stdout, in report, in base, in cand);
+        stdout.extend(in extras.listing.as_slice());
+        if extras.vector_failure.len() != 0 {
+            stdout.extend(in extras.vector_failure.as_slice());
+            stdout.push(NEWLINE);
+        }
     }
     let mut error = ChunkSeq::new[u8]();
-    let status = if report.gate == StepGate::StepsRegression {
+    let mut status = EXIT_OK;
+    if report.gate == StepGate::StepsRegression {
         put(inout error, in FAILURE);
-        EXIT_FAILED
-    } else {
-        EXIT_OK
-    };
+        status = EXIT_FAILED;
+    }
+    if extras.vector_failure.len() != 0 {
+        if status == EXIT_FAILED {
+            put(inout error, in FAILURE_JOIN);
+        }
+        error.extend(in extras.vector_failure.as_slice());
+        status = EXIT_FAILED;
+    }
     StepOutput { stdout, error, status }
 }
 
@@ -186,6 +235,7 @@ pub fn step_pair(
     in base: SourceLabel,
     in cand: SourceLabel,
     json: bool,
+    in extras: StepExtras,
     inout stdout: ChunkSeq[u8],
     inout error: ChunkSeq[u8]
 ) -> u64 {
@@ -201,7 +251,7 @@ pub fn step_pair(
             step_repetitions(o.epochs),
             threshold
         );
-        let rendered = render_steps(in report, in base, in cand, json);
+        let rendered = render_steps(in report, in base, in cand, json, in extras);
         stdout.extend(in rendered.stdout.as_slice());
         error.extend(in rendered.error.as_slice());
         rendered.status
@@ -242,8 +292,8 @@ test {
             threshold_bp: Option::Some(6666),
             gate: StepGate::StepsRegression
         };
-        let json = render_steps(in report, in base, in cand, true);
-        let text = render_steps(in report, in base, in cand, false);
+        let json = render_steps(in report, in base, in cand, true, in step_extras_new());
+        let text = render_steps(in report, in base, in cand, false, in step_extras_new());
         let expected = "{\"baseline\":{\"entry\":\"main\",\"path\":\"measure-a.ves\",\"result\":\"12\",\"source_blake3\":\"42ba7a9f4c2f8d72bac4706df4af37370d3a4d5cf449b09edc0b4e0698459747\",\"steps_per_call\":\"3\"},\"candidate\":{\"entry\":\"main\",\"path\":\"measure-b.ves\",\"result\":\"12\",\"source_blake3\":\"8ebae0acec38952415fabe9299e509cdc68d2831b9ebfebbed740b02b55f71db\",\"steps_per_call\":\"5\"},\"evidence\":{\"hardware_pmu\":\"unavailable\",\"vectorization\":\"unavailable\",\"zero_allocation\":\"unavailable\"},\"gate_decision\":\"Regression\",\"metric\":\"steps\",\"mode\":\"deterministic\",\"provider\":\"vesper.runtime.evaluator_steps\",\"regression_basis_points\":{\"ceil\":\"6667\",\"floor\":\"6666\"},\"repetitions\":4,\"schema\":\"vesper.bench/1\",\"scope\":\"exact step count of Vesper's reference evaluator on the unoptimized IR (one unit per evaluator step), cross-checked against the native result; a deterministic cost model, not cycles or retired instructions\",\"status\":\"regression\",\"threshold_bp\":6666,\"unit\":\"evaluator steps per call\",\"variance\":\"0: every repetition gave the same count\"}\n"; // json-literal-allow: exact bytes of the Rust tool's report
         let plain = "measure-b.ves vs measure-a.ves: deterministic evaluator steps per call: candidate 5, baseline 3 (4 identical repetitions)\nratio: 6666..6667 basis points; regression\nsimulated clock (reference evaluator steps), not machine cycles\n";
         json.status == EXIT_FAILED

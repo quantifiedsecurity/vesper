@@ -9,7 +9,11 @@ use @vesper/tool-bench-kit::deterministic::mismatch;
 use @vesper/tool-kit::EXIT_FAILED;
 use @vesper/tool-kit::same;
 use @vesper/tool-bench-kit::options::Options;
-use @vesper/tool-bench-kit::step_report::{NO_PAIR, SourceLabel, step_pair};
+use @vesper/bench-run::asm::asm_extras;
+use @vesper/bench-run::timed::{Extras, extras_new};
+use @vesper/tool-bench-kit::step_report::{
+    NO_PAIR, SourceLabel, StepExtras, step_extras_new, step_pair
+};
 
 // The error of `paired_sample_new` (no positive step count to compare).
 const NON_POSITIVE_EVIDENCE: Str = "NonPositiveEvidence";
@@ -26,6 +30,30 @@ fn label(in path: Slice[u8], in entry: Slice[u8], in c: Compiled) -> SourceLabel
         entry: text(in entry),
         source_blake3: text(in c.source_id.as_slice())
     }
+}
+
+// The listings `--asm` and `--expect-vectorized` ask for, as the step report
+// takes them. False, with the error, when a listing is malformed.
+fn listings(
+    in o: Options,
+    in baseline: Compiled,
+    in candidate: Compiled,
+    inout extras: StepExtras,
+    inout error: ChunkSeq[u8]
+) -> bool {
+    if !o.asm && !o.expect_vectorized {
+        return true;
+    }
+    let mut listed: Extras = extras_new();
+    if !asm_extras(in o, in baseline, in candidate, inout listed, inout error) {
+        return false;
+    }
+    extras.status.extend(in listed.vectorization_status.as_slice());
+    extras.vectorization.extend(in listed.vectorization.as_slice());
+    extras.asm.extend(in listed.asm.as_slice());
+    extras.listing.extend(in listed.listing.as_slice());
+    extras.vector_failure.extend(in listed.vector_failure.as_slice());
+    true
 }
 
 // One arm's reading: the evaluator's steps and result, then the native call,
@@ -78,6 +106,10 @@ pub fn deterministic(
         error.extend(in failure.as_slice());
         return EXIT_FAILED;
     }
+    let mut extras: StepExtras = step_extras_new();
+    if !listings(in o, in baseline, in candidate, inout extras, inout error) {
+        return EXIT_FAILED;
+    }
     let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut gate: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let code = step_pair(
@@ -89,6 +121,7 @@ pub fn deterministic(
         in base_label,
         in cand_label,
         json,
+        in extras,
         inout report,
         inout gate
     );
