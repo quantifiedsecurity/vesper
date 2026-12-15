@@ -31,6 +31,12 @@ carry a valid prefix. The host retains the independent checkpoint operation
 for early refusals and already staged bytes. Final verification samples the
 clock again after download and checks the actual artifact.
 
+The verifier checks every listed target name, including unrequested
+siblings. Each name needs a reachable role whose delegation chain admits
+the path or its hash prefix. More than one role can list the same name.
+For downloads, the resolver applies delegation order and terminating
+roles to choose the entry and its digest before constructing the URL.
+
 `network::vesper::verify_local(&request)` accepts a borrowed `LocalRequest`.
 It uses the same Vesper update plan against a private copy of the local
 metadata and target directories. The host snapshots both trees. Vesper
@@ -58,7 +64,10 @@ failure stops the update. Authenticated rollbacks identify the timestamp
 or pinned snapshot floor, or name the missing or downgraded role. Invalid
 signatures do not produce rollback diagnostics. Other verification errors
 can be less specific than the default Tough loader. The direct API still
-fetches all listed target roles.
+fetches all listed target roles. The offline comparisons check rejection
+reasons and authenticated progress together. For staged transport errors
+they compare the logical filename and verification details independently
+of the temporary directory used by each loader.
 
 ## Network snapshots
 

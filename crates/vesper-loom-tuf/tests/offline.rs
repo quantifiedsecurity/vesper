@@ -44,18 +44,31 @@ fn compare_updates(
             );
         }
         (Err(actual), Err(expected)) => {
-            if matches!(
-                expected.to_string().as_str(),
-                "corrupt or mismatched checkpoint"
-                    | "system time precedes checkpoint"
-                    | "invalid checkpoint time"
-                    | "invalid checkpoint root chain"
-                    | "checkpoint root exceeds limit"
-                    | "signed target length exceeds limit"
-                    | "target length differs from signed length"
-            ) {
-                assert_eq!(actual.to_string(), expected.to_string());
-            }
+            // Tough reports a temporary file URL three times. The direct
+            // verifier has no staging URL. Compare the logical path and
+            // both digests, or the exact signed size constraint.
+            let expected = expected.to_string();
+            let reason =
+                if let Some((stage, url)) = expected.split_once(": Failed to fetch file://") {
+                    let (url, rest) = url
+                        .split_once(": Transport 'other' error fetching '")
+                        .unwrap();
+                    let reason = rest.strip_prefix(&format!("file://{url}': ")).unwrap();
+                    if let Some(details) =
+                        reason.strip_prefix(&format!("Hash mismatch for file://{url}: "))
+                    {
+                        let (_, path) = url
+                            .rsplit_once("/metadata/")
+                            .or_else(|| url.rsplit_once("/targets/"))
+                            .unwrap();
+                        format!("{stage}: Hash mismatch for {path}: {details}")
+                    } else {
+                        format!("{stage}: {reason}")
+                    }
+                } else {
+                    expected
+                };
+            assert_eq!(actual.to_string(), reason);
         }
         _ => panic!(
             "Vesper {:?}, reference {:?}",
@@ -117,6 +130,7 @@ struct Spec {
     expired: Option<&'static str>,
     length_delta: u64,
     wrong_scope: bool,
+    unrelated_out_of_scope: bool,
     hash_scope: bool,
     shadow_role: Option<&'static str>,
     snapshot_lists_root: bool,
@@ -229,8 +243,12 @@ impl Fixture {
             target["custom"] = json!({"loom":{"package":"@example/pkg","version":"1.0.0"}});
         }
         let target_name = spec.target_name.unwrap_or("pkg/artifact.bin");
+        let mut entries = json!({target_name:target});
+        if spec.unrelated_out_of_scope {
+            entries["other/unrequested.bin"] = target.clone();
+        }
         let delegated = signed(json!({"_type":"targets","spec_version":"1.0.0","version":spec.versions.delegated,"expires":expiry(&spec,"delegated"),
-            "targets":{target_name:target}}), &[&delegated_key]).await;
+            "targets":entries}), &[&delegated_key]).await;
         let id = key_id(&delegated_key);
         let mut roles = vec![
             json!({"name":"packages","keyids":[id],"threshold":1,"terminating":true,
@@ -1618,6 +1636,84 @@ async fn delegation_scope_cannot_be_bypassed_by_raw_target_enumeration() {
     })
     .await;
     assert!(compare_target(fixture.request(None)).await.is_err());
+}
+
+#[tokio::test]
+async fn a_valid_target_does_not_hide_an_unreachable_sibling() {
+    for hash_scope in [false, true] {
+        let fixture = Fixture::new(Spec {
+            hash_scope,
+            unrelated_out_of_scope: true,
+            ..Spec::default()
+        })
+        .await;
+        let err = compare_target(fixture.request(None)).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "TUF metadata verification: Invalid file permissions"
+        );
+    }
+}
+
+#[tokio::test]
+async fn duplicate_name_can_be_authorized_by_a_different_role() {
+    let fixture = Fixture::new(Spec {
+        consistent: true,
+        wrong_scope: true,
+        shadow_role: Some("archive"),
+        ..Spec::default()
+    })
+    .await;
+    let payload = shadow_payload();
+    let request = fixture.request(None);
+    let path = request
+        .targets_dir
+        .join(format!("{}.{}", digest(&payload), request.target_name));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, &payload).unwrap();
+    let verified = compare_target(request).await.unwrap();
+    assert_eq!(verified.bytes, payload);
+}
+
+#[tokio::test]
+#[ignore = "release ABBA comparison of signed local repository verification"]
+async fn abba_signed_local_update() {
+    use std::time::{Duration, Instant};
+    const WARMUP: usize = 2;
+    const EPOCHS: usize = 30;
+    let fixture = Fixture::new(Spec {
+        consistent: true,
+        shadow_role: Some("archive"),
+        ..Spec::default()
+    })
+    .await;
+    compare_target(fixture.request(None)).await.unwrap();
+    let mut ratios = Vec::with_capacity(EPOCHS);
+    for epoch in 0..WARMUP + EPOCHS {
+        let mut reference = Duration::ZERO;
+        let mut candidate = Duration::ZERO;
+        for vesper in [false, true, true, false] {
+            let request = fixture.request(None);
+            let start = Instant::now();
+            let result = if vesper {
+                let update = vesper_loom_tuf::network::vesper::verify_local(&request);
+                candidate += start.elapsed();
+                update.result
+            } else {
+                let update = verify_target(request).await;
+                reference += start.elapsed();
+                update
+            };
+            assert_eq!(result.unwrap().bytes, PAYLOAD);
+        }
+        if epoch >= WARMUP {
+            ratios.push(candidate.as_secs_f64() / reference.as_secs_f64());
+        }
+    }
+    ratios.sort_by(f64::total_cmp);
+    let middle = EPOCHS / 2;
+    let median = (ratios[middle - 1] + ratios[middle]) / 2.0;
+    println!("signed_local_update epochs={EPOCHS} median={median:.3}x");
 }
 
 fn edited_checkpoint(

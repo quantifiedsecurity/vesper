@@ -34,6 +34,7 @@ const GRAPH_LIMIT: u64 = 3;
 const GRAPH_FILENAME: u64 = 5;
 const GRAPH_JSON: u64 = 6;
 const GRAPH_UNSIGNED: u64 = 7;
+const GRAPH_MISSING_ROLE: u64 = 8;
 
 /// The verifier supplies the selected role's SHA-256 after authenticating
 /// the staged metadata and applying the complete delegation search.
@@ -190,6 +191,9 @@ impl LocalStage<'_> {
         if reservation.as_ref().roots() == 0 {
             return crate::fail("invalid checkpoint root chain");
         }
+        // Check the complete graph before reporting checkpoint capacity, as
+        // the offline loader does. Stop growing the reservation on failure.
+        let mut reserved = true;
         for entry in fs::read_dir(metadata)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -218,11 +222,9 @@ impl LocalStage<'_> {
                 GRAPH_UNSIGNED => return crate::fail("metadata missing signed object"),
                 _ => return crate::fail("invalid delegated role name"),
             }
-            if !binding::tuf_reservation_add(&mut reservation, name.as_encoded_bytes(), &bytes)
-                || reservation.as_ref().roots() > limits.root_updates as u64
-            {
-                return crate::fail("prospective checkpoint collection limit exceeded");
-            }
+            reserved = reserved
+                && binding::tuf_reservation_add(&mut reservation, name.as_encoded_bytes(), &bytes)
+                && reservation.as_ref().roots() <= limits.root_updates as u64;
         }
         match binding::tuf_local_depth(
             &mut graph,
@@ -232,6 +234,9 @@ impl LocalStage<'_> {
             crate::GRAPH_OK => {}
             crate::GRAPH_BUDGET => return crate::fail("delegation graph work limit exceeded"),
             _ => return crate::fail("delegation graph depth or cycle exceeds policy"),
+        }
+        if !reserved {
+            return crate::fail("prospective checkpoint collection limit exceeded");
         }
         if reservation.as_ref().wire_bytes() > limits.checkpoint_bytes as u64 {
             return crate::fail("result checkpoint exceeds limit");
@@ -277,6 +282,9 @@ pub(crate) fn verify_local_with_sink(
             return crate::fail(
                 "target name must be a supported ASCII relative path (letters, digits, /._~+@-)",
             );
+        }
+        if request.bootstrap_root.len() as u64 > request.limits.metadata_file_bytes {
+            return crate::fail("bootstrap root exceeds limit");
         }
         let stage = LocalStage {
             request,
@@ -499,6 +507,11 @@ fn run_update(
             crate::GRAPH_BUDGET => "delegation graph work limit exceeded",
             GRAPH_DEPTH_OR_CYCLE => "delegation graph depth or cycle exceeds policy",
             GRAPH_LIMIT => "delegation count exceeds limit",
+            GRAPH_MISSING_ROLE => {
+                return crate::fail(format!(
+                    "target authorization: Target file not delegated: {target}"
+                ));
+            }
             _ => "invalid delegation metadata",
         });
     }
