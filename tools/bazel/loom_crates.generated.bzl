@@ -112,6 +112,7 @@ LOOM_CRATES = {
             directory = "vesper/grpc",
             deps = [
                 "//crates/vesper-beacon-arrow:port_package",
+                "//crates/vesper-flux:compression_package",
                 "//crates/vesper-prism:hpack_package",
                 "//crates/vesper-prism:http2_package",
             ],
@@ -123,6 +124,11 @@ LOOM_CRATES = {
                 "//crates/vesper-beacon-arrow:port_package",
                 "//crates/vesper-flux:compression_package",
             ],
+        ),
+        struct(
+            name = "otlp_package",
+            directory = "vesper/otlp",
+            deps = ["//crates/vesper-beacon-arrow:port_package"],
         ),
         struct(
             name = "values_package",

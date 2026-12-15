@@ -1,0 +1,224 @@
+use self::{Node, Otlp, Error, NONE, node, otlp_child, otlp_bytes, otlp_number};
+use self::schema::{Kind, Rule, spec, message};
+use @vesper/beacon-arrow::proto::{
+    PB_OK, WIRE_VARINT, WIRE_FIXED64, WIRE_FIXED32, WIRE_LEN, FIXED32_BYTES, FIXED64_BYTES,
+    read_key, read_varint, read_len, skip_field, put_varint, key, varint_len
+};
+
+const MASK32: u64 = 4294967295;
+const SIGN32: u64 = 2147483648;
+const MAGNITUDE64: u64 = 9223372036854775807;
+const SIGN_SHIFT: u64 = 63;
+
+fn expect(ok: bool) eff [Fail[Error]] {
+    if !ok {
+        Fail::raise(Error::InvalidMessage);
+    }
+}
+
+fn room(size: u64, used: u64, limit: u64) eff [Fail[Error]] {
+    if used > limit || size > limit -% used {
+        Fail::raise(Error::TooLarge);
+    }
+}
+
+pub fn normalize(kind: u64, value: u64) -> u64 {
+    if kind == Kind::Bool {
+        return if value == 0 { 0 } else { 1 };
+    }
+    if kind == Kind::Int32 || kind == Kind::Sint32 {
+        let word = value & MASK32;
+        return (word ^ SIGN32) -% SIGN32;
+    }
+    if kind == Kind::Uint32 || kind == Kind::Fixed32 {
+        return value & MASK32;
+    }
+    value
+}
+
+fn wire_type(kind: u64) -> u64 {
+    if message(kind) || kind == Kind::Bytes || kind == Kind::Text {
+        return WIRE_LEN;
+    }
+    if kind == Kind::Fixed64 || kind == Kind::Double {
+        return WIRE_FIXED64;
+    }
+    if kind == Kind::Fixed32 {
+        return WIRE_FIXED32;
+    }
+    WIRE_VARINT
+}
+
+fn number(in bytes: Slice[u8], end: u64, inout at: u64, kind: u64) -> u64 eff [Fail[Error]] {
+    let wire = wire_type(kind);
+    if wire == WIRE_FIXED64 {
+        expect(FIXED64_BYTES <= end -% at);
+        let v = bytes.try_read_u64_le(at).unwrap_or(0);
+        at = at +% FIXED64_BYTES;
+        return v;
+    }
+    if wire == WIRE_FIXED32 {
+        expect(FIXED32_BYTES <= end -% at);
+        let v = bytes.try_read_u32_le(at).unwrap_or(0);
+        at = at +% FIXED32_BYTES;
+        return widen_u64(v);
+    }
+    let mut value: u64 = 0;
+    expect(read_varint(in bytes, end, inout at, inout value) == PB_OK);
+    if kind == Kind::Sint32 {
+        return ((value & MASK32) >> 1) ^ (0 -% (value & 1));
+    }
+    value
+}
+
+pub fn decode(inout m: Otlp, parent: u64, in bytes: Slice[u8], depth: u64) eff [Fail[Error]] {
+    let kind = node(in m, parent).kind;
+    let mut at: u64 = 0;
+    let end = bytes.len();
+    while at < end {
+        let mut tag: u64 = 0;
+        let mut wire: u64 = 0;
+        expect(read_key(in bytes, end, inout at, inout tag, inout wire) == PB_OK);
+        let s = spec(kind, tag);
+        if s.kind == Kind::Unknown {
+            expect(skip_field(in bytes, end, inout at, tag, wire, depth) == PB_OK);
+        } else if wire == WIRE_LEN {
+            let mut start: u64 = 0;
+            let mut stop: u64 = 0;
+            expect(read_len(in bytes, end, inout at, inout start, inout stop) == PB_OK);
+            if s.rule == Rule::Packed {
+                while start < stop {
+                    let n = number(in bytes, stop, inout start, s.kind);
+                    otlp_number(inout m, parent, tag, n);
+                }
+            } else if message(s.kind) {
+                if depth == 0 {
+                    Fail::raise(Error::TooDeep);
+                }
+                let child = otlp_child(inout m, parent, tag);
+                decode(inout m, child, in bytes[start..stop], depth -% 1);
+            } else {
+                expect(s.kind == Kind::Text || s.kind == Kind::Bytes);
+                otlp_bytes(inout m, parent, tag, in bytes[start..stop]);
+            }
+        } else {
+            expect(wire == wire_type(s.kind));
+            let value = number(in bytes, end, inout at, s.kind);
+            otlp_number(inout m, parent, tag, value);
+        }
+    }
+}
+
+fn varint(inout dst: ChunkSeq[u8], value: u64, limit: u64) eff [Fail[Error]] {
+    let mut at = dst.len();
+    let n = varint_len(value);
+    room(n, at, limit);
+    dst.resize(at +% n, 0);
+    put_varint(inout dst.as_slice_mut(), inout at, value);
+}
+
+fn blob(inout dst: ChunkSeq[u8], in data: Slice[u8], limit: u64) eff [Fail[Error]] {
+    varint(inout dst, data.len(), limit);
+    room(data.len(), dst.len(), limit);
+    dst.extend(in data);
+}
+
+fn put_number(inout dst: ChunkSeq[u8], n: Node, limit: u64) eff [Fail[Error]] {
+    let wire = wire_type(n.kind);
+    let at = dst.len();
+    if wire == WIRE_FIXED64 {
+        room(FIXED64_BYTES, at, limit);
+        dst.resize(at +% FIXED64_BYTES, 0);
+        let _ = dst.try_write_u64_le(at, n.value);
+    } else if wire == WIRE_FIXED32 {
+        room(FIXED32_BYTES, at, limit);
+        dst.resize(at +% FIXED32_BYTES, 0);
+        let _ = dst.try_write_u32_le(at, wrapping_u32(n.value));
+    } else if n.kind == Kind::Sint32 {
+        let zigzag = (n.value << 1) ^ (0 -% (n.value >> SIGN_SHIFT));
+        varint(inout dst, zigzag, limit);
+    } else {
+        varint(inout dst, n.value, limit);
+    }
+}
+
+fn omit(n: Node) -> bool {
+    if n.rule != Rule::Scalar {
+        return false;
+    }
+    if n.kind == Kind::Bytes || n.kind == Kind::Text {
+        return n.len == 0;
+    }
+    if n.kind == Kind::Double {
+        return (n.value & MAGNITUDE64) == 0;
+    }
+    n.value == 0
+}
+
+pub fn encode(in m: Otlp, parent: u64) -> ChunkSeq[u8] eff [Fail[Error]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    append_message(in m, parent, inout bytes);
+    bytes
+}
+
+// Reserve the shortest length prefix. Larger payloads need one overlapping
+// move, while small fields stay in place. Never retain a slice across growth.
+fn start_payload(inout bytes: ChunkSeq[u8], limit: u64) -> u64 eff [Fail[Error]] {
+    let prefix = bytes.len();
+    room(1, prefix, limit);
+    bytes.push(0);
+    prefix
+}
+
+fn end_payload(inout bytes: ChunkSeq[u8], prefix: u64, limit: u64) eff [Fail[Error]] {
+    let start = prefix +% 1;
+    let end = bytes.len();
+    let size = end -% start;
+    let extra = varint_len(size) -% 1;
+    if extra != 0 {
+        room(extra, end, limit);
+        bytes.resize(end +% extra, 0);
+        expect(bytes.as_slice_mut().try_copy_within(start, end, start +% extra));
+    }
+    let mut pos = prefix;
+    put_varint(inout bytes.as_slice_mut(), inout pos, size);
+}
+
+fn append_message(in m: Otlp, parent: u64, inout bytes: ChunkSeq[u8]) eff [Fail[Error]] {
+    let mut at = node(in m, parent).first;
+    let limit = m.byte_limit;
+    while at != NONE {
+        let current = at;
+        let n = node(in m, current);
+        at = n.next;
+        if omit(n) {
+            continue;
+        }
+        if n.rule == Rule::Packed {
+            varint(inout bytes, key(n.tag, WIRE_LEN), limit);
+            let prefix = start_payload(inout bytes, limit);
+            put_number(inout bytes, n, limit);
+            while at != NONE {
+                let next = node(in m, at);
+                if next.tag != n.tag {
+                    break;
+                }
+                put_number(inout bytes, next, limit);
+                at = next.next;
+            }
+            end_payload(inout bytes, prefix, limit);
+        } else {
+            let wire = wire_type(n.kind);
+            varint(inout bytes, key(n.tag, wire), limit);
+            if message(n.kind) {
+                let prefix = start_payload(inout bytes, limit);
+                append_message(in m, current, inout bytes);
+                end_payload(inout bytes, prefix, limit);
+            } else if wire == WIRE_LEN {
+                blob(inout bytes, in m.arena[n.start..n.start +% n.len], limit);
+            } else {
+                put_number(inout bytes, n, limit);
+            }
+        }
+    }
+}

@@ -95,6 +95,56 @@ fn pulse_kafka_tls_replay() {
 }
 
 #[test]
+fn stream_preserves_server_first_data_and_closes_after_peer_shutdown() {
+    const H2: &[u8] = b"h2";
+    const SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
+    const ACK: &[u8] = &[0, 0, 0, 4, 1, 0, 0, 0, 0];
+    let (stream, server) = loopback();
+    let mut peer = peer(&PKCS_ECDSA_P256_SHA256, H2);
+    let worker = std::thread::spawn(move || {
+        // Queue SETTINGS before rustls processes the ClientHello.
+        peer.server.writer().write_all(SETTINGS).unwrap();
+        let mut io = rustls::StreamOwned::new(peer.server, server);
+        let mut ack = [0; ACK.len()];
+        io.read_exact(&mut ack).unwrap();
+        assert_eq!(ack, ACK);
+        io.conn.send_close_notify();
+        io.flush().unwrap();
+        let mut end = [0];
+        assert_eq!(io.read(&mut end).unwrap(), 0);
+    });
+    let mut transport = channel::stream_attach(
+        stream.as_raw_fd(),
+        TIMEOUT_MS,
+        HOST.as_bytes(),
+        H2,
+        &peer.der,
+        &peer.public,
+    )
+    .unwrap();
+    assert!(!channel::stream_connected(&transport));
+    let mut data = Vec::new();
+    while data.len() < SETTINGS.len() {
+        data.extend(channel::stream_step(&mut transport, &[]).unwrap());
+    }
+    assert_eq!(data, SETTINGS);
+    assert!(channel::stream_connected(&transport));
+    let mut outgoing = ACK;
+    loop {
+        match channel::stream_step(&mut transport, outgoing) {
+            Ok(bytes) => assert!(bytes.is_empty()),
+            Err(ChannelError::ChannelTransport {
+                error: ChannelSocketError::SocketEof,
+            }) => break,
+            Err(error) => panic!("{error:?}"),
+        }
+        outgoing = &[];
+    }
+    channel::channel_close(&mut transport);
+    worker.join().unwrap();
+}
+
+#[test]
 fn channel_rejects_bad_responses_and_stops_reusing_the_connection() {
     use ChannelSocketError::{BadResponse, OversizedResponse, SocketEof};
     for (reply, error) in [

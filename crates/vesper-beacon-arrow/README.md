@@ -112,35 +112,139 @@ directly through their generated native bindings.
   advancing by the returned byte count. Zero indicates a terminal error.
   The reader verifies node lengths, validity bitmaps, offsets, dictionary
   indices and UTF-8, and decompresses Zstandard buffers with a shared 64 MiB
-  budget per batch. Callers retain dictionary values between messages.
-  To write batches, initialize a separate stream with the shared schema via
-  `stream_next`, then pass node pairs, buffer ranges and unpadded data to
-  `stream_encode`. The writer constructs FlatBuffer tables, aligns the
-  buffers and optionally applies Zstandard. `:ipc_differential` compares
-  uncompressed output byte for byte and decodes the compressed output with
-  Arrow Rust for logs, metrics and traces.
+  budget per batch. Use `reader_new` and `reader_next` to retain dictionary
+  values across batches. Keep one reader per schema ID and replace the
+  reader when the writer changes generations. For complete OTAP payloads
+  call `reader_payload` instead of feeding individual messages. It requires
+  one record batch, rejects in-band EOS, applies the caller's row limit
+  and shares the decompression budget across all messages. Each stream
+  accumulates both compressed-buffer expansion and wire bytes. A failed
+  payload clears both output arrays and terminates the reader.
+  `reader_bounded` accepts a
+  smaller logical budget than the default 64 MiB. Each dictionary key costs
+  16 bytes plus its decoded value length. Replacement releases the prior
+  dictionary's charge. Invalid input or budget exhaustion ends the stream.
+  For the current record, `reader_cell` takes a preorder column index and
+  row and clears the output. It returns 0 for an invalid coordinate or
+  structure column, 1 for null and 2 for a value, including empty strings.
+  Numeric cells use little-endian bytes and booleans use one byte. Lists of
+  64-bit values return the packed items. A list's child uses its own row
+  coordinates. `reader_columns` builds the column-major lengths and data
+  for `writer_batch`. It rejects null structures or null list elements
+  that the writer cannot represent. Tests rebuild logs, metrics including
+  empty and populated histograms, and traces from resolved values and
+  compare every decoded Arrow batch. The lower-level `stream_next`
+  remains available to consumers that manage their own dictionary storage.
+  `stream_schema` initializes a stream from its payload type and ID policy.
+  For prebuilt arrays pass node pairs, ranges and unpadded data to
+  `stream_encode`. For scalar input use `writer_new` and `writer_batch`.
+  Each length describes a scalar or list in column order, with -1 for
+  null. Provide little-endian numbers, raw ID bytes and concatenated list
+  items. The writer generates validity bitmaps, offsets and dictionary
+  indices. A generation change requires a new schema ID for that payload.
+  `:ipc_differential` compares all 23 emitted schemas under both ID policies
+  with Arrow Rust, tests dictionary deltas and rollover, compares uncompressed
+  payload bytes and independently decodes compressed logs, metrics and traces.
+* `vesper/otlp` reads and writes OTLP export requests and partial-success
+  responses. Start a message at node zero with `otlp_new` and add typed
+  fields using `otlp_child`, `otlp_number` and `otlp_bytes`. The field
+  schema controls packing, presence, oneofs and merge behavior.
+  `:otlp_differential` compares the codec with prost across traces, logs,
+  all four supported metric families, nested values and exemplars. It also
+  checks every truncated prefix and two bit flips at every byte position.
 * `vesper/values` reads and writes structured OTAP CBOR cells as preorder
   node pairs plus a byte pool. `:cbor_differential` checks the encoding
   against ciborium, including all half-precision bit patterns.
-* `vesper/grpc` drives one bidirectional gRPC call per HTTP/2 connection.
+* `vesper/grpc` drives sequential bidirectional gRPC calls on one HTTP/2 connection.
+  Use `call_reopen` after both directions close and all messages have been
+  consumed. A GOAWAY covering the active stream lets it finish. If the
+  server excludes that stream, `call_feed` returns `RECONNECT`. After
+  GOAWAY, opening the next stream also returns `RECONNECT`. Create a new
+  call on a fresh TLS connection in either case. The caller owns replay
+  decisions. Concurrent streams are still unsupported.
   Pass received plaintext to `call_feed` and send the bytes from `call_drain`.
   Once SETTINGS are acknowledged, `call_start` opens the stream.
   `call_send` queues a protobuf message, and `call_next` and `call_status`
   expose received messages and OTAP acknowledgements. The implementation
-  negotiates a zero HPACK dynamic table and sends uncompressed gRPC messages.
+  defaults to a zero HPACK table and identity compression.
+  `call_dynamic(max_message, server)` opts either peer into the default
+  4 KiB receive table across calls. The separate send table indexes
+  only the fixed gRPC content type when peer capacity permits. A size
+  reduction takes effect at the next header block, including trailers.
+  Until the peer acknowledges SETTINGS, the server accepts references
+  to the initial 4 KiB dynamic table. Each OTAP batch stream has a
+  separate context. Create one with `batch_headers_new` and call
+  `batch_headers_decode` in stream order. The result exposes contiguous
+  name and value bytes with two end offsets per field. Values may be
+  binary. Discard the stream on error.
+  Select gzip or zstd with `call_compression` before starting a request or
+  reply. The receiver limits both wire and expanded message sizes.
+  The server accepts upstream `zstdarrow1` through `zstdarrow10` requests
+  as zstd frames. These aliases do not change response negotiation.
+  For a sequential OTAP exporter, create `exchange_new` for one Arrow
+  service and set the TLS authority and compression with `exchange_configure`.
+  Pump authenticated bytes with `exchange_feed` and `exchange_drain`.
+  Submit one encoded batch with `exchange_submit` and pass elapsed
+  nanoseconds to `exchange_poll` until it stops returning `WAIT_STATUS`.
+  On `OK` inspect the batch ID, status code, message and `exchange_retryable`.
+  A nonzero batch status retires the stream even when the batch can be retried.
+  Report a lost socket with `exchange_disconnect`. After establishing new TLS,
+  `exchange_reconnect` starts fresh compression and flow-control state without
+  resending the previous batch. The owner must rebuild any dependent Arrow
+  dictionary state for the new stream.
+
+  For OTAP streaming use `call_batch` with the configured in-flight limit.
+  `WAIT_CREDIT` requires draining DATA and processing window updates.
+  `WAIT_STATUS` requires reading a reply with `call_ack`, which consumes
+  one status and removes the matching ID even for a nonzero status code.
+  Do not also consume those messages with `call_next`. After the last
+  batch, use `call_half_close` and wait until the pending list is empty.
+  A closed stream with outstanding IDs has missing acknowledgements.
+  Use `call_wait_ack` with monotonic elapsed nanoseconds for a timed
+  receive. A buffered result wins even when the timeout is zero. The
+  I/O owner wakes the call on input or expiry. On the server, pass the
+  decoder error or sink reservation result to `call_admission`. A full
+  queue returns `WAIT_ADMISSION` until the timeout, then sends a retryable
+  status. A closed queue sends an unavailable status.
+  For the server, create a peer with `call_listen` after negotiating TLS
+  with ALPN `h2`. Drain its settings, feed client bytes, and read `route`
+  after request headers have been validated. `call_service` distinguishes
+  the three OTAP and three OTLP routes from unknown services. Use `call_next`
+  for each request message. For unary OTLP, decode exactly one request and
+  pass the sink reservation result to `call_unary` after the stream ends.
+  Retry on `WAIT_ADMISSION`. A closed or timed-out sink queues terminal
+  trailers. On admission drain the empty response and call `call_finish`
+  with `OK`. For streaming replies use `call_reply`, queue response messages
+  with `call_send` and `last = false`, then send trailers with `call_finish`.
+  Use `call_finish_reason` to include a UTF-8 status message. The client
+  exposes the decoded bytes in `reason` until `call_reopen`. Invalid UTF-8
+  produces `UNKNOWN` with the decoded byte offset, as in tonic.
+  If the latter returns `WAIT_CREDIT`, drain pending frames and process
+  window updates before trying again. The first request can arrive before
+  the settings acknowledgment if it uses literal and static fields only.
+  Application routing, authentication and TLS termination belong to the host.
   Linux `:grpc_differential` supplies a connected descriptor, runs TCP I/O
   through Pulse and uses the Vesper TLS client with a pinned certificate,
-  public key and ALPN `h2`. The peer is a tonic server on loopback.
+  public key and ALPN `h2`. The tonic loopback peers receive OTAP logs and
+  OTLP traces, metrics and logs.
 
 Run the optional real collector test with the absolute path to an
 `otelcol-contrib` binary accessible to the test. This test starts a loopback
-receiver, sends a log batch rebuilt by the IPC writer and the OTAP protobuf
-codec, and checks the acknowledgement and exported JSON. It was exercised
-with Collector Contrib 0.165.0.
+receiver, sends an OTAP log built from scalar cells and three OTLP exports,
+and checks the acknowledgements and exported JSON for all four records.
+It was exercised with Collector Contrib 0.165.0.
 
 ```sh
-bazel test //crates/vesper-beacon-arrow:grpc_differential --test_env=VESPER_OTELCOL --test_arg=--include-ignored
+bazel test --config=stage2-ports //crates/vesper-beacon-arrow:ipc_differential //crates/vesper-beacon-arrow:otlp_differential
+bazel test --config=stage2-ports //crates/vesper-beacon-arrow:grpc_differential --test_env=VESPER_OTELCOL --test_arg=--include-ignored
 ```
+
+The production Rust path still maps application models to columns and OTLP
+fields, coordinates generation IDs across payload streams and implements the
+general gRPC client and server. Remaining comparisons include full record
+construction and dictionary reconstruction across the application corpus,
+server admission and response streaming, concurrent streams,
+TLS trust and authentication, and reconnection and deadlines.
 
 ## OTAP (`vesper_beacon_arrow::otap`)
 
@@ -221,6 +325,15 @@ lengths) before calling `arrow-ipc`, because `arrow-ipc` 56 panics on several
 inconsistent inputs; a `catch_unwind` guard remains as defense in depth. A
 3,000,000-case mutation run reached it zero times. Any error drops all stream
 state.
+
+The opt-in Vesper IPC `Receiver` consumes the payload types, UTF-8 schema IDs
+and record fragments of one batch in wire order. The caller supplies byte
+lengths for the concatenated IDs and records. Each output end indexes the
+cell-length vector for the corresponding payload. The receiver keeps one
+dictionary stream per payload type, replaces it on schema rollover and
+clears all streams and outputs on rejection. This covers framing, column
+materialization and signal selection. Header decoding and reconstruction
+of parent and child telemetry records remain separate.
 
 **Transport.** `BatchTransport::exchange` sends a batch and returns its
 `BatchStatus`. `FramedTransport<S: Read + Write>` uses gRPC's length-prefixed

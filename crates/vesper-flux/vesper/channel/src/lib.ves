@@ -1,5 +1,5 @@
 // @export abi 4
-// TLS 1.3 over Linux Pulse, one outstanding Kafka request at a time.
+// TLS 1.3 over Linux Pulse. Kafka uses framed exchanges, HTTP/2 drives the byte stream.
 use @vesper/flux-pulse::{
     Socket, SocketError, LENGTH_SIZE, kafka_request_id, kafka_response_size, socket_attach,
     socket_close, socket_read, socket_write
@@ -121,6 +121,28 @@ pub fn channel_open(
     in pinned_der: Slice[u8],
     in pinned_public: Slice[u8]
 ) -> Channel eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+    let mut channel = stream_attach(
+        fd,
+        timeout_ms,
+        in host,
+        in host[0..0],
+        in pinned_der,
+        in pinned_public
+    );
+    let _ = drive(inout channel, Operation::ChannelHandshake, in host[0..0], 0);
+    channel
+}
+
+// Attach without consuming peer data. A server can send HTTP/2 SETTINGS
+// in the same TCP read as the end of its handshake.
+pub fn stream_attach(
+    fd: i32,
+    timeout_ms: i32,
+    in host: Slice[u8],
+    in alpn: Slice[u8],
+    in pinned_der: Slice[u8],
+    in pinned_public: Slice[u8]
+) -> Channel eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
     let mut socket = handle Fail[SocketError] in {
         socket_attach(fd, timeout_ms)
     } with {
@@ -128,7 +150,7 @@ pub fn channel_open(
         raise(error, _) => Fail::raise(ChannelError::ChannelTransport { error }),
     };
     let startup: Result[TlsClient, TlsError] = handle Fail[TlsError] in {
-        tls_client(in host, in host[0..0], in pinned_der, in pinned_public)
+        tls_client(in host, in alpn, in pinned_der, in pinned_public)
     } with {
         return value => Result::Ok(value),
         raise(error, _) => Result::Err(error),
@@ -140,9 +162,26 @@ pub fn channel_open(
             Fail::raise(ChannelError::ChannelTls { error })
         },
     };
-    let mut channel = Channel { socket, client };
-    let _ = drive(inout channel, true, in host[0..0], 0);
-    channel
+    Channel { socket, client }
+}
+
+copy enum Operation {
+    ChannelHandshake,
+    ChannelKafka,
+    ChannelStream
+}
+
+pub fn stream_connected(in channel: Channel) -> bool {
+    tls_connected(in channel.client)
+}
+
+// Pass an empty slice until connected. Flush the pending flight or
+// application data and consume one read, including any TLS control traffic.
+pub fn stream_step(
+    inout channel: Channel,
+    in data: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+    drive(inout channel, Operation::ChannelStream, in data, 0)
 }
 
 // Includes the Kafka response header, excludes the signed length prefix.
@@ -152,19 +191,25 @@ pub fn channel_call(
     in request: Slice[u8],
     max_response: u64
 ) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
-    drive(inout channel, false, in request, max_response)
+    drive(inout channel, Operation::ChannelKafka, in request, max_response)
 }
 
 fn drive_transport(
     inout channel: Channel,
-    opening: bool,
+    op: Operation,
     in request: Slice[u8],
     max_response: u64
 ) -> Result[ChunkSeq[u8], ChannelError] eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError]] {
     handle Fail[SocketError] in {
-        if opening {
+        if op == Operation::ChannelHandshake {
             handshake(inout channel);
             ChunkSeq::new[u8]()
+        } else if op == Operation::ChannelStream {
+            if request.len() > 0 {
+                tls_send(inout channel.client, in request);
+            }
+            flush(inout channel);
+            receive(inout channel)
         } else {
             exchange(inout channel, in request, max_response)
         }
@@ -176,12 +221,12 @@ fn drive_transport(
 
 fn drive(
     inout channel: Channel,
-    opening: bool,
+    op: Operation,
     in request: Slice[u8],
     max_response: u64
 ) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
     let outcome: Result[ChunkSeq[u8], ChannelError] = handle Fail[TlsError] in {
-        drive_transport(inout channel, opening, in request, max_response)
+        drive_transport(inout channel, op, in request, max_response)
     } with {
         return value => value,
         raise(error, _) => Result::Err(ChannelError::ChannelTls { error }),

@@ -8,6 +8,10 @@ use self::flat::{
     read, follow, scalar, target, vector
 };
 use self::schema::{Column, Layout, Type, empty, dictionary, schema};
+use self::plan::{Payload, otap_schema};
+use @vesper/beacon-arrow::scalars::payload_signal;
+use @vesper/beacon-arrow::{otap_delta_decode, otap_quasi_decode};
+use self::columns::{Dictionaries, dictionaries, assemble};
 use @vesper/beacon-arrow::ipc::{message, write_framed, framed_len, write_eos};
 use @vesper/beacon-arrow::ipc_read::{
     parse_ipc_message_prefix, check_buffer_desc, check_field_node, compressed_buf_len
@@ -21,13 +25,14 @@ const PREFIX: u64 = 8;
 const ALIGNMENT: u64 = 8;
 const V5: u64 = 4;
 const SCHEMA: u64 = 1;
-const DICTIONARY: u64 = 2;
-const RECORD: u64 = 3;
+pub const DICTIONARY: u64 = 2;
+pub const RECORD: u64 = 3;
 const EOS: u64 = 2;
 const ZSTD: u64 = 1;
-const MAX_BODY: u64 = 67108864;
-const MAX_ROWS: u64 = 1048576;
+pub const MAX_BODY: u64 = 67108864;
+pub const MAX_ROWS: u64 = 1048576;
 const MAX_BUFFERS: u64 = 192;
+const MAX_VALUES_PER_ROW: u64 = 1024;
 const INITIAL_CAPACITY: u64 = 256;
 const BITS: u64 = 8;
 const PAIR: u64 = 2;
@@ -35,6 +40,9 @@ const STORED: u64 = 18446744073709551615;
 
 pub struct Stream {
     layout: Layout,
+    payload: bool,
+    row_limit: u64,
+    remaining: u64,
     started: bool,
     ended: bool,
     failed: bool,
@@ -49,9 +57,33 @@ pub struct Stream {
     wire: ChunkSeq[u8]
 }
 
+// Start with an OTAP payload type and ID policy, without a peer schema.
+// Reuse the receive path to validate and install the generated layout.
+pub fn stream_schema(inout s: Stream, payload: u64, plain: bool) -> bool {
+    if s.started || s.failed || s.ended {
+        return false;
+    }
+    let mut fb = fb_new(INITIAL_CAPACITY);
+    if !otap_schema(inout fb, payload, plain) {
+        return false;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    let ok = handle Fail[Error] in {
+        emit(in fb, in "".as_bytes(), inout bytes);
+        true
+    } with {
+        return x => x,
+        raise(_e, _k) => false,
+    };
+    ok && stream_next(inout s, in bytes.as_slice()) == bytes.len()
+}
+
 pub fn stream_new() -> Stream {
     Stream {
         layout: empty(),
+        payload: false,
+        row_limit: MAX_ROWS,
+        remaining: MAX_BODY,
         started: false,
         ended: false,
         failed: false,
@@ -109,7 +141,7 @@ fn range(in pairs: Slice[u64], index: u64) -> Range eff [Fail[Error]] {
     Range { start: pairs.try_get(at).unwrap_or(0), len: pairs.try_get(at +% 1).unwrap_or(0) }
 }
 
-fn bitmap(rows: u64) -> u64 {
+pub fn bitmap(rows: u64) -> u64 {
     (rows +% (BITS -% 1)) / BITS
 }
 
@@ -246,7 +278,7 @@ fn batch(
         s.delta = delta != 0;
     }
     s.rows = scalar(in m, t, FIRST, LONG, 0);
-    check(s.rows <= MAX_ROWS && target(in m, t, FIFTH) == 0);
+    check(s.rows <= s.row_limit && target(in m, t, FIFTH) == 0);
     let nodes = vector(in m, t, SECOND, PAIR_BYTES);
     let buffers = vector(in m, t, THIRD, PAIR_BYTES);
     check(nodes.len == count && buffers.len <= MAX_BUFFERS);
@@ -259,12 +291,18 @@ fn batch(
     }
     for i in 0..nodes.len {
         let item = nodes.start +% i *% PAIR_BYTES;
-        s.nodes.push(read(in m, item, LONG));
+        let count = read(in m, item, LONG);
+        check(count <= s.row_limit *% MAX_VALUES_PER_ROW);
+        s.nodes.push(count);
         s.nodes.push(read(in m, item +% LONG, LONG));
     }
     let mut words = ChunkSeq::new[u64]();
     let mut end: u64 = 0;
-    let mut budget = MAX_BODY;
+    let mut budget = if s.payload && s.compressed && s.remaining < MAX_BODY {
+        s.remaining
+    } else {
+        MAX_BODY
+    };
     for i in 0..buffers.len {
         let item = buffers.start +% i *% PAIR_BYTES;
         let offset = read(in m, item, LONG);
@@ -274,6 +312,9 @@ fn batch(
         words.push(length);
         end = offset +% length;
         unpack(inout s, in body[offset..end], inout budget);
+    }
+    if s.payload && s.compressed {
+        s.remaining = s.remaining -% s.values.len();
     }
     finish_batch(inout s, inout fb, in words, ordinal, body.len());
 }
@@ -337,7 +378,7 @@ fn consume(inout s: Stream, in input: Slice[u8]) -> u64 eff [Fail[Error]] {
     let mut n: u64 = 0;
     let prefix = parse_ipc_message_prefix(in input, inout n);
     if prefix == EOS {
-        check(s.started);
+        check(s.started && !s.payload);
         s.ended = true;
         s.kind = 0;
         s.wire.resize(PREFIX, 0);
@@ -434,7 +475,447 @@ fn encode(
     emit(in fb, in body.as_slice(), inout s.wire);
 }
 
-// Begin the writer by feeding the shared schema once to stream_next.
+// A writer owns one payload kind. A dictionary rollover starts a new
+// schema ID. Never send a failed batch or reuse a failed writer.
+pub struct Writer {
+    payload: u64,
+    plain: bool,
+    compressed: bool,
+    cap: u64,
+    generation: u64,
+    failed: bool,
+    stream: Stream,
+    dictionaries: Dictionaries,
+    wire: ChunkSeq[u8]
+}
+
+pub fn writer_new(payload: u64, plain: bool, compressed: bool, cap: u64) -> Writer {
+    Writer {
+        payload,
+        plain,
+        compressed,
+        cap,
+        generation: 0,
+        failed: false,
+        stream: stream_new(),
+        dictionaries: dictionaries(),
+        wire: ChunkSeq::new[u8]()
+    }
+}
+
+// One byte length per scalar or list in column-major order, -1 for
+// null. Fixed-width numbers and list elements are little-endian, IDs
+// are raw bytes. Struct parents take no entries. The first write emits
+// the schema and initial dictionaries and later writes emit only deltas.
+pub fn writer_batch(
+    inout w: Writer,
+    rows: u64,
+    in lengths: Slice[i64],
+    in bytes: Slice[u8]
+) -> bool {
+    if w.failed {
+        return false;
+    }
+    w.wire.clear();
+    let ok = handle Fail[Error] in {
+        assemble(inout w, rows, in lengths, in bytes);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    w.failed = !ok;
+    if !ok {
+        w.wire.clear();
+    }
+    ok
+}
+
+// The canonical OTAP attribute layout is column-major. A parent ID is
+// relative only when both the key and the typed value repeat.
+const ATTR_COLUMNS: u64 = 9;
+const KEY_COLUMN: u64 = 1;
+const TYPE_COLUMN: u64 = 2;
+const SERIALIZED_COLUMN: u64 = 8;
+const BINARY_COLUMN: u64 = 7;
+const ATTR_STRING: u64 = 1;
+const ATTR_INT: u64 = 2;
+const ATTR_DOUBLE: u64 = 3;
+const ATTR_BOOL: u64 = 4;
+const ATTR_MAP: u64 = 5;
+const ATTR_SLICE: u64 = 6;
+const ATTR_BYTES: u64 = 7;
+const ID16_MAX: u64 = 65535;
+const ID32_MAX: u64 = 4294967295;
+const FLOAT_MAGNITUDE: u64 = 0x7fffffffffffffff;
+const FLOAT_INFINITY: u64 = 0x7ff0000000000000;
+
+fn matching_cells(in cells: Slice[u8], a: Range, b: Range, real: bool) -> bool eff [Fail[Error]] {
+    if a.len != b.len {
+        return false;
+    }
+    if real {
+        let x = read(in cells, a.start, LONG);
+        let y = read(in cells, b.start, LONG);
+        // Both zeros compare equal. A NaN never continues an ID run.
+        return (x == y && (x & FLOAT_MAGNITUDE) <= FLOAT_INFINITY)
+            || ((x | y) & FLOAT_MAGNITUDE) == 0;
+    }
+    for i in 0..a.len {
+        if cells.try_get(a.start +% i) != cells.try_get(b.start +% i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn attribute_ids(
+    width: u64,
+    plain: bool,
+    in lengths: Slice[i64],
+    in cells: Slice[u8],
+    inout parents: ChunkSeq[u32]
+) eff [Fail[Error]] {
+    check(width == SHORT || width == WORD);
+    check(lengths.len() % ATTR_COLUMNS == 0 && cells.len() <= MAX_BODY);
+    let n = lengths.len() / ATTR_COLUMNS;
+    check(n <= MAX_ROWS);
+    let mut cursors = ChunkSeq::with_capacity[u64](ATTR_COLUMNS);
+    let mut end: u64 = 0;
+    for col in 0..ATTR_COLUMNS {
+        cursors.push(end);
+        for i in 0..n {
+            let size = lengths.try_get(col *% n +% i).unwrap_or(-1);
+            check(size >= -1);
+            if size > 0 {
+                check(wrapping_u64(size) <= cells.len() -% end);
+                end = end +% wrapping_u64(size);
+            }
+        }
+    }
+    check(end == cells.len());
+    let mut prior_key = Range { start: 0, len: 0 };
+    let mut prior_value = prior_key;
+    let mut prior_type: u64 = 0;
+    let mut raw = ChunkSeq::with_capacity[u8](n *% WORD);
+    let mut same = ChunkSeq::with_capacity[u8](n);
+    let mut decoded = ChunkSeq::with_capacity[u8](n *% WORD);
+    for i in 0..n {
+        let mut key = Range { start: 0, len: 0 };
+        let mut value = key;
+        let mut tag: u64 = 0;
+        let mut selected = ATTR_COLUMNS;
+        for col in 0..ATTR_COLUMNS {
+            let at = cursors.try_get(col).unwrap_or(0);
+            let size = lengths.try_get(col *% n +% i).unwrap_or(-1);
+            let len = if size < 0 { 0 } else { wrapping_u64(size) };
+            cursors.try_set(col, at +% len);
+            if col == 0 {
+                check(len == width);
+                raw.extend(in cells[at..at +% width]);
+                for j in width..WORD {
+                    raw.push(0);
+                }
+            } else if col == KEY_COLUMN {
+                check(size >= 0 && is_utf8(in cells, at, at +% len));
+                key = Range { start: at, len };
+            } else if col == TYPE_COLUMN {
+                check(len == BYTE);
+                tag = read(in cells, at, BYTE);
+                check(tag >= ATTR_STRING && tag <= ATTR_BYTES);
+                selected = if tag == ATTR_BYTES {
+                    BINARY_COLUMN
+                } else if tag == ATTR_MAP || tag == ATTR_SLICE {
+                    SERIALIZED_COLUMN
+                } else {
+                    TYPE_COLUMN +% tag
+                };
+            } else if col == selected {
+                check(size >= 0);
+                if tag == ATTR_DOUBLE || tag == ATTR_INT {
+                    check(len == LONG);
+                } else if tag == ATTR_BOOL {
+                    check(len == BYTE && read(in cells, at, BYTE) <= 1);
+                } else if tag == ATTR_STRING {
+                    check(is_utf8(in cells, at, at +% len));
+                }
+                value = Range { start: at, len };
+            }
+        }
+        let repeat = !plain
+            && tag == prior_type
+            && selected != SERIALIZED_COLUMN
+            && matching_cells(in cells, key, prior_key, false)
+            && matching_cells(in cells, value, prior_value, tag == ATTR_DOUBLE);
+        same.push(if repeat { 1 } else { 0 });
+        prior_key = key;
+        prior_type = tag;
+        prior_value = value;
+    }
+    for i in 0..raw.len() {
+        decoded.push(0);
+    }
+    let max_id = if width == WORD { ID32_MAX } else { ID16_MAX };
+    check(
+        otap_quasi_decode(
+            in raw.as_slice(),
+            in same.as_slice(),
+            max_id,
+            inout decoded.as_slice_mut()
+        )
+            == 0
+    );
+    for i in 0..n {
+        parents.push(wrapping_u32(read(in decoded.as_slice(), i *% WORD, WORD)));
+    }
+}
+
+pub fn attribute_parents(
+    width: u64,
+    plain: bool,
+    in lengths: Slice[i64],
+    in cells: Slice[u8],
+    inout parents: ChunkSeq[u32]
+) -> bool {
+    parents.clear();
+    handle Fail[Error] in {
+        attribute_ids(width, plain, in lengths, in cells, inout parents);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+// Stable row permutations keep each parent's events in transmission order.
+// Four byte passes bound the work even for sparse, attacker-chosen u32 IDs.
+const ID_RADIX: u64 = 256;
+const ID_BYTES: u64 = 4;
+const PARENT_OK: u64 = 0;
+const PARENT_SHAPE: u64 = 1;
+const PARENT_DANGLING: u64 = 2;
+const PARENT_BUDGET: u64 = 3;
+const PARENT_OVERFLOW: u64 = 4;
+
+fn parent_order(in ids: Slice[u32]) -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::with_capacity[u64](ids.len());
+    let mut scratch = ChunkSeq::with_capacity[u64](ids.len());
+    for i in 0..ids.len() {
+        order.push(i);
+        scratch.push(0);
+    }
+    for pass in 0..ID_BYTES {
+        let mut offsets = ChunkSeq::with_capacity[u64](ID_RADIX);
+        for digit in 0..ID_RADIX {
+            offsets.push(0);
+        }
+        for i in 0..ids.len() {
+            let digit = wrapping_shr_u64(
+                widen_u64(ids.try_get(i).unwrap_or(0)),
+                wrapping_u32(pass *% BITS)
+            )
+                % ID_RADIX;
+            offsets.try_set(digit, offsets.try_get(digit).unwrap_or(0) +% 1);
+        }
+        let mut cursor: u64 = 0;
+        for digit in 0..ID_RADIX {
+            let count = offsets.try_get(digit).unwrap_or(0);
+            offsets.try_set(digit, cursor);
+            cursor = cursor +% count;
+        }
+        for i in 0..ids.len() {
+            let row = order.try_get(i).unwrap_or(0);
+            let digit = wrapping_shr_u64(
+                widen_u64(ids.try_get(row).unwrap_or(0)),
+                wrapping_u32(pass *% BITS)
+            )
+                % ID_RADIX;
+            let dest = offsets.try_get(digit).unwrap_or(0);
+            scratch.try_set(dest, row);
+            offsets.try_set(digit, dest +% 1);
+        }
+        order.clear();
+        order.extend(in scratch.as_slice());
+    }
+    order
+}
+
+// Each claim receives a start and count into the stable child permutation.
+// Charge repeat copies before publishing any rows. A repeated claim never
+// expands the permutation, even if it refers to a large group.
+pub fn parent_groups(
+    in parents: Slice[u32],
+    in weights: Slice[u64],
+    in claims: Slice[u32],
+    inout budget: u64,
+    inout rows: ChunkSeq[u64],
+    inout ranges: ChunkSeq[u64]
+) -> u64 {
+    rows.clear();
+    ranges.clear();
+    if parents.len() != weights.len() || parents.len() > MAX_ROWS || claims.len() > MAX_ROWS {
+        return PARENT_SHAPE;
+    }
+    let children = parent_order(in parents);
+    let requests = parent_order(in claims);
+    let mut spans = ChunkSeq::with_capacity[u64](claims.len() *% PAIR);
+    for i in 0..claims.len() {
+        spans.push(0);
+        spans.push(0);
+    }
+    let mut remaining = budget;
+    let mut child: u64 = 0;
+    let mut request: u64 = 0;
+    let mut dangling = false;
+    while child < parents.len() {
+        let id = parents.try_get(children.try_get(child).unwrap_or(0)).unwrap_or(0);
+        let start = child;
+        let mut cost: u64 = 0;
+        let mut overflow = false;
+        while child < parents.len() {
+            let row = children.try_get(child).unwrap_or(0);
+            if parents.try_get(row) != Option::Some(id) {
+                break;
+            }
+            let next = cost +% weights.try_get(row).unwrap_or(0);
+            overflow = overflow || next < cost;
+            cost = next;
+            child = child +% 1;
+        }
+        let mut found = false;
+        while request < claims.len() {
+            let index = requests.try_get(request).unwrap_or(0);
+            let key = claims.try_get(index).unwrap_or(0);
+            if key > id {
+                break;
+            }
+            if key == id {
+                if found {
+                    if overflow || cost > remaining {
+                        return PARENT_BUDGET;
+                    }
+                    remaining = remaining -% cost;
+                }
+                found = true;
+                spans.try_set(index *% PAIR, start);
+                spans.try_set(index *% PAIR +% 1, child -% start);
+            }
+            request = request +% 1;
+        }
+        if !found {
+            dangling = true;
+        }
+    }
+    if dangling {
+        return PARENT_DANGLING;
+    }
+    rows = children;
+    ranges = spans;
+    budget = remaining;
+    PARENT_OK
+}
+
+// A null primary ID neither claims group zero nor advances the delta base.
+// Keep a span for every input row, including rows without related data.
+pub fn related_rows(
+    width: u64,
+    plain: bool,
+    in lengths: Slice[i64],
+    in cells: Slice[u8],
+    in parents: Slice[u32],
+    in weights: Slice[u64],
+    inout budget: u64,
+    inout rows: ChunkSeq[u64],
+    inout ranges: ChunkSeq[u64]
+) -> u64 {
+    rows.clear();
+    ranges.clear();
+    if (width != SHORT && width != WORD)
+        || lengths.len() > MAX_ROWS
+        || cells.len() > lengths.len() *% width
+    {
+        return PARENT_SHAPE;
+    }
+    let mut raw = ChunkSeq::with_capacity[u8](lengths.len() *% WORD);
+    let mut valid = ChunkSeq::with_capacity[u8](lengths.len());
+    let mut at: u64 = 0;
+    for size in lengths {
+        if size == -1 {
+            continue;
+        }
+        if wrapping_u64(size) != width || width > cells.len() -% at {
+            return PARENT_SHAPE;
+        }
+        raw.extend(in cells[at..at +% width]);
+        for j in width..WORD {
+            raw.push(0);
+        }
+        valid.push(1);
+        at = at +% width;
+    }
+    if at != cells.len() {
+        return PARENT_SHAPE;
+    }
+    let mut decoded = ChunkSeq::new[u8]();
+    if !plain {
+        decoded.resize(raw.len(), 0);
+        let max_id = if width == WORD { ID32_MAX } else { ID16_MAX };
+        if otap_delta_decode(
+            in raw.as_slice(),
+            in valid.as_slice(),
+            max_id,
+            inout decoded.as_slice_mut()
+        )
+            != 0
+        {
+            return PARENT_OVERFLOW;
+        }
+    }
+    let mut claims = ChunkSeq::with_capacity[u32](valid.len());
+    let ok = handle Fail[Error] in {
+        for i in 0..valid.len() {
+            let id = if plain {
+                read(in raw.as_slice(), i *% WORD, WORD)
+            } else {
+                read(in decoded.as_slice(), i *% WORD, WORD)
+            };
+            claims.push(wrapping_u32(id));
+        }
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if !ok {
+        return PARENT_SHAPE;
+    }
+    let mut spans = ChunkSeq::new[u64]();
+    let status = parent_groups(
+        in parents,
+        in weights,
+        in claims.as_slice(),
+        inout budget,
+        inout rows,
+        inout spans
+    );
+    if status != PARENT_OK {
+        return status;
+    }
+    let mut index: u64 = 0;
+    for size in lengths {
+        if size == -1 {
+            ranges.push(0);
+            ranges.push(0);
+        } else {
+            ranges.push(spans.try_get(index).unwrap_or(0));
+            ranges.push(spans.try_get(index +% 1).unwrap_or(0));
+            index = index +% PAIR;
+        }
+    }
+    PARENT_OK
+}
+
+// Begin the writer with stream_schema or feed a peer schema to stream_next.
 // Each node is a (length, null_count) pair. Each range names a buffer
 // in the caller's unpadded column data by (offset, length).
 pub fn stream_encode(
@@ -488,4 +969,573 @@ pub fn stream_next(inout s: Stream, in input: Slice[u8]) -> u64 {
     };
     s.failed = consumed == 0;
     consumed
+}
+
+// A receiving schema owns the decoded dictionary values. Retention is
+// bounded across all columns, including an offset pair for every key.
+pub struct Book {
+    entries: ChunkSeq[Range],
+    bytes: ChunkSeq[u8]
+}
+
+pub struct Reader {
+    stream: Stream,
+    books: ChunkSeq[Book],
+    retained: u64,
+    received: u64,
+    budget: u64
+}
+
+pub fn reader_new() -> Reader {
+    reader_bounded(MAX_BODY)
+}
+
+pub fn reader_bounded(limit: u64) -> Reader {
+    let budget = if limit < MAX_BODY { limit } else { MAX_BODY };
+    Reader { stream: stream_new(), books: ChunkSeq::new[Book](), retained: 0, received: 0, budget }
+}
+
+const NULL_LENGTH: u64 = 18446744073709551615;
+const CELL_INVALID: u64 = 0;
+const CELL_NULL: u64 = 1;
+const CELL_VALUE: u64 = 2;
+
+fn scalar_range(in s: Stream, col: Column, cursor: u64, row: u64) -> Range eff [Fail[Error]] {
+    let mask = range(in s.ranges.as_slice(), cursor);
+    if !valid(in s.values.as_slice(), mask, row) {
+        return Range { start: 0, len: NULL_LENGTH };
+    }
+    let data = range(in s.ranges.as_slice(), cursor +% 1);
+    if col.width != 0 {
+        return Range { start: data.start +% row *% col.width, len: col.width };
+    }
+    let blob = range(in s.ranges.as_slice(), cursor +% PAIR);
+    let at = data.start +% row *% WORD;
+    let lo = read(in s.values.as_slice(), at, WORD);
+    let hi = read(in s.values.as_slice(), at +% WORD, WORD);
+    Range { start: blob.start +% lo, len: hi -% lo }
+}
+
+fn copy_cell(inout dest: ChunkSeq[u8], in bytes: Slice[u8], cell: Range) eff [Fail[Error]] {
+    check(dest.len() <= MAX_BODY && cell.len <= MAX_BODY -% dest.len());
+    let end = cell.start +% cell.len;
+    dest.extend(in bytes[cell.start..end]);
+}
+
+fn remember(
+    inout book: Book,
+    in s: Stream,
+    col: Column,
+    retained: u64,
+    budget: u64
+) -> u64 eff [Fail[Error]] {
+    let mut used = retained;
+    if !s.delta {
+        used = used -% book.bytes.len() -% book.entries.len() *% PAIR_BYTES;
+        book.entries = ChunkSeq::new[Range]();
+        book.bytes = ChunkSeq::new[u8]();
+    }
+    used = used +% s.rows *% PAIR_BYTES;
+    check(used <= budget);
+    for row in 0..s.rows {
+        let cell = scalar_range(in s, col, 0, row);
+        let start = book.bytes.len();
+        if cell.len != NULL_LENGTH {
+            used = used +% cell.len;
+            check(used <= budget);
+            copy_cell(inout book.bytes, in s.values.as_slice(), cell);
+        }
+        book.entries.push(Range { start, len: cell.len });
+    }
+    used
+}
+
+fn cache_message(inout reader.{stream, books, retained, budget}: Reader) eff [Fail[Error]] {
+    if reader.stream.kind == SCHEMA {
+        for _i in 0..reader.stream.layout.cols.len() {
+            reader.books.push(Book { entries: ChunkSeq::new[Range](), bytes: ChunkSeq::new[u8]() });
+        }
+    } else if reader.stream.kind == DICTIONARY {
+        let index = dictionary(in reader.stream.layout, reader.stream.dict_id);
+        let col = match reader.stream.layout.cols.try_get(index) {
+            Option::Some(c) => c,
+            Option::None => Fail::raise(Error::InvalidIpc),
+        };
+        let retained = reader.retained;
+        reader.retained = match reader.books.try_get_mut(index) {
+            Option::Some(book) =>
+                remember(inout book, in reader.stream, col, retained, reader.budget),
+            Option::None => Fail::raise(Error::InvalidIpc),
+        };
+    }
+}
+
+// Call once per ArrowPayload. Dictionary state survives payload boundaries,
+// while the caller's decompressed byte budget is shared by all messages.
+fn reader_begin(inout reader.{stream}: Reader, rows: u64, decompressed: u64) -> bool {
+    if reader.stream.failed || reader.stream.ended {
+        return false;
+    }
+    reader.stream.payload = true;
+    reader.stream.row_limit = if rows < MAX_ROWS { rows } else { MAX_ROWS };
+    reader.stream.remaining = decompressed;
+    true
+}
+
+pub fn reader_next(inout reader: Reader, in input: Slice[u8]) -> u64 {
+    let consumed = stream_next(inout reader.stream, in input);
+    if consumed == 0 {
+        return 0;
+    }
+    let ok = handle Fail[Error] in {
+        cache_message(inout reader);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    reader.stream.failed = !ok;
+    if ok { consumed } else { 0 }
+}
+
+fn column_cursor(in reader: Reader, index: u64) -> u64 eff [Fail[Error]] {
+    let mut cursor: u64 = 0;
+    for i in 0..index {
+        let col = match reader.stream.layout.cols.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => Fail::raise(Error::InvalidIpc),
+        };
+        cursor = cursor +% 1;
+        if col.tag != Type::Structure {
+            cursor = cursor +% 1;
+        }
+        if !col.dictionary && (col.tag == Type::Utf8 || col.tag == Type::Binary) {
+            cursor = cursor +% 1;
+        }
+    }
+    cursor
+}
+
+fn cell(
+    in reader: Reader,
+    index: u64,
+    row: u64,
+    cursor: u64,
+    inout dest: ChunkSeq[u8]
+) -> u64 eff [Fail[Error]] {
+    check(
+        !reader.stream.failed
+            && reader.stream.kind == RECORD
+            && index < reader.stream.layout.cols.len()
+    );
+    let node = range(in reader.stream.nodes.as_slice(), index);
+    check(row < node.start);
+    let col = match reader.stream.layout.cols.try_get(index) {
+        Option::Some(c) => c,
+        Option::None => Fail::raise(Error::InvalidIpc),
+    };
+    check(col.tag != Type::Structure);
+    let mask = range(in reader.stream.ranges.as_slice(), cursor);
+    if !valid(in reader.stream.values.as_slice(), mask, row) {
+        return CELL_NULL;
+    }
+    let data = range(in reader.stream.ranges.as_slice(), cursor +% 1);
+    if col.dictionary {
+        let key = read(
+            in reader.stream.values.as_slice(),
+            data.start +% row *% col.key_width,
+            col.key_width
+        );
+        match reader.books.try_get(index) {
+            Option::Some(book) => {
+                let entry = match book.entries.try_get(key) {
+                    Option::Some(e) => e,
+                    Option::None => Fail::raise(Error::InvalidIpc),
+                };
+                if entry.len == NULL_LENGTH {
+                    return CELL_NULL;
+                }
+                copy_cell(inout dest, in book.bytes.as_slice(), entry);
+            }
+            Option::None => Fail::raise(Error::InvalidIpc),
+        }
+    } else if col.tag == Type::List {
+        let child = match reader.stream.layout.cols.try_get(index +% 1) {
+            Option::Some(c) => c,
+            Option::None => Fail::raise(Error::InvalidIpc),
+        };
+        check(!child.dictionary && child.width == LONG);
+        let items = range(in reader.stream.nodes.as_slice(), index +% 1);
+        check(items.len == 0);
+        let at = data.start +% row *% WORD;
+        let lo = read(in reader.stream.values.as_slice(), at, WORD);
+        let hi = read(in reader.stream.values.as_slice(), at +% WORD, WORD);
+        let payload = range(in reader.stream.ranges.as_slice(), cursor +% PAIR +% 1);
+        let bytes = Range { start: payload.start +% lo *% LONG, len: (hi -% lo) *% LONG };
+        copy_cell(inout dest, in reader.stream.values.as_slice(), bytes);
+    } else if col.tag == Type::Boolean {
+        check(dest.len() < MAX_BODY);
+        dest.push(
+            if valid(in reader.stream.values.as_slice(), data, row) {
+                1
+            } else {
+                0
+            }
+        );
+    } else {
+        let value = scalar_range(in reader.stream, col, cursor, row);
+        copy_cell(inout dest, in reader.stream.values.as_slice(), value);
+    }
+    CELL_VALUE
+}
+
+// Scalar column indices use the same preorder as FieldNode. A list's
+// children use their own row indices. Empty values are distinct from null.
+pub fn reader_cell(in reader: Reader, index: u64, row: u64, inout dest: ChunkSeq[u8]) -> u64 {
+    dest.clear();
+    handle Fail[Error] in {
+        check(index < reader.stream.layout.cols.len());
+        cell(in reader, index, row, column_cursor(in reader, index), inout dest)
+    } with {
+        return value => value,
+        raise(_, _) => CELL_INVALID,
+    }
+}
+
+// Invert writer_batch's column-major format. Lists occupy a single cell
+// containing packed items. Structures are implicit and cannot carry nulls
+// in this format. Refuse to discard a parent validity bitmap.
+fn unpack_columns(
+    in reader: Reader,
+    inout lengths: ChunkSeq[i64],
+    inout bytes: ChunkSeq[u8]
+) eff [Fail[Error]] {
+    check(!reader.stream.failed && reader.stream.kind == RECORD);
+    let mut item = false;
+    for index in 0..reader.stream.layout.cols.len() {
+        let col = match reader.stream.layout.cols.try_get(index) {
+            Option::Some(c) => c,
+            Option::None => Fail::raise(Error::InvalidIpc),
+        };
+        let node = range(in reader.stream.nodes.as_slice(), index);
+        if item {
+            check(!col.dictionary && col.width == LONG && node.len == 0);
+            item = false;
+        } else if col.tag == Type::Structure {
+            check(node.len == 0);
+        } else {
+            let cursor = column_cursor(in reader, index);
+            check(node.start <= MAX_BODY / LONG -% lengths.len());
+            for row in 0..node.start {
+                let start = bytes.len();
+                let state = cell(in reader, index, row, cursor, inout bytes);
+                check(bytes.len() <= MAX_BODY);
+                lengths.push(
+                    if state == CELL_NULL {
+                        -1
+                    } else {
+                        wrapping_i64(bytes.len() -% start)
+                    }
+                );
+            }
+            item = col.tag == Type::List;
+        }
+    }
+    check(!item);
+}
+
+pub fn reader_columns(
+    in reader: Reader,
+    inout lengths: ChunkSeq[i64],
+    inout bytes: ChunkSeq[u8]
+) -> bool {
+    lengths.clear();
+    bytes.clear();
+    let ok = handle Fail[Error] in {
+        unpack_columns(in reader, inout lengths, inout bytes);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if !ok {
+        lengths.clear();
+        bytes.clear();
+    }
+    ok
+}
+
+// One OTAP payload must yield exactly one record batch. Save the materialized
+// cells immediately, so later dictionary messages cannot alter earlier rows.
+fn receive_payload(
+    inout reader: Reader,
+    in input: Slice[u8],
+    max_rows: u64,
+    max_decompressed: u64,
+    max_stream: u64,
+    inout lengths: ChunkSeq[i64],
+    inout bytes: ChunkSeq[u8]
+) -> bool {
+    if reader.received > max_stream || input.len() > max_stream -% reader.received {
+        return false;
+    }
+    reader.received = reader.received +% input.len();
+    let room = max_stream -% reader.received;
+    let budget = if max_decompressed < room {
+        max_decompressed
+    } else {
+        room
+    };
+    if !reader_begin(inout reader, max_rows, budget) {
+        return false;
+    }
+    let mut at: u64 = 0;
+    let mut found = false;
+    while at < input.len() {
+        let consumed = reader_next(inout reader, in input[at..input.len()]);
+        if consumed == 0 {
+            return false;
+        }
+        at = at +% consumed;
+        if reader.stream.kind == RECORD {
+            if found || !reader_columns(in reader, inout lengths, inout bytes) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    reader.received = reader.received +% (budget -% reader.stream.remaining);
+    found
+}
+
+pub fn reader_payload(
+    inout reader: Reader,
+    in input: Slice[u8],
+    max_rows: u64,
+    max_decompressed: u64,
+    max_stream: u64,
+    inout lengths: ChunkSeq[i64],
+    inout bytes: ChunkSeq[u8]
+) -> bool {
+    let ok = receive_payload(
+        inout reader,
+        in input,
+        max_rows,
+        max_decompressed,
+        max_stream,
+        inout lengths,
+        inout bytes
+    );
+    if !ok {
+        reader.stream.failed = true;
+        lengths.clear();
+        bytes.clear();
+    }
+    ok
+}
+
+// Each payload type has one live IPC stream. Replacing its schema discards
+// the old dictionaries. An error invalidates all streams, as in OtapDecoder.
+pub struct InputStream {
+    kind: u64,
+    name: ChunkSeq[u8],
+    reader: Reader
+}
+
+pub struct Receiver {
+    streams: ChunkSeq[InputStream]
+}
+
+pub copy struct ReceiveLimits {
+    payloads: u64,
+    streams: u64,
+    schema_bytes: u64,
+    payload_bytes: u64,
+    rows: u64,
+    decompressed: u64,
+    stream_bytes: u64
+}
+
+pub fn receiver_new() -> Receiver {
+    Receiver { streams: ChunkSeq::new[InputStream]() }
+}
+
+fn input_stream(kind: u64, in name: Slice[u8], limit: u64) -> InputStream {
+    let mut owned = ChunkSeq::new[u8]();
+    owned.extend(in name);
+    InputStream { kind, name: owned, reader: reader_bounded(limit) }
+}
+
+fn accept_record(
+    inout receiver: Receiver,
+    kind: u64,
+    in name: Slice[u8],
+    in record: Slice[u8],
+    limits: ReceiveLimits,
+    inout lengths: ChunkSeq[i64],
+    inout bytes: ChunkSeq[u8]
+) -> bool {
+    let count = receiver.streams.len();
+    let mut index = count;
+    for i in 0..count {
+        match receiver.streams.try_get(i) {
+            Option::Some(slot) => {
+                if slot.kind == kind {
+                    index = i;
+                } else if slot.name.as_slice().eq(in name) {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    if index == count {
+        if count >= limits.streams {
+            return false;
+        }
+        receiver.streams.push(input_stream(kind, in name, limits.stream_bytes));
+    }
+    match receiver.streams.try_get_mut(index) {
+        Option::Some(slot) => {
+            if !slot.name.as_slice().eq(in name) {
+                slot.name.clear();
+                slot.name.extend(in name);
+                slot.reader = reader_bounded(limits.stream_bytes);
+            }
+            reader_payload(
+                inout slot.reader,
+                in record,
+                limits.rows,
+                limits.decompressed,
+                limits.stream_bytes,
+                inout lengths,
+                inout bytes
+            )
+        },
+        Option::None => false,
+    }
+}
+
+const NO_SIGNAL: u64 = 0;
+
+fn receive_batch(
+    inout receiver: Receiver,
+    limits: ReceiveLimits,
+    in kinds: Slice[u64],
+    in names: Slice[u8],
+    in name_sizes: Slice[u64],
+    in records: Slice[u8],
+    in record_sizes: Slice[u64],
+    inout signal: u64,
+    inout ends: ChunkSeq[u64],
+    inout lengths: ChunkSeq[i64],
+    inout bytes: ChunkSeq[u8]
+) -> bool {
+    if kinds.len() > limits.payloads
+        || kinds.len() != name_sizes.len()
+        || kinds.len() != record_sizes.len()
+    {
+        return false;
+    }
+    let mut next_name: u64 = 0;
+    let mut next_record: u64 = 0;
+    let mut main = false;
+    let mut sizes = ChunkSeq::new[i64]();
+    let mut cells = ChunkSeq::new[u8]();
+    for i in 0..kinds.len() {
+        let kind = kinds.try_get(i).unwrap_or(0);
+        let mut primary = false;
+        let group = payload_signal(wrapping_i64(kind), inout primary);
+        if group == NO_SIGNAL {
+            if kind != Payload::ResourceAttrs && kind != Payload::ScopeAttrs {
+                return false;
+            }
+        } else {
+            if signal != NO_SIGNAL && signal != group {
+                return false;
+            }
+            signal = group;
+            main = main || primary;
+        }
+        for j in 0..i {
+            if kinds.try_get(j) == Option::Some(kind) {
+                return false;
+            }
+        }
+        let n = name_sizes.try_get(i).unwrap_or(0);
+        let r = record_sizes.try_get(i).unwrap_or(0);
+        if n == 0
+            || n > limits.schema_bytes
+            || n > names.len() -% next_name
+            || r > limits.payload_bytes
+            || r > records.len() -% next_record
+        {
+            return false;
+        }
+        let name_end = next_name +% n;
+        let record_end = next_record +% r;
+        if !is_utf8(in names, next_name, name_end)
+            || !accept_record(
+                inout receiver,
+                kind,
+                in names[next_name..name_end],
+                in records[next_record..record_end],
+                limits,
+                inout sizes,
+                inout cells
+            )
+        {
+            return false;
+        }
+        lengths.extend(in sizes.as_slice());
+        bytes.extend(in cells.as_slice());
+        ends.push(lengths.len());
+        next_name = name_end;
+        next_record = record_end;
+    }
+    next_name == names.len()
+        && next_record == records.len()
+        && (main || kinds.try_get(0) == Option::None)
+}
+
+// Cell lengths are in payload order. Each end indexes the length vector.
+// Only publish outputs after the entire batch belongs to one signal.
+pub fn receiver_batch(
+    inout receiver: Receiver,
+    limits: ReceiveLimits,
+    in kinds: Slice[u64],
+    in names: Slice[u8],
+    in name_sizes: Slice[u64],
+    in records: Slice[u8],
+    in record_sizes: Slice[u64],
+    inout signal: u64,
+    inout ends: ChunkSeq[u64],
+    inout lengths: ChunkSeq[i64],
+    inout bytes: ChunkSeq[u8]
+) -> bool {
+    signal = NO_SIGNAL;
+    ends.clear();
+    lengths.clear();
+    bytes.clear();
+    let ok = receive_batch(
+        inout receiver,
+        limits,
+        in kinds,
+        in names,
+        in name_sizes,
+        in records,
+        in record_sizes,
+        inout signal,
+        inout ends,
+        inout lengths,
+        inout bytes
+    );
+    if !ok {
+        receiver.streams.clear();
+        signal = NO_SIGNAL;
+        ends.clear();
+        lengths.clear();
+        bytes.clear();
+    }
+    ok
 }

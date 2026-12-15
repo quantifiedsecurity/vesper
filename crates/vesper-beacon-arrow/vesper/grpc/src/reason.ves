@@ -1,0 +1,119 @@
+use self::protocol::{
+    BASE, ZERO, NINE, PRINTABLE_FIRST, PRINTABLE_LAST, MAX_HEADERS, GRPC_STATUS,
+    HPACK_ENTRY_OVERHEAD, octet
+};
+use @vesper/beacon-arrow::proto::{utf8_prefix};
+
+pub const GRPC_MESSAGE: Str = "grpc-message";
+pub const UNKNOWN_STATUS: u64 = 2;
+const ESCAPE: u8 = 37;
+const HEX: Str = "0123456789ABCDEF";
+const ESCAPED: Str = "\"#%<>`?{}";
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const UPPER_A: u8 = 65;
+const UPPER_F: u8 = 70;
+const RADIX: u64 = 16;
+
+const TRIPLET: u64 = 3;
+const LOW_OFFSET: u64 = 2;
+const ERROR_PREFIX: Str = "Error deserializing status message header: ";
+const INCOMPLETE: Str = "incomplete utf-8 byte sequence from index ";
+const INVALID: Str = "invalid utf-8 sequence of ";
+const FROM: Str = " bytes from index ";
+
+fn digit(b: u8) -> u64 {
+    if b >= ZERO && b <= NINE {
+        return widen_u64(b -% ZERO);
+    }
+    if b >= LOWER_A && b <= LOWER_F {
+        return BASE +% widen_u64(b -% LOWER_A);
+    }
+    if b >= UPPER_A && b <= UPPER_F {
+        return BASE +% widen_u64(b -% UPPER_A);
+    }
+    RADIX
+}
+
+fn decimal(inout dst: ChunkSeq[u8], n: u64) {
+    let mut scale: u64 = 1;
+    while scale <= n / BASE {
+        scale = scale *% BASE;
+    }
+    while scale > 0 {
+        dst.push(ZERO +% wrapping_u8((n / scale) % BASE));
+        scale = scale / BASE;
+    }
+}
+
+// As in tonic, malformed percent escapes remain literal. UTF-8 failure
+// replaces the peer's status with UNKNOWN and reports the decoded offset.
+pub fn decode_reason(inout dst: ChunkSeq[u8], in bytes: Slice[u8]) -> bool {
+    let mut i: u64 = 0;
+    while i < bytes.len() {
+        let b = octet(in bytes, i);
+        if b == ESCAPE && bytes.len() -% i >= TRIPLET {
+            let high = digit(octet(in bytes, i +% 1));
+            let low = digit(octet(in bytes, i +% LOW_OFFSET));
+            if high < RADIX && low < RADIX {
+                dst.push(wrapping_u8(high *% RADIX +% low));
+                i = i +% TRIPLET;
+                continue;
+            }
+        }
+        dst.push(b);
+        i = i +% 1;
+    }
+    let mut invalid: u64 = 0;
+    let offset = utf8_prefix(in dst.as_slice(), 0, dst.len(), inout invalid);
+    if offset == dst.len() {
+        return true;
+    }
+    dst.clear();
+    dst.extend(in ERROR_PREFIX.as_bytes());
+    if invalid == 0 {
+        dst.extend(in INCOMPLETE.as_bytes());
+    } else {
+        dst.extend(in INVALID.as_bytes());
+        decimal(inout dst, invalid);
+        dst.extend(in FROM.as_bytes());
+    }
+    decimal(inout dst, offset);
+    false
+}
+
+fn escape(b: u8) -> bool {
+    if b < PRINTABLE_FIRST || b > PRINTABLE_LAST {
+        return true;
+    }
+    for i in 0..ESCAPED.len() {
+        if b == octet(in ESCAPED.as_bytes(), i) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn reason_limit(digits: u64) -> u64 {
+    let status = HPACK_ENTRY_OVERHEAD +% GRPC_STATUS.len() +% digits;
+    MAX_HEADERS -% status -% HPACK_ENTRY_OVERHEAD -% GRPC_MESSAGE.len()
+}
+
+pub fn encode_reason(inout dst: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) -> bool {
+    for b in bytes {
+        if escape(b) {
+            if limit -% dst.len() < TRIPLET {
+                return false;
+            }
+            dst.push(ESCAPE);
+            dst.push(octet(in HEX.as_bytes(), widen_u64(b) / RADIX));
+            dst.push(octet(in HEX.as_bytes(), widen_u64(b) % RADIX));
+        } else {
+            if dst.len() == limit {
+                return false;
+            }
+            dst.push(b);
+        }
+    }
+    true
+}

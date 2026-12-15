@@ -2,7 +2,8 @@
 //! client passes arbitrary read fragments through Vesper TLS and HTTP/2.
 extern crate vesper_crypto_sys;
 use beacon_grpc::Call;
-use beacon_ipc::Stream;
+use beacon_ipc::Writer;
+use beacon_otlp::{Otlp, Signal};
 use std::net::{SocketAddr, TcpListener as StdListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -11,9 +12,13 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use vesper_beacon_arrow::grpc::{
-    ARROW_LOGS_PATH, OtapService, ServerConfig, ServerTls, serve_otap_tls,
+    ARROW_LOGS_PATH, OTLP_LOGS_PATH, OTLP_METRICS_PATH, OTLP_TRACES_PATH, OtapService,
+    OtlpReceived, OtlpService, ServerConfig, ServerTls, serve_otap_tls, serve_otlp_tls,
 };
-use vesper_beacon_arrow::otap::proto::{BatchStatus, ProtoMessage};
+use vesper_beacon_arrow::otap::proto::{
+    ArrowPayloadType, BatchArrowRecords, BatchStatus, ProtoMessage,
+};
+use vesper_beacon_arrow::otap::schema::value_type;
 use vesper_beacon_arrow::otap::{
     DecodedValue, EncoderConfig, LogRecord, LogsEncoder, Resource, ResourceGroup, Scope, Severity,
 };
@@ -25,12 +30,25 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const READ_FRAGMENT: u64 = 17;
 const MAX_MESSAGE: u64 = 1 << 20;
 const OK: u64 = 0;
+const BAD_FRAME: u64 = 2;
+const PEER_RESET: u64 = 7;
+const RECONNECT: u64 = 9;
+const WAIT_STATUS: u64 = 10;
+const DUPLICATE_BATCH: u64 = 11;
+const UNEXPECTED_STATUS: u64 = 12;
+const STREAM_CLOSED: u64 = 13;
 const BATCH_ID: i64 = 301;
 const BODY: &str = "OTAP from Vesper";
+const OTLP_BODY: &str = "native export event";
+const OTLP_SPAN: &str = "fixture.request";
+const OTLP_GAUGE: &str = "fixture.temperature";
+const FIELD_LIMIT: u64 = 1024;
 const BAD_WINDOW: u64 = 3;
 const BAD_HEADERS: u64 = 4;
 const BAD_MESSAGE: u64 = 5;
-const IPC_SCHEMA: u64 = 1;
+const DICTIONARY_CAP: u64 = 256;
+const LOG_TIMESTAMP: u64 = 5;
+const ABSENT: i64 = -1;
 const WAIT_CREDIT: u64 = 8;
 const SETTINGS_ACK: &[u8] = &[0, 0, 0, 4, 1, 0, 0, 0, 0];
 const EMPTY_SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
@@ -53,6 +71,699 @@ fn open_call(settings: &[u8]) -> Call {
     call
 }
 
+const WAIT_ADMISSION: u64 = 15;
+const STATUS_TIMEOUT: u64 = 14;
+const RESERVED: u64 = 0;
+const CLOSED: u64 = 1;
+const FULL: u64 = 2;
+const TIMEOUT_NS: u64 = 100;
+
+#[test]
+fn exchange_step_retains_unsent_frames_and_times_out_before_credit() {
+    use beacon_grpc::{Exchange, Service};
+    const TWO_FRAMES: usize = 32_768;
+    let mut client = Exchange::new(Service::ArrowLogs, MAX_MESSAGE, TIMEOUT_NS);
+    assert_eq!(client.configure(HOST.as_bytes(), b"identity"), OK);
+    let batch = BatchArrowRecords {
+        batch_id: BATCH_ID,
+        arrow_payloads: vec![],
+        headers: vec![0; TWO_FRAMES],
+    }
+    .encode_to_vec();
+    assert_eq!(client.step(&batch, &[], 0), WAIT_CREDIT);
+    assert!(client.flush(false).is_empty());
+    assert_eq!(client.step(&batch, &[], TIMEOUT_NS), STATUS_TIMEOUT);
+    assert!(client.flush(true).is_empty());
+    assert_eq!(client.step(&batch, &[], 0), RECONNECT);
+    assert_eq!(client.reconnect(), OK);
+
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(client.step(&batch, &[], 0), WAIT_CREDIT);
+    assert!(client.flush(false).is_empty());
+    assert_eq!(server.feed(&client.flush(true)), OK);
+    assert_eq!(client.step(&batch, &server.drain(), 1), WAIT_STATUS);
+    assert_eq!(server.feed(&client.flush(true)), OK);
+    assert!(server.next());
+    assert_eq!(server.as_ref().message().as_slice(), batch);
+    assert_eq!(client.step(&batch, &[], TIMEOUT_NS - 1), WAIT_STATUS);
+    assert!(client.flush(true).is_empty());
+    assert_eq!(client.step(&batch, &[], TIMEOUT_NS), STATUS_TIMEOUT);
+    assert_eq!(client.as_ref().batch_id(), BATCH_ID as u64);
+}
+
+#[test]
+fn exchange_correlates_and_retires_failed_streams() {
+    use beacon_grpc::{Exchange, Service};
+    const BAD_STATE: u64 = 1;
+    let mut exchange = Exchange::new(Service::ArrowMetrics, MAX_MESSAGE, TIMEOUT_NS);
+    assert_eq!(exchange.configure(HOST.as_bytes(), b"gzip"), OK);
+    let batch = BatchArrowRecords {
+        batch_id: -1,
+        arrow_payloads: vec![],
+        headers: vec![],
+    }
+    .encode_to_vec();
+    let mut opened = 0;
+    for failure in [3, 4, 8, 14, -1] {
+        let mut server = Call::listen(MAX_MESSAGE);
+        assert_eq!(exchange.submit(&batch), WAIT_CREDIT);
+        assert_eq!(server.feed(&exchange.drain()), OK);
+        assert_eq!(exchange.feed(&server.drain()), OK);
+        opened += 1;
+        for status_code in [0, failure] {
+            assert_eq!(exchange.submit(&batch), OK);
+            assert_eq!(exchange.submit(&batch), WAIT_STATUS);
+            assert_eq!(exchange.reconnect(), BAD_STATE);
+            assert_eq!(server.feed(&exchange.drain()), OK);
+            assert_eq!(server.service(), Service::ArrowMetrics);
+            assert!(server.next());
+            assert_eq!(server.as_ref().message().as_slice(), batch);
+            if status_code == 0 {
+                assert_eq!(server.reply(), OK);
+            }
+            let status = BatchStatus {
+                batch_id: -1,
+                status_code,
+                status_message: format!("result {status_code}"),
+            };
+            assert_eq!(server.send(&status.encode_to_vec(), false), OK);
+            assert_eq!(exchange.poll(TIMEOUT_NS - 1), WAIT_STATUS);
+            assert_eq!(exchange.feed(&server.drain()), OK);
+            assert_eq!(exchange.poll(TIMEOUT_NS), OK);
+            assert_eq!(exchange.as_ref().batch_id(), status.batch_id as u64);
+            assert_eq!(exchange.as_ref().status_code() as i32, status.status_code);
+            assert_eq!(
+                exchange.as_ref().status_message().as_slice(),
+                status.status_message.as_bytes()
+            );
+            assert_eq!(exchange.retryable(), status.is_retryable());
+            assert_eq!(exchange.as_ref().streams_opened(), opened);
+        }
+        assert_eq!(exchange.submit(&batch), RECONNECT);
+        assert_eq!(exchange.reconnect(), OK);
+        assert_eq!(exchange.as_ref().status_code() as i32, failure);
+    }
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.feed(&exchange.drain()), OK);
+    assert_eq!(exchange.feed(&server.drain()), OK);
+    assert_eq!(exchange.submit(&batch), OK);
+    assert_eq!(exchange.poll(TIMEOUT_NS), STATUS_TIMEOUT);
+    assert_eq!(exchange.submit(&batch), RECONNECT);
+    assert_eq!(exchange.reconnect(), OK);
+    assert_eq!(exchange.as_ref().batch_id(), u64::MAX);
+}
+
+#[test]
+fn exchange_distinguishes_terminal_status_from_batch_ack() {
+    use beacon_grpc::{Exchange, Service};
+    const RPC_ERROR: u64 = 16;
+    const UNAVAILABLE: u64 = 14;
+    for terminal in [OK, UNAVAILABLE] {
+        let mut client = Exchange::new(Service::ArrowTraces, MAX_MESSAGE, TIMEOUT_NS);
+        let mut server = Call::listen(MAX_MESSAGE);
+        assert_eq!(client.configure(HOST.as_bytes(), b"identity"), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(client.feed(&server.drain()), OK);
+        assert_eq!(client.submit(&[]), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(server.service(), Service::ArrowTraces);
+        assert_eq!(server.reply(), OK);
+        if terminal == OK {
+            let ack = BatchStatus::ok(0).encode_to_vec();
+            assert_eq!(server.send(&ack, false), OK);
+            assert_eq!(client.feed(&server.drain()), OK);
+            assert_eq!(client.poll(0), OK);
+            assert_eq!(server.send(&ack, false), OK);
+            assert_eq!(client.feed(&server.drain()), UNEXPECTED_STATUS);
+        } else {
+            assert_eq!(server.finish_reason(terminal, b"retry later"), OK);
+            assert_eq!(client.feed(&server.drain()), OK);
+            assert_eq!(client.poll(0), RPC_ERROR);
+            assert_eq!(client.as_ref().call().status(), terminal);
+            assert_eq!(client.as_ref().call().reason().as_slice(), b"retry later");
+        }
+        assert_eq!(client.submit(&[]), RECONNECT);
+        assert_eq!(client.reconnect(), OK);
+        assert!(client.as_ref().call().pending().to_vec().is_empty());
+    }
+}
+
+#[test]
+fn service_routing_and_unary_cardinality() {
+    use beacon_grpc::Service;
+    use vesper_beacon_arrow::grpc::{ARROW_METRICS_PATH, ARROW_TRACES_PATH};
+    const BAD_STATE: u64 = 1;
+    for (path, expected, unary) in [
+        (OTLP_LOGS_PATH, Service::ExportLogs, true),
+        (OTLP_TRACES_PATH, Service::ExportTraces, true),
+        (OTLP_METRICS_PATH, Service::ExportMetrics, true),
+        (ARROW_LOGS_PATH, Service::ArrowLogs, false),
+        (ARROW_METRICS_PATH, Service::ArrowMetrics, false),
+        (ARROW_TRACES_PATH, Service::ArrowTraces, false),
+        ("/unknown", Service::UnknownService, false),
+    ] {
+        for count in 0..=2 {
+            let mut client = Call::new(MAX_MESSAGE);
+            let mut server = Call::listen(MAX_MESSAGE);
+            assert_eq!(server.feed(&client.drain()), OK);
+            assert_eq!(client.feed(&server.drain()), OK);
+            assert_eq!(client.start(HOST.as_bytes(), path.as_bytes()), OK);
+            assert_eq!(server.feed(&client.drain()), OK);
+            assert_eq!(server.service(), expected);
+            assert_eq!(server.unary(RESERVED, 0, TIMEOUT_NS), BAD_STATE);
+            for _ in 0..count {
+                assert_eq!(client.send(b"", false), OK);
+                assert_eq!(server.feed(&client.drain()), OK);
+                assert!(server.next());
+            }
+            assert_eq!(client.half_close(), OK);
+            assert_eq!(server.feed(&client.drain()), OK);
+            let result = if !unary {
+                BAD_STATE
+            } else if count != 1 {
+                BAD_MESSAGE
+            } else {
+                OK
+            };
+            assert_eq!(server.unary(RESERVED, 0, TIMEOUT_NS), result);
+        }
+    }
+}
+
+#[test]
+fn otap_admission_matches_receiver_statuses_and_deadlines() {
+    let mut client = Call::new(MAX_MESSAGE);
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(
+        client.start(HOST.as_bytes(), ARROW_LOGS_PATH.as_bytes()),
+        OK
+    );
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(server.reply(), OK);
+    let (mut id, mut code) = (0, 0);
+    for (batch_id, queue, error, status_code, message) in [
+        (0, RESERVED, "", 0, ""),
+        (-1, CLOSED, "", 14, "receiver closed"),
+        (BATCH_ID, FULL, "", 8, "receiver queue full"),
+        (i64::MIN, FULL, "invalid IPC", 3, "invalid IPC"),
+    ] {
+        let batch = BatchArrowRecords {
+            batch_id,
+            arrow_payloads: vec![],
+            headers: vec![],
+        };
+        assert_eq!(client.batch(&batch.encode_to_vec(), 1), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert!(server.next());
+        assert_eq!(
+            client.wait_ack(TIMEOUT_NS - 1, TIMEOUT_NS, &mut id, &mut code),
+            WAIT_STATUS
+        );
+        assert_eq!(
+            client.wait_ack(TIMEOUT_NS, TIMEOUT_NS, &mut id, &mut code),
+            STATUS_TIMEOUT
+        );
+        if queue == FULL && error.is_empty() {
+            assert_eq!(
+                server.admission(batch_id, &[], FULL, TIMEOUT_NS - 1, TIMEOUT_NS),
+                WAIT_ADMISSION
+            );
+        }
+        assert_eq!(
+            server.admission(batch_id, error.as_bytes(), queue, TIMEOUT_NS, TIMEOUT_NS),
+            OK
+        );
+        assert_eq!(client.feed(&server.drain()), OK);
+        assert_eq!(client.wait_ack(0, 0, &mut id, &mut code), OK);
+        assert_eq!((id, code), (batch_id as u64, status_code as u64));
+        let expected = BatchStatus {
+            batch_id,
+            status_code,
+            status_message: message.into(),
+        };
+        assert_eq!(
+            client.as_ref().message().as_slice(),
+            expected.encode_to_vec()
+        );
+    }
+}
+
+#[test]
+fn reopening_cannot_discard_unacknowledged_batches() {
+    let mut client = Call::new(MAX_MESSAGE);
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(
+        client.start(HOST.as_bytes(), ARROW_LOGS_PATH.as_bytes()),
+        OK
+    );
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(server.reply(), OK);
+    let batch = BatchArrowRecords {
+        batch_id: BATCH_ID,
+        arrow_payloads: vec![],
+        headers: vec![],
+    }
+    .encode_to_vec();
+    assert_eq!(client.batch(&batch, 1), OK);
+    assert_eq!(client.half_close(), OK);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert!(server.next());
+    assert_eq!(server.finish(OK), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    let (mut id, mut code) = (0, 0);
+    assert_eq!(client.ack(&mut id, &mut code), STREAM_CLOSED);
+    assert_eq!(client.reopen(), STREAM_CLOSED);
+    assert_eq!(client.as_ref().pending().to_vec(), [BATCH_ID as u64]);
+}
+
+#[test]
+fn otap_window_correlates_statuses_and_releases_credit() {
+    const WINDOW: u64 = 3;
+    let mut client = Call::new(MAX_MESSAGE);
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(
+        client.start(HOST.as_bytes(), ARROW_LOGS_PATH.as_bytes()),
+        OK
+    );
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(server.reply(), OK);
+    let batch = |batch_id| {
+        BatchArrowRecords {
+            batch_id,
+            arrow_payloads: vec![],
+            headers: vec![],
+        }
+        .encode_to_vec()
+    };
+    let (mut id, mut code) = (0, 0);
+    assert_eq!(client.batch(&[0x80], WINDOW), BAD_MESSAGE);
+    assert_eq!(client.batch(&batch(-1), 0), OK);
+    assert_eq!(client.batch(&batch(0), 0), WAIT_STATUS);
+    assert_eq!(client.batch(&batch(-1), WINDOW), DUPLICATE_BATCH);
+    assert_eq!(client.batch(&batch(0), WINDOW), WAIT_CREDIT);
+    assert_eq!(server.feed(&client.drain()), OK);
+    for next in [0, BATCH_ID] {
+        assert_eq!(client.batch(&batch(next), WINDOW), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+    }
+    assert_eq!(client.batch(&batch(9), WINDOW), WAIT_STATUS);
+    assert_eq!(client.half_close(), OK);
+    assert_eq!(server.feed(&client.drain()), OK);
+    for expected in [-1, 0, BATCH_ID] {
+        assert!(server.next());
+        assert_eq!(server.as_ref().message().as_slice(), batch(expected));
+    }
+    assert!(!server.next());
+    assert_eq!(client.ack(&mut id, &mut code), WAIT_STATUS);
+    for (next, expected) in [
+        (0, OK),
+        (0, UNEXPECTED_STATUS),
+        (9, UNEXPECTED_STATUS),
+        (-1, OK),
+        (BATCH_ID, OK),
+    ] {
+        assert_eq!(
+            server.send(&BatchStatus::ok(next).encode_to_vec(), false),
+            OK
+        );
+        assert_eq!(client.feed(&server.drain()), OK);
+        assert_eq!(client.ack(&mut id, &mut code), expected);
+        assert_eq!(id, next as u64);
+        assert_eq!(code, OK);
+    }
+    assert!(client.as_ref().pending().to_vec().is_empty());
+    assert_eq!(server.finish(OK), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(client.ack(&mut id, &mut code), STREAM_CLOSED);
+    assert_eq!(client.reopen(), OK);
+}
+
+#[test]
+fn upstream_arrow_levels_decode_standard_zstd_requests() {
+    const FRAME_HEADER: usize = 9;
+    const LENGTH_BYTES: usize = 3;
+    const LITERAL: &[u8] = b"grpc-encoding\x04zstd";
+    for level in 0..=11 {
+        let mut server = Call::listen(MAX_MESSAGE);
+        let mut client = Call::new(MAX_MESSAGE);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(client.feed(&server.drain()), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(client.compression(b"zstd"), OK);
+        assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+        let mut wire = client.drain();
+        let end = wire
+            .windows(LITERAL.len())
+            .position(|w| w == LITERAL)
+            .unwrap()
+            + LITERAL.len();
+        let suffix = format!("arrow{level}");
+        wire[end - b"zstd".len() - 1] += u8::try_from(suffix.len()).unwrap();
+        wire.splice(end..end, suffix.bytes());
+        let len = (wire.len() - FRAME_HEADER).to_be_bytes();
+        wire[..LENGTH_BYTES].copy_from_slice(&len[len.len() - LENGTH_BYTES..]);
+        if (1..=10).contains(&level) {
+            assert_eq!(server.feed(&wire), OK);
+            assert_eq!(client.send(b"batch", true), OK);
+            assert_eq!(server.feed(&client.drain()), OK);
+            assert!(server.next());
+            assert_eq!(server.as_ref().message().as_slice(), b"batch");
+        } else {
+            assert_eq!(server.feed(&wire), BAD_HEADERS);
+        }
+    }
+}
+
+#[test]
+fn compressed_envelopes_require_a_codec_and_bounded_expansion() {
+    const SMALL_LIMIT: u64 = 256;
+    const UNPACKED: usize = 2048;
+    const HTTP2_HEADER_BYTES: usize = 9;
+    const FRAME_HEADER_BYTES: usize = 5;
+    const FLAG_OFFSET: usize = HTTP2_HEADER_BYTES;
+    const COMPRESSED: u8 = 1;
+    for encoding in ["gzip", "zstd", "identity"] {
+        for corrupt in [false, true] {
+            let mut sender = Call::new(MAX_MESSAGE);
+            let mut receiver = Call::listen(SMALL_LIMIT);
+            assert_eq!(receiver.feed(&sender.drain()), OK);
+            assert_eq!(sender.feed(&receiver.drain()), OK);
+            assert_eq!(sender.compression(b"unknown"), BAD_HEADERS);
+            assert_eq!(sender.compression(encoding.as_bytes()), OK);
+            assert_eq!(sender.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+            assert_eq!(receiver.feed(&sender.drain()), OK);
+            if encoding == "identity" {
+                assert_eq!(sender.send(b"plain", true), OK);
+                let mut wire = sender.drain();
+                wire[FLAG_OFFSET] = COMPRESSED;
+                assert_eq!(receiver.feed(&wire), BAD_MESSAGE);
+                break;
+            } else {
+                let size = if corrupt { 1 } else { UNPACKED };
+                assert_eq!(sender.send(&vec![0; size], true), OK);
+                let mut wire = sender.drain();
+                assert_eq!(wire[FLAG_OFFSET], COMPRESSED);
+                if corrupt {
+                    const PAYLOAD_OFFSET: usize = FLAG_OFFSET + FRAME_HEADER_BYTES;
+                    wire[PAYLOAD_OFFSET] ^= 1;
+                }
+                assert_eq!(receiver.feed(&wire), OK);
+            }
+            assert!(!receiver.next());
+            assert!(receiver.as_ref().message().as_slice().is_empty());
+            assert_eq!(receiver.feed(&[]), BAD_MESSAGE);
+        }
+    }
+}
+
+#[test]
+fn bidirectional_server_routes_messages_and_drains_before_trailers() {
+    const BAD_STATE: u64 = 1;
+    const UNAVAILABLE: u64 = 14;
+    const MESSAGE_BYTES: usize = 80_000;
+    const FRAGMENT: usize = 4093;
+    let mut client = Call::new(MAX_MESSAGE);
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.reply(), BAD_STATE);
+    for byte in client.drain() {
+        assert_eq!(server.feed(&[byte]), OK);
+    }
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(server.feed(&client.drain()), OK);
+    for (path, status) in [(OTLP_LOGS_PATH, OK), (OTLP_TRACES_PATH, UNAVAILABLE)] {
+        assert_eq!(client.start(HOST.as_bytes(), path.as_bytes()), OK);
+        assert_eq!(client.send(b"request", true), OK);
+        for byte in client.drain() {
+            assert_eq!(server.feed(&[byte]), OK);
+        }
+        assert_eq!(server.as_ref().route().as_slice(), path.as_bytes());
+        assert!(server.next());
+        assert_eq!(server.as_ref().message().as_slice(), b"request");
+        assert_eq!(server.reply(), OK);
+        assert_eq!(server.reply(), BAD_STATE);
+        let payload = vec![0x5a; MESSAGE_BYTES];
+        assert_eq!(server.send(&payload, false), OK);
+        assert_eq!(server.finish(status), WAIT_CREDIT);
+        loop {
+            let wire = server.drain();
+            assert!(!wire.is_empty());
+            for part in wire.chunks(FRAGMENT) {
+                assert_eq!(client.feed(part), OK);
+            }
+            assert_eq!(server.feed(&client.drain()), OK);
+            if client.next() {
+                break;
+            }
+        }
+        assert_eq!(client.as_ref().message().as_slice(), payload);
+        assert_eq!(server.finish(status), OK);
+        assert_eq!(client.feed(&server.drain()), OK);
+        assert_eq!(client.as_ref().status(), status);
+        assert_eq!(client.reopen(), OK);
+        assert_eq!(server.reopen(), OK);
+        assert!(server.as_ref().route().as_slice().is_empty());
+    }
+}
+
+#[test]
+fn otap_batch_header_table_matches_the_stream_decoder() {
+    use beacon_grpc::BatchHeaders;
+    use vesper_beacon_arrow::otap::{DEFAULT_HPACK_TABLE_BYTES, DecodeError, HeaderDecoder};
+    const MAX_BYTES: usize = 4096;
+    const OVER_LIMIT: u64 = 6;
+    const INDEX: u8 = 0xbe;
+    const INSERT: &[u8] = b"\x40\x05x-bin\x03\x00\xffa";
+    const REPLACE: &[u8] = b"\x7e\x01b";
+    let compare = |capacity: usize, blocks: &[&[u8]]| {
+        let mut native = BatchHeaders::new(capacity as u64, MAX_BYTES as u64);
+        let mut oracle = HeaderDecoder::new(capacity, MAX_BYTES);
+        for bytes in blocks {
+            let status = native.decode(bytes);
+            let data = native.as_ref().bytes().as_slice();
+            let ends = native.as_ref().ends().to_vec();
+            match oracle.decode(bytes) {
+                Ok(fields) => {
+                    assert_eq!(status, OK, "{bytes:?}");
+                    let mut expected = Vec::new();
+                    let mut offsets = Vec::new();
+                    for (name, value) in fields {
+                        expected.extend_from_slice(name.as_bytes());
+                        offsets.push(expected.len() as u64);
+                        expected.extend_from_slice(&value);
+                        offsets.push(expected.len() as u64);
+                    }
+                    assert_eq!(data, expected);
+                    assert_eq!(ends, offsets);
+                }
+                Err(err) => {
+                    let code = if matches!(err, DecodeError::HeadersTooLarge) {
+                        OVER_LIMIT
+                    } else {
+                        BAD_HEADERS
+                    };
+                    assert_eq!(status, code, "{bytes:?}");
+                    assert!(data.is_empty() && ends.is_empty());
+                }
+            }
+        }
+    };
+    for capacity in [0, 39, 40, 78, DEFAULT_HPACK_TABLE_BYTES] {
+        compare(capacity, &[INSERT, &[INDEX]]);
+    }
+    compare(
+        DEFAULT_HPACK_TABLE_BYTES,
+        &[INSERT, REPLACE, &[INDEX, INDEX + 1]],
+    );
+    compare(DEFAULT_HPACK_TABLE_BYTES, &[INSERT, &[INDEX; 103]]);
+    compare(DEFAULT_HPACK_TABLE_BYTES, &[INSERT, b"\x40\x01\xff\x00"]);
+    compare(DEFAULT_HPACK_TABLE_BYTES, &[&[INDEX]]);
+    compare(100, &[&[0x3f, 0xe1, 0x1f]]);
+    compare(DEFAULT_HPACK_TABLE_BYTES, &[&[0x20]]);
+    for end in 0..INSERT.len() {
+        compare(DEFAULT_HPACK_TABLE_BYTES, &[&INSERT[..end]]);
+    }
+}
+
+#[test]
+fn server_accepts_skipped_odd_stream_ids_only() {
+    const STREAM_ID: std::ops::Range<usize> = 5..9;
+    for (id, expected) in [
+        (0u32, BAD_FRAME),
+        (2, BAD_FRAME),
+        (5, OK),
+        (0x7fff_ffff, OK),
+    ] {
+        let mut server = Call::listen(MAX_MESSAGE);
+        let mut client = Call::new(MAX_MESSAGE);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(client.feed(&server.drain()), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+        let mut wire = client.drain();
+        wire[STREAM_ID].copy_from_slice(&id.to_be_bytes());
+        assert_eq!(server.feed(&wire), expected, "stream {id}");
+        if expected == OK {
+            assert_eq!(server.reply(), OK);
+            assert_eq!(server.finish(OK), OK);
+            assert_eq!(&server.drain()[STREAM_ID], &id.to_be_bytes());
+        }
+    }
+}
+
+#[test]
+fn dynamic_encoder_reuses_and_resizes_at_block_boundaries() {
+    const RESTORE_TABLE: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 60];
+    const HEADER: usize = 9;
+    const CAPACITY: &[u8] = &[0x3f, 0x1d];
+    const RESET_AND_RESTORE: &[u8] = &[0x20, 0x3f, 0x1d];
+    const INDEXED: u8 = 0xbe;
+    let mut client = Call::dynamic(MAX_MESSAGE, false);
+    let mut server = Call::dynamic(MAX_MESSAGE, true);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(server.feed(&client.drain()), OK);
+    for prefix in [CAPACITY, &[][..], RESET_AND_RESTORE] {
+        if prefix == RESET_AND_RESTORE {
+            for settings in [DISABLE_TABLE, RESTORE_TABLE] {
+                assert_eq!(client.feed(settings), OK);
+                assert_eq!(client.drain(), SETTINGS_ACK);
+            }
+        }
+        assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+        let request = client.drain();
+        assert!(request[HEADER..].starts_with(prefix));
+        assert_eq!(request[HEADER..].contains(&INDEXED), prefix.is_empty());
+        assert_eq!(server.feed(&request), OK);
+        assert_eq!(client.half_close(), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(server.reply(), OK);
+        let reply = server.drain();
+        assert_eq!(reply[HEADER..].contains(&INDEXED), prefix.is_empty());
+        assert_eq!(client.feed(&reply), OK);
+        if prefix.is_empty() {
+            assert_eq!(server.feed(DISABLE_TABLE), OK);
+            assert_eq!(server.drain(), SETTINGS_ACK);
+        }
+        assert_eq!(server.finish(OK), OK);
+        let trailers = server.drain();
+        assert_eq!(trailers[HEADER] == 0x20, prefix.is_empty());
+        assert_eq!(client.feed(&trailers), OK);
+        assert_eq!(client.reopen(), OK);
+        assert_eq!(server.reopen(), OK);
+    }
+}
+
+const DISABLE_TABLE: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+
+#[test]
+fn dynamic_tables_survive_reopen_in_both_directions() {
+    const INSERT: &[u8] = b"\x40\x03x-a\x01v";
+    const REUSE: &[u8] = b"\xbe";
+    const EVICT: &[u8] = b"\x20";
+    const ZERO_UPDATE: u8 = 0x20;
+    const HEADER: usize = 9;
+    const LENGTH: usize = 3;
+    fn indexed(mut wire: Vec<u8>, extra: &[u8], evict: bool) -> Vec<u8> {
+        assert_eq!(wire.remove(HEADER), ZERO_UPDATE);
+        if evict {
+            wire.insert(HEADER, EVICT[0]);
+        }
+        wire.extend_from_slice(extra);
+        let length = u32::try_from(wire.len() - HEADER).unwrap().to_be_bytes();
+        wire[..LENGTH].copy_from_slice(&length[1..]);
+        wire
+    }
+    let mut client = Call::dynamic(MAX_MESSAGE, false);
+    let mut server = Call::dynamic(MAX_MESSAGE, true);
+    let preface = client.drain();
+    assert!(preface.ends_with(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0]));
+    assert_eq!(server.feed(&preface), OK);
+    let settings = server.drain();
+    assert!(settings.starts_with(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1]));
+    assert_eq!(client.feed(&settings), OK);
+    assert_eq!(server.feed(&client.drain()), OK);
+    // Keep the senders literal so we can inject independent HPACK entries.
+    for peer in [&mut client, &mut server] {
+        assert_eq!(peer.feed(DISABLE_TABLE), OK);
+        assert_eq!(peer.drain(), SETTINGS_ACK);
+    }
+    for extra in [INSERT, REUSE] {
+        assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+        assert_eq!(server.feed(&indexed(client.drain(), extra, false)), OK);
+        assert_eq!(client.half_close(), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(server.reply(), OK);
+        assert_eq!(client.feed(&indexed(server.drain(), extra, false)), OK);
+        assert_eq!(server.finish(OK), OK);
+        assert_eq!(client.feed(&server.drain()), OK);
+        assert_eq!(client.reopen(), OK);
+        assert_eq!(server.reopen(), OK);
+    }
+    assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+    assert_eq!(
+        server.feed(&indexed(client.drain(), REUSE, true)),
+        BAD_HEADERS
+    );
+}
+
+#[test]
+fn opening_dynamic_entries_before_settings_ack() {
+    const FRAME_HEADER: usize = 9;
+    const LENGTH_BYTES: usize = 3;
+    const ZERO_UPDATE: u8 = 0x20;
+    const NEWEST: u8 = 0xbe;
+    const MISSING: u8 = 0xbf;
+    for (index, expected) in [(NEWEST, OK), (MISSING, BAD_HEADERS)] {
+        let mut server = Call::listen(MAX_MESSAGE);
+        let mut client = Call::new(MAX_MESSAGE);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(client.feed(&server.drain()), OK);
+        let ack = client.drain();
+        assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+        let mut wire = client.drain();
+        // Simulate a request in flight before the client saw SETTINGS.
+        assert_eq!(wire.remove(FRAME_HEADER), ZERO_UPDATE);
+        wire.extend_from_slice(b"\x40\x03x-a\x01v");
+        wire.push(index);
+        let length = u32::try_from(wire.len() - FRAME_HEADER)
+            .unwrap()
+            .to_be_bytes();
+        wire[..LENGTH_BYTES].copy_from_slice(&length[1..]);
+        assert_eq!(server.feed(&wire), expected);
+        if expected == OK {
+            assert_eq!(
+                server.as_ref().route().as_slice(),
+                OTLP_LOGS_PATH.as_bytes()
+            );
+            assert_eq!(server.feed(&ack), OK);
+        }
+    }
+}
+
+#[test]
+fn server_rejects_bad_preface_and_invalid_request_method() {
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.feed(b"PRX"), BAD_FRAME);
+    let mut server = Call::listen(MAX_MESSAGE);
+    let mut client = Call::new(MAX_MESSAGE);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+    let mut wire = client.drain();
+    const METHOD_INDEX: usize = 10;
+    const GET: u8 = 0x82;
+    wire[METHOD_INDEX] = GET;
+    assert_eq!(server.feed(&wire), BAD_HEADERS);
+    assert!(server.as_ref().route().as_slice().is_empty());
+}
+
 #[test]
 fn stream_window_splits_prefix_and_reopens_without_replaying_it() {
     let mut call = open_call(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 2]);
@@ -72,6 +783,169 @@ fn stream_window_splits_prefix_and_reopens_without_replaying_it() {
 }
 
 #[test]
+fn goaway_drains_covered_stream_and_excludes_new_calls() {
+    const LAST_ONE: &[u8] = &[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    const LAST_NONE: &[u8] = &[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut call = open_call(EMPTY_SETTINGS);
+    assert_eq!(call.send(b"", true), OK);
+    assert!(!call.drain().is_empty());
+    for byte in LAST_ONE {
+        assert_eq!(call.feed(std::slice::from_ref(byte)), OK);
+    }
+    assert_eq!(
+        call.feed(b"\x00\x00\x15\x01\x04\x00\x00\x00\x01\x20\x88\x0f\x10\x10application/grpc"),
+        OK
+    );
+    assert_eq!(
+        call.feed(b"\x00\x00\x0f\x01\x05\x00\x00\x00\x01\x00\x0bgrpc-status\x010"),
+        OK
+    );
+    assert_eq!(call.as_ref().status(), OK);
+    assert_eq!(call.reopen(), RECONNECT);
+    assert_eq!(call.feed(LAST_NONE), BAD_FRAME);
+    let mut refused = open_call(EMPTY_SETTINGS);
+    assert_eq!(refused.feed(LAST_ONE), OK);
+    assert_eq!(refused.feed(LAST_NONE), RECONNECT);
+    assert_eq!(refused.feed(EMPTY_SETTINGS), RECONNECT);
+    let mut idle = Call::new(MAX_MESSAGE);
+    assert_eq!(idle.feed(EMPTY_SETTINGS), OK);
+    assert_eq!(idle.feed(LAST_NONE), OK);
+    assert_eq!(
+        idle.start(HOST.as_bytes(), ARROW_LOGS_PATH.as_bytes()),
+        RECONNECT
+    );
+    assert_eq!(idle.feed(LAST_ONE), BAD_FRAME);
+}
+
+#[test]
+fn reject_malformed_shutdown_and_idle_stream_resets() {
+    for frame in [
+        &[0, 0, 4, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0][..],
+        &[0, 0, 8, 7, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+        &[0, 0, 0, 3, 0, 0, 0, 0, 1],
+        &[0, 0, 4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        &[0, 0, 4, 3, 0, 0, 0, 0, 3, 0, 0, 0, 0],
+    ] {
+        assert_eq!(open_call(EMPTY_SETTINGS).feed(frame), BAD_FRAME);
+    }
+    assert_eq!(
+        open_call(EMPTY_SETTINGS).feed(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 8]),
+        PEER_RESET
+    );
+}
+
+fn status_pair() -> (Call, Call) {
+    let mut client = Call::new(MAX_MESSAGE);
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+    assert_eq!(client.half_close(), OK);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(server.reply(), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    (client, server)
+}
+
+#[test]
+fn status_reason_is_bounded_fragmented_and_reset_on_reopen() {
+    const OVER_LIMIT: u64 = 6;
+    const UNAVAILABLE: u64 = 14;
+    const FRAME: usize = 16384;
+    const HEADER: usize = 9;
+    const MAX_LIST: usize = 65536;
+    const ENTRY_OVERHEAD: usize = 32;
+    const CAPACITY: usize = MAX_LIST - ENTRY_OVERHEAD * 2 - b"grpc-status14grpc-message".len();
+    let (mut client, mut server) = status_pair();
+    assert_eq!(server.finish_reason(UNAVAILABLE, b"\xff"), BAD_MESSAGE);
+    assert_eq!(
+        server.finish_reason(UNAVAILABLE, &vec![b' '; CAPACITY]),
+        OVER_LIMIT
+    );
+    assert_eq!(
+        server.finish_reason(UNAVAILABLE, &vec![b'x'; CAPACITY + 1]),
+        OVER_LIMIT
+    );
+    assert!(server.drain().is_empty());
+    let mut message = "🌍 %?#+{}\n".as_bytes().to_vec();
+    let encoded = b"%F0%9F%8C%8D%20%25%3F%23+%7B%7D%0A";
+    message.resize(message.len() + CAPACITY - encoded.len(), b'a');
+    assert_eq!(server.finish_reason(UNAVAILABLE, &message), OK);
+    let wire = server.drain();
+    assert!(wire.windows(encoded.len()).any(|w| w == encoded));
+    assert_eq!(wire[3..5], [1, 1]);
+    assert_eq!(wire[HEADER + FRAME + 3..HEADER + FRAME + 5], [9, 0]);
+    for part in wire.chunks(97) {
+        assert_eq!(client.feed(part), OK);
+    }
+    assert_eq!(client.as_ref().status(), UNAVAILABLE);
+    assert_eq!(client.as_ref().reason().as_slice(), message);
+    assert_eq!(client.reopen(), OK);
+    assert!(client.as_ref().reason().as_slice().is_empty());
+}
+
+#[test]
+fn status_reason_preserves_bad_escapes_and_reports_utf8_offsets() {
+    const UNKNOWN: u64 = 2;
+    const UNAVAILABLE: u64 = 14;
+    for (encoded, decoded) in [
+        ("%ZZ+%a%", b"%ZZ+%a%".as_slice()),
+        ("%41%e2%82%AC", "A€".as_bytes()),
+        ("ab%ff", b"ab\xff"),
+        ("a%e2%82", b"a\xe2\x82"),
+        ("a%E2%82x", b"a\xe2\x82x"),
+        ("%F0%90%80z", b"\xf0\x90\x80z"),
+        ("x%E0%80", b"x\xe0\x80"),
+    ] {
+        let (mut client, mut server) = status_pair();
+        let placeholder = vec![b'x'; encoded.len()];
+        assert_eq!(server.finish_reason(UNAVAILABLE, &placeholder), OK);
+        let mut wire = server.drain();
+        assert!(wire.ends_with(&placeholder));
+        let start = wire.len() - encoded.len();
+        wire[start..].copy_from_slice(encoded.as_bytes());
+        assert_eq!(client.feed(&wire), OK);
+        let (code, message) = match std::str::from_utf8(decoded) {
+            Ok(text) => (UNAVAILABLE, text.to_owned()),
+            Err(e) => (
+                UNKNOWN,
+                format!("Error deserializing status message header: {e}"),
+            ),
+        };
+        assert_eq!(client.as_ref().status(), code);
+        assert_eq!(client.as_ref().reason().as_slice(), message.as_bytes());
+    }
+}
+
+#[test]
+fn reopen_preserves_connection_credit_and_requires_consumed_trailers() {
+    const BAD_STATE: u64 = 1;
+    const EMPTY_ENVELOPE: u64 = 5;
+    let mut call = open_call(EMPTY_SETTINGS);
+    let window = call.as_ref().connection();
+    assert_eq!(call.reopen(), BAD_STATE);
+    assert_eq!(call.send(b"", true), OK);
+    assert!(!call.drain().is_empty());
+    assert_eq!(call.reopen(), BAD_STATE);
+    let headers = b"\x00\x00\x15\x01\x04\x00\x00\x00\x01\x20\x88\x0f\x10\x10application/grpc";
+    assert_eq!(call.feed(headers), OK);
+    assert_eq!(call.feed(&[0, 0, 5, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]), OK);
+    let trailers = b"\x00\x00\x0f\x01\x05\x00\x00\x00\x01\x00\x0bgrpc-status\x010";
+    assert_eq!(call.feed(trailers), OK);
+    assert_eq!(call.reopen(), BAD_STATE);
+    assert!(call.next());
+    assert_eq!(call.reopen(), OK);
+    assert_eq!(call.drain(), &[0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5]);
+    assert_eq!(call.as_ref().connection(), window - EMPTY_ENVELOPE);
+    assert_eq!(call.start(HOST.as_bytes(), ARROW_LOGS_PATH.as_bytes()), OK);
+    assert_eq!(&call.drain()[5..9], &[0, 0, 0, 3]);
+    assert_eq!(call.feed(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 0]), OK);
+    let credit = call.as_ref().credit();
+    assert_eq!(call.feed(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 5]), OK);
+    assert_eq!(call.as_ref().credit(), credit);
+}
+
+#[test]
 fn reject_interleaved_continuation_and_truncated_envelope() {
     let mut call = open_call(EMPTY_SETTINGS);
     // Zero table update, :status 200, literal content-type.
@@ -87,50 +961,316 @@ fn reject_interleaved_continuation_and_truncated_envelope() {
     assert!(!call.next());
 }
 
-fn exercise(peer: SocketAddr, der: &[u8], public: &[u8], request: &[u8]) {
+fn exercise(peer: SocketAddr, der: &[u8], public: &[u8], path: &str, request: &[u8]) {
+    exercise_streams(peer, der, public, &[(path, request.to_vec())], false, None);
+}
+
+fn exercise_streams(
+    peer: SocketAddr,
+    der: &[u8],
+    public: &[u8],
+    streams: &[(&str, Vec<u8>)],
+    dynamic: bool,
+    expected_error: Option<(u64, &[u8])>,
+) {
     let mut tls = tls::tls_client(HOST.as_bytes(), ALPN, der, public).unwrap();
     let tcp = TcpStream::connect_timeout(&peer, IO_TIMEOUT).unwrap();
     let mut socket =
         pulse::socket_attach(tcp.as_raw_fd(), IO_TIMEOUT.as_millis().try_into().unwrap()).unwrap();
-    let mut call = Call::new(MAX_MESSAGE);
-    let mut replies = 0;
-    loop {
-        if call.as_ref().ready() && !call.as_ref().started() {
-            assert_eq!(call.start(HOST.as_bytes(), ARROW_LOGS_PATH.as_bytes()), OK);
-            assert_eq!(call.send(request, true), OK);
+    let mut call = if dynamic {
+        Call::dynamic(MAX_MESSAGE, false)
+    } else {
+        Call::new(MAX_MESSAGE)
+    };
+    for (index, &(path, ref request)) in streams.iter().enumerate() {
+        if index != 0 {
+            assert_eq!(call.reopen(), OK);
+            assert!(!call.next());
         }
-        while tls::tls_connected(&tls) {
-            let frames = call.drain();
-            if frames.is_empty() {
+        let mut replies = 0;
+        loop {
+            if call.as_ref().ready() && !call.as_ref().started() {
+                let coding = match path {
+                    OTLP_TRACES_PATH => "gzip",
+                    OTLP_METRICS_PATH => "zstd",
+                    _ => "identity",
+                };
+                assert_eq!(call.compression(coding.as_bytes()), OK);
+                assert_eq!(call.start(HOST.as_bytes(), path.as_bytes()), OK);
+                if path == ARROW_LOGS_PATH {
+                    assert_eq!(call.batch(request, 1), OK);
+                    assert_eq!(call.half_close(), OK);
+                } else {
+                    assert_eq!(call.send(request, true), OK);
+                }
+            }
+            while tls::tls_connected(&tls) {
+                let frames = call.drain();
+                if frames.is_empty() {
+                    break;
+                }
+                tls::tls_send(&mut tls, &frames).unwrap();
+            }
+            pulse::socket_write(&mut socket, &tls::tls_drain(&mut tls)).unwrap();
+            let buf = pulse::socket_read(&mut socket, READ_FRAGMENT).unwrap();
+            let plaintext = tls::tls_feed(&mut tls, &buf).unwrap();
+            assert!(!tls::tls_closed(&tls));
+            if plaintext.is_empty() {
+                continue;
+            }
+            assert_eq!(call.feed(&plaintext), OK);
+            while call.as_ref().started() {
+                if path == ARROW_LOGS_PATH {
+                    let (mut id, mut code) = (0, 0);
+                    match call.ack(&mut id, &mut code) {
+                        WAIT_STATUS | STREAM_CLOSED => break,
+                        OK => {
+                            assert_eq!(id, BATCH_ID as u64);
+                            assert_eq!(code, OK);
+                            assert!(call.as_ref().pending().to_vec().is_empty());
+                        }
+                        error => panic!("OTAP status error {error}"),
+                    }
+                } else if !call.next() {
+                    break;
+                }
+                if path != ARROW_LOGS_PATH {
+                    let response = Otlp::read(
+                        Signal::Response,
+                        call.as_ref().message().as_slice(),
+                        MAX_MESSAGE,
+                        FIELD_LIMIT,
+                    )
+                    .unwrap();
+                    // Any nonzero numeric value is a rejected item count.
+                    assert!(
+                        response
+                            .as_ref()
+                            .nodes()
+                            .to_vec()
+                            .iter()
+                            .all(|n| n.value == 0)
+                    );
+                    replies += 1;
+                    continue;
+                }
+                let expected = BatchStatus::ok(BATCH_ID);
+                assert_eq!(call.as_ref().message().as_slice(), expected.encode_to_vec());
+                let mut id = 0;
+                let mut code = 0;
+                assert!(call.status(&mut id, &mut code));
+                assert_eq!(id, BATCH_ID as u64);
+                assert_eq!(code, OK);
+                replies += 1;
+            }
+            if call.as_ref().status() != u64::MAX {
+                if let Some((code, reason)) = expected_error {
+                    assert_eq!(call.as_ref().status(), code);
+                    assert_eq!(call.as_ref().reason().as_slice(), reason);
+                } else {
+                    assert_eq!(call.as_ref().status(), OK);
+                }
                 break;
             }
-            tls::tls_send(&mut tls, &frames).unwrap();
         }
-        pulse::socket_write(&mut socket, &tls::tls_drain(&mut tls)).unwrap();
-        let buf = pulse::socket_read(&mut socket, READ_FRAGMENT).unwrap();
-        let plaintext = tls::tls_feed(&mut tls, &buf).unwrap();
-        assert!(!tls::tls_closed(&tls));
-        if plaintext.is_empty() {
-            continue;
-        }
-        assert_eq!(call.feed(&plaintext), OK);
-        while call.next() {
-            let expected = BatchStatus::ok(BATCH_ID);
-            assert_eq!(call.as_ref().message().as_slice(), expected.encode_to_vec());
-            let mut id = 0;
-            let mut code = 0;
-            assert!(call.status(&mut id, &mut code));
-            assert_eq!(id, BATCH_ID as u64);
-            assert_eq!(code, OK);
-            replies += 1;
-        }
-        if call.as_ref().status() != u64::MAX {
-            assert_eq!(call.as_ref().status(), OK);
-            break;
-        }
+        assert_eq!(replies, usize::from(expected_error.is_none()));
     }
     pulse::socket_close(&mut socket);
-    assert_eq!(replies, 1);
+}
+
+#[tokio::test]
+async fn tonic_exports_to_vesper_server_over_tls() {
+    use vesper_beacon_arrow::grpc::GrpcCompression;
+    for (encoding, name) in [
+        (GrpcCompression::None, "identity"),
+        (GrpcCompression::Gzip, "gzip"),
+        (GrpcCompression::Zstd, "zstd"),
+    ] {
+        for dynamic in [false, true] {
+            receive_exports(encoding, name, dynamic).await;
+        }
+    }
+}
+
+async fn receive_exports(
+    encoding: vesper_beacon_arrow::grpc::GrpcCompression,
+    name: &'static str,
+    dynamic: bool,
+) {
+    use std::io::{Read, Write};
+    use vesper_beacon_arrow::grpc::{ClientTls, ConnectOptions, OtlpClient};
+    use vesper_beacon_arrow::otlp::proto::{ExportLogsServiceRequest, ResourceLogs};
+    const SCHEMA_URL: &str = "https://example.test/otel/v1";
+    let cert = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
+    let ca_pem = cert.cert.pem().into_bytes();
+    let mut config = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+    )
+    .unwrap();
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    let listener = StdListener::bind(("127.0.0.1", 0)).unwrap();
+    let peer = listener.local_addr().unwrap();
+    let server = tokio::task::spawn_blocking(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        socket.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+        let mut tls = rustls::StreamOwned::new(
+            rustls::ServerConnection::new(config.into()).unwrap(),
+            socket,
+        );
+        let mut call = if dynamic {
+            Call::dynamic(MAX_MESSAGE, true)
+        } else {
+            Call::listen(MAX_MESSAGE)
+        };
+        tls.write_all(&call.drain()).unwrap();
+        let mut buf = [0u8; READ_FRAGMENT as usize];
+        for (index, queue) in [RESERVED, RESERVED, FULL, CLOSED].into_iter().enumerate() {
+            let nonempty = index == 1;
+            if index != 0 {
+                assert_eq!(call.reopen(), OK);
+            }
+            while !call.as_ref().reader().ended() {
+                let n = tls.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                assert_eq!(call.feed(&buf[..n]), OK);
+                tls.write_all(&call.drain()).unwrap();
+            }
+            assert_eq!(tls.conn.alpn_protocol(), Some(ALPN));
+            assert_eq!(call.as_ref().route().as_slice(), OTLP_LOGS_PATH.as_bytes());
+            assert!(call.next());
+            let mut expected = Otlp::new(Signal::Logs, MAX_MESSAGE, FIELD_LIMIT);
+            if nonempty {
+                const RESOURCE_GROUP: u64 = 1;
+                const SCHEMA: u64 = 3;
+                let resource = expected.child(0, RESOURCE_GROUP).unwrap();
+                expected
+                    .bytes(resource, SCHEMA, SCHEMA_URL.as_bytes())
+                    .unwrap();
+            }
+            let message = call.as_ref().message();
+            assert_eq!(message.as_slice(), expected.write().unwrap());
+            let parsed =
+                Otlp::read(Signal::Logs, message.as_slice(), MAX_MESSAGE, FIELD_LIMIT).unwrap();
+            assert_eq!(parsed.write().unwrap(), message.as_slice());
+            assert!(!call.next());
+            assert_eq!(call.compression(name.as_bytes()), OK);
+            assert_eq!(call.service(), beacon_grpc::Service::ExportLogs);
+            if queue == FULL {
+                assert_eq!(
+                    call.unary(queue, TIMEOUT_NS - 1, TIMEOUT_NS),
+                    WAIT_ADMISSION
+                );
+                assert!(call.drain().is_empty());
+            }
+            assert_eq!(call.unary(queue, TIMEOUT_NS, TIMEOUT_NS), OK);
+            tls.write_all(&call.drain()).unwrap();
+            if queue == RESERVED {
+                assert_eq!(call.finish(OK), OK);
+                tls.write_all(&call.drain()).unwrap();
+            }
+        }
+        tls.conn.send_close_notify();
+        tls.flush().unwrap();
+    });
+    let options = ConnectOptions {
+        tls: Some(ClientTls {
+            ca_pem,
+            domain: Some(HOST.into()),
+            identity: None,
+        }),
+        ..Default::default()
+    };
+    let mut client = OtlpClient::connect_with(&format!("https://{peer}"), &options, encoding)
+        .await
+        .unwrap();
+    for request in [
+        ExportLogsServiceRequest::default(),
+        ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                schema_url: SCHEMA_URL.into(),
+                ..Default::default()
+            }],
+        },
+    ] {
+        tokio::time::timeout(IO_TIMEOUT, client.export_logs(request))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    for (code, reason) in [(8, "receiver queue full"), (14, "receiver closed")] {
+        let error = tokio::time::timeout(
+            IO_TIMEOUT,
+            client.export_logs(ExportLogsServiceRequest::default()),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        let vesper_beacon_arrow::grpc::GrpcError::Status(status) = error else {
+            panic!("unexpected queue error {error:?}");
+        };
+        assert_eq!(status.code() as i32, code);
+        assert_eq!(status.message(), reason);
+    }
+    server.await.unwrap();
+}
+
+fn recover_exchange(peer: SocketAddr, der: &[u8], public: &[u8], request: &[u8]) {
+    use beacon_grpc::{Exchange, Service};
+    const INVALID_ARGUMENT: u64 = 3;
+    const BAD_HPACK_INDEX: u8 = 0x80;
+    let timeout = IO_TIMEOUT.as_nanos().try_into().unwrap();
+    let mut exchange = Exchange::new(Service::ArrowLogs, MAX_MESSAGE, timeout);
+    assert_eq!(exchange.configure(HOST.as_bytes(), b"zstd"), OK);
+    let mut malformed = BatchArrowRecords::decode(request).unwrap();
+    malformed.headers.push(BAD_HPACK_INDEX);
+    let rejected = malformed.encode_to_vec();
+    for (batch, expected) in [(rejected.as_slice(), INVALID_ARGUMENT), (request, OK)] {
+        let tcp = TcpStream::connect_timeout(&peer, IO_TIMEOUT).unwrap();
+        let mut transport = channel::stream_attach(
+            tcp.as_raw_fd(),
+            IO_TIMEOUT.as_millis().try_into().unwrap(),
+            HOST.as_bytes(),
+            ALPN,
+            der,
+            public,
+        )
+        .unwrap();
+        if expected == OK {
+            assert_eq!(exchange.reconnect(), OK);
+        }
+        let start = Instant::now();
+        let mut plaintext = Vec::new();
+        loop {
+            let elapsed = start.elapsed().as_nanos().try_into().unwrap();
+            match exchange.step(batch, &plaintext, elapsed) {
+                WAIT_CREDIT | WAIT_STATUS => (),
+                OK => break,
+                error => panic!("exchange failed: {error}"),
+            }
+            let outbound = exchange.flush(channel::stream_connected(&transport));
+            plaintext = channel::stream_step(&mut transport, &outbound).unwrap();
+        }
+        assert_eq!(exchange.as_ref().batch_id(), BATCH_ID as u64);
+        assert_eq!(exchange.as_ref().status_code(), expected);
+        assert_eq!(
+            exchange.as_ref().status_message().as_slice().is_empty(),
+            expected == OK
+        );
+        assert!(!exchange.retryable());
+        assert_eq!(exchange.as_ref().retired(), expected != OK);
+        channel::channel_close(&mut transport);
+    }
+    assert_eq!(exchange.as_ref().streams_opened(), 2);
+    exchange.disconnect();
+    assert_eq!(exchange.submit(request), RECONNECT);
 }
 
 #[tokio::test]
@@ -155,21 +1295,152 @@ async fn logs_over_tls_to_tonic() {
         .unwrap();
     });
     let request = log_request();
-    tokio::task::spawn_blocking(move || exercise(peer, &der, &public, &request))
+    tokio::task::spawn_blocking(move || {
+        exercise(peer, &der, &public, ARROW_LOGS_PATH, &request);
+        recover_exchange(peer, &der, &public, &request);
+    })
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let got = tokio::time::timeout(IO_TIMEOUT, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.batch.logs[0].body, Some(DecodedValue::Str(BODY.into())));
+    }
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+fn otlp_exports(peer: SocketAddr, der: &[u8], public: &[u8], dynamic: bool) {
+    const RESOURCE_GROUP: u64 = 1;
+    const SCOPE_GROUP: u64 = 2;
+    const RECORD: u64 = 2;
+    const TRACE_ID: u64 = 1;
+    const SPAN_ID: u64 = 2;
+    const SPAN_NAME: u64 = 5;
+    const SPAN_START: u64 = 7;
+    const SPAN_END: u64 = 8;
+    const LOG_BODY: u64 = 5;
+    const STRING: u64 = 1;
+    const METRIC_NAME: u64 = 1;
+    const GAUGE: u64 = 5;
+    const POINT: u64 = 1;
+    const INT_VALUE: u64 = 6;
+    let mut streams = Vec::new();
+    for (signal, path) in [
+        (Signal::Traces, OTLP_TRACES_PATH),
+        (Signal::Metrics, OTLP_METRICS_PATH),
+        (Signal::Logs, OTLP_LOGS_PATH),
+    ] {
+        let mut m = Otlp::new(signal, MAX_MESSAGE, FIELD_LIMIT);
+        let resource = m.child(0, RESOURCE_GROUP).unwrap();
+        let scope = m.child(resource, SCOPE_GROUP).unwrap();
+        let item = m.child(scope, RECORD).unwrap();
+        match signal {
+            Signal::Traces => {
+                m.bytes(item, TRACE_ID, &[1; 16]).unwrap();
+                m.bytes(item, SPAN_ID, &[2; 8]).unwrap();
+                m.bytes(item, SPAN_NAME, OTLP_SPAN.as_bytes()).unwrap();
+                m.number(item, SPAN_START, 10).unwrap();
+                m.number(item, SPAN_END, 20).unwrap();
+            }
+            Signal::Metrics => {
+                m.bytes(item, METRIC_NAME, OTLP_GAUGE.as_bytes()).unwrap();
+                let gauge = m.child(item, GAUGE).unwrap();
+                let point = m.child(gauge, POINT).unwrap();
+                m.number(point, INT_VALUE, 42).unwrap();
+            }
+            Signal::Logs => {
+                let body = m.child(item, LOG_BODY).unwrap();
+                m.bytes(body, STRING, OTLP_BODY.as_bytes()).unwrap();
+            }
+            Signal::Response => unreachable!(),
+        }
+        streams.push((path, m.write().unwrap()));
+    }
+    exercise_streams(peer, der, public, &streams, dynamic, None);
+}
+
+#[tokio::test]
+async fn otlp_all_signals_over_tls_to_tonic() {
+    for dynamic in [false, true] {
+        export_signals(dynamic).await;
+    }
+}
+
+async fn export_signals(dynamic: bool) {
+    let cert = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
+    let der = cert.cert.der().to_vec();
+    let public = cert.signing_key.public_key_raw().to_vec();
+    let tls = ServerTls {
+        cert_pem: cert.cert.pem().into_bytes(),
+        key_pem: cert.signing_key.serialize_pem().into_bytes(),
+        client_ca_pem: None,
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let peer = listener.local_addr().unwrap();
+    let (service, mut rx) = OtlpService::new(ServerConfig::default());
+    let (stop, shutdown) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        serve_otlp_tls(listener, service, Some(&tls), async {
+            let _ = shutdown.await;
+        })
         .await
         .unwrap();
-    let got = tokio::time::timeout(IO_TIMEOUT, rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(got.batch.logs[0].body, Some(DecodedValue::Str(BODY.into())));
+    });
+    let (der, public) = tokio::task::spawn_blocking(move || {
+        otlp_exports(peer, &der, &public, dynamic);
+        (der, public)
+    })
+    .await
+    .unwrap();
+    let OtlpReceived::Traces(traces) = rx.recv().await.unwrap() else {
+        panic!("missing spans")
+    };
+    assert_eq!(
+        traces.resource_spans[0].scope_spans[0].spans[0].name,
+        OTLP_SPAN
+    );
+    let OtlpReceived::Metrics(metrics) = rx.recv().await.unwrap() else {
+        panic!("missing metrics")
+    };
+    assert_eq!(
+        metrics.resource_metrics[0].scope_metrics[0].metrics[0].name,
+        OTLP_GAUGE
+    );
+    let OtlpReceived::Logs(logs) = rx.recv().await.unwrap() else {
+        panic!("missing logs")
+    };
+    assert_eq!(
+        logs.resource_logs[0].scope_logs[0].log_records[0]
+            .body
+            .as_ref()
+            .unwrap()
+            .value,
+        Some(vesper_beacon_arrow::otlp::proto::any_value::Value::StringValue(OTLP_BODY.into()))
+    );
+    drop(rx);
+    tokio::task::spawn_blocking(move || {
+        const UNAVAILABLE: u64 = 14;
+        exercise_streams(
+            peer,
+            &der,
+            &public,
+            &[(OTLP_LOGS_PATH, Vec::new())],
+            dynamic,
+            Some((UNAVAILABLE, b"receiver closed")),
+        );
+    })
+    .await
+    .unwrap();
     stop.send(()).unwrap();
     server.await.unwrap();
 }
 
 fn log_request() -> Vec<u8> {
     let mut record = LogRecord {
-        time_unix_ns: Some(5),
+        time_unix_ns: Some(LOG_TIMESTAMP),
         severity: Severity::INFO,
         ..LogRecord::default()
     };
@@ -183,37 +1454,47 @@ fn log_request() -> Vec<u8> {
         .unwrap();
     batch.batch_id = BATCH_ID;
     let expected = batch.encode_to_vec();
-    for payload in &mut batch.arrow_payloads {
-        // The first fragment includes a schema followed by dictionaries
-        // and a record batch. Give the writer only the normalized columns.
-        let mut decoder = Stream::new();
-        let mut encoder = Stream::new();
-        let source = std::mem::take(&mut payload.record);
-        let mut input = source.as_slice();
-        while !input.is_empty() {
-            let n = decoder.next(input) as usize;
-            assert_ne!(n, 0);
-            let step = decoder.as_ref();
-            if step.kind() == IPC_SCHEMA {
-                assert_eq!(encoder.next(step.wire().as_slice()), n as u64);
-            } else {
-                assert!(encoder.encode(
-                    step.kind(),
-                    step.rows(),
-                    step.dict_id(),
-                    step.delta(),
-                    false,
-                    step.nodes().as_slice(),
-                    step.ranges().as_slice(),
-                    step.values().as_slice(),
-                ));
-            }
-            payload
-                .record
-                .extend_from_slice(encoder.as_ref().wire().as_slice());
-            input = &input[n..];
-        }
-    }
+    // The writer receives only scalar cells. Its schema, dictionary
+    // batches, null masks and record buffers must match the Rust oracle.
+    let [payload] = batch.arrow_payloads.as_mut_slice() else {
+        panic!("one log payload")
+    };
+    assert_eq!(payload.r#type, ArrowPayloadType::Logs as i32);
+    let mut writer = Writer::new(ArrowPayloadType::Logs as u64, false, false, DICTIONARY_CAP);
+    let mut cells = vec![0; 3 * size_of::<u16>()]; // log, resource and scope IDs
+    cells.extend_from_slice(&LOG_TIMESTAMP.to_le_bytes());
+    cells.extend_from_slice(&i32::from(Severity::INFO.number()).to_le_bytes());
+    cells.push(value_type::STR);
+    cells.extend_from_slice(BODY.as_bytes());
+    let lengths = [
+        2, // id
+        2,
+        ABSENT,
+        ABSENT, // resource
+        2,
+        ABSENT,
+        ABSENT,
+        ABSENT,
+        ABSENT, // scope and schema URL
+        8,
+        ABSENT,
+        ABSENT,
+        ABSENT, // time and trace context
+        4,
+        ABSENT, // severity
+        1,
+        BODY.len() as i64,
+        ABSENT,
+        ABSENT,
+        ABSENT,
+        ABSENT,
+        ABSENT, // body
+        ABSENT,
+        ABSENT,
+        ABSENT, // dropped attributes, flags and event name
+    ];
+    assert!(writer.batch(1, &lengths, &cells));
+    payload.record = writer.as_ref().wire().to_vec();
     let request = batch.encode_to_vec();
     assert_eq!(request, expected);
     request
@@ -238,6 +1519,8 @@ fn logs_over_tls_to_collector() {
     let binary = std::env::var_os("VESPER_OTELCOL").expect("set VESPER_OTELCOL");
     let listener = StdListener::bind(("127.0.0.1", 0)).unwrap();
     let peer = listener.local_addr().unwrap();
+    let otlp_listener = StdListener::bind(("127.0.0.1", 0)).unwrap();
+    let otlp_peer = otlp_listener.local_addr().unwrap();
     let cert = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
     let dir = std::env::temp_dir().join(format!("beacon-grpc-peer-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -245,6 +1528,13 @@ fn logs_over_tls_to_collector() {
     std::fs::write(dir.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
     let config = format!(
         r#"receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: {otlp_peer}
+        tls:
+          cert_file: cert.pem
+          key_file: key.pem
   otelarrow:
     protocols:
       grpc:
@@ -262,12 +1552,19 @@ service:
       level: none
   pipelines:
     logs:
-      receivers: [otelarrow]
+      receivers: [otelarrow, otlp]
+      exporters: [file]
+    metrics:
+      receivers: [otlp]
+      exporters: [file]
+    traces:
+      receivers: [otlp]
       exporters: [file]
 "#
     );
     std::fs::write(dir.join("collector.yaml"), config).unwrap();
     drop(listener);
+    drop(otlp_listener);
     let child = Command::new(binary)
         .current_dir(&dir)
         .arg("--config=collector.yaml")
@@ -275,7 +1572,7 @@ service:
         .unwrap();
     let mut collector = Collector { dir, child };
     let deadline = Instant::now() + IO_TIMEOUT;
-    while TcpStream::connect(peer).is_err() {
+    while TcpStream::connect(peer).is_err() || TcpStream::connect(otlp_peer).is_err() {
         assert!(
             collector.child.try_wait().unwrap().is_none(),
             "collector exited"
@@ -287,17 +1584,28 @@ service:
         peer,
         cert.cert.der(),
         cert.signing_key.public_key_raw(),
+        ARROW_LOGS_PATH,
         &log_request(),
+    );
+    otlp_exports(
+        otlp_peer,
+        cert.cert.der(),
+        cert.signing_key.public_key_raw(),
+        false,
     );
     let output = collector.dir.join("logs.json");
     let deadline = Instant::now() + IO_TIMEOUT;
-    while !std::fs::read_to_string(&output)
-        .unwrap_or_default()
-        .contains(BODY)
-    {
+    loop {
+        let exported = std::fs::read_to_string(&output).unwrap_or_default();
+        if [BODY, OTLP_BODY, OTLP_SPAN, OTLP_GAUGE]
+            .iter()
+            .all(|v| exported.contains(v))
+        {
+            break;
+        }
         assert!(
             Instant::now() < deadline,
-            "collector did not export the OTAP record"
+            "collector did not export all four records: {exported}"
         );
         std::thread::sleep(POLL_INTERVAL);
     }

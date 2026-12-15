@@ -1,0 +1,373 @@
+// OTAP layouts in transport order. Arrow allocates dictionary IDs across
+// the entire schema, including fields inside nested resources and scopes.
+use self::flat::{BYTE, SHORT, WORD, LONG, FIRST};
+use self::schema::{Type, integer_type, dictionary_type, field_table, NANOS, MILLIS, DOUBLE};
+use @vesper/beacon-arrow::fb::Fb;
+use @vesper/beacon-arrow::ipc::{schema_message, key_value};
+
+// ArrowPayloadType values emitted by Beacon.
+pub enum Payload: u64 {
+    ResourceAttrs = 1,
+    ScopeAttrs = 2,
+    Metrics = 10,
+    Numbers = 11,
+    Histograms = 13,
+    ExpHistograms = 14,
+    NumberAttrs = 15,
+    HistogramAttrs = 17,
+    ExpHistogramAttrs = 18,
+    NumberExemplars = 19,
+    HistogramExemplars = 20,
+    ExpHistogramExemplars = 21,
+    NumberExemplarAttrs = 22,
+    HistogramExemplarAttrs = 23,
+    ExpHistogramExemplarAttrs = 24,
+    Logs = 30,
+    LogAttrs = 31,
+    Spans = 40,
+    SpanAttrs = 41,
+    Events = 42,
+    Links = 43,
+    EventAttrs = 44,
+    LinkAttrs = 45,
+}
+
+enum Physical: u64 {
+    Id16 = 1,
+    Id32 = 2,
+    Unsigned8 = 3,
+    Unsigned32 = 4,
+    Unsigned64 = 5,
+    Signed32 = 6,
+    Signed64 = 7,
+    Real = 8,
+    Binary = 9,
+    Text = 10,
+    Dict8 = 11,
+    Dict16 = 12,
+    Bool = 13,
+    Time = 14,
+    Duration = 15,
+    TraceId = 16,
+    SpanId = 17,
+}
+
+const TRACE_BYTES: u64 = 16;
+const SPAN_BYTES: u64 = 8;
+const ENCODING: Str = "encoding";
+const PLAIN: Str = "plain";
+
+struct Fields {
+    parent: u64,
+    plain: bool,
+    next: u64,
+    refs: ChunkSeq[u64]
+}
+
+fn tagged(kind: u64) -> u64 {
+    if kind == Physical::Real {
+        return Type::Floating;
+    }
+    if kind == Physical::Binary {
+        return Type::Binary;
+    }
+    if kind == Physical::Bool {
+        return Type::Boolean;
+    }
+    if kind == Physical::Time {
+        return Type::Timestamp;
+    }
+    if kind == Physical::Duration {
+        return Type::Duration;
+    }
+    if kind == Physical::TraceId || kind == Physical::SpanId {
+        return Type::FixedBinary;
+    }
+    if kind == Physical::Text || kind == Physical::Dict8 || kind == Physical::Dict16 {
+        return Type::Utf8;
+    }
+    Type::Integer
+}
+
+fn value_table(inout fb: Fb, kind: u64, tag: u64) -> u64 {
+    if tag == Type::Integer {
+        let width = if kind == Physical::Id16 {
+            SHORT
+        } else if kind == Physical::Unsigned8 {
+            BYTE
+        } else if kind == Physical::Unsigned64 || kind == Physical::Signed64 {
+            LONG
+        } else {
+            WORD
+        };
+        let signed: u64 = if kind == Physical::Signed32 || kind == Physical::Signed64 {
+            1
+        } else {
+            0
+        };
+        return integer_type(inout fb, width, signed);
+    }
+    if tag == Type::Timestamp {
+        let _ = fb.create_string(in "".as_bytes());
+    }
+    let start = fb.start_table();
+    if tag == Type::Floating {
+        fb.add_scalar(FIRST, DOUBLE, SHORT, 0);
+    } else if tag == Type::Timestamp {
+        fb.add_scalar(FIRST, NANOS, SHORT, 0);
+    } else if tag == Type::Duration {
+        fb.add_scalar(FIRST, NANOS, SHORT, MILLIS);
+    } else if tag == Type::FixedBinary {
+        let width = if kind == Physical::TraceId {
+            TRACE_BYTES
+        } else {
+            SPAN_BYTES
+        };
+        fb.add_scalar(FIRST, width, WORD, 0);
+    }
+    fb.end_table(start)
+}
+
+fn encoding(inout fb: Fb) -> u64 {
+    let mut pairs = ChunkSeq::new[u64]();
+    pairs.push(key_value(inout fb, in ENCODING.as_bytes(), in PLAIN.as_bytes()));
+    fb.create_offsets(in pairs)
+}
+
+impl Fields {
+    fn add(inout self, inout fb: Fb, in name: Str, kind: u64, nullable: bool) {
+        let id = kind == Physical::Id16 || kind == Physical::Id32;
+        let meta: u64 = if self.plain && id {
+            encoding(inout fb)
+        } else {
+            0
+        };
+        let label = fb.create_string(in name.as_bytes());
+        let tag = tagged(kind);
+        let empty = ChunkSeq::new[u64]();
+        // arrow-ipc constructs the empty child vector first for numbers.
+        let numeric = tag == Type::Integer || tag == Type::Floating;
+        let mut children: u64 = 0;
+        if numeric {
+            children = fb.create_offsets(in empty);
+        }
+        let value = value_table(inout fb, kind, tag);
+        if !numeric {
+            children = fb.create_offsets(in empty);
+        }
+        let mut dict: u64 = 0;
+        if kind == Physical::Dict8 || kind == Physical::Dict16 {
+            let width = if kind == Physical::Dict8 { BYTE } else { SHORT };
+            let key = integer_type(inout fb, width, 0);
+            dict = dictionary_type(inout fb, self.next, key, 0);
+            self.next = self.next +% 1;
+        }
+        let flag: u64 = if nullable { 1 } else { 0 };
+        self.refs.push(field_table(inout fb, label, dict, tag, flag, children, value, meta));
+    }
+
+    fn child(in self, inout fb: Fb, in name: Str) -> Fields {
+        Fields {
+            parent: fb.create_string(in name.as_bytes()),
+            plain: self.plain,
+            next: self.next,
+            refs: ChunkSeq::new[u64]()
+        }
+    }
+
+    fn close(inout self, inout fb: Fb, in child: Fields, tag: u64) {
+        self.next = child.next;
+        let start = fb.start_table();
+        let value = fb.end_table(start);
+        let refs = fb.create_offsets(in child.refs);
+        self.refs.push(field_table(inout fb, child.parent, 0, tag, 1, refs, value, 0));
+    }
+
+    fn list(inout self, inout fb: Fb, in name: Str, kind: u64) {
+        let mut items = self.child(inout fb, in name);
+        items.add(inout fb, in "item", kind, true);
+        self.close(inout fb, in items, Type::List);
+    }
+
+    fn buckets(inout self, inout fb: Fb, in name: Str) {
+        let mut buckets = self.child(inout fb, in name);
+        buckets.add(inout fb, in "offset", Physical::Signed32, true);
+        buckets.list(inout fb, in "bucket_counts", Physical::Unsigned64);
+        self.close(inout fb, in buckets, Type::Structure);
+    }
+
+    fn fields_value(inout self, inout fb: Fb, body: bool) {
+        self.add(inout fb, in "type", Physical::Unsigned8, body);
+        self.add(inout fb, in "str", Physical::Dict16, true);
+        self.add(inout fb, in "int", Physical::Signed64, true);
+        self.add(inout fb, in "double", Physical::Real, true);
+        self.add(inout fb, in "bool", Physical::Bool, true);
+        self.add(inout fb, in "bytes", Physical::Binary, true);
+        self.add(inout fb, in "ser", Physical::Binary, true);
+    }
+
+    fn resource_scope(inout self, inout fb: Fb) {
+        let mut resource = self.child(inout fb, in "resource");
+        resource.add(inout fb, in "id", Physical::Id16, true);
+        resource.add(inout fb, in "schema_url", Physical::Dict8, true);
+        resource.add(inout fb, in "dropped_attributes_count", Physical::Unsigned32, true);
+        self.close(inout fb, in resource, Type::Structure);
+        let mut scope = self.child(inout fb, in "scope");
+        scope.add(inout fb, in "id", Physical::Id16, true);
+        scope.add(inout fb, in "name", Physical::Dict8, true);
+        scope.add(inout fb, in "version", Physical::Dict8, true);
+        scope.add(inout fb, in "dropped_attributes_count", Physical::Unsigned32, true);
+        self.close(inout fb, in scope, Type::Structure);
+        self.add(inout fb, in "schema_url", Physical::Dict8, true);
+    }
+
+    fn logs(inout self, inout fb: Fb) {
+        self.add(inout fb, in "time_unix_nano", Physical::Time, true);
+        self.add(inout fb, in "observed_time_unix_nano", Physical::Time, true);
+        self.add(inout fb, in "trace_id", Physical::TraceId, true);
+        self.add(inout fb, in "span_id", Physical::SpanId, true);
+        self.add(inout fb, in "severity_number", Physical::Signed32, true);
+        self.add(inout fb, in "severity_text", Physical::Dict8, true);
+        let mut body = self.child(inout fb, in "body");
+        body.fields_value(inout fb, true);
+        self.close(inout fb, in body, Type::Structure);
+        self.add(inout fb, in "dropped_attributes_count", Physical::Unsigned32, true);
+        self.add(inout fb, in "flags", Physical::Unsigned32, true);
+        self.add(inout fb, in "event_name", Physical::Dict8, true);
+    }
+
+    fn trace(inout self, inout fb: Fb) {
+        self.add(inout fb, in "trace_id", Physical::TraceId, false);
+        self.add(inout fb, in "span_id", Physical::SpanId, false);
+        self.add(inout fb, in "trace_state", Physical::Text, true);
+    }
+
+    fn spans(inout self, inout fb: Fb) {
+        self.add(inout fb, in "start_time_unix_nano", Physical::Time, false);
+        self.add(inout fb, in "duration_time_unix_nano", Physical::Duration, false);
+        self.trace(inout fb);
+        self.add(inout fb, in "parent_span_id", Physical::SpanId, true);
+        self.add(inout fb, in "flags", Physical::Unsigned32, true);
+        self.add(inout fb, in "name", Physical::Dict8, false);
+        self.add(inout fb, in "kind", Physical::Signed32, true);
+        self.add(inout fb, in "dropped_attributes_count", Physical::Unsigned32, true);
+        self.add(inout fb, in "dropped_events_count", Physical::Unsigned32, true);
+        self.add(inout fb, in "dropped_links_count", Physical::Unsigned32, true);
+        let mut status = self.child(inout fb, in "status");
+        status.add(inout fb, in "code", Physical::Signed32, true);
+        status.add(inout fb, in "status_message", Physical::Dict8, true);
+        self.close(inout fb, in status, Type::Structure);
+    }
+
+    fn metrics(inout self, inout fb: Fb) {
+        self.add(inout fb, in "metric_type", Physical::Unsigned8, false);
+        self.add(inout fb, in "name", Physical::Dict8, false);
+        self.add(inout fb, in "description", Physical::Dict8, true);
+        self.add(inout fb, in "unit", Physical::Dict8, true);
+        self.add(inout fb, in "aggregation_temporality", Physical::Signed32, true);
+        self.add(inout fb, in "is_monotonic", Physical::Bool, true);
+    }
+
+    fn number(inout self, inout fb: Fb) {
+        self.add(inout fb, in "int_value", Physical::Signed64, true);
+        self.add(inout fb, in "double_value", Physical::Real, true);
+    }
+
+    fn points(inout self, inout fb: Fb, payload: u64) {
+        self.add(inout fb, in "start_time_unix_nano", Physical::Time, true);
+        self.add(inout fb, in "time_unix_nano", Physical::Time, false);
+        if payload == Payload::Numbers {
+            self.number(inout fb);
+            self.add(inout fb, in "flags", Physical::Unsigned32, true);
+            return;
+        }
+        self.add(inout fb, in "count", Physical::Unsigned64, true);
+        self.add(inout fb, in "sum", Physical::Real, true);
+        if payload == Payload::ExpHistograms {
+            self.add(inout fb, in "scale", Physical::Signed32, true);
+            self.add(inout fb, in "zero_count", Physical::Unsigned64, true);
+            self.buckets(inout fb, in "positive");
+            self.buckets(inout fb, in "negative");
+        } else {
+            self.list(inout fb, in "bucket_counts", Physical::Unsigned64);
+            self.list(inout fb, in "explicit_bounds", Physical::Real);
+        }
+        self.add(inout fb, in "flags", Physical::Unsigned32, true);
+        self.add(inout fb, in "min", Physical::Real, true);
+        self.add(inout fb, in "max", Physical::Real, true);
+        if payload == Payload::ExpHistograms {
+            self.add(inout fb, in "zero_threshold", Physical::Real, true);
+        }
+    }
+}
+
+pub fn otap_schema(inout fb: Fb, payload: u64, plain: bool) -> bool {
+    let mut f = Fields { parent: 0, plain, next: 0, refs: ChunkSeq::new[u64]() };
+    let small = payload == Payload::ResourceAttrs
+        || payload == Payload::ScopeAttrs
+        || payload == Payload::LogAttrs
+        || payload == Payload::SpanAttrs;
+    let large = payload == Payload::EventAttrs
+        || payload == Payload::LinkAttrs
+        || payload == Payload::NumberAttrs
+        || payload == Payload::HistogramAttrs
+        || payload == Payload::ExpHistogramAttrs
+        || payload == Payload::NumberExemplarAttrs
+        || payload == Payload::HistogramExemplarAttrs
+        || payload == Payload::ExpHistogramExemplarAttrs;
+    if small || large {
+        let id = if small {
+            Physical::Id16
+        } else {
+            Physical::Id32
+        };
+        f.add(inout fb, in "parent_id", id, false);
+        f.add(inout fb, in "key", Physical::Dict8, false);
+        f.fields_value(inout fb, false);
+    } else if payload == Payload::Logs || payload == Payload::Spans || payload == Payload::Metrics {
+        f.add(inout fb, in "id", Physical::Id16, payload != Payload::Metrics);
+        f.resource_scope(inout fb);
+        if payload == Payload::Logs {
+            f.logs(inout fb);
+        } else if payload == Payload::Spans {
+            f.spans(inout fb);
+        } else {
+            f.metrics(inout fb);
+        }
+    } else {
+        f.add(inout fb, in "id", Physical::Id32, true);
+        let exemplar = payload == Payload::NumberExemplars
+            || payload == Payload::HistogramExemplars
+            || payload == Payload::ExpHistogramExemplars;
+        let parent = if exemplar {
+            Physical::Id32
+        } else {
+            Physical::Id16
+        };
+        f.add(inout fb, in "parent_id", parent, false);
+        if exemplar {
+            f.add(inout fb, in "time_unix_nano", Physical::Time, false);
+            f.number(inout fb);
+            f.add(inout fb, in "span_id", Physical::SpanId, true);
+            f.add(inout fb, in "trace_id", Physical::TraceId, true);
+        } else if payload == Payload::Numbers
+            || payload == Payload::Histograms
+            || payload == Payload::ExpHistograms
+        {
+            f.points(inout fb, payload);
+        } else if payload == Payload::Events {
+            f.add(inout fb, in "time_unix_nano", Physical::Time, true);
+            f.add(inout fb, in "name", Physical::Dict8, false);
+            f.add(inout fb, in "dropped_attributes_count", Physical::Unsigned32, true);
+        } else if payload == Payload::Links {
+            f.trace(inout fb);
+            f.add(inout fb, in "dropped_attributes_count", Physical::Unsigned32, true);
+            f.add(inout fb, in "flags", Physical::Unsigned32, true);
+        } else {
+            return false;
+        }
+    }
+    let fields = fb.create_offsets(in f.refs);
+    schema_message(inout fb, fields, 0);
+    true
+}

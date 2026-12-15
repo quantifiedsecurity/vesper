@@ -1,73 +1,86 @@
-// One bidirectional gRPC call on a fresh HTTP/2 connection. The I/O
+// Sequential bidirectional gRPC calls on one HTTP/2 connection. The I/O
 // owner supplies authenticated TLS plaintext (ALPN h2). All HTTP/2,
 // HPACK and message boundaries are independent of TCP read boundaries.
-use @vesper/beacon-arrow::{otap_frame_header_encode, otap_frame_header_parse, otap_pb_scan_status};
-use @vesper/beacon-arrow::transport::FRAME_HEADER_BYTES;
+use self::protocol::{
+    PREFACE, ZERO_TABLE_DISABLE_PUSH, ZERO_TABLE_ONE_STREAM, STATUS_OK_INDEX, STATUS_NAME,
+    FIRST_STREAM, STREAM_STEP, MAX_FRAME, WINDOW, MAX_MESSAGE, SETTINGS, SETTING_BYTES, PATH_START,
+    ZERO_TABLE, POST, HTTPS, AUTHORITY_NAME, PATH_NAME, TE_TRAILERS, IDENTITY, ZERO, BASE,
+    STATUS_DIGITS, MAX_STATUS, UNSET, smaller, octet, valid, literal, begin_headers, write_mime,
+    replenish, same, LITERAL_NAME
+};
+use self::reason::{encode_reason, reason_limit, GRPC_MESSAGE};
+use @vesper/beacon-arrow::proto::{is_utf8};
+use self::encoding::{codec, encoding_headers, envelope, expand};
+use self::receive::{receive};
+use @vesper/beacon-arrow::{
+    otap_frame_header_parse, otap_pb_scan_batch, otap_pb_scan_status, otap_pb_status_len,
+    otap_pb_status_into
+};
+use @vesper/beacon-arrow::transport::{FRAME_HEADER_BYTES, FRAME_COMPRESSED};
 use @vesper/prism-http2::{
     HTTP2_CONTINUATION_FRAME, HTTP2_DATA_FRAME, HTTP2_END_HEADERS, HTTP2_END_STREAM,
-    HTTP2_FRAME_HEADER_BYTES, HTTP2_HEADERS_FRAME, HTTP2_RESET_FRAME, HTTP2_STREAM_ID_MASK,
-    Http2Frame, Http2StreamFrameKind, Http2StreamReader, append_http2_frame_header,
-    http2_stream_awaits_continuation, read_http2_frame, read_http2_stream_frame,
-    valid_http2_frame_size
+    HTTP2_HEADERS_FRAME, HTTP2_STREAM_ID_MASK, Http2StreamReader, append_http2_frame_header
 };
 use @vesper/prism-hpack::{
-    HpackHeaderBlock, HpackLimits, HpackZeroDecoder, decode_hpack_zero, hpack_zero_decoder
+    HpackLimits, HpackZeroDecoder, hpack_zero_decoder, decode_hpack_stream, HpackError
 };
 
-const PREFACE: Str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-const ZERO_TABLE_DISABLE_PUSH: Str = "\x00\x01\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00";
-const STREAM: u32 = 1;
-const MAX_FRAME: u64 = 16384;
-const WINDOW: u64 = 65535;
-const MAX_WINDOW: u64 = 2147483647;
-const MAX_HEADERS: u64 = 65536;
-const MAX_FIELDS: u64 = 256;
-const MAX_READ: u64 = 65536;
-const MAX_MESSAGE: u64 = 16777216;
-const SETTINGS: u8 = 4;
-const PUSH_PROMISE: u8 = 5;
-const PING: u8 = 6;
-const GOAWAY: u8 = 7;
-const WINDOW_UPDATE: u8 = 8;
-const ACK: u8 = 1;
-const ENABLE_PUSH: u64 = 2;
-const MAX_CONCURRENT: u64 = 3;
-const INITIAL_WINDOW: u64 = 4;
-const MAX_FRAME_SIZE: u64 = 5;
-const SETTING_BYTES: u64 = 6;
-const SETTING_ID_BYTES: u64 = 2;
-const PING_BYTES: u64 = 8;
-const INCREMENT_BYTES: u64 = 4;
-const SHIFT: u32 = 8;
-const CONTINUE: u8 = 128;
-const LENGTH_BITS: u32 = 7;
-const LENGTH_MASK: u64 = 127;
-const MAX_NAME: u64 = 4096;
-const PATH_START: u8 = 47;
-const PRINTABLE_FIRST: u8 = 33;
-const PRINTABLE_LAST: u8 = 126;
-// Table capacity zero, indexed :method POST and :scheme https, literal
-// :authority with indexed name. The encoder never references dynamic entries.
-const ZERO_TABLE: u8 = 0x20;
-const POST: u8 = 0x83;
-const HTTPS: u8 = 0x87;
-const AUTHORITY_NAME: u8 = 1;
-const PATH_NAME: u8 = 4;
-const CONTENT_TYPE_NAME: Str = "\x0f\x10";
-const CONTENT_TYPE: Str = "application/grpc";
-const CONTENT_TYPE_PROTO: Str = "application/grpc+proto";
-const TE_TRAILERS: Str = "\x00\x02te\x08trailers";
-const HTTP_STATUS: Str = ":status";
-const HTTP_OK: Str = "200";
-const MIME: Str = "content-type";
-const GRPC_STATUS: Str = "grpc-status";
-const PSEUDO: u8 = 58;
-const ZERO: u8 = 48;
-const NINE: u8 = 57;
-const BASE: u64 = 10;
-const STATUS_DIGITS: u64 = 2;
-const MAX_STATUS: u64 = 16;
-const UNSET: u64 = 18446744073709551615;
+// Batch headers have their own HPACK context, independent of the HTTP/2
+// connection. Discard the stream after an error. Publish only complete blocks.
+pub struct BatchHeaders {
+    decoder: HpackZeroDecoder,
+    max_table: u64,
+    max_bytes: u64,
+    pub bytes: ChunkSeq[u8],
+    pub ends: ChunkSeq[u64]
+}
+
+pub fn batch_headers_new(max_table: u64, max_bytes: u64) -> BatchHeaders {
+    BatchHeaders {
+        decoder: hpack_zero_decoder(),
+        max_table,
+        max_bytes,
+        bytes: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64]()
+    }
+}
+
+pub fn batch_headers_decode(inout headers: BatchHeaders, in wire: Slice[u8]) -> u64 {
+    headers.bytes.clear();
+    headers.ends.clear();
+    let limits = HpackLimits {
+        max_block_bytes: headers.max_bytes,
+        max_fields: headers.max_bytes,
+        max_header_list_bytes: headers.max_bytes
+    };
+    let block = match decode_hpack_stream(
+        inout headers.decoder,
+        in wire,
+        limits,
+        headers.max_table
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(HpackError::HpackBlockTooLarge) => return OVER_LIMIT,
+        Result::Err(HpackError::HpackHeaderListTooLarge) => return OVER_LIMIT,
+        Result::Err(_) => return BAD_HEADERS,
+    };
+    let mut ends = ChunkSeq::new[u64]();
+    for i in 0..block.fields.len() {
+        let field = match block.fields.try_get(i) {
+            Option::Some(value) => value,
+            Option::None => return BAD_HEADERS,
+        };
+        match String::from_utf8(in block.bytes[field.name_start..field.value_start]) {
+            Option::None => return BAD_HEADERS,
+            Option::Some(_) => {}
+        }
+        ends.push(field.value_start);
+        ends.push(field.value_end);
+    }
+    headers.bytes = block.bytes;
+    headers.ends = ends;
+    OK
+}
 
 pub const OK: u64 = 0;
 pub const BAD_STATE: u64 = 1;
@@ -78,8 +91,38 @@ pub const BAD_MESSAGE: u64 = 5;
 pub const OVER_LIMIT: u64 = 6;
 pub const PEER_RESET: u64 = 7;
 pub const WAIT_CREDIT: u64 = 8;
+pub const RECONNECT: u64 = 9;
+pub const WAIT_STATUS: u64 = 10;
+pub const DUPLICATE_BATCH: u64 = 11;
+pub const UNEXPECTED_STATUS: u64 = 12;
+pub const STREAM_CLOSED: u64 = 13;
+pub const STATUS_TIMEOUT: u64 = 14;
+pub const WAIT_ADMISSION: u64 = 15;
+pub const RESERVED: u64 = 0;
+pub const CLOSED: u64 = 1;
+pub const FULL: u64 = 2;
+const ACCEPTED: i64 = 0;
+const INVALID_ARGUMENT: i64 = 3;
+const RESOURCE_EXHAUSTED: i64 = 8;
+const UNAVAILABLE: i64 = 14;
+const EMPTY: Str = "";
+
+const CLOSED_MESSAGE: Str = "receiver closed";
+const FULL_MESSAGE: Str = "receiver queue full";
 
 pub struct Call {
+    pending: ChunkSeq[u64],
+    outbound: u64,
+    inbound: u64,
+    accepts: u64,
+    server: bool,
+    dynamic: bool,
+    can_index: bool,
+    indexed: bool,
+    reset_table: bool,
+    preface_bytes: u64,
+    reply_started: bool,
+    route: ChunkSeq[u8],
     decoder: HpackZeroDecoder,
     reader: Http2StreamReader,
     control: ChunkSeq[u8],
@@ -87,9 +130,11 @@ pub struct Call {
     block: ChunkSeq[u8],
     body: ChunkSeq[u8],
     message: ChunkSeq[u8],
+    reason: ChunkSeq[u8],
     cursor: u64,
     checked: u64,
     has_message: bool,
+    delivered: u64,
     consumed: u64,
     unsent: ChunkSeq[u8],
     offset: u64,
@@ -105,22 +150,51 @@ pub struct Call {
     half_closed: bool,
     response: bool,
     status: u64,
+    last_stream: u64,
     error: u64
 }
 
-fn smaller(a: u64, b: u64) -> u64 {
-    if a < b { a } else { b }
+pub fn call_new(max_message: u64) -> Call {
+    connection(max_message, false, false)
 }
 
-pub fn call_new(max_message: u64) -> Call {
+// Use the default receive table across streams. The independent send
+// table holds only the fixed gRPC content type when the peer permits it.
+pub fn call_dynamic(max_message: u64, server: bool) -> Call {
+    connection(max_message, server, true)
+}
+
+fn initial_settings(inout control: ChunkSeq[u8], in payload: Slice[u8], dynamic: bool) {
+    // Omit SETTINGS_HEADER_TABLE_SIZE to retain the initial capacity.
+    let start: u64 = if dynamic { SETTING_BYTES } else { 0 };
+    append_http2_frame_header(inout control, 0, payload.len() -% start, SETTINGS, 0);
+    control.extend(in payload[start..payload.len()]);
+}
+
+fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
     let mut control = ChunkSeq::new[u8]();
-    control.extend(in PREFACE.as_bytes());
-    append_http2_frame_header(inout control, 0, ZERO_TABLE_DISABLE_PUSH.len(), SETTINGS, 0);
-    control.extend(in ZERO_TABLE_DISABLE_PUSH.as_bytes());
+    if server {
+        initial_settings(inout control, in ZERO_TABLE_ONE_STREAM.as_bytes(), dynamic);
+    } else {
+        control.extend(in PREFACE.as_bytes());
+        initial_settings(inout control, in ZERO_TABLE_DISABLE_PUSH.as_bytes(), dynamic);
+    }
     Call {
+        pending: ChunkSeq::new[u64](),
+        outbound: IDENTITY,
+        inbound: IDENTITY,
+        accepts: 0,
+        server,
+        dynamic,
+        can_index: dynamic,
+        indexed: false,
+        reset_table: false,
+        preface_bytes: 0,
+        reply_started: false,
+        route: ChunkSeq::new[u8](),
         decoder: hpack_zero_decoder(),
         reader: Http2StreamReader {
-            stream_id: STREAM,
+            stream_id: FIRST_STREAM,
             max_frame_payload: MAX_FRAME,
             seen_headers: false,
             pending_headers: false,
@@ -132,9 +206,11 @@ pub fn call_new(max_message: u64) -> Call {
         block: ChunkSeq::new[u8](),
         body: ChunkSeq::new[u8](),
         message: ChunkSeq::new[u8](),
+        reason: ChunkSeq::new[u8](),
         cursor: 0,
         checked: 0,
         has_message: false,
+        delivered: 0,
         consumed: 0,
         unsent: ChunkSeq::new[u8](),
         offset: 0,
@@ -150,52 +226,35 @@ pub fn call_new(max_message: u64) -> Call {
         half_closed: false,
         response: false,
         status: UNSET,
+        last_stream: UNSET,
         error: OK
     }
 }
 
-fn octet(in bytes: Slice[u8], i: u64) -> u8 {
-    match bytes.try_get(i) {
-        Option::Some(b) => b,
-        Option::None => 0
-    }
-}
-
-fn valid(in data: Slice[u8]) -> bool {
-    if data.try_get(0) == Option::None || data.len() > MAX_NAME {
-        return false;
-    }
-    for b in data {
-        if b < PRINTABLE_FIRST || b > PRINTABLE_LAST {
-            return false;
-        }
-    }
-    true
-}
-
-fn literal(inout dst: ChunkSeq[u8], in value: Slice[u8]) {
-    let mut n = value.len();
-    if n >= LENGTH_MASK {
-        dst.push(wrapping_u8(LENGTH_MASK));
-        n = n -% LENGTH_MASK;
-        while n > LENGTH_MASK {
-            dst.push(CONTINUE | wrapping_u8(n & LENGTH_MASK));
-            n = n >> LENGTH_BITS;
-        }
-    }
-    dst.push(wrapping_u8(n));
-    dst.extend(in value);
-}
-
-// Wait for the server's acknowledgment before opening stream 1. This
-// makes HPACK capacity zero unambiguous for the first response block.
+// Wait for the server's acknowledgment before opening stream 1.
 pub fn call_start(
-    inout c.{error, started, ready, permit, control}: Call,
+    inout c.{
+        error,
+        started,
+        ready,
+        permit,
+        control,
+        reader,
+        last_stream,
+        server,
+        outbound,
+        can_index,
+        indexed,
+        reset_table
+    }: Call,
     in authority: Slice[u8],
     in path: Slice[u8]
 ) -> u64 {
-    if c.error != OK || c.started {
+    if c.server || c.error != OK || c.started {
         return BAD_STATE;
+    }
+    if c.last_stream != UNSET {
+        return RECONNECT;
     }
     if !c.ready || !c.permit {
         return WAIT_CREDIT;
@@ -204,19 +263,19 @@ pub fn call_start(
         return BAD_HEADERS;
     }
     let mut block = ChunkSeq::new[u8]();
-    block.push(ZERO_TABLE);
+    begin_headers(inout block, c.can_index, c.indexed, inout c.reset_table);
     block.push(POST);
     block.push(HTTPS);
     block.push(AUTHORITY_NAME);
     literal(inout block, in authority);
     block.push(PATH_NAME);
     literal(inout block, in path);
-    block.extend(in CONTENT_TYPE_NAME.as_bytes());
-    literal(inout block, in CONTENT_TYPE.as_bytes());
+    write_mime(inout block, c.can_index, inout c.indexed);
     block.extend(in TE_TRAILERS.as_bytes());
+    encoding_headers(inout block, c.outbound);
     append_http2_frame_header(
         inout c.control,
-        STREAM,
+        c.reader.stream_id,
         block.len(),
         HTTP2_HEADERS_FRAME,
         HTTP2_END_HEADERS
@@ -226,12 +285,104 @@ pub fn call_start(
     OK
 }
 
+// Retire a fully consumed response without resetting the HPACK decoder,
+// connection window, SETTINGS, pending control frames or partial input.
+pub fn call_reopen(
+    inout c.{
+        error,
+        started,
+        half_closed,
+        offset,
+        unsent,
+        status,
+        reader,
+        body,
+        consumed,
+        control,
+        message,
+        has_message,
+        reason,
+        delivered,
+        credit,
+        initial,
+        response,
+        reply_started,
+        route,
+        outbound,
+        inbound,
+        pending,
+        accepts,
+        last_stream
+    }: Call
+) -> u64 {
+    if c.error != OK
+        || !c.started
+        || !c.half_closed
+        || c.offset != c.unsent.len()
+        || c.status == UNSET
+        || !c.reader.ended
+        || !c.body.is_empty()
+    {
+        return BAD_STATE;
+    }
+    // Trailers alone do not acknowledge a batch. Preserve outstanding
+    // IDs for the caller's retry decision after a premature close.
+    if !c.pending.is_empty() {
+        return STREAM_CLOSED;
+    }
+    if c.last_stream != UNSET || c.reader.stream_id > HTTP2_STREAM_ID_MASK -% STREAM_STEP {
+        return RECONNECT;
+    }
+    if c.consumed > 0 {
+        replenish(inout c.control, 0, c.consumed);
+        c.consumed = 0;
+    }
+    c.reader.stream_id = c.reader.stream_id +% STREAM_STEP;
+    c.reader.seen_headers = false;
+    c.reader.pending_headers = false;
+    c.reader.end_after_headers = false;
+    c.reader.ended = false;
+    c.message.clear();
+    c.has_message = false;
+    c.unsent.clear();
+    c.offset = 0;
+    c.credit = wrapping_i64(c.initial);
+    c.started = false;
+    c.half_closed = false;
+    c.response = false;
+    c.reply_started = false;
+    c.reason.clear();
+    c.delivered = 0;
+    c.route.clear();
+    c.outbound = IDENTITY;
+    c.inbound = IDENTITY;
+    c.accepts = 0;
+    c.status = UNSET;
+    OK
+}
+
 pub fn call_send(
-    inout c.{error, started, half_closed, status, offset, unsent, max_message}: Call,
+    inout c.{
+        error,
+        started,
+        half_closed,
+        status,
+        offset,
+        unsent,
+        max_message,
+        outbound,
+        server,
+        reply_started
+    }: Call,
     in bytes: Slice[u8],
     last: bool
 ) -> u64 {
-    if c.error != OK || !c.started || c.half_closed || c.status != UNSET {
+    if c.error != OK
+        || !c.started
+        || c.half_closed
+        || c.status != UNSET
+        || (c.server && (!c.reply_started || last))
+    {
         return BAD_STATE;
     }
     if c.offset < c.unsent.len() {
@@ -240,14 +391,179 @@ pub fn call_send(
     if bytes.len() > c.max_message {
         return OVER_LIMIT;
     }
-    c.unsent.resize(FRAME_HEADER_BYTES, 0);
-    if otap_frame_header_encode(bytes.len(), inout c.unsent.as_slice_mut()) != FRAME_HEADER_BYTES {
-        return OVER_LIMIT;
+    let mut packet = ChunkSeq::new[u8]();
+    let result = envelope(inout packet, in bytes, c.outbound, c.max_message);
+    if result != OK {
+        return result;
     }
-    c.unsent.extend(in bytes);
+    c.unsent = packet;
     c.offset = 0;
     c.half_closed = last;
     OK
+}
+
+// Register only successfully queued batches, using the ID on the wire.
+pub fn call_batch(inout c: Call, in bytes: Slice[u8], window: u64) -> u64 {
+    if c.server || !c.started || c.half_closed || c.error != OK || c.status != UNSET {
+        return BAD_STATE;
+    }
+    let limit = if window == 0 { 1 } else { window };
+    if c.pending.len() >= limit {
+        return WAIT_STATUS;
+    }
+    if bytes.len() > c.max_message {
+        return OVER_LIMIT;
+    }
+    let mut id: u64 = 0;
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    let mut count: u64 = 0;
+    let mut ranges = ChunkSeq::new[u64]();
+    if otap_pb_scan_batch(
+        in bytes,
+        inout id,
+        inout start,
+        inout end,
+        inout ranges[0..0],
+        inout count
+    )
+        != OK
+    {
+        return BAD_MESSAGE;
+    }
+    for prior in c.pending.as_slice() {
+        if prior == id {
+            return DUPLICATE_BATCH;
+        }
+    }
+    let result = call_send(inout c, in bytes, false);
+    if result == OK {
+        c.pending.push(id);
+    }
+    result
+}
+
+// End the request without sending an extra protobuf message.
+pub fn call_half_close(
+    inout c.{server, started, half_closed, error, status, offset, unsent, control, reader}: Call
+) -> u64 {
+    if c.server || !c.started || c.half_closed || c.error != OK || c.status != UNSET {
+        return BAD_STATE;
+    }
+    if c.offset == c.unsent.len() {
+        append_http2_frame_header(
+            inout c.control,
+            c.reader.stream_id,
+            0,
+            HTTP2_DATA_FRAME,
+            HTTP2_END_STREAM
+        );
+    }
+    c.half_closed = true;
+    OK
+}
+
+pub fn call_ack(inout c: Call, inout id: u64, inout code: u64) -> u64 {
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    acknowledge(inout c, inout id, inout code, inout start, inout end)
+}
+
+fn acknowledge(
+    inout c: Call,
+    inout id: u64,
+    inout code: u64,
+    inout start: u64,
+    inout end: u64
+) -> u64 {
+    if c.server || !c.started {
+        return BAD_STATE;
+    }
+    if !call_next(inout c) {
+        if c.error != OK {
+            return c.error;
+        }
+        return if c.status == UNSET {
+            WAIT_STATUS
+        } else {
+            STREAM_CLOSED
+        };
+    }
+    if otap_pb_scan_status(in c.message.as_slice(), inout id, inout code, inout start, inout end)
+        != OK
+    {
+        return BAD_MESSAGE;
+    }
+    for i in 0..c.pending.len() {
+        if c.pending.try_get(i) == Option::Some(id) {
+            let last = c.pending.pop().unwrap_or(id);
+            if i < c.pending.len() {
+                let _ = c.pending.try_set(i, last);
+            }
+            return OK;
+        }
+    }
+    UNEXPECTED_STATUS
+}
+
+// Elapsed time is measured from the start of this receive attempt.
+// Check buffered statuses first, including when the timeout is zero.
+pub fn call_wait_ack(
+    inout c: Call,
+    elapsed_ns: u64,
+    timeout_ns: u64,
+    inout id: u64,
+    inout code: u64
+) -> u64 {
+    let result = call_ack(inout c, inout id, inout code);
+    if result == WAIT_STATUS && elapsed_ns >= timeout_ns {
+        return STATUS_TIMEOUT;
+    }
+    result
+}
+
+fn send_status(inout c: Call, id: i64, code: i64, in message: Slice[u8]) -> u64 {
+    let n = otap_pb_status_len(id, code, message.len());
+    if n > c.max_message {
+        return OVER_LIMIT;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(n, 0);
+    if otap_pb_status_into(id, code, in message, inout bytes.as_slice_mut()) != n {
+        return BAD_MESSAGE;
+    }
+    call_send(inout c, in bytes.as_slice(), false)
+}
+
+// The sink owner reports whether it reserved a slot, is still waiting,
+// or has closed. A decode failure takes precedence over admission.
+pub fn call_admission(
+    inout c: Call,
+    id: i64,
+    in decode_error: Slice[u8],
+    queue_state: u64,
+    elapsed_ns: u64,
+    timeout_ns: u64
+) -> u64 {
+    if !c.server || !c.reply_started || c.half_closed || c.error != OK {
+        return BAD_STATE;
+    }
+    if !decode_error.is_empty() {
+        return send_status(inout c, id, INVALID_ARGUMENT, in decode_error);
+    }
+    if queue_state == RESERVED {
+        return send_status(inout c, id, ACCEPTED, in decode_error);
+    }
+    if queue_state == CLOSED {
+        return send_status(inout c, id, UNAVAILABLE, in CLOSED_MESSAGE.as_bytes());
+    }
+    if queue_state != FULL {
+        return BAD_STATE;
+    }
+    if elapsed_ns < timeout_ns {
+        return WAIT_ADMISSION;
+    }
+    send_status(inout c, id, RESOURCE_EXHAUSTED, in FULL_MESSAGE.as_bytes())
 }
 
 // Drain control traffic even with both DATA windows closed. SETTINGS
@@ -263,7 +579,8 @@ pub fn call_drain(
         status,
         max_payload,
         half_closed,
-        consumed
+        consumed,
+        reader
     }: Call
 ) -> ChunkSeq[u8] {
     let mut wire = ChunkSeq::new[u8]();
@@ -274,7 +591,7 @@ pub fn call_drain(
     c.control.clear();
     if c.consumed > 0 {
         replenish(inout wire, 0, c.consumed);
-        replenish(inout wire, STREAM, c.consumed);
+        replenish(inout wire, c.reader.stream_id, c.consumed);
         c.consumed = 0;
     }
     if c.offset < c.unsent.len() && c.connection > 0 && c.credit > 0 && c.status == UNSET {
@@ -286,7 +603,7 @@ pub fn call_drain(
         } else {
             0
         };
-        append_http2_frame_header(inout wire, STREAM, n, HTTP2_DATA_FRAME, flags);
+        append_http2_frame_header(inout wire, c.reader.stream_id, n, HTTP2_DATA_FRAME, flags);
         wire.extend(in c.unsent[c.offset..end]);
         c.offset = end;
         c.connection = c.connection -% n;
@@ -295,315 +612,465 @@ pub fn call_drain(
     wire
 }
 
-fn be(in bytes: Slice[u8]) -> u64 {
-    let mut n: u64 = 0;
-    for b in bytes {
-        n = (n << SHIFT) | widen_u64(b);
+pub fn call_compression(
+    inout c.{outbound, error, reply_started, started, server, response, accepts}: Call,
+    in name: Slice[u8]
+) -> u64 {
+    if c.error != OK || c.reply_started || (!c.server && c.started) || (c.server && !c.response) {
+        return BAD_STATE;
     }
-    n
+    let id = codec(in name);
+    if id == UNSET || (c.server && id != IDENTITY && (c.accepts & id) == 0) {
+        return BAD_HEADERS;
+    }
+    c.outbound = id;
+    OK
 }
 
-fn settings(
-    inout c.{settings, ready, credit, initial, max_payload, permit, control}: Call,
-    f: Http2Frame,
+// One peer per Call. The TLS owner negotiates h2 before handing off bytes.
+pub fn call_listen(max_message: u64) -> Call {
+    connection(max_message, true, false)
+}
+
+pub fn call_reply(
+    inout c.{
+        server,
+        error,
+        response,
+        reply_started,
+        control,
+        reader,
+        outbound,
+        can_index,
+        indexed,
+        reset_table
+    }: Call
+) -> u64 {
+    if !c.server || c.error != OK || !c.response || c.reply_started {
+        return BAD_STATE;
+    }
+    let mut block = ChunkSeq::new[u8]();
+    begin_headers(inout block, c.can_index, c.indexed, inout c.reset_table);
+    block.push(STATUS_OK_INDEX);
+    write_mime(inout block, c.can_index, inout c.indexed);
+    encoding_headers(inout block, c.outbound);
+    append_http2_frame_header(
+        inout c.control,
+        c.reader.stream_id,
+        block.len(),
+        HTTP2_HEADERS_FRAME,
+        HTTP2_END_HEADERS
+    );
+    c.control.extend(in block.as_slice());
+    c.reply_started = true;
+    OK
+}
+
+pub copy enum Service {
+    UnknownService,
+    ExportTraces,
+    ExportMetrics,
+    ExportLogs,
+    ArrowTraces,
+    ArrowMetrics,
+    ArrowLogs
+}
+
+const OTLP_TRACES_PATH: Str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+const OTLP_METRICS_PATH: Str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
+const OTLP_LOGS_PATH: Str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+const ARROW_TRACES_PATH: Str = "/opentelemetry.proto.experimental.arrow.v1.ArrowTracesService/ArrowTraces";
+const ARROW_METRICS_PATH: Str = "/opentelemetry.proto.experimental.arrow.v1.ArrowMetricsService/ArrowMetrics";
+const ARROW_LOGS_PATH: Str = "/opentelemetry.proto.experimental.arrow.v1.ArrowLogsService/ArrowLogs";
+
+pub fn call_service(in c: Call) -> Service {
+    if same(in c.route.as_slice(), in OTLP_TRACES_PATH.as_bytes()) {
+        return Service::ExportTraces;
+    }
+    if same(in c.route.as_slice(), in OTLP_METRICS_PATH.as_bytes()) {
+        return Service::ExportMetrics;
+    }
+    if same(in c.route.as_slice(), in OTLP_LOGS_PATH.as_bytes()) {
+        return Service::ExportLogs;
+    }
+    if same(in c.route.as_slice(), in ARROW_TRACES_PATH.as_bytes()) {
+        return Service::ArrowTraces;
+    }
+    if same(in c.route.as_slice(), in ARROW_METRICS_PATH.as_bytes()) {
+        return Service::ArrowMetrics;
+    }
+    if same(in c.route.as_slice(), in ARROW_LOGS_PATH.as_bytes()) {
+        return Service::ArrowLogs;
+    }
+    Service::UnknownService
+}
+
+// A sequential OTAP BatchTransport. The owner pumps authenticated HTTP/2
+// bytes and supplies elapsed time. A failed exchange never retries bytes
+// implicitly. The exporter decides whether and how to rebuild the batch.
+pub struct Exchange {
+    call: Call,
+    service: Service,
+    authority: ChunkSeq[u8],
+    coding: u64,
+    timeout_ns: u64,
+    waiting: bool,
+    retired: bool,
+    streams_opened: u64,
+    batch_id: u64,
+    status_code: u64,
+    status_message: ChunkSeq[u8]
+}
+
+const DEADLINE_EXCEEDED: u64 = 4;
+pub const RPC_ERROR: u64 = 16;
+
+pub fn exchange_new(service: Service, max_message: u64, timeout_ns: u64) -> Exchange {
+    Exchange {
+        call: call_dynamic(max_message, false),
+        service,
+        authority: ChunkSeq::new[u8](),
+        coding: IDENTITY,
+        timeout_ns,
+        waiting: false,
+        retired: false,
+        streams_opened: 0,
+        batch_id: 0,
+        status_code: UNSET,
+        status_message: ChunkSeq::new[u8]()
+    }
+}
+
+pub fn exchange_configure(
+    inout x.{call, retired, service, authority, coding}: Exchange,
+    in authority: Slice[u8],
+    in compression: Slice[u8]
+) -> u64 {
+    if x.call.started || x.retired {
+        return BAD_STATE;
+    }
+    let coding = codec(in compression);
+    if coding == UNSET || !valid(in authority) {
+        return BAD_HEADERS;
+    }
+    if x.service != Service::ArrowLogs
+        && x.service != Service::ArrowMetrics
+        && x.service != Service::ArrowTraces
+    {
+        return BAD_STATE;
+    }
+    x.authority.clear();
+    x.authority.extend(in authority);
+    x.coding = coding;
+    OK
+}
+
+pub fn exchange_feed(inout x.{call, retired, waiting}: Exchange, in bytes: Slice[u8]) -> u64 {
+    if x.retired {
+        return RECONNECT;
+    }
+    let result = call_feed(inout x.call, in bytes);
+    if result != OK {
+        x.retired = true;
+    }
+    if result == OK && !x.waiting && !x.call.body.is_empty() {
+        x.retired = true;
+        return UNEXPECTED_STATUS;
+    }
+    result
+}
+
+// A socket failure can occur without any HTTP/2 bytes. Keep the batch ID
+// visible and leave the retry decision to the caller.
+pub fn exchange_disconnect(inout x.{retired, waiting}: Exchange) {
+    x.retired = true;
+    x.waiting = false;
+}
+
+pub fn exchange_drain(inout x.{call, retired}: Exchange) -> ChunkSeq[u8] {
+    if x.retired {
+        return ChunkSeq::new[u8]();
+    }
+    call_drain(inout x.call)
+}
+
+pub fn exchange_submit(
+    inout x.{
+        call,
+        retired,
+        waiting,
+        authority,
+        coding,
+        service,
+        streams_opened,
+        batch_id,
+        status_code,
+        status_message
+    }: Exchange,
     in bytes: Slice[u8]
 ) -> u64 {
-    if f.stream_id != 0 || bytes.len() % SETTING_BYTES != 0 {
-        return BAD_FRAME;
+    if x.retired {
+        return RECONNECT;
     }
-    if (f.flags & ACK) != 0 {
-        if !c.settings || c.ready || bytes.try_get(0) != Option::None {
-            return BAD_FRAME;
-        }
-        c.ready = true;
-        return OK;
+    if x.waiting {
+        return WAIT_STATUS;
     }
-    c.settings = true;
-    let mut at: u64 = 0;
-    while at < bytes.len() {
-        let mid = at +% SETTING_ID_BYTES;
-        let end = at +% SETTING_BYTES;
-        let id = be(in bytes[at..mid]);
-        let v = be(in bytes[mid..end]);
-        if id == INITIAL_WINDOW {
-            if v > MAX_WINDOW {
-                return BAD_WINDOW;
-            }
-            c.credit = c.credit +% wrapping_i64(v) -% wrapping_i64(c.initial);
-            if c.credit > wrapping_i64(MAX_WINDOW) {
-                return BAD_WINDOW;
-            }
-            c.initial = v;
-        } else if id == MAX_FRAME_SIZE {
-            if !valid_http2_frame_size(v) {
-                return BAD_FRAME;
-            }
-            c.max_payload = smaller(v, MAX_READ);
-        } else if id == MAX_CONCURRENT {
-            c.permit = v > 0;
-        } else if id == ENABLE_PUSH && v != 0 {
-            return BAD_FRAME;
-        }
-        at = end;
+    if x.authority.is_empty() {
+        return BAD_STATE;
     }
-    append_http2_frame_header(inout c.control, 0, 0, SETTINGS, ACK);
-    OK
-}
-
-fn grant(inout c.{connection, started, credit}: Call, id: u32, in bytes: Slice[u8]) -> u64 {
-    if bytes.len() != INCREMENT_BYTES {
-        return BAD_FRAME;
+    if x.call.status != UNSET {
+        x.retired = true;
+        return RECONNECT;
     }
-    let n = be(in bytes) & widen_u64(HTTP2_STREAM_ID_MASK);
-    if n == 0 {
-        return BAD_WINDOW;
-    }
-    if id == 0 {
-        if n > MAX_WINDOW -% c.connection {
-            return BAD_WINDOW;
-        }
-        c.connection = c.connection +% n;
-    } else if id == STREAM && c.started {
-        c.credit = c.credit +% wrapping_i64(n);
-        if c.credit > wrapping_i64(MAX_WINDOW) {
-            return BAD_WINDOW;
-        }
-    } else {
-        return BAD_FRAME;
-    }
-    OK
-}
-
-fn replenish(inout dst: ChunkSeq[u8], id: u32, n: u64) {
-    append_http2_frame_header(inout dst, id, INCREMENT_BYTES, WINDOW_UPDATE, 0);
-    for i in 0..INCREMENT_BYTES {
-        dst.push(wrapping_u8(wrapping_shr_u64(
-            n,
-            wrapping_u32((INCREMENT_BYTES -% 1 -% i) *% widen_u64(SHIFT))
-        )));
-    }
-}
-
-fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if a.try_get(i) != b.try_get(i) {
-            return false;
-        }
-    }
-    true
-}
-
-fn headers(inout c: Call, in h: HpackHeaderBlock, last: bool) -> u64 {
-    let mut http = false;
-    let mut grpc = false;
-    let mut status = UNSET;
-    for i in 0..h.fields.len() {
-        let field = match h.fields.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => return BAD_HEADERS,
+    if !x.call.started {
+        x.call.outbound = x.coding;
+        let result = match x.service {
+            Service::ArrowTraces => call_start(
+                inout x.call,
+                in x.authority.as_slice(),
+                in ARROW_TRACES_PATH.as_bytes()
+            ),
+            Service::ArrowMetrics => call_start(
+                inout x.call,
+                in x.authority.as_slice(),
+                in ARROW_METRICS_PATH.as_bytes()
+            ),
+            Service::ArrowLogs =>
+                call_start(inout x.call, in x.authority.as_slice(), in ARROW_LOGS_PATH.as_bytes()),
+            _ => return BAD_STATE,
         };
-        let a = field.name_start;
-        let b = field.value_start;
-        let end = field.value_end;
-        if a == b {
-            return BAD_HEADERS;
-        }
-        if same(in h.bytes[a..b], in HTTP_STATUS.as_bytes()) {
-            if i != 0 || c.response || !same(in h.bytes[b..end], in HTTP_OK.as_bytes()) {
-                return BAD_HEADERS;
-            }
-            http = true;
-        } else if h.bytes.try_get(a) == Option::Some(PSEUDO) {
-            return BAD_HEADERS;
-        } else if same(in h.bytes[a..b], in MIME.as_bytes()) {
-            if grpc || c.response {
-                return BAD_HEADERS;
-            }
-            grpc = same(in h.bytes[b..end], in CONTENT_TYPE.as_bytes())
-                || same(in h.bytes[b..end], in CONTENT_TYPE_PROTO.as_bytes());
-            if !grpc {
-                return BAD_HEADERS;
-            }
-        } else if same(in h.bytes[a..b], in GRPC_STATUS.as_bytes()) {
-            if !last || status != UNSET || end == b || end -% b > STATUS_DIGITS {
-                return BAD_HEADERS;
-            }
-            status = 0;
-            for j in b..end {
-                let digit = octet(in h.bytes.as_slice(), j);
-                if digit < ZERO || digit > NINE {
-                    return BAD_HEADERS;
-                }
-                status = status *% BASE +% widen_u64(digit -% ZERO);
-            }
-            if status > MAX_STATUS {
-                return BAD_HEADERS;
-            }
-        }
-    }
-    if !c.response && (!http || !grpc) {
-        return BAD_HEADERS;
-    }
-    if c.response && !last {
-        return BAD_HEADERS;
-    }
-    if last && status == UNSET {
-        return BAD_HEADERS;
-    }
-    c.response = true;
-    c.status = status;
-    OK
-}
-
-fn validate_messages(inout c.{body, checked, max_message}: Call, final_block: bool) -> u64 {
-    let mut at = c.checked;
-    while at < c.body.len() {
-        if c.body.len() -% at < FRAME_HEADER_BYTES {
-            break;
-        }
-        let mut len: u64 = 0;
-        if otap_frame_header_parse(
-            in c.body[at..at +% FRAME_HEADER_BYTES],
-            c.max_message,
-            inout len
-        )
-            != OK
-        {
-            return BAD_MESSAGE;
-        }
-        let end = at +% FRAME_HEADER_BYTES +% len;
-        if end > c.body.len() {
-            break;
-        }
-        at = end;
-    }
-    c.checked = at;
-    if final_block && at != c.body.len() {
-        return BAD_MESSAGE;
-    }
-    OK
-}
-
-fn stream_frame(inout c: Call, in bytes: Slice[u8]) -> u64 {
-    let frame = match read_http2_stream_frame(inout c.reader, in bytes) {
-        Result::Ok(Option::Some(v)) => v,
-        _ => return BAD_FRAME,
-    };
-    let start = frame.payload_start;
-    let end = frame.payload_end;
-    let n = end -% start;
-    if frame.kind == Http2StreamFrameKind::Http2Data {
-        if !c.response || frame.end_stream {
-            return BAD_MESSAGE;
-        }
-        let charged = frame.next -% HTTP2_FRAME_HEADER_BYTES;
-        if charged > WINDOW -% c.consumed {
-            return BAD_WINDOW;
-        }
-        c.consumed = c.consumed +% charged;
-        let limit = c.max_message +% FRAME_HEADER_BYTES +% MAX_READ;
-        if c.cursor > 0 && c.body.len() +% n > limit {
-            let mut pending = ChunkSeq::new[u8]();
-            pending.extend(in c.body[c.cursor..c.body.len()]);
-            swap(inout c.body, inout pending);
-            c.checked = c.checked -% c.cursor;
-            c.cursor = 0;
-        }
-        if c.body.len() +% n > limit {
-            return OVER_LIMIT;
-        }
-        c.body.extend(in bytes[start..end]);
-        return validate_messages(inout c, false);
-    }
-    if n > MAX_HEADERS -% c.block.len() {
-        return OVER_LIMIT;
-    }
-    c.block.extend(in bytes[start..end]);
-    if frame.end_headers {
-        let limits = HpackLimits {
-            max_block_bytes: MAX_HEADERS,
-            max_fields: MAX_FIELDS,
-            max_header_list_bytes: MAX_HEADERS
-        };
-        let h = match decode_hpack_zero(inout c.decoder, in c.block.as_slice(), limits) {
-            Result::Ok(v) => v,
-            Result::Err(_) => return BAD_HEADERS,
-        };
-        c.block.clear();
-        let result = headers(inout c, in h, frame.end_stream);
         if result != OK {
+            if result == RECONNECT {
+                x.retired = true;
+            }
             return result;
         }
-        if frame.end_stream {
-            return validate_messages(inout c, true);
-        }
+        x.streams_opened = x.streams_opened +% 1;
     }
+    let queued = call_batch(inout x.call, in bytes, 1);
+    if queued == OK {
+        x.waiting = true;
+        x.batch_id = x.call.pending.try_get(0).unwrap_or(0);
+        x.status_code = UNSET;
+        x.status_message.clear();
+    } else if queued != WAIT_CREDIT {
+        x.retired = true;
+    }
+    queued
+}
+
+pub fn exchange_poll(
+    inout x.{call, waiting, retired, timeout_ns, status_code, status_message}: Exchange,
+    elapsed_ns: u64
+) -> u64 {
+    if !x.waiting {
+        return BAD_STATE;
+    }
+    let mut id: u64 = 0;
+    let mut code: u64 = 0;
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    let mut result = acknowledge(inout x.call, inout id, inout code, inout start, inout end);
+    if result == WAIT_STATUS {
+        if elapsed_ns < x.timeout_ns {
+            return WAIT_STATUS;
+        }
+        result = STATUS_TIMEOUT;
+    }
+    x.waiting = false;
+    if result != OK {
+        x.retired = true;
+        if result == STREAM_CLOSED && x.call.status != OK && x.call.status != UNSET {
+            return RPC_ERROR;
+        }
+        return result;
+    }
+    x.status_code = widen_u64(wrapping_u32(code));
+    x.status_message.extend(in x.call.message[start..end]);
+    x.retired = x.status_code != OK || x.call.status != UNSET || !x.call.body.is_empty();
     OK
 }
 
-fn process(inout c: Call, f: Http2Frame, in bytes: Slice[u8]) -> u64 {
-    if !c.settings && f.kind != SETTINGS {
-        return BAD_FRAME;
+// Drive one batch across arbitrary TLS fragments. Start with empty input.
+// Retain the same batch until OK or an error. A pending status is never
+// resubmitted, even when the peer sends only a WINDOW_UPDATE.
+pub fn exchange_step(
+    inout x: Exchange,
+    in batch: Slice[u8],
+    in plaintext: Slice[u8],
+    elapsed_ns: u64
+) -> u64 {
+    if x.retired {
+        return RECONNECT;
     }
-    if http2_stream_awaits_continuation(in c.reader) && f.kind != HTTP2_CONTINUATION_FRAME {
-        return BAD_HEADERS;
-    }
-    let start = HTTP2_FRAME_HEADER_BYTES;
-    if f.kind == SETTINGS {
-        return settings(inout c, f, in bytes[start..f.next]);
-    }
-    if f.kind == WINDOW_UPDATE {
-        return grant(inout c, f.stream_id, in bytes[start..f.next]);
-    }
-    if f.kind == PING {
-        if f.stream_id != 0 || f.next -% start != PING_BYTES {
-            return BAD_FRAME;
+    if plaintext.len() > 0 {
+        let received = exchange_feed(inout x, in plaintext);
+        if received != OK {
+            return received;
         }
-        if (f.flags & ACK) == 0 {
-            append_http2_frame_header(inout c.control, 0, PING_BYTES, PING, ACK);
-            c.control.extend(in bytes[start..f.next]);
+    }
+    if x.waiting {
+        return exchange_poll(inout x, elapsed_ns);
+    }
+    if elapsed_ns >= x.timeout_ns {
+        exchange_disconnect(inout x);
+        return STATUS_TIMEOUT;
+    }
+    let result = exchange_submit(inout x, in batch);
+    if result == OK { WAIT_STATUS } else { result }
+}
+
+// Flush all frames currently permitted by the peer's flow control before
+// blocking on the next read. Keep the preface queued throughout TLS setup.
+pub fn exchange_flush(inout x: Exchange, connected: bool) -> ChunkSeq[u8] {
+    let mut wire = ChunkSeq::new[u8]();
+    if connected {
+        loop {
+            let frame = exchange_drain(inout x);
+            if frame.is_empty() {
+                break;
+            }
+            wire.extend(in frame.as_slice());
         }
-    } else if f.kind == GOAWAY || f.kind == HTTP2_RESET_FRAME {
-        return PEER_RESET;
-    } else if f.kind == PUSH_PROMISE {
-        return BAD_FRAME;
-    } else if f.kind == HTTP2_DATA_FRAME
-        || f.kind == HTTP2_HEADERS_FRAME
-        || f.kind == HTTP2_CONTINUATION_FRAME
+    }
+    wire
+}
+
+pub fn exchange_retryable(in x: Exchange) -> bool {
+    x.status_code == wrapping_u64(RESOURCE_EXHAUSTED)
+        || x.status_code == wrapping_u64(UNAVAILABLE)
+        || x.status_code == DEADLINE_EXCEEDED
+}
+
+// Call only after replacing the underlying TLS connection. Preserve the last
+// decision and batch ID until another submit succeeds.
+pub fn exchange_reconnect(inout x.{call, retired, waiting}: Exchange) -> u64 {
+    if !x.retired {
+        return BAD_STATE;
+    }
+    let limit = x.call.max_message;
+    x.call = call_dynamic(limit, false);
+    x.waiting = false;
+    x.retired = false;
+    OK
+}
+
+// The host decodes and reserves space for exactly one unary export.
+// On acceptance drain the empty protobuf reply before finishing with OK.
+// Rejections carry a terminal gRPC status without a response message.
+pub fn call_unary(inout c: Call, queue_state: u64, elapsed_ns: u64, timeout_ns: u64) -> u64 {
+    if !c.server || !c.reader.ended || c.reply_started || c.error != OK {
+        return BAD_STATE;
+    }
+    let service = call_service(in c);
+    if service != Service::ExportLogs
+        && service != Service::ExportMetrics
+        && service != Service::ExportTraces
     {
-        if f.stream_id != STREAM || !c.started {
-            return BAD_FRAME;
-        }
-        return stream_frame(inout c, in bytes);
+        return BAD_STATE;
     }
-    OK
+    if c.delivered != 1 || !c.body.is_empty() {
+        return BAD_MESSAGE;
+    }
+    if queue_state == FULL && elapsed_ns < timeout_ns {
+        return WAIT_ADMISSION;
+    }
+    if queue_state != RESERVED && queue_state != CLOSED && queue_state != FULL {
+        return BAD_STATE;
+    }
+    let result = call_reply(inout c);
+    if result != OK {
+        return result;
+    }
+    if queue_state == RESERVED {
+        return call_send(inout c, in EMPTY.as_bytes(), false);
+    }
+    if queue_state == CLOSED {
+        return finish(inout c, wrapping_u64(UNAVAILABLE), in CLOSED_MESSAGE.as_bytes());
+    }
+    finish(inout c, wrapping_u64(RESOURCE_EXHAUSTED), in FULL_MESSAGE.as_bytes())
 }
 
-fn receive(inout c: Call, in bytes: Slice[u8]) -> u64 {
-    if bytes.len() > MAX_READ || c.control.len() > MAX_READ {
-        return OVER_LIMIT;
+// Trailers follow the final DATA fragment even when flow control stalls.
+pub fn call_finish(inout c: Call, status: u64) -> u64 {
+    finish(inout c, status, in EMPTY.as_bytes())
+}
+
+pub fn call_finish_reason(inout c: Call, status: u64, in reason: Slice[u8]) -> u64 {
+    finish(inout c, status, in reason)
+}
+
+fn finish(
+    inout c.{
+        server,
+        error,
+        reply_started,
+        half_closed,
+        offset,
+        unsent,
+        control,
+        reader,
+        max_payload,
+        reset_table,
+        status
+    }: Call,
+    status: u64,
+    in reason: Slice[u8]
+) -> u64 {
+    if !c.server || c.error != OK || !c.reply_started || c.half_closed || status > MAX_STATUS {
+        return BAD_STATE;
     }
-    let mut input = ChunkSeq::new[u8]();
-    swap(inout input, inout c.incoming);
-    input.extend(in bytes);
-    let mut at: u64 = 0;
-    while at < input.len() {
-        let f = match read_http2_frame(in input[at..input.len()], MAX_FRAME) {
-            Result::Ok(Option::Some(v)) => v,
-            Result::Ok(Option::None) => break,
-            Result::Err(_) => return BAD_FRAME,
-        };
-        let end = at +% f.next;
-        let code = process(inout c, f, in input[at..end]);
-        if code != OK {
-            return code;
+    if c.offset != c.unsent.len() {
+        return WAIT_CREDIT;
+    }
+    let digits: u64 = if status < BASE { 1 } else { STATUS_DIGITS };
+    let mut block = ChunkSeq::new[u8]();
+    if c.reset_table {
+        block.push(ZERO_TABLE);
+    }
+    block.extend(in STATUS_NAME.as_bytes());
+    block.push(wrapping_u8(digits));
+    if digits == STATUS_DIGITS {
+        block.push(ZERO +% wrapping_u8(status / BASE));
+    }
+    block.push(ZERO +% wrapping_u8(status % BASE));
+    if !reason.is_empty() {
+        let limit = reason_limit(digits);
+        if reason.len() > limit {
+            return OVER_LIMIT;
         }
+        if !is_utf8(in reason, 0, reason.len()) {
+            return BAD_MESSAGE;
+        }
+        let mut encoded = ChunkSeq::new[u8]();
+        if !encode_reason(inout encoded, in reason, limit) {
+            return OVER_LIMIT;
+        }
+        block.push(LITERAL_NAME);
+        literal(inout block, in GRPC_MESSAGE.as_bytes());
+        literal(inout block, in encoded.as_slice());
+    }
+    // END_STREAM belongs to HEADERS. Only the final fragment ends the block.
+    let mut at: u64 = 0;
+    while at < block.len() {
+        let n = smaller(c.max_payload, block.len() -% at);
+        let end = at +% n;
+        let kind = if at == 0 {
+            HTTP2_HEADERS_FRAME
+        } else {
+            HTTP2_CONTINUATION_FRAME
+        };
+        let mut flags: u8 = if at == 0 { HTTP2_END_STREAM } else { 0 };
+        if end == block.len() {
+            flags = flags | HTTP2_END_HEADERS;
+        }
+        append_http2_frame_header(inout c.control, c.reader.stream_id, n, kind, flags);
+        c.control.extend(in block[at..end]);
         at = end;
     }
-    c.incoming.extend(in input[at..input.len()]);
+    c.reset_table = false;
+    c.status = status;
+    c.half_closed = true;
     OK
 }
 
@@ -617,7 +1084,17 @@ pub fn call_feed(inout c: Call, in bytes: Slice[u8]) -> u64 {
 }
 
 pub fn call_next(
-    inout c.{message, has_message, error, body, cursor, max_message, checked}: Call
+    inout c.{
+        message,
+        has_message,
+        delivered,
+        error,
+        body,
+        cursor,
+        max_message,
+        checked,
+        inbound
+    }: Call
 ) -> bool {
     c.message.clear();
     c.has_message = false;
@@ -625,13 +1102,12 @@ pub fn call_next(
         return false;
     }
     let mut len: u64 = 0;
-    if otap_frame_header_parse(
+    let kind = otap_frame_header_parse(
         in c.body[c.cursor..c.cursor +% FRAME_HEADER_BYTES],
         c.max_message,
         inout len
-    )
-        != OK
-    {
+    );
+    if kind != OK && kind != FRAME_COMPRESSED {
         return false;
     }
     let start = c.cursor +% FRAME_HEADER_BYTES;
@@ -639,8 +1115,18 @@ pub fn call_next(
     if end > c.body.len() {
         return false;
     }
-    c.message.extend(in c.body[start..end]);
+    if kind == FRAME_COMPRESSED {
+        if c.inbound == IDENTITY
+            || !expand(inout c.message, in c.body[start..end], c.inbound, c.max_message)
+        {
+            c.error = BAD_MESSAGE;
+            return false;
+        }
+    } else {
+        c.message.extend(in c.body[start..end]);
+    }
     c.has_message = true;
+    c.delivered = c.delivered +% 1;
     c.cursor = end;
     if c.cursor == c.body.len() {
         c.body.clear();

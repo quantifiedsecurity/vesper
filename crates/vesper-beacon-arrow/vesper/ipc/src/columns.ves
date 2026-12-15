@@ -1,0 +1,373 @@
+// Turn typed OTAP cells into unpadded Arrow buffers. The stream encoder
+// owns framing, compression and the final validation of the column tree.
+use self::{
+    Writer, stream_new, stream_schema, stream_encode, DICTIONARY, RECORD, MAX_BODY, MAX_ROWS, bitmap
+};
+use self::flat::{Error, check, BYTE, SHORT, WORD, LONG};
+use self::schema::{Column, Type, MAX_FIELDS, BITS};
+use @vesper/beacon-arrow::proto::is_utf8;
+
+const BATCH_LIMIT: u64 = 65536;
+const BYTE_KEYS: u64 = 256;
+const SHORT_KEYS: u64 = 65536;
+const FULL: u8 = 255;
+const NULL: i64 = -1;
+const FIRST_TABLE: u64 = 16;
+const LOAD_FACTOR: u64 = 2;
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+
+pub copy struct Entry {
+    id: u64,
+    key: u64,
+    start: u64,
+    len: u64,
+    hash: u64
+}
+
+// One open-addressed lookup table for the schema. Keys are assigned
+// in first-seen order within each dictionary, independent of hash order.
+pub struct Dictionaries {
+    sizes: ChunkSeq[u64],
+    slots: ChunkSeq[u64],
+    entries: ChunkSeq[Entry],
+    arena: ChunkSeq[u8]
+}
+
+pub fn dictionaries() -> Dictionaries {
+    let mut sizes = ChunkSeq::new[u64]();
+    sizes.resize(MAX_FIELDS, 0);
+    let mut slots = ChunkSeq::new[u64]();
+    slots.resize(FIRST_TABLE, 0);
+    Dictionaries { sizes, slots, entries: ChunkSeq::new[Entry](), arena: ChunkSeq::new[u8]() }
+}
+
+fn equal(in arena: Slice[u8], start: u64, in value: Slice[u8]) -> bool {
+    for i in 0..value.len() {
+        if arena.try_get(start +% i) != value.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn grow(inout d: Dictionaries) {
+    let size = d.slots.len() *% LOAD_FACTOR;
+    d.slots.clear();
+    d.slots.resize(size, 0);
+    let mut next: u64 = 0;
+    for e in d.entries.as_slice() {
+        let mut i = e.hash & (size -% 1);
+        while d.slots.try_get(i).unwrap_or(0) != 0 {
+            i = (i +% 1) & (size -% 1);
+        }
+        next = next +% 1;
+        let _ = d.slots.try_set(i, next);
+    }
+}
+
+fn intern(
+    inout d: Dictionaries,
+    id: u64,
+    in value: Slice[u8],
+    limit: u64
+) -> u64 eff [Fail[Error]] {
+    check(id < MAX_FIELDS && is_utf8(in value, 0, value.len()));
+    let mut hash = FNV_OFFSET ^ id;
+    for byte in value {
+        hash = (hash ^ widen_u64(byte)) *% FNV_PRIME;
+    }
+    if d.entries.len() *% LOAD_FACTOR >= d.slots.len() {
+        grow(inout d);
+    }
+    let mask = d.slots.len() -% 1;
+    let mut i = hash & mask;
+    loop {
+        let pos = d.slots.try_get(i).unwrap_or(0);
+        if pos == 0 {
+            break;
+        }
+        let e = match d.entries.try_get(pos -% 1) {
+            Option::Some(e) => e,
+            Option::None => Fail::raise(Error::InvalidIpc),
+        };
+        if e.id == id
+            && e.hash == hash
+            && e.len == value.len()
+            && equal(in d.arena.as_slice(), e.start, in value)
+        {
+            return e.key;
+        }
+        i = (i +% 1) & mask;
+    }
+    let key = d.sizes.try_get(id).unwrap_or(0);
+    if key >= limit {
+        return limit;
+    }
+    check(value.len() <= MAX_BODY -% d.arena.len());
+    d.entries.push(Entry { id, key, start: d.arena.len(), len: value.len(), hash });
+    d.arena.extend(in value);
+    let _ = d.slots.try_set(i, d.entries.len());
+    let _ = d.sizes.try_set(id, key +% 1);
+    key
+}
+
+struct Batch {
+    nodes: ChunkSeq[u64],
+    ranges: ChunkSeq[u64],
+    bytes: ChunkSeq[u8]
+}
+
+fn batch() -> Batch {
+    Batch { nodes: ChunkSeq::new[u64](), ranges: ChunkSeq::new[u64](), bytes: ChunkSeq::new[u8]() }
+}
+
+impl Batch {
+    fn reserve(inout self, len: u64, fill: u8) -> u64 eff [Fail[Error]] {
+        let start = self.bytes.len();
+        check(len <= MAX_BODY -% start);
+        self.ranges.push(start);
+        self.ranges.push(len);
+        self.bytes.resize(start +% len, fill);
+        start
+    }
+
+    fn bit(inout self, start: u64, row: u64) {
+        let i = start +% row / BITS;
+        let mask = wrapping_u8(wrapping_shl_u64(1, wrapping_u32(row % BITS)));
+        let _ = self.bytes.try_set(i, self.bytes.try_get(i).unwrap_or(0) | mask);
+    }
+
+    fn mask(inout self, rows: u64, nulls: u64) -> u64 eff [Fail[Error]] {
+        self.nodes.push(rows);
+        self.nodes.push(nulls);
+        self.reserve(bitmap(rows), if nulls == 0 { FULL } else { 0 })
+    }
+
+    fn offsets(inout self, rows: u64) -> u64 eff [Fail[Error]] {
+        self.reserve(if rows == 0 { 0 } else { (rows +% 1) *% WORD }, 0)
+    }
+
+    fn copy(inout self, in data: Slice[u8]) eff [Fail[Error]] {
+        let start = self.reserve(data.len(), 0);
+        let _ = self.bytes.try_copy_from(start, in data);
+    }
+}
+
+fn column(
+    inout b: Batch,
+    inout d: Dictionaries,
+    col: Column,
+    cap: u64,
+    in lengths: Slice[i64],
+    in raw: Slice[u8],
+    inout cursor: u64
+) -> bool eff [Fail[Error]] {
+    let rows = lengths.len();
+    let mut nulls: u64 = 0;
+    for n in lengths {
+        if n == NULL {
+            check(col.nullable);
+            nulls = nulls +% 1;
+        } else {
+            check(n >= 0);
+        }
+    }
+    let mask = b.mask(rows, nulls);
+    let list = col.tag == Type::List;
+    let variable = list || col.tag == Type::Binary || (col.tag == Type::Utf8 && !col.dictionary);
+    let boolean = col.tag == Type::Boolean;
+    let width = if col.dictionary {
+        col.key_width
+    } else {
+        col.width
+    };
+    let start = if variable {
+        b.offsets(rows)
+    } else if boolean {
+        b.reserve(bitmap(rows), 0)
+    } else {
+        b.reserve(rows *% width, 0)
+    };
+    let mut limit = if width == BYTE { BYTE_KEYS } else { SHORT_KEYS };
+    if cap < limit {
+        limit = cap;
+    }
+    let initial = cursor;
+    let mut row: u64 = 0;
+    for n in lengths {
+        if n != NULL {
+            let len = wrapping_u64(n);
+            check(len <= raw.len() -% cursor);
+            let end = cursor +% len;
+            if nulls > 0 {
+                b.bit(mask, row);
+            }
+            if col.dictionary {
+                let key = intern(inout d, col.id, in raw[cursor..end], limit);
+                if key == limit {
+                    return false;
+                }
+                if width == BYTE {
+                    let _ = b.bytes.try_set(start +% row, wrapping_u8(key));
+                } else {
+                    check(width == SHORT);
+                    let _ = b.bytes.try_write_u16_le(start +% row *% width, wrapping_u16(key));
+                }
+            } else if boolean {
+                check(len == BYTE);
+                let value = raw.try_get(cursor).unwrap_or(0);
+                check(value <= 1);
+                if value == 1 {
+                    b.bit(start, row);
+                }
+            } else if list {
+                check(len % LONG == 0);
+            } else if !variable {
+                check(len == width);
+                let _ = b.bytes.try_copy_from(start +% row *% width, in raw[cursor..end]);
+            }
+            cursor = end;
+        }
+        row = row +% 1;
+        if variable {
+            let used = cursor -% initial;
+            let offset = if list { used / LONG } else { used };
+            let _ = b.bytes.try_write_u32_le(start +% row *% WORD, wrapping_u32(offset));
+        }
+    }
+    if variable {
+        if list {
+            let count = (cursor -% initial) / LONG;
+            check(count <= MAX_ROWS);
+            let _ = b.mask(count, 0);
+        }
+        b.copy(in raw[initial..cursor]);
+    }
+    true
+}
+
+fn assemble_columns(
+    inout w: Writer,
+    inout b: Batch,
+    rows: u64,
+    in lengths: Slice[i64],
+    in data: Slice[u8]
+) -> bool eff [Fail[Error]] {
+    let mut first: u64 = 0;
+    let mut cursor: u64 = 0;
+    let mut item = false;
+    for col in w.stream.layout.cols.as_slice() {
+        if item {
+            check(col.width == LONG);
+            item = false;
+        } else if col.tag == Type::Structure {
+            let _ = b.mask(rows, 0);
+        } else {
+            let end = first +% rows;
+            check(end <= lengths.len());
+            if !column(
+                inout b,
+                inout w.dictionaries,
+                col,
+                w.cap,
+                in lengths[first..end],
+                in data,
+                inout cursor
+            ) {
+                return false;
+            }
+            first = end;
+            item = col.tag == Type::List;
+        }
+    }
+    check(!item && first == lengths.len() && cursor == data.len());
+    true
+}
+
+fn emit(
+    inout w: Writer,
+    in b: Batch,
+    kind: u64,
+    count: u64,
+    id: u64,
+    delta: bool
+) eff [Fail[Error]] {
+    check(stream_encode(
+        inout w.stream,
+        kind,
+        count,
+        id,
+        delta,
+        w.compressed,
+        in b.nodes.as_slice(),
+        in b.ranges.as_slice(),
+        in b.bytes.as_slice()
+    ));
+    check(w.stream.wire.len() <= MAX_BODY -% w.wire.len());
+    w.wire.extend(in w.stream.wire.as_slice());
+}
+
+fn send_dictionary(inout w: Writer, col: Column) eff [Fail[Error]] {
+    let count = w.dictionaries.sizes.try_get(col.id).unwrap_or(0);
+    if col.loaded && count == col.cardinality {
+        return;
+    }
+    let rows = count -% col.cardinality;
+    let mut b = batch();
+    let _ = b.mask(rows, 0);
+    let offsets = b.offsets(rows);
+    let start = b.bytes.len();
+    let mut i: u64 = 0;
+    for e in w.dictionaries.entries.as_slice() {
+        if e.id == col.id && e.key >= col.cardinality {
+            check(e.len <= MAX_BODY -% b.bytes.len());
+            b.bytes.extend(in w.dictionaries.arena[e.start..e.start +% e.len]);
+            i = i +% 1;
+            let _ = b.bytes
+                .try_write_u32_le(offsets +% i *% WORD, wrapping_u32(b.bytes.len() -% start));
+        }
+    }
+    b.ranges.push(start);
+    b.ranges.push(b.bytes.len() -% start);
+    emit(inout w, in b, DICTIONARY, rows, col.id, col.loaded);
+}
+
+fn open(inout w: Writer) eff [Fail[Error]] {
+    check(stream_schema(inout w.stream, w.payload, w.plain));
+    w.wire.extend(in w.stream.wire.as_slice());
+}
+
+pub fn assemble(
+    inout w: Writer,
+    rows: u64,
+    in lengths: Slice[i64],
+    in data: Slice[u8]
+) eff [Fail[Error]] {
+    check(rows <= BATCH_LIMIT && data.len() <= MAX_BODY);
+    let continuing = w.stream.started;
+    if !continuing {
+        open(inout w);
+    }
+    let mut b = batch();
+    if !assemble_columns(inout w, inout b, rows, in lengths, in data) {
+        // All dictionaries of this payload must change generation together.
+        check(continuing);
+        w.stream = stream_new();
+        w.dictionaries = dictionaries();
+        w.generation = w.generation +% 1;
+        open(inout w);
+        b = batch();
+        check(assemble_columns(inout w, inout b, rows, in lengths, in data));
+    }
+    for i in 0..w.stream.layout.cols.len() {
+        let col = match w.stream.layout.cols.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => Fail::raise(Error::InvalidIpc),
+        };
+        if col.dictionary {
+            send_dictionary(inout w, col);
+        }
+    }
+    emit(inout w, in b, RECORD, rows, 0, false);
+}
