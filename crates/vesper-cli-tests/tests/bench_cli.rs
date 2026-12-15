@@ -575,3 +575,104 @@ fn hardware_metric_implies_pmu_and_unavailable_or_insufficient_evidence_cannot_p
         assert_eq!(fs::read(&source).unwrap(), source_text.as_bytes());
     }
 }
+
+/// The measured windows of an `--expect-zero-alloc` run: `ALLOC_SAMPLES` epochs
+/// after `ALLOC_WARMUP` epochs, four windows (A B B A) per epoch.
+const ALLOC_SAMPLES: &str = "6";
+const ALLOC_WARMUP: &str = "1";
+const ALLOC_MEASURED_WINDOWS: u64 = 24;
+
+fn zero_alloc_args<'a>(candidate: &'a Path, baseline: &'a Path) -> Vec<&'a str> {
+    vec![
+        path(candidate),
+        "--baseline",
+        path(baseline),
+        "--baseline-entry",
+        "reference",
+        "--samples",
+        ALLOC_SAMPLES,
+        "--warmup",
+        ALLOC_WARMUP,
+        "--iterations",
+        "8",
+        "--expect-zero-alloc",
+    ]
+}
+
+/// The harness allocates inside the measurement loop (it records every window
+/// into growing sequences), yet a scalar kernel's counters read zero over all
+/// of the measured windows: the counters belong to the kernel library's own
+/// runtimes, so the harness's storage is outside the evidence, and the gate
+/// passes (#7866).
+#[test]
+fn zero_alloc_gate_passes_on_scalar_kernels_and_the_harness_stays_outside_the_counters() {
+    let fixture = Fixture::new();
+    let candidate = fixture.source("candidate.ves", "fn main()->u64{42}");
+    let baseline = fixture.source("baseline.ves", "fn reference()->u64{41}");
+    let mut args = zero_alloc_args(&candidate, &baseline);
+    args.push("--json");
+    let output = run(&args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data = report(&output);
+    let allocation = &data["allocation"];
+    assert_eq!(allocation["status"], "zero");
+    assert_eq!(allocation["allocating_windows"], 0);
+    assert_eq!(allocation["measured_windows"], ALLOC_MEASURED_WINDOWS);
+    for word in ["allocations", "reallocations", "deallocations", "bytes"] {
+        assert_eq!(allocation[word], "0", "{word}");
+    }
+    assert_eq!(data["evidence"]["zero_allocation"], "zero");
+}
+
+#[test]
+fn zero_alloc_text_names_the_windows_and_the_passed_gate() {
+    let fixture = Fixture::new();
+    let candidate = fixture.source("candidate.ves", "fn main()->u64{42}");
+    let baseline = fixture.source("baseline.ves", "fn reference()->u64{41}");
+    let output = run(&zero_alloc_args(&candidate, &baseline));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    let expected = format!(
+        "allocations in measured windows: 0 (0 of {ALLOC_MEASURED_WINDOWS} windows allocated); zero-allocation gate passed"
+    );
+    assert!(text.contains(&expected), "{text}");
+}
+
+/// Without `--expect-zero-alloc` no counters are built in and no allocation
+/// evidence is claimed.
+#[test]
+fn allocation_evidence_is_absent_unless_requested() {
+    let fixture = Fixture::new();
+    let candidate = fixture.source("candidate.ves", "fn main()->u64{42}");
+    let baseline = fixture.source("baseline.ves", "fn reference()->u64{41}");
+    let output = run(&[
+        path(&candidate),
+        "--baseline",
+        path(&baseline),
+        "--baseline-entry",
+        "reference",
+        "--samples",
+        ALLOC_SAMPLES,
+        "--warmup",
+        ALLOC_WARMUP,
+        "--iterations",
+        "8",
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data = report(&output);
+    assert!(data.get("allocation").is_none());
+    assert_eq!(data["evidence"]["zero_allocation"], "unavailable");
+}
