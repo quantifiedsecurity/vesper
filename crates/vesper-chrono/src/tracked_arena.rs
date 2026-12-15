@@ -15,7 +15,7 @@
 //! untouched shards across epochs. The serialized delta owns its bytes.
 //! Shards are whole pages (a power of two, up to 1 MiB).
 //!
-//! This crate contains no unsafe code; it hands out a raw pointer
+//! This module hands out a raw pointer
 //! ([`TrackedArena::as_mut_ptr`]) and the caller's own unsafe stores are what
 //! the tracking catches. Rust ownership of the arena is not evidence that
 //! the Vesper source rules for region writes are implemented.
@@ -24,6 +24,8 @@ use std::{io, rc::Rc};
 use vesper_fiber_abi::write_watch::{Mechanism, PageSnapshot, TrackedRegion};
 
 use crate::arena::{ArenaDelta, ArenaError, MAX_SHARD_LEN, MIN_SHARD_LEN};
+#[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+use crate::port::AsyncWatch;
 use crate::ring::{FlightRecorder, RecordError};
 
 /// Errors of a [`TrackedArena`].
@@ -117,6 +119,9 @@ impl TrackedCheckpoint {
 /// Checkpointable memory tracked by the kernel. See the module docs.
 #[derive(Debug)]
 pub struct TrackedArena {
+    // Field order matters. The watch must drop before its mapping.
+    #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+    watch: Option<AsyncWatch>,
     region: TrackedRegion,
     len: usize,
     shard_len: usize,
@@ -139,17 +144,39 @@ impl TrackedArena {
         Self::with_region(len, shard_len, TrackedRegion::new_async_wp)
     }
 
+    /// Require Vesper's Linux asynchronous write watch. The kernel must
+    /// support user-mode userfaultfd with WP_ASYNC and PAGEMAP_SCAN.
+    /// As for the portable constructors, quiesce raw writers before
+    /// taking a checkpoint or replaying a delta.
+    #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+    pub fn new_vesper_async_wp(len: usize, shard_len: usize) -> Result<Self, TrackedArenaError> {
+        let mut arena = Self::unarmed(len, shard_len, TrackedRegion::new)?;
+        let (base, end) = arena.region.range();
+        arena.watch = Some(AsyncWatch::register((base as u64, end as u64))?);
+        Ok(arena)
+    }
+
     fn with_region(
+        len: usize,
+        shard_len: usize,
+        create: fn(usize) -> io::Result<TrackedRegion>,
+    ) -> Result<Self, TrackedArenaError> {
+        let mut arena = Self::unarmed(len, shard_len, create)?;
+        arena.region.arm()?;
+        Ok(arena)
+    }
+
+    fn unarmed(
         len: usize,
         shard_len: usize,
         create: fn(usize) -> io::Result<TrackedRegion>,
     ) -> Result<Self, TrackedArenaError> {
         let page = vesper_fiber_abi::write_watch::page_size();
         let count = Self::shard_count_for(len, shard_len, page)?;
-        let mut region = create(count * shard_len)?;
-        region.arm()?;
         Ok(Self {
-            region,
+            #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+            watch: None,
+            region: create(count * shard_len)?,
             len,
             shard_len,
             epoch: 0,
@@ -294,6 +321,10 @@ impl TrackedArena {
     }
     /// How writes are tracked on this host.
     pub fn mechanism(&self) -> Mechanism {
+        #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+        if self.watch.is_some() {
+            return Mechanism::AsyncWriteProtect;
+        }
         self.region.mechanism()
     }
     /// Write faults serviced for this arena (Unix; 0 on Windows).
@@ -328,6 +359,15 @@ impl TrackedArena {
     /// epoch (the region keeps tracking).
     fn dirty_shards(&mut self) -> Result<Vec<u32>, TrackedArenaError> {
         let per_shard = self.shard_len / self.region.page_size();
+        #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+        if let Some(watch) = &self.watch {
+            return Ok(crate::port::vesper::chrono_tracked_arena_dirty(
+                self.shards as u64,
+                per_shard as u64,
+                &self.pending,
+                &watch.take_dirty()?,
+            ));
+        }
         let mut dirty = vec![false; self.shards];
         for &index in &self.pending {
             dirty[index as usize] = true;
@@ -344,6 +384,14 @@ impl TrackedArena {
             .map(|(i, _)| i as u32)
             .collect())
     }
+    fn discard_writes(&mut self) -> io::Result<()> {
+        #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+        if let Some(watch) = &self.watch {
+            return watch.take_dirty().map(drop);
+        }
+        self.region.take_dirty().map(drop)
+    }
+
     fn shard_bytes(&self, index: u32) -> Result<Vec<u8>, TrackedArenaError> {
         let mut bytes = vec![0; self.shard_len];
         self.region
@@ -431,7 +479,7 @@ impl TrackedArena {
         // of the abandoned epoch that the delta did not overwrite are lost
         // from tracking as well, so a replica should not mix local writes
         // with replay.
-        self.region.take_dirty()?;
+        self.discard_writes()?;
         self.retained = None;
         self.pending.clear();
         self.epoch = delta.epoch;
@@ -455,7 +503,7 @@ impl TrackedArena {
                 self.region.write(*i as usize * self.shard_len, bytes)?;
             }
         }
-        self.region.take_dirty()?;
+        self.discard_writes()?;
         self.retained = None;
         self.pending.clear();
         self.epoch = image.epoch;

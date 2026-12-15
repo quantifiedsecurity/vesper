@@ -153,6 +153,20 @@ mod native {
                 assert!(!resumed.take_dirty_stack_pages().unwrap().is_empty());
             }
             assert_eq!(finish_read(resumed), expected);
+            #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+            {
+                let mut restored = c1.restore_image_vesper(spawn(ARG)).unwrap().activation;
+                if tracking {
+                    assert!(restored.take_dirty_stack_pages().unwrap().is_empty());
+                } else {
+                    assert!(restored.take_dirty_stack_pages().is_err());
+                }
+                let mut resumed = parked(resume_value(restored, 0));
+                if tracking {
+                    assert!(!resumed.take_dirty_stack_pages().unwrap().is_empty());
+                }
+                assert_eq!(finish_read(resumed), expected);
+            }
             assert_eq!(unsafe { *clock }, 1, "{opt:?}: a direct handler re-ran");
 
             // Re-execution of the same checkpoint does run it again, which

@@ -568,6 +568,47 @@ mod native {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    #[derive(Debug)]
+    enum StackWatch {
+        Rust(AsyncRangeWatch),
+        #[cfg(all(vesper_port, target_arch = "x86_64"))]
+        Vesper(crate::port::AsyncWatch),
+    }
+
+    #[cfg(target_os = "linux")]
+    type RegisterWatch = fn((u64, u64)) -> std::io::Result<StackWatch>;
+
+    #[cfg(target_os = "linux")]
+    impl StackWatch {
+        fn rust(range: (u64, u64)) -> std::io::Result<Self> {
+            AsyncRangeWatch::register(range).map(Self::Rust)
+        }
+
+        #[cfg(all(vesper_port, target_arch = "x86_64"))]
+        fn vesper(range: (u64, u64)) -> std::io::Result<Self> {
+            let watch = crate::port::AsyncWatch::register(range)?;
+            // A successful UFFDIO_API alone does not establish support for
+            // PAGEMAP_SCAN. Check the fresh epoch before running the fiber.
+            if !watch.take_dirty()?.is_empty() {
+                return Err(std::io::Error::other("new userfaultfd epoch already dirty"));
+            }
+            Ok(Self::Vesper(watch))
+        }
+
+        fn take_dirty(&mut self) -> std::io::Result<Vec<usize>> {
+            match self {
+                Self::Rust(watch) => watch.take_dirty(),
+                #[cfg(all(vesper_port, target_arch = "x86_64"))]
+                Self::Vesper(watch) => Ok(watch
+                    .take_dirty()?
+                    .into_iter()
+                    .map(|page| page as usize)
+                    .collect()),
+            }
+        }
+    }
+
     /// A parked fiber whose resumptions are journaled so that it can be
     /// checkpointed. Move-only, like the `Parked` it owns; dropping it
     /// drops the continuation (with `Parked`'s own cancellation fallback).
@@ -576,7 +617,7 @@ mod native {
     pub struct RecordedActivation {
         // Only the usable pages of this fiber, never its context or guard.
         #[cfg(target_os = "linux")]
-        stack_watch: std::io::Result<AsyncRangeWatch>,
+        stack_watch: std::io::Result<StackWatch>,
         parked: Parked,
         /// The data frame as the fiber left it at this park.
         data_at_park: Vec<u8>,
@@ -615,11 +656,29 @@ mod native {
     impl RecordedActivation {
         /// Start a created fiber and journal from its first park.
         pub fn start(fiber: Fiber) -> Result<Step, CheckpointError> {
+            Self::start_with(
+                fiber,
+                #[cfg(target_os = "linux")]
+                StackWatch::rust,
+            )
+        }
+
+        /// Start with the Vesper asynchronous stack watch. As with `start`,
+        /// missing kernel support surfaces only when collecting dirty pages.
+        #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+        pub fn start_vesper(fiber: Fiber) -> Result<Step, CheckpointError> {
+            Self::start_with(fiber, StackWatch::vesper)
+        }
+
+        fn start_with(
+            fiber: Fiber,
+            #[cfg(target_os = "linux")] register: RegisterWatch,
+        ) -> Result<Step, CheckpointError> {
             if fiber.state() != FiberState::Created {
                 return Err(CheckpointError::NotFresh);
             }
             #[cfg(target_os = "linux")]
-            let stack_watch = AsyncRangeWatch::register(fiber.stack_range());
+            let stack_watch = register(fiber.stack_range());
             Ok(Self::wrap(
                 fiber.start(),
                 Vec::new(),
@@ -648,7 +707,7 @@ mod native {
         fn wrap(
             outcome: Outcome,
             journal: Vec<JournalEntry>,
-            #[cfg(target_os = "linux")] stack_watch: std::io::Result<AsyncRangeWatch>,
+            #[cfg(target_os = "linux")] stack_watch: std::io::Result<StackWatch>,
         ) -> Step {
             match outcome {
                 Outcome::Parked(parked) => Step::Parked(Self {
@@ -770,6 +829,24 @@ mod native {
         /// is [`CheckpointError::Image`]; the template is then dropped
         /// unstarted.
         pub fn restore_image(&self, template: Fiber) -> Result<Restored, CheckpointError> {
+            self.restore_image_with(
+                template,
+                #[cfg(target_os = "linux")]
+                StackWatch::rust,
+            )
+        }
+
+        /// Restore the byte image, then begin a clean Vesper stack epoch.
+        #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+        pub fn restore_image_vesper(&self, template: Fiber) -> Result<Restored, CheckpointError> {
+            self.restore_image_with(template, StackWatch::vesper)
+        }
+
+        fn restore_image_with(
+            &self,
+            template: Fiber,
+            #[cfg(target_os = "linux")] register: RegisterWatch,
+        ) -> Result<Restored, CheckpointError> {
             let bytes = self.image.as_ref().ok_or(CheckpointError::NoImage)?;
             let image = FiberImage::decode(bytes).map_err(CheckpointError::Image)?;
             if image.fiber_id() != self.fiber_id {
@@ -785,7 +862,7 @@ mod native {
                 Fiber::from_image(template, &image).map_err(|r| CheckpointError::Image(r.error))?;
             let activation = RecordedActivation {
                 #[cfg(target_os = "linux")]
-                stack_watch: AsyncRangeWatch::register(parked.fiber().stack_range()),
+                stack_watch: register(parked.fiber().stack_range()),
                 parked,
                 data_at_park: self.data_at_park.clone(),
                 journal: self.journal.clone(),
@@ -810,10 +887,17 @@ mod native {
             fresh: Fiber,
             policy: AddressPolicy,
         ) -> Result<Restored, CheckpointError> {
-            self.restore_with(fresh, policy, verify_entry, verify_rebuilt, displacement)
+            self.restore_with(
+                RecordedActivation::start(fresh)?,
+                policy,
+                verify_entry,
+                verify_rebuilt,
+                displacement,
+            )
         }
 
         /// Replay the journal with the Vesper park, frame and stack checks.
+        /// Linux x86-64 uses the Vesper asynchronous stack watch as well.
         /// The native runtime owns the fresh fiber and cancellation.
         #[cfg(vesper_port)]
         pub fn restore_vesper(
@@ -821,8 +905,12 @@ mod native {
             fresh: Fiber,
             policy: AddressPolicy,
         ) -> Result<Restored, CheckpointError> {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let initial = RecordedActivation::start_vesper(fresh)?;
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            let initial = RecordedActivation::start(fresh)?;
             self.restore_with(
-                fresh,
+                initial,
                 policy,
                 vesper::verify_entry,
                 vesper::verify_rebuilt,
@@ -832,7 +920,7 @@ mod native {
 
         fn restore_with(
             &self,
-            fresh: Fiber,
+            mut step: Step,
             policy: AddressPolicy,
             check_entry: impl Fn(usize, &JournalEntry, ParkPoint, usize) -> Result<(), CheckpointError>,
             check_rebuilt: impl Fn(&Self, &Self) -> Result<(), CheckpointError>,
@@ -842,7 +930,6 @@ mod native {
                 AddressPolicy,
             ) -> Result<i64, CheckpointError>,
         ) -> Result<Restored, CheckpointError> {
-            let mut step = RecordedActivation::start(fresh)?;
             for (i, entry) in self.journal.iter().enumerate() {
                 let mut a = match step {
                     Step::Parked(a) => a,

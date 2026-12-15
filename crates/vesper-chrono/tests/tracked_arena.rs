@@ -76,26 +76,104 @@ fn async_wp_scans_disjoint_runs_past_one_scan_batch() {
     // Every other page of these is written: more runs than one scan batch.
     const PAGES: usize = 300;
     let page = shard();
-    let mut arena = match TrackedArena::new_async_wp(PAGES * page, page) {
+    let arena = match TrackedArena::new_async_wp(PAGES * page, page) {
         Ok(arena) => arena,
         Err(e) => {
             eprintln!("userfaultfd WP unavailable: {e}");
             return;
         }
     };
-    assert_eq!(arena.mechanism(), Mechanism::AsyncWriteProtect);
-    // Touch previously absent pages.
+    // Touch previously absent pages in both implementations.
     let indices: Vec<u32> = (0..PAGES as u32).step_by(2).collect();
-    for &index in &indices {
-        arena.write(index as usize * page, &[1]).unwrap();
-    }
-    let delta = arena.checkpoint().unwrap();
-    assert_eq!(
-        delta.shards.iter().map(|s| s.0).collect::<Vec<_>>(),
-        indices
-    );
-    assert!(arena.checkpoint().unwrap().shards.is_empty());
-    assert_eq!(arena.serviced_faults(), 0);
+    let run = |mut arena: TrackedArena| {
+        assert_eq!(arena.mechanism(), Mechanism::AsyncWriteProtect);
+        for &index in &indices {
+            arena.write(index as usize * page, &[1]).unwrap();
+        }
+        let delta = arena.checkpoint().unwrap();
+        assert_eq!(
+            delta.shards.iter().map(|s| s.0).collect::<Vec<_>>(),
+            indices
+        );
+        assert!(arena.checkpoint().unwrap().shards.is_empty());
+        assert_eq!(arena.serviced_faults(), 0);
+    };
+    run(arena);
+    #[cfg(all(vesper_port, target_arch = "x86_64"))]
+    run(TrackedArena::new_vesper_async_wp(PAGES * page, page).unwrap());
+}
+
+#[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn vesper_async_watch_matches_live_rust_epochs_and_replay() {
+    use vesper_fiber_abi::write_watch::Mechanism;
+
+    const REQUIRE_WATCH: &str = "VESPER_REQUIRE_UFFD";
+    const SHARDS: usize = 4;
+    const PAGES_PER_SHARD: usize = 2;
+    const SNAPSHOT_HEADER_ALLOWANCE: usize = 128;
+    const KEYFRAME_INTERVAL: u64 = 3;
+    let page = page_size();
+    let size = PAGES_PER_SHARD * page;
+    let length = SHARDS * size - 1;
+    let rust = TrackedArena::new_async_wp(length, size);
+    let vesper = TrackedArena::new_vesper_async_wp(length, size);
+    let (mut rust, mut vesper) = match (rust, vesper) {
+        (Ok(rust), Ok(vesper)) => (rust, vesper),
+        (Err(TrackedArenaError::Os(a)), Err(TrackedArenaError::Os(b)))
+            if std::env::var_os(REQUIRE_WATCH).is_none() =>
+        {
+            eprintln!("userfaultfd WP unavailable. Rust {a}, Vesper {b}");
+            return;
+        }
+        result => panic!("required asynchronous watches failed or disagreed: {result:?}"),
+    };
+    let run = |arena: &mut TrackedArena| {
+        assert_eq!(arena.mechanism(), Mechanism::AsyncWriteProtect);
+        let initial = arena.checkpoint_shared().unwrap();
+        assert!(initial.delta().shards.is_empty());
+        // SAFETY: all stores are inside the live arena with no other writers.
+        unsafe {
+            let base = arena.as_mut_ptr();
+            base.write_volatile(1);
+            base.write_volatile(0);
+            base.add(length - 1).write_volatile(42);
+        }
+        // Write both pages of a third shard. Each shard occurs once.
+        arena.write(size + page - 1, &[3, 4]).unwrap();
+        let second = arena.checkpoint_shared().unwrap();
+        let delta = second.delta();
+        assert_eq!(
+            delta.shards.iter().map(|s| s.0).collect::<Vec<_>>(),
+            [0, 1, 3]
+        );
+        assert_eq!(second.shared_with(&initial), 1);
+        assert_eq!(initial.shard(1).unwrap()[page], 0);
+        let quiet = arena.checkpoint_shared().unwrap();
+        assert_eq!(quiet.shared_with(&second), SHARDS);
+        assert!(quiet.delta().shards.is_empty());
+
+        arena.restore(&initial.keyframe()).unwrap();
+        assert_eq!(bytes(arena), vec![0; length]);
+        arena.apply(&delta).unwrap();
+        assert_eq!(bytes(arena)[length - 1], 42);
+        assert!(arena.checkpoint().unwrap().shards.is_empty());
+
+        let mut recorder = FlightRecorder::new(RecorderConfig {
+            snapshot_slots: SHARDS,
+            snapshot_image_bytes: SHARDS * size + SNAPSHOT_HEADER_ALLOWANCE,
+            ..RecorderConfig::small()
+        })
+        .unwrap();
+        let (_, key) = arena.capture(&mut recorder, 0, KEYFRAME_INTERVAL).unwrap();
+        arena.write(size, &[5]).unwrap();
+        let (_, next) = arena.capture(&mut recorder, 1, KEYFRAME_INTERVAL).unwrap();
+        assert!(key.keyframe && !next.keyframe);
+        assert_eq!(next.shards.len(), 1);
+        assert_eq!(arena.serviced_faults(), 0);
+        (delta, key, next, bytes(arena))
+    };
+    assert_eq!(run(&mut vesper), run(&mut rust));
 }
 
 #[test]

@@ -33,6 +33,11 @@ fn main() {
             .build();
         println!("cargo:rustc-cfg=vesper_perf");
     }
+    if arch == "x86_64" && os == "linux" {
+        vesper_port_harness::Port::new("chrono_watch", "vesper/watch")
+            .binding("port/watch_binding.rs")
+            .build();
+    }
 }
 
 /// The divergence check: one wrong line per ported module (mirrored in

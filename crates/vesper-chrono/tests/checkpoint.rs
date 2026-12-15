@@ -167,6 +167,58 @@ mod native {
         assert_eq!(finish_read(b), result);
     }
 
+    #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn vesper_stack_watch_matches_rust_across_parks_and_replay() {
+        const REQUIRE_WATCH: &str = "VESPER_REQUIRE_UFFD";
+        for opt in opts() {
+            let jit = JitPrototype::new(opt).unwrap();
+            let make = || fiber(&jit, ARG);
+            let mut rust = parked(RecordedActivation::start(make()).unwrap());
+            let mut port = parked(RecordedActivation::start_vesper(make()).unwrap());
+            let available = match (rust.take_dirty_stack_pages(), port.take_dirty_stack_pages()) {
+                (Ok(a), Ok(b)) => {
+                    assert!(!a.is_empty());
+                    assert_eq!(a, b);
+                    true
+                }
+                (Err(a), Err(b)) if std::env::var_os(REQUIRE_WATCH).is_none() => {
+                    eprintln!("userfaultfd stack tracking unavailable. Rust {a}, Vesper {b}");
+                    false
+                }
+                result => panic!("required stack watches failed or disagreed: {result:?}"),
+            };
+            let wrong = port.parked().request().evidence.wrapping_add(1);
+            let mut port = port
+                .resume(Resumption::value(wrong, 0))
+                .unwrap_err()
+                .activation;
+            let mut rust = parked(resume_value(rust, 0));
+            if available {
+                assert!(port.take_dirty_stack_pages().unwrap().is_empty());
+            }
+            let mut port = parked(resume_value(port, 0));
+            let checkpoint = port.checkpoint().unwrap();
+            let mut replay = checkpoint
+                .restore_vesper(make(), AddressPolicy::Reexecuted)
+                .unwrap()
+                .activation;
+            if available {
+                let resumed = rust.take_dirty_stack_pages().unwrap();
+                assert!(!resumed.is_empty());
+                assert_eq!(port.take_dirty_stack_pages().unwrap(), resumed);
+                assert!(!replay.take_dirty_stack_pages().unwrap().is_empty());
+                assert!(replay.take_dirty_stack_pages().unwrap().is_empty());
+            } else {
+                assert!(port.take_dirty_stack_pages().is_err());
+                assert!(replay.take_dirty_stack_pages().is_err());
+            }
+            let expected = finish_read(rust);
+            assert_eq!(finish_read(port), expected);
+            assert_eq!(finish_read(replay), expected);
+        }
+    }
+
     fn opts() -> [OptLevel; 2] {
         [OptLevel::None, OptLevel::Speed]
     }

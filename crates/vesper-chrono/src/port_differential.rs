@@ -1608,6 +1608,35 @@ fn x86_decoder_matches_seed_on_this_binary() {
     }
 }
 
+/// Compare one complete live epoch, including first writes, PAGEMAP_SCAN,
+/// rearm, shard selection and delta copies. Registration is outside timing.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "timing requires live userfaultfd WP_ASYNC and PAGEMAP_SCAN"]
+fn abba_async_wp() {
+    use crate::tracked_arena::TrackedArena;
+
+    const PAGES: usize = 64;
+    const STRIDE: usize = 8;
+    let page = vesper_fiber_abi::write_watch::page_size();
+    let mut rust = TrackedArena::new_async_wp(PAGES * page, page).unwrap();
+    let mut port = TrackedArena::new_vesper_async_wp(PAGES * page, page).unwrap();
+    let epoch = |arena: &mut TrackedArena| {
+        for index in (0..PAGES).step_by(STRIDE) {
+            arena.write(index * page, &[1]).unwrap();
+        }
+        let delta = black_box(arena.checkpoint().unwrap());
+        assert_eq!(delta.shards.len(), PAGES / STRIDE);
+        delta.epoch
+    };
+    report(
+        "async_wp",
+        batch_benchmark(),
+        || epoch(&mut rust),
+        || epoch(&mut port),
+    );
+}
+
 /// Exhaust all pending and dirty sets in a small mapping. These are
 /// ascending, as returned by TrackedRegion::take_dirty and checkpoint_shared.
 #[test]

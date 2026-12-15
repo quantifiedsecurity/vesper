@@ -76,14 +76,43 @@ epoch for that fiber.
 Restoring a byte image starts a clean epoch. Dirty indices are separate
 from the checkpoint image and journal formats.
 
+On Linux x86-64, `RecordedActivation::start_vesper` and
+`ActivationCheckpoint::restore_image_vesper` opt into the same Vesper
+watch as the tracked arena below. `ActivationCheckpoint::restore_vesper`
+also uses it when rebuilding from the journal. The registration is checked
+with an empty scan before the first instruction runs or after the restored
+stack image is in place. A rejected resume returns the same registration.
+To require live stack tracking, set `VESPER_REQUIRE_UFFD=1` and run
+`cargo test -p vesper-chrono --release --test checkpoint --test image_checkpoint`.
+
 The kernel handles first writes. There is no servicing thread, and a
 watched stack claims no signal-handler slot. Collect only while writers
 are quiescent. If registration is denied or unsupported, stack collection
 returns an I/O error and activation checkpoints still work.
 `TrackedArena::new` uses `mprotect` faults on Linux and macOS and write
 watches on Windows. `TrackedArena::new_async_wp` requests the same
-asynchronous backend on Linux.
+asynchronous backend on Linux. The port-backed Linux x86-64 crate also
+offers `TrackedArena::new_vesper_async_wp(len, shard_len)`. This opt-in
+constructor registers the arena with `@vesper/chrono-watch`. Vesper arms
+the mapping, scans for written pages, rearms it and releases the watch
+before Rust unmaps the region. Rust owns the mapping and immutable page
+snapshots. All three constructors use the same epoch and replay API.
 `arena::probe_write_tracking` exercises the available mechanisms.
+
+To require both asynchronous paths on a Linux x86-64 machine, set
+`VESPER_REQUIRE_UFFD=1` and run
+`cargo test -p vesper-chrono --release --test tracked_arena vesper_async_watch`.
+The comparison includes stores that restore the original value, multiple
+pages per shard, a partial last shard, shared snapshots, replay and
+flight-recorder captures.
+
+On Linux x86-64, the release `port_differential::abba_async_wp` benchmark
+measured 1.009× Rust over 30 ABBA pairs pinned to CPU 6 (95% median
+interval 0.990–1.019). Each operation writes eight disjoint pages of a
+64-page mapping, collects and rearms the watch, then copies the dirty
+shards into a delta. The benchmark excludes registration. Both paths use
+64 ranges per scan. The initial one-range Vesper implementation measured
+1.640× Rust on the same workload.
 
 ## Decoder checks
 
@@ -216,8 +245,8 @@ frame sizes, the rebuilt park and stack words, then checks relocation.
 The native fiber ABI still owns parking, stack reservation, cancellation
 and resumption. `restore` continues to use the Rust checks.
 
-The [write-watch host](vesper/write-watch/README.md) exercises Linux
-userfaultfd and Vesper checkpoint replay. The shared
+The [write-watch host](vesper/write-watch/README.md) uses the same Linux
+registration and scan code as the opt-in tracked arena. The shared
 `@vesper/chrono-arena` library merges pending and newly dirty shards and
-provides the arena operations used by that host. Production fiber and
-tracked arena collection still rely on `vesper-fiber-abi`.
+provides the arena operations used by that host. Default fiber and
+arena constructors still use `vesper-fiber-abi`.
