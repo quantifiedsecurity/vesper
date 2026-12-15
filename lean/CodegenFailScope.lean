@@ -992,3 +992,10 @@ end Vesper.CodegenFailScope
 #print axioms Vesper.CodegenFailScope.caught_source
 #print axioms Vesper.CodegenFailScope.caught_invariant
 #print axioms Vesper.CodegenFailScope.caught_target
+#print axioms Vesper.CodegenFailScope.ScopedCertificates.checked_scoped_frame_step
+#print axioms Vesper.CodegenFailScope.ScopedCertificates.checked_scoped_frames_preserved
+#print axioms Vesper.CodegenFailScope.ScopedVariants.caught_row_is_catchable
+#print axioms Vesper.CodegenFailScope.ScopedVariants.checked_scoped_guarded_frames_preserved
+#print axioms Vesper.CodegenFailScope.ScopedVariants.checked_scoped_guarded_handler
+#print axioms Vesper.CodegenFailScope.ScopedVariants.variant_scoped_invariant
+#print axioms Vesper.CodegenFailScope.compactSlotReloads_storesLast

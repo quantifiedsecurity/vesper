@@ -4,17 +4,24 @@ use std::{collections::BTreeSet, path::PathBuf, process::Command};
 /// The repository root: this crate lives at `crates/vesper-oracles`.
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
+/// The fully qualified theorem names of a Lean module. Namespaces nest: a
+/// `namespace Calls` inside `namespace Vesper.CodegenControlFlow` declares
+/// `Vesper.CodegenControlFlow.Calls.*`, and its `end Calls` leaves it again.
 fn declarations(source: &str) -> BTreeSet<String> {
-    let mut namespace = "";
+    let mut namespaces: Vec<&str> = Vec::new();
     let mut names = BTreeSet::new();
     for line in source.lines() {
         if let Some(name) = line.strip_prefix("namespace ") {
-            namespace = name.trim();
+            namespaces.push(name.trim());
+        } else if let Some(name) = line.strip_prefix("end ")
+            && namespaces.last() == Some(&name.trim())
+        {
+            namespaces.pop();
         }
         let line = line.strip_prefix("@[simp] ").unwrap_or(line);
         if let Some(rest) = line.strip_prefix("theorem ") {
             let name = rest.split_whitespace().next().unwrap();
-            names.insert(format!("{namespace}.{name}"));
+            names.insert(format!("{}.{name}", namespaces.join(".")));
         }
     }
     names

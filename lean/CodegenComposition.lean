@@ -160,6 +160,7 @@ theorem compiled_addition_example (s : Store) (m : Mach) (related : Rel s m) :
 
 end Vesper.CodegenComposition
 
+#print axioms Vesper.CodegenComposition.execute_cons
 #print axioms Vesper.CodegenComposition.run_append
 #print axioms Vesper.CodegenComposition.compile_append
 #print axioms Vesper.CodegenComposition.execute_append

@@ -245,6 +245,9 @@ fn lean_semantics_compiles_with_standard_axioms() {
     );
     assert!(!stdout.contains("sorryAx"), "sorry in the axiom report");
     let mut audited = BTreeSet::new();
+    // Lean wraps long axiom lists onto indented continuation lines; join them
+    // so every listed axiom is checked against the allowlist.
+    let stdout = stdout.replace("\n ", " ");
     for line in stdout.lines() {
         let Some((name, report)) = line
             .strip_prefix('\'')

@@ -22,6 +22,8 @@ const PORT_COMPILER_ENV: &str = "VESPER_PORT_COMPILER";
 const CERTIFICATE_ENV: &str = "VESPER_EOF_CERTIFICATE";
 /// The pinned Lean binary the certificate is replayed with when set.
 const LEAN_ENV: &str = "VESPER_LEAN";
+/// The wrapping arithmetic operators; their results are opaque integers.
+const WRAPPING_OPERATORS: [&str; 3] = ["+%", "-%", "*%"];
 /// The facts kind of `vesper tool-facts` (the checked declarations).
 const FACTS_KIND: &str = "lint";
 /// The front end's own files (`FRONT_END` of tests/fixtures/self_host/driver.rs)
@@ -648,7 +650,15 @@ impl Generator<'_> {
             ExprKind::Binary(op, a, b) => {
                 let mut out = vec![];
                 for (s, a) in self.eval(a, p) {
-                    for (s, b) in self.eval(b, s) {
+                    for (mut s, b) in self.eval(b, s) {
+                        // A wrapping operator (`+%`, `-%`, `*%`) leaves the
+                        // value unconstrained, as the `wrapping_*` intrinsic
+                        // calls do: an opaque integer the proof cannot rely on.
+                        if WRAPPING_OPERATORS.contains(&op.as_str()) {
+                            let opaque = s.fresh(&id, "Int");
+                            out.push((s, V::Int(opaque)));
+                            continue;
+                        }
                         let op = match op.as_str() {
                             "==" => "=",
                             "!=" => "≠",

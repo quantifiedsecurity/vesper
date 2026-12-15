@@ -592,3 +592,8 @@ end Vesper.CodegenControlFlow
 #print axioms Vesper.CodegenControlFlow.Calls.frame_return_simulates
 #print axioms Vesper.CodegenControlFlow.Calls.frame_row_simulates
 #print axioms Vesper.CodegenControlFlow.Calls.frame_step_simulates
+#print axioms Vesper.CodegenControlFlow.Calls.abort_never_resumes
+#print axioms Vesper.CodegenControlFlow.Calls.advance_frame_related
+#print axioms Vesper.CodegenControlFlow.runBlock_cons
+#print axioms Vesper.CodegenControlFlow.runSteps_succ
+#print axioms Vesper.CodegenControlFlow.runSteps_zero
