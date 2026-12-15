@@ -86,20 +86,20 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
         "            if n == 0 || n > max_rows {\n",
         "            if n > max_rows {\n",
     ),
-    // kafka_wire (vesper/src/kafka_wire.ves): decoded record keys are dropped.
+    // kafka_wire (vesper/records/src/kafka_wire.ves): decoded record keys are dropped.
     (
         "kafka_wire",
-        "        si64(inout out_rec, wrapping_add(rb, 3), klen_i);\n",
-        "        si64(inout out_rec, wrapping_add(rb, 3), -1);\n",
+        "        si64(inout out_rec, rb +% 3, klen_i);\n",
+        "        si64(inout out_rec, rb +% 3, -1);\n",
     ),
-    // kafka_encode (vesper/src/kafka_wire.ves): timestamp deltas wrap
+    // kafka_encode (vesper/records/src/kafka_wire.ves): timestamp deltas wrap
     // instead of saturating.
     (
         "kafka_encode",
         "        let ts_delta = sat_sub_i64(meta[m], base_ts);\n",
         "        let ts_delta = wrapping_sub(meta[m], base_ts);\n",
     ),
-    // kafka_api responses (vesper/src/kafka_api.ves): strings are not
+    // kafka_api responses (vesper/wire/src/kafka_api.ves): strings are not
     // checked to be UTF-8.
     (
         "kafka_api",

@@ -1,4 +1,4 @@
-// Module kafka_api of @vesper/flux: the Kafka wire protocol's request
+// Module kafka_api of @vesper/flux-wire: the Kafka wire protocol's request
 // frames and response bodies, one whole encoder or decoder per API
 // (`Conn`, `Client` and the consumer-protocol codecs in src/kafka_wire.rs,
 // src/kafka_client.rs and src/kafka_group.rs). The Rust side keeps the
@@ -11,65 +11,40 @@
 // failure in the same order, each string checked to be UTF-8 even when it
 // is skipped, and each length bounded by the bytes left.
 use self::KwErr;
-use @vesper-std/hash::crc32c::{CRC32C_INIT, crc32c_finish, crc32c_update};
 
 const I16_MAX: u64 = 32767;
-const I32_MAX: u64 = 2147483647;
-// The v2 batch CRC-32C: stored big-endian at frame bytes 17..21, covering
-// the attributes (frame byte 21) to the end. The body that `batch_head`
-// reads starts after the 12-byte base offset and length.
-const BATCH_CRC_AT: u64 = 17;
-const BATCH_ATTRIBUTES_AT: u64 = 21;
-const BATCH_LOG_OVERHEAD: u64 = 12;
-const BODY_CRC_AT: u64 = BATCH_CRC_AT - BATCH_LOG_OVERHEAD;
-const BODY_ATTRIBUTES_AT: u64 = BATCH_ATTRIBUTES_AT - BATCH_LOG_OVERHEAD;
+pub const I32_MAX: u64 = 2147483647;
 
-// `KwErr::Proto` reasons (`PROTO` in src/kafka_wire.rs).
+// `KwErr::WireProtocol` reasons (`PROTO` in src/kafka_wire.rs).
 pub const P_CORRELATION: u64 = 0;
 pub const P_METADATA: u64 = 1;
 
 fn su(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 fn si(in s: Slice[i64], i: u64) -> i64 {
-    match s.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 fn sb(in s: Slice[u8], i: u64) -> u8 {
-    match s.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
-}
-
-fn qu(in q: ChunkSeq[u64], i: u64) -> u64 {
-    match q.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 fn malformed() eff [Fail[KwErr]] {
-    Fail::raise(KwErr::Malformed);
+    Fail::raise(KwErr::InvalidFrame);
 }
 
 fn overflow() eff [Fail[KwErr]] {
-    Fail::raise(KwErr::Overflow);
+    Fail::raise(KwErr::WireOverflow);
 }
 
 fn code_err(code: i64) eff [Fail[KwErr]] {
-    Fail::raise(KwErr::Code { code: code, at: 0, len: -1 });
+    Fail::raise(KwErr::BrokerCode { code, at: 0, len: -1 });
 }
 
 fn code_msg(code: i64, at: u64, len: i64) eff [Fail[KwErr]] {
-    Fail::raise(KwErr::Code { code: code, at: at, len: len });
+    Fail::raise(KwErr::BrokerCode { code, at, len });
 }
 
 fn check(code: i64) eff [Fail[KwErr]] {
@@ -82,19 +57,19 @@ fn check(code: i64) eff [Fail[KwErr]] {
 // Request writing (`W`)
 // ---------------------------------------------------------------------
 
-fn p8(inout o: ChunkSeq[u8], v: i64) {
+pub fn p8(inout o: ChunkSeq[u8], v: i64) {
     o.push(wrapping_u8(wrapping_u64(v) & 255));
 }
 
 // Big-endian integers, a byte at a time: the request buffers are sized up
 // front, so each push is a store (a `resize` would zero-fill first).
-fn p16(inout o: ChunkSeq[u8], v: i64) {
+pub fn p16(inout o: ChunkSeq[u8], v: i64) {
     let x = wrapping_u64(v);
     o.push(wrapping_u8((x >> 8) & 255));
     o.push(wrapping_u8(x & 255));
 }
 
-fn p32(inout o: ChunkSeq[u8], v: i64) {
+pub fn p32(inout o: ChunkSeq[u8], v: i64) {
     let x = wrapping_u64(v);
     o.push(wrapping_u8((x >> 24) & 255));
     o.push(wrapping_u8((x >> 16) & 255));
@@ -102,7 +77,7 @@ fn p32(inout o: ChunkSeq[u8], v: i64) {
     o.push(wrapping_u8(x & 255));
 }
 
-fn p64(inout o: ChunkSeq[u8], v: i64) {
+pub fn p64(inout o: ChunkSeq[u8], v: i64) {
     let x = wrapping_u64(v);
     p32(inout o, wrapping_i64(x >> 32));
     p32(inout o, wrapping_i64(x & 4294967295));
@@ -132,7 +107,7 @@ fn puv(inout o: ChunkSeq[u8], v: u64) {
 // A length or array count (`W::len`).
 fn plen(inout o: ChunkSeq[u8], flex: bool, n: u64) eff [Fail[KwErr]] {
     if flex {
-        puv(inout o, wrapping_add(n, 1));
+        puv(inout o, (n +% 1));
     } else {
         if n > I32_MAX {
             overflow();
@@ -144,7 +119,7 @@ fn plen(inout o: ChunkSeq[u8], flex: bool, n: u64) eff [Fail[KwErr]] {
 fn pstr(inout o: ChunkSeq[u8], flex: bool, in s: Slice[u8]) eff [Fail[KwErr]] {
     let n = s.len();
     if flex {
-        puv(inout o, wrapping_add(n, 1));
+        puv(inout o, (n +% 1));
     } else {
         if n > I16_MAX {
             overflow();
@@ -187,7 +162,7 @@ fn head(
     flex: bool,
     body: u64
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let mut o = ChunkSeq::with_capacity[u8](wrapping_add(wrapping_add(16, cid.len()), body));
+    let mut o = ChunkSeq::with_capacity[u8]((16 +% cid.len() +% body));
     p32(inout o, 0);
     p16(inout o, key);
     p16(inout o, version);
@@ -200,7 +175,7 @@ fn head(
 }
 
 fn finish(inout o: ChunkSeq[u8]) eff [Fail[KwErr]] {
-    let len = wrapping_sub(o.len(), 4);
+    let len = (o.len() -% 4);
     if len > I32_MAX {
         overflow();
     }
@@ -219,7 +194,7 @@ const HEARTBEAT: i64 = 12;
 const LEAVE_GROUP: i64 = 13;
 const SYNC_GROUP: i64 = 14;
 const SASL_HANDSHAKE: i64 = 17;
-const API_VERSIONS: i64 = 18;
+pub const API_VERSIONS: i64 = 18;
 const CREATE_TOPICS: i64 = 19;
 const DELETE_RECORDS: i64 = 21;
 const INIT_PRODUCER_ID: i64 = 22;
@@ -228,6 +203,12 @@ const ADD_OFFSETS_TO_TXN: i64 = 25;
 const END_TXN: i64 = 26;
 const TXN_OFFSET_COMMIT: i64 = 28;
 const SASL_AUTHENTICATE: i64 = 36;
+
+// These two Flux encoders use flexible headers. ApiVersions keeps the
+// classic response header even when its body has tagged fields.
+pub fn client_flexible_response(key: i64) -> bool {
+    key == OFFSET_FETCH || key == TXN_OFFSET_COMMIT
+}
 
 pub fn req_api_versions(
     version: i64,
@@ -245,7 +226,7 @@ pub fn req_sasl_handshake(
     in cid: Slice[u8],
     in mech: Slice[u8]
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let mut o = head(SASL_HANDSHAKE, version, corr, in cid, false, wrapping_add(2, mech.len()));
+    let mut o = head(SASL_HANDSHAKE, version, corr, in cid, false, (2 +% mech.len()));
     pstr(inout o, false, in mech);
     finish(inout o);
     o
@@ -257,7 +238,7 @@ pub fn req_sasl_authenticate(
     in cid: Slice[u8],
     in msg: Slice[u8]
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let mut o = head(SASL_AUTHENTICATE, version, corr, in cid, false, wrapping_add(4, msg.len()));
+    let mut o = head(SASL_AUTHENTICATE, version, corr, in cid, false, (4 +% msg.len()));
     pbytes(inout o, false, in msg);
     finish(inout o);
     o
@@ -269,7 +250,7 @@ pub fn req_metadata(
     in cid: Slice[u8],
     in topic: Slice[u8]
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let mut o = head(METADATA, version, corr, in cid, false, wrapping_add(9, topic.len()));
+    let mut o = head(METADATA, version, corr, in cid, false, (9 +% topic.len()));
     plen(inout o, false, 1);
     pstr(inout o, false, in topic);
     pbool(inout o, false);
@@ -286,7 +267,7 @@ pub fn req_create_topic(
     in topic: Slice[u8],
     partitions: i64
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let mut o = head(CREATE_TOPICS, version, corr, in cid, false, wrapping_add(25, topic.len()));
+    let mut o = head(CREATE_TOPICS, version, corr, in cid, false, (25 +% topic.len()));
     plen(inout o, false, 1);
     pstr(inout o, false, in topic);
     p32(inout o, partitions);
@@ -307,7 +288,7 @@ pub fn req_delete_records(
     partition: i64,
     offset: i64
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let mut o = head(DELETE_RECORDS, version, corr, in cid, false, wrapping_add(26, topic.len()));
+    let mut o = head(DELETE_RECORDS, version, corr, in cid, false, (26 +% topic.len()));
     plen(inout o, false, 1);
     pstr(inout o, false, in topic);
     plen(inout o, false, 1);
@@ -327,7 +308,7 @@ pub fn req_list_offsets(
     ts: i64,
     committed: bool
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let mut o = head(LIST_OFFSETS, version, corr, in cid, false, wrapping_add(31, topic.len()));
+    let mut o = head(LIST_OFFSETS, version, corr, in cid, false, (31 +% topic.len()));
     p32(inout o, -1);
     pbool(inout o, committed);
     plen(inout o, false, 1);
@@ -350,7 +331,7 @@ pub fn req_fetch(
     max_bytes: i64,
     committed: bool
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let mut o = head(FETCH, version, corr, in cid, false, wrapping_add(71, topic.len()));
+    let mut o = head(FETCH, version, corr, in cid, false, (71 +% topic.len()));
     p32(inout o, -1);
     p32(inout o, 50);
     p32(inout o, 1);
@@ -382,7 +363,7 @@ pub fn req_produce(
     partition: i64,
     in batch: Slice[u8]
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let body = wrapping_add(wrapping_add(26, txn.len()), wrapping_add(topic.len(), batch.len()));
+    let body = (26 +% txn.len() +% topic.len() +% batch.len());
     let mut o = head(PRODUCE, version, corr, in cid, false, body);
     pnstr(inout o, false, has_txn, in txn);
     p16(inout o, -1);
@@ -403,7 +384,7 @@ pub fn req_find_coordinator(
     in key: Slice[u8],
     kind: i64
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let mut o = head(FIND_COORDINATOR, version, corr, in cid, false, wrapping_add(3, key.len()));
+    let mut o = head(FIND_COORDINATOR, version, corr, in cid, false, (3 +% key.len()));
     pstr(inout o, false, in key);
     p8(inout o, kind);
     finish(inout o);
@@ -420,10 +401,7 @@ pub fn req_offset_fetch(
     in partitions: Slice[i64]
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     let n = partitions.len();
-    let body = wrapping_add(
-        wrapping_add(40, wrapping_mul(4, n)),
-        wrapping_add(group.len(), topic.len())
-    );
+    let body = (40 +% 4 *% n +% group.len() +% topic.len());
     let mut o = head(OFFSET_FETCH, version, corr, in cid, true, body);
     pstr(inout o, true, in group);
     plen(inout o, true, 1);
@@ -452,11 +430,8 @@ pub fn req_join_group(
     in protocol: Slice[u8],
     in metadata: Slice[u8]
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let mut body = wrapping_add(40, wrapping_add(group.len(), member.len()));
-    body = wrapping_add(
-        body,
-        wrapping_add(instance.len(), wrapping_add(protocol.len(), metadata.len()))
-    );
+    let mut body = (40 +% group.len() +% member.len());
+    body = (body +% instance.len() +% protocol.len() +% metadata.len());
     let mut o = head(JOIN_GROUP, version, corr, in cid, false, body);
     pstr(inout o, false, in group);
     p32(inout o, session_ms);
@@ -486,11 +461,8 @@ pub fn req_sync_group(
     in lens: Slice[u64]
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     let n = lens.len() / 2;
-    let mut body = wrapping_add(wrapping_add(20, data.len()), wrapping_mul(6, n));
-    body = wrapping_add(
-        body,
-        wrapping_add(group.len(), wrapping_add(member.len(), instance.len()))
-    );
+    let mut body = (20 +% data.len() +% 6 *% n);
+    body = (body +% group.len() +% member.len() +% instance.len());
     let mut o = head(SYNC_GROUP, version, corr, in cid, false, body);
     pstr(inout o, false, in group);
     p32(inout o, generation);
@@ -499,11 +471,11 @@ pub fn req_sync_group(
     plen(inout o, false, n);
     let mut at: u64 = 0;
     for i in 0..n {
-        let ml = su(in lens, wrapping_mul(i, 2));
-        let al = su(in lens, wrapping_add(wrapping_mul(i, 2), 1));
-        let m_end = wrapping_add(at, ml);
+        let ml = su(in lens, (i *% 2));
+        let al = su(in lens, (i *% 2 +% 1));
+        let m_end = (at +% ml);
         pstr(inout o, false, in data[at..m_end]);
-        let a_end = wrapping_add(m_end, al);
+        let a_end = (m_end +% al);
         pbytes(inout o, false, in data[m_end..a_end]);
         at = a_end;
     }
@@ -521,10 +493,7 @@ pub fn req_heartbeat(
     has_instance: bool,
     in instance: Slice[u8]
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let body = wrapping_add(
-        10,
-        wrapping_add(group.len(), wrapping_add(member.len(), instance.len()))
-    );
+    let body = (10 +% group.len() +% member.len() +% instance.len());
     let mut o = head(HEARTBEAT, version, corr, in cid, false, body);
     pstr(inout o, false, in group);
     p32(inout o, generation);
@@ -543,10 +512,7 @@ pub fn req_leave_group(
     has_instance: bool,
     in instance: Slice[u8]
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let body = wrapping_add(
-        10,
-        wrapping_add(group.len(), wrapping_add(member.len(), instance.len()))
-    );
+    let body = (10 +% group.len() +% member.len() +% instance.len());
     let mut o = head(LEAVE_GROUP, version, corr, in cid, false, body);
     pstr(inout o, false, in group);
     plen(inout o, false, 1);
@@ -564,7 +530,7 @@ pub fn req_init_producer(
     in txn: Slice[u8],
     timeout_ms: i64
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let mut o = head(INIT_PRODUCER_ID, version, corr, in cid, false, wrapping_add(6, txn.len()));
+    let mut o = head(INIT_PRODUCER_ID, version, corr, in cid, false, (6 +% txn.len()));
     pnstr(inout o, false, has_txn, in txn);
     p32(inout o, timeout_ms);
     finish(inout o);
@@ -581,7 +547,7 @@ pub fn req_add_partitions(
     in topic: Slice[u8],
     partition: i64
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let body = wrapping_add(26, wrapping_add(txn.len(), topic.len()));
+    let body = (26 +% txn.len() +% topic.len());
     let mut o = head(ADD_PARTITIONS_TO_TXN, version, corr, in cid, false, body);
     pstr(inout o, false, in txn);
     p64(inout o, pid);
@@ -603,7 +569,7 @@ pub fn req_add_offsets(
     epoch: i64,
     in group: Slice[u8]
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let body = wrapping_add(14, wrapping_add(txn.len(), group.len()));
+    let body = (14 +% txn.len() +% group.len());
     let mut o = head(ADD_OFFSETS_TO_TXN, version, corr, in cid, false, body);
     pstr(inout o, false, in txn);
     p64(inout o, pid);
@@ -622,7 +588,7 @@ pub fn req_end_txn(
     epoch: i64,
     commit: bool
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    let mut o = head(END_TXN, version, corr, in cid, false, wrapping_add(13, txn.len()));
+    let mut o = head(END_TXN, version, corr, in cid, false, (13 +% txn.len()));
     pstr(inout o, false, in txn);
     p64(inout o, pid);
     p16(inout o, epoch);
@@ -633,11 +599,11 @@ pub fn req_end_txn(
 
 // Whether `data[a..a + la]` sorts before `data[b..b + lb]` (bytewise, as
 // `str`'s `Ord`).
-fn bytes_lt(in data: Slice[u8], a: u64, la: u64, b: u64, lb: u64) -> bool {
+pub fn bytes_lt(in data: Slice[u8], a: u64, la: u64, b: u64, lb: u64) -> bool {
     let n = if la < lb { la } else { lb };
     for i in 0..n {
-        let x = sb(in data, wrapping_add(a, i));
-        let y = sb(in data, wrapping_add(b, i));
+        let x = sb(in data, (a +% i));
+        let y = sb(in data, (b +% i));
         if x != y {
             return x < y;
         }
@@ -645,16 +611,69 @@ fn bytes_lt(in data: Slice[u8], a: u64, la: u64, b: u64, lb: u64) -> bool {
     la < lb
 }
 
-fn bytes_eq(in data: Slice[u8], a: u64, la: u64, b: u64, lb: u64) -> bool {
+pub fn bytes_eq(in data: Slice[u8], a: u64, la: u64, b: u64, lb: u64) -> bool {
     if la != lb {
         return false;
     }
     for i in 0..la {
-        if sb(in data, wrapping_add(a, i)) != sb(in data, wrapping_add(b, i)) {
+        if sb(in data, (a +% i)) != sb(in data, (b +% i)) {
             return false;
         }
     }
     true
+}
+
+// Offsets carry a metadata string after each topic. A subscription
+// carries only topics and is sorted by partition within each topic.
+fn topic_starts(in lens: Slice[u64], offsets: bool) -> ChunkSeq[u64] {
+    let n = if offsets { lens.len() / 2 } else { lens.len() };
+    let mut starts = ChunkSeq::with_capacity[u64](n);
+    let mut at: u64 = 0;
+    for i in 0..n {
+        starts.push(at);
+        if offsets {
+            at = at +% su(in lens, i *% 2) +% su(in lens, i *% 2 +% 1);
+        } else {
+            at = at +% su(in lens, i);
+        }
+    }
+    starts
+}
+
+fn topic_order(
+    in data: Slice[u8],
+    in lens: Slice[u64],
+    in starts: Slice[u64],
+    in parts: Slice[i64],
+    offsets: bool
+) -> ChunkSeq[u64] {
+    let stride: u64 = if offsets { 2 } else { 1 };
+    let n = starts.len();
+    let mut order = ChunkSeq::with_capacity[u64](n);
+    for i in 0..n {
+        order.push(i);
+        let mut j = i;
+        while j > 0 {
+            let a = order.try_get(j -% 1).unwrap_or(0);
+            let b = order.try_get(j).unwrap_or(0);
+            let x = su(in starts, a);
+            let y = su(in starts, b);
+            let xl = su(in lens, a *% stride);
+            let yl = su(in lens, b *% stride);
+            let lt = if !offsets && bytes_eq(in data, y, yl, x, xl) {
+                si(in parts, b) < si(in parts, a)
+            } else {
+                bytes_lt(in data, y, yl, x, xl)
+            };
+            if !lt {
+                break;
+            }
+            let _ = order.try_set(j -% 1, b);
+            let _ = order.try_set(j, a);
+            j = j -% 1;
+        }
+    }
+    order
 }
 
 // TxnOffsetCommit v3 (flexible). Entry i is the topic `data[at..]` of
@@ -679,53 +698,11 @@ pub fn req_txn_offset_commit(
     in nums: Slice[i64]
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     let n = lens.len() / 2;
-    // Each entry's start in `data`, then a stable insertion sort of the
-    // entry indices by topic.
-    let mut starts = ChunkSeq::with_capacity[u64](n);
-    let mut at: u64 = 0;
-    for i in 0..n {
-        starts.push(at);
-        at = wrapping_add(
-            at,
-            wrapping_add(
-                su(in lens, wrapping_mul(i, 2)),
-                su(in lens, wrapping_add(wrapping_mul(i, 2), 1))
-            )
-        );
-    }
-    let mut order = ChunkSeq::with_capacity[u64](n);
-    for i in 0..n {
-        order.push(i);
-        let mut j = i;
-        loop {
-            if j == 0 {
-                break;
-            }
-            let a = qu(in order, wrapping_sub(j, 1));
-            let b = qu(in order, j);
-            if !bytes_lt(
-                in data,
-                qu(in starts, b),
-                su(in lens, wrapping_mul(b, 2)),
-                qu(in starts, a),
-                su(in lens, wrapping_mul(a, 2))
-            ) {
-                break;
-            }
-            let _ = order.try_set(wrapping_sub(j, 1), b);
-            let _ = order.try_set(j, a);
-            j = wrapping_sub(j, 1);
-        }
-    }
-    let mut body = wrapping_add(40, data.len());
-    body = wrapping_add(
-        body,
-        wrapping_add(
-            txn.len(),
-            wrapping_add(group.len(), wrapping_add(member.len(), instance.len()))
-        )
-    );
-    body = wrapping_add(body, wrapping_mul(30, n));
+    let starts = topic_starts(in lens, true);
+    let order = topic_order(in data, in lens, in starts.as_slice(), in nums, true);
+    let mut body = (40 +% data.len());
+    body = (body +% txn.len() +% group.len() +% member.len() +% instance.len());
+    body = (body +% 30 *% n);
     let mut o = head(TXN_OFFSET_COMMIT, version, corr, in cid, true, body);
     pstr(inout o, true, in txn);
     pstr(inout o, true, in group);
@@ -740,16 +717,16 @@ pub fn req_txn_offset_commit(
         if k == 0 {
             topics = 1;
         } else {
-            let a = qu(in order, wrapping_sub(k, 1));
-            let b = qu(in order, k);
+            let a = su(in order.as_slice(), (k -% 1));
+            let b = su(in order.as_slice(), k);
             if !bytes_eq(
                 in data,
-                qu(in starts, a),
-                su(in lens, wrapping_mul(a, 2)),
-                qu(in starts, b),
-                su(in lens, wrapping_mul(b, 2))
+                su(in starts.as_slice(), a),
+                su(in lens, (a *% 2)),
+                su(in starts.as_slice(), b),
+                su(in lens, (b *% 2))
             ) {
-                topics = wrapping_add(topics, 1);
+                topics = (topics +% 1);
             }
         }
     }
@@ -759,30 +736,30 @@ pub fn req_txn_offset_commit(
         if k >= n {
             break;
         }
-        let first = qu(in order, k);
-        let ts = qu(in starts, first);
-        let tl = su(in lens, wrapping_mul(first, 2));
-        let mut end = wrapping_add(k, 1);
+        let first = su(in order.as_slice(), k);
+        let ts = su(in starts.as_slice(), first);
+        let tl = su(in lens, (first *% 2));
+        let mut end = (k +% 1);
         loop {
             if end >= n {
                 break;
             }
-            let e = qu(in order, end);
-            if !bytes_eq(in data, ts, tl, qu(in starts, e), su(in lens, wrapping_mul(e, 2))) {
+            let e = su(in order.as_slice(), end);
+            if !bytes_eq(in data, ts, tl, su(in starts.as_slice(), e), su(in lens, (e *% 2))) {
                 break;
             }
-            end = wrapping_add(end, 1);
+            end = (end +% 1);
         }
-        pstr(inout o, true, in data[ts..wrapping_add(ts, tl)]);
-        plen(inout o, true, wrapping_sub(end, k));
+        pstr(inout o, true, in data[ts..(ts +% tl)]);
+        plen(inout o, true, (end -% k));
         for q in k..end {
-            let e = qu(in order, q);
-            p32(inout o, si(in nums, wrapping_mul(e, 2)));
-            p64(inout o, si(in nums, wrapping_add(wrapping_mul(e, 2), 1)));
+            let e = su(in order.as_slice(), q);
+            p32(inout o, si(in nums, (e *% 2)));
+            p64(inout o, si(in nums, (e *% 2 +% 1)));
             p32(inout o, -1);
-            let ms = wrapping_add(qu(in starts, e), su(in lens, wrapping_mul(e, 2)));
-            let ml = su(in lens, wrapping_add(wrapping_mul(e, 2), 1));
-            pstr(inout o, true, in data[ms..wrapping_add(ms, ml)]);
+            let ms = (su(in starts.as_slice(), e) +% su(in lens, e *% 2));
+            let ml = su(in lens, (e *% 2 +% 1));
+            pstr(inout o, true, in data[ms..(ms +% ml)]);
             ptags(inout o, true);
         }
         ptags(inout o, true);
@@ -807,17 +784,17 @@ fn ok_byte(in b: Slice[u8], i: u64, lo: u8, hi: u8) -> bool {
 }
 
 // `std::str::from_utf8(&b[start..end]).is_ok()`.
-fn utf8_ok(in b: Slice[u8], start: u64, end: u64) -> bool {
+pub fn utf8_ok(in b: Slice[u8], start: u64, end: u64) -> bool {
     let mut i = start;
     loop {
         if i >= end {
             return true;
         }
-        if wrapping_add(i, 8) <= end {
+        if (i +% 8) <= end {
             match b.try_read_u64_le(i) {
                 Option::Some(w) => {
                     if (w & HIGH_BITS) == 0 {
-                        i = wrapping_add(i, 8);
+                        i = (i +% 8);
                         continue;
                     }
                 },
@@ -826,35 +803,35 @@ fn utf8_ok(in b: Slice[u8], start: u64, end: u64) -> bool {
         }
         let x = sb(in b, i);
         if x < 128 {
-            i = wrapping_add(i, 1);
+            i = (i +% 1);
         } else if x < 194 {
             return false;
         } else if x < 224 {
-            if wrapping_add(i, 2) > end || !ok_byte(in b, wrapping_add(i, 1), 128, 191) {
+            if (i +% 2) > end || !ok_byte(in b, (i +% 1), 128, 191) {
                 return false;
             }
-            i = wrapping_add(i, 2);
+            i = (i +% 2);
         } else if x < 240 {
             let lo: u8 = if x == 224 { 160 } else { 128 };
             let hi: u8 = if x == 237 { 159 } else { 191 };
-            if wrapping_add(i, 3) > end
-                || !ok_byte(in b, wrapping_add(i, 1), lo, hi)
-                || !ok_byte(in b, wrapping_add(i, 2), 128, 191)
+            if (i +% 3) > end
+                || !ok_byte(in b, (i +% 1), lo, hi)
+                || !ok_byte(in b, (i +% 2), 128, 191)
             {
                 return false;
             }
-            i = wrapping_add(i, 3);
+            i = (i +% 3);
         } else if x < 245 {
             let lo: u8 = if x == 240 { 144 } else { 128 };
             let hi: u8 = if x == 244 { 143 } else { 191 };
-            if wrapping_add(i, 4) > end
-                || !ok_byte(in b, wrapping_add(i, 1), lo, hi)
-                || !ok_byte(in b, wrapping_add(i, 2), 128, 191)
-                || !ok_byte(in b, wrapping_add(i, 3), 128, 191)
+            if (i +% 4) > end
+                || !ok_byte(in b, (i +% 1), lo, hi)
+                || !ok_byte(in b, (i +% 2), 128, 191)
+                || !ok_byte(in b, (i +% 3), 128, 191)
             {
                 return false;
             }
-            i = wrapping_add(i, 4);
+            i = (i +% 4);
         } else {
             return false;
         }
@@ -864,19 +841,19 @@ fn utf8_ok(in b: Slice[u8], start: u64, end: u64) -> bool {
 // `R::take(n)`: the start of the next `n` bytes.
 fn take(in b: Slice[u8], inout at: u64, n: u64) -> u64 eff [Fail[KwErr]] {
     let start = at;
-    if n > wrapping_sub(b.len(), start) {
+    if n > (b.len() -% start) {
         malformed();
     }
-    at = wrapping_add(start, n);
+    at = (start +% n);
     start
 }
 
-fn r8(in b: Slice[u8], inout at: u64) -> i64 eff [Fail[KwErr]] {
+pub fn r8(in b: Slice[u8], inout at: u64) -> i64 eff [Fail[KwErr]] {
     match b.try_get(at) {
         Option::Some(x) => {
-            at = wrapping_add(at, 1);
+            at = (at +% 1);
             let v = wrapping_i64(widen_u64(x));
-            if v >= 128 { wrapping_sub(v, 256) } else { v }
+            if v >= 128 { (v -% 256) } else { v }
         },
         Option::None => {
             malformed();
@@ -885,16 +862,12 @@ fn r8(in b: Slice[u8], inout at: u64) -> i64 eff [Fail[KwErr]] {
     }
 }
 
-fn r16(in b: Slice[u8], inout at: u64) -> i64 eff [Fail[KwErr]] {
+pub fn r16(in b: Slice[u8], inout at: u64) -> i64 eff [Fail[KwErr]] {
     match b.try_read_u16_be(at) {
         Option::Some(x) => {
-            at = wrapping_add(at, 2);
+            at = (at +% 2);
             let v = wrapping_i64(widen_u64(x));
-            if v >= 32768 {
-                wrapping_sub(v, 65536)
-            } else {
-                v
-            }
+            if v >= 32768 { (v -% 65536) } else { v }
         },
         Option::None => {
             malformed();
@@ -903,13 +876,13 @@ fn r16(in b: Slice[u8], inout at: u64) -> i64 eff [Fail[KwErr]] {
     }
 }
 
-fn r32(in b: Slice[u8], inout at: u64) -> i64 eff [Fail[KwErr]] {
+pub fn r32(in b: Slice[u8], inout at: u64) -> i64 eff [Fail[KwErr]] {
     match b.try_read_u32_be(at) {
         Option::Some(x) => {
-            at = wrapping_add(at, 4);
+            at = (at +% 4);
             let v = wrapping_i64(widen_u64(x));
             if v >= 2147483648 {
-                wrapping_sub(v, 4294967296)
+                (v -% 4294967296)
             } else {
                 v
             }
@@ -921,10 +894,10 @@ fn r32(in b: Slice[u8], inout at: u64) -> i64 eff [Fail[KwErr]] {
     }
 }
 
-fn r64(in b: Slice[u8], inout at: u64) -> i64 eff [Fail[KwErr]] {
+pub fn r64(in b: Slice[u8], inout at: u64) -> i64 eff [Fail[KwErr]] {
     match b.try_read_u64_be(at) {
         Option::Some(x) => {
-            at = wrapping_add(at, 8);
+            at = (at +% 8);
             wrapping_i64(x)
         },
         Option::None => {
@@ -944,8 +917,8 @@ fn ruv(in b: Slice[u8], inout at: u64) -> u64 eff [Fail[KwErr]] {
                 0
             },
         };
-        at = wrapping_add(at, 1);
-        v = v | wrapping_shl_u64(x & 127, wrapping_mul(7, i));
+        at = (at +% 1);
+        v = v | wrapping_shl_u64(x & 127, (7 *% i));
         if (x & 128) == 0 {
             return v;
         }
@@ -962,7 +935,7 @@ fn rlen(in b: Slice[u8], inout at: u64, flex: bool) -> i64 eff [Fail[KwErr]] {
         if v == 0 {
             return -1;
         }
-        n = wrapping_sub(v, 1);
+        n = (v -% 1);
     } else {
         let v = r32(in b, inout at);
         if v == -1 {
@@ -973,7 +946,7 @@ fn rlen(in b: Slice[u8], inout at: u64, flex: bool) -> i64 eff [Fail[KwErr]] {
         }
         n = wrapping_u64(v);
     }
-    if n > wrapping_sub(b.len(), at) {
+    if n > (b.len() -% at) {
         malformed();
     }
     wrapping_i64(n)
@@ -993,7 +966,7 @@ fn rnstr(in b: Slice[u8], inout at: u64, flex: bool) -> i64 eff [Fail[KwErr]] {
         if v == 0 {
             return -1;
         }
-        n = wrapping_sub(v, 1);
+        n = (v -% 1);
     } else {
         let v = r16(in b, inout at);
         if v == -1 {
@@ -1017,7 +990,7 @@ fn rstr(in b: Slice[u8], inout at: u64, flex: bool) -> u64 eff [Fail[KwErr]] {
     if n < 0 {
         malformed();
     }
-    wrapping_sub(at, wrapping_u64(n))
+    (at -% wrapping_u64(n))
 }
 
 fn skip_str(in b: Slice[u8], inout at: u64, flex: bool) eff [Fail[KwErr]] {
@@ -1035,7 +1008,7 @@ fn push_nstr(
     if n < 0 {
         r#out.push(0);
     } else {
-        r#out.push(wrapping_i64(wrapping_sub(at, wrapping_u64(n))));
+        r#out.push(wrapping_i64((at -% wrapping_u64(n))));
     }
     r#out.push(n);
 }
@@ -1048,7 +1021,7 @@ fn push_str(
 ) eff [Fail[KwErr]] {
     let s = rstr(in b, inout at, flex);
     r#out.push(wrapping_i64(s));
-    r#out.push(wrapping_i64(wrapping_sub(at, s)));
+    r#out.push(wrapping_i64((at -% s)));
 }
 
 // `R::bytes`: (start, length), null read as empty.
@@ -1082,7 +1055,7 @@ fn rtags(in b: Slice[u8], inout at: u64, flex: bool) eff [Fail[KwErr]] {
         let _ = ruv(in b, inout at);
         let size = ruv(in b, inout at);
         let _ = take(in b, inout at, size);
-        i = wrapping_add(i, 1);
+        i = (i +% 1);
     }
 }
 
@@ -1091,7 +1064,7 @@ fn rtags(in b: Slice[u8], inout at: u64, flex: bool) eff [Fail[KwErr]] {
 pub fn resp_header(in b: Slice[u8], corr: i64, flex: bool) -> u64 eff [Fail[KwErr]] {
     let mut at: u64 = 0;
     if r32(in b, inout at) != corr {
-        Fail::raise(KwErr::Proto(P_CORRELATION));
+        Fail::raise(KwErr::WireProtocol(P_CORRELATION));
     }
     rtags(in b, inout at, flex);
     at
@@ -1102,7 +1075,7 @@ pub fn resp_api_versions(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
     let mut at: u64 = 0;
     check(r16(in b, inout at));
     let n = rarray(in b, inout at, false);
-    let mut r#out = ChunkSeq::with_capacity[i64](wrapping_mul(3, n));
+    let mut r#out = ChunkSeq::with_capacity[i64]((3 *% n));
     for i in 0..n {
         r#out.push(r16(in b, inout at));
         r#out.push(r16(in b, inout at));
@@ -1131,7 +1104,7 @@ pub fn resp_sasl_authenticate(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]
     let code = r16(in b, inout at);
     let m = rnstr(in b, inout at, false);
     if code != 0 {
-        code_msg(code, wrapping_sub(at, if m < 0 { 0 } else { wrapping_u64(m) }), m);
+        code_msg(code, (at -% if m < 0 { 0 } else { wrapping_u64(m) }), m);
     }
     let mut r#out = ChunkSeq::with_capacity[i64](2);
     push_bytes(in b, inout at, false, inout r#out);
@@ -1157,7 +1130,7 @@ fn metadata_in(
     for i in 0..nb {
         let id = r32(in b, inout at);
         let hs = rstr(in b, inout at, false);
-        let hl = wrapping_sub(at, hs);
+        let hl = (at -% hs);
         let port = r32(in b, inout at);
         let _ = rnstr(in b, inout at, false);
         r#out.push(id);
@@ -1173,7 +1146,7 @@ fn metadata_in(
     for t in 0..nt {
         let code = r16(in b, inout at);
         let ns = rstr(in b, inout at, false);
-        let nl = wrapping_sub(at, ns);
+        let nl = (at -% ns);
         let _ = r8(in b, inout at);
         let np = rarray(in b, inout at, false);
         for q in 0..np {
@@ -1183,7 +1156,7 @@ fn metadata_in(
             let _ = r32(in b, inout at);
             for k in 0..3 {
                 let n = rarray(in b, inout at, false);
-                let _ = take(in b, inout at, wrapping_mul(n, 4));
+                let _ = take(in b, inout at, (n *% 4));
             }
             if pcode == 0 && leader >= 0 {
                 r#out.push(index);
@@ -1206,7 +1179,7 @@ fn metadata_in(
 // The error code of a failed read, 65536 when malformed.
 fn status_of(e: KwErr) -> i64 {
     match e {
-        KwErr::Code { code, at, len } => code,
+        KwErr::BrokerCode { code, at, len } => code,
         _ => 65536,
     }
 }
@@ -1247,7 +1220,7 @@ fn bytes_eq_at(in b: Slice[u8], at: u64, len: u64, in s: Slice[u8]) -> bool {
         return false;
     }
     for i in 0..len {
-        if sb(in b, wrapping_add(at, i)) != sb(in s, i) {
+        if sb(in b, (at +% i)) != sb(in s, i) {
             return false;
         }
     }
@@ -1264,7 +1237,7 @@ pub fn resp_create_topic(in b: Slice[u8]) eff [Fail[KwErr]] {
         let code = r16(in b, inout at);
         let m = rnstr(in b, inout at, false);
         if code != 0 {
-            code_msg(code, wrapping_sub(at, if m < 0 { 0 } else { wrapping_u64(m) }), m);
+            code_msg(code, (at -% if m < 0 { 0 } else { wrapping_u64(m) }), m);
         }
     }
 }
@@ -1364,8 +1337,8 @@ fn fetch_in(
                 r#out.truncate(mark);
             } else {
                 keep = r#out.len();
-                let _ = r#out.try_set(wrapping_add(mark, 4), wrapping_i64(rs));
-                let _ = r#out.try_set(wrapping_add(mark, 5), wrapping_i64(rl));
+                let _ = r#out.try_set((mark +% 4), wrapping_i64(rs));
+                let _ = r#out.try_set((mark +% 5), wrapping_i64(rl));
             }
             check(code);
         }
@@ -1428,7 +1401,7 @@ pub fn resp_produce(in b: Slice[u8], partition: i64) -> ChunkSeq[i64] eff [Fail[
                     if m < 0 {
                         0
                     } else {
-                        wrapping_i64(wrapping_sub(at, wrapping_u64(m)))
+                        wrapping_i64((at -% wrapping_u64(m)))
                     }
                 );
                 let _ = r#out.try_set(4, m);
@@ -1445,11 +1418,7 @@ pub fn resp_find_coordinator(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]]
     let _ = r32(in b, inout at);
     let code = r16(in b, inout at);
     let m = rnstr(in b, inout at, false);
-    let ms = if m < 0 {
-        0
-    } else {
-        wrapping_sub(at, wrapping_u64(m))
-    };
+    let ms = if m < 0 { 0 } else { (at -% wrapping_u64(m)) };
     let mut r#out = ChunkSeq::with_capacity[i64](4);
     r#out.push(r32(in b, inout at));
     push_str(in b, inout at, false, inout r#out);
@@ -1476,11 +1445,7 @@ pub fn resp_offset_fetch(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
             let offset = r64(in b, inout at);
             let _ = r32(in b, inout at);
             let m = rnstr(in b, inout at, true);
-            let ms = if m < 0 {
-                0
-            } else {
-                wrapping_sub(at, wrapping_u64(m))
-            };
+            let ms = if m < 0 { 0 } else { (at -% wrapping_u64(m)) };
             let code = r16(in b, inout at);
             rtags(in b, inout at, true);
             if code != 0 && first_err == 0 {
@@ -1587,6 +1552,38 @@ pub fn resp_offset_errors(in b: Slice[u8], flex: bool) eff [Fail[KwErr]] {
 // Consumer protocol (src/kafka_group.rs)
 // ---------------------------------------------------------------------
 
+fn subscription_data(
+    in data: Slice[u8],
+    in lens: Slice[u64],
+    in parts: Slice[i64],
+    in starts: Slice[u64],
+    in order: Slice[u64],
+    bindings: u64
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    let n = lens.len();
+    let mut user = ChunkSeq::with_capacity[u8](4 +% data.len() +% 6 *% n);
+    plen(inout user, false, bindings);
+    for k in 0..n {
+        let c = su(in order, k);
+        let dup = if k == 0 {
+            false
+        } else {
+            let a = su(in order, (k -% 1));
+            bytes_eq(in data, su(in starts, a), su(in lens, a), su(in starts, c), su(in lens, c))
+                && si(in parts, a) == si(in parts, c)
+        };
+        if !dup {
+            pstr(
+                inout user,
+                false,
+                in data[su(in starts, c)..(su(in starts, c) +% su(in lens, c))]
+            );
+            p32(inout user, si(in parts, c));
+        }
+    }
+    user
+}
+
 // Subscription v0 of the bindings: binding i is the topic `data[..]` of
 // `su(in lens, i)` bytes and partition `si(in parts, i)`. The topics are the distinct
 // names in sorted order; the user data is the distinct (topic, partition)
@@ -1597,110 +1594,63 @@ pub fn subscription(
     in parts: Slice[i64]
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     let n = lens.len();
-    let mut starts = ChunkSeq::with_capacity[u64](n);
-    let mut at: u64 = 0;
-    for l in lens {
-        starts.push(at);
-        at = wrapping_add(at, l);
-    }
-    // Sort the bindings by (topic, partition).
-    let mut order = ChunkSeq::with_capacity[u64](n);
-    for i in 0..n {
-        order.push(i);
-        let mut j = i;
-        loop {
-            if j == 0 {
-                break;
-            }
-            let a = qu(in order, wrapping_sub(j, 1));
-            let c = qu(in order, j);
-            let lt = if bytes_eq(
-                in data,
-                qu(in starts, c),
-                su(in lens, c),
-                qu(in starts, a),
-                su(in lens, a)
-            ) {
-                si(in parts, c) < si(in parts, a)
-            } else {
-                bytes_lt(
-                    in data,
-                    qu(in starts, c),
-                    su(in lens, c),
-                    qu(in starts, a),
-                    su(in lens, a)
-                )
-            };
-            if !lt {
-                break;
-            }
-            let _ = order.try_set(wrapping_sub(j, 1), c);
-            let _ = order.try_set(j, a);
-            j = wrapping_sub(j, 1);
-        }
-    }
-    let mut user = ChunkSeq::with_capacity[u8](wrapping_add(
-        4,
-        wrapping_add(data.len(), wrapping_mul(6, n))
-    ));
+    let starts = topic_starts(in lens, false);
+    let order = topic_order(in data, in lens, in starts.as_slice(), in parts, false);
     let mut bindings: u64 = 0;
     let mut names: u64 = 0;
     for k in 0..n {
-        let c = qu(in order, k);
+        let c = su(in order.as_slice(), k);
         if k == 0 {
             bindings = 1;
             names = 1;
         } else {
-            let a = qu(in order, wrapping_sub(k, 1));
+            let a = su(in order.as_slice(), (k -% 1));
             if !bytes_eq(
                 in data,
-                qu(in starts, a),
+                su(in starts.as_slice(), a),
                 su(in lens, a),
-                qu(in starts, c),
+                su(in starts.as_slice(), c),
                 su(in lens, c)
             ) {
-                names = wrapping_add(names, 1);
-                bindings = wrapping_add(bindings, 1);
+                names = (names +% 1);
+                bindings = (bindings +% 1);
             } else if si(in parts, a) != si(in parts, c) {
-                bindings = wrapping_add(bindings, 1);
+                bindings = (bindings +% 1);
             }
         }
     }
-    plen(inout user, false, bindings);
-    for k in 0..n {
-        let c = qu(in order, k);
-        let dup = if k == 0 {
-            false
-        } else {
-            let a = qu(in order, wrapping_sub(k, 1));
-            bytes_eq(in data, qu(in starts, a), su(in lens, a), qu(in starts, c), su(in lens, c))
-                && si(in parts, a) == si(in parts, c)
-        };
-        if !dup {
-            pstr(
-                inout user,
-                false,
-                in data[qu(in starts, c)..wrapping_add(qu(in starts, c), su(in lens, c))]
-            );
-            p32(inout user, si(in parts, c));
-        }
-    }
-    let mut o = ChunkSeq::with_capacity[u8](wrapping_add(10, wrapping_add(data.len(), user.len())));
+    let user = subscription_data(
+        in data,
+        in lens,
+        in parts,
+        in starts.as_slice(),
+        in order.as_slice(),
+        bindings
+    );
+    let mut o = ChunkSeq::with_capacity[u8]((10 +% data.len() +% user.len()));
     p16(inout o, 0);
     plen(inout o, false, names);
     for k in 0..n {
-        let c = qu(in order, k);
+        let c = su(in order.as_slice(), k);
         let dup = if k == 0 {
             false
         } else {
-            let a = qu(in order, wrapping_sub(k, 1));
-            bytes_eq(in data, qu(in starts, a), su(in lens, a), qu(in starts, c), su(in lens, c))
+            let a = su(in order.as_slice(), (k -% 1));
+            bytes_eq(
+                in data,
+                su(in starts.as_slice(), a),
+                su(in lens, a),
+                su(in starts.as_slice(), c),
+                su(in lens, c)
+            )
         };
         if !dup {
             pstr(
                 inout o,
                 false,
-                in data[qu(in starts, c)..wrapping_add(qu(in starts, c), su(in lens, c))]
+                in data[
+                    su(in starts.as_slice(), c)..(su(in starts.as_slice(), c) +% su(in lens, c))
+                ]
             );
         }
     }
@@ -1717,23 +1667,20 @@ pub fn assignment(
     in parts: Slice[i64]
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     let n = lens.len();
-    let mut o = ChunkSeq::with_capacity[u8](wrapping_add(
-        wrapping_add(10, data.len()),
-        wrapping_add(wrapping_mul(6, n), wrapping_mul(4, parts.len()))
-    ));
+    let mut o = ChunkSeq::with_capacity[u8]((10 +% data.len() +% 6 *% n +% 4 *% parts.len()));
     p16(inout o, 0);
     plen(inout o, false, n);
     let mut at: u64 = 0;
     let mut q: u64 = 0;
     for i in 0..n {
         let l = su(in lens, i);
-        pstr(inout o, false, in data[at..wrapping_add(at, l)]);
-        at = wrapping_add(at, l);
+        pstr(inout o, false, in data[at..(at +% l)]);
+        at = (at +% l);
         let c = su(in counts, i);
         plen(inout o, false, c);
         for k in 0..c {
             p32(inout o, si(in parts, q));
-            q = wrapping_add(q, 1);
+            q = (q +% 1);
         }
     }
     pbytes(inout o, false, in "".as_bytes());
@@ -1744,7 +1691,7 @@ pub fn assignment(
 // empty bytes are no assignment.
 pub fn parse_assignment(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
     let mut r#out = ChunkSeq::new[i64]();
-    if b.len() == 0 {
+    if b.try_get(0) == Option::None {
         return r#out;
     }
     let mut at: u64 = 0;
@@ -1752,7 +1699,7 @@ pub fn parse_assignment(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
     let nt = rarray(in b, inout at, false);
     for t in 0..nt {
         let s = rstr(in b, inout at, false);
-        let l = wrapping_sub(at, s);
+        let l = (at -% s);
         let np = rarray(in b, inout at, false);
         for q in 0..np {
             let p = r32(in b, inout at);
@@ -1761,143 +1708,5 @@ pub fn parse_assignment(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
             r#out.push(p);
         }
     }
-    r#out
-}
-
-// ---------------------------------------------------------------------
-// Record batch framing (`encode_batch`, `decode_batches`)
-// ---------------------------------------------------------------------
-
-// A v2 batch around an already compressed `payload`: base offset 0, the
-// partition leader epoch -1, magic 2 and the CRC-32C over `[21..]`.
-pub fn batch_frame(
-    in payload: Slice[u8],
-    attributes: i64,
-    count: i64,
-    base_ts: i64,
-    max_ts: i64,
-    pid: i64,
-    epoch: i64,
-    sequence: i64
-) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    // batchLength counts from partitionLeaderEpoch to the end.
-    let length = wrapping_add(49, payload.len());
-    if length > I32_MAX {
-        overflow();
-    }
-    let mut o = ChunkSeq::with_capacity[u8](wrapping_add(12, length));
-    p64(inout o, 0);
-    p32(inout o, wrapping_i64(length));
-    p32(inout o, -1);
-    p8(inout o, 2);
-    p32(inout o, 0);
-    p16(inout o, attributes);
-    p32(inout o, wrapping_sub(count, 1));
-    p64(inout o, base_ts);
-    p64(inout o, max_ts);
-    p64(inout o, pid);
-    p16(inout o, epoch);
-    p32(inout o, sequence);
-    p32(inout o, count);
-    o.extend(in payload);
-    let crc = crc32c_finish(crc32c_update(
-        CRC32C_INIT,
-        in o.as_slice(),
-        BATCH_ATTRIBUTES_AT,
-        o.len()
-    ));
-    let _ = o.try_write_u32_be(BATCH_CRC_AT, wrapping_u32(crc));
-    o
-}
-
-// The batch at `at` of concatenated v2 batches (`decode_batches`' header
-// reads): the words kind, then for kind 1 (a batch) base offset, body
-// start, body end, stored CRC, attributes, last offset delta, base
-// timestamp, producer id, record count, a failure to raise after the
-// CRC check (0 none, 1 malformed, 2 batch header) and the CRC-32C the body
-// has, to compare with the stored one. Kind 0 is the end (no
-// whole batch left), 2 a negative batch length, 3 malformed before the
-// CRC, 4 a legacy magic.
-pub fn batch_head(in b: Slice[u8], at0: u64) -> ChunkSeq[i64] {
-    let mut r#out = ChunkSeq::with_capacity[i64](12);
-    let rest = wrapping_sub(b.len(), at0);
-    if at0 > b.len() || rest < 12 {
-        r#out.push(0);
-        return r#out;
-    }
-    let base_offset = match b.try_read_u64_be(at0) {
-        Option::Some(v) => wrapping_i64(v),
-        Option::None => 0,
-    };
-    let length = match b.try_read_u32_be(wrapping_add(at0, 8)) {
-        Option::Some(v) => widen_u64(v),
-        Option::None => 0,
-    };
-    if length >= 2147483648 {
-        r#out.push(2);
-        return r#out;
-    }
-    let start = wrapping_add(at0, 12);
-    if length > wrapping_sub(rest, 12) {
-        r#out.push(0);
-        return r#out;
-    }
-    let end = wrapping_add(start, length);
-    let body = b[start..end];
-    let mut at: u64 = 0;
-    let res = handle Fail[KwErr] in {
-        let _ = r32(in body, inout at);
-        let magic = r8(in body, inout at);
-        if magic != 2 { 4 } else { 0 }
-    } with {
-        return x => x,
-        raise(e, k) => 3,
-    };
-    if res != 0 {
-        r#out.push(res);
-        return r#out;
-    }
-    let crc = match body.try_read_u32_be(BODY_CRC_AT) {
-        Option::Some(v) => wrapping_i64(widen_u64(v)),
-        Option::None => {
-            r#out.push(3);
-            return r#out;
-        },
-    };
-    at = 9;
-    r#out.push(1);
-    r#out.push(base_offset);
-    r#out.push(wrapping_i64(start));
-    r#out.push(wrapping_i64(end));
-    r#out.push(crc);
-    for i in 0..5 {
-        r#out.push(0);
-    }
-    let post = handle Fail[KwErr] in {
-        let attributes = r16(in body, inout at);
-        let last_delta = r32(in body, inout at);
-        let base_ts = r64(in body, inout at);
-        let _ = r64(in body, inout at);
-        let producer_id = r64(in body, inout at);
-        let _ = r16(in body, inout at);
-        let _ = r32(in body, inout at);
-        let count = r32(in body, inout at);
-        let _ = r#out.try_set(5, attributes);
-        let _ = r#out.try_set(6, last_delta);
-        let _ = r#out.try_set(7, base_ts);
-        let _ = r#out.try_set(8, producer_id);
-        let _ = r#out.try_set(9, count);
-        if count < 0 || last_delta < 0 { 2 } else { 0 }
-    } with {
-        return x => x,
-        raise(e, k) => 1,
-    };
-    r#out.push(post);
-    r#out.push(wrapping_i64(crc32c_finish(crc32c_update(
-        CRC32C_INIT,
-        in body,
-        BODY_ATTRIBUTES_AT,
-        body.len()
-    ))));
     r#out
 }

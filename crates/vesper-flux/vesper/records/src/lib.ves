@@ -1,0 +1,152 @@
+// Record framing depends on CRC-32C. Keep it separate from the
+// authentication exchange, which only needs Kafka's control messages.
+use @vesper/flux-wire::KwErr;
+use @vesper/flux-wire::kafka_api::{I32_MAX, p8, p16, p32, p64, r8, r16, r32, r64};
+use @vesper-std/hash::crc32c::{CRC32C_INIT, crc32c_finish, crc32c_update};
+
+// The v2 batch CRC-32C: stored big-endian at frame bytes 17..21, covering
+// the attributes (frame byte 21) to the end. The body that `batch_head`
+// reads starts after the 12-byte base offset and length.
+const BATCH_CRC_AT: u64 = 17;
+const BATCH_ATTRIBUTES_AT: u64 = 21;
+const BATCH_LOG_OVERHEAD: u64 = 12;
+const BODY_CRC_AT: u64 = BATCH_CRC_AT - BATCH_LOG_OVERHEAD;
+const BODY_ATTRIBUTES_AT: u64 = BATCH_ATTRIBUTES_AT - BATCH_LOG_OVERHEAD;
+
+// ---------------------------------------------------------------------
+// Record batch framing (`encode_batch`, `decode_batches`)
+// ---------------------------------------------------------------------
+
+// A v2 batch around an already compressed `payload`: base offset 0, the
+// partition leader epoch -1, magic 2 and the CRC-32C over `[21..]`.
+pub fn batch_frame(
+    in payload: Slice[u8],
+    attributes: i64,
+    count: i64,
+    base_ts: i64,
+    max_ts: i64,
+    pid: i64,
+    epoch: i64,
+    sequence: i64
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    // batchLength counts from partitionLeaderEpoch to the end.
+    let length = (49 +% payload.len());
+    if length > I32_MAX {
+        Fail::raise(KwErr::WireOverflow);
+    }
+    let mut o = ChunkSeq::with_capacity[u8]((12 +% length));
+    p64(inout o, 0);
+    p32(inout o, wrapping_i64(length));
+    p32(inout o, -1);
+    p8(inout o, 2);
+    p32(inout o, 0);
+    p16(inout o, attributes);
+    p32(inout o, (count -% 1));
+    p64(inout o, base_ts);
+    p64(inout o, max_ts);
+    p64(inout o, pid);
+    p16(inout o, epoch);
+    p32(inout o, sequence);
+    p32(inout o, count);
+    o.extend(in payload);
+    let crc = crc32c_finish(crc32c_update(
+        CRC32C_INIT,
+        in o.as_slice(),
+        BATCH_ATTRIBUTES_AT,
+        o.len()
+    ));
+    let _ = o.try_write_u32_be(BATCH_CRC_AT, wrapping_u32(crc));
+    o
+}
+
+// The batch at `at` of concatenated v2 batches (`decode_batches`' header
+// reads): the words kind, then for kind 1 (a batch) base offset, body
+// start, body end, stored CRC, attributes, last offset delta, base
+// timestamp, producer id, record count, a failure to raise after the
+// CRC check (0 none, 1 malformed, 2 batch header) and the CRC-32C the body
+// has, to compare with the stored one. Kind 0 is the end (no
+// whole batch left), 2 a negative batch length, 3 malformed before the
+// CRC, 4 a legacy magic.
+pub fn batch_head(in b: Slice[u8], at0: u64) -> ChunkSeq[i64] {
+    let mut r#out = ChunkSeq::with_capacity[i64](12);
+    let rest = (b.len() -% at0);
+    if at0 > b.len() || rest < 12 {
+        r#out.push(0);
+        return r#out;
+    }
+    let base_offset = match b.try_read_u64_be(at0) {
+        Option::Some(v) => wrapping_i64(v),
+        Option::None => 0,
+    };
+    let length = match b.try_read_u32_be((at0 +% 8)) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    };
+    if length >= 2147483648 {
+        r#out.push(2);
+        return r#out;
+    }
+    let start = (at0 +% 12);
+    if length > (rest -% 12) {
+        r#out.push(0);
+        return r#out;
+    }
+    let end = (start +% length);
+    let body = b[start..end];
+    let mut at: u64 = 0;
+    let res = handle Fail[KwErr] in {
+        let _ = r32(in body, inout at);
+        let magic = r8(in body, inout at);
+        if magic != 2 { 4 } else { 0 }
+    } with {
+        return x => x,
+        raise(e, k) => 3,
+    };
+    if res != 0 {
+        r#out.push(res);
+        return r#out;
+    }
+    let crc = match body.try_read_u32_be(BODY_CRC_AT) {
+        Option::Some(v) => wrapping_i64(widen_u64(v)),
+        Option::None => {
+            r#out.push(3);
+            return r#out;
+        },
+    };
+    at = 9;
+    r#out.push(1);
+    r#out.push(base_offset);
+    r#out.push(wrapping_i64(start));
+    r#out.push(wrapping_i64(end));
+    r#out.push(crc);
+    for i in 0..5 {
+        r#out.push(0);
+    }
+    let post = handle Fail[KwErr] in {
+        let attributes = r16(in body, inout at);
+        let last_delta = r32(in body, inout at);
+        let base_ts = r64(in body, inout at);
+        let _ = r64(in body, inout at);
+        let producer_id = r64(in body, inout at);
+        let _ = r16(in body, inout at);
+        let _ = r32(in body, inout at);
+        let count = r32(in body, inout at);
+        let _ = r#out.try_set(5, attributes);
+        let _ = r#out.try_set(6, last_delta);
+        let _ = r#out.try_set(7, base_ts);
+        let _ = r#out.try_set(8, producer_id);
+        let _ = r#out.try_set(9, count);
+        if count < 0 || last_delta < 0 { 2 } else { 0 }
+    } with {
+        return x => x,
+        raise(e, k) => 1,
+    };
+    r#out.push(post);
+    r#out.push(wrapping_i64(crc32c_finish(crc32c_update(
+        CRC32C_INIT,
+        in body,
+        BODY_ATTRIBUTES_AT,
+        body.len()
+    ))));
+    r#out
+}

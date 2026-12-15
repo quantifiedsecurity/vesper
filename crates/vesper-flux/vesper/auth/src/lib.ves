@@ -1,7 +1,9 @@
 // @export abi 4
-use @vesper/flux::{
-    KwErr, kw_req_sasl_authenticate, kw_req_sasl_handshake, kw_resp_header, kw_resp_lead_code,
-    kw_resp_sasl_authenticate
+use @vesper/flux-wire::KwErr;
+use @vesper/flux-wire::kafka_api::{
+    req_sasl_authenticate as kw_req_sasl_authenticate, req_sasl_handshake as kw_req_sasl_handshake,
+    resp_header as kw_resp_header, resp_lead_code as kw_resp_lead_code,
+    resp_sasl_authenticate as kw_resp_sasl_authenticate
 };
 use @vesper/flux-sasl::{
     SaslError, ScramProof, plain, scram_first, scram_nonce, scram_respond, scram_verify
@@ -94,7 +96,11 @@ pub fn auth_start(
 }
 
 fn advance(
-    inout state: Auth,
+    inout state.{correlation, nonce, phase, proof}: Auth,
+    mechanism: Mechanism,
+    in client: ChunkSeq[u8],
+    in user: ChunkSeq[u8],
+    max_rounds: u64,
     phase: u64,
     in reply: Slice[u8],
     in password: Slice[u8]
@@ -105,11 +111,11 @@ fn advance(
     let mut next = WAIT_PLAIN;
     if phase == WAIT_HANDSHAKE {
         kw_resp_lead_code(in body);
-        if state.mechanism == Mechanism::Plain {
-            message = plain(in state.user.as_slice(), in password);
+        if mechanism == Mechanism::Plain {
+            message = plain(in user.as_slice(), in password);
         } else {
             state.nonce = scram_nonce();
-            message = scram_first(in state.user.as_slice(), in state.nonce.as_slice());
+            message = scram_first(in user.as_slice(), in state.nonce.as_slice());
             next = WAIT_CHALLENGE;
         }
     } else {
@@ -129,12 +135,12 @@ fn advance(
         }
         state
             .proof = scram_respond(
-                state.mechanism == Mechanism::Scram512,
-                in state.user.as_slice(),
+                mechanism == Mechanism::Scram512,
+                in user.as_slice(),
                 in password,
                 in state.nonce.as_slice(),
                 in payload,
-                state.max_rounds
+                max_rounds
             );
         message.extend(in state.proof.client_final.as_slice());
         next = WAIT_VERIFIER;
@@ -143,7 +149,7 @@ fn advance(
     let request = kw_req_sasl_authenticate(
         SASL_VERSION,
         state.correlation,
-        in state.client.as_slice(),
+        in client.as_slice(),
         in message.as_slice()
     );
     state.phase = next;
@@ -159,7 +165,16 @@ fn mechanism_step(
     in password: Slice[u8]
 ) -> Result[ChunkSeq[u8], SaslError] eff [Ffi[Crypto], Fail[KwErr], Fail[AuthError]] {
     handle Fail[SaslError] in {
-        advance(inout state, phase, in reply, in password)
+        advance(
+            inout state.{correlation, nonce, phase, proof},
+            state.mechanism,
+            in state.client,
+            in state.user,
+            state.max_rounds,
+            phase,
+            in reply,
+            in password
+        )
     } with {
         return value => Result::Ok(value),
         raise(error, _) => Result::Err(error),

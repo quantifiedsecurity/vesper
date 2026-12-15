@@ -1,5 +1,5 @@
 //! Replay the Apache Kafka trace over real loopback sockets. The Rust
-//! host supplies a connected fd. Pulse performs every client read and
+//! host tests both borrowed descriptors and Vesper-owned connections. Pulse performs every client read and
 //! write, including the TLS handshake and encrypted application records.
 extern crate vesper_crypto_sys;
 
@@ -23,6 +23,7 @@ const PREFIX: usize = size_of::<i32>();
 const MAX_REPLY: u64 = 1 << 20;
 const FRAGMENT: u64 = 71;
 const PAIRS: usize = 12;
+const REPLAY_CLIENT: &[u8] = b"flux-replay";
 
 fn frame<'a>(trace: &mut &'a [u8]) -> &'a [u8] {
     let size = i32::from_be_bytes(trace[..PREFIX].try_into().unwrap());
@@ -142,6 +143,374 @@ fn stream_preserves_server_first_data_and_closes_after_peer_shutdown() {
     }
     channel::channel_close(&mut transport);
     worker.join().unwrap();
+}
+
+#[test]
+fn dial_replays_both_address_families_and_releases_its_socket() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    for (addr, octets) in [
+        ("127.0.0.1", Ipv4Addr::LOCALHOST.octets().to_vec()),
+        ("::1", Ipv6Addr::LOCALHOST.octets().to_vec()),
+    ] {
+        let listener = TcpListener::bind((addr, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = peer(&PKCS_ECDSA_P256_SHA256, &[]);
+        let worker = std::thread::spawn(move || {
+            let (server, _) = listener.accept().unwrap();
+            server.set_read_timeout(Some(TIMEOUT)).unwrap();
+            broker(rustls::StreamOwned::new(peer.server, server));
+        });
+        let mut channel = channel::channel_dial(
+            &octets,
+            port,
+            0,
+            TIMEOUT_MS,
+            HOST.as_bytes(),
+            &peer.der,
+            &peer.public,
+        )
+        .unwrap();
+        let path = format!("/proc/self/fd/{}", channel.as_ref().owned_fd());
+        let socket = std::fs::read_link(&path).unwrap();
+        let mut trace = TRACE;
+        for _ in 0..PAIRS {
+            let response =
+                channel::channel_call(&mut channel, frame(&mut trace), MAX_REPLY).unwrap();
+            assert_eq!(response, &frame(&mut trace)[PREFIX..]);
+        }
+        channel::channel_close(&mut channel);
+        assert_ne!(std::fs::read_link(&path).ok(), Some(socket));
+        channel::channel_close(&mut channel);
+        worker.join().unwrap();
+    }
+}
+
+fn local_endpoint(endpoints: &mut channel::Endpoints) -> TcpListener {
+    let ip = std::net::Ipv4Addr::LOCALHOST;
+    let listener = TcpListener::bind((ip, 0)).unwrap();
+    endpoints
+        .add(&ip.octets(), listener.local_addr().unwrap().port(), 0)
+        .unwrap();
+    listener
+}
+
+fn connect(
+    endpoints: &channel::Endpoints,
+    der: &[u8],
+    public: &[u8],
+) -> Result<channel::Channel, ChannelError> {
+    channel::channel_connect(
+        endpoints,
+        TIMEOUT_MS,
+        HOST.as_bytes(),
+        der,
+        public,
+        REPLAY_CLIENT,
+        None,
+        &[],
+        &[],
+        0,
+        MAX_REPLY,
+    )
+}
+
+#[test]
+fn coordinator_retry_obeys_budget_and_publishes_only_success() {
+    const OFFSET_FETCH: i16 = 9;
+    const OFFSET_VERSION: i16 = 7;
+    const UNSTABLE: i16 = 88;
+    const PARTITION: i32 = 3;
+    const OFFSET: i64 = 91;
+    const METADATA: &[u8] = b"stable";
+    const FIND_COORDINATOR: i16 = 10;
+    const VERSION: i16 = 2;
+    const LOADING: i16 = 14;
+    const GROUP: u8 = 0;
+    const TRANSACTION: u8 = 1;
+    const PREVIOUS_NODE: i64 = 4;
+    const TX_TIMEOUT_MS: i64 = 30_000;
+    const NODE: i32 = 7;
+    const KEY: &[u8] = b"events";
+    let mut endpoints = channel::endpoints_new();
+    let listener = local_endpoint(&mut endpoints);
+    let peer = peer(&PKCS_ECDSA_P256_SHA256, &[]);
+    let worker = std::thread::spawn(move || {
+        let (server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut io = rustls::StreamOwned::new(peer.server, server);
+        let mut trace = TRACE;
+        let discovery = frame(&mut trace);
+        let mut actual = vec![0; discovery.len()];
+        io.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, discovery);
+        io.write_all(frame(&mut trace)).unwrap();
+        io.flush().unwrap();
+        for (id, code, kind) in [
+            (2_i32, LOADING, GROUP),
+            (3, LOADING, GROUP),
+            (4, 0, GROUP),
+            (5, 0, TRANSACTION),
+        ] {
+            let mut expected = FIND_COORDINATOR.to_be_bytes().to_vec();
+            expected.extend(VERSION.to_be_bytes());
+            expected.extend(id.to_be_bytes());
+            for field in [REPLAY_CLIENT, KEY] {
+                expected.extend((field.len() as i16).to_be_bytes());
+                expected.extend(field);
+            }
+            expected.push(kind);
+            let mut len = [0; PREFIX];
+            io.read_exact(&mut len).unwrap();
+            assert_eq!(i32::from_be_bytes(len), expected.len() as i32);
+            actual.resize(expected.len(), 0);
+            io.read_exact(&mut actual).unwrap();
+            assert_eq!(actual, expected);
+            let mut reply = id.to_be_bytes().to_vec();
+            reply.extend(0_i32.to_be_bytes()); // throttle
+            reply.extend(code.to_be_bytes());
+            reply.extend((-1_i16).to_be_bytes()); // null message
+            reply.extend(NODE.to_be_bytes());
+            reply.extend((HOST.len() as i16).to_be_bytes());
+            reply.extend(HOST.as_bytes());
+            reply.extend(9092_i32.to_be_bytes());
+            io.write_all(&(reply.len() as i32).to_be_bytes()).unwrap();
+            io.write_all(&reply).unwrap();
+            io.flush().unwrap();
+        }
+        for (id, code) in [(6_i32, UNSTABLE), (7, UNSTABLE), (8, 0)] {
+            let mut len = [0; PREFIX];
+            io.read_exact(&mut len).unwrap();
+            actual.resize(u32::from_be_bytes(len) as usize, 0);
+            io.read_exact(&mut actual).unwrap();
+            let mut expected = OFFSET_FETCH.to_be_bytes().to_vec();
+            expected.extend(OFFSET_VERSION.to_be_bytes());
+            expected.extend(id.to_be_bytes());
+            expected.extend((REPLAY_CLIENT.len() as i16).to_be_bytes());
+            expected.extend(REPLAY_CLIENT);
+            expected.push(0); // header tags
+            expected.push((KEY.len() + 1) as u8);
+            expected.extend(KEY);
+            expected.push(2); // compact array of one topic
+            expected.push((KEY.len() + 1) as u8);
+            expected.extend(KEY);
+            expected.push(2); // one partition
+            expected.extend(PARTITION.to_be_bytes());
+            expected.extend([0, 1, 0]); // tags, require stable offsets, tags
+            assert_eq!(actual, expected);
+
+            let mut reply = id.to_be_bytes().to_vec();
+            reply.push(0);
+            reply.extend(0_i32.to_be_bytes());
+            reply.push(2);
+            reply.push((KEY.len() + 1) as u8);
+            reply.extend(KEY);
+            reply.push(2);
+            reply.extend(PARTITION.to_be_bytes());
+            reply.extend(OFFSET.to_be_bytes());
+            reply.extend((-1_i32).to_be_bytes());
+            reply.push((METADATA.len() + 1) as u8);
+            reply.extend(METADATA);
+            reply.extend(code.to_be_bytes());
+            reply.extend([0, 0]); // partition and topic tags
+            reply.extend(0_i16.to_be_bytes());
+            reply.push(0);
+            io.write_all(&(reply.len() as i32).to_be_bytes()).unwrap();
+            io.write_all(&reply).unwrap();
+            io.flush().unwrap();
+        }
+    });
+    let mut session = connect(&endpoints, &peer.der, &peer.public).unwrap();
+    let mut routes = channel::routes_new();
+    let group = i64::from(GROUP);
+    assert!(matches!(
+        channel::channel_coordinator(&mut session, &mut routes, REPLAY_CLIENT, KEY, group, MAX_REPLY, 0),
+        Err(ChannelError::ChannelWire {
+            error: channel::vesper__flux_2wire__KwErr::BrokerCode { code, .. }
+        }) if code == i64::from(LOADING)
+    ));
+    assert!(channel::routes_candidates(&routes).is_empty());
+    let found = channel::channel_coordinator(
+        &mut session,
+        &mut routes,
+        REPLAY_CLIENT,
+        KEY,
+        group,
+        MAX_REPLY,
+        TIMEOUT_MS as u64,
+    )
+    .unwrap();
+    assert_eq!(found, i64::from(NODE));
+    assert_eq!(channel::routes_candidates(&routes), [found]);
+    // A spent budget must send nothing. A changed coordinator must stop
+    // after discovery, before InitProducerId reaches the previous node.
+    assert!(matches!(
+        session.init_transaction(
+            &mut routes,
+            KEY,
+            TX_TIMEOUT_MS,
+            PREVIOUS_NODE,
+            REPLAY_CLIENT,
+            MAX_REPLY,
+            0
+        ),
+        Err(ChannelError::ChannelTransport {
+            error: channel::vesper__flux_2pulse__SocketError::SocketTimeout
+        })
+    ));
+    assert!(matches!(
+        session.init_transaction(
+            &mut routes,
+            KEY,
+            TX_TIMEOUT_MS,
+            PREVIOUS_NODE,
+            REPLAY_CLIENT,
+            MAX_REPLY,
+            TIMEOUT_MS as u64
+        ),
+        Err(ChannelError::DiscoveryRequired)
+    ));
+    let mut response = vec![1, 2, 3];
+    assert!(matches!(
+        session.offset_fetch(&mut routes, REPLAY_CLIENT, KEY, KEY, &[PARTITION.into()], MAX_REPLY, 0, &mut response),
+        Err(ChannelError::ChannelWire {
+            error: channel::vesper__flux_2wire__KwErr::BrokerCode { code, .. }
+        }) if code == i64::from(UNSTABLE)
+    ));
+    assert!(response.is_empty());
+    let offsets = session
+        .offset_fetch(
+            &mut routes,
+            REPLAY_CLIENT,
+            KEY,
+            KEY,
+            &[PARTITION.into()],
+            MAX_REPLY,
+            TIMEOUT_MS as u64,
+            &mut response,
+        )
+        .unwrap();
+    let [partition, offset, start, len] = offsets.as_slice() else {
+        panic!("expected one offset")
+    };
+    assert_eq!((*partition, *offset), (PARTITION.into(), OFFSET));
+    assert_eq!(
+        &response[*start as usize..(*start + *len) as usize],
+        METADATA
+    );
+    session.close();
+    worker.join().unwrap();
+}
+
+#[test]
+fn session_negotiates_before_replaying_requests_without_sasl() {
+    let mut endpoints = channel::endpoints_new();
+    let listener = local_endpoint(&mut endpoints);
+    let peer = peer(&PKCS_ECDSA_P256_SHA256, &[]);
+    let worker = std::thread::spawn(move || {
+        let (server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(TIMEOUT)).unwrap();
+        broker(rustls::StreamOwned::new(peer.server, server));
+    });
+    let mut session = connect(&endpoints, &peer.der, &peer.public).unwrap();
+    let mut trace = TRACE;
+    // Discovery has already exchanged the first pair.
+    frame(&mut trace);
+    frame(&mut trace);
+    for _ in 1..PAIRS {
+        let response = session.request(frame(&mut trace), MAX_REPLY).unwrap();
+        let header = PREFIX + size_of::<i32>();
+        assert_eq!(response, &frame(&mut trace)[header..]);
+    }
+    assert!(trace.is_empty());
+    session.close();
+    worker.join().unwrap();
+}
+
+#[test]
+fn failed_session_setup_closes_tcp_without_trying_the_next_peer() {
+    let empty = channel::endpoints_new();
+    assert!(matches!(
+        connect(&empty, &[], &[]),
+        Err(ChannelError::InvalidEndpoint)
+    ));
+    for bad_pin in [false, true] {
+        let mut endpoints = channel::endpoints_new();
+        let listener = local_endpoint(&mut endpoints);
+        let fallback = local_endpoint(&mut endpoints);
+        fallback.set_nonblocking(true).unwrap();
+        let peer = peer(&PKCS_ECDSA_P256_SHA256, &[]);
+        let worker = std::thread::spawn(move || {
+            let (server, _) = listener.accept().unwrap();
+            server.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut io = rustls::StreamOwned::new(peer.server, server);
+            if !bad_pin {
+                let mut trace = TRACE;
+                let expected = frame(&mut trace);
+                let mut request = vec![0; expected.len()];
+                io.read_exact(&mut request).unwrap();
+                assert_eq!(request, expected);
+                // Correlation ID only, missing the ApiVersions payload.
+                io.write_all(&[0, 0, 0, 4, 0, 0, 0, 1]).unwrap();
+                io.flush().unwrap();
+            }
+            match io.read(&mut [0]) {
+                Ok(0) => (),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                    ) => {}
+                other => panic!("expected peer shutdown, got {other:?}"),
+            }
+        });
+        let pin: &[u8] = if bad_pin { b"wrong" } else { &peer.der };
+        let error = connect(&endpoints, pin, &peer.public).err().unwrap();
+        if bad_pin {
+            assert_eq!(
+                error,
+                ChannelError::ChannelTls {
+                    error: ChannelTlsError::CertificateMismatch
+                }
+            );
+        } else {
+            assert!(matches!(error, ChannelError::ChannelWire { .. }));
+        }
+        worker.join().unwrap();
+        assert_eq!(
+            fallback.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
+fn dial_rejects_invalid_endpoints_and_reports_connect_errors() {
+    let ip = std::net::Ipv4Addr::LOCALHOST.octets();
+    let dial = |addr: &[u8], scope, timeout| {
+        channel::channel_dial(addr, 0, scope, timeout, HOST.as_bytes(), &[], &[]).err()
+    };
+    for (addr, scope, timeout) in [
+        (&ip[..3], 0, TIMEOUT_MS),
+        (&ip[..], 1, TIMEOUT_MS),
+        (&ip[..], 0, -1),
+    ] {
+        assert_eq!(
+            dial(addr, scope, timeout),
+            Some(ChannelError::InvalidEndpoint)
+        );
+    }
+    let Some(ChannelError::ChannelTransport {
+        error: ChannelSocketError::SocketIo { errno },
+    }) = dial(&ip, 0, TIMEOUT_MS)
+    else {
+        panic!("expected TCP refusal before TLS");
+    };
+    assert_eq!(
+        std::io::Error::from_raw_os_error(errno as i32).kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
 }
 
 #[test]

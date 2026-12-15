@@ -2,7 +2,7 @@
 // FSE states but share a single backwards bitstream. The tables and the
 // last three offsets persist across compressed blocks within one frame.
 use self::CompressionError;
-use self::compression::{byte_at, require_bytes, require_room, read_le, match_copy, OCTET};
+use self::compression::{byte_at, require_bytes, require_room, read_le, match_copy, OCTET, WORD};
 use self::zstd_fse::{
     Fse, empty_fse, cell_symbol, advance, read_fse, predefined, bit_end, pow2, back
 };
@@ -131,6 +131,66 @@ pub fn default_tables(inout state: Sequences) eff [Fail[CompressionError]] {
     predefined(inout state.of, in OFFSET_FREQ, OFFSET_LOG);
 }
 
+// A trained dictionary stores tables in offset, match, literal order
+// followed by the initial three repeated offsets (RFC 8878 section 5).
+pub fn dictionary_tables(
+    inout state: Sequences,
+    in src: Slice[u8],
+    inout at: u64
+) eff [Fail[CompressionError]] {
+    read_table(inout state.of, in src, inout at, FSE_MODE, MAX_OFFSET_CODE);
+    read_table(inout state.ml, in src, inout at, FSE_MODE, MAX_MATCH_CODE);
+    read_table(inout state.ll, in src, inout at, FSE_MODE, MAX_LITERAL_CODE);
+    state.first = read_le(in src, at, WORD);
+    at = at +% WORD;
+    state.second = read_le(in src, at, WORD);
+    at = at +% WORD;
+    state.third = read_le(in src, at, WORD);
+    at = at +% WORD;
+    let size = src.len() -% at;
+    if state.first == 0
+        || state.first > size
+        || state.second == 0
+        || state.second > size
+        || state.third == 0
+        || state.third > size
+    {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+}
+
+fn copy_sequence(
+    inout dst: ChunkSeq[u8],
+    in dictionary: Slice[u8],
+    floor: u64,
+    window: u64,
+    distance: u64,
+    count: u64,
+    limit: u64
+) eff [Fail[CompressionError]] {
+    let produced = dst.len() -% floor;
+    if distance <= produced {
+        if distance > window {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        match_copy(inout dst, floor, distance, count, limit);
+        return;
+    }
+    // Before the window fills, a match can start in the dictionary,
+    // cross into this frame and then overlap its own output.
+    let back = distance -% produced;
+    if produced >= window || back > dictionary.len() {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    require_room(dst.len(), count, limit);
+    let start = dictionary.len() -% back;
+    let first = if count < back { count } else { back };
+    dst.extend(in dictionary[start..start +% first]);
+    if count > first {
+        match_copy(inout dst, floor, distance, count -% first, limit);
+    }
+}
+
 fn read_count(in src: Slice[u8], inout at: u64) -> u64 eff [Fail[CompressionError]] {
     require_bytes(in src, at, 1);
     let head = byte_at(in src, at);
@@ -188,6 +248,7 @@ pub fn sequences(
     inout state: Sequences,
     in src: Slice[u8],
     in literals: Slice[u8],
+    in dictionary: Slice[u8],
     inout dst: ChunkSeq[u8],
     floor: u64,
     window: u64,
@@ -239,14 +300,11 @@ pub fn sequences(
         let n = read_length(in state.match_ranges, in stream, inout cursor, ml_cell);
         let prefix = read_length(in state.literal_ranges, in stream, inout cursor, ll_cell);
         let distance = offset(inout state, code, prefix);
-        if distance > window {
-            Fail::raise(CompressionError::CorruptBatch);
-        }
         require_bytes(in literals, used, prefix);
         require_room(dst.len(), prefix, limit);
         dst.extend(in literals[used..used +% prefix]);
         used = used +% prefix;
-        match_copy(inout dst, floor, distance, n, limit);
+        copy_sequence(inout dst, in dictionary, floor, window, distance, n, limit);
         if i +% 1 < count {
             ll = advance(in stream, inout cursor, ll_cell);
             ml = advance(in stream, inout cursor, ml_cell);

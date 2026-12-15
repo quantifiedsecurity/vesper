@@ -1,0 +1,162 @@
+// Classic round-robin assignor. Order members bytewise, distribute
+// bindings in configured order, then group by sorted topic within each
+// member while keeping the original order of its partitions.
+use self::{Member, Route, same};
+use @vesper/flux-wire::KwErr;
+use @vesper/flux-wire::kafka_api::{
+    assignment as kw_assignment, parse_assignment as kw_parse_assignment, bytes_lt, bytes_eq
+};
+
+const MEMBER_COUNT: u64 = 8;
+const MEMBER_START: u64 = 9;
+const MEMBER_STRIDE: u64 = 4;
+const ID_LENGTH: u64 = 1;
+const META_AT: u64 = 2;
+const META_LENGTH: u64 = 3;
+const PARTITION_STRIDE: u64 = 3;
+const PARTITION: u64 = 2;
+const SUBSCRIPTION_MISMATCH: u64 = 44;
+const OUTSIDE_BINDINGS: u64 = 45;
+
+fn number(in words: Slice[i64], i: u64) -> u64 {
+    wrapping_u64(words.try_get(i).unwrap_or(0))
+}
+
+fn encode_member(in m: Member, rank: u64, count: u64) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    let mut sorted = ChunkSeq::new[Route]();
+    let mut i = rank;
+    while i < m.bindings.len() {
+        let binding = match m.bindings.try_get(i) {
+            Option::Some(value) => value,
+            Option::None => return Fail::raise(KwErr::InvalidFrame),
+        };
+        let mut j = sorted.len();
+        sorted.push(binding);
+        while j > 0 {
+            let prior = sorted.try_get(j -% 1).unwrap_or(binding);
+            if !bytes_lt(
+                in m.topics.as_slice(),
+                binding.start,
+                binding.len,
+                prior.start,
+                prior.len
+            ) {
+                break;
+            }
+            let _ = sorted.try_set(j, prior);
+            j = j -% 1;
+        }
+        let _ = sorted.try_set(j, binding);
+        i = i +% count;
+    }
+    let mut data = ChunkSeq::new[u8]();
+    let mut lens = ChunkSeq::new[u64]();
+    let mut counts = ChunkSeq::new[u64]();
+    let mut parts = ChunkSeq::new[i64]();
+    let mut start: u64 = 0;
+    let mut length: u64 = 0;
+    for entry in sorted.as_slice() {
+        if counts.try_get(0) == Option::None
+            || !bytes_eq(in m.topics.as_slice(), start, length, entry.start, entry.len)
+        {
+            start = entry.start;
+            length = entry.len;
+            data.extend(in m.topics[start..start +% length]);
+            lens.push(length);
+            counts.push(0);
+        }
+        let index = counts.len() -% 1;
+        let n = counts.try_get(index).unwrap_or(0);
+        let _ = counts.try_set(index, n +% 1);
+        parts.push(entry.key);
+    }
+    kw_assignment(in data.as_slice(), in lens.as_slice(), in counts.as_slice(), in parts.as_slice())
+}
+
+pub fn assign_members(
+    in m: Member,
+    in reply: Slice[u8],
+    in words: Slice[i64],
+    inout data: ChunkSeq[u8],
+    inout lens: ChunkSeq[u64]
+) eff [Fail[KwErr]] {
+    let count = number(in words, MEMBER_COUNT);
+    if count == 0 {
+        Fail::raise(KwErr::InvalidFrame);
+    }
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let slot = MEMBER_START +% i *% MEMBER_STRIDE;
+        let meta = number(in words, slot +% META_AT);
+        let size = number(in words, slot +% META_LENGTH);
+        if !same(in reply, meta, size, in m.subscription.as_slice()) {
+            Fail::raise(KwErr::WireProtocol(SUBSCRIPTION_MISMATCH));
+        }
+        let id = number(in words, slot);
+        let len = number(in words, slot +% ID_LENGTH);
+        order.push(slot);
+        let mut j = i;
+        while j > 0 {
+            let prev = order.try_get(j -% 1).unwrap_or(0);
+            let start = number(in words, prev);
+            let length = number(in words, prev +% ID_LENGTH);
+            if bytes_eq(in reply, id, len, start, length) {
+                Fail::raise(KwErr::InvalidFrame);
+            }
+            if !bytes_lt(in reply, id, len, start, length) {
+                break;
+            }
+            let _ = order.try_set(j, prev);
+            j = j -% 1;
+        }
+        let _ = order.try_set(j, slot);
+    }
+    for i in 0..count {
+        let slot = order.try_get(i).unwrap_or(0);
+        let id = number(in words, slot);
+        let len = number(in words, slot +% ID_LENGTH);
+        let assignment = encode_member(in m, i, count);
+        data.extend(in reply[id..id +% len]);
+        data.extend(in assignment.as_slice());
+        lens.push(len);
+        lens.push(assignment.len());
+    }
+}
+
+pub fn owned_bindings(in m: Member, in assignment: Slice[u8]) -> ChunkSeq[u64] eff [Fail[KwErr]] {
+    let words = kw_parse_assignment(in assignment);
+    let mut flags = ChunkSeq::new[u8]();
+    flags.resize(m.bindings.len(), 0);
+    let mut i: u64 = 0;
+    while i < words.len() {
+        let start = number(in words.as_slice(), i);
+        let len = number(in words.as_slice(), i +% 1);
+        let partition = words.try_get(i +% PARTITION).unwrap_or(-1);
+        let mut found = false;
+        for entry in m.bindings.as_slice() {
+            if entry.key == partition
+                && same(
+                    in assignment,
+                    start,
+                    len,
+                    in m.topics[entry.start..entry.start +% entry.len]
+                )
+            {
+                let _ = flags.try_set(wrapping_u64(entry.node), 1);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            Fail::raise(KwErr::WireProtocol(OUTSIDE_BINDINGS));
+        }
+        i = i +% PARTITION_STRIDE;
+    }
+    let mut owned = ChunkSeq::new[u64]();
+    for j in 0..flags.len() {
+        if flags.try_get(j) == Option::Some(1) {
+            owned.push(j);
+        }
+    }
+    owned
+}

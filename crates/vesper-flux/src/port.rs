@@ -681,7 +681,7 @@ pub(crate) fn circuit_plan(
     .map_err(circuit_error)
 }
 
-fn sink_error(e: SinkErr) -> Error {
+pub(crate) fn sink_error(e: SinkErr) -> Error {
     match e {
         SinkErr::AnotherCircuit => Error::Checkpoint("sink belongs to another circuit"),
         SinkErr::OffsetRegression => Error::Checkpoint("sink offset regression"),
@@ -690,6 +690,12 @@ fn sink_error(e: SinkErr) -> Error {
         SinkErr::Epoch => Error::Storage("sink epoch"),
         SinkErr::Output => Error::Storage("sink output"),
         SinkErr::RowBytes => Error::Limit("sink row bytes"),
+        SinkErr::UnknownRecord => Error::Storage("sink record tag"),
+        SinkErr::DuplicateRecord => Error::Storage("sink has two commit records"),
+        SinkErr::DuplicateEpoch => Error::Storage("sink epoch named twice"),
+        SinkErr::MissingRecord => Error::Storage("sink outputs without a record"),
+        SinkErr::FutureOutput => Error::Storage("sink output after its record"),
+        SinkErr::WidthMismatch => Error::Storage("sink output width"),
         SinkErr::Overflow => Error::Overflow,
     }
 }

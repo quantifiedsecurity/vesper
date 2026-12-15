@@ -1,0 +1,337 @@
+// Kafka Fetch v11. Consume complete record batches, including hidden
+// control records, before advancing the consumer position.
+use self::{Fetched, TRANSACTIONAL};
+use @vesper/flux-wire::KwErr;
+use @vesper/flux-wire::kafka_api::{resp_fetch as kw_resp_fetch, utf8_ok};
+use @vesper/flux-records::batch_head as kw_batch_head;
+use @vesper/flux-records::kafka_wire::decode_records as kw_decode_records;
+use @vesper/flux-compression::CompressionError;
+use @vesper/flux-compression::gzip::gzip_decode as kw_gzip_decode;
+use @vesper/flux-compression::snappy::decode_snappy as kw_snappy_decode;
+use @vesper/flux-compression::lz4::decode_frame as kw_lz4_decode;
+use @vesper/flux-compression::zstd::zstd_decode_dictionary;
+
+const GZIP: i64 = 1;
+const SNAPPY: i64 = 2;
+const LZ4: i64 = 3;
+const ZSTD: i64 = 4;
+const CODEC_MASK: i64 = 7;
+const CONTROL: i64 = 32;
+const BAD_COMPRESSION: u64 = 20;
+const EXPANSION_LIMIT: u64 = 21;
+const UNKNOWN_CODEC: u64 = 22;
+const BAD_BATCH_LENGTH: u64 = 23;
+const LEGACY_MAGIC: u64 = 24;
+const BAD_CHECKSUM: u64 = 25;
+const BAD_HEADER: u64 = 26;
+const BAD_OFFSET: u64 = 27;
+const NO_PARTITION: u64 = 28;
+const RECORD_ERROR_BASE: u64 = 30;
+
+const ENTRY: i64 = 1;
+const ERROR: i64 = 2;
+const WATERMARK: u64 = 1;
+const STABLE: u64 = 2;
+const LOG_START: u64 = 3;
+const DATA: u64 = 4;
+const LENGTH: u64 = 5;
+const ABORTS: u64 = 6;
+const ENTRY_WORDS: u64 = 7;
+const ABORT_WORDS: u64 = 2;
+const ABORT_PENDING: u8 = 0;
+const ABORT_OPEN: u8 = 1;
+const ABORT_DONE: u8 = 2;
+
+const WHOLE_BATCH: i64 = 1;
+const NEGATIVE_LENGTH: i64 = 2;
+const LEGACY_BATCH: i64 = 4;
+const BASE_OFFSET: u64 = 1;
+const START: u64 = 2;
+const END: u64 = 3;
+const CRC: u64 = 4;
+const ATTRIBUTES: u64 = 5;
+const LAST_DELTA: u64 = 6;
+const TIMESTAMP: u64 = 7;
+const PRODUCER: u64 = 8;
+const COUNT: u64 = 9;
+const FAILURE: u64 = 10;
+const COMPUTED: u64 = 11;
+const BODY_HEADER: u64 = 49;
+const MAX_I64: i64 = 9223372036854775807;
+const RECORD_WORDS: u64 = 7;
+const HEADERS: u64 = 6;
+const HEADER_WORDS: u64 = 4;
+const KEY_AT: u64 = 2;
+const VALUE_AT: u64 = 4;
+const HEADER_VALUE_AT: u64 = 2;
+const CURSOR_WORDS: u64 = 3;
+const HEADERS_FULL: u64 = 7;
+const INITIAL_HEADERS: u64 = 4;
+const HEADER_WORDS_PER_BYTE: u64 = 2;
+const BAD_HEADERS: u64 = 2;
+const BAD_CONTROL: u64 = 5;
+
+fn at(in words: Slice[i64], index: u64) -> i64 {
+    words.try_get(index).unwrap_or(0)
+}
+
+fn unpack(
+    codec: i64,
+    in data: Slice[u8],
+    limit: u64,
+    in dictionary: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    if codec == 0 {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in data);
+        return bytes;
+    }
+    if codec > ZSTD {
+        Fail::raise(KwErr::WireProtocol(UNKNOWN_CODEC));
+    }
+    handle Fail[CompressionError] in {
+        if codec == GZIP {
+            kw_gzip_decode(in data, limit)
+        } else if codec == SNAPPY {
+            kw_snappy_decode(in data, limit)
+        } else if codec == LZ4 {
+            kw_lz4_decode(in data, limit)
+        } else {
+            zstd_decode_dictionary(in data, in dictionary, limit)
+        }
+    } with {
+        return value => value,
+        raise(error, _) => match error {
+            CompressionError::CorruptBatch => Fail::raise(KwErr::WireProtocol(BAD_COMPRESSION)),
+            CompressionError::ExpansionLimit => Fail::raise(KwErr::WireProtocol(EXPANSION_LIMIT)),
+        },
+    }
+}
+
+fn records(
+    inout result: Fetched,
+    in data: Slice[u8],
+    in head: Slice[i64],
+    control: bool,
+    visible: bool
+) -> i64 eff [Fail[KwErr]] {
+    let count = wrapping_u64(at(in head, COUNT));
+    if count > data.len() {
+        Fail::raise(KwErr::InvalidFrame);
+    }
+    let mut cursor = ChunkSeq::new[u64]();
+    cursor.resize(CURSOR_WORDS, 0);
+    let mut rows = ChunkSeq::new[i64]();
+    rows.resize(count *% RECORD_WORDS, 0);
+    let mut headers = ChunkSeq::new[u64]();
+    let cap = data.len() *% HEADER_WORDS_PER_BYTE;
+    let initial = count *% INITIAL_HEADERS *% HEADER_WORDS;
+    headers.resize(if initial < cap { initial } else { cap }, 0);
+    let mut marker = ChunkSeq::new[i64]();
+    marker.push(-1);
+    loop {
+        let status = kw_decode_records(
+            in data,
+            count,
+            at(in head, BASE_OFFSET),
+            at(in head, TIMESTAMP),
+            if control { 1 } else { 0 },
+            inout cursor.as_slice_mut(),
+            inout rows.as_slice_mut(),
+            inout headers.as_slice_mut(),
+            inout marker.as_slice_mut()
+        );
+        if status == 0 {
+            break;
+        }
+        if status != HEADERS_FULL || headers.len() == cap {
+            if status > BAD_CONTROL {
+                Fail::raise(KwErr::InvalidFrame);
+            }
+            Fail::raise(KwErr::WireProtocol(RECORD_ERROR_BASE +% status));
+        }
+        headers.resize(cap, 0);
+    }
+    if control {
+        let kind = marker.try_get(0).unwrap_or(-1);
+        if kind < 0 {
+            Fail::raise(KwErr::WireProtocol(RECORD_ERROR_BASE +% BAD_CONTROL));
+        }
+        return kind;
+    }
+    let base = result.payload.len();
+    let mut header_count: u64 = 0;
+    for i in 0..count {
+        let row = i *% RECORD_WORDS;
+        header_count = header_count +% wrapping_u64(at(in rows.as_slice(), row +% HEADERS));
+        for j in 0..RECORD_WORDS {
+            if visible {
+                let mut value = at(in rows.as_slice(), row +% j);
+                if j == KEY_AT || j == VALUE_AT {
+                    value = value +% wrapping_i64(base);
+                }
+                result.records.push(value);
+            }
+        }
+    }
+    for i in 0..header_count {
+        let h = i *% HEADER_WORDS;
+        let start = headers.try_get(h).unwrap_or(0);
+        let len = headers.try_get(h +% 1).unwrap_or(0);
+        if !utf8_ok(in data, start, start +% len) {
+            Fail::raise(KwErr::WireProtocol(RECORD_ERROR_BASE +% BAD_HEADERS));
+        }
+        if visible {
+            for j in 0..HEADER_WORDS {
+                let mut value = headers.try_get(h +% j).unwrap_or(0);
+                if j == 0 || j == HEADER_VALUE_AT {
+                    value = value +% base;
+                }
+                result.headers.push(value);
+            }
+        }
+    }
+    if visible {
+        result.payload.extend(in data);
+    }
+    - 1
+}
+
+fn batches(
+    inout result: Fetched,
+    in bytes: Slice[u8],
+    in aborted: Slice[i64],
+    committed: bool,
+    max_decoded: u64,
+    in dictionary: Slice[u8]
+) eff [Fail[KwErr]] {
+    let mut state = ChunkSeq::new[u8]();
+    state.resize(aborted.len() / ABORT_WORDS, ABORT_PENDING);
+    let mut pos: u64 = 0;
+    while pos < bytes.len() {
+        let info = kw_batch_head(in bytes, pos);
+        let head = info.as_slice();
+        let kind = at(in head, 0);
+        if kind == 0 {
+            break;
+        }
+        if kind == NEGATIVE_LENGTH {
+            Fail::raise(KwErr::WireProtocol(BAD_BATCH_LENGTH));
+        }
+        if kind == LEGACY_BATCH {
+            Fail::raise(KwErr::WireProtocol(LEGACY_MAGIC));
+        }
+        if kind != WHOLE_BATCH {
+            Fail::raise(KwErr::InvalidFrame);
+        }
+        if at(in head, CRC) != at(in head, COMPUTED) {
+            Fail::raise(KwErr::WireProtocol(BAD_CHECKSUM));
+        }
+        if at(in head, FAILURE) == 1 {
+            Fail::raise(KwErr::InvalidFrame);
+        }
+        if at(in head, FAILURE) != 0 {
+            Fail::raise(KwErr::WireProtocol(BAD_HEADER));
+        }
+        let base = at(in head, BASE_OFFSET);
+        let delta = at(in head, LAST_DELTA);
+        let last = base +% delta;
+        if (delta > 0 && last < base) || (delta < 0 && last > base) || last == MAX_I64 {
+            Fail::raise(KwErr::WireProtocol(BAD_OFFSET));
+        }
+        let attributes = at(in head, ATTRIBUTES);
+        let pid = at(in head, PRODUCER);
+        let control = (attributes & CONTROL) != 0;
+        let mut visible = true;
+        for i in 0.. state.len() {
+            let index = i *% ABORT_WORDS;
+            if state.try_get(i) == Option::Some(ABORT_PENDING)
+                && at(in aborted, index +% 1) <= last
+            {
+                let _ = state.try_set(i, ABORT_OPEN);
+            }
+            if committed
+                && (attributes & TRANSACTIONAL) != 0
+                && at(in aborted, index) == pid
+                && state.try_get(i) == Option::Some(ABORT_OPEN)
+            {
+                visible = false;
+            }
+        }
+        let start = wrapping_u64(at(in head, START)) +% BODY_HEADER;
+        pos = wrapping_u64(at(in head, END));
+        let data = unpack(
+            attributes & CODEC_MASK,
+            in bytes[start..pos],
+            max_decoded,
+            in dictionary
+        );
+        let marker = records(inout result, in data.as_slice(), in head, control, visible);
+        if marker == 0 {
+            for i in 0.. state.len() {
+                if at(in aborted, i *% ABORT_WORDS) == pid
+                    && state.try_get(i) == Option::Some(ABORT_OPEN)
+                {
+                    let _ = state.try_set(i, ABORT_DONE);
+                }
+            }
+        }
+        result.has_end = true;
+        result.end = last +% 1;
+    }
+}
+
+pub fn decode_fetch(
+    in reply: Slice[u8],
+    partition: i64,
+    max_decoded: u64,
+    committed: bool,
+    in dictionary: Slice[u8]
+) -> Fetched eff [Fail[KwErr]] {
+    let parsed = kw_resp_fetch(in reply, partition);
+    let words = parsed.as_slice();
+    let mut result = Fetched {
+        high_watermark: 0,
+        last_stable: 0,
+        log_start: 0,
+        has_end: false,
+        end: 0,
+        records: ChunkSeq::new[i64](),
+        headers: ChunkSeq::new[u64](),
+        payload: ChunkSeq::new[u8]()
+    };
+    let mut index: u64 = 0;
+    while at(in words, index) == ENTRY {
+        let start = wrapping_u64(at(in words, index +% DATA));
+        let size = wrapping_u64(at(in words, index +% LENGTH));
+        let first = index +% ENTRY_WORDS;
+        let next = first +% ABORT_WORDS *% wrapping_u64(at(in words, index +% ABORTS));
+        result.high_watermark = at(in words, index +% WATERMARK);
+        result.last_stable = at(in words, index +% STABLE);
+        result.log_start = at(in words, index +% LOG_START);
+        result.has_end = false;
+        result.end = 0;
+        result.records.clear();
+        result.headers.clear();
+        result.payload.clear();
+        batches(
+            inout result,
+            in reply[start..start +% size],
+            in words[first..next],
+            committed,
+            max_decoded,
+            in dictionary
+        );
+        index = next;
+    }
+    if at(in words, index) == ERROR {
+        Fail::raise(KwErr::BrokerCode { code: at(in words, index +% 1), at: 0, len: 0 });
+    }
+    if at(in words, index) != 0 {
+        Fail::raise(KwErr::InvalidFrame);
+    }
+    if index == 0 {
+        Fail::raise(KwErr::WireProtocol(NO_PARTITION));
+    }
+    result
+}

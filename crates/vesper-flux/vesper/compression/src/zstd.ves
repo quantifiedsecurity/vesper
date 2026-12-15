@@ -1,12 +1,11 @@
-// Zstandard frames per RFC 8878. Kafka batches do not use external
-// dictionaries. Limit the rolling history to the frame and the advertised
-// window, and account for all concatenated frames under the same budget.
+// Zstandard frames per RFC 8878. The default Kafka entry points have
+// no dictionary. Explicit dictionary APIs accept raw or trained history.
 use @vesper-std/hash::fast::xxh64;
 use self::CompressionError;
 use self::compression::{MAX_WORD, WORD, byte_at, read_le, put_le, require_bytes, require_room};
 use self::zstd_fse::pow2;
-use self::zstd_literals::{empty_tree, literals};
-use self::zstd_sequences::{sequences, new_sequences, default_tables};
+use self::zstd_literals::{Huffman, empty_tree, literals, read_tree};
+use self::zstd_sequences::{Sequences, sequences, new_sequences, default_tables, dictionary_tables};
 use self::zstd_encode::encode_compressed;
 
 const MAGIC: u64 = 0xfd2fb528;
@@ -17,6 +16,8 @@ const SINGLE: u64 = 0x20;
 const RESERVED: u64 = 0x08;
 const CHECK: u64 = 0x04;
 const DICTIONARY_MASK: u64 = 3;
+const DICTIONARY_MAGIC: u64 = 0xec30a437;
+const DICTIONARY_HEADER: u64 = WORD + WORD;
 const SHORT_SIZE: u64 = 2;
 const SHORT_BIAS: u64 = 256;
 const FULL_SIZE: u64 = 8;
@@ -32,8 +33,27 @@ const RAW: u64 = 0;
 const RUN: u64 = 1;
 const COMPRESSED: u64 = 2;
 
+fn load_dictionary(
+    in dictionary: Slice[u8],
+    inout tree: Huffman,
+    inout tables: Sequences
+) -> (u64, u64) eff [Fail[CompressionError]] {
+    if dictionary.len() < DICTIONARY_HEADER {
+        return (0, dictionary.len());
+    }
+    if read_le(in dictionary, 0, WORD) != DICTIONARY_MAGIC {
+        return (0, 0);
+    }
+    let id = read_le(in dictionary, WORD, WORD);
+    let used = read_tree(inout tree, in dictionary[(DICTIONARY_HEADER)..dictionary.len()]);
+    let mut at = DICTIONARY_HEADER +% used;
+    dictionary_tables(inout tables, in dictionary, inout at);
+    (id, at)
+}
+
 fn frame(
     in src: Slice[u8],
+    in dictionary: Slice[u8],
     inout at: u64,
     inout dst: ChunkSeq[u8],
     limit: u64
@@ -64,11 +84,10 @@ fn frame(
         window = base +% (base >> WINDOW_SHIFT) *% (wd & WINDOW_MASK);
     }
     let dict = descriptor & DICTIONARY_MASK;
+    let mut required_id: u64 = 0;
     if dict > 0 {
         let width = pow2(dict -% 1);
-        if read_le(in src, at, width) != 0 {
-            Fail::raise(CompressionError::CorruptBatch);
-        }
+        required_id = read_le(in src, at, width);
         at = at +% width;
     }
     let size_code = descriptor >> SIZE_SHIFT;
@@ -88,6 +107,10 @@ fn frame(
     let floor = dst.len();
     let mut tree = empty_tree();
     let mut tables = new_sequences();
+    let (id, content) = load_dictionary(in dictionary, inout tree, inout tables);
+    if required_id != 0 && id != required_id {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
     let maximum = if window < BLOCK_LIMIT {
         window
     } else {
@@ -127,6 +150,7 @@ fn frame(
                 inout tables,
                 in src[at +% start..at +% n],
                 in data.as_slice(),
+                in dictionary[content..dictionary.len()],
                 inout dst,
                 floor,
                 window,
@@ -153,10 +177,18 @@ fn frame(
 }
 
 pub fn zstd_decode(in src: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
+    zstd_decode_dictionary(in src, in src[0..0], limit)
+}
+
+pub fn zstd_decode_dictionary(
+    in src: Slice[u8],
+    in dictionary: Slice[u8],
+    limit: u64
+) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
     let mut dst = ChunkSeq::new[u8]();
     let mut at: u64 = 0;
     loop {
-        frame(in src, inout at, inout dst, limit);
+        frame(in src, in dictionary, inout at, inout dst, limit);
         if at == src.len() {
             break;
         }
@@ -179,11 +211,25 @@ fn same_byte(in src: Slice[u8]) -> bool {
 }
 
 pub fn zstd_encode(in src: Slice[u8]) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
+    zstd_encode_dictionary(in src, in src[0..0])
+}
+
+pub fn zstd_encode_dictionary(
+    in src: Slice[u8],
+    in dictionary: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
     let mut dst = ChunkSeq::new[u8]();
     put_le(inout dst, MAGIC, WORD);
-    dst.push(FULL_DESCRIPTOR);
-    put_le(inout dst, src.len(), FULL_SIZE);
+    let mut tree = empty_tree();
     let mut tables = new_sequences();
+    let (id, content) = load_dictionary(in dictionary, inout tree, inout tables);
+    if id != 0 {
+        dst.push(FULL_DESCRIPTOR | wrapping_u8(DICTIONARY_MASK));
+        put_le(inout dst, id, WORD);
+    } else {
+        dst.push(FULL_DESCRIPTOR);
+    }
+    put_le(inout dst, src.len(), FULL_SIZE);
     default_tables(inout tables);
     let mut at: u64 = 0;
     loop {
@@ -198,7 +244,22 @@ pub fn zstd_encode(in src: Slice[u8]) -> ChunkSeq[u8] eff [Fail[CompressionError
             put_le(inout dst, (n << BLOCK_SHIFT) | (RUN << 1) | last, BLOCK_BYTES);
             dst.push(wrapping_u8(byte_at(in block, 0)));
         } else {
-            let packed = encode_compressed(in tables, in block);
+            let packed = if at == 0 && content < dictionary.len() {
+                // Seed one block of history. Subsequent blocks retain
+                // their own independent match tables.
+                let start = if dictionary.len() -% content > BLOCK_LIMIT {
+                    dictionary.len() -% BLOCK_LIMIT
+                } else {
+                    content
+                };
+                let mut history = ChunkSeq::new[u8]();
+                history.extend(in dictionary[start..dictionary.len()]);
+                let prefix = history.len();
+                history.extend(in block);
+                encode_compressed(in tables, in history.as_slice(), prefix)
+            } else {
+                encode_compressed(in tables, in block, 0)
+            };
             if packed.len() < n {
                 put_le(
                     inout dst,

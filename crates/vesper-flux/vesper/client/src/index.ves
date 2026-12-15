@@ -1,0 +1,212 @@
+// Wire-compatible with kafka_group.rs Index. Frames have a fixed length
+// for a given binding count. Validate an entire frame before publishing it.
+use self::{GroupIndex, GroupSpan, IndexError, Position, same};
+use @vesper-std/hash::blake3::{blake3_new, digest_bytes};
+
+const MAGIC: Str = "VFLUXKG1";
+const HEADER_DOMAIN: Str = "vesper.flux.kafka-group-index.header/1";
+const FRAME_DOMAIN: Str = "vesper.flux.kafka-group-index.frame/1";
+pub const SUM: u64 = 32;
+pub const COUNT_LIMIT: u64 = 4294967295;
+const COUNT_BYTES: u64 = 4;
+const GENERATION_AT: u64 = 8;
+const FRAME_HEAD: u64 = 12;
+const START: u64 = 1;
+const START_LSN: u64 = 9;
+const END: u64 = 17;
+const END_LSN: u64 = 25;
+const SPAN_BYTES: u64 = 33;
+
+pub fn checksum(in domain: Str, in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut h = blake3_new();
+    h.update(in domain.as_bytes());
+    h.update(in data);
+    let mut digest = ChunkSeq::with_capacity[u8](SUM);
+    digest_bytes(h.finalize(), inout digest);
+    digest
+}
+
+pub fn header(in fingerprint: Slice[u8], count: u64) -> ChunkSeq[u8] eff [Fail[IndexError]] {
+    if fingerprint.len() != SUM || count > COUNT_LIMIT {
+        Fail::raise(IndexError::IndexHeader);
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in MAGIC.as_bytes());
+    let at = bytes.len();
+    bytes.resize(at +% COUNT_BYTES, 0);
+    let _ = bytes.try_write_u32_le(at, wrapping_u32(count));
+    bytes.extend(in fingerprint);
+    let sum = checksum(in HEADER_DOMAIN, in bytes.as_slice());
+    bytes.extend(in sum.as_slice());
+    bytes
+}
+
+pub fn span_at(in spans: Slice[GroupSpan], at: u64) -> GroupSpan eff [Fail[IndexError]] {
+    match spans.try_get(at) {
+        Option::Some(s) => s,
+        Option::None => Fail::raise(IndexError::BindingIndex),
+    }
+}
+
+fn previous(
+    in index: GroupIndex,
+    binding: u64,
+    owned: bool
+) -> Option[Position] eff [Fail[IndexError]] {
+    if binding >= index.count {
+        Fail::raise(IndexError::BindingIndex);
+    }
+    let mut base = index.spans.len();
+    while base > 0 {
+        base = base -% index.count;
+        let span = span_at(in index.spans.as_slice(), base +% binding);
+        if !owned || span.owned {
+            return Option::Some(Position { offset: span.end, lsn: span.end_lsn });
+        }
+    }
+    Option::None
+}
+
+pub fn end_of(in index: GroupIndex, binding: u64) -> Option[Position] eff [Fail[IndexError]] {
+    previous(in index, binding, false)
+}
+
+pub fn latest_owned(in index: GroupIndex, binding: u64) -> Option[Position] eff [Fail[IndexError]] {
+    previous(in index, binding, true)
+}
+
+fn validate(in index: GroupIndex, binding: u64, span: GroupSpan) eff [Fail[IndexError]] {
+    if span.start > span.end
+        || span.start_lsn > span.end_lsn
+        || (!span.owned && (span.start != span.end || span.start_lsn != span.end_lsn))
+    {
+        Fail::raise(IndexError::IndexCorrupt);
+    }
+    match end_of(in index, binding) {
+        Option::Some(p) => {
+            if p.offset > span.start || p.lsn > span.start_lsn {
+                Fail::raise(IndexError::IndexCorrupt);
+            }
+        },
+        Option::None => (),
+    }
+}
+
+fn body_len(in index: GroupIndex) -> u64 {
+    FRAME_HEAD +% index.count *% SPAN_BYTES
+}
+
+pub fn frame(
+    in index: GroupIndex,
+    generation: i32,
+    in spans: Slice[GroupSpan]
+) -> ChunkSeq[u8] eff [Fail[IndexError]] {
+    let epoch = index.generations.len();
+    if epoch >= index.max_epochs {
+        Fail::raise(IndexError::EpochLimit);
+    }
+    if spans.len() != index.count {
+        Fail::raise(IndexError::BindingIndex);
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(body_len(in index), 0);
+    let _ = bytes.try_write_u64_le(0, epoch);
+    let _ = bytes.try_write_u32_le(GENERATION_AT, wrapping_u32(generation));
+    for i in 0..index.count {
+        let s = span_at(in spans, i);
+        validate(in index, i, s);
+        let at = FRAME_HEAD +% i *% SPAN_BYTES;
+        if s.owned {
+            let _ = bytes.try_set(at, 1);
+        }
+        let _ = bytes.try_write_u64_le(at +% START, wrapping_u64(s.start));
+        let _ = bytes.try_write_u64_le(at +% START_LSN, s.start_lsn);
+        let _ = bytes.try_write_u64_le(at +% END, wrapping_u64(s.end));
+        let _ = bytes.try_write_u64_le(at +% END_LSN, s.end_lsn);
+    }
+    let sum = checksum(in FRAME_DOMAIN, in bytes.as_slice());
+    bytes.extend(in sum.as_slice());
+    bytes
+}
+
+fn read_span(in data: Slice[u8], binding: u64) -> GroupSpan {
+    let at = FRAME_HEAD +% binding *% SPAN_BYTES;
+    GroupSpan {
+        owned: data.try_get(at) == Option::Some(1),
+        start: wrapping_i64(data.try_read_u64_le(at +% START).unwrap_or(0)),
+        start_lsn: data.try_read_u64_le(at +% START_LSN).unwrap_or(0),
+        end: wrapping_i64(data.try_read_u64_le(at +% END).unwrap_or(0)),
+        end_lsn: data.try_read_u64_le(at +% END_LSN).unwrap_or(0)
+    }
+}
+
+fn apply(
+    inout index: GroupIndex,
+    in data: Slice[u8],
+    final_frame: bool
+) -> bool eff [Fail[IndexError]] {
+    let n = body_len(in index);
+    if data.len() != n +% SUM {
+        Fail::raise(IndexError::IndexCorrupt);
+    }
+    let sum = checksum(in FRAME_DOMAIN, in data[0..n]);
+    if !same(in data, n, SUM, in sum.as_slice()) {
+        if final_frame {
+            return false;
+        }
+        Fail::raise(IndexError::IndexCorrupt);
+    }
+    let epoch = index.generations.len();
+    if epoch >= index.max_epochs {
+        Fail::raise(IndexError::EpochLimit);
+    }
+    if data.try_read_u64_le(0) != Option::Some(epoch) {
+        Fail::raise(IndexError::IndexCorrupt);
+    }
+    for i in 0..index.count {
+        let at = FRAME_HEAD +% i *% SPAN_BYTES;
+        if data.try_get(at).unwrap_or(0) > 1 {
+            Fail::raise(IndexError::IndexCorrupt);
+        }
+        validate(in index, i, read_span(in data, i));
+    }
+    let generation = data.try_read_u32_le(GENERATION_AT).unwrap_or(0);
+    index.generations.push(wrapping_i32(generation));
+    for i in 0..index.count {
+        index.spans.push(read_span(in data, i));
+    }
+    index.keep = index.keep +% data.len();
+    true
+}
+
+pub fn accept(inout index: GroupIndex, in bytes: Slice[u8]) eff [Fail[IndexError]] {
+    let _ = apply(inout index, in bytes, false);
+}
+
+pub fn recover(
+    in bytes: Slice[u8],
+    in fingerprint: Slice[u8],
+    count: u64,
+    max_epochs: u64
+) -> GroupIndex eff [Fail[IndexError]] {
+    let h = header(in fingerprint, count);
+    if bytes.len() < h.len() || !same(in bytes, 0, h.len(), in h.as_slice()) {
+        Fail::raise(IndexError::IndexHeader);
+    }
+    let mut index = GroupIndex {
+        count,
+        max_epochs,
+        keep: h.len(),
+        generations: ChunkSeq::new[i32](),
+        spans: ChunkSeq::new[GroupSpan]()
+    };
+    let size = body_len(in index) +% SUM;
+    while bytes.len() -% index.keep >= size {
+        let start = index.keep;
+        let end = start +% size;
+        if !apply(inout index, in bytes[start..end], bytes.len() -% end < size) {
+            break;
+        }
+    }
+    index
+}
