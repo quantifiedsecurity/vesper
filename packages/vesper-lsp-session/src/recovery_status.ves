@@ -1,0 +1,297 @@
+// `vesper/recoveryStatus` of the Rust-free session (#7864): the syntax-only
+// inventory of a document's recovery parse, `Session::recovery_status` of
+// src/lsp/session.rs at tag rust-compiler-final, written from @vesper/front's
+// `parse_editor_tables`.
+//
+// The status names an `update_kind` that depends on the edits that led to the
+// current text. The session sees only the current text, and a document at
+// version 1 can only have been opened (versions rise with every accepted
+// change), so only those documents are answered; any other declines.
+use @vesper/front::{parse_editor_tables};
+use @vesper/lsp-features::json::{put, put_string, put_u64};
+use @vesper/serde::{Doc};
+use self::answer::{Answer, document_uri, find_document, invalid_params};
+use self::publish::{source_digest_hex};
+
+const NONE64: u64 = 18446744073709551615;
+const NO_LIMIT_OVERRIDE: u64 = 0;
+const OPENED_VERSION: i64 = 1;
+const UPDATE_OPENED: Str = "opened";
+const SCOPE_SYNTAX_ONLY: Str = "syntax_only";
+
+// The tables' header and the rows before the declarations.
+const TABLES_OK: u64 = 0;
+const HEADER_STATUS: u64 = 0;
+const HEADER_DECLARATIONS: u64 = 1;
+const HEADER_SITES: u64 = 2;
+const HEADER_LEAVES: u64 = 3;
+const HEADER_NODES: u64 = 4;
+const HEADER_DIAGNOSTICS: u64 = 5;
+const HEADER_WORDS: u64 = 6;
+const LEAF_WORDS: u64 = 4;
+const NODE_WORDS: u64 = 4;
+const DIAGNOSTIC_HEAD_WORDS: u64 = 4;
+const DIAGNOSTIC_TEXT_LEN: u64 = 3;
+
+// A declaration's columns: kind, name span, span, header, body, body green
+// span, then the status.
+const DECLARATION_WORDS: u64 = 12;
+const DECL_KIND: u64 = 0;
+const DECL_NAME: u64 = 1;
+const DECL_SPAN: u64 = 3;
+const DECL_HEADER: u64 = 5;
+const DECL_BODY: u64 = 7;
+const DECL_STATUS: u64 = 11;
+
+// A site's columns: start, end, kind, owner, then the receiver's projection
+// count (NONE64 for no receiver) and its root and projection spans.
+const SITE_START: u64 = 0;
+const SITE_END: u64 = 1;
+const SITE_KIND: u64 = 2;
+const SITE_OWNER: u64 = 3;
+const SITE_RECEIVER: u64 = 4;
+const SITE_ABSENT_WORDS: u64 = 5;
+const SITE_ROOT: u64 = 5;
+const SITE_PROJECTIONS: u64 = 7;
+const SPAN_WORDS: u64 = 2;
+
+// The front end's declaration kinds (`DeclarationKind` order), statuses and
+// site kinds (`SiteKind` order), as the tables number them.
+const KIND_FUNCTION: u64 = 0;
+const KIND_STRUCT: u64 = 1;
+const KIND_ENUM: u64 = 2;
+const KIND_EFFECT: u64 = 3;
+const KIND_TRAIT: u64 = 4;
+const KIND_IMPL: u64 = 5;
+const KIND_MODEL: u64 = 6;
+const KIND_USE: u64 = 7;
+const STATUS_COMPLETE: u64 = 0;
+const STATUS_RECOVERED: u64 = 1;
+const SITE_MISSING_MEMBER: u64 = 0;
+const SITE_MISSING_DELIMITER: u64 = 1;
+const SITE_UNEXPECTED: u64 = 2;
+const SITE_OPAQUE_LEXICAL: u64 = 3;
+
+fn word_at(in rows: ChunkSeq[u64], i: u64) -> u64 {
+    rows.try_get(i).unwrap_or(0)
+}
+
+fn declaration_kind(kind: u64) -> Str {
+    if kind == KIND_FUNCTION {
+        "function"
+    } else if kind == KIND_STRUCT {
+        "struct"
+    } else if kind == KIND_ENUM {
+        "enum"
+    } else if kind == KIND_EFFECT {
+        "effect"
+    } else if kind == KIND_TRAIT {
+        "trait"
+    } else if kind == KIND_IMPL {
+        "impl"
+    } else if kind == KIND_MODEL {
+        "model"
+    } else if kind == KIND_USE {
+        "use"
+    } else {
+        "other"
+    }
+}
+
+fn declaration_status(status: u64) -> Str {
+    if status == STATUS_COMPLETE {
+        "complete"
+    } else if status == STATUS_RECOVERED {
+        "recovered"
+    } else {
+        "opaque"
+    }
+}
+
+fn site_kind(kind: u64) -> Str {
+    if kind == SITE_MISSING_MEMBER {
+        "missing_member"
+    } else if kind == SITE_MISSING_DELIMITER {
+        "missing_delimiter"
+    } else if kind == SITE_UNEXPECTED {
+        "unexpected"
+    } else if kind == SITE_OPAQUE_LEXICAL {
+        "opaque_lexical"
+    } else {
+        "opaque_macro"
+    }
+}
+
+// `{"end":E,"start":S}`, the serde order of a byte range.
+fn put_span(inout o: ChunkSeq[u8], start: u64, end: u64) {
+    put(inout o, in "{\"end\":");
+    put_u64(inout o, end);
+    put(inout o, in ",\"start\":");
+    put_u64(inout o, start);
+    put(inout o, in "}");
+}
+
+// The span at `at` in the rows, or `null` when it is absent.
+fn put_optional_span(inout o: ChunkSeq[u8], in rows: ChunkSeq[u64], at: u64) {
+    let start = word_at(in rows, at);
+    if start == NONE64 {
+        put(inout o, in "null");
+    } else {
+        put_span(inout o, start, word_at(in rows, wrapping_add(at, 1)));
+    }
+}
+
+fn put_declaration(inout o: ChunkSeq[u8], in rows: ChunkSeq[u64], base: u64, in source: Slice[u8]) {
+    put(inout o, in "{\"body_span\":");
+    put_optional_span(inout o, in rows, wrapping_add(base, DECL_BODY));
+    put(inout o, in ",\"header_span\":");
+    put_optional_span(inout o, in rows, wrapping_add(base, DECL_HEADER));
+    put(inout o, in ",\"kind\":\"");
+    put(inout o, in declaration_kind(word_at(in rows, wrapping_add(base, DECL_KIND))));
+    put(inout o, in "\",\"name\":");
+    let name_start = word_at(in rows, wrapping_add(base, DECL_NAME));
+    if name_start == NONE64 {
+        put(inout o, in "null");
+    } else {
+        let name_end = word_at(in rows, wrapping_add(base, wrapping_add(DECL_NAME, 1)));
+        put_string(inout o, in source[name_start..name_end]);
+    }
+    put(inout o, in ",\"span\":");
+    put_optional_span(inout o, in rows, wrapping_add(base, DECL_SPAN));
+    put(inout o, in ",\"status\":\"");
+    put(inout o, in declaration_status(word_at(in rows, wrapping_add(base, DECL_STATUS))));
+    put(inout o, in "\"}");
+}
+
+// One site; the row's width in words.
+fn put_site(inout o: ChunkSeq[u8], in rows: ChunkSeq[u64], at: u64) -> u64 {
+    put(inout o, in "{\"declaration_index\":");
+    let owner = word_at(in rows, wrapping_add(at, SITE_OWNER));
+    if owner == NONE64 {
+        put(inout o, in "null");
+    } else {
+        put_u64(inout o, owner);
+    }
+    put(inout o, in ",\"kind\":\"");
+    put(inout o, in site_kind(word_at(in rows, wrapping_add(at, SITE_KIND))));
+    put(inout o, in "\",\"receiver\":");
+    let count = word_at(in rows, wrapping_add(at, SITE_RECEIVER));
+    let mut width = SITE_ABSENT_WORDS;
+    if count == NONE64 {
+        put(inout o, in "null");
+    } else {
+        put(inout o, in "{\"projections\":[");
+        for p in 0..count {
+            if p != 0 {
+                put(inout o, in ",");
+            }
+            let projection = wrapping_add(
+                wrapping_add(at, SITE_PROJECTIONS),
+                wrapping_mul(p, SPAN_WORDS)
+            );
+            put_span(
+                inout o,
+                word_at(in rows, projection),
+                word_at(in rows, wrapping_add(projection, 1))
+            );
+        }
+        put(inout o, in "],\"root\":");
+        let root = wrapping_add(at, SITE_ROOT);
+        put_span(inout o, word_at(in rows, root), word_at(in rows, wrapping_add(root, 1)));
+        put(inout o, in "}");
+        width = wrapping_add(SITE_PROJECTIONS, wrapping_mul(count, SPAN_WORDS));
+    }
+    put(inout o, in ",\"span\":");
+    put_span(
+        inout o,
+        word_at(in rows, wrapping_add(at, SITE_START)),
+        word_at(in rows, wrapping_add(at, SITE_END))
+    );
+    put(inout o, in "}");
+    width
+}
+
+// The result of `vesper/recoveryStatus` over the open documents `docs`.
+pub fn recovery_status_result(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let mut uri_bytes = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, params, inout uri_bytes, inout result) {
+        return Answer::AnsError;
+    }
+    let found = find_document(in docs, in uri_bytes.as_slice());
+    if !found.ok {
+        return invalid_params(inout result, in "document URI is not open".as_bytes());
+    }
+    if found.version != OPENED_VERSION {
+        return Answer::AnsDeclined;
+    }
+    let text_end = wrapping_add(found.text_at, found.text_len);
+    let source_bytes = docs[found.text_at..text_end];
+    let source = match String::from_utf8(in source_bytes) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let rows = parse_editor_tables(in source.as_str(), NO_LIMIT_OVERRIDE, NO_LIMIT_OVERRIDE);
+    if word_at(in rows, HEADER_STATUS) != TABLES_OK {
+        return Answer::AnsDeclined;
+    }
+    let declarations = word_at(in rows, HEADER_DECLARATIONS);
+    let sites = word_at(in rows, HEADER_SITES);
+    let mut at = wrapping_add(
+        HEADER_WORDS,
+        wrapping_add(
+            wrapping_mul(word_at(in rows, HEADER_LEAVES), LEAF_WORDS),
+            wrapping_mul(word_at(in rows, HEADER_NODES), NODE_WORDS)
+        )
+    );
+    for _ in 0..word_at(in rows, HEADER_DIAGNOSTICS) {
+        at = wrapping_add(
+            at,
+            wrapping_add(
+                DIAGNOSTIC_HEAD_WORDS,
+                word_at(in rows, wrapping_add(at, DIAGNOSTIC_TEXT_LEN))
+            )
+        );
+    }
+    let digest = source_digest_hex(in source_bytes);
+    result.truncate(0);
+    put(inout result, in "{\"byte_length\":");
+    put_u64(inout result, found.text_len);
+    put(inout result, in ",\"declarations\":[");
+    for d in 0..declarations {
+        if d != 0 {
+            put(inout result, in ",");
+        }
+        put_declaration(
+            inout result,
+            in rows,
+            wrapping_add(at, wrapping_mul(d, DECLARATION_WORDS)),
+            in source_bytes
+        );
+    }
+    at = wrapping_add(at, wrapping_mul(declarations, DECLARATION_WORDS));
+    put(inout result, in "],\"scope\":\"");
+    put(inout result, in SCOPE_SYNTAX_ONLY);
+    put(inout result, in "\",\"sites\":[");
+    for s in 0..sites {
+        if s != 0 {
+            put(inout result, in ",");
+        }
+        at = wrapping_add(at, put_site(inout result, in rows, at));
+    }
+    put(inout result, in "],\"source_blake3\":\"");
+    put(inout result, in digest.as_str());
+    put(inout result, in "\",\"update_kind\":\"");
+    put(inout result, in UPDATE_OPENED);
+    put(inout result, in "\",\"uri\":");
+    put_string(inout result, in uri_bytes.as_slice());
+    put(inout result, in ",\"version\":");
+    put_u64(inout result, wrapping_u64(found.version));
+    put(inout result, in "}");
+    Answer::AnsResult
+}
