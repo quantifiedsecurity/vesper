@@ -29,22 +29,22 @@ use super::model::{
     ResourceGroup, Scope, ScopeGroup, SpanEvent, SpanKind, SpanLink, TraceState,
 };
 use super::proto::{ArrowPayload, ArrowPayloadType, BatchArrowRecords};
-use super::schema::{self, value_type, IdEncoding, SPAN_ID_BYTES, TRACE_ID_BYTES};
+use super::schema::{self, IdEncoding, SPAN_ID_BYTES, TRACE_ID_BYTES, value_type};
 use arrow_array::{
-    builder::{Float64Builder, ListBuilder, UInt64Builder},
-    types::{UInt16Type, UInt8Type},
     ArrayRef, BinaryArray, BooleanArray, DictionaryArray, DurationNanosecondArray,
     FixedSizeBinaryArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
-    StructArray, TimestampNanosecondArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    StructArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    builder::{Float64Builder, ListBuilder, UInt64Builder},
+    types::{UInt8Type, UInt16Type},
 };
-use arrow_ipc::writer::{DictionaryHandling, IpcWriteOptions, StreamWriter};
 use arrow_ipc::MetadataVersion;
+use arrow_ipc::writer::{DictionaryHandling, IpcWriteOptions, StreamWriter};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use vesper_beacon::{
-    ErrorCode, FastLogHistogram, PrimaryAttribute, SpanRecord, SpanSchema, SpanStatus,
-    HISTOGRAM_BINS,
+    ErrorCode, FastLogHistogram, HISTOGRAM_BINS, PrimaryAttribute, SpanRecord, SpanSchema,
+    SpanStatus,
 };
 
 /// Hard ceiling on the rows of any one payload: main-record ids are `u16`,
@@ -722,28 +722,18 @@ fn delta_ids(ids: Vec<Option<u32>>, encoding: IdEncoding) -> Vec<Option<u32>> {
     if encoding == IdEncoding::Plain {
         return ids;
     }
-    let mut raw = Vec::with_capacity(ids.len() * size_of::<u32>());
-    let mut valid = Vec::with_capacity(ids.len());
-    for id in &ids {
-        valid.push(u8::from(id.is_some()));
-        raw.extend_from_slice(&id.unwrap_or(0).to_le_bytes());
-    }
-    let mut encoded = vec![0u8; raw.len()];
-    let status = crate::binding::otap_delta_encode(&raw, &valid, &mut encoded);
-    debug_assert_eq!(status, ID_OK);
+    let mut values: Vec<_> = ids.iter().map(|id| id.unwrap_or(0)).collect();
+    let valid: Vec<_> = ids.iter().map(|id| u8::from(id.is_some())).collect();
+    encode_ids(&mut values, &valid, &[]);
     ids.into_iter()
-        .enumerate()
-        .map(|(i, id)| {
-            id.map(|_| {
-                let start = i * size_of::<u32>();
-                u32::from_le_bytes(
-                    encoded[start..start + size_of::<u32>()]
-                        .try_into()
-                        .expect("4 bytes"),
-                )
-            })
-        })
+        .zip(values)
+        .map(|(id, value)| id.map(|_| value))
         .collect()
+}
+
+fn encode_ids(values: &mut [u32], valid: &[u8], same: &[u8]) {
+    let status = crate::binding::otap_encode_ids(values, valid, same);
+    debug_assert_eq!(status, ID_OK);
 }
 /// Quasi-delta encodes parent ids: a difference to the previous row's parent
 /// when `same_as_previous(i)`, absolute otherwise.
@@ -755,23 +745,126 @@ fn quasi_delta(
     if encoding != IdEncoding::Transport {
         return parents.to_vec();
     }
-    let mut raw = Vec::with_capacity(size_of_val(parents));
-    let mut same = Vec::with_capacity(parents.len());
-    for (i, &p) in parents.iter().enumerate() {
-        raw.extend_from_slice(&p.to_le_bytes());
-        same.push(u8::from(i > 0 && same_as_previous(i)));
-    }
-    let mut encoded = vec![0u8; raw.len()];
-    let status = crate::binding::otap_quasi_encode(&raw, &same, &mut encoded);
-    debug_assert_eq!(status, ID_OK);
-    encoded
-        .as_chunks::<{ size_of::<u32>() }>()
-        .0
-        .iter()
-        .copied()
-        .map(u32::from_le_bytes)
-        .collect()
+    let same: Vec<_> = (0..parents.len())
+        .map(|i| u8::from(i > 0 && same_as_previous(i)))
+        .collect();
+    let mut values = parents.to_vec();
+    encode_ids(&mut values, &[], &same);
+    values
 }
+#[test]
+fn typed_identifier_encoding_matches_packed_columns() {
+    use crate::binding::{otap_delta_encode, otap_quasi_encode, otap_row_delta_encode};
+    for input in [
+        [0, 1, 1, 3],
+        [u32::MAX, 0, 1, 0],
+        [1, u32::MAX, 0, 7],
+        [0; 4],
+    ] {
+        let packed: Vec<_> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut expected = vec![0; packed.len()];
+        let words = |bytes: &[u8]| {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        for bits in 0..(1 << input.len()) {
+            let mask: Vec<_> = (0..input.len())
+                .map(|i| u8::from(bits & (1 << i) != 0))
+                .collect();
+            expected.fill(0);
+            assert_eq!(otap_delta_encode(&packed, &mask, &mut expected), ID_OK);
+            let nullable = |values: &[u32]| {
+                values
+                    .iter()
+                    .zip(&mask)
+                    .map(|(&v, &present)| (present != 0).then_some(v))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                delta_ids(nullable(&input), IdEncoding::Transport),
+                nullable(&words(&expected))
+            );
+            assert_eq!(otap_quasi_encode(&packed, &mask, &mut expected), ID_OK);
+            assert_eq!(
+                quasi_delta(&input, |i| mask[i] != 0, IdEncoding::Transport),
+                words(&expected)
+            );
+        }
+        assert_eq!(otap_row_delta_encode(&packed, &mut expected), ID_OK);
+        let mut values = input;
+        encode_ids(&mut values, &[], &[]);
+        assert_eq!(values.as_slice(), words(&expected));
+    }
+    let mut values = [4, 8];
+    assert_ne!(
+        crate::binding::otap_encode_ids(&mut values, &[1], &[]),
+        ID_OK
+    );
+    assert_ne!(
+        crate::binding::otap_encode_ids(&mut values, &[], &[1]),
+        ID_OK
+    );
+    assert_eq!(values, [4, 8]);
+    assert_eq!(crate::binding::otap_encode_ids(&mut [], &[], &[]), ID_OK);
+}
+
+#[test]
+#[ignore = "manual ABBA timing in an optimized build"]
+fn identifier_encoding_abba() {
+    use std::hint::black_box;
+    const ROWS: u32 = 65_536;
+    const SAMPLES: usize = 9;
+    const REPEATS: usize = 32;
+    const GROUP_SIZE: u32 = 7;
+    let input: Vec<_> = (0..ROWS).collect();
+    let mask: Vec<_> = (0..ROWS)
+        .map(|i| u8::from(!i.is_multiple_of(GROUP_SIZE)))
+        .collect();
+    let rust = |values: &mut [u32], same: &[u8]| {
+        let mut prev = 0;
+        for (value, &continued) in values.iter_mut().zip(same) {
+            let current = *value;
+            if continued != 0 {
+                *value = current.wrapping_sub(prev);
+            }
+            prev = current;
+        }
+    };
+    let vesper = |values: &mut [u32], same: &[u8]| encode_ids(values, &[], same);
+    let mut expected = input.clone();
+    rust(&mut expected, &mask);
+    let measure = |encode: fn(&mut [u32], &[u8])| {
+        let mut values = input.clone();
+        let start = std::time::Instant::now();
+        for _ in 0..REPEATS {
+            values.copy_from_slice(black_box(&input));
+            encode(black_box(&mut values), black_box(&mask));
+            black_box(&values);
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        assert_eq!(values, expected);
+        elapsed
+    };
+    let mut ratios = [0.0; SAMPLES];
+    for ratio in &mut ratios {
+        let a = measure(rust);
+        let b = measure(vesper);
+        let b2 = measure(vesper);
+        let a2 = measure(rust);
+        *ratio = (b + b2) / (a + a2);
+    }
+    ratios.sort_by(f64::total_cmp);
+    eprintln!(
+        "OTAP quasi-delta Vesper/Rust median {:.3}x, samples {ratios:?}",
+        ratios[SAMPLES / 2]
+    );
+}
+
 fn to_u16(v: Vec<Option<u32>>) -> Vec<Option<u16>> {
     v.into_iter().map(|x| x.map(|x| x as u16)).collect()
 }
@@ -1534,22 +1627,9 @@ fn point_parents(metric_of: &[u32], encoding: IdEncoding) -> Col {
     if encoding == IdEncoding::Plain {
         return Col::U16(metric_of.iter().map(|p| Some(*p as u16)).collect());
     }
-    let mut raw = Vec::with_capacity(size_of_val(metric_of));
-    for &p in metric_of {
-        raw.extend_from_slice(&p.to_le_bytes());
-    }
-    let mut encoded = vec![0u8; raw.len()];
-    let status = crate::binding::otap_row_delta_encode(&raw, &mut encoded);
-    debug_assert_eq!(status, ID_OK);
-    Col::U16(
-        encoded
-            .as_chunks::<{ size_of::<u32>() }>()
-            .0
-            .iter()
-            .copied()
-            .map(|b| Some(u32::from_le_bytes(b) as u16))
-            .collect(),
-    )
+    let mut values = metric_of.to_vec();
+    encode_ids(&mut values, &[], &[]);
+    Col::U16(values.into_iter().map(|value| Some(value as u16)).collect())
 }
 
 /// The payload kinds of one data-point family.

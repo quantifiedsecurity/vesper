@@ -102,7 +102,13 @@ not a general untrusted Arrow validator or a Grammar ([manuscript §30](../../do
 
 ## Vesper OTAP candidates
 
-Three additional Loom packages run alongside the Rust OTAP implementation.
+The receiver uses Vesper to track the main signal and related records in a
+single pass. It checks the final signal after reading the IPC records so
+record errors take precedence. Vesper charges each stream for incoming
+bytes and expanded compressed buffers. Decoded strings, binary cells and
+repeated groups share a separate per-batch copy budget.
+
+Additional Loom packages run alongside the Rust OTAP implementation.
 Rust still plans columns, manages schemas and dictionaries, and supplies the
 production client and server. The following tests exercise the candidates
 directly through their generated native bindings.
@@ -315,7 +321,13 @@ against a transcription of those tables.
 * Unsigned Beacon values that do not fit OTLP's signed columns (times above
   `i64::MAX`, counts above `i64::MAX`) are `EncodeError::ValueOutOfRange`.
 
-**Decoding.** `OtapDecoder` keys streams by `schema_id`, replaces a stream of
+**Identifier columns.** Vesper encodes and reconstructs nullable delta, quasi-delta and row-wise
+delta identifiers directly in a typed column. A null preserves the previous
+identifier. A new quasi-delta group starts with an absolute identifier.
+The Rust adapter supplies the Arrow validity and group masks and maps
+width overflow to the column's `IdOverflow` error.
+
+`OtapDecoder` keys streams by `schema_id`, replaces a stream of
 the same payload type when a new id arrives, and resolves attributes and
 data points against their parents. It bounds payload count, stream count,
 schema-id length, payload bytes, lifetime stream bytes and rows. Its own IPC

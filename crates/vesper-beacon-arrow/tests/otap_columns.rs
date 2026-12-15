@@ -5,10 +5,10 @@
 //! boundary across every new attribute set.
 
 use arrow_array::{
-    types::UInt8Type, ArrayRef, DictionaryArray, DurationNanosecondArray, FixedSizeBinaryArray,
-    Int32Array, RecordBatch, StringArray, TimestampNanosecondArray, UInt16Array, UInt8Array,
+    ArrayRef, DictionaryArray, DurationNanosecondArray, FixedSizeBinaryArray, Int32Array,
+    RecordBatch, StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, types::UInt8Type,
 };
-use arrow_ipc::{root_as_message, writer::StreamWriter, MessageHeader};
+use arrow_ipc::{MessageHeader, root_as_message, writer::StreamWriter};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use core::num::NonZeroU64;
 use std::sync::Arc;
@@ -976,6 +976,16 @@ fn malformed_related_payloads_are_typed_errors() {
         OtapDecoder::default().decode(&mixed),
         Err(DecodeError::MixedSignals)
     ));
+    // Batch composition is checked only after per-record errors. A rejected
+    // batch also discards the partial IPC streams before the next decode.
+    mixed.arrow_payloads.push(logs.arrow_payloads[0].clone());
+    let mut decoder = OtapDecoder::default();
+    assert!(matches!(
+        decoder.decode(&mixed),
+        Err(DecodeError::DuplicatePayloadType(ArrowPayloadType::Logs))
+    ));
+    assert_eq!(decoder.stream_count(), 0);
+    decoder.decode(&batch).unwrap();
     // Delta ids that overflow u16.
     let ids = Schema::new(vec![
         Field::new("id", DataType::UInt16, true),

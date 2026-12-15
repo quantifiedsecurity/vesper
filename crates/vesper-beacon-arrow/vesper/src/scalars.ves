@@ -18,16 +18,16 @@ pub fn be_u128(hi: u64, lo: u64, width: u64, inout r#out: Slice[u8]) -> u64 {
         return 0;
     }
     for i in 0..width {
-        let from_lsb: u64 = wrapping_sub(wrapping_sub(width, 1), i);
+        let from_lsb: u64 = width -% 1 -% i;
         let b: u8 = if from_lsb < HALF_BE_WIDTH {
-            let shift: u32 = wrapping_u32(wrapping_mul(from_lsb, BITS_PER_BYTE));
+            let shift: u32 = wrapping_u32(from_lsb *% BITS_PER_BYTE);
             wrapping_u8(wrapping_shr_u64(lo, shift) & BYTE_MASK)
         } else {
-            let hi_byte: u64 = wrapping_sub(from_lsb, HALF_BE_WIDTH);
-            let shift: u32 = wrapping_u32(wrapping_mul(hi_byte, BITS_PER_BYTE));
+            let hi_byte: u64 = from_lsb -% HALF_BE_WIDTH;
+            let shift: u32 = wrapping_u32(hi_byte *% BITS_PER_BYTE);
             wrapping_u8(wrapping_shr_u64(hi, shift) & BYTE_MASK)
         };
-        r#out.try_fill(i, wrapping_add(i, 1), b);
+        r#out.try_fill(i, i +% 1, b);
     }
     width
 }
@@ -48,11 +48,16 @@ pub fn check_nonneg_time(t: i64) -> u64 {
     DOMAIN_OK
 }
 
-const SIGNAL_NONE: u64 = 0;
+pub const SIGNAL_NONE: u64 = 0;
 const SIGNAL_TRACES: u64 = 1;
 const SIGNAL_METRICS: u64 = 2;
 const SIGNAL_LOGS: u64 = 3;
+pub const MIXED_MAINS: u64 = 4;
+pub const MISSING_MAIN: u64 = 5;
+const SHARED_ATTRS: u64 = 6;
 
+const PAYLOAD_RESOURCE_ATTRS: i64 = 1;
+const PAYLOAD_SCOPE_ATTRS: i64 = 2;
 const PAYLOAD_UNIVARIATE_METRICS: i64 = 10;
 const PAYLOAD_NUMBER_DP: i64 = 11;
 const PAYLOAD_HISTOGRAM_DP: i64 = 13;
@@ -74,6 +79,44 @@ const PAYLOAD_SPAN_EVENTS: i64 = 42;
 const PAYLOAD_SPAN_LINKS: i64 = 43;
 const PAYLOAD_SPAN_EVENT_ATTRS: i64 = 44;
 const PAYLOAD_SPAN_LINK_ATTRS: i64 = 45;
+
+// Defer cross-record errors until all IPC records have been read. A malformed
+// record or a duplicate type has precedence over an inconsistent batch.
+pub fn add_payload(payload_type: i64, inout main: u64, inout required: u64) -> bool {
+    if payload_type == PAYLOAD_RESOURCE_ATTRS || payload_type == PAYLOAD_SCOPE_ATTRS {
+        if required == SIGNAL_NONE {
+            required = SHARED_ATTRS;
+        }
+        return true;
+    }
+    let mut primary = false;
+    let signal = payload_signal(payload_type, inout primary);
+    if signal == SIGNAL_NONE {
+        return false;
+    }
+    if primary {
+        main = if main == SIGNAL_NONE {
+            signal
+        } else {
+            MIXED_MAINS
+        };
+    } else if required == SIGNAL_NONE || required == SHARED_ATTRS {
+        required = signal;
+    } else if required != signal {
+        required = MISSING_MAIN;
+    }
+    true
+}
+
+pub fn batch_signal(main: u64, required: u64) -> u64 {
+    if main == MIXED_MAINS || required == SIGNAL_NONE || required == main {
+        return main;
+    }
+    if main != SIGNAL_NONE && required == SHARED_ATTRS {
+        return main;
+    }
+    MISSING_MAIN
+}
 
 // Classifies an `ArrowPayloadType` integer into `0` (`None`), `1` (`Traces`),
 // `2` (`Metrics`), or `3` (`Logs`), setting `is_main` for primary records.
@@ -127,7 +170,7 @@ pub fn charge_budget(inout budget: u64, cost: u64) -> u64 {
     if cost > budget {
         return DOMAIN_ERR;
     }
-    budget = wrapping_sub(budget, cost);
+    budget = budget -% cost;
     DOMAIN_OK
 }
 
@@ -135,9 +178,9 @@ const MAX_U64: u64 = 18446744073709551615;
 
 // Computes `start_ns + duration_ns` into `end_ns` (`0` = ok, `1` = overflow).
 pub fn checked_end_time_ns(start_ns: u64, duration_ns: u64, inout end_ns: u64) -> u64 {
-    if duration_ns > wrapping_sub(MAX_U64, start_ns) {
+    if duration_ns > MAX_U64 -% start_ns {
         return DOMAIN_ERR;
     }
-    end_ns = wrapping_add(start_ns, duration_ns);
+    end_ns = start_ns +% duration_ns;
     DOMAIN_OK
 }

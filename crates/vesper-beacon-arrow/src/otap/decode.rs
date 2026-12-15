@@ -23,14 +23,14 @@ use super::encode::EXP_SCALE_RANGE;
 use super::ipc::IpcReader;
 use super::model::{ExpBuckets, NumberValue};
 use super::proto::{ArrowPayloadType, BatchArrowRecords};
-use super::schema::{self, value_type, SPAN_ID_BYTES, TRACE_ID_BYTES};
+use super::schema::{self, SPAN_ID_BYTES, TRACE_ID_BYTES, value_type};
 use arrow_array::{
+    Array, ArrayRef, ArrowPrimitiveType, RecordBatch, StructArray,
     cast::AsArray,
     types::{
         DurationNanosecondType, Float64Type, Int32Type, Int64Type, TimestampNanosecondType,
-        UInt16Type, UInt32Type, UInt64Type, UInt8Type,
+        UInt8Type, UInt16Type, UInt32Type, UInt64Type,
     },
-    Array, ArrayRef, ArrowPrimitiveType, RecordBatch, StructArray,
 };
 use arrow_schema::{ArrowError, DataType, Field, TimeUnit};
 use std::cell::Cell;
@@ -359,7 +359,7 @@ pub struct DecodedBatch {
 struct RxStream {
     ty: ArrowPayloadType,
     reader: IpcReader,
-    bytes: usize,
+    remaining: u64,
 }
 
 pub struct OtapDecoder {
@@ -374,25 +374,69 @@ impl Default for OtapDecoder {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Signal {
-    Traces,
-    Metrics,
-    Logs,
-}
 const SIGNAL_NONE: u64 = 0;
 const SIGNAL_TRACES: u64 = 1;
 const SIGNAL_METRICS: u64 = 2;
 const SIGNAL_LOGS: u64 = 3;
 
-fn signal_of(ty: ArrowPayloadType) -> Option<(Signal, bool)> {
-    let mut is_main = false;
-    match crate::binding::otap_payload_signal(i64::from(ty as i32), &mut is_main) {
-        SIGNAL_NONE => None,
-        SIGNAL_TRACES => Some((Signal::Traces, is_main)),
-        SIGNAL_METRICS => Some((Signal::Metrics, is_main)),
-        SIGNAL_LOGS => Some((Signal::Logs, is_main)),
-        _ => unreachable!("unexpected payload signal code"),
+const MIXED_MAINS: u64 = 4;
+const MISSING_MAIN: u64 = 5;
+
+#[test]
+fn signal_composition_matches_record_scan() {
+    use ArrowPayloadType::{ResourceAttrs, ScopeAttrs};
+    let types: Vec<_> = (0..=ArrowPayloadType::SpanLinkAttrs as i32)
+        .filter_map(|code| ArrowPayloadType::try_from(code).ok())
+        .collect();
+    let compare = |records: &[ArrowPayloadType]| {
+        let (mut main, mut required) = (SIGNAL_NONE, SIGNAL_NONE);
+        let mut mains = Vec::new();
+        let mut related = Vec::new();
+        for &ty in records {
+            let mut primary = false;
+            let code = i64::from(ty as i32);
+            let signal = crate::binding::otap_payload_signal(code, &mut primary);
+            let supported = signal != SIGNAL_NONE || matches!(ty, ResourceAttrs | ScopeAttrs);
+            assert_eq!(
+                crate::binding::otap_add_payload(code, &mut main, &mut required),
+                supported
+            );
+            if !supported {
+                return;
+            }
+            if primary {
+                mains.push(signal);
+            } else {
+                related.push(signal);
+            }
+        }
+        let expected = match mains.as_slice() {
+            [] if records.is_empty() => SIGNAL_NONE,
+            [] => MISSING_MAIN,
+            [only] if related.iter().all(|s| *s == SIGNAL_NONE || s == only) => *only,
+            [_] => MISSING_MAIN,
+            _ => MIXED_MAINS,
+        };
+        assert_eq!(
+            crate::binding::otap_batch_signal(main, required),
+            expected,
+            "{records:?}"
+        );
+    };
+    compare(&[]);
+    for &a in &types {
+        compare(&[a]);
+        for &b in &types {
+            if a == b {
+                continue;
+            }
+            compare(&[a, b]);
+            for &c in &types {
+                if c != a && c != b {
+                    compare(&[a, b, c]);
+                }
+            }
+        }
     }
 }
 
@@ -425,12 +469,12 @@ impl OtapDecoder {
         self.string_budget.set(self.limits.max_decoded_string_bytes);
         match self.limits.headers {
             HeaderPolicy::Reject if !batch.headers.is_empty() => {
-                return Err(DecodeError::HeadersUnsupported)
+                return Err(DecodeError::HeadersUnsupported);
             }
             HeaderPolicy::KeepRaw { max_bytes } | HeaderPolicy::Decode { max_bytes, .. }
                 if batch.headers.len() > max_bytes =>
             {
-                return Err(DecodeError::HeadersTooLarge)
+                return Err(DecodeError::HeadersTooLarge);
             }
             _ => {}
         }
@@ -448,15 +492,11 @@ impl OtapDecoder {
             return Err(DecodeError::TooManyPayloads);
         }
         let mut records = BTreeMap::new();
+        let (mut main, mut required) = (SIGNAL_NONE, SIGNAL_NONE);
         for p in &batch.arrow_payloads {
             let ty = ArrowPayloadType::try_from(p.r#type)
                 .map_err(|_| DecodeError::UnknownPayloadType(p.r#type))?;
-            if signal_of(ty).is_none()
-                && !matches!(
-                    ty,
-                    ArrowPayloadType::ResourceAttrs | ArrowPayloadType::ScopeAttrs
-                )
-            {
+            if !crate::binding::otap_add_payload(i64::from(p.r#type), &mut main, &mut required) {
                 return Err(DecodeError::UnsupportedPayloadType(ty));
             }
             if records.contains_key(&ty) {
@@ -471,25 +511,7 @@ impl OtapDecoder {
             let record = self.feed(&p.schema_id, ty, &p.record)?;
             records.insert(ty, record);
         }
-        // Exactly one main record decides the signal; every related payload
-        // must belong to it.
-        let mains: Vec<Signal> = records
-            .keys()
-            .filter_map(|t| signal_of(*t).filter(|(_, main)| *main).map(|(s, _)| s))
-            .collect();
-        if mains.len() > 1 {
-            return Err(DecodeError::MixedSignals);
-        }
-        let main = mains.first().copied();
-        for ty in records.keys() {
-            let fits = match signal_of(*ty) {
-                Some((s, _)) => Some(s) == main,
-                None => main.is_some(), // resource and scope attributes
-            };
-            if !fits {
-                return Err(DecodeError::MissingMainRecord);
-            }
-        }
+        let signal = crate::binding::otap_batch_signal(main, required);
         let mut cx = Cx {
             budget: &self.string_budget,
             records: &mut records,
@@ -500,11 +522,14 @@ impl OtapDecoder {
                 ..DecodedBatch::default()
             },
         };
-        match main {
-            Some(Signal::Traces) => cx.traces()?,
-            Some(Signal::Metrics) => cx.metrics()?,
-            Some(Signal::Logs) => cx.logs()?,
-            None => {}
+        match signal {
+            SIGNAL_TRACES => cx.traces()?,
+            SIGNAL_METRICS => cx.metrics()?,
+            SIGNAL_LOGS => cx.logs()?,
+            SIGNAL_NONE => {}
+            MIXED_MAINS => return Err(DecodeError::MixedSignals),
+            MISSING_MAIN => return Err(DecodeError::MissingMainRecord),
+            _ => unreachable!("unexpected batch signal code"),
         }
         Ok(cx.out)
     }
@@ -530,16 +555,16 @@ impl OtapDecoder {
                 RxStream {
                     ty,
                     reader: IpcReader::default(),
-                    bytes: 0,
+                    remaining: self.limits.max_stream_bytes as u64,
                 },
             );
         }
         let stream = self.streams.get_mut(schema_id).expect("present");
-        stream.bytes = stream
-            .bytes
-            .checked_add(bytes.len())
-            .filter(|b| *b <= self.limits.max_stream_bytes)
-            .ok_or(DecodeError::StreamTooLarge)?;
+        if crate::binding::otap_charge_budget(&mut stream.remaining, bytes.len() as u64)
+            != DOMAIN_OK
+        {
+            return Err(DecodeError::StreamTooLarge);
+        }
         let max_rows = self.limits.max_rows;
         let max_decompressed = self.limits.max_decompressed_bytes;
         let reader = &mut stream.reader;
@@ -550,11 +575,11 @@ impl OtapDecoder {
             .map_err(|_| DecodeError::DecoderPanic)??;
         // Decompressed bytes count toward the lifetime limit too: dictionary
         // deltas keep them, so compression cannot bypass the growth bound.
-        stream.bytes = stream
-            .bytes
-            .checked_add(decompressed)
-            .filter(|b| *b <= self.limits.max_stream_bytes)
-            .ok_or(DecodeError::StreamTooLarge)?;
+        if crate::binding::otap_charge_budget(&mut stream.remaining, decompressed as u64)
+            != DOMAIN_OK
+        {
+            return Err(DecodeError::StreamTooLarge);
+        }
         if batches.len() > 1 {
             return Err(DecodeError::RecordBatchCount(batches.len()));
         }
@@ -701,12 +726,37 @@ fn fixed(c: Option<C<'_>>, n: usize, width: usize) -> Result<Vec<Option<Vec<u8>>
         _ => Err(DecodeError::ColumnType(c.name)),
     }
 }
-fn take_str(budget: &Cell<usize>, s: &str) -> Result<String, DecodeError> {
+fn charge_copy(budget: &Cell<usize>, cost: usize) -> Result<(), DecodeError> {
     let mut left = budget.get() as u64;
-    if crate::binding::otap_charge_budget(&mut left, s.len() as u64) != DOMAIN_OK {
+    if crate::binding::otap_charge_budget(&mut left, cost as u64) != DOMAIN_OK {
         return Err(DecodeError::DecodedTooLarge);
     }
     budget.set(left as usize);
+    Ok(())
+}
+
+#[test]
+fn copy_charges_match_checked_subtraction() {
+    for limit in [0, 1, 255, usize::MAX] {
+        for cost in [0, 1, 254, 255, 256, usize::MAX] {
+            let budget = Cell::new(limit);
+            let result = charge_copy(&budget, cost);
+            match limit.checked_sub(cost) {
+                Some(left) => {
+                    result.unwrap();
+                    assert_eq!(budget.get(), left);
+                }
+                None => {
+                    assert!(matches!(result, Err(DecodeError::DecodedTooLarge)));
+                    assert_eq!(budget.get(), limit);
+                }
+            }
+        }
+    }
+}
+
+fn take_str(budget: &Cell<usize>, s: &str) -> Result<String, DecodeError> {
+    charge_copy(budget, s.len())?;
     Ok(s.to_owned())
 }
 /// Strings from plain `Utf8` or `Dictionary<u8|u16|u32, Utf8>` columns,
@@ -768,11 +818,7 @@ fn binaries(
         .iter()
         .map(|v| {
             v.map(|v| {
-                let left = budget
-                    .get()
-                    .checked_sub(v.len())
-                    .ok_or(DecodeError::DecodedTooLarge)?;
-                budget.set(left);
+                charge_copy(budget, v.len())?;
                 Ok(v.to_vec())
             })
             .transpose()
@@ -873,63 +919,104 @@ fn ids(c: &C<'_>) -> Result<(Vec<Option<u32>>, u32), DecodeError> {
 const ID_OK: u64 = 0;
 const ID_OVERFLOW: u64 = 1;
 
+fn decode_ids(
+    values: &mut [u32],
+    valid: &[u8],
+    same: &[u8],
+    max: u32,
+    name: &'static str,
+) -> Result<(), DecodeError> {
+    match crate::binding::otap_decode_ids(values, valid, same, u64::from(max)) {
+        ID_OK => Ok(()),
+        ID_OVERFLOW => Err(DecodeError::IdOverflow(name)),
+        _ => unreachable!("id masks are built from the same column"),
+    }
+}
+
+#[test]
+fn typed_identifiers_match_the_packed_codecs() {
+    use crate::binding::{
+        otap_decode_ids, otap_delta_decode, otap_quasi_decode, otap_row_delta_decode,
+    };
+
+    for max in [u32::from(u16::MAX), u32::MAX] {
+        let limit = u64::from(max);
+        for input in [[0, 1, 2, 3], [max, 1, 0, 1], [1, 0, max, 1], [0, max, 0, 0]] {
+            let packed: Vec<_> = input.iter().flat_map(|id| id.to_le_bytes()).collect();
+            for bits in 0..(1 << input.len()) {
+                let mask: Vec<_> = (0..input.len())
+                    .map(|i| u8::from(bits & (1 << i) != 0))
+                    .collect();
+                let mut expected = vec![0; packed.len()];
+                let status = otap_delta_decode(&packed, &mask, limit, &mut expected);
+                let mut values = input;
+                assert_eq!(otap_decode_ids(&mut values, &mask, &[], limit), status);
+                if status == ID_OK {
+                    for (i, bytes) in expected.as_chunks::<4>().0.iter().enumerate() {
+                        let want = if mask[i] == 0 {
+                            input[i]
+                        } else {
+                            u32::from_le_bytes(*bytes)
+                        };
+                        assert_eq!(values[i], want);
+                    }
+                }
+                let status = otap_quasi_decode(&packed, &mask, limit, &mut expected);
+                let mut values = input;
+                assert_eq!(otap_decode_ids(&mut values, &[], &mask, limit), status);
+                if status == ID_OK {
+                    assert_eq!(values.map(u32::to_le_bytes), expected.as_chunks::<4>().0);
+                }
+            }
+            let mut expected = vec![0; packed.len()];
+            let status = otap_row_delta_decode(&packed, limit, &mut expected);
+            let mut values = input;
+            assert_eq!(otap_decode_ids(&mut values, &[], &[], limit), status);
+            if status == ID_OK {
+                assert_eq!(values.map(u32::to_le_bytes), expected.as_chunks::<4>().0);
+            }
+        }
+    }
+    let mut values = [1, 2];
+    assert_ne!(otap_decode_ids(&mut values, &[1], &[], 10), ID_OK);
+    assert_ne!(otap_decode_ids(&mut values, &[], &[1], 10), ID_OK);
+    assert_eq!(values, [1, 2]);
+    assert_eq!(otap_decode_ids(&mut [], &[], &[], 10), ID_OK);
+}
+
 /// Delta (each non-null value adds to the previous non-null id) or plain.
 fn delta_ids(c: &C<'_>) -> Result<Vec<Option<u32>>, DecodeError> {
-    let (values, max) = ids(c)?;
+    let (mut values, max) = ids(c)?;
     if codec(c, Codec::Delta)? == Codec::Plain {
         return Ok(values);
     }
-    let mut raw = Vec::with_capacity(values.len() * size_of::<u32>());
+    let mut raw = Vec::with_capacity(values.len());
     let mut valid = Vec::with_capacity(values.len());
     for v in &values {
         valid.push(u8::from(v.is_some()));
-        raw.extend_from_slice(&v.unwrap_or(0).to_le_bytes());
+        raw.push(v.unwrap_or(0));
     }
-    let mut decoded = vec![0u8; raw.len()];
-    match crate::binding::otap_delta_decode(&raw, &valid, u64::from(max), &mut decoded) {
-        ID_OK => {}
-        ID_OVERFLOW => return Err(DecodeError::IdOverflow(c.name)),
-        _ => unreachable!("unexpected delta decode code"),
+    decode_ids(&mut raw, &valid, &[], max, c.name)?;
+    for (slot, value) in values.iter_mut().zip(raw) {
+        if slot.is_some() {
+            *slot = Some(value);
+        }
     }
-    Ok(values
-        .into_iter()
-        .enumerate()
-        .map(|(i, v)| {
-            v.map(|_| {
-                let start = i * size_of::<u32>();
-                u32::from_le_bytes(
-                    decoded[start..start + size_of::<u32>()]
-                        .try_into()
-                        .expect("4 bytes"),
-                )
-            })
-        })
-        .collect())
+    Ok(values)
 }
+
 /// Quasi-delta: a difference to the previous row's id when `same(i)`.
 fn quasi_ids(c: &C<'_>, same: impl Fn(usize) -> bool) -> Result<Vec<u32>, DecodeError> {
     let (values, max) = ids(c)?;
     let quasi = codec(c, Codec::Quasi)? == Codec::Quasi;
-    let mut raw = Vec::with_capacity(values.len() * size_of::<u32>());
+    let mut raw = Vec::with_capacity(values.len());
     let mut same_mask = Vec::with_capacity(values.len());
     for (i, v) in values.into_iter().enumerate() {
-        let v = v.ok_or(DecodeError::NullValue(c.name))?;
-        raw.extend_from_slice(&v.to_le_bytes());
+        raw.push(v.ok_or(DecodeError::NullValue(c.name))?);
         same_mask.push(u8::from(quasi && i > 0 && same(i)));
     }
-    let mut decoded = vec![0u8; raw.len()];
-    match crate::binding::otap_quasi_decode(&raw, &same_mask, u64::from(max), &mut decoded) {
-        ID_OK => {}
-        ID_OVERFLOW => return Err(DecodeError::IdOverflow(c.name)),
-        _ => unreachable!("unexpected quasi decode code"),
-    }
-    Ok(decoded
-        .as_chunks::<{ size_of::<u32>() }>()
-        .0
-        .iter()
-        .copied()
-        .map(u32::from_le_bytes)
-        .collect())
+    decode_ids(&mut raw, &[], &same_mask, max, c.name)?;
+    Ok(raw)
 }
 
 // ------------------------------------------------------------------ related data
@@ -1022,11 +1109,7 @@ impl<T: Clone + Weight> ByParent<T> {
                 .iter()
                 .try_fold(0usize, |acc, item| acc.checked_add(item.weight()))
                 .ok_or(DecodeError::DecodedTooLarge)?;
-            let left = budget
-                .get()
-                .checked_sub(cost)
-                .ok_or(DecodeError::DecodedTooLarge)?;
-            budget.set(left);
+            charge_copy(budget, cost)?;
         }
         Ok(group.clone())
     }
@@ -1231,32 +1314,14 @@ struct MetricMeta {
 fn row_delta_parents(c: &C<'_>) -> Result<Vec<u32>, DecodeError> {
     let (raw, max) = ids(c)?;
     let plain = codec(c, Codec::Delta)? == Codec::Plain;
-    let mut bytes = Vec::with_capacity(raw.len() * size_of::<u32>());
-    for v in raw {
-        let v = v.ok_or(DecodeError::NullValue("parent_id"))?;
-        bytes.extend_from_slice(&v.to_le_bytes());
+    let mut values = raw
+        .into_iter()
+        .map(|v| v.ok_or(DecodeError::NullValue("parent_id")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !plain {
+        decode_ids(&mut values, &[], &[], max, "parent_id")?;
     }
-    if plain {
-        return Ok(bytes
-            .as_chunks::<{ size_of::<u32>() }>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect());
-    }
-    let mut decoded = vec![0u8; bytes.len()];
-    match crate::binding::otap_row_delta_decode(&bytes, u64::from(max), &mut decoded) {
-        ID_OK => Ok(decoded
-            .as_chunks::<{ size_of::<u32>() }>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect()),
-        ID_OVERFLOW => Err(DecodeError::IdOverflow("parent_id")),
-        _ => unreachable!("unexpected row delta decode code"),
-    }
+    Ok(values)
 }
 
 fn checked_total(counts: &[u64], start: u64) -> Result<u64, DecodeError> {
@@ -1653,7 +1718,7 @@ impl Cx<'_> {
         for i in 0..n {
             let attributes = match ids[i] {
                 Some(id) if !seen.insert(id) => {
-                    return Err(DecodeError::DuplicateId("span_events.id"))
+                    return Err(DecodeError::DuplicateId("span_events.id"));
                 }
                 Some(id) => attrs.claim(id, self.budget)?,
                 None => Vec::new(),
@@ -1706,7 +1771,7 @@ impl Cx<'_> {
         for i in 0..n {
             let attributes = match ids[i] {
                 Some(id) if !seen.insert(id) => {
-                    return Err(DecodeError::DuplicateId("span_links.id"))
+                    return Err(DecodeError::DuplicateId("span_links.id"));
                 }
                 Some(id) => attrs.claim(id, self.budget)?,
                 None => Vec::new(),

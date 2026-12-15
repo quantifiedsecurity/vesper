@@ -8,8 +8,10 @@ use self::flat::{
     read, follow, scalar, target, vector
 };
 use self::schema::{Column, Layout, Type, empty, dictionary, schema};
-use self::plan::{Payload, otap_schema};
-use @vesper/beacon-arrow::scalars::payload_signal;
+use self::plan::otap_schema;
+use @vesper/beacon-arrow::scalars::{
+    add_payload, batch_signal, MIXED_MAINS, MISSING_MAIN, SIGNAL_NONE
+};
 use @vesper/beacon-arrow::{otap_delta_decode, otap_quasi_decode};
 use self::columns::{Dictionaries, dictionaries, assemble};
 use @vesper/beacon-arrow::ipc::{message, write_framed, framed_len, write_eos};
@@ -1416,8 +1418,6 @@ fn accept_record(
     }
 }
 
-const NO_SIGNAL: u64 = 0;
-
 fn receive_batch(
     inout receiver: Receiver,
     limits: ReceiveLimits,
@@ -1437,31 +1437,30 @@ fn receive_batch(
     {
         return false;
     }
-    let mut next_name: u64 = 0;
-    let mut next_record: u64 = 0;
-    let mut main = false;
-    let mut sizes = ChunkSeq::new[i64]();
-    let mut cells = ChunkSeq::new[u8]();
+    // Reject inconsistent payload sets before touching the stream dictionaries.
+    let mut main = SIGNAL_NONE;
+    let mut required = SIGNAL_NONE;
     for i in 0..kinds.len() {
         let kind = kinds.try_get(i).unwrap_or(0);
-        let mut primary = false;
-        let group = payload_signal(wrapping_i64(kind), inout primary);
-        if group == NO_SIGNAL {
-            if kind != Payload::ResourceAttrs && kind != Payload::ScopeAttrs {
-                return false;
-            }
-        } else {
-            if signal != NO_SIGNAL && signal != group {
-                return false;
-            }
-            signal = group;
-            main = main || primary;
+        if !add_payload(wrapping_i64(kind), inout main, inout required) {
+            return false;
         }
         for j in 0..i {
             if kinds.try_get(j) == Option::Some(kind) {
                 return false;
             }
         }
+    }
+    signal = batch_signal(main, required);
+    if signal == MIXED_MAINS || signal == MISSING_MAIN {
+        return false;
+    }
+    let mut next_name: u64 = 0;
+    let mut next_record: u64 = 0;
+    let mut sizes = ChunkSeq::new[i64]();
+    let mut cells = ChunkSeq::new[u8]();
+    for i in 0..kinds.len() {
+        let kind = kinds.try_get(i).unwrap_or(0);
         let n = name_sizes.try_get(i).unwrap_or(0);
         let r = record_sizes.try_get(i).unwrap_or(0);
         if n == 0
@@ -1493,9 +1492,7 @@ fn receive_batch(
         next_name = name_end;
         next_record = record_end;
     }
-    next_name == names.len()
-        && next_record == records.len()
-        && (main || kinds.try_get(0) == Option::None)
+    next_name == names.len() && next_record == records.len()
 }
 
 // Cell lengths are in payload order. Each end indexes the length vector.
@@ -1513,7 +1510,7 @@ pub fn receiver_batch(
     inout lengths: ChunkSeq[i64],
     inout bytes: ChunkSeq[u8]
 ) -> bool {
-    signal = NO_SIGNAL;
+    signal = SIGNAL_NONE;
     ends.clear();
     lengths.clear();
     bytes.clear();
@@ -1532,7 +1529,7 @@ pub fn receiver_batch(
     );
     if !ok {
         receiver.streams.clear();
-        signal = NO_SIGNAL;
+        signal = SIGNAL_NONE;
         ends.clear();
         lengths.clear();
         bytes.clear();
