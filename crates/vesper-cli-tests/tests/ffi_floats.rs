@@ -24,7 +24,6 @@ const ALL_MATCH: i32 = 0;
 
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "#6912: the Stage 2 native body hook declines this package"]
 fn floats_cross_by_value() {
     if !ffi::have_c_tools() {
         return;

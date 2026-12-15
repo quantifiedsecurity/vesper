@@ -1,5 +1,6 @@
 #include <pthread.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 static void (*handler)(int32_t);
 static uint64_t total;
@@ -33,3 +34,14 @@ int32_t raise_signal(int32_t sig) {
 
 void bump(uint64_t by) { total += by; }
 uint64_t bumped(void) { return total; }
+
+/* each(ctx, n, f): f(ctx, i) for i in 0..n, a context pointer C hands back as GTK and Pulse do. */
+void each(uint64_t ctx, uint64_t n, void (*f)(uint64_t, uint64_t)) {
+    for (uint64_t i = 0; i < n; i++) f(ctx, i);
+}
+
+/* A cell the Vesper callback writes through the context word: cell_add(ctx, by). */
+uint64_t cell_new(void) { return (uint64_t)(uintptr_t)calloc(1, sizeof(uint64_t)); }
+void cell_add(uint64_t ctx, uint64_t by) { *(uint64_t *)(uintptr_t)ctx += by; }
+uint64_t cell_get(uint64_t ctx) { return *(uint64_t *)(uintptr_t)ctx; }
+void cell_free(uint64_t ctx) { free((void *)(uintptr_t)ctx); }

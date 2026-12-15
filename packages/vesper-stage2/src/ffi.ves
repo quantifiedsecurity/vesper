@@ -13,20 +13,20 @@
 // slice arguments' types from the checked spans and closes the effects to
 // the operations the calls use (`close_foreign_ops`).
 //
-// Not handled yet: `.vsys` constants, callback (function) parameters,
-// mapping handles, `Pinned[T]` and the generated release functions of
-// affine handles (ffi_lowering/drops.rs). A library that needs one keeps
-// the function or type out (Rust's shape refusal), and the calls input
-// shows the difference.
+// Not handled yet: `.vsys` constants, mapping handles, `Pinned[T]` and the
+// generated release functions of affine handles (ffi_lowering/drops.rs). A
+// library that needs one keeps the function or type out (Rust's shape
+// refusal), and the calls input shows the difference. A callback (function)
+// parameter is the `fn` type of its callback (`callback_fn_type`).
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{EffNode, TyKind, Types};
-use @vesper/check-data::util::{inc32, n32, u64_at, w};
+use @vesper/check-data::util::{inc32, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{Adt, EffectRow, Field, Generic, Variant, World, set_by_symbol};
 use @vesper/ffi-lowering::{
-    BODY_CALL_CPU, BODY_CALL_DIRECT, BODY_CALL_INDIRECT, BODY_CALL_OTHER, BODY_CALL_SHARED, S, Sh,
-    Sp, body_apple, body_call, body_signature, body_os_error, find_ge, find_gh, find_gs, generate,
-    read_library, s_new, slice_count, sort_funs, sorted_enum_names, sorted_handle_names,
-    sorted_struct_rows, target_refusal
+    BODY_CALL_CPU, BODY_CALL_DIRECT, BODY_CALL_INDIRECT, BODY_CALL_OTHER, BODY_CALL_SHARED,
+    H_DIRECT, S, Sh, Sp, body_apple, body_call, body_signature, body_os_error, find_ge, find_gh,
+    find_gs, generate, read_library, s_new, slice_count, sort_funs, sorted_enum_names,
+    sorted_handle_names, sorted_struct_rows, target_refusal
 };
 use @vesper/place-ir::{Program};
 use @vesper/place-ir::codes::{Lit, Op};
@@ -47,6 +47,9 @@ const X_FIELD: u8 = 5;
 // @vesper/ffi-lowering's type node kinds (`TK_*`).
 const TK_NAMED: u8 = 0;
 const TK_TUPLE: u8 = 1;
+const TK_FN: u8 = 2;
+// The capability effect every callback row ends with (`callback_row`).
+const REALTIME_EFFECT: Str = "Realtime";
 
 // ADT modes (@vesper/check-data `Adt.mode`).
 const MODE_COPY: u8 = 0;
@@ -164,7 +167,7 @@ test {
 // ordinary graph is smaller. Preserve the ordinary Bridge refusal gates.
 pub fn foreign_replay_supported(in foreign: Foreign, in sources: ChunkSeq[ForeignSource]) -> bool {
     for source in sources.as_slice() {
-        if source.handler != @vesper/ffi-lowering::H_DIRECT {
+        if source.handler != H_DIRECT {
             return false;
         }
     }
@@ -272,11 +275,53 @@ fn ty_of(in st: S, ty: u32, inout names: Names, inout types: Types) -> u32 {
     if node.kind == TK_TUPLE {
         return types.tuple(in args);
     }
+    if node.kind == TK_FN {
+        return callback_fn_type(in st, in args, inout names, inout types);
+    }
     if node.kind != TK_NAMED {
         return NONE32;
     }
     let name = intern_sym(in st, node.name, inout names);
     types.named(name, in args)
+}
+
+// The checker type of a Vesper function C calls (`Generated::callback_type`):
+// `fn(params) -> result` over `args` (the parameters, then the result), each
+// parameter passed `in`, its row each direct library's `Ffi$` effect and
+// `Realtime` (`callback_row`).
+fn callback_fn_type(
+    in st: S,
+    in args: ChunkSeq[u32],
+    inout names: Names,
+    inout types: Types
+) -> u32 {
+    if args.len() < 1 {
+        return NONE32;
+    }
+    let param_count = args.len() -% 1;
+    let mut params = ChunkSeq::new[u32]();
+    let mut passes = ChunkSeq::new[u8]();
+    for i in 0..param_count {
+        params.push(u32_at(in args, i));
+        passes.push(PASS_IN);
+    }
+    let result = u32_at(in args, param_count);
+    let mut effs = ChunkSeq::new[EffNode]();
+    for li in 0..st.libs.len() {
+        let lib = st.lib(li);
+        if lib.handler == H_DIRECT {
+            effs.push(EffNode {
+                label: 0,
+                name: effect_sym(in st, lib.name, inout names),
+                a: 0,
+                n: 0
+            });
+        }
+    }
+    effs.push(EffNode { label: 0, name: names.intern(in REALTIME_EFFECT.as_bytes()), a: 0, n: 0 });
+    let no_args = ChunkSeq::new[u32]();
+    let row = types.mk_row(in effs, in no_args, 0);
+    types.mk_with(TyKind::Fn, MODE_COPY, 0, in params, in passes, result, row, 0)
 }
 
 // The generated declaration of one ADT: its variants `vnames`, variant
@@ -1386,7 +1431,7 @@ test {
         );
         text.extend(in functions.as_bytes());
         text.extend(in " }".as_bytes());
-        foreign_source(@vesper/ffi-lowering::H_DIRECT, in text)
+        foreign_source(H_DIRECT, in text)
     }
 
     fn test_jit_library_selection_uses_direct_link_names_without_transitive_expansion() -> bool {

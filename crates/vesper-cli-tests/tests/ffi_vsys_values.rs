@@ -44,7 +44,6 @@ fn package() -> PathBuf {
 
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "#6912: the Stage 2 native body hook declines this package"]
 fn values_cross_to_c() {
     if !ffi::have_c_tools() {
         return;
@@ -123,7 +122,6 @@ fn flip_graph(t: &Temp, vsys_field: &str) -> PathBuf {
 
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "#6912: the Stage 2 native body hook declines this package"]
 fn a_dependency_carries_its_vsys_import() {
     if !ffi::have_c_tools() {
         return;

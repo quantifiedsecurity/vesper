@@ -42,7 +42,6 @@ const TYPE_MISMATCH: &str = "E0200";
 
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "#6912: the Stage 2 native body hook declines this package"]
 fn source_calls_and_hands_c_function_pointers() {
     if !ffi::have_c_tools() {
         return;
