@@ -39,12 +39,23 @@ pub enum TracePmu {
     ArmSpe,
 }
 
+const INTEL_PT: &str = "intel_pt";
+const CORESIGHT: &str = "cs_etm";
+const ARM_SPE_ZERO: &str = "arm_spe_0";
+const ARM_SPE: &str = "arm_spe";
+const TYPE_FILE: &str = "type";
+const FORMAT_DIR: &str = "format";
+const TSC: &str = "tsc";
+const TIMESTAMP: &str = "timestamp";
+const BRANCH: &str = "branch";
+const TS_ENABLE: &str = "ts_enable";
+
 impl TracePmu {
     pub fn sysfs_names(self) -> &'static [&'static str] {
         match self {
-            Self::IntelPt => &["intel_pt"],
-            Self::CoreSight => &["cs_etm"],
-            Self::ArmSpe => &["arm_spe_0", "arm_spe"],
+            Self::IntelPt => &[INTEL_PT],
+            Self::CoreSight => &[CORESIGHT],
+            Self::ArmSpe => &[ARM_SPE_ZERO, ARM_SPE],
         }
     }
 }
@@ -138,7 +149,7 @@ pub fn probe(root: &Path) -> Result<PmuProbe, CaptureError> {
     for pmu in [TracePmu::IntelPt, TracePmu::CoreSight, TracePmu::ArmSpe] {
         for name in pmu.sysfs_names() {
             let dir = root.join(name);
-            let type_path = dir.join("type");
+            let type_path = dir.join(TYPE_FILE);
             let Some(text) = read_trim(&type_path) else {
                 continue;
             };
@@ -149,8 +160,8 @@ pub fn probe(root: &Path) -> Result<PmuProbe, CaptureError> {
             let mut config = 0u64;
             // Timestamps (`tsc` on PT, `timestamp` on ETM) and branch
             // tracing (`branch`, PT's default but explicit when listed).
-            for field in ["tsc", "timestamp", "branch", "ts_enable"] {
-                let path = dir.join("format").join(field);
+            for field in [TSC, TIMESTAMP, BRANCH, TS_ENABLE] {
+                let path = dir.join(FORMAT_DIR).join(field);
                 if let Some(text) = read_trim(&path) {
                     config |= parse_format(&text).ok_or_else(|| CaptureError::BadSysfs {
                         path: path.clone(),
@@ -166,6 +177,58 @@ pub fn probe(root: &Path) -> Result<PmuProbe, CaptureError> {
             });
         }
     }
+    no_pmu(root)
+}
+
+/// Opt-in sysfs discovery. The host supplies trimmed file contents and
+/// translates the selected device and errors to the existing public API.
+#[cfg(vesper_port)]
+pub fn probe_vesper(root: &Path) -> Result<PmuProbe, CaptureError> {
+    use crate::port::vesper::{
+        ProbeDevice, ProbeField, ProbeStep, chrono_probe_next, chrono_probe_start,
+    };
+    let mut state = chrono_probe_start();
+    loop {
+        let (pmu, name) = match state.device {
+            ProbeDevice::IntelPt => (TracePmu::IntelPt, INTEL_PT),
+            ProbeDevice::CoreSight => (TracePmu::CoreSight, CORESIGHT),
+            ProbeDevice::ArmSpeZero => (TracePmu::ArmSpe, ARM_SPE_ZERO),
+            ProbeDevice::ArmSpe => (TracePmu::ArmSpe, ARM_SPE),
+        };
+        let dir = root.join(name);
+        let path = match state.field {
+            ProbeField::EventType => dir.join(TYPE_FILE),
+            ProbeField::TscFormat => dir.join(FORMAT_DIR).join(TSC),
+            ProbeField::TimestampFormat => dir.join(FORMAT_DIR).join(TIMESTAMP),
+            ProbeField::Branch => dir.join(FORMAT_DIR).join(BRANCH),
+            ProbeField::TsEnable => dir.join(FORMAT_DIR).join(TS_ENABLE),
+        };
+        let input = read_trim(&path);
+        let text = input.as_deref().unwrap_or_default();
+        let detail = match chrono_probe_next(state, input.is_some(), text.as_bytes()) {
+            ProbeStep::Read(next) => {
+                state = next;
+                continue;
+            }
+            ProbeStep::Absent => return no_pmu(root),
+            ProbeStep::Found(found) => {
+                return Ok(PmuProbe {
+                    pmu,
+                    dir,
+                    event_type: found.event_type,
+                    config: found.config,
+                });
+            }
+            ProbeStep::EmptyType => "cannot parse integer from empty string".into(),
+            ProbeStep::InvalidType => "invalid digit found in string".into(),
+            ProbeStep::OverflowType => "number too large to fit in target type".into(),
+            ProbeStep::InvalidFormat => format!("unsupported format {text:?}"),
+        };
+        return Err(CaptureError::BadSysfs { path, detail });
+    }
+}
+
+fn no_pmu(root: &Path) -> Result<PmuProbe, CaptureError> {
     let paranoid = read_trim(Path::new("/proc/sys/kernel/perf_event_paranoid"))
         .map(|p| format!(", perf_event_paranoid = {p}"))
         .unwrap_or_default();
@@ -209,6 +272,25 @@ pub struct CapturedTrace {
     pub exit_code: Option<i32>,
 }
 
+const BAD_RING_SIZE: CaptureError = CaptureError::InvalidConfig("ring sizes must be powers of two");
+
+/// Trace a child using Vesper for device selection, ring validation and
+/// perf capture. Discovery errors take precedence over invalid page counts.
+#[cfg(vesper_perf)]
+pub fn capture_command_vesper(
+    root: &Path,
+    program: &str,
+    args: &[&str],
+    config: CaptureConfig,
+) -> Result<CapturedTrace, CaptureError> {
+    let probe = probe_vesper(root)?;
+    if !crate::port::vesper::chrono_capture_pages(config.data_pages as u64, config.aux_pages as u64)
+    {
+        return Err(BAD_RING_SIZE);
+    }
+    linux_vesper::capture(&probe, program, args, config)
+}
+
 /// Trace `program args...` from its `exec` to its exit.
 pub fn capture_command(
     root: &Path,
@@ -218,9 +300,7 @@ pub fn capture_command(
 ) -> Result<CapturedTrace, CaptureError> {
     let probe = probe(root)?;
     if !config.data_pages.is_power_of_two() || !config.aux_pages.is_power_of_two() {
-        return Err(CaptureError::InvalidConfig(
-            "ring sizes must be powers of two",
-        ));
+        return Err(BAD_RING_SIZE);
     }
     #[cfg(vesper_perf)]
     {
@@ -610,18 +690,11 @@ pub(crate) mod linux_vesper {
     use super::{CaptureConfig, CaptureError, CapturedTrace, PmuProbe};
     use crate::port::perf;
 
-    struct Fd(u64);
-    impl Drop for Fd {
-        fn drop(&mut self) {
-            perf::perf_close(self.0);
-        }
-    }
+    struct Capture(perf::repr::Capture);
 
-    struct Mapping(perf::repr::RingMap);
-
-    impl Drop for Mapping {
+    impl Drop for Capture {
         fn drop(&mut self) {
-            perf::perf_release(&self.0);
+            perf::perf_end(&self.0);
         }
     }
 
@@ -663,28 +736,28 @@ pub(crate) mod linux_vesper {
         child: &mut std::process::Child,
         config: CaptureConfig,
     ) -> Result<CapturedTrace, CaptureError> {
-        let opened = perf::perf_open(
+        let capture = match perf::perf_start(
             u64::from(probe.event_type),
             probe.config,
             u64::from(config.user_only),
             u64::from(child.id()),
-        );
-        if opened < 0 {
-            return Err(open_error((-opened) as i32));
-        }
-        let fd = Fd(opened as u64);
-        let map = match perf::perf_setup(fd.0, config.data_pages as u64, config.aux_pages as u64) {
-            perf::PerfSetup::Ready(rings) => Mapping(perf::repr::RingMap::from_value(&rings)),
-            perf::PerfSetup::BadGeometry => {
+            config.data_pages as u64,
+            config.aux_pages as u64,
+        ) {
+            perf::CaptureStart::Ready(session) => {
+                Capture(perf::repr::Capture::from_value(&session))
+            }
+            perf::CaptureStart::OpenFailed(error) => return Err(open_error((-error) as i32)),
+            perf::CaptureStart::BadGeometry => {
                 return Err(CaptureError::InvalidConfig("invalid perf ring layout"));
             }
-            perf::PerfSetup::DataFailed(error) => {
+            perf::CaptureStart::DataFailed(error) => {
                 return Err(CaptureError::Os {
                     call: "mmap(perf data)",
                     errno: (-error) as i32,
                 });
             }
-            perf::PerfSetup::AuxFailed(error) => {
+            perf::CaptureStart::AuxFailed(error) => {
                 return Err(CaptureError::Os {
                     call: "mmap(perf aux)",
                     errno: (-error) as i32,
@@ -694,7 +767,7 @@ pub(crate) mod linux_vesper {
         release_child(child)?;
         let mut ring = Rings::default();
         let status = loop {
-            ring.drain(&map.0);
+            ring.drain(&capture.0.rings);
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => std::thread::sleep(DRAIN_PAUSE),
@@ -705,8 +778,8 @@ pub(crate) mod linux_vesper {
                 }
             }
         };
-        perf::perf_disable(fd.0);
-        ring.drain(&map.0);
+        perf::perf_disable(capture.0.fd);
+        ring.drain(&capture.0.rings);
         Ok(CapturedTrace {
             pmu: probe.pmu,
             aux: ring.bytes,

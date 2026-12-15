@@ -435,6 +435,63 @@ fn abba_ete_flow() {
     );
 }
 
+#[test]
+#[ignore = "release ABBA timing"]
+fn abba_reverse_watch() {
+    use crate::timeline::{ChronoTimelineIndex, InOutWriteEvent, vesper};
+    const WRITES: u32 = 50_000;
+    const PLACES: u64 = 256;
+    const QUERIES: usize = 1_024;
+    let mut rust = ChronoTimelineIndex::new();
+    let mut port = vesper::new_index();
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for span_id in 1..=WRITES {
+        let lamport_seq = u64::from(span_id);
+        let place_hash = rng.below(PLACES);
+        rust.record_inout_write(InOutWriteEvent {
+            lamport_seq,
+            place_hash,
+            fiber_id: 1,
+            span_id,
+        })
+        .unwrap();
+        let event = vesper::InOutWriteEvent {
+            lamport_seq,
+            place_hash,
+            fiber_id: 1,
+            span_id,
+        };
+        assert_eq!(vesper::record_inout_write(&mut port, event), 0);
+    }
+    let queries: Vec<_> = (0..QUERIES)
+        .map(|_| (rng.below(PLACES), rng.below(u64::from(WRITES)) + 1))
+        .collect();
+    let baseline = || {
+        black_box(&queries)
+            .iter()
+            .map(|&(place, before)| {
+                rust.find_last_writer_before(place, before)
+                    .map_or(0, |(_, write)| write.lamport_seq)
+            })
+            .sum::<u64>()
+    };
+    let candidate = || {
+        black_box(&queries)
+            .iter()
+            .map(|&(place, before)| {
+                let result = vesper::find_last_writer_before_probed(&port, place, before);
+                if result.found {
+                    result.write.lamport_seq
+                } else {
+                    0
+                }
+            })
+            .sum::<u64>()
+    };
+    assert_eq!(baseline(), candidate());
+    report("reverse_watch", batch_benchmark(), baseline, candidate);
+}
+
 fn batch_benchmark() -> RunConfig {
     RunConfig {
         epochs: 30,
@@ -655,6 +712,321 @@ fn activation(rng: &mut Rng) -> checkpoint::ActivationCheckpoint {
     }
 }
 
+fn native_recorder(
+    config: crate::RecorderConfig,
+) -> crate::port::vesper::vesper__chrono_2bundle__ring__FlightRecorder {
+    use crate::port::vesper as v;
+    v::chrono_recorder(v::vesper__chrono_2bundle__ring__RecorderConfig {
+        ring_bytes: config.ring_bytes as u64,
+        max_records: config.max_records as u64,
+        max_payload: config.max_payload as u64,
+        snapshot_slots: config.snapshot_slots as u64,
+        snapshot_image_bytes: config.snapshot_image_bytes as u64,
+    })
+    .unwrap()
+}
+
+#[test]
+fn recorder_preserves_parented_mints_and_redacted_images() {
+    use crate::port::vesper as v;
+    use crate::redact::{FieldRule, ImageRegion};
+    use crate::{Bundle, BundleKey, FlightRecorder, HopKind, RecorderConfig, RedactionPolicy};
+    const KEY: [u8; 32] = [8; 32];
+    const MARKER: &[u8] = b"private-value";
+    const PAYLOAD: &[u8] = b"abcdef private-value";
+    let config = RecorderConfig::small();
+    let mut reference = FlightRecorder::new(config).unwrap();
+    let mut native = native_recorder(config);
+    for parent in [None, Some(1)] {
+        assert_eq!(
+            v::chrono_mint(&mut native, 1, 1, 0, parent).unwrap(),
+            reference.mint_obligation(1, 1, 0, parent).unwrap()
+        );
+    }
+    assert_eq!(
+        v::chrono_export_recording(&native, &v::chrono_policy(), &[], &KEY).unwrap(),
+        Bundle::export(
+            &reference,
+            &RedactionPolicy::new(),
+            &[],
+            &BundleKey::new(KEY)
+        )
+        .unwrap()
+    );
+    for kind in [
+        HopKind::SinkMove,
+        HopKind::ChannelHandoff { to_fiber: 5 },
+        HopKind::Projection { place_hash: 77 },
+        HopKind::UnpackDischarge,
+        HopKind::Leak,
+    ] {
+        let record = kind.to_record(2, 8);
+        let hop = v::vesper__chrono__lineage__HopKind {
+            tag: record.hop_kind_tag,
+            aux: record.aux,
+        };
+        assert_eq!(
+            v::chrono_record_hop(&mut native, 1, 2, 2, hop, 8).unwrap(),
+            reference.record_obligation_hop(1, 2, 2, kind, 8).unwrap()
+        );
+    }
+    assert_eq!(
+        v::chrono_record_write(&mut native, 3, 3, 5, 4).unwrap(),
+        reference.record_inout_write(3, 3, 5, 4).unwrap()
+    );
+    assert_eq!(
+        v::chrono_record_digest(&mut native, 1, 3, 2, 3, PAYLOAD).unwrap(),
+        reference.record_effect_digest(1, 3, 2, 3, PAYLOAD).unwrap()
+    );
+    reference.capture_snapshot(4, PAYLOAD).unwrap();
+    v::chrono_record_snapshot(&mut native, 4, PAYLOAD).unwrap();
+    reference.record_effect(1, 5, 2, 3, PAYLOAD).unwrap();
+    v::chrono_record_effect(&mut native, 1, 5, 2, 3, PAYLOAD).unwrap();
+    let mut policy = RedactionPolicy::new();
+    let mut rules = v::chrono_policy();
+    policy
+        .pii_field(FieldRule {
+            effect_id: 2,
+            op_tag: 3,
+            offset: 1,
+            len: 3,
+        })
+        .unwrap();
+    policy
+        .secret_region(ImageRegion { offset: 2, len: 2 })
+        .unwrap();
+    policy.secret_value(MARKER).unwrap();
+    assert_eq!(
+        v::chrono_redact_field(
+            &mut rules,
+            v::vesper__chrono_2bundle__redact__FieldRule {
+                effect_id: 2,
+                op_tag: 3,
+                offset: 1,
+                len: 3
+            }
+        ),
+        0
+    );
+    assert_eq!(
+        v::chrono_redact_region(
+            &mut rules,
+            v::vesper__chrono_2bundle__redact__ImageRegion { offset: 2, len: 2 }
+        ),
+        0
+    );
+    assert_eq!(v::chrono_redact_value(&mut rules, MARKER), 0);
+    let expected = Bundle::export(&reference, &policy, PAYLOAD, &BundleKey::new(KEY)).unwrap();
+    let bytes = v::chrono_export_recording(&native, &rules, PAYLOAD, &KEY).unwrap();
+    assert_eq!(bytes, expected);
+}
+
+#[test]
+fn recorder_preserves_epoch_positions_and_sealed_bytes() {
+    use crate::port::vesper as v;
+    use crate::wire::{OP_TAG_DIGEST, RESERVED_EFFECT_BASE};
+    use crate::{Bundle, BundleKey, FlightRecorder, RecordError, RecorderConfig, RedactionPolicy};
+    const PAYLOAD_LIMIT: u32 = 2;
+    const RESERVED: u32 = 3;
+    const BAD_TAG: u32 = 4;
+    const CLOCK: u32 = 5;
+    const IMAGE_LIMIT: u32 = 9;
+    const KEY: [u8; 32] = [5; 32];
+    const METADATA: &[u8] = b"chrono recorder";
+    const STEPS: u64 = 128;
+    const CLOCK_REGRESSION_PERIOD: u64 = 13;
+    const SNAPSHOT_PERIOD: u64 = 4;
+    const OVERSIZE_PERIOD: u64 = 20;
+    const RESERVED_PERIOD: u64 = 11;
+    const INVALID_TAG_PERIOD: u64 = 7;
+    const PAYLOAD_RANGE: u64 = 80;
+    let mut rng = Rng(0xced0_55ed);
+    let key = BundleKey::new(KEY);
+    let policy = RedactionPolicy::new();
+    for (ring_bytes, max_records, slots) in [(96, 1, 0), (177, 4, 1), (512, 3, 4), (251, 32, 2)] {
+        let config = RecorderConfig {
+            ring_bytes,
+            max_records,
+            max_payload: 64,
+            snapshot_slots: slots,
+            snapshot_image_bytes: 4096,
+        };
+        let mut reference = FlightRecorder::new(config).unwrap();
+        let mut native = native_recorder(config);
+        let check_status = |reference: &FlightRecorder, native: &_| {
+            let status = v::chrono_recorder_status(native);
+            assert_eq!(status.next_seq, reference.next_seq());
+            assert_eq!(status.retained, reference.len() as u64);
+            assert_eq!(status.first_retained, reference.first_retained_seq());
+            assert_eq!(status.evicted, reference.evicted_records());
+            assert_eq!(status.bytes_used, reference.bytes_used());
+        };
+        check_status(&reference, &native);
+        for step in 0..STEPS {
+            let time = if step.is_multiple_of(CLOCK_REGRESSION_PERIOD) {
+                0
+            } else {
+                step
+            };
+            let code = |err| match err {
+                RecordError::PayloadTooLarge { .. } => PAYLOAD_LIMIT,
+                RecordError::ReservedEffectId(_) => RESERVED,
+                RecordError::OpTagOutOfRange(_) => BAD_TAG,
+                RecordError::TimeWentBackwards { .. } => CLOCK,
+                RecordError::ImageTooLarge { .. } => IMAGE_LIMIT,
+                other => panic!("unexpected recording error {other:?}"),
+            };
+            if step.is_multiple_of(SNAPSHOT_PERIOD) {
+                let cp = activation(&mut rng);
+                let mut image = checkpoint::vesper::encode(&cp).unwrap();
+                if step.is_multiple_of(OVERSIZE_PERIOD) {
+                    image.resize(config.snapshot_image_bytes + 1, 0);
+                }
+                assert_eq!(
+                    v::chrono_record_snapshot(&mut native, time, &image),
+                    reference.capture_snapshot(time, &image).map_err(code)
+                );
+            } else {
+                let effect = if step.is_multiple_of(RESERVED_PERIOD) {
+                    RESERVED_EFFECT_BASE
+                } else {
+                    1
+                };
+                let tag = if step.is_multiple_of(INVALID_TAG_PERIOD) {
+                    OP_TAG_DIGEST
+                } else {
+                    0
+                };
+                let payload = vec![step as u8; rng.below(PAYLOAD_RANGE) as usize];
+                assert_eq!(
+                    v::chrono_record_effect(&mut native, step, time, effect, tag, &payload),
+                    reference
+                        .record_effect(step, time, effect, tag, &payload)
+                        .map_err(code)
+                );
+            }
+            check_status(&reference, &native);
+            let expected = Bundle::export(&reference, &policy, METADATA, &key).unwrap();
+            let bytes =
+                v::chrono_export_recording(&native, &v::chrono_policy(), METADATA, &KEY).unwrap();
+            assert_eq!(bytes, expected, "ring {ring_bytes}, step {step}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "release ABBA timing"]
+fn abba_record_effect() {
+    use crate::port::vesper as v;
+    use crate::{FlightRecorder, RecorderConfig};
+    const PAYLOAD: [u8; 64] = [7; 64];
+    const EVENTS: u64 = 256;
+    const FIBER: u64 = 1;
+    const EFFECT: u16 = 1;
+    const OP: u16 = 0;
+    let config = RecorderConfig {
+        ring_bytes: 4096,
+        max_records: 32,
+        max_payload: PAYLOAD.len(),
+        snapshot_slots: 0,
+        snapshot_image_bytes: 0,
+    };
+    let mut reference = FlightRecorder::new(config).unwrap();
+    let mut native = native_recorder(config);
+    let mut baseline_time = 0;
+    let mut candidate_time = 0;
+    let mut baseline = || {
+        let mut position = 0;
+        for _ in 0..EVENTS {
+            baseline_time += 1;
+            position = reference
+                .record_effect(FIBER, baseline_time, EFFECT, OP, black_box(&PAYLOAD))
+                .unwrap();
+        }
+        position
+    };
+    let mut candidate = || {
+        let mut position = 0;
+        for _ in 0..EVENTS {
+            candidate_time += 1;
+            position = v::chrono_record_effect(
+                &mut native,
+                FIBER,
+                candidate_time,
+                EFFECT,
+                OP,
+                black_box(&PAYLOAD),
+            )
+            .unwrap();
+        }
+        position
+    };
+    assert_eq!(baseline(), candidate());
+    report(
+        "record_effect",
+        RunConfig {
+            epochs: 30,
+            warmup_epochs: 2,
+            operations_per_window: 8,
+            max_total_calls: 100_000,
+            max_elapsed_nanos: 600_000_000_000,
+            layout_seed: 1,
+        },
+        baseline,
+        candidate,
+    );
+}
+
+#[test]
+fn authenticated_epochs_match_retention_and_limits() {
+    use crate::port::vesper as v;
+    use crate::{Bundle, BundleKey, BundleLimits, FlightRecorder, RecorderConfig};
+    use checkpoint::{CheckpointError, CheckpointLimits, vesper};
+    const KEY: [u8; 32] = [7; 32];
+    let config = RecorderConfig {
+        snapshot_slots: 2,
+        ..RecorderConfig::small()
+    };
+    let mut reference = FlightRecorder::new(config).unwrap();
+    let mut native = native_recorder(config);
+    let mut rng = Rng(0xceed);
+    let limits = CheckpointLimits::default();
+    let key = BundleKey::new(KEY);
+    let mut epochs = Vec::new();
+    for time in 1..=16 {
+        let cp = activation(&mut rng);
+        let id = checkpoint::capture_epoch(&mut reference, time, &cp).unwrap();
+        assert_eq!(vesper::capture_epoch(&mut native, time, &cp).unwrap(), id);
+        epochs.push(id);
+        let mut bytes =
+            v::chrono_export_recording(&native, &v::chrono_policy(), &[], &KEY).unwrap();
+        let opened = Bundle::open(&bytes, &key, &BundleLimits::default()).unwrap();
+        for &epoch in &epochs {
+            let actual = vesper::open_epoch(&bytes, &KEY, vesper::bundle_limits(), epoch, &limits);
+            let expected = checkpoint::checkpoint_from_bundle(&opened, epoch, &limits);
+            match actual {
+                Ok(value) => assert_eq!(expected.unwrap(), value),
+                Err(vesper::EpochError::Checkpoint(error @ CheckpointError::NoSuchEpoch(_))) => {
+                    assert_eq!(expected.unwrap_err(), error)
+                }
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+        let mut tight = vesper::bundle_limits();
+        tight.max_bytes = bytes.len() as u64 - 1;
+        assert!(matches!(
+            vesper::open_epoch(&bytes, &KEY, tight, id, &limits),
+            Err(vesper::EpochError::Bundle { .. })
+        ));
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(Bundle::open(&bytes, &key, &BundleLimits::default()).is_err());
+        assert!(matches!(
+            vesper::open_epoch(&bytes, &KEY, vesper::bundle_limits(), epochs[0], &limits),
+            Err(vesper::EpochError::Bundle { .. })
+        ));
+    }
+}
+
 #[test]
 fn checkpoint_codec_matches_layout_and_exact_failures() {
     use checkpoint::{ActivationCheckpoint, CheckpointLimits, vesper};
@@ -821,6 +1193,31 @@ fn abba_restore_validation() {
         || run(false),
         || run(true),
     );
+}
+
+#[test]
+fn borrowed_checkpoint_body_stops_before_digest_at_chunk_boundaries() {
+    use checkpoint::{ActivationCheckpoint, CheckpointLimits, vesper};
+    let limits = CheckpointLimits::default();
+    let mut cp = activation(&mut Rng(0xfeed));
+    cp.image = Some(Vec::new());
+    let overhead = cp.encode().len() - blake3::OUT_LEN;
+    for chunks in [1, 2, 3, 16] {
+        let boundary = chunks * blake3::CHUNK_LEN;
+        for len in [boundary - 1, boundary, boundary + 1] {
+            cp.image = Some(vec![0xa5; len - overhead]);
+            let mut bytes = cp.encode();
+            assert_eq!(bytes.len(), len + blake3::OUT_LEN);
+            assert_eq!(vesper::decode(&bytes, &limits).unwrap(), cp);
+            for at in [len - 1, len, bytes.len() - 1] {
+                bytes[at] ^= 1;
+                let expected = ActivationCheckpoint::decode(&bytes, &limits);
+                assert!(expected.is_err());
+                assert_eq!(vesper::decode(&bytes, &limits), expected);
+                bytes[at] ^= 1;
+            }
+        }
+    }
 }
 
 #[test]

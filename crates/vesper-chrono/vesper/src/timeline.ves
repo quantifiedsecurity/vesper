@@ -20,7 +20,83 @@ pub copy struct TimelineQuery {
     pub probes: u32,
 }
 
+// AVL links are one-based indices into the append-only write log. Zero
+// denotes an absent child. Sequence order breaks ties between equal places.
+copy struct Link {
+    left: u64,
+    right: u64,
+    height: u64
+}
+
+fn link(in nodes: ChunkSeq[Link], id: u64) -> Link {
+    nodes.try_get(id -% 1).unwrap_or(Link { left: 0, right: 0, height: 0 })
+}
+
+fn replace_link(inout nodes: ChunkSeq[Link], id: u64, left: u64, right: u64) {
+    let a = link(in nodes, left).height;
+    let b = link(in nodes, right).height;
+    let height = if a > b { a +% 1 } else { b +% 1 };
+    nodes.try_set(id -% 1, Link { left, right, height });
+}
+
+fn rotate_right(inout nodes: ChunkSeq[Link], id: u64) -> u64 {
+    let root = link(in nodes, id);
+    let pivot = link(in nodes, root.left);
+    replace_link(inout nodes, id, pivot.right, root.right);
+    replace_link(inout nodes, root.left, pivot.left, id);
+    root.left
+}
+
+fn rotate_left(inout nodes: ChunkSeq[Link], id: u64) -> u64 {
+    let root = link(in nodes, id);
+    let pivot = link(in nodes, root.right);
+    replace_link(inout nodes, id, root.left, pivot.left);
+    replace_link(inout nodes, root.right, id, pivot.right);
+    root.right
+}
+
+fn insert_link(
+    inout nodes: ChunkSeq[Link],
+    in writes: Slice[InOutWriteEvent],
+    root: u64,
+    place: u64
+) -> u64 {
+    if root == 0 {
+        nodes.push(Link { left: 0, right: 0, height: 1 });
+        return nodes.len();
+    }
+    let node = link(in nodes, root);
+    let mut left = node.left;
+    let mut right = node.right;
+    // New writes have a greater sequence than every existing write.
+    if place < write_at(in writes, root -% 1).place_hash {
+        left = insert_link(inout nodes, in writes, left, place);
+    } else {
+        right = insert_link(inout nodes, in writes, right, place);
+    }
+    let a = link(in nodes, left);
+    let b = link(in nodes, right);
+    if a.height > b.height +% 1 {
+        if link(in nodes, a.right).height > link(in nodes, a.left).height {
+            left = rotate_left(inout nodes, left);
+        }
+        replace_link(inout nodes, root, left, right);
+        return rotate_right(inout nodes, root);
+    }
+    if b.height > a.height +% 1 {
+        if link(in nodes, b.left).height > link(in nodes, b.right).height {
+            right = rotate_right(inout nodes, right);
+        }
+        replace_link(inout nodes, root, left, right);
+        return rotate_left(inout nodes, root);
+    }
+    replace_link(inout nodes, root, left, right);
+    root
+}
+
 pub struct ChronoTimelineIndex {
+    nodes: ChunkSeq[Link],
+    root: u64,
     pub snapshots: ChunkSeq[SnapshotEpoch],
     writes: ChunkSeq[InOutWriteEvent],
     pub has_last_write: bool,
@@ -47,6 +123,8 @@ pub fn empty_write() -> InOutWriteEvent {
 
 pub fn new_index() -> ChronoTimelineIndex {
     ChronoTimelineIndex {
+        nodes: ChunkSeq::new[Link](),
+        root: 0,
         snapshots: ChunkSeq::new(),
         writes: ChunkSeq::new(),
         has_last_write: false,
@@ -80,9 +158,10 @@ pub fn record_inout_write(inout idx: ChronoTimelineIndex, ev: InOutWriteEvent) -
         }
     }
     idx.writes.push(ev);
+    idx.root = insert_link(inout idx.nodes, in idx.writes.as_slice(), idx.root, ev.place_hash);
     idx.has_last_write = true;
     idx.last_write_seq = ev.lamport_seq;
-    idx.write_count = wrapping_add(idx.write_count, 1);
+    idx.write_count = idx.write_count +% 1;
     0
 }
 
@@ -90,7 +169,7 @@ pub fn record_inout_write(inout idx: ChronoTimelineIndex, ev: InOutWriteEvent) -
 pub fn record_snapshot(inout idx: ChronoTimelineIndex, epoch: SnapshotEpoch) -> u32 {
     let n = idx.snapshots.len();
     if n > 0 {
-        let prev = snap_at(in idx.snapshots.as_slice(), wrapping_sub(n, 1));
+        let prev = snap_at(in idx.snapshots.as_slice(), n -% 1);
         if epoch.epoch_id <= prev.epoch_id || epoch.start_lamport_seq <= prev.start_lamport_seq {
             return 3;
         }
@@ -107,12 +186,10 @@ fn nearest_snapshot_probed(in snaps: Slice[SnapshotEpoch], seq: u64) -> (bool, S
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_shr_u64(wrapping_sub(hi, lo), 1));
-        probes = wrapping_add(probes, 1);
-        let probes_next = probes;
-        let _ = probes_next;
+        let mid = lo +% wrapping_shr_u64(hi -% lo, 1);
+        probes = probes +% 1;
         if snap_at(in snaps, mid).start_lamport_seq <= seq {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -120,7 +197,7 @@ fn nearest_snapshot_probed(in snaps: Slice[SnapshotEpoch], seq: u64) -> (bool, S
     if lo == 0 {
         (false, empty_snapshot(), probes)
     } else {
-        (true, snap_at(in snaps, wrapping_sub(lo, 1)), probes)
+        (true, snap_at(in snaps, lo -% 1), probes)
     }
 }
 
@@ -138,10 +215,42 @@ pub fn find_last_writer_before_probed(
     place_hash: u64,
     before_seq: u64,
 ) -> TimelineQuery {
-    let mut places = ChunkSeq::new[u64]();
-    places.push(place_hash);
-    let selected = watched_writes(in idx, in places.as_slice());
-    last_watched_before(in idx, in selected.as_slice(), before_seq)
+    let all = idx.writes.as_slice();
+    let mut node = idx.root;
+    let mut best: u64 = 0;
+    let mut probes: u32 = 0;
+    while node != 0 {
+        let write = write_at(in all, node -% 1);
+        let children = link(in idx.nodes, node);
+        if write.place_hash < place_hash {
+            node = children.right;
+        } else if write.place_hash > place_hash {
+            node = children.left;
+        } else {
+            probes = probes +% 1;
+            if write.lamport_seq < before_seq {
+                best = node;
+                node = children.right;
+            } else {
+                node = children.left;
+            }
+        }
+    }
+    if best == 0 {
+        return TimelineQuery {
+            found: false,
+            has_snapshot: false,
+            snapshot: empty_snapshot(),
+            write: empty_write(),
+            probes
+        };
+    }
+    let write = write_at(in all, best -% 1);
+    let (has_snapshot, snapshot, count) = nearest_snapshot_probed(
+        in idx.snapshots.as_slice(),
+        write.lamport_seq
+    );
+    TimelineQuery { found: true, has_snapshot, snapshot, write, probes: probes +% count }
 }
 
 // Keep a replay client's selected writes in sequence order. Build this
@@ -152,13 +261,14 @@ pub fn watched_writes(
     in places: Slice[u64]
 ) -> ChunkSeq[InOutWriteEvent] {
     let mut selected = ChunkSeq::new[InOutWriteEvent]();
-    if places.len() == 0 {
+    let place_count = places.len();
+    if place_count == 0 {
         return selected;
     }
     let all = idx.writes.as_slice();
     for i in 0..all.len() {
         let w = write_at(in all, i);
-        for j in 0..places.len() {
+        for j in 0..place_count {
             if places.try_get(j) == Option::Some(w.place_hash) {
                 selected.push(w);
                 break;
@@ -173,15 +283,6 @@ pub fn last_watched_before(
     in writes: Slice[InOutWriteEvent],
     before_seq: u64
 ) -> TimelineQuery {
-    if writes.len() == 0 {
-        return TimelineQuery {
-            found: false,
-            has_snapshot: false,
-            snapshot: empty_snapshot(),
-            write: empty_write(),
-            probes: 0,
-        };
-    }
     let mut lo: u64 = 0;
     let mut hi: u64 = writes.len();
     let mut probes: u32 = 0;
@@ -189,10 +290,10 @@ pub fn last_watched_before(
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_shr_u64(wrapping_sub(hi, lo), 1));
-        probes = wrapping_u32(wrapping_add(widen_u64(probes), 1));
+        let mid = lo +% wrapping_shr_u64(hi -% lo, 1);
+        probes = probes +% 1;
         if write_at(in writes, mid).lamport_seq < before_seq {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -206,7 +307,7 @@ pub fn last_watched_before(
             probes: probes,
         }
     } else {
-        let target = write_at(in writes, wrapping_sub(lo, 1));
+        let target = write_at(in writes, lo -% 1);
         let (has_snap, snap, snap_probes) = nearest_snapshot_probed(
             in idx.snapshots.as_slice(),
             target.lamport_seq
@@ -216,8 +317,18 @@ pub fn last_watched_before(
             has_snapshot: has_snap,
             snapshot: snap,
             write: target,
-            probes: wrapping_u32(wrapping_add(widen_u64(probes), widen_u64(snap_probes))),
+            probes: probes +% snap_probes,
         }
+    }
+}
+
+test {
+    fn test_empty_watch_returns_no_write_or_snapshot() -> bool {
+        let index = new_index();
+        let places = ChunkSeq::new[u64]();
+        let writes = watched_writes(in index, in places.as_slice());
+        let query = last_watched_before(in index, in writes.as_slice(), 1);
+        !query.found && !query.has_snapshot && query.probes == 0
     }
 }
 
@@ -231,7 +342,7 @@ pub fn sort_writes_stable(inout writes: ChunkSeq[InOutWriteEvent]) -> u64 {
             break;
         }
         orig_seqs.push(write_at(in writes.as_slice(), k).lamport_seq);
-        k = wrapping_add(k, 1);
+        k = k +% 1;
     }
     let mut i: u64 = 1;
     loop {
@@ -244,15 +355,15 @@ pub fn sort_writes_stable(inout writes: ChunkSeq[InOutWriteEvent]) -> u64 {
             if j == 0 {
                 break;
             }
-            let prev = write_at(in writes.as_slice(), wrapping_sub(j, 1));
+            let prev = write_at(in writes.as_slice(), j -% 1);
             if prev.lamport_seq <= key.lamport_seq {
                 break;
             }
             let _ = writes.try_set(j, prev);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         let _ = writes.try_set(j, key);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     let mut moved: u64 = 0;
     let mut m: u64 = 0;
@@ -265,9 +376,9 @@ pub fn sort_writes_stable(inout writes: ChunkSeq[InOutWriteEvent]) -> u64 {
             Option::None => 0,
         };
         if orig != write_at(in writes.as_slice(), m).lamport_seq {
-            moved = wrapping_add(moved, 1);
+            moved = moved +% 1;
         }
-        m = wrapping_add(m, 1);
+        m = m +% 1;
     }
     moved
 }

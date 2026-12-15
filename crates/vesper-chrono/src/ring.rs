@@ -10,6 +10,27 @@
 use std::collections::VecDeque;
 use std::fmt;
 
+/// Opt-in native recorder. The Vesper package owns the bounded storage and
+/// implements recording, redaction and export. Errors use its numeric ABI.
+#[cfg(vesper_port)]
+pub mod vesper {
+    pub use crate::port::vesper::{
+        RecorderStatus, chrono_export_recording as export_recording,
+        chrono_mint as mint_obligation, chrono_policy as new_policy,
+        chrono_record_digest as record_effect_digest, chrono_record_effect as record_effect,
+        chrono_record_hop as record_obligation_hop, chrono_record_snapshot as capture_snapshot,
+        chrono_record_write as record_inout_write, chrono_recorder as new_recorder,
+        chrono_recorder_status as status, chrono_redact_field as redact_field,
+        chrono_redact_region as redact_region, chrono_redact_value as redact_value,
+        vesper__chrono__lineage__HopKind as HopKind,
+        vesper__chrono_2bundle__redact__FieldRule as FieldRule,
+        vesper__chrono_2bundle__redact__ImageRegion as ImageRegion,
+        vesper__chrono_2bundle__redact__RedactionPolicy as RedactionPolicy,
+        vesper__chrono_2bundle__ring__FlightRecorder as FlightRecorder,
+        vesper__chrono_2bundle__ring__RecorderConfig as RecorderConfig,
+    };
+}
+
 use crate::lineage::{HopKind, ObligationId};
 use crate::wire::{
     ChronoLayouts, DIGEST_BYTES, EFFECT_INOUT_WRITE, EFFECT_OBLIGATION, EFFECT_SNAPSHOT,

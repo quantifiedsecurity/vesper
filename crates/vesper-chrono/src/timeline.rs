@@ -7,6 +7,21 @@
 use std::collections::HashMap;
 use std::fmt;
 
+/// Opt-in native index. The Vesper handle owns both the append log and
+/// its search tree. Query probes count sequence comparisons only.
+#[cfg(vesper_port)]
+pub mod vesper {
+    pub use crate::port::vesper::{
+        chrono_index_snapshot as record_snapshot, chrono_index_write as record_inout_write,
+        chrono_last_writer as find_last_writer_before_probed,
+        chrono_nearest_snapshot as nearest_snapshot, chrono_timeline as new_index,
+        vesper__chrono__timeline__ChronoTimelineIndex as ChronoTimelineIndex,
+        vesper__chrono__timeline__InOutWriteEvent as InOutWriteEvent,
+        vesper__chrono__timeline__SnapshotEpoch as SnapshotEpoch,
+        vesper__chrono__timeline__TimelineQuery as TimelineQuery,
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotEpoch {
     pub epoch_id: u32,

@@ -1,18 +1,20 @@
 // Bounded always-on flight recorder (§31.3) with overwrite-oldest semantics.
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
 use super::wire::{
-    InoutWriteRecord,
+    inout_write_bytes,
     ObligationRecord,
     decode_event_header,
     effect_inout_write,
     effect_obligation,
     effect_snapshot,
-    encode_inout_write,
-    encode_obligation_record,
+    obligation_record_bytes,
     header_bytes,
     op_tag_digest,
     reserved_effect_base,
 };
 use self::bundle::{byte_at};
+
+const MINT_TAG: u8 = 0;
 
 pub copy struct RecorderConfig {
     pub ring_bytes: u64,
@@ -98,24 +100,12 @@ fn snap_slot_at(in s: Slice[SnapshotSlot], i: u64) -> SnapshotSlot {
     }
 }
 
-// Pure u64 remainder for positive divisors.
+// Recorder construction and snapshot admission guarantee positive capacities.
 fn rem_u64(a: u64, b: u64) -> u64 {
     if b == 0 {
         return 0;
     }
-    let mut rem: u64 = 0;
-    let mut bit: u64 = 64;
-    loop {
-        if bit == 0 {
-            break;
-        }
-        bit = wrapping_sub(bit, 1);
-        rem = wrapping_shl_u64(rem, 1) | (wrapping_shr_u64(a, wrapping_u32(bit)) & 1);
-        if rem >= b {
-            rem = wrapping_sub(rem, b);
-        }
-    }
-    rem
+    a % b
 }
 
 pub fn new_recorder(config: RecorderConfig) -> Result[FlightRecorder, u32] {
@@ -126,7 +116,7 @@ pub fn new_recorder(config: RecorderConfig) -> Result[FlightRecorder, u32] {
     if config.max_payload < min_payload || config.max_payload > 4294967295 {
         return Result::Err(1);
     }
-    let record_max = wrapping_add(header_bytes(), config.max_payload);
+    let record_max = header_bytes() +% config.max_payload;
     if config.ring_bytes < record_max {
         return Result::Err(1);
     }
@@ -137,7 +127,7 @@ pub fn new_recorder(config: RecorderConfig) -> Result[FlightRecorder, u32] {
             break;
         }
         buf.push(0);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     let mut slots: ChunkSeq[Slot] = ChunkSeq::new();
     let mut s: u64 = 0;
@@ -146,7 +136,7 @@ pub fn new_recorder(config: RecorderConfig) -> Result[FlightRecorder, u32] {
             break;
         }
         slots.push(Slot { pos: 0, len: 0 });
-        s = wrapping_add(s, 1);
+        s = s +% 1;
     }
     let mut snaps: ChunkSeq[SnapshotSlot] = ChunkSeq::new();
     let mut k: u64 = 0;
@@ -160,9 +150,9 @@ pub fn new_recorder(config: RecorderConfig) -> Result[FlightRecorder, u32] {
             time_ns: 0,
             len: 0,
         });
-        k = wrapping_add(k, 1);
+        k = k +% 1;
     }
-    let total_snap_bytes = wrapping_mul(config.snapshot_slots, config.snapshot_image_bytes);
+    let total_snap_bytes = config.snapshot_slots *% config.snapshot_image_bytes;
     let mut snap_buf: ChunkSeq[u8] = ChunkSeq::new();
     let mut b: u64 = 0;
     loop {
@@ -170,7 +160,7 @@ pub fn new_recorder(config: RecorderConfig) -> Result[FlightRecorder, u32] {
             break;
         }
         snap_buf.push(0);
-        b = wrapping_add(b, 1);
+        b = b +% 1;
     }
     Result::Ok(FlightRecorder {
         config: config,
@@ -196,11 +186,11 @@ pub fn retained_len(in r: FlightRecorder) -> u64 {
 }
 
 pub fn first_retained_seq(in r: FlightRecorder) -> u64 {
-    wrapping_sub(r.next_seq, r.slot_len)
+    r.next_seq -% r.slot_len
 }
 
 pub fn bytes_used(in r: FlightRecorder) -> u64 {
-    wrapping_sub(r.tail, r.head)
+    r.tail -% r.head
 }
 
 fn check_effect(effect_id: u16, op_tag: u16) -> u32 {
@@ -216,15 +206,15 @@ fn check_effect(effect_id: u16, op_tag: u16) -> u32 {
 fn write_u16_at(inout buf: ChunkSeq[u8], off: u64, v: u16) {
     let w = widen_u64(widen_u32(v));
     let _ = buf.try_set(off, wrapping_u8(w & 255));
-    let _ = buf.try_set(wrapping_add(off, 1), wrapping_u8(wrapping_shr_u64(w, 8) & 255));
+    let _ = buf.try_set(off +% 1, wrapping_u8(wrapping_shr_u64(w, 8) & 255));
 }
 
 fn write_u32_at(inout buf: ChunkSeq[u8], off: u64, v: u32) {
     let w = widen_u64(v);
     let _ = buf.try_set(off, wrapping_u8(w & 255));
-    let _ = buf.try_set(wrapping_add(off, 1), wrapping_u8(wrapping_shr_u64(w, 8) & 255));
-    let _ = buf.try_set(wrapping_add(off, 2), wrapping_u8(wrapping_shr_u64(w, 16) & 255));
-    let _ = buf.try_set(wrapping_add(off, 3), wrapping_u8(wrapping_shr_u64(w, 24) & 255));
+    let _ = buf.try_set(off +% 1, wrapping_u8(wrapping_shr_u64(w, 8) & 255));
+    let _ = buf.try_set(off +% 2, wrapping_u8(wrapping_shr_u64(w, 16) & 255));
+    let _ = buf.try_set(off +% 3, wrapping_u8(wrapping_shr_u64(w, 24) & 255));
 }
 
 fn write_u64_at(inout buf: ChunkSeq[u8], off: u64, v: u64) {
@@ -234,11 +224,97 @@ fn write_u64_at(inout buf: ChunkSeq[u8], off: u64, v: u64) {
             break;
         }
         let _ = buf.try_set(
-            wrapping_add(off, i),
-            wrapping_u8(wrapping_shr_u64(v, wrapping_u32(wrapping_mul(i, 8))) & 255),
+            (off +% i),
+            wrapping_u8(wrapping_shr_u64(v, wrapping_u32(i *% 8)) & 255),
         );
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
+}
+
+// Only reserve after validating the record. Writers fill the contiguous
+// payload before releasing the exclusive recorder borrow.
+copy struct Reservation {
+    seq: u64,
+    payload: u64,
+}
+
+const SPAN_AFTER_PLACE: u64 = 8;
+const WRITE_PADDING: u64 = 12;
+const OBLIGATION_AUX: u64 = 8;
+const OBLIGATION_SPAN: u64 = 16;
+const OBLIGATION_TAG: u64 = 20;
+const EPOCH_BYTES: u64 = 4;
+
+fn reserve_record(
+    inout r: FlightRecorder,
+    fiber_id: u64,
+    time_ns: u64,
+    effect_id: u16,
+    op_tag: u16,
+    payload_len: u64,
+) -> Result[Reservation, u32] {
+    if payload_len > r.config.max_payload {
+        return Result::Err(2);
+    }
+    if time_ns < r.last_time_ns {
+        return Result::Err(5);
+    }
+    let seq = r.next_seq;
+    if seq == 18446744073709551615 {
+        return Result::Err(6);
+    }
+    let next_seq = seq +% 1;
+    let len = header_bytes() +% payload_len;
+    let cap = r.config.ring_bytes;
+    let mut pos: u64 = 0;
+    loop {
+        if r.slot_len == 0 {
+            let rem = rem_u64(r.tail, cap);
+            let aligned = if rem == 0 {
+                r.tail
+            } else {
+                r.tail +% (cap -% rem)
+            };
+            r.head = aligned;
+            r.tail = aligned;
+        }
+        let phys = rem_u64(r.tail, cap);
+        let avail = cap -% phys;
+        let gap = if avail < len { avail } else { 0 };
+        let need = gap +% len;
+        if r.slot_len < r.config.max_records && (cap -% (r.tail -% r.head)) >= need {
+            pos = r.tail +% gap;
+            break;
+        }
+        r.slot_head = rem_u64(r.slot_head +% 1, r.config.max_records);
+        r.slot_len = r.slot_len -% 1;
+        r.evicted_records = r.evicted_records +% 1;
+        if r.slot_len == 0 {
+            r.head = r.tail;
+        } else {
+            r.head = slot_at(in r.slots.as_slice(), r.slot_head).pos;
+        }
+    }
+    let phys = rem_u64(pos, cap);
+    write_u64_at(inout r.buf, phys, seq);
+    write_u64_at(inout r.buf, phys +% 8, fiber_id);
+    write_u64_at(inout r.buf, phys +% 16, time_ns);
+    write_u16_at(inout r.buf, phys +% 24, effect_id);
+    write_u16_at(inout r.buf, phys +% 26, op_tag);
+    write_u32_at(inout r.buf, phys +% 28, wrapping_u32(payload_len));
+    let push_idx = rem_u64(r.slot_head +% r.slot_len, r.config.max_records);
+    let _ = r.slots.try_set(
+        push_idx,
+        Slot {
+            pos: pos,
+            len: wrapping_u32(len),
+        },
+    );
+    r.slot_len = r.slot_len +% 1;
+    r.tail = pos +% len;
+    r.next_seq = next_seq;
+    r.last_time_ns = time_ns;
+    Result::Ok(Reservation { seq: seq, payload: phys +% header_bytes() })
 }
 
 fn append_record(
@@ -249,81 +325,29 @@ fn append_record(
     op_tag: u16,
     in payload: Slice[u8],
 ) -> Result[u64, u32] {
-    if payload.len() > r.config.max_payload {
-        return Result::Err(2);
-    }
-    if time_ns < r.last_time_ns {
-        return Result::Err(5);
-    }
-    let seq = r.next_seq;
-    if seq == 18446744073709551615 {
-        return Result::Err(6);
-    }
-    let next_seq = wrapping_add(seq, 1);
-    let len = wrapping_add(header_bytes(), payload.len());
-    let cap = r.config.ring_bytes;
-    let mut pos: u64 = 0;
-    loop {
-        if r.slot_len == 0 {
-            let rem = rem_u64(r.tail, cap);
-            let aligned = if rem == 0 {
-                r.tail
-            } else {
-                wrapping_add(r.tail, wrapping_sub(cap, rem))
-            };
-            r.head = aligned;
-            r.tail = aligned;
-        }
-        let phys = rem_u64(r.tail, cap);
-        let avail = wrapping_sub(cap, phys);
-        let gap = if avail < len { avail } else { 0 };
-        let need = wrapping_add(gap, len);
-        if r.slot_len < r.config.max_records
-            && wrapping_sub(cap, wrapping_sub(r.tail, r.head)) >= need
-        {
-            pos = wrapping_add(r.tail, gap);
-            break;
-        }
-        r.slot_head = rem_u64(wrapping_add(r.slot_head, 1), r.config.max_records);
-        r.slot_len = wrapping_sub(r.slot_len, 1);
-        r.evicted_records = wrapping_add(r.evicted_records, 1);
-        if r.slot_len == 0 {
-            r.head = r.tail;
-        } else {
-            r.head = slot_at(in r.slots.as_slice(), r.slot_head).pos;
-        }
-    }
-    let phys = rem_u64(pos, cap);
-    write_u64_at(inout r.buf, phys, seq);
-    write_u64_at(inout r.buf, wrapping_add(phys, 8), fiber_id);
-    write_u64_at(inout r.buf, wrapping_add(phys, 16), time_ns);
-    write_u16_at(inout r.buf, wrapping_add(phys, 24), effect_id);
-    write_u16_at(inout r.buf, wrapping_add(phys, 26), op_tag);
-    write_u32_at(inout r.buf, wrapping_add(phys, 28), wrapping_u32(payload.len()));
+    let reservation = match reserve_record(
+        inout r,
+        fiber_id,
+        time_ns,
+        effect_id,
+        op_tag,
+        payload.len()
+    ) {
+        Result::Err(code) => return Result::Err(code),
+        Result::Ok(value) => value,
+    };
     let mut i: u64 = 0;
     loop {
         if i >= payload.len() {
             break;
         }
         let _ = r.buf.try_set(
-            wrapping_add(wrapping_add(phys, header_bytes()), i),
+            reservation.payload +% i,
             byte_at(in payload, i),
         );
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
-    let push_idx = rem_u64(wrapping_add(r.slot_head, r.slot_len), r.config.max_records);
-    let _ = r.slots.try_set(
-        push_idx,
-        Slot {
-            pos: pos,
-            len: wrapping_u32(len),
-        },
-    );
-    r.slot_len = wrapping_add(r.slot_len, 1);
-    r.tail = wrapping_add(pos, len);
-    r.next_seq = next_seq;
-    r.last_time_ns = time_ns;
-    Result::Ok(seq)
+    Result::Ok(reservation.seq)
 }
 
 pub fn record_effect(
@@ -339,6 +363,30 @@ pub fn record_effect(
         return Result::Err(err);
     }
     append_record(inout r, fiber_id, time_ns, effect_id, op_tag, in payload)
+}
+
+pub fn record_effect_digest(
+    inout r: FlightRecorder,
+    fiber_id: u64,
+    time_ns: u64,
+    effect_id: u16,
+    op_tag: u16,
+    in outcome: Slice[u8]
+) -> Result[u64, u32] {
+    let err = check_effect(effect_id, op_tag);
+    if err != 0 {
+        return Result::Err(err);
+    }
+    let mut digest = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in outcome), inout digest);
+    append_record(
+        inout r,
+        fiber_id,
+        time_ns,
+        effect_id,
+        op_tag | op_tag_digest(),
+        in digest.as_slice()
+    )
 }
 
 pub fn record_effect_internal(
@@ -358,18 +406,46 @@ pub fn record_inout_write(
     place_hash: u64,
     source_span_id: u32,
 ) -> Result[u64, u32] {
-    let payload = encode_inout_write(InoutWriteRecord {
-        place_hash: place_hash,
-        source_span_id: source_span_id,
-    });
-    append_record(
+    let slot = match reserve_record(
         inout r,
         fiber_id,
         time_ns,
         effect_inout_write(),
         0,
-        in payload.as_slice(),
-    )
+        inout_write_bytes()
+    ) {
+        Result::Err(code) => return Result::Err(code),
+        Result::Ok(value) => value,
+    };
+    write_u64_at(inout r.buf, slot.payload, place_hash);
+    write_u32_at(inout r.buf, slot.payload +% SPAN_AFTER_PLACE, source_span_id);
+    write_u32_at(inout r.buf, slot.payload +% WRITE_PADDING, 0);
+    Result::Ok(slot.seq)
+}
+
+pub fn record_obligation_internal(
+    inout r: FlightRecorder,
+    fiber_id: u64,
+    time_ns: u64,
+    record: ObligationRecord,
+) -> Result[u64, u32] {
+    let slot = match reserve_record(
+        inout r,
+        fiber_id,
+        time_ns,
+        effect_obligation(),
+        0,
+        obligation_record_bytes()
+    ) {
+        Result::Err(code) => return Result::Err(code),
+        Result::Ok(value) => value,
+    };
+    write_u64_at(inout r.buf, slot.payload, record.obligation_id);
+    write_u64_at(inout r.buf, slot.payload +% OBLIGATION_AUX, record.aux);
+    write_u32_at(inout r.buf, slot.payload +% OBLIGATION_SPAN, record.source_span_id);
+    // A little-endian word stores the tag and clears all three padding bytes.
+    write_u32_at(inout r.buf, slot.payload +% OBLIGATION_TAG, widen_u32(record.hop_kind_tag));
+    Result::Ok(slot.seq)
 }
 
 pub fn mint_obligation(
@@ -387,23 +463,17 @@ pub fn mint_obligation(
     if has_parent && parent >= id {
         return Result::Err(1);
     }
-    let (tag, aux): (u8, u64) = if has_parent { (1, parent) } else { (0, 0) };
-    let payload = encode_obligation_record(ObligationRecord {
+    // Parentage changes the auxiliary word, never the hop kind.
+    let aux: u64 = if has_parent { parent } else { 0 };
+    let record = ObligationRecord {
         obligation_id: id,
         aux: aux,
         source_span_id: source_span_id,
-        hop_kind_tag: tag,
-    });
-    match append_record(
-        inout r,
-        fiber_id,
-        time_ns,
-        effect_obligation(),
-        0,
-        in payload.as_slice(),
-    ) {
+        hop_kind_tag: MINT_TAG,
+    };
+    match record_obligation_internal(inout r, fiber_id, time_ns, record) {
         Result::Ok(_) => {
-            r.next_obligation = wrapping_add(id, 1);
+            r.next_obligation = id +% 1;
             Result::Ok(id)
         }
         Result::Err(e) => Result::Err(e),
@@ -415,29 +485,18 @@ pub fn capture_snapshot(
     time_ns: u64,
     in image: Slice[u8],
 ) -> Result[u32, u32] {
-    if r.snapshots.len() == 0 || image.len() > r.config.snapshot_image_bytes {
+    if r.snapshots.try_get(0) == Option::None || image.len() > r.config.snapshot_image_bytes {
         return Result::Err(9);
     }
     let epoch = r.next_epoch;
     if epoch == 4294967295 {
         return Result::Err(8);
     }
-    let mut epoch_bytes: ChunkSeq[u8] = ChunkSeq::new();
-    let ew = widen_u64(epoch);
-    epoch_bytes.push(wrapping_u8(ew & 255));
-    epoch_bytes.push(wrapping_u8(wrapping_shr_u64(ew, 8) & 255));
-    epoch_bytes.push(wrapping_u8(wrapping_shr_u64(ew, 16) & 255));
-    epoch_bytes.push(wrapping_u8(wrapping_shr_u64(ew, 24) & 255));
-    match append_record(
-        inout r,
-        0,
-        time_ns,
-        effect_snapshot(),
-        0,
-        in epoch_bytes.as_slice(),
-    ) {
+    match reserve_record(inout r, 0, time_ns, effect_snapshot(), 0, EPOCH_BYTES) {
         Result::Err(e) => Result::Err(e),
-        Result::Ok(seq) => {
+        Result::Ok(slot) => {
+            write_u32_at(inout r.buf, slot.payload, epoch);
+            let seq = slot.seq;
             let idx = r.next_snapshot_slot;
             let _ = r.snapshots.try_set(
                 idx,
@@ -448,17 +507,17 @@ pub fn capture_snapshot(
                     len: image.len(),
                 },
             );
-            let base = wrapping_mul(idx, r.config.snapshot_image_bytes);
+            let base = idx *% r.config.snapshot_image_bytes;
             let mut i: u64 = 0;
             loop {
                 if i >= image.len() {
                     break;
                 }
-                let _ = r.snapshot_buf.try_set(wrapping_add(base, i), byte_at(in image, i));
-                i = wrapping_add(i, 1);
+                let _ = r.snapshot_buf.try_set(base +% i, byte_at(in image, i));
+                i = i +% 1;
             }
-            r.next_snapshot_slot = rem_u64(wrapping_add(idx, 1), r.snapshots.len());
-            r.next_epoch = wrapping_u32(wrapping_add(widen_u64(epoch), 1));
+            r.next_snapshot_slot = rem_u64(idx +% 1, r.snapshots.len());
+            r.next_epoch = wrapping_u32((widen_u64(epoch) +% 1));
             Result::Ok(epoch)
         }
     }
@@ -473,7 +532,7 @@ pub fn events(in r: FlightRecorder) -> ChunkSeq[FlightEvent] {
         }
         let slot = slot_at(
             in r.slots.as_slice(),
-            rem_u64(wrapping_add(r.slot_head, k), r.config.max_records),
+            rem_u64(r.slot_head +% k, r.config.max_records),
         );
         let phys = rem_u64(slot.pos, r.config.ring_bytes);
         let slot_len = widen_u64(slot.len);
@@ -483,8 +542,8 @@ pub fn events(in r: FlightRecorder) -> ChunkSeq[FlightEvent] {
             if b >= slot_len {
                 break;
             }
-            rec.push(byte_at(in r.buf.as_slice(), wrapping_add(phys, b)));
-            b = wrapping_add(b, 1);
+            rec.push(byte_at(in r.buf.as_slice(), phys +% b));
+            b = b +% 1;
         }
         match decode_event_header(in rec.as_slice()) {
             Option::Some(h) => {
@@ -495,8 +554,8 @@ pub fn events(in r: FlightRecorder) -> ChunkSeq[FlightEvent] {
                     if i >= widen_u64(h.payload_byte_len) {
                         break;
                     }
-                    payload.push(byte_at(in rec.as_slice(), wrapping_add(p_off, i)));
-                    i = wrapping_add(i, 1);
+                    payload.push(byte_at(in rec.as_slice(), p_off +% i));
+                    i = i +% 1;
                 }
                 let digest_bit = op_tag_digest();
                 r#out.push(FlightEvent {
@@ -504,14 +563,14 @@ pub fn events(in r: FlightRecorder) -> ChunkSeq[FlightEvent] {
                     fiber_id: h.fiber_id,
                     time_ns: h.ipt_tsc_anchor,
                     effect_id: h.effect_id,
-                    op_tag: h.op_tag & wrapping_u16(wrapping_sub(65535, widen_u64(digest_bit))),
+                    op_tag: h.op_tag & wrapping_u16((65535 -% widen_u64(digest_bit))),
                     digest: (h.op_tag & digest_bit) != 0,
                     payload: payload,
                 });
             }
             Option::None => {}
         }
-        k = wrapping_add(k, 1);
+        k = k +% 1;
     }
     r#out
 }
@@ -527,7 +586,7 @@ pub fn snapshots(in r: FlightRecorder) -> ChunkSeq[SnapshotImage] {
         if s.epoch_id != 0 {
             order.push(i);
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     let n = order.len();
     let mut a: u64 = 1;
@@ -540,7 +599,7 @@ pub fn snapshots(in r: FlightRecorder) -> ChunkSeq[SnapshotImage] {
             if b == 0 {
                 break;
             }
-            let prev_idx = match order.try_get(wrapping_sub(b, 1)) {
+            let prev_idx = match order.try_get(b -% 1) {
                 Option::Some(v) => v,
                 Option::None => 0,
             };
@@ -553,11 +612,11 @@ pub fn snapshots(in r: FlightRecorder) -> ChunkSeq[SnapshotImage] {
             if prev_epoch <= cur_epoch {
                 break;
             }
-            let _ = order.try_set(wrapping_sub(b, 1), cur_idx);
+            let _ = order.try_set(b -% 1, cur_idx);
             let _ = order.try_set(b, prev_idx);
-            b = wrapping_sub(b, 1);
+            b = b -% 1;
         }
-        a = wrapping_add(a, 1);
+        a = a +% 1;
     }
     let mut r#out: ChunkSeq[SnapshotImage] = ChunkSeq::new();
     let mut k: u64 = 0;
@@ -570,15 +629,15 @@ pub fn snapshots(in r: FlightRecorder) -> ChunkSeq[SnapshotImage] {
             Option::None => 0,
         };
         let s = snap_slot_at(in r.snapshots.as_slice(), idx);
-        let base = wrapping_mul(idx, r.config.snapshot_image_bytes);
+        let base = idx *% r.config.snapshot_image_bytes;
         let mut img: ChunkSeq[u8] = ChunkSeq::new();
         let mut j: u64 = 0;
         loop {
             if j >= s.len {
                 break;
             }
-            img.push(byte_at(in r.snapshot_buf.as_slice(), wrapping_add(base, j)));
-            j = wrapping_add(j, 1);
+            img.push(byte_at(in r.snapshot_buf.as_slice(), base +% j));
+            j = j +% 1;
         }
         r#out.push(SnapshotImage {
             epoch_id: s.epoch_id,
@@ -586,7 +645,7 @@ pub fn snapshots(in r: FlightRecorder) -> ChunkSeq[SnapshotImage] {
             time_ns: s.time_ns,
             image: img,
         });
-        k = wrapping_add(k, 1);
+        k = k +% 1;
     }
     r#out
 }

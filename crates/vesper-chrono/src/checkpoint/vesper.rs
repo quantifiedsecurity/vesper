@@ -118,6 +118,49 @@ pub fn encode(cp: &ActivationCheckpoint) -> Option<Vec<u8>> {
     .then_some(bytes)
 }
 
+pub use crate::port::vesper::{
+    chrono_bundle_limits as bundle_limits,
+    vesper__chrono_2bundle__bundle__BundleLimits as BundleLimits,
+};
+
+/// The native bundle and recorder retain their status words. The codec
+/// reports structured errors once the bundle has been authenticated.
+#[derive(Debug)]
+pub enum EpochError {
+    Unencodable,
+    Recorder(u32),
+    Bundle { status: u32, detail: u64 },
+    Checkpoint(CheckpointError),
+}
+
+pub fn capture_epoch(
+    recorder: &mut crate::ring::vesper::FlightRecorder,
+    time_ns: u64,
+    checkpoint: &ActivationCheckpoint,
+) -> Result<u32, EpochError> {
+    let bytes = encode(checkpoint).ok_or(EpochError::Unencodable)?;
+    crate::ring::vesper::capture_snapshot(recorder, time_ns, &bytes).map_err(EpochError::Recorder)
+}
+
+pub fn open_epoch(
+    bytes: &[u8],
+    key: &[u8],
+    limits: BundleLimits,
+    epoch: u32,
+    checkpoint_limits: &CheckpointLimits,
+) -> Result<(u64, ActivationCheckpoint), EpochError> {
+    let mut detail = 0;
+    let mut image = Vec::new();
+    let start =
+        crate::port::vesper::chrono_open_epoch(bytes, key, limits, epoch, &mut detail, &mut image)
+            .map_err(|status| EpochError::Bundle { status, detail })?
+            .ok_or(EpochError::Checkpoint(CheckpointError::NoSuchEpoch(epoch)))?;
+    Ok((
+        start,
+        decode(&image, checkpoint_limits).map_err(EpochError::Checkpoint)?,
+    ))
+}
+
 /// Verify the BLAKE3 trailer and decode either checkpoint version.
 pub fn decode(
     bytes: &[u8],

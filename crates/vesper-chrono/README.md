@@ -154,11 +154,37 @@ proves properties of a model.
 
 On Linux x86-64 and AArch64, the Vesper perf package configures the event,
 maps the rings, snapshots the published AUX head and copies directly into
-the caller's result. The Rust host owns sysfs discovery, the child process,
+the caller's result. Vesper closes the descriptor on setup errors and
+releases both mappings before closing a successful session. The Rust
+host owns the session guard, sysfs discovery, the child process,
 the wait loop and result allocation. The differential suite uses generated
 rings and file-backed mappings to cover wraps, overruns, failed mappings
 and recovery after a rejected drain. Live acquisition requires a trace PMU
 and permission to open a perf event.
+
+The opt-in `capture::probe_vesper` uses Vesper to choose the first
+available trace device and combine its timestamp and branch format masks.
+The host reads the requested files and translates errors to `CaptureError`.
+The discovery test compares 117 cases with `capture::probe`, including
+both SPE names, invalid type values and every subset of format files.
+On supported Linux targets, `capture_command_vesper` connects this discovery
+path to Vesper page-count validation and the perf session. The host still
+launches and waits for the child. The capture tests compare error precedence
+on 24 malformed configurations, then use a synthetic device type to reach
+the kernel even on machines without a trace PMU.
+
+The opt-in `ring::vesper` module exposes the generated recorder bindings.
+Use `new_recorder`, append with `record_effect`, and inspect `status` for
+the oldest retained sequence, eviction count and ring occupancy. Export
+requires an explicit redaction policy and key. Writes, obligation hops and
+snapshot markers fill the reserved ring slots directly. Digest calculation
+still uses temporary sequences, so allocation parity remains open.
+
+The overwrite test compares status and sealed bytes after each of 10,000
+writes. Another 512 steps include snapshots, clock regression, rejection
+and recovery. A separate case checks parented obligation creation, hops,
+writes, digest and redaction of fields, images and values. The recorder
+must encode creation as Mint even when a parent exists.
 
 The opt-in `checkpoint::vesper::{encode, decode}` adapter passes parked
 frames, journal entries, stack offsets and optional byte images to Vesper.

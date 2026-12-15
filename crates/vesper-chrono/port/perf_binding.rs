@@ -21,6 +21,66 @@ impl Abi for AuxWindow {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Capture { pub fd: u64, pub rings: RingMap }
+
+impl Abi for Capture {
+    const WORDS: usize = 6;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.fd, &mut out[0..]);
+        Abi::put(&self.rings, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        Capture { fd: Abi::get(&words[0..]), rings: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CaptureStart {
+    Ready(Capture),
+    OpenFailed(i64),
+    BadGeometry,
+    DataFailed(i64),
+    AuxFailed(i64),
+}
+
+impl Abi for CaptureStart {
+    const WORDS: usize = 7;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            CaptureStart::Ready(f0) => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+            }
+            CaptureStart::OpenFailed(f0) => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+            }
+            CaptureStart::BadGeometry => {
+                out[0] = 2;
+            }
+            CaptureStart::DataFailed(f0) => {
+                out[0] = 3;
+                Abi::put(f0, &mut out[1..]);
+            }
+            CaptureStart::AuxFailed(f0) => {
+                out[0] = 4;
+                Abi::put(f0, &mut out[1..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => CaptureStart::Ready(Abi::get(&words[1..])),
+            1 => CaptureStart::OpenFailed(Abi::get(&words[1..])),
+            2 => CaptureStart::BadGeometry,
+            3 => CaptureStart::DataFailed(Abi::get(&words[1..])),
+            4 => CaptureStart::AuxFailed(Abi::get(&words[1..])),
+            tag => panic!("invalid CaptureStart tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PerfSetup {
     Ready(RingMap),
     BadGeometry,
@@ -90,6 +150,14 @@ pub mod repr {
         pub truncated: vesper_port_abi::Word<bool>,
     }
 
+    /// Mirror of the Vesper copy struct `Capture` (6 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Capture {
+        pub fd: u64,
+        pub rings: RingMap,
+    }
+
     /// Mirror of the Vesper copy struct `RingMap` (5 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -132,6 +200,34 @@ impl repr::AuxWindow {
     }
 }
 
+// The mirror of `Capture` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::Capture>() == 6 * 8);
+    assert!(core::mem::align_of::<repr::Capture>() == 8);
+    assert!(core::mem::offset_of!(repr::Capture, fd) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::Capture, rings) == 1 * 8);
+};
+
+// SAFETY: `repr::Capture` is `#[repr(C)]`, 6 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::Capture {
+    const WORDS: usize = 6;
+}
+
+impl repr::Capture {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &Capture) -> Self {
+        let mut words = [0u64; 6];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> Capture {
+        <Capture as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 // The mirror of `RingMap` has exactly the Vesper layout.
 const _: () = {
     assert!(core::mem::size_of::<repr::RingMap>() == 5 * 8);
@@ -165,6 +261,8 @@ impl repr::RingMap {
 
 const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<AuxWindow as Abi>::WORDS == 3);
+const _: () = assert!(<Capture as Abi>::WORDS == 6);
+const _: () = assert!(<CaptureStart as Abi>::WORDS == 7);
 const _: () = assert!(<Option<bool> as Abi>::WORDS == 2);
 const _: () = assert!(<PerfSetup as Abi>::WORDS == 6);
 const _: () = assert!(<RingMap as Abi>::WORDS == 5);
@@ -175,15 +273,18 @@ unsafe extern "C" {
     fn vesper_chrono_perf_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_chrono_perf_seq_free(seq: i64) -> i64;
     fn vesper_chrono_perf_live_allocations() -> i64;
+    fn vesper_chrono_perf_perf_attach(result: *mut u64, opened: i64, data_pages: i64, aux_pages: i64) -> i64;
     fn vesper_chrono_perf_perf_close(fd: i64) -> i64;
     fn vesper_chrono_perf_perf_disable(fd: i64) -> i64;
     fn vesper_chrono_perf_perf_drain(result: *mut u64, rings: *mut u64, window: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_chrono_perf_perf_end(stage: *mut u64) -> i64;
     fn vesper_chrono_perf_perf_map(fd: i64, len: i64, offset: i64) -> i64;
     fn vesper_chrono_perf_perf_open(event_type: i64, config: i64, user_only: i64, pid: i64) -> i64;
     fn vesper_chrono_perf_perf_page_size() -> i64;
     fn vesper_chrono_perf_perf_release(rings: *mut u64) -> i64;
     fn vesper_chrono_perf_perf_setup(result: *mut u64, fd: i64, data_pages: i64, aux_pages: i64) -> i64;
     fn vesper_chrono_perf_perf_snapshot(result: *mut u64, rings: *mut u64) -> i64;
+    fn vesper_chrono_perf_perf_start(result: *mut u64, event_type: i64, config: i64, user_only: i64, pid: i64, data_pages: i64, aux_pages: i64) -> i64;
     fn vesper_chrono_perf_perf_unmap(address: i64, len: i64) -> i64;
 }
 
@@ -197,6 +298,16 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_chrono_perf_live_allocations() }
+}
+
+/// Calls `perf_attach` of the Vesper library `chrono_perf` (`vesper_chrono_perf_perf_attach`).
+pub fn perf_attach(opened: i64, data_pages: u64, aux_pages: u64) -> CaptureStart {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_chrono_perf_perf_attach` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_perf_perf_attach(result.as_mut_ptr(), opened as i64, data_pages as i64, aux_pages as i64) };
+    <CaptureStart as Abi>::get(&result[0..])
 }
 
 /// Calls `perf_close` of the Vesper library `chrono_perf` (`vesper_chrono_perf_perf_close`).
@@ -225,6 +336,15 @@ pub fn perf_drain(rings: &repr::RingMap, window: &repr::AuxWindow, dst: &mut [u8
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_chrono_perf_perf_drain(result.as_mut_ptr(), (rings as *const repr::RingMap).cast_mut().cast::<u64>(), (window as *const repr::AuxWindow).cast_mut().cast::<u64>(), view_dst) });
     <Option<bool> as Abi>::get(&result[0..])
+}
+
+/// Calls `perf_end` of the Vesper library `chrono_perf` (`vesper_chrono_perf_perf_end`).
+pub fn perf_end(stage: &repr::Capture) -> () {
+    // SAFETY: `vesper_chrono_perf_perf_end` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_perf_perf_end((stage as *const repr::Capture).cast_mut().cast::<u64>()) };
+    { let _ = raw; }
 }
 
 /// Calls `perf_map` of the Vesper library `chrono_perf` (`vesper_chrono_perf_perf_map`).
@@ -281,6 +401,16 @@ pub fn perf_snapshot(rings: &repr::RingMap) -> repr::AuxWindow {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_chrono_perf_perf_snapshot(result.as_mut_ptr(), (rings as *const repr::RingMap).cast_mut().cast::<u64>()) };
     vesper_port_abi::mirror_from_words::<repr::AuxWindow>(&result[0..])
+}
+
+/// Calls `perf_start` of the Vesper library `chrono_perf` (`vesper_chrono_perf_perf_start`).
+pub fn perf_start(event_type: u64, config: u64, user_only: u64, pid: u64, data_pages: u64, aux_pages: u64) -> CaptureStart {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_chrono_perf_perf_start` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_perf_perf_start(result.as_mut_ptr(), event_type as i64, config as i64, user_only as i64, pid as i64, data_pages as i64, aux_pages as i64) };
+    <CaptureStart as Abi>::get(&result[0..])
 }
 
 /// Calls `perf_unmap` of the Vesper library `chrono_perf` (`vesper_chrono_perf_perf_unmap`).

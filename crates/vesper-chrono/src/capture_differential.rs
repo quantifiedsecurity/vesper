@@ -263,8 +263,32 @@ fn ring_setup_rejects_invalid_geometry_before_mapping() {
 }
 
 #[test]
+fn capture_attach_releases_owned_descriptor_on_setup_errors() {
+    use std::io::Read;
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+
+    let denied = -i64::from(libc::EACCES);
+    assert_eq!(
+        perf::perf_attach(denied, 1, 1),
+        perf::CaptureStart::OpenFailed(denied)
+    );
+    for pages in [0, 1] {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let result = perf::perf_attach(i64::from(socket.into_raw_fd()), pages, 1);
+        if pages == 0 {
+            assert_eq!(result, perf::CaptureStart::BadGeometry);
+        } else {
+            assert!(matches!(result, perf::CaptureStart::DataFailed(e) if e < 0));
+        }
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+}
+
+#[test]
 fn file_backed_setup_publishes_aux_layout_and_drains_mapped_bytes() {
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, IntoRawFd};
     use std::os::unix::fs::FileExt;
     let path =
         std::env::temp_dir().join(format!("vesper-chrono-perf-setup-{}", std::process::id()));
@@ -299,6 +323,16 @@ fn file_backed_setup_publishes_aux_layout_and_drains_mapped_bytes() {
     perf::perf_release(&rings);
     assert_eq!(result.bytes, trace);
     assert!(!result.truncated);
+    assert_eq!(read_header(AUX_TAIL), trace.len() as u64);
+    let fd = file.try_clone().unwrap().into_raw_fd();
+    let perf::CaptureStart::Ready(session) = perf::perf_attach(i64::from(fd), 2, 4) else {
+        panic!("expected owned mapping");
+    };
+    let session = perf::repr::Capture::from_value(&session);
+    assert_eq!(session.fd, fd as u64);
+    result.drain(&session.rings);
+    perf::perf_end(&session);
+    assert_eq!(result.bytes, trace);
     assert_eq!(read_header(AUX_TAIL), trace.len() as u64);
 }
 

@@ -1,6 +1,8 @@
 //! Flight ring: wire sizes, overwrite-oldest retention against a reference
 //! model, typed rejection of bad input, snapshot slots.
 
+#[cfg(vesper_port)]
+use vesper_chrono::ring::vesper;
 use vesper_chrono::wire::{
     self, ChronoLayouts, EFFECT_SNAPSHOT, HEADER_BYTES, OP_TAG_DIGEST, ObligationHopWire,
 };
@@ -97,16 +99,45 @@ impl Rng {
 
 #[test]
 fn overwrite_oldest_matches_reference_model() {
+    #[cfg(vesper_port)]
+    const KEY: [u8; 32] = [7; 32];
     for seed in 1..=20u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let mut rec = FlightRecorder::new(tiny()).unwrap();
+        #[cfg(vesper_port)]
+        let mut native = vesper::new_recorder(vesper::RecorderConfig {
+            ring_bytes: tiny().ring_bytes as u64,
+            max_records: tiny().max_records as u64,
+            max_payload: tiny().max_payload as u64,
+            snapshot_slots: tiny().snapshot_slots as u64,
+            snapshot_image_bytes: tiny().snapshot_image_bytes as u64,
+        })
+        .unwrap();
         let mut written: Vec<(u64, Vec<u8>)> = Vec::new();
         for step in 0..500u64 {
             let len = (rng.next() % 65) as usize;
             let payload: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
-            let seq = rec
-                .record_effect(rng.next() % 4, step, 1, (rng.next() % 3) as u16, &payload)
-                .unwrap();
+            let fiber = rng.next() % 4;
+            let tag = (rng.next() % 3) as u16;
+            let seq = rec.record_effect(fiber, step, 1, tag, &payload).unwrap();
+            #[cfg(vesper_port)]
+            {
+                use vesper_chrono::{Bundle, BundleKey, RedactionPolicy};
+                assert_eq!(
+                    vesper::record_effect(&mut native, fiber, step, 1, tag, &payload),
+                    Ok(seq)
+                );
+                let status = vesper::status(&native);
+                assert_eq!(status.first_retained, rec.first_retained_seq());
+                assert_eq!(status.bytes_used, rec.bytes_used());
+                assert_eq!(status.evicted, rec.evicted_records());
+                let expected =
+                    Bundle::export(&rec, &RedactionPolicy::new(), b"", &BundleKey::new(KEY))
+                        .unwrap();
+                let bytes =
+                    vesper::export_recording(&native, &vesper::new_policy(), b"", &KEY).unwrap();
+                assert_eq!(bytes, expected, "seed {seed}, step {step}");
+            }
             written.push((seq, payload));
             let retained: Vec<_> = rec
                 .events()

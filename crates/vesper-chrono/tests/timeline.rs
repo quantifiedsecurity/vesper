@@ -90,6 +90,109 @@ fn reverse_watch_agrees_with_linear_scan_in_logarithmic_probes() {
     }
 }
 
+#[cfg(vesper_port)]
+#[test]
+fn native_reverse_watch_matches_ordered_and_interleaved_places() {
+    use vesper_chrono::timeline::vesper;
+    const DUPLICATE: u32 = 1;
+    const OUT_OF_ORDER: u32 = 2;
+    const BAD_EPOCH: u32 = 3;
+    const COUNT: u32 = 50_000;
+    const SNAP_INTERVAL: u32 = 97;
+    const PLACES: u64 = 8;
+    for pattern in 0..4 {
+        let mut reference = ChronoTimelineIndex::new();
+        let mut index = vesper::new_index();
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let place = |i: u64| match pattern {
+            0 => i,
+            1 => u64::MAX - i,
+            2 => 0,
+            _ => i % PLACES,
+        };
+        for i in 0..COUNT {
+            let seq = u64::from(i) * 2 + 1;
+            if i.is_multiple_of(SNAP_INTERVAL) {
+                let snap = vesper::SnapshotEpoch {
+                    epoch_id: i,
+                    start_lamport_seq: seq,
+                    arena_cow_offset: seq - 1,
+                };
+                reference
+                    .record_snapshot(SnapshotEpoch {
+                        epoch_id: i,
+                        start_lamport_seq: seq,
+                        arena_cow_offset: seq - 1,
+                    })
+                    .unwrap();
+                assert_eq!(vesper::record_snapshot(&mut index, snap), 0);
+                assert_eq!(vesper::record_snapshot(&mut index, snap), BAD_EPOCH);
+            }
+            let hash = place(u64::from(i));
+            let event = vesper::InOutWriteEvent {
+                lamport_seq: seq,
+                place_hash: hash,
+                fiber_id: seq,
+                span_id: i,
+            };
+            reference
+                .record_inout_write(InOutWriteEvent {
+                    lamport_seq: seq,
+                    place_hash: hash,
+                    fiber_id: seq,
+                    span_id: i,
+                })
+                .unwrap();
+            assert_eq!(vesper::record_inout_write(&mut index, event), 0);
+            if i.is_multiple_of(SNAP_INTERVAL) {
+                assert_eq!(vesper::record_inout_write(&mut index, event), DUPLICATE);
+                assert_eq!(
+                    vesper::record_inout_write(
+                        &mut index,
+                        vesper::InOutWriteEvent {
+                            lamport_seq: seq - 1,
+                            ..event
+                        }
+                    ),
+                    OUT_OF_ORDER
+                );
+            }
+        }
+        let view = index.as_ref();
+        assert_eq!(view.write_count(), u64::from(COUNT));
+        let bound = 2 * (ceil_log2(COUNT as usize + 1) + 1);
+        assert!(view.nodes().get((view.root() - 1) as usize).unwrap().height <= u64::from(bound));
+        for i in 0..2_000 {
+            let key = rng.next() % u64::from(COUNT);
+            let hash = if i % 5 == 0 { rng.next() } else { place(key) };
+            let before = match i % 4 {
+                0 => key * 2 + 1,
+                1 => key * 2 + 2,
+                2 => u64::MAX,
+                _ => rng.next() % (u64::from(COUNT) * 2),
+            };
+            let result = vesper::find_last_writer_before_probed(&index, hash, before);
+            let actual = result.found.then(|| {
+                (
+                    result.has_snapshot.then_some(SnapshotEpoch {
+                        epoch_id: result.snapshot.epoch_id,
+                        start_lamport_seq: result.snapshot.start_lamport_seq,
+                        arena_cow_offset: result.snapshot.arena_cow_offset,
+                    }),
+                    InOutWriteEvent {
+                        lamport_seq: result.write.lamport_seq,
+                        fiber_id: result.write.fiber_id,
+                        place_hash: result.write.place_hash,
+                        span_id: result.write.span_id,
+                    },
+                )
+            });
+            assert_eq!(actual, reference.find_last_writer_before(hash, before));
+            assert!(result.probes <= bound);
+        }
+    }
+}
+
 fn w(seq: u64, place: u64) -> InOutWriteEvent {
     InOutWriteEvent {
         lamport_seq: seq,

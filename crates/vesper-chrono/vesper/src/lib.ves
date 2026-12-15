@@ -2,9 +2,27 @@
 // #1409). The modules are the whole crate's logic; the functions below are
 // the exports the Rust crate calls (the port-backed package; the compiler
 // links the Rust seed copy, crates/vesper-chrono/seed).
-use @vesper/chrono-arena::dirty_shards;
+use @vesper/chrono-arena::{dirty_shards, is_power_of_two};
 use self::formatter::deformat_into as formatter_deformat_into;
 use self::x86::x86_decode as x86_decode_into;
+use self::ring::{
+    FlightRecorder, RecorderConfig, new_recorder, record_effect, capture_snapshot, retained_len,
+    first_retained_seq, bytes_used
+};
+use self::bundle::{BundleLimits, default_limits, export_bundle, open_bundle_detail};
+use @vesper/chrono-bundle::ring::record_effect_digest;
+use self::redact::{
+    RedactionPolicy, ImageRegion, FieldRule, new_policy, add_pii_field, add_secret_region,
+    add_secret_value
+};
+use self::ring::{mint_obligation, record_inout_write};
+use self::timeline::{
+    ChronoTimelineIndex, InOutWriteEvent, SnapshotEpoch, TimelineQuery, new_index,
+    record_inout_write as index_write, record_snapshot, find_last_writer_before_probed,
+    nearest_snapshot
+};
+use self::lineage::{HopKind, hop_from_record, hop_to_record, hop_mint};
+use @vesper/chrono-bundle::ring::record_obligation_internal;
 
 use self::ipt_flow::{PtFlowError, reconstruct_pt};
 use self::ipt::{PtError, PtPacketAt, decode_packets, decode_packets_from_psb};
@@ -19,6 +37,26 @@ pub copy struct FlowSummary {
     instructions: u64,
     overflows: u64,
     stopped_at: Option[u64]
+}
+
+pub fn chrono_timeline() -> ChronoTimelineIndex {
+    new_index()
+}
+
+pub fn chrono_index_write(inout index: ChronoTimelineIndex, write: InOutWriteEvent) -> u32 {
+    index_write(inout index, write)
+}
+
+pub fn chrono_index_snapshot(inout index: ChronoTimelineIndex, epoch: SnapshotEpoch) -> u32 {
+    record_snapshot(inout index, epoch)
+}
+
+pub fn chrono_last_writer(in index: ChronoTimelineIndex, place: u64, before: u64) -> TimelineQuery {
+    find_last_writer_before_probed(in index, place, before)
+}
+
+pub fn chrono_nearest_snapshot(in index: ChronoTimelineIndex, seq: u64) -> Option[SnapshotEpoch] {
+    nearest_snapshot(in index, seq)
 }
 
 pub fn chrono_classify_a64(pc: u64, insn: u32) -> Option[A64Flow] {
@@ -427,6 +465,110 @@ pub fn chrono_capture_parse_format(in text: Slice[u8]) -> u64 {
     wrapping_shl_u64(mask, wrapping_u32(lo))
 }
 
+// Sysfs discovery is a request at a time. A missing type advances to
+// the next PMU. Once a type exists, malformed settings must stop discovery.
+pub copy enum ProbeDevice {
+    IntelPt,
+    CoreSight,
+    ArmSpeZero,
+    ArmSpe
+}
+
+pub copy enum ProbeField {
+    EventType,
+    TscFormat,
+    TimestampFormat,
+    Branch,
+    TsEnable
+}
+
+pub copy struct ProbeState {
+    device: ProbeDevice,
+    field: ProbeField,
+    event_type: u32,
+    config: u64
+}
+
+pub copy enum ProbeStep {
+    Read(ProbeState),
+    Found(ProbeState),
+    Absent,
+    EmptyType,
+    InvalidType,
+    OverflowType,
+    InvalidFormat
+}
+
+fn probe_device(device: ProbeDevice) -> ProbeState {
+    ProbeState { device, field: ProbeField::EventType, event_type: 0, config: 0 }
+}
+
+pub fn chrono_capture_pages(data_pages: u64, aux_pages: u64) -> bool {
+    is_power_of_two(data_pages) && is_power_of_two(aux_pages)
+}
+
+pub fn chrono_probe_start() -> ProbeState {
+    probe_device(ProbeDevice::IntelPt)
+}
+
+pub fn chrono_probe_next(state: ProbeState, present: bool, in text: Slice[u8]) -> ProbeStep {
+    let mut next = state;
+    match state.field {
+        ProbeField::EventType => {
+            if !present {
+                return match state.device {
+                    ProbeDevice::IntelPt => ProbeStep::Read(probe_device(ProbeDevice::CoreSight)),
+                    ProbeDevice::CoreSight =>
+                        ProbeStep::Read(probe_device(ProbeDevice::ArmSpeZero)),
+                    ProbeDevice::ArmSpeZero => ProbeStep::Read(probe_device(ProbeDevice::ArmSpe)),
+                    ProbeDevice::ArmSpe => ProbeStep::Absent
+                };
+            }
+            if text.try_get(0) == Option::None {
+                return ProbeStep::EmptyType;
+            }
+            let mut pos: u64 = 0;
+            if cap_byte_at(in text, pos) == CAP_ASCII_PLUS {
+                pos = pos +% 1;
+            }
+            if pos == text.len() {
+                return ProbeStep::InvalidType;
+            }
+            let mut value: u64 = 0;
+            while pos < text.len() {
+                let b = cap_byte_at(in text, pos);
+                if b < CAP_ASCII_ZERO || b > CAP_ASCII_NINE {
+                    return ProbeStep::InvalidType;
+                }
+                value = value *% CAP_DECIMAL_BASE +% widen_u64(b -% CAP_ASCII_ZERO);
+                if value > CHRONO_U32_MAX {
+                    return ProbeStep::OverflowType;
+                }
+                pos = pos +% 1;
+            }
+            next.event_type = wrapping_u32(value);
+            next.field = ProbeField::TscFormat;
+            return ProbeStep::Read(next);
+        },
+        _ => {}
+    }
+    if present {
+        let bits = chrono_capture_parse_format(in text);
+        if bits == 0 {
+            return ProbeStep::InvalidFormat;
+        }
+        next.config = state.config | bits;
+    }
+    next.field = match state.field {
+        ProbeField::TscFormat => ProbeField::TimestampFormat,
+        ProbeField::TimestampFormat => ProbeField::Branch,
+        ProbeField::Branch => ProbeField::TsEnable,
+        ProbeField::TsEnable => return ProbeStep::Found(next),
+        ProbeField::EventType => return ProbeStep::InvalidType
+    };
+    ProbeStep::Read(next)
+}
+
 use self::checkpoint::{
     ParkPoint, StackWord, StackShape, ActivationCheckpoint, CheckpointLimits, CheckpointFault,
     JournalEntry, CANCELLED, decode_checked, encode_checkpoint, slice_copy as checkpoint_frame
@@ -447,6 +589,36 @@ pub copy struct JournalHeader {
     tag: u8,
     value: u64,
     len: u64
+}
+
+pub fn chrono_bundle_limits() -> BundleLimits {
+    default_limits()
+}
+
+// Authenticate the complete bundle before exposing an epoch. A missing
+// epoch is distinct from a malformed bundle and leaves the image untouched.
+pub fn chrono_open_epoch(
+    in bytes: Slice[u8],
+    in key: Slice[u8],
+    limits: BundleLimits,
+    epoch: u32,
+    inout detail: u64,
+    inout image: ChunkSeq[u8]
+) -> Result[Option[u64], u32] {
+    let bundle = open_bundle_detail(in bytes, in key, limits, inout detail)?;
+    let snapshots = bundle.snapshots.as_slice();
+    for i in 0..snapshots.len() {
+        match snapshots.try_get(i) {
+            Option::Some(snapshot) => {
+                if snapshot.epoch_id == epoch {
+                    image = checkpoint_frame(in snapshot.image.as_slice(), 0, snapshot.image.len());
+                    return Result::Ok(Option::Some(snapshot.start_lamport_seq));
+                }
+            },
+            Option::None => break,
+        }
+    }
+    Result::Ok(Option::None)
 }
 
 pub fn chrono_checkpoint_decode(
@@ -698,4 +870,129 @@ pub fn chrono_stack_displacement(
         return Result::Err(RestoreFault::Relocated { captured, restored });
     }
     Result::Ok(restored -% captured)
+}
+
+// Keep the bounded ring and snapshot slots in Vesper between calls.
+// The caller supplies a trusted allocation configuration and key.
+pub fn chrono_recorder(config: RecorderConfig) -> FlightRecorder eff [Fail[u32]] {
+    match new_recorder(config) {
+        Result::Ok(recorder) => recorder,
+        Result::Err(code) => Fail::raise(code),
+    }
+}
+
+pub copy struct RecorderStatus {
+    next_seq: u64,
+    retained: u64,
+    first_retained: u64,
+    evicted: u64,
+    bytes_used: u64
+}
+
+pub fn chrono_recorder_status(in recorder: FlightRecorder) -> RecorderStatus {
+    RecorderStatus {
+        next_seq: recorder.next_seq,
+        retained: retained_len(in recorder),
+        first_retained: first_retained_seq(in recorder),
+        evicted: recorder.evicted_records,
+        bytes_used: bytes_used(in recorder)
+    }
+}
+
+pub fn chrono_record_effect(
+    inout recorder: FlightRecorder,
+    fiber: u64,
+    time_ns: u64,
+    effect_id: u16,
+    op_tag: u16,
+    in payload: Slice[u8]
+) -> Result[u64, u32] {
+    record_effect(inout recorder, fiber, time_ns, effect_id, op_tag, in payload)
+}
+
+pub fn chrono_record_digest(
+    inout recorder: FlightRecorder,
+    fiber: u64,
+    time_ns: u64,
+    effect: u16,
+    tag: u16,
+    in outcome: Slice[u8]
+) -> Result[u64, u32] {
+    record_effect_digest(inout recorder, fiber, time_ns, effect, tag, in outcome)
+}
+
+pub fn chrono_record_snapshot(
+    inout recorder: FlightRecorder,
+    time_ns: u64,
+    in image: Slice[u8]
+) -> Result[u32, u32] {
+    capture_snapshot(inout recorder, time_ns, in image)
+}
+
+pub fn chrono_record_write(
+    inout recorder: FlightRecorder,
+    fiber: u64,
+    time_ns: u64,
+    place: u64,
+    span: u32
+) -> Result[u64, u32] {
+    record_inout_write(inout recorder, fiber, time_ns, place, span)
+}
+
+pub fn chrono_mint(
+    inout recorder: FlightRecorder,
+    fiber: u64,
+    time_ns: u64,
+    span: u32,
+    parent: Option[u64]
+) -> Result[u64, u32] {
+    mint_obligation(inout recorder, fiber, time_ns, span, parent.is_some(), parent.unwrap_or(0))
+}
+
+const INVALID_HOP: u32 = 1;
+
+pub fn chrono_record_hop(
+    inout recorder: FlightRecorder,
+    fiber: u64,
+    time_ns: u64,
+    id: u64,
+    hop: HopKind,
+    span: u32
+) -> Result[u64, u32] {
+    if id == 0 || id >= recorder.next_obligation || hop.tag == hop_mint(0).tag {
+        return Result::Err(INVALID_HOP);
+    }
+    let record = hop_to_record(hop, id, span);
+    if !hop_from_record(record).is_some() {
+        return Result::Err(INVALID_HOP);
+    }
+    record_obligation_internal(inout recorder, fiber, time_ns, record)
+}
+
+pub fn chrono_policy() -> RedactionPolicy {
+    new_policy()
+}
+
+pub fn chrono_redact_field(inout policy: RedactionPolicy, field: FieldRule) -> u32 {
+    add_pii_field(inout policy, field)
+}
+
+pub fn chrono_redact_region(inout policy: RedactionPolicy, region: ImageRegion) -> u32 {
+    add_secret_region(inout policy, region)
+}
+
+pub fn chrono_redact_value(inout policy: RedactionPolicy, in value: Slice[u8]) -> u32 {
+    add_secret_value(inout policy, in value)
+}
+
+pub fn chrono_export_recording(
+    in recorder: FlightRecorder,
+    in policy: RedactionPolicy,
+    in metadata: Slice[u8],
+    in key: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[u32]] {
+    match export_bundle(in recorder, in policy, in metadata, in key) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(code) => Fail::raise(code),
+    }
 }
