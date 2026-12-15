@@ -5,14 +5,14 @@ open Generator.Source
 set_option maxRecDepth 10000
 set_option maxHeartbeats 4000000
 
--- Stage 2 keeps a generator's state in an `Int64` tag and its values in
--- `Option` slots (`$generator_linear_capture_0` holds the owned ticket,
--- `$generator_local_0/1` the locals read after the yield). A frame that
--- has yielded or finished keeps its locals, so those states carry them.
+-- Stage 2 keeps a generator's state as a continuation enum: `Step_2` holds the
+-- owned ticket of an unstarted generator, `Step_0` is the frame that has
+-- yielded, and `Done` the frame that has finished or whose poll is running.
+-- Only the unstarted frame holds a value, so the other states carry none.
 inductive State where
   | start (ticket : Ticket)
-  | spent (value measured : Option UInt64)
-  | idle (value measured : Option UInt64)
+  | spent
+  | idle
 
 inductive Request where
   | measure (value : UInt64)
@@ -22,12 +22,12 @@ abbrev Frame := «_generator_frame_observed»
 
 def encode : State → Frame
   | .start ticket => observed ticket
-  | .spent value measured => ⟨1, none, value, measured⟩
-  | .idle value measured => ⟨-1, none, value, measured⟩
+  | .spent => ⟨«_generator_continuation__generator_frame_observed».«_generator_continuation__generator_frame_observed_Step_0»⟩
+  | .idle => ⟨«_generator_continuation__generator_frame_observed».«_generator_continuation__generator_frame_observed_Done»⟩
 
 -- The frame an effect sees (and an aborting handler leaves behind): the poll
--- has taken the ticket and marked the frame idle, and no local is saved yet.
-def idleFrame : Frame := encode (.idle none none)
+-- has taken the ticket and marked the frame done.
+def idleFrame : Frame := encode .idle
 
 private abbrev Action := Poll Request (fun _ => UInt64) Ticket State
 
@@ -41,7 +41,7 @@ private def evalExpr (env : List UInt64) (k : UInt64 → Action) : TicketExpr �
     | none => .finished
 
 private def evalBody (env : List UInt64) : TicketBody → Action
-  | .transfer expr => evalExpr env (fun n => .yielded ⟨n⟩ (.spent env[1]? env[0]?)) expr
+  | .transfer expr => evalExpr env (fun n => .yielded ⟨n⟩ .spent) expr
   | .bind value rest => evalExpr env (fun n => evalBody (n :: env) rest) value
 
 -- Quotation supplies candidates. Both their relationship to the original
@@ -108,8 +108,8 @@ def respond [Monad m] [Effect_Measure m] [Effect_Check m] : Request → m UInt64
 
 def sourceStep [Monad m] [Effect_Measure m] [Effect_Check m]
     (sync : Frame → m Unit) : State → m (Option Ticket × State)
-  | .start ticket => (source ticket).run (sync idleFrame) respond (.idle none none) id
-  | .spent value measured | .idle value measured => pure (none, .idle value measured)
+  | .start ticket => (source ticket).run (sync idleFrame) respond .idle id
+  | .spent | .idle => pure (none, .idle)
 
 -- The callback exposes the actual frame seen by an effect that aborts
 -- or snapshots the running generator, including the second operation.
@@ -121,10 +121,12 @@ theorem compiled_step {m : Type → Type} [Monad m] [LawfulMonad m]
   cases s <;> simp only [sourceStep, source]
   case start =>
     simp [«_generator_frame_observed::next», observed, encode, idleFrame, program, evalBody, evalExpr]
-    split <;> first
-    | (exfalso; simp_all +decide; done)
-    | solve | simp [Poll.run, respond]
-    | split <;> simp [Poll.run, respond]
+    first
+    | (simp [Poll.run, respond]; done)
+    | (split <;> first
+        | (exfalso; simp_all +decide; done)
+        | simp [Poll.run, respond]
+        | split <;> simp [Poll.run, respond])
   all_goals
     simp [«_generator_frame_observed::next», encode]
     repeat' first | rfl | (exfalso; simp_all +decide; done) | split
@@ -140,7 +142,7 @@ theorem compiled_trace {m : Type → Type} [Monad m] [LawfulMonad m]
 -- effects whose dictionary resumes with different answers on different runs.
 private def live : State → Nat
   | .start _ => 1
-  | .spent .. | .idle .. => 0
+  | .spent | .idle => 0
 
 private def accounted (before : Nat) : Action → Prop
   | .finished => before = 0
@@ -175,9 +177,9 @@ private theorem body_accounted (body : TicketBody) (env : List UInt64) :
 private theorem run_accounted {m : Type → Type} [Monad m] [LawfulMonad m]
     (publish : m Unit) (handle : Request → m UInt64) (action : Action) (before : Nat)
     (h : accounted before action) :
-    (do let (item, rest) ← action.run publish handle (.idle none none) id
+    (do let (item, rest) ← action.run publish handle .idle id
         pure (item.toList.length + live rest) : m Nat) =
-    (do let _ ← action.run publish handle (.idle none none) id; pure before) := by
+    (do let _ ← action.run publish handle .idle id; pure before) := by
   induction action with
   | finished =>
     change before = 0 at h
@@ -189,9 +191,9 @@ private theorem run_accounted {m : Type → Type} [Monad m] [LawfulMonad m]
       congrArg (handle q >>= ·) (funext fun v => ih v (h v)))
 
 private def frameLive (frame : Frame) : Nat :=
-  match frame.«$generator_linear_capture_0» with
-  | some _ => 1
-  | none => 0
+  match frame.«$generator_state» with
+  | .«_generator_continuation__generator_frame_observed_Step_2» _ => 1
+  | _ => 0
 
 private theorem frameLive_encode (s : State) : frameLive (encode s) = live s := by
   cases s <;> rfl
@@ -210,6 +212,6 @@ theorem compiled_ticket_accounting {m : Type → Type} [Monad m] [LawfulMonad m]
     simp only [sourceStep]
     apply run_accounted
     exact body_accounted _ _ scope_checked
-  | spent value measured | idle value measured => simp [sourceStep, live]
+  | spent | idle => simp [sourceStep, live]
 
 end Vesper.OwnedEffectProof

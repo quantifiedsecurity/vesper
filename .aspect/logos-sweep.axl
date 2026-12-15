@@ -46,7 +46,10 @@ _BTREE_LEAF_COPY_HEADER = """fn copy_leaf_range[T: mod copy](
     fallback: T
 ) {"""
 _BTREE_LEAF_COPY_PROOF = "tests/fixtures/lean_extract/btree_leaf_copy.proofs.lean"
-_BTREE_COPY_EXECUTABLE = "\nmutual\n  partial def «copy_leaf_range» "
+# The emitted executable group starts at the first CFG block of the copy and
+# ends with the entry function itself.
+_BTREE_COPY_EXECUTABLE = "\nmutual\n  partial def «$block_copy_leaf_range_0» "
+_BTREE_COPY_ENTRY = "\n  partial def «copy_leaf_range» "
 _BTREE_COPY_COMPANION = "\nend\nmutual\n  def «copy_leaf_range$fuel» "
 _CLIF_CAST_SOURCE = "packages/vesper-clif/src/lib.ves"
 _CLIF_CAST_HEADERS = ["pub fn w(x: u32) -> u64 {", "pub fn n32(x: u64) -> u32 {"]
@@ -191,6 +194,13 @@ _CORRESPONDENCE_PLACE_IR = {
 _UNANSWERED = {}
 _NOT_YET = "not yet in the Rust-free vesper"
 
+# Fixtures whose proofs are not a standalone module: they take the exported
+# instruction lists of a native build as inputs, which the Rust test that
+# supplied them (`extracted_word_operations_refine_aarch64_exports`) provided
+# until it was deleted with the Rust compiler (#7751). The sweep therefore
+# leaves state_exports.proofs.lean unreplayed, and says so when it skips it.
+_NATIVE_CODE_PROOFS = ["state_exports"]
+
 def _emit_lean(ctx, cwd, compiler, source):
     child = _command(ctx, cwd, [compiler, "emit", source, "--emit", "lean"], {}).stdin("null").stdout("piped").stderr("piped").spawn().wait_with_output()
     return struct(code = exit_code(child.status), stdout = child.stdout, stderr = child.stderr)
@@ -222,8 +232,9 @@ def _extract_btree_leaf_entry(ctx, repository, compiler, destination, package):
 
 def _btree_copy_proof_model(extracted):
     preamble, executable, definitions = extracted.partition(_BTREE_COPY_EXECUTABLE)
-    _, boundary, companion = definitions.partition(_BTREE_COPY_COMPANION)
+    omitted, boundary, companion = definitions.partition(_BTREE_COPY_COMPANION)
     _require(executable and boundary, "expected the emitted leaf copy and its fuel companion")
+    _require(_BTREE_COPY_ENTRY in omitted, "expected the leaf copy entry function in the executable group")
     # Keep the fresh companion's body verbatim. The proof model needs only its
     # total fuel semantics, so exclude the executable group and skip codegen.
     model = preamble + "\nmutual\n  noncomputable def «copy_leaf_range$fuel» " + companion
@@ -390,6 +401,9 @@ def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, r
         proof_name = _TICKET_FIXTURE if ticket else _SHARED_PROOFS.get(name, name)
         proofs = fixtures + "/" + proof_name + ".proofs.lean"
         if not ctx.std.fs.exists(proofs) or not ctx.std.fs.metadata(proofs).is_file:
+            continue
+        if name in _NATIVE_CODE_PROOFS:
+            _log(ctx, "skipping " + name + ": its proofs need native code lists, not an emitted model")
             continue
         answer = _emit_lean(ctx, repository, compiler, path + ".ves")
         if name in unanswered:
@@ -785,6 +799,8 @@ def «entry$contract» : Prop := «entry$fuel» = 1
     ctx.std.fs.write(fixtures + "/" + _TICKET_FIXTURE + ".ves", source)
     ctx.std.fs.write(fixtures + "/" + _TICKET_FIXTURE + ".proofs.lean", "-- proofs\n")
     ctx.std.fs.write(fixtures + "/owned_effect_abort.proofs.lean", "-- abort proofs\n")
+    ctx.std.fs.write(fixtures + "/state_exports.ves", source)
+    ctx.std.fs.write(fixtures + "/state_exports.proofs.lean", "-- needs native code lists\n")
     ctx.std.fs.write(fixtures + "/checked_shift.ves", source)
     ctx.std.fs.write(fixtures + "/checked_shift.proofs.lean", "-- checked shift proofs\n")
     ctx.std.fs.write(fixtures + "/checked_shift.correspondence.lean",
@@ -857,7 +873,7 @@ def «entry$contract» : Prop := «entry$fuel» = 1
     ctx.std.fs.write(repository + "/" + _BTREE_LEAF_ENTRY_PROOF, "-- leaf entry proofs\n")
     ctx.std.fs.write(repository + "/" + _BTREE_LEAF_COPY_PROOF, "-- leaf copy proofs\n")
     # `echo` stands in for the compiler: its Lean output is its arguments.
-    raw_copy = _BTREE_COPY_EXECUTABLE + "omitted executable" + _BTREE_COPY_COMPANION + "kept companion\nend"
+    raw_copy = _BTREE_COPY_EXECUTABLE + "omitted executable" + _BTREE_COPY_ENTRY + "omitted entry" + _BTREE_COPY_COMPANION + "kept companion\nend"
     modules = _extract(ctx, repository, "/bin/echo", repository + "/extracted", {}, lambda ctx, cwd, argv: raw_copy)
     _require(sorted(modules.keys()) == [
         BOUNDS_MODEL,
