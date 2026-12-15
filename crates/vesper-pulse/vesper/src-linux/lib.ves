@@ -3382,3 +3382,37 @@ pub fn pin_current_thread(index: u64) -> u64 eff [Ffi[PulseSys]] {
     }
     chosen
 }
+
+// The pool's wake pipe: a pipe whose read end a worker keeps pending in its
+// driver and whose write end other threads write one byte to. Both ends are
+// close-on-exec, as `std::io::pipe` makes them. The result packs the read
+// descriptor above the write descriptor, or, with WAKE_PIPE_FAILED set, holds
+// the errno in its low word.
+pub const WAKE_PIPE_FAILED: u64 = 0x8000_0000_0000_0000;
+pub const WAKE_PIPE_FD_BITS: u32 = 32;
+const WAKE_BYTE: u8 = 1;
+const WAKE_BYTE_COUNT: u64 = 1;
+
+pub fn wake_pipe_open() -> u64 eff [Ffi[PulseSys]] {
+    let mut fds = PipeFds {
+        read_fd: -1,
+        write_fd: -1,
+    };
+    let (rc, err) = PulseSys::pipe2(inout fds, PulseSys::EPOLL_CLOEXEC);
+    if rc < 0 {
+        return WAKE_PIPE_FAILED | widen_u64(err);
+    }
+    wrapping_shl_u64(wrapping_u64(widen_i64(fds.read_fd)), WAKE_PIPE_FD_BITS)
+        | wrapping_u64(widen_i64(fds.write_fd))
+}
+
+// Write the one wake-up byte; 0 when written, else the errno (EAGAIN when the
+// pipe is full, EPIPE when its read end is closed).
+pub fn wake_pipe_write(fd: i32) -> u32 eff [Ffi[PulseSys]] {
+    let byte: u8 = WAKE_BYTE;
+    let (rc, err) = PulseSys::write_byte(fd, in byte, WAKE_BYTE_COUNT);
+    if rc < 0 {
+        return err;
+    }
+    0
+}

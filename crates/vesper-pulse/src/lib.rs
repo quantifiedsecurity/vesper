@@ -45,3 +45,5 @@ mod slab;
 mod test_rng;
 #[cfg(target_os = "linux")]
 pub mod uring;
+#[cfg(unix)]
+mod wake_pipe;

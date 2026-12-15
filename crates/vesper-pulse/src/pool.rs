@@ -53,11 +53,13 @@ use crate::pool_queue::{Fifo, Order};
 use crate::pool_rng::Rng;
 use crate::scheduler::{Event, IoEvent, Resume, Step};
 use crossbeam_queue::SegQueue;
+#[cfg(not(unix))]
+use std::io::Write;
 use std::{
     cell::Cell,
     fmt,
     fs::File,
-    io::{self, Write},
+    io,
     panic::{self, AssertUnwindSafe},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
@@ -497,6 +499,9 @@ impl<C> Shared<C> {
                     // One byte at most is outstanding per arm, so the pipe
                     // never fills; a failed write leaves the worker to its
                     // own in-flight I/O, which still completes.
+                    #[cfg(unix)]
+                    let _ = crate::wake_pipe::signal(writer);
+                    #[cfg(not(unix))]
                     let _ = writer.write(&[1]);
                 }
             }
@@ -1238,11 +1243,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
 fn wake_pipe() -> io::Result<(File, File)> {
     #[cfg(unix)]
     {
-        let (r, w) = io::pipe()?;
-        Ok((
-            File::from(std::os::fd::OwnedFd::from(r)),
-            File::from(std::os::fd::OwnedFd::from(w)),
-        ))
+        crate::wake_pipe::open()
     }
     #[cfg(windows)]
     {

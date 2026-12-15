@@ -279,6 +279,10 @@ unsafe extern "C" {
     fn vesper_pulse_epoll_pool_futex_wait(addr: i64, expected: i64, timeout_ns: i64) -> i64;
     fn vesper_pulse_epoll_pool_futex_wake_all(addr: i64) -> i64;
     fn vesper_pulse_epoll_pool_pin_current_thread(index: i64) -> i64;
+    fn vesper_pulse_epoll_pool_wake_pipe_failed() -> i64;
+    fn vesper_pulse_epoll_pool_wake_pipe_fd_bits() -> i64;
+    fn vesper_pulse_epoll_pool_wake_pipe_open() -> i64;
+    fn vesper_pulse_epoll_pool_wake_pipe_write(fd: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `pulse_epoll`.
@@ -475,4 +479,40 @@ pub fn pool_pin_current_thread(index: u64) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_pulse_epoll_pool_pin_current_thread(index as i64) };
     raw as u64
+}
+
+/// Calls `pool_wake_pipe_failed` of the Vesper library `pulse_epoll` (`vesper_pulse_epoll_pool_wake_pipe_failed`).
+pub fn pool_wake_pipe_failed() -> u64 {
+    // SAFETY: `vesper_pulse_epoll_pool_wake_pipe_failed` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_epoll_pool_wake_pipe_failed() };
+    raw as u64
+}
+
+/// Calls `pool_wake_pipe_fd_bits` of the Vesper library `pulse_epoll` (`vesper_pulse_epoll_pool_wake_pipe_fd_bits`).
+pub fn pool_wake_pipe_fd_bits() -> u32 {
+    // SAFETY: `vesper_pulse_epoll_pool_wake_pipe_fd_bits` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_epoll_pool_wake_pipe_fd_bits() };
+    raw as u32
+}
+
+/// Calls `pool_wake_pipe_open` of the Vesper library `pulse_epoll` (`vesper_pulse_epoll_pool_wake_pipe_open`).
+pub fn pool_wake_pipe_open() -> u64 {
+    // SAFETY: `vesper_pulse_epoll_pool_wake_pipe_open` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_epoll_pool_wake_pipe_open() };
+    raw as u64
+}
+
+/// Calls `pool_wake_pipe_write` of the Vesper library `pulse_epoll` (`vesper_pulse_epoll_pool_wake_pipe_write`).
+pub fn pool_wake_pipe_write(fd: i32) -> u32 {
+    // SAFETY: `vesper_pulse_epoll_pool_wake_pipe_write` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_epoll_pool_wake_pipe_write(fd as i64) };
+    raw as u32
 }
