@@ -31,7 +31,6 @@ STAGE2_OBJECTS = [
     "fmt",
     "fnptrs",
     "forge",
-    "grammar",
     "h3",
     "hybrid_native_backend",
     "highlight",

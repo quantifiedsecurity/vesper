@@ -1,11 +1,13 @@
-# vesper-grammar
+# @vesper/grammar
 
-> **Port freeze (2026-11-18):** this crate is ported to Vesper (port wave P1
-> lane 9, [#906](https://github.com/robot-head/vesper/issues/906)). The port
-> is the default build (the 1.50x speed bar was waived on 2026-11-30; speed
-> follow-up [#4209](https://github.com/robot-head/vesper/issues/4209)). The
-> Rust implementation survives only in the frozen seed copy, `seed/`, which
-> the compiler links; it takes bug fixes only.
+> **Vesper only (2026-12-15):** the Rust crate `vesper-grammar` is deleted
+> (#7820). This package is the implementation: `vesper-grammar check` is
+> `@vesper/tool-grammar`, and the Rust test suite is replayed from the golden
+> `tests/goldens/grammar/data/grammar.calls`, recorded once at the
+> `rust-compiler-final` tag (see `docs/maintenance/record-and-replay.md`). The
+> Rust API names below (`framing::`, `grammar::codec::`, `Remainder`, ...) describe
+> the behavior the Vesper functions keep; the Rust wrapper types themselves are
+> gone. The fixtures are in `tests/fixtures/arrow-ipc`.
 
 Dependency-free, safe scalar host implementations of an explicit [manuscript §30](../../docs/manuscript/README.md) subset:
 canonical unsigned LEB128, dependent-length frames, validated primitive Arrow

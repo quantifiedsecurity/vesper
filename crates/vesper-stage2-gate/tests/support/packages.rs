@@ -992,6 +992,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-lean-syntax",
         "@vesper/lean-syntax, the Lean 4 term and module printer and the reference walks, built under Stage 2 as a dependency of @vesper/lean-extract and @vesper/verify (#7776, the Rust crate retired); replayed from its recorded golden by tests/replay/lean-syntax (`aspect acceptance test-goldens`)",
     ),
+    (
+        "vesper-grammar",
+        "@vesper/grammar, the canonical LEB128, frame, Arrow IPC, Cap'n Proto, Protobuf, DER and grammar codecs in Vesper, built under Stage 2 as a dependency of @vesper/tool-grammar; its Rust tests are replayed from tests/goldens/grammar (#7820, the Rust crate retired)",
+    ),
 ];
 
 pub fn compiler_package_probe(

@@ -327,7 +327,7 @@ fn der_actual_values_and_typed_set_of_require_canonical_reencoding() {
 #[test]
 fn actual_arrow_reference_streams_keep_nulls_versions_alignment_and_overflow_honest() {
     let f = Fixture::new();
-    let fixtures = support::repo_root().join("crates/vesper-grammar/tests/fixtures/ipc");
+    let fixtures = support::repo_root().join("tests/fixtures/arrow-ipc");
     for (name, version) in [("modern-v5.arrow", "V5"), ("legacy-v4.arrow", "V4")] {
         let bytes = fs::read(fixtures.join(name)).unwrap();
         let input = f.file(name, &bytes);

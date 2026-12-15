@@ -262,12 +262,6 @@ LOOM_CRATES = {
             ],
         ),
     ],
-    "crates/vesper-grammar": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-    ],
     "crates/vesper-highlight": [
         struct(
             name = "port_package",

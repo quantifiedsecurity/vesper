@@ -1634,26 +1634,23 @@ const CAS_CASES: &[Case] = &[
 const GRAMMAR_INPUT: &str = "input.bin";
 const GRAMMAR_SCHEMA: &str = "schema.json";
 /// The Arrow IPC reference streams of the grammar crate's tests.
-const ARROW_MODERN: &[u8] =
-    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/modern-v5.arrow");
-const ARROW_LEGACY: &[u8] =
-    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/legacy-v4.arrow");
+const ARROW_MODERN: &[u8] = include_bytes!("../../../tests/fixtures/arrow-ipc/modern-v5.arrow");
+const ARROW_LEGACY: &[u8] = include_bytes!("../../../tests/fixtures/arrow-ipc/legacy-v4.arrow");
 const ARROW_SCHEMA_ONLY: &[u8] =
-    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/schema-only.arrow");
+    include_bytes!("../../../tests/fixtures/arrow-ipc/schema-only.arrow");
 const ARROW_EMPTY_SCHEMA: &[u8] =
-    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/empty-schema.arrow");
+    include_bytes!("../../../tests/fixtures/arrow-ipc/empty-schema.arrow");
 const ARROW_SUM_OVERFLOW: &[u8] =
-    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/sum-overflow.arrow");
+    include_bytes!("../../../tests/fixtures/arrow-ipc/sum-overflow.arrow");
 const ARROW_COMPRESSED: &[u8] =
-    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/compressed.arrow");
+    include_bytes!("../../../tests/fixtures/arrow-ipc/compressed.arrow");
 const ARROW_DICTIONARY: &[u8] =
-    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/dictionary.arrow");
-const ARROW_INT32: &[u8] = include_bytes!("../../vesper-grammar/tests/fixtures/ipc/int32.arrow");
-const ARROW_UNSIGNED: &[u8] =
-    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/unsigned.arrow");
-const ARROW_NESTED: &[u8] = include_bytes!("../../vesper-grammar/tests/fixtures/ipc/nested.arrow");
+    include_bytes!("../../../tests/fixtures/arrow-ipc/dictionary.arrow");
+const ARROW_INT32: &[u8] = include_bytes!("../../../tests/fixtures/arrow-ipc/int32.arrow");
+const ARROW_UNSIGNED: &[u8] = include_bytes!("../../../tests/fixtures/arrow-ipc/unsigned.arrow");
+const ARROW_NESTED: &[u8] = include_bytes!("../../../tests/fixtures/arrow-ipc/nested.arrow");
 const ARROW_CUSTOM_METADATA: &[u8] =
-    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/custom-metadata.arrow");
+    include_bytes!("../../../tests/fixtures/arrow-ipc/custom-metadata.arrow");
 
 /// Two fields: a `u64` and a `string`.
 const PB_SCHEMA: &[u8] = br#"{"profile":"vesper.protobuf.explicit-presence/1","root":0,"messages":[{"fields":[{"number":1,"kind":"u64"},{"number":2,"kind":"string"}]}]}"#;

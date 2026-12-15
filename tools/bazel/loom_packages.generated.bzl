@@ -106,6 +106,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-front",
     "packages/vesper-git-baseline",
     "packages/vesper-git-baseline/archive",
+    "packages/vesper-grammar",
     "packages/vesper-ir-check",
     "packages/vesper-ir-inline",
     "packages/vesper-ir-opt",
