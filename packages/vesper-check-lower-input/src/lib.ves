@@ -62,7 +62,7 @@ use @vesper/ast::{StmtNode};
 use @vesper/check-core-typing::str_results::{StrResults, str_results};
 use @vesper/check-core-typing::handlers::{handler_row};
 use @vesper/check-core-typing::moves::{moves_end, moves_exact, moves_len, moves_names, moves_start};
-use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
+use @vesper/check-data::input::{Ctx, Reader, ctx_clone_in_heap, put_world, read_ctx};
 use @vesper/check-data::types::{Types, TyKind, default_type};
 use @vesper/check-data::util::{copy_seq, push_decimal, stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-data::world::{SpanRow, find_span};
@@ -86,7 +86,7 @@ use @vesper/check-diagnostics::linear::{
     span_start
 };
 use @vesper/check-diagnostics::telemetry::{telemetry_rows};
-use @vesper/check-data::diag::{Diags, diags_new};
+use @vesper/check-data::diag::{Diags, diags_clone, diags_new};
 use @vesper/check-diagnostics::trace::{
     TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, merge_diags, trace_rows
 };
@@ -101,7 +101,7 @@ use @vesper/check-diagnostics::pact_ast::{NO_BUILTINS, pact_pass1_ast};
 use @vesper/check-effects::{check_effects_bytes};
 use @vesper/check-fip::{check_fip_bytes};
 use @vesper/check-loops-atomics::{AtomicsSplit, check_atomics_bytes, check_atomics_split_bytes};
-use @vesper/check-regions-seqs::{post_world_bytes, regions_seqs_world_bytes};
+use @vesper/check-regions-seqs::{PostWorld, post_world_bytes, regions_seqs_world_bytes};
 use @vesper/check-regions-seqs::isa::{isa_text_of};
 use @vesper/check-regions-seqs::strings::{StrBodies, str_bodies_new};
 use @vesper/check-tensor-types::{TensorDiagnostics, TensorStage, elaborate_module};
@@ -231,6 +231,9 @@ const NO_JSON_EXTRAS: u64 = 0;
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u32 = 8;
 const BYTE_MASK: u64 = 255;
+
+// The mark of a heap that does not move (a native build): nothing is reclaimed.
+const NO_HEAP_MARK: u64 = 0;
 
 fn status(code: u64) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u64]();
@@ -1408,19 +1411,35 @@ fn lower_typed(inout t: Typed) -> LowerInput {
 // rewrites it): `PRODUCED`, the context core typing ends with, then the
 // fip task section (fip.ves), or a decline code.
 fn fip_stream(inout t: Typed, mutant: u64) -> ChunkSeq[u64] {
-    let section = fip_section(inout t.ck.ctx, in t.w, mutant);
-    if section.bodies != t.checked {
+    fip_stream_in(inout t.ck.ctx, in t.w, t.checked, mutant)
+}
+
+fn fip_stream_in(inout ctx: Ctx, in w: Collected, checked: u64, mutant: u64) -> ChunkSeq[u64] {
+    let section = fip_section(inout ctx, in w, mutant);
+    if section.bodies != checked {
         return status(DECLINED_UNCHECKED);
     }
     if section.wide {
         return status(DECLINED_ROWS);
     }
     let mut r#out = status(PRODUCED);
-    put_names(inout r#out, in t.ck.ctx.names);
-    put_types(inout r#out, in t.ck.ctx.types);
-    put_world(in t.ck.ctx.world, inout r#out);
+    put_names(inout r#out, in ctx.names);
+    put_types(inout r#out, in ctx.types);
+    put_world(in ctx.world, inout r#out);
     r#out.extend(in section.words.as_slice());
     r#out
+}
+
+// `fip_check` of the stream of `t`'s world as written, run in a scratch copy
+// of the context whose garbage the heap reset frees (see `effects_check`).
+fn fip_checked(inout t: Typed) -> ChunkSeq[u64] {
+    let base = stage2_heap_mark();
+    if base == NO_HEAP_MARK {
+        return fip_check(in fip_stream(inout t, fip_as_written()));
+    }
+    let mut ctx = ctx_clone_in_heap(in t.ck.ctx);
+    let input = fip_stream_in(inout ctx, in t.w, t.checked, fip_as_written());
+    compact_words(base, in fip_check(in input))
 }
 
 // @vesper/check-fip's input of `source` after `PRODUCED`, or a decline
@@ -1485,7 +1504,11 @@ pub fn fip_mutants_from_source(in source: Str) -> ChunkSeq[u64] {
 // world section (regions.ves), or a decline code. The task reads no
 // bodies, so a world core typing checked cleanly needs no body count.
 fn regions_stream(inout t: Typed, mutant: u64) -> ChunkSeq[u64] {
-    let section = regions_section(inout t.ck.ctx, in t.w, mutant);
+    regions_stream_in(inout t.ck.ctx, in t.w, mutant)
+}
+
+fn regions_stream_in(inout ctx: Ctx, in w: Collected, mutant: u64) -> ChunkSeq[u64] {
+    let section = regions_section(inout ctx, in w, mutant);
     if section.mismatch == regions_adt_mismatch() {
         return status(DECLINED_ADT_TABLE);
     }
@@ -1496,11 +1519,63 @@ fn regions_stream(inout t: Typed, mutant: u64) -> ChunkSeq[u64] {
         return status(DECLINED_ADT_TABLE);
     }
     let mut r#out = status(PRODUCED);
-    put_names(inout r#out, in t.ck.ctx.names);
-    put_types(inout r#out, in t.ck.ctx.types);
+    put_names(inout r#out, in ctx.names);
+    put_types(inout r#out, in ctx.types);
     put_world(in section.world, inout r#out);
     r#out.extend(in section.words.as_slice());
     r#out
+}
+
+// The world rules' rows of a typed world, or the stream's decline code in
+// `first`.
+struct RegionRows {
+    first: u64,
+    world: PostWorld,
+}
+
+fn no_world() -> PostWorld {
+    PostWorld { tiled: diags_new(), seq: diags_new(), strings: diags_new(), str_result: false }
+}
+
+fn region_rows_clone(in rows: RegionRows) -> RegionRows {
+    RegionRows {
+        first: rows.first,
+        world: PostWorld {
+            tiled: diags_clone(in rows.world.tiled),
+            seq: diags_clone(in rows.world.seq),
+            strings: diags_clone(in rows.world.strings),
+            str_result: rows.world.str_result,
+        },
+    }
+}
+
+fn region_rows_in(inout ctx: Ctx, in w: Collected, in bodies: StrBodies) -> RegionRows {
+    let regions = regions_stream_in(inout ctx, in w, regions_as_written());
+    let first = word_at(in regions, 0);
+    if first != PRODUCED {
+        return RegionRows { first: first, world: no_world() };
+    }
+    let world_bytes = le_bytes(in regions, 1);
+    RegionRows { first: PRODUCED, world: post_world_bytes(in world_bytes.as_slice(), in bodies) }
+}
+
+// `region_rows_in` over a scratch copy of the context: the stream, its bytes
+// and the checks' garbage are freed by the heap reset, only the rows stay.
+fn region_rows(inout t: Typed, in bodies: StrBodies) -> RegionRows {
+    let base = stage2_heap_mark();
+    if base == NO_HEAP_MARK {
+        return region_rows_in(inout t.ck.ctx, in t.w, in bodies);
+    }
+    let mut ctx = ctx_clone_in_heap(in t.ck.ctx);
+    let rows = region_rows_in(inout ctx, in t.w, in bodies);
+    let top = stage2_heap_mark();
+    let high = region_rows_clone(in rows);
+    let need = stage2_heap_mark() -% top;
+    if top < base || need > top -% base {
+        return high;
+    }
+    stage2_heap_reset(base);
+    region_rows_clone(in high)
 }
 
 // @vesper/check-regions-seqs' world task input of `source` after
@@ -1938,11 +2013,20 @@ pub fn lower_check_words(in source: Str) -> ChunkSeq[u64] {
 // tests/common/effects_words.rs): `PRODUCED`, the context core typing ends
 // with, then the task section (effects.ves), or a decline code.
 fn effects_stream(inout t: Typed) -> ChunkSeq[u64] {
-    let section = effects_section(inout t.ck.ctx, in t.w, in t.ck.calls, in t.ck.call_vars);
+    effects_stream_in(inout t.ck.ctx, in t.w, in t.ck.calls, in t.ck.call_vars)
+}
+
+fn effects_stream_in(
+    inout ctx: Ctx,
+    in w: Collected,
+    in calls: ChunkSeq[u64],
+    in vars: ChunkSeq[u32]
+) -> ChunkSeq[u64] {
+    let section = effects_section(inout ctx, in w, in calls, in vars);
     let mut r#out = status(PRODUCED);
-    put_names(inout r#out, in t.ck.ctx.names);
-    put_types(inout r#out, in t.ck.ctx.types);
-    put_world(in t.ck.ctx.world, inout r#out);
+    put_names(inout r#out, in ctx.names);
+    put_types(inout r#out, in ctx.types);
+    put_world(in ctx.world, inout r#out);
     r#out.extend(in section.as_slice());
     r#out
 }
@@ -1951,7 +2035,20 @@ fn effects_stream(inout t: Typed) -> ChunkSeq[u64] {
 // diagnostics as `check_effects_bytes` packs them (`pack_text` of
 // `write_bin`), or the stream's decline code.
 fn effects_check(inout t: Typed) -> ChunkSeq[u64] {
-    let input = effects_stream(inout t);
+    let base = stage2_heap_mark();
+    if base == NO_HEAP_MARK {
+        let input = effects_stream(inout t);
+        return effects_checked(in input);
+    }
+    // The stream interns the names and types it writes. It does so into a
+    // copy of the context, so that everything the phase allocates lies above
+    // `base` and is freed with the heap reset: only the answer is kept.
+    let mut ctx = ctx_clone_in_heap(in t.ck.ctx);
+    let input = effects_stream_in(inout ctx, in t.w, in t.ck.calls, in t.ck.call_vars);
+    compact_words(base, in effects_checked(in input))
+}
+
+fn effects_checked(in input: ChunkSeq[u64]) -> ChunkSeq[u64] {
     let first = word_at(in input, 0);
     if first != PRODUCED {
         return status(first);
@@ -2229,6 +2326,53 @@ fn post_atomics(in lowering: LowerInput, in w: Collected, checked: u64) -> Chunk
     compact_words(base, in words)
 }
 
+// The atomics world rules' answer, or the stream's decline code in `first`.
+struct AtomicsRows {
+    first: u64,
+    split: AtomicsSplit,
+}
+
+fn atomics_split_clone(in split: AtomicsSplit) -> AtomicsSplit {
+    AtomicsSplit { world: copy_seq(in split.world), program: copy_seq(in split.program) }
+}
+
+fn atomics_rows_clone(in rows: AtomicsRows) -> AtomicsRows {
+    AtomicsRows { first: rows.first, split: atomics_split_clone(in rows.split) }
+}
+
+fn atomics_plain_in(inout ctx: Ctx, in w: Collected, checked: u64) -> AtomicsRows {
+    let empty = program_new();
+    let atomics = atomics_stream(inout ctx, in w, checked, atomics_as_written(), in empty, false);
+    let first = word_at(in atomics, 0);
+    if first != PRODUCED {
+        return AtomicsRows {
+            first: first,
+            split: AtomicsSplit { world: ChunkSeq::new[u8](), program: ChunkSeq::new[u8]() }
+        };
+    }
+    let bytes = le_bytes(in atomics, 1);
+    AtomicsRows { first: PRODUCED, split: check_atomics_split_bytes(in bytes.as_slice()) }
+}
+
+// The atomics rules of a world without the atomic prelude, over a scratch
+// copy of the context whose garbage the heap reset frees (see `region_rows`).
+fn atomics_plain(inout t: Typed) -> AtomicsRows {
+    let base = stage2_heap_mark();
+    if base == NO_HEAP_MARK {
+        return atomics_plain_in(inout t.ck.ctx, in t.w, t.checked);
+    }
+    let mut ctx = ctx_clone_in_heap(in t.ck.ctx);
+    let rows = atomics_plain_in(inout ctx, in t.w, t.checked);
+    let top = stage2_heap_mark();
+    let high = atomics_rows_clone(in rows);
+    let need = stage2_heap_mark() -% top;
+    if top < base || need > top -% base {
+        return high;
+    }
+    stage2_heap_reset(base);
+    atomics_rows_clone(in high)
+}
+
 fn read_atomics(in words: ChunkSeq[u64]) -> AtomicsSplit {
     let base = stage2_heap_mark();
     let bytes = le_bytes(in words, 1);
@@ -2283,14 +2427,13 @@ fn post_checks_typed(
         }
         post.add_isa_lines(in text.as_slice());
     }
-    let regions = regions_stream(inout t, regions_as_written());
-    let first = word_at(in regions, 0);
-    if first != PRODUCED {
-        return post_declined_code(first);
-    }
-    let world_bytes = le_bytes(in regions, 1);
     let results = str_results(in t.ck);
-    let world = post_world_bytes(in world_bytes.as_slice(), in str_bodies(in t.ck, in results));
+    let bodies = str_bodies(in t.ck, in results);
+    let rows = region_rows(inout t, in bodies);
+    if rows.first != PRODUCED {
+        return post_declined_code(rows.first);
+    }
+    let world = rows.world;
     if world.str_result && results.unknown {
         return post_declined(REASON_STR_RESULT);
     }
@@ -2298,18 +2441,25 @@ fn post_checks_typed(
     post.add_diags(in world.seq);
     post.add_diags(in world.strings);
     let p = preludes(in t.w);
-    let atomics = if p.atomic {
+    let answer = if p.atomic {
         let lowering = lower_typed(inout t);
-        post_atomics(in lowering, in t.w, t.checked)
+        let atomics = post_atomics(in lowering, in t.w, t.checked);
+        let atomics_first = word_at(in atomics, 0);
+        if atomics_first != PRODUCED {
+            AtomicsRows {
+                first: atomics_first,
+                split: AtomicsSplit { world: ChunkSeq::new[u8](), program: ChunkSeq::new[u8]() }
+            }
+        } else {
+            AtomicsRows { first: PRODUCED, split: read_atomics(in atomics) }
+        }
     } else {
-        let empty = program_new();
-        atomics_stream(inout t.ck.ctx, in t.w, t.checked, atomics_as_written(), in empty, false)
+        atomics_plain(inout t)
     };
-    let atomics_first = word_at(in atomics, 0);
-    if atomics_first != PRODUCED {
-        return post_declined_code(atomics_first);
+    if answer.first != PRODUCED {
+        return post_declined_code(answer.first);
     }
-    let split = read_atomics(in atomics);
+    let split = answer.split;
     post.add_lines(in split.world.as_slice());
     if post.len() == 0 {
         // `regions::check_world`, then `fip::check_world`: both run while
@@ -2326,7 +2476,7 @@ fn post_checks_typed(
                 Option::None => return post_declined(REASON_REWIND),
             }
         }
-        let fip = fip_check(in fip_stream(inout t, fip_as_written()));
+        let fip = fip_checked(inout t);
         let fip_first = word_at(in fip, 0);
         if fip_first != PRODUCED {
             return post_declined_code(fip_first);
