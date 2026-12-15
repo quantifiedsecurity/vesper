@@ -1737,7 +1737,11 @@ impl HygieneHost {
             return Err(TypedError::Category);
         }
         budget.parse(tokens.len())?;
-        cap(term_height(&shape)?, budget.limits.max_depth, "depth")?;
+        cap(
+            shape_facts(&shape, &token_symbols(&tokens))?.height,
+            budget.limits.max_depth,
+            "depth",
+        )?;
         let mut parameter_tokens = Vec::with_capacity(parameter_count);
         for span in parameter_spans {
             parameter_tokens.push(tokens.len());
@@ -1931,41 +1935,90 @@ fn pre_resolve(
     }
     walk(host, module, package, tree, items, &mut Vec::new(), budget)
 }
-fn term_height(n: &ExprShape) -> Result<usize, TypedError> {
-    Ok(match n {
-        ExprShape::Ref { .. } | ExprShape::Literal { .. } => 1,
-        ExprShape::Tuple { values, .. } => {
-            let mut height = 0;
-            for value in values {
-                height = height.max(term_height(value)?);
-            }
-            add(height, 1)?
+/// The post-order rows of a shape, in the layout `typed_parse` answers with
+/// (a shape has no slots).
+fn encode_shape(n: &ExprShape, rows: &mut Vec<u64>) {
+    use crate::port::*;
+    match n {
+        ExprShape::Ref { tokens } => {
+            rows.push(PARSE_ROW_REF);
+            rows.push(tokens.len() as u64);
+            rows.extend(tokens.iter().map(|i| *i as u64));
         }
-        ExprShape::Call { callee, args, .. } => {
-            let mut h = term_height(callee)?;
-            for a in args {
-                h = h.max(term_height(a)?);
+        ExprShape::Literal { token } => rows.extend([PARSE_ROW_LIT, *token as u64]),
+        ExprShape::Tuple {
+            open,
+            close,
+            values,
+        } => {
+            for value in values {
+                encode_shape(value, rows);
             }
-            add(h, 1)?
+            rows.extend([
+                PARSE_ROW_TUPLE,
+                *open as u64,
+                *close as u64,
+                values.len() as u64,
+            ]);
+        }
+        ExprShape::Call {
+            callee,
+            open,
+            close,
+            args,
+        } => {
+            encode_shape(callee, rows);
+            for a in args {
+                encode_shape(a, rows);
+            }
+            rows.extend([
+                PARSE_ROW_CALL,
+                *open as u64,
+                *close as u64,
+                args.len() as u64,
+            ]);
         }
         ExprShape::Block {
-            statements, tail, ..
+            open,
+            close,
+            statements,
+            tail,
         } => {
-            let mut h = if let Some(t) = tail {
-                term_height(t)?
-            } else {
-                1
-            };
-            for s in statements.iter().rev() {
-                let value = match s {
-                    ExprStatement::Let { value, .. } => value,
-                    ExprStatement::Expr(e) => e,
-                };
-                h = add(h.max(term_height(value)?), 1)?;
+            for s in statements {
+                match s {
+                    ExprStatement::Let { binder, value } => {
+                        encode_shape(value, rows);
+                        rows.extend([PARSE_ROW_LET, *binder as u64]);
+                    }
+                    ExprStatement::Expr(e) => {
+                        encode_shape(e, rows);
+                        rows.push(PARSE_ROW_EXPR);
+                    }
+                }
             }
-            add(h, 1)?
+            if let Some(t) = tail {
+                encode_shape(t, rows);
+            }
+            rows.extend([
+                PARSE_ROW_BLOCK,
+                *open as u64,
+                *close as u64,
+                statements.len() as u64,
+                u64::from(tail.is_some()),
+            ]);
         }
-    })
+    }
+}
+/// The height of the term a shape lowers to, and the most `let` binders of
+/// the shape that spell one name; `symbols` is the interned text of each
+/// token the shape refers to.
+fn shape_facts(shape: &ExprShape, symbols: &[u64]) -> Result<crate::port::TreeFacts, TypedError> {
+    let mut rows = Vec::new();
+    encode_shape(shape, &mut rows);
+    crate::port::typed_tree_facts(&rows, symbols).ok_or(TypedError::Structural)
+}
+fn token_symbols(tokens: &[HostToken]) -> Vec<u64> {
+    tokens.iter().map(|t| u64::from(t.text().0)).collect()
 }
 fn resolution_work(
     host: &HygieneHost,
@@ -1982,50 +2035,7 @@ fn resolution_work(
         .map(|g| host.globals.iter().filter(|h| h.symbol == g.symbol).count())
         .max()
         .unwrap_or(0);
-    fn binders(n: &ExprShape, out: &mut Vec<usize>) {
-        match n {
-            ExprShape::Block {
-                statements, tail, ..
-            } => {
-                for s in statements {
-                    match s {
-                        ExprStatement::Let { binder, value } => {
-                            out.push(*binder);
-                            binders(value, out)
-                        }
-                        ExprStatement::Expr(e) => binders(e, out),
-                    }
-                }
-                if let Some(t) = tail {
-                    binders(t, out)
-                }
-            }
-            ExprShape::Call { callee, args, .. } => {
-                binders(callee, out);
-                for a in args {
-                    binders(a, out)
-                }
-            }
-            ExprShape::Tuple { values, .. } => {
-                for value in values {
-                    binders(value, out);
-                }
-            }
-            ExprShape::Ref { .. } | ExprShape::Literal { .. } => {}
-        }
-    }
-    let mut locals = Vec::new();
-    binders(shape, &mut locals);
-    let local_duplicates = locals
-        .iter()
-        .map(|i| {
-            locals
-                .iter()
-                .filter(|j| tokens[**j].text() == tokens[*i].text())
-                .count()
-        })
-        .max()
-        .unwrap_or(0);
+    let local_duplicates = shape_facts(shape, &token_symbols(tokens))?.local_duplicates;
     // Parameter names are distinct, so at most one more same-name binding is
     // a candidate. All parameter scans and added initial scope depth are paid.
     charge_resolution_tail_work(
@@ -2390,6 +2400,47 @@ mod port_tests {
             assert_eq!(tree, case["tree"].as_str().unwrap(), "{case}");
             assert_eq!(budget.remaining, number("remaining"), "{case}");
             assert_eq!(budget.metadata_used, number("metadata_used"), "{case}");
+        }
+    }
+
+    /// The Vesper tree facts answer what the Rust `term_height` and binder
+    /// scan of `resolution_work` answered when port/typed_tree.json was
+    /// recorded (main 9a863e79): the height of the lowered term and the most
+    /// `let` binders spelling one name, for every shape of port/typed_parse.json
+    /// and ten hand-made binder cases.
+    #[test]
+    fn typed_tree_facts_match_the_recorded_rust_functions() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../port/typed_tree.json")).unwrap();
+        assert!(cases.len() > 500);
+        for case in &cases {
+            let tokens: Vec<&str> = case["tokens"].as_str().unwrap().split(' ').collect();
+            let views: Vec<View> = tokens.iter().map(|t| parse_view(t)).collect();
+            let mut budget = TypedBudget::new(TypedLimits::HARD).unwrap();
+            let shape = shape(parse(&views, &mut budget).unwrap()).unwrap();
+            // Two tokens share a symbol exactly when they spell the same.
+            let mut names: Vec<&str> = Vec::new();
+            let symbols: Vec<u64> = tokens
+                .iter()
+                .map(|t| match names.iter().position(|n| n == t) {
+                    Some(i) => i as u64,
+                    None => {
+                        names.push(t);
+                        names.len() as u64 - 1
+                    }
+                })
+                .collect();
+            let facts = shape_facts(&shape, &symbols).unwrap();
+            assert_eq!(
+                facts.height as u64,
+                case["height"].as_u64().unwrap(),
+                "{case}"
+            );
+            assert_eq!(
+                facts.local_duplicates as u64,
+                case["duplicates"].as_u64().unwrap(),
+                "{case}"
+            );
         }
     }
 

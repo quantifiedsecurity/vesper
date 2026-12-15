@@ -50,6 +50,7 @@ unsafe extern "C" {
     fn vesper_forge_fg_typed_resolution_head_status(remaining: i64, globals: i64, max_input_tokens: i64, tokens_len: i64, ptr_size: i64, metadata_used: i64, max_metadata_bytes: i64) -> i64;
     fn vesper_forge_fg_typed_resolution_tail_work(remaining: i64, tokens_len: i64, parameters: i64, global_dups: i64, local_dups: i64, max_depth: i64, max_val: i64) -> i64;
     fn vesper_forge_fg_typed_string_ok(token: *mut u64) -> i64;
+    fn vesper_forge_fg_typed_tree_facts(rows: *mut u64, symbols: *mut u64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `forge`.
@@ -404,4 +405,13 @@ pub fn fg_typed_string_ok(token: &[u8]) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(token, |view_token| unsafe { vesper_forge_fg_typed_string_ok(view_token) });
     raw != 0
+}
+
+/// Calls `fg_typed_tree_facts` of the Vesper library `forge` (`vesper_forge_fg_typed_tree_facts`).
+pub fn fg_typed_tree_facts(rows: &[u64], symbols: &[u64]) -> Vec<u64> {
+    // SAFETY: `vesper_forge_fg_typed_tree_facts` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(rows, |view_rows| vesper_port_abi::with_slice(symbols, |view_symbols| unsafe { vesper_forge_fg_typed_tree_facts(view_rows, view_symbols) }));
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }

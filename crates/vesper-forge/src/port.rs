@@ -1513,6 +1513,30 @@ pub(crate) fn typed_parse(
     }
 }
 
+// The answer of `fg_typed_tree_facts` (vesper/src/typed_tree.ves).
+const TREE_FACTS_OK: u64 = 0;
+const TREE_FACTS_STATUS: usize = 0;
+const TREE_FACTS_HEIGHT: usize = 1;
+const TREE_FACTS_DUPLICATES: usize = 2;
+
+/// What the Vesper tree scan read off one shape.
+pub(crate) struct TreeFacts {
+    /// The height of the term the shape lowers to.
+    pub(crate) height: usize,
+    /// The most `let` binders of the shape that spell one name.
+    pub(crate) local_duplicates: usize,
+}
+
+/// The facts of the shape whose post-order rows are `rows`; `symbols` is the
+/// interned text of each token. `None` when the rows are not a shape.
+pub(crate) fn typed_tree_facts(rows: &[u64], symbols: &[u64]) -> Option<TreeFacts> {
+    let raw = binding::fg_typed_tree_facts(rows, symbols);
+    (raw[TREE_FACTS_STATUS] == TREE_FACTS_OK).then(|| TreeFacts {
+        height: u(raw[TREE_FACTS_HEIGHT]),
+        local_duplicates: u(raw[TREE_FACTS_DUPLICATES]),
+    })
+}
+
 /// Whether the string-literal token `text` decodes.
 pub(crate) fn typed_string_ok(text: &str) -> bool {
     binding::fg_typed_string_ok(text.as_bytes())
