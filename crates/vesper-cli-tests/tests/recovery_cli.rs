@@ -505,8 +505,6 @@ fn incomplete_calls_and_missing_braces_keep_real_independent_siblings() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn comments_strings_and_opaque_payloads_cannot_mint_sibling_declarations() {
     for (source, expected, opaque_kind) in [
         (

@@ -499,8 +499,6 @@ fn shadowed_binding_causes_do_not_point_back_to_consumed_outer_owner() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn eof_and_empty_metadata_stay_exact_in_stdio_and_client_labels_are_not_authority() {
     for source in [
         "// 🦀\r\nfn main(){\r\n",

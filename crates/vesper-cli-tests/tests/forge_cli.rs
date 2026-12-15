@@ -488,8 +488,6 @@ fn package_and_bounded_policy_configuration_cannot_supply_approval_or_unknown_gr
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn ordinary_check_and_lsp_never_implicitly_expand_unchecked_original_source() {
     let fixture = Fixture::new(KEEP);
     let old = support::command(&binary())
