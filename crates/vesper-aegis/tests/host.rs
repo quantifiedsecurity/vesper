@@ -297,3 +297,26 @@ fn snapshot_copies_validated_length_into_private_region() {
     host.read(0, 0, &mut out);
     assert_eq!(out, [0u8; 32], "scrub clears the slot");
 }
+
+#[test]
+fn private_region_hands_out_exactly_its_capacity() {
+    let mut region = PrivateRegion::with_capacity(8);
+    assert_eq!(region.alloc(8).unwrap().as_slice().len(), 8);
+    assert_eq!(region.used(), 8);
+    assert_eq!(
+        region.alloc(1).unwrap_err(),
+        TeeError::PrivateRegionExhausted { need: 1, free: 0 }
+    );
+    region.reset();
+    assert_eq!(region.used(), 0);
+    assert_eq!(region.alloc(0).unwrap().as_slice().len(), 0);
+    assert_eq!(region.alloc(5).unwrap().as_slice().len(), 5);
+    assert_eq!(region.alloc(3).unwrap().as_slice().len(), 3);
+    assert_eq!(
+        region.alloc(usize::MAX).unwrap_err(),
+        TeeError::PrivateRegionExhausted {
+            need: usize::MAX,
+            free: 0
+        }
+    );
+}

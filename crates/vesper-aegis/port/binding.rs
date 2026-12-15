@@ -163,6 +163,13 @@ unsafe extern "C" {
     fn vesper_aegis_gpa_pages(iv: *mut u64, count: i64) -> i64;
     fn vesper_aegis_gpa_remove(iv: *mut u64, count: i64, s: i64, e: i64) -> i64;
     fn vesper_aegis_host_accept_mmap(iv: *mut u64, count: i64, win_start: i64, win_end: i64, addr: i64, len: i64, req_len: i64) -> i64;
+    fn vesper_aegis_host_flush_fits(head_len: i64, body_len: i64, cap: i64) -> i64;
+    fn vesper_aegis_host_grant_is_ours(issuer: i64, ledger_issuer: i64) -> i64;
+    fn vesper_aegis_host_grant_slot(granted: *mut u64, slot: i64) -> i64;
+    fn vesper_aegis_host_len_within(reported: i64, limit: i64) -> i64;
+    fn vesper_aegis_host_region_alloc(used: i64, cap: i64, len: i64) -> i64;
+    fn vesper_aegis_host_release_slot(granted: *mut u64, slot: i64) -> i64;
+    fn vesper_aegis_host_slot_granted(granted: *mut u64, slot: i64) -> i64;
     fn vesper_aegis_host_unmap(iv: *mut u64, count: i64, win_start: i64, win_end: i64, addr: i64, len: i64) -> i64;
     fn vesper_aegis_host_validate_clock(has_prev: i64, prev: i64, max_step: i64, reported: i64) -> i64;
     fn vesper_aegis_intel_all_ge(a: *mut u64, b: *mut u64) -> i64;
@@ -655,6 +662,69 @@ pub fn host_accept_mmap(iv: &mut [u64], count: u64, win_start: u64, win_end: u64
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(iv, |view_iv| unsafe { vesper_aegis_host_accept_mmap(view_iv, count as i64, win_start as i64, win_end as i64, addr as i64, len as i64, req_len as i64) });
+    raw as u64
+}
+
+/// Calls `host_flush_fits` of the Vesper library `aegis` (`vesper_aegis_host_flush_fits`).
+pub fn host_flush_fits(head_len: u64, body_len: u64, cap: u64) -> u64 {
+    // SAFETY: `vesper_aegis_host_flush_fits` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_host_flush_fits(head_len as i64, body_len as i64, cap as i64) };
+    raw as u64
+}
+
+/// Calls `host_grant_is_ours` of the Vesper library `aegis` (`vesper_aegis_host_grant_is_ours`).
+pub fn host_grant_is_ours(issuer: u64, ledger_issuer: u64) -> u64 {
+    // SAFETY: `vesper_aegis_host_grant_is_ours` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_host_grant_is_ours(issuer as i64, ledger_issuer as i64) };
+    raw as u64
+}
+
+/// Calls `host_grant_slot` of the Vesper library `aegis` (`vesper_aegis_host_grant_slot`).
+pub fn host_grant_slot(granted: &mut [u8], slot: u64) -> u64 {
+    // SAFETY: `vesper_aegis_host_grant_slot` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(granted, |view_granted| unsafe { vesper_aegis_host_grant_slot(view_granted, slot as i64) });
+    raw as u64
+}
+
+/// Calls `host_len_within` of the Vesper library `aegis` (`vesper_aegis_host_len_within`).
+pub fn host_len_within(reported: u64, limit: u64) -> u64 {
+    // SAFETY: `vesper_aegis_host_len_within` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_host_len_within(reported as i64, limit as i64) };
+    raw as u64
+}
+
+/// Calls `host_region_alloc` of the Vesper library `aegis` (`vesper_aegis_host_region_alloc`).
+pub fn host_region_alloc(used: u64, cap: u64, len: u64) -> u64 {
+    // SAFETY: `vesper_aegis_host_region_alloc` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_host_region_alloc(used as i64, cap as i64, len as i64) };
+    raw as u64
+}
+
+/// Calls `host_release_slot` of the Vesper library `aegis` (`vesper_aegis_host_release_slot`).
+pub fn host_release_slot(granted: &mut [u8], slot: u64) -> () {
+    // SAFETY: `vesper_aegis_host_release_slot` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(granted, |view_granted| unsafe { vesper_aegis_host_release_slot(view_granted, slot as i64) });
+    { let _ = raw; }
+}
+
+/// Calls `host_slot_granted` of the Vesper library `aegis` (`vesper_aegis_host_slot_granted`).
+pub fn host_slot_granted(granted: &[u8], slot: u64) -> u64 {
+    // SAFETY: `vesper_aegis_host_slot_granted` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(granted, |view_granted| unsafe { vesper_aegis_host_slot_granted(view_granted, slot as i64) });
     raw as u64
 }
 

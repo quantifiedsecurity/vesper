@@ -321,6 +321,29 @@ expressed in Vesper source until Vault's secret slots, atomics in source
 (#1037) and callbacks (G5) exist there. Moving the rest of part 3b is
 blocked on those, not on this crate.
 
+## Part 3b: the aperture's decisions
+
+`vesper/src/host.ves` also decides the bounce aperture's bookkeeping, and
+`src/host.rs` acts on the verdicts: the grant table (`grant_slot`,
+`release_slot`, `slot_granted`: one byte per slot, a second grant or a slot
+out of range is refused), the host-reported length and byte-count bound
+(`len_within`), the private region's allocation arithmetic (`region_alloc`),
+whether a sealed frame fits a slot (`flush_fits`) and whether a grant came
+from this aperture (`grant_is_ours`). Divergence checks `aperture_grant`,
+`aperture_len`, `aperture_region`, `aperture_flush` and `aperture_issuer` are
+each caught by one named test (`bounce_grants_are_linear_and_audited`,
+`length_and_byte_count_validators`,
+`private_region_hands_out_exactly_its_capacity`,
+`reply_flush_must_fit_the_slot_exactly`); every other host, gate, toctou and
+zero_alloc test passes unchanged.
+
+Still Rust, and why: the shared cells (atomic bytes a hypervisor thread
+writes while the gate copies them), the `Drop`-based grant obligations and
+the leak ledger's atomic counters. Vesper reaches foreign memory only
+through atomic views of a `.vsys` mapping (`tests/ffi/foreign_atomics`), so
+moving them is the next slice: an aperture mapping behind the shim, and the
+ledger as `Atomic[u64]` cells.
+
 Re-checked 2026-12-15: two of the three blockers were stale. `Atomic[T]` is
 in source (#1037 closed; the pulse and ebpf ports use it), and "G5" is the
 JIT library loader, not a callback feature. The gate's `evaluate` callback

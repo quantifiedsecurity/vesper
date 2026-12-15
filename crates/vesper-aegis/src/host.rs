@@ -71,7 +71,7 @@ impl<T: Copy> UntrustedHostVal<T> {
 impl UntrustedHostVal<u32> {
     /// A length in `0..=cap`.
     pub fn validate_len(self, cap: u32) -> Result<u32, TeeError> {
-        if self.raw_bits > cap {
+        if crate::port::vesper::host_len_within(self.raw_bits.into(), cap.into()) != WITHIN {
             return Err(TeeError::HostLengthOutOfRange {
                 reported: self.raw_bits.into(),
                 cap: cap.into(),
@@ -84,7 +84,7 @@ impl UntrustedHostVal<u32> {
 impl UntrustedHostVal<u64> {
     /// A transferred byte count, which must not exceed what was requested.
     pub fn validate_byte_count(self, requested: u64) -> Result<u64, TeeError> {
-        if self.raw_bits > requested {
+        if crate::port::vesper::host_len_within(self.raw_bits, requested) != WITHIN {
             return Err(TeeError::HostByteCountExceedsRequest {
                 reported: self.raw_bits,
                 requested,
@@ -102,6 +102,20 @@ const CLOCK_NON_MONOTONIC: u64 = 1;
 /// Results of `accept_mmap` and `unmap` in `@vesper/aegis::host` other than
 /// the new interval count (vesper/src/host.ves `MMAP_ERR_*`).
 const MMAP_ERR_INVALID: u64 = u64::MAX;
+
+/// Verdicts of `len_within` and `flush_fits` (vesper/src/host.ves): within
+/// bounds; any other value is out of range.
+const WITHIN: u64 = 0;
+/// Verdict of `grant_slot`: the slot was free and is now granted.
+const GRANT_OK: u64 = 0;
+/// `region_alloc` answer when the private region cannot hold the request.
+const REGION_EXHAUSTED: u64 = u64::MAX;
+/// Grant table cell of a free slot (`SLOT_FREE` in host.ves).
+const SLOT_FREE: u8 = 0;
+/// `slot_granted` answer for a slot that is free or out of range.
+const NOT_GRANTED: u64 = 0;
+/// `grant_is_ours` answer for a grant from another aperture.
+const FOREIGN: u64 = 0;
 const MMAP_ERR_CONFLICT: u64 = u64::MAX - 1;
 
 /// Rejects host clocks that go backwards or jump too far (time is `u64`
@@ -286,7 +300,8 @@ impl HostSide {
 #[derive(Debug)]
 pub struct BounceAperture {
     shared: Arc<SharedMemory>,
-    granted: Vec<bool>,
+    /// One byte per slot, kept by `@vesper/aegis::host` (`SLOT_*`).
+    granted: Vec<u8>,
     ledger: Arc<Ledger>,
 }
 
@@ -340,7 +355,7 @@ impl BounceAperture {
                 bytes: (0..n).map(|_| AtomicU8::new(0)).collect(),
                 slot_cap,
             }),
-            granted: vec![false; slots as usize],
+            granted: vec![SLOT_FREE; slots as usize],
             ledger: Ledger::new(),
         }
     }
@@ -353,21 +368,20 @@ impl BounceAperture {
 
     /// Lease slot `slot_idx` for one host exchange.
     pub fn grant(&mut self, slot_idx: u32) -> Result<HostBounceGrant, TeeError> {
-        match self.granted.get_mut(slot_idx as usize) {
-            Some(g) if !*g => {
-                *g = true;
-                Ok(HostBounceGrant {
-                    slot_idx,
-                    byte_cap: self.shared.slot_cap,
-                    obligation: Obligation::new(&self.ledger),
-                })
-            }
+        match crate::port::vesper::host_grant_slot(&mut self.granted, slot_idx.into()) {
+            GRANT_OK => Ok(HostBounceGrant {
+                slot_idx,
+                byte_cap: self.shared.slot_cap,
+                obligation: Obligation::new(&self.ledger),
+            }),
             _ => Err(TeeError::BadBounceSlot { slot_idx }),
         }
     }
 
     fn cells(&self, grant: &HostBounceGrant) -> Result<HostBounceSlice<'_>, TeeError> {
-        if grant.obligation.issuer() != self.ledger.issuer {
+        if crate::port::vesper::host_grant_is_ours(grant.obligation.issuer(), self.ledger.issuer)
+            == FOREIGN
+        {
             return Err(TeeError::ForeignGrant);
         }
         let cap = self.shared.slot_cap as usize;
@@ -411,7 +425,12 @@ impl BounceAperture {
         };
         let parts = sealed.parts();
         let total: usize = parts.iter().map(|p| p.len()).sum();
-        if total > cells.len() {
+        if crate::port::vesper::host_flush_fits(
+            parts[0].len() as u64,
+            parts[1].len() as u64,
+            cells.len() as u64,
+        ) != WITHIN
+        {
             let cap = cells.len();
             return Err((bounce, TeeError::CiphertextTooLarge { len: total, cap }));
         }
@@ -443,17 +462,12 @@ impl BounceAperture {
     }
 
     fn release(&mut self, bounce: HostBounceGrant) {
-        if let Some(g) = self.granted.get_mut(bounce.slot_idx as usize) {
-            *g = false;
-        }
+        crate::port::vesper::host_release_slot(&mut self.granted, bounce.slot_idx.into());
         bounce.obligation.discharge();
     }
 
     pub fn is_granted(&self, slot_idx: u32) -> bool {
-        self.granted
-            .get(slot_idx as usize)
-            .copied()
-            .unwrap_or(false)
+        crate::port::vesper::host_slot_granted(&self.granted, slot_idx.into()) != NOT_GRANTED
     }
 
     /// Auditor: grants dropped without flush or scrub.
@@ -500,11 +514,16 @@ impl PrivateRegion {
 
     pub fn alloc(&mut self, len: usize) -> Result<PrivateSlice<'_>, TeeError> {
         let free = self.bytes.len() - self.used;
-        if len > free {
+        let used = crate::port::vesper::host_region_alloc(
+            self.used as u64,
+            self.bytes.len() as u64,
+            len as u64,
+        );
+        if used == REGION_EXHAUSTED {
             return Err(TeeError::PrivateRegionExhausted { need: len, free });
         }
         let start = self.used;
-        self.used += len;
+        self.used = used as usize;
         Ok(PrivateSlice {
             bytes: &mut self.bytes[start..start + len],
         })

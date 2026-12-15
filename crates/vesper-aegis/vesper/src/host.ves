@@ -1,4 +1,5 @@
-// @vesper/aegis::host: host clock and mmap Iago validators (`src/host.rs`).
+// @vesper/aegis::host: host clock and mmap Iago validators, the bounce
+// aperture's grant table and the checks around its copies (`src/host.rs`).
 use self::gpa::{
     covers as gpa_covers, first_overlap as gpa_first_overlap, insert as gpa_insert,
     remove as gpa_remove
@@ -79,4 +80,104 @@ pub fn unmap(
         return MMAP_ERR_CONFLICT;
     }
     gpa_remove(inout iv, count, sp, ep)
+}
+
+// ---------------------------------------------------------------------------
+// Bounce aperture grant table and the checks around its copies. Rust keeps
+// the shared cells (atomic bytes a hypervisor thread may write), the grant
+// obligations and the buffers; these functions decide.
+
+// Grant table cell values: one byte per bounce slot.
+const SLOT_FREE: u8 = 0;
+const SLOT_GRANTED: u8 = 1;
+
+// `grant_slot` verdicts.
+const GRANT_OK: u64 = 0;
+const GRANT_BAD_SLOT: u64 = 1;
+
+// `slot_granted` answers.
+const IS_GRANTED: u64 = 1;
+const NOT_GRANTED: u64 = 0;
+
+// `grant_is_ours` answers.
+const OWNED: u64 = 1;
+const FOREIGN: u64 = 0;
+
+// Verdicts of `len_within` and `flush_fits`.
+const WITHIN: u64 = 0;
+const OUT_OF_RANGE: u64 = 1;
+
+// `region_alloc` answer when the private region cannot hold the request.
+const REGION_EXHAUSTED: u64 = 18446744073709551615;
+
+// Mark `slot` granted. `GRANT_BAD_SLOT` when it is out of range or already
+// granted (the table is untouched).
+pub fn grant_slot(inout granted: Slice[u8], slot: u64) -> u64 {
+    match granted.try_get(slot) {
+        Option::Some(cell) => {
+            if cell != SLOT_FREE {
+                return GRANT_BAD_SLOT;
+            }
+            granted.try_set(slot, SLOT_GRANTED);
+            GRANT_OK
+        },
+        Option::None => GRANT_BAD_SLOT,
+    }
+}
+
+// Mark `slot` free again; a slot out of range is left alone.
+pub fn release_slot(inout granted: Slice[u8], slot: u64) {
+    granted.try_set(slot, SLOT_FREE);
+}
+
+// 1 when `slot` is in range and granted, else 0.
+pub fn slot_granted(in granted: Slice[u8], slot: u64) -> u64 {
+    match granted.try_get(slot) {
+        Option::Some(cell) => {
+            if cell != SLOT_FREE {
+                IS_GRANTED
+            } else {
+                NOT_GRANTED
+            }
+        },
+        Option::None => NOT_GRANTED,
+    }
+}
+
+// A host-reported length or byte count must not exceed `limit` (the slot
+// capacity or the bytes requested).
+pub fn len_within(reported: u64, limit: u64) -> u64 {
+    if reported > limit {
+        return OUT_OF_RANGE;
+    }
+    WITHIN
+}
+
+// Carving `len` bytes out of a private region of `cap` bytes of which
+// `used` are taken: the new `used`, or `REGION_EXHAUSTED`.
+pub fn region_alloc(used: u64, cap: u64, len: u64) -> u64 {
+    let free = wrapping_sub(cap, used);
+    if used > cap || len > free {
+        return REGION_EXHAUSTED;
+    }
+    wrapping_add(used, len)
+}
+
+// A sealed frame of `head_len + body_len` bytes must fit a slot of `cap`
+// bytes (the sum cannot wrap: both parts are lengths of live buffers).
+pub fn flush_fits(head_len: u64, body_len: u64, cap: u64) -> u64 {
+    let total = wrapping_add(head_len, body_len);
+    if total < head_len || total > cap {
+        return OUT_OF_RANGE;
+    }
+    WITHIN
+}
+
+// 1 when a grant from `issuer` belongs to the aperture of `ledger_issuer`.
+pub fn grant_is_ours(issuer: u64, ledger_issuer: u64) -> u64 {
+    if issuer == ledger_issuer {
+        OWNED
+    } else {
+        FOREIGN
+    }
 }

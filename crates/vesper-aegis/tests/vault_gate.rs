@@ -266,3 +266,26 @@ fn attest_channel_binding_is_unavailable_without_a_tee() {
     ));
     assert_eq!(region.used(), 0);
 }
+
+#[test]
+fn reply_flush_must_fit_the_slot_exactly() {
+    let mut ch = channel::<Aes256Gcm>(1 << 20);
+    // A slot of exactly the sealed reply's size takes it.
+    let mut ap = BounceAperture::new(1, VAULT_REPLY_FRAME_LEN as u32);
+    let frame = ch.request(&[7; 4]);
+    let (out, shared) = run(&mut ch, &mut ap, &frame);
+    assert_eq!(out.unwrap().plaintext_len, 4);
+    assert!(shared[..VAULT_REPLY_FRAME_LEN].iter().any(|&b| b != 0));
+    // One byte less does not, and the grant is still discharged.
+    let mut ap = BounceAperture::new(1, VAULT_REPLY_FRAME_LEN as u32 - 1);
+    let frame = ch.request(&[7; 4]);
+    let (out, _) = run(&mut ch, &mut ap, &frame);
+    assert_eq!(
+        out.unwrap_err(),
+        VaultGateError::HostEgress(vesper_aegis::TeeError::CiphertextTooLarge {
+            len: VAULT_REPLY_FRAME_LEN,
+            cap: VAULT_REPLY_FRAME_LEN - 1
+        })
+    );
+    ch.retire();
+}

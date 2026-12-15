@@ -114,6 +114,36 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
         "if wrapping_sub(reported, prev) > max_step {",
         "if false {",
     ),
+    // aperture_grant: aperture check weakened.
+    (
+        "aperture_grant",
+        "if cell != SLOT_FREE {\n                return GRANT_BAD_SLOT;",
+        "if false {\n                return GRANT_BAD_SLOT;",
+    ),
+    // aperture_len: aperture check weakened.
+    (
+        "aperture_len",
+        "if reported > limit {",
+        "if reported >= limit {",
+    ),
+    // aperture_region: aperture check weakened.
+    (
+        "aperture_region",
+        "if used > cap || len > free {",
+        "if used > cap || len >= free {",
+    ),
+    // aperture_flush: aperture check weakened.
+    (
+        "aperture_flush",
+        "if total < head_len || total > cap {",
+        "if total < head_len || total >= cap {",
+    ),
+    // aperture_issuer: aperture check weakened.
+    (
+        "aperture_issuer",
+        "if issuer == ledger_issuer {",
+        "if true {",
+    ),
     // sigs: ECDSA verdicts are inverted.
     (
         "sigs",
