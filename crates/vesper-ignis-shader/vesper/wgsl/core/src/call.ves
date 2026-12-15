@@ -1,4 +1,4 @@
-use super::interface::{Compiler, Value, Role, fresh, literal, typecheck};
+use super::interface::{Compiler, Value, Role, fresh, literal, typecheck, FUNCTION_CALL_PREFIX};
 use super::lexer::{Bad, Token, require};
 use super::operators::PREC_OR;
 use super::spirv::{
@@ -21,12 +21,14 @@ impl Compiler {
         false
     }
 
-    fn helper(inout self, name: Token, a: Value, b: Value, pair: bool) -> Value eff [Fail[Bad]] {
+    fn helper(inout self, name: Token) -> Value eff [Fail[Bad]] {
         let helper = self.lookup(name);
         let ty = helper.value.ty;
-        let id = fresh(inout self.bound);
         if helper.role == Role::Record {
-            typecheck(helper.arity == 2 && pair);
+            typecheck(helper.arity == 2);
+            let a = self.expression(PREC_OR);
+            self.lex.expect(in ",");
+            let b = self.expression(PREC_OR);
             for field in self.fields.as_slice() {
                 if field.record == ty {
                     let input = if field.index == 0 { a } else { b };
@@ -34,37 +36,55 @@ impl Compiler {
                 }
             }
             self.lex.expect(in ")");
+            let id = fresh(inout self.bound);
             op4(inout self.body, OP_CONSTRUCT, ty, id, a.id, b.id);
             return Value { id, ty };
         }
         typecheck(helper.role == Role::Helper);
-        let third = self.lex.take(in ",");
-        let c = if third { self.expression(PREC_OR) } else { a };
-        self.lex.expect(in ")");
+        let mut start: u64 = 0;
+        let mut count: u64 = 0;
         for s in self.signatures.as_slice() {
             if s.id == helper.arity {
-                typecheck(s.a == a.ty && (s.b != 0) == pair && (s.c != 0) == third);
-                typecheck((!pair || s.b == b.ty) && (!third || s.c == c.ty));
-                if third {
-                    op6(
-                        inout self.body,
-                        OP_FUNCTION_CALL,
-                        ty,
-                        id,
-                        helper.value.id,
-                        a.id,
-                        b.id,
-                        c.id
-                    );
-                } else if pair {
-                    op5(inout self.body, OP_FUNCTION_CALL, ty, id, helper.value.id, a.id, b.id);
-                } else {
-                    op4(inout self.body, OP_FUNCTION_CALL, ty, id, helper.value.id, a.id);
-                }
-                return Value { id, ty };
+                start = s.start;
+                count = s.count;
+                break;
             }
         }
-        Fail::raise(Bad::Type)
+        typecheck(start != 0);
+        // Nested calls consume only their own suffix of the operand stack.
+        let base = self.arguments.len();
+        let mut id: u32 = 0;
+        for i in 0..count {
+            if i != 0 {
+                self.lex.expect(in ",");
+            }
+            let arg = self.expression(PREC_OR);
+            typecheck(self.declarations.try_get(start +% i) == Option::Some(arg.ty));
+            self.arguments.push(arg.id);
+            // Keep result IDs stable for previously emitted three-argument calls.
+            if i == 1 {
+                id = fresh(inout self.bound);
+            }
+        }
+        if count != 0 {
+            let _ = self.lex.take(in ",");
+        }
+        self.lex.expect(in ")");
+        if id == 0 {
+            id = fresh(inout self.bound);
+        }
+        self.body.push(instruction(OP_FUNCTION_CALL, wrapping_u32(FUNCTION_CALL_PREFIX +% count)));
+        self.body.push(ty);
+        self.body.push(id);
+        self.body.push(helper.value.id);
+        for i in base..self.arguments.len() {
+            match self.arguments.try_get(i) {
+                Option::Some(word) => self.body.push(word),
+                Option::None => require(false)
+            };
+        }
+        self.arguments.truncate(base);
+        Value { id, ty }
     }
 
     pub fn call(inout self, name: Token) -> Value eff [Fail[Bad]] {
@@ -79,6 +99,9 @@ impl Compiler {
             let id = fresh(inout self.bound);
             op4(inout self.body, OP_ARRAY_LENGTH, UINT, id, array.value.id, 0);
             return Value { id, ty: UINT };
+        }
+        if self.user_function(name) {
+            return self.helper(name);
         }
         let a = self.expression(PREC_OR);
         if self.lex.is_token(name, in "textureDimensions") {
@@ -109,9 +132,6 @@ impl Compiler {
         }
         let pair = self.lex.take(in ",");
         let b = if pair { self.expression(PREC_OR) } else { a };
-        if self.user_function(name) {
-            return self.helper(name, a, b, pair);
-        }
         typecheck(a.ty == b.ty);
         if self.lex.is_token(name, in "fma") || self.lex.is_token(name, in "clamp") {
             let fma = self.lex.is_token(name, in "fma");

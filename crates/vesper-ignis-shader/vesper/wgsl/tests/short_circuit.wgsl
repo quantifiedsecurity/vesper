@@ -5,12 +5,24 @@ fn tick(slot: u32) -> u32 {
     return 1u;
 }
 
+fn next_value() -> u32 {
+    counts[6u] += 1u;
+    return counts[6u];
+}
+
+fn digits(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    return a * 1000u + b * 100u + c * 10u + d;
+}
+
 @compute @workgroup_size(1)
 fn short_circuit() {
     let yes = counts[0u] == 0u;
     let no = counts[0u] != 0u;
     let skipped = no && (tick(0u) != 0u);
     let taken = yes || (tick(1u) != 0u);
+    if yes || (digits(next_value(), next_value(), next_value(), next_value()) != 0u) {
+        counts[7u] = digits(next_value(), next_value(), next_value(), next_value());
+    }
     if taken && (skipped || (tick(2u) != 0u)) {
         counts[3u] += 1u;
     }

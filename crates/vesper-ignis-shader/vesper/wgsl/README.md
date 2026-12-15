@@ -4,7 +4,7 @@ The tool takes WGSL source and output paths. It reads at most one byte past the 
 
 The supported profile includes compute, vertex and fragment entries, scalar and vector arithmetic, helper functions, branches, loops and short-circuit operators. Group-zero descriptors can occupy distinct slots 0 through 15 in any declaration order. The GPU compute runtime requires a consecutive subset starting at zero. Buffers support std430 records, fixed arrays and runtime arrays. Array accesses clamp unsigned indices to the last valid element before forming a pointer. The compiler uses the declared length for workgroup, local and record arrays, and obtains storage-buffer lengths from the descriptor at dispatch. Bind at least one complete element. An undersized descriptor has no valid index and relies on the device's robust buffer access. The frontend also supports immediate parameters, workgroup memory, 2D sampled images and writable rgba8unorm images. The layout library calculates std140 and std430 offsets, alignment, array stride and tail padding. Represent a column-major matrix as an array of column vectors.
 
-This profile has deliberately narrow entry signatures, record and vector constructors, helper arities and decimal ranges. It does not provide general WGSL validation, a Slang compiler or a drop-in replacement for all naga diagnostics.
+This profile has deliberately narrow entry signatures, record and vector constructors, and decimal ranges. Value-returning helpers support empty and typed argument lists, nested calls and trailing commas. The differential suite covers up to 64 arguments. It does not provide general WGSL validation, a Slang compiler or a drop-in replacement for all naga diagnostics.
 
 ## Compile in memory
 

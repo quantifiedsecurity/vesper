@@ -5,7 +5,7 @@ use super::spirv::{
     F3, BOOL, OP_TYPE_STRUCT, OP_TYPE_POINTER, OP_CONSTANT, OP_VARIABLE, OP_DECORATE,
     OP_MEMBER_DECORATE, UINT, FLOAT, VEC3, INPUT, WORKGROUP, PUSH, STORAGE, BLOCK, STRIDE, BUILTIN,
     NON_WRITABLE, BINDING, DESCRIPTOR_SET, OFFSET, WORKGROUP_ID, GLOBAL_ID, LOCAL_INDEX, IMAGE,
-    UNIFORM_CONSTANT, instruction, op2, op3, op4, op5
+    UNIFORM_CONSTANT, instruction, op2, op3, op4
 };
 
 const PAIR: u32 = 2;
@@ -93,9 +93,8 @@ pub copy struct Entry {
 pub copy struct Signature {
     pub id: u32,
     pub result: u32,
-    pub a: u32,
-    pub b: u32,
-    pub c: u32,
+    pub start: u64,
+    pub count: u64,
 }
 
 pub struct Compiler {
@@ -115,6 +114,7 @@ pub struct Compiler {
     pub functions: ChunkSeq[u32],
     pub locals: ChunkSeq[u32],
     pub body: ChunkSeq[u32],
+    pub arguments: ChunkSeq[u32],
     pub inputs: ChunkSeq[u32],
     pub params: u32,
     pub param_name: Token,
@@ -372,26 +372,39 @@ impl Compiler {
     }
 }
 
+const TYPE_FUNCTION_PREFIX: u64 = 3;
+pub const FUNCTION_CALL_PREFIX: u64 = 4;
+
 pub fn intern_signature(
-    inout state.{bound, declarations, signatures, result}: Compiler,
-    a: u32,
-    b: u32,
-    c: u32
-) -> u32 {
+    inout state.{bound, declarations, signatures, result, arguments}: Compiler
+) -> u32 eff [Fail[Bad]] {
+    let types = state.arguments.as_slice();
+    // The call includes the callee ID as well as the result type and ID.
+    require(types.len() +% FUNCTION_CALL_PREFIX <= MAX_INSTRUCTION_WORDS);
     for s in state.signatures.as_slice() {
-        if state.result == s.result && s.a == a && s.b == b && s.c == c {
-            return s.id;
+        if state.result == s.result && s.count == types.len() {
+            let mut same = true;
+            for i in 0..s.count {
+                if state.declarations.try_get(s.start +% i) != types.try_get(i) {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                return s.id;
+            }
         }
     }
     let id = fresh(inout state.bound);
-    state.signatures.push(Signature { id, result: state.result, a, b, c });
-    if b == 0 {
-        op3(inout state.declarations, OP_TYPE_FUNCTION, id, state.result, a);
-    } else if c == 0 {
-        op4(inout state.declarations, OP_TYPE_FUNCTION, id, state.result, a, b);
-    } else {
-        op5(inout state.declarations, OP_TYPE_FUNCTION, id, state.result, a, b, c);
-    }
+    let count = types.len();
+    state
+        .declarations
+        .push(instruction(OP_TYPE_FUNCTION, wrapping_u32(TYPE_FUNCTION_PREFIX +% count)));
+    state.declarations.push(id);
+    state.declarations.push(state.result);
+    let start = state.declarations.len();
+    state.declarations.extend(in types);
+    state.signatures.push(Signature { id, result: state.result, start, count });
     id
 }
 

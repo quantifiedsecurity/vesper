@@ -79,11 +79,58 @@ fn check_graphics_entries() {
     }
 }
 
+fn check_helper_calls() {
+    let compare = |source: &str, expected: bool| {
+        let reference = oracle::compile_wgsl(source, "main");
+        assert_eq!(reference.is_ok(), expected, "{source}: {reference:?}");
+        let compiled = wgsl::wgsl_compile_entry(source.as_bytes(), COMPUTE, b"main");
+        assert_eq!(
+            !compiled.as_ref().binary().as_slice().is_empty(),
+            expected,
+            "{source}"
+        );
+    };
+    for count in [1, 2, 3, 4, 5, 16, 64] {
+        let params = (0..count)
+            .map(|i| format!("x{i}: u32,"))
+            .collect::<String>();
+        let args = "1u,".repeat(count);
+        compare(
+            &format!(
+                "fn first({params}) -> u32 {{ return x0; }}
+            @compute @workgroup_size(1) fn main() {{ let v = first({args}); }}"
+            ),
+            true,
+        );
+    }
+    for (expression, valid) in [
+        ("zero()", true),
+        ("zero(1u)", false),
+        ("pick(1u, 2u, zero(), 4u)", true),
+        ("pick(1u, 2u, 3u, mixed(1u, 2u, 3u, true))", true),
+        ("pick(1u, 2u, 3u)", false),
+        ("pick(1u, 2u, 3u, 4u, 5u)", false),
+        ("mixed(1u, 2u, 3u, 4u)", false),
+        ("pick(1u, 2u, 3u, true)", false),
+    ] {
+        compare(
+            &format!(
+                "fn zero() -> u32 {{ return 0u; }}
+            fn pick(a: u32, b: u32, c: u32, d: u32) -> u32 {{ return d; }}
+            fn mixed(a: u32, b: u32, c: u32, d: bool) -> u32 {{ return a; }}
+            @compute @workgroup_size(1) fn main() {{ let v = {expression}; }}"
+            ),
+            valid,
+        );
+    }
+}
+
 #[test]
 fn compiled_interface_matches_naga() {
     const SPIRV_MAGIC: u32 = 0x0723_0203;
     let before = wgsl::live_allocations();
     check_graphics_entries();
+    check_helper_calls();
     for &(entry, source) in KERNELS {
         let expected = oracle::compile_wgsl(source, entry).unwrap();
         let module = wgsl::wgsl_compile(source.as_bytes());
