@@ -1,0 +1,1253 @@
+// The GTK 4 backend of Aura (manuscript §37, `AuraGtk`), written in Vesper
+// over GTK's C API: every GTK call is a direct `.vsys` call (gtk-linux.vsys,
+// glib-linux.vsys, gobject-linux.vsys), with no Rust or C code between.
+//
+// A `Gtk` owns one GtkWindow, the @vesper/aura reconciler for its session
+// and a shadow recorder. `render` plans the update with the reconciler,
+// checks the GTK-specific limits, stages the whole plan on the shadow (all
+// or nothing), and replays it into GTK only once the shadow accepted it, so
+// a rejected update leaves the native tree untouched. A GTK call that
+// disagrees with the shadow during replay poisons the session, which then
+// rejects every later call.
+//
+// GTK must be used from the thread that initialized it: `open` initializes
+// GTK on the calling thread and every later call must run there.
+//
+// Signals reach the host through a GAsyncQueue. A `clicked`, `changed` or
+// focus `enter` handler is a Vesper function GTK calls back: it reads the
+// queue from the emitting object's `aura-queue` data and pushes the
+// subscription's serial, calling nothing but GTK and GLib. `next_event`
+// pops one entry and asks the shadow for its handler.
+//
+// Trees use the @vesper/aura word encoding: root key, node count, then per
+// node its key, kind, property count, subscription count and child count,
+// five words per property (code, value tag, payload, text start, text
+// length), two per subscription (event, handler) and the child keys.
+use @vesper/aura::{
+    BackendFault, Op, Prepared, Reconciler, Recorder, ViewFault, limits_valid, prepared_fault,
+    prepared_header, prepared_ops, reconciler_adopt, reconciler_commit_check, reconciler_new,
+    reconciler_prepare, reconciler_reserve, reconciler_widget, recorder_apply, recorder_dispatch,
+    recorder_new
+};
+
+// Codes shared with @vesper/aura (crates/vesper-aura/vesper/src/codes.ves).
+pub const KIND_CONTAINER: u64 = 0;
+pub const KIND_TEXT: u64 = 1;
+pub const KIND_BUTTON: u64 = 2;
+pub const KIND_INPUT: u64 = 3;
+pub const PROP_TEXT: u64 = 0;
+pub const PROP_VALUE: u64 = 1;
+pub const PROP_ENABLED: u64 = 2;
+pub const PROP_VISIBLE: u64 = 3;
+pub const PROP_WIDTH: u64 = 4;
+pub const EVENT_CLICK: u64 = 0;
+pub const EVENT_CHANGED: u64 = 1;
+pub const EVENT_FOCUSED: u64 = 2;
+pub const TAG_TEXT: u64 = 0;
+pub const TAG_BOOL: u64 = 1;
+pub const TAG_INT: u64 = 2;
+
+// Patch tags (OpTag in codes.ves).
+const OP_SET_ROOT: u64 = 0;
+const OP_CREATE: u64 = 1;
+const OP_DESTROY: u64 = 2;
+const OP_BIND_SLOT: u64 = 3;
+const OP_SET_SLOT: u64 = 4;
+const OP_UNBIND_SLOT: u64 = 5;
+const OP_SUBSCRIBE: u64 = 6;
+const OP_DISCONNECT: u64 = 7;
+const OP_REMOVE_CHILD: u64 = 8;
+const OP_INSERT_CHILD: u64 = 9;
+const OP_MOVE_CHILD: u64 = 10;
+
+// reconciler_commit_check answers.
+const COMMIT_OK: u64 = 0;
+const COMMIT_FOREIGN: u64 = 1;
+const COMMIT_STALE: u64 = 2;
+
+// The recorder's patch encoding: ten words per patch (apply.ves).
+const PATCH_WORDS: u64 = 10;
+// The tree encoding: a two-word header, then per node a five-word header,
+// five words per property and two per subscription.
+const TREE_HEADER: u64 = 2;
+const NODE_HEADER: u64 = 5;
+const PROP_WORDS: u64 = 5;
+const SUB_WORDS: u64 = 2;
+// Word offsets in the tree header, a node header and a property.
+const TREE_ROOT: u64 = 0;
+const TREE_COUNT: u64 = 1;
+const NODE_KEY: u64 = 0;
+const NODE_KIND: u64 = 1;
+const NODE_PROPS: u64 = 2;
+const NODE_SUBS: u64 = 3;
+const NODE_KIDS: u64 = 4;
+const PROP_CODE: u64 = 0;
+const PROP_TAG: u64 = 1;
+const PROP_PAYLOAD: u64 = 2;
+const PROP_START: u64 = 3;
+const PROP_LEN: u64 = 4;
+// SetRoot's `a` word when a root is present.
+const ROOT_PRESENT: u64 = 1;
+
+// GTK constants.
+const NULL: u64 = 0;
+const ORIENTATION_VERTICAL: i32 = 1;
+const NO_SPACING: i32 = 0;
+// GtkAccessibleProperty: GTK_ACCESSIBLE_PROPERTY_LABEL.
+const ACCESSIBLE_PROPERTY_LABEL: i32 = 4;
+const ACCESSIBLE_LIST_END: i64 = -1;
+// A widget's `width-request` when none was set.
+const UNSET_WIDTH_REQUEST: i32 = -1;
+const WIDTH_REQUEST_MAX: u64 = 2147483647;
+const WINDOW_DEFAULT_SIZE: i32 = -1;
+const GBOOLEAN_TRUE: i32 = 1;
+const GBOOLEAN_FALSE: i32 = 0;
+const POLL_BLOCKING: i32 = 0;
+const DRAIN_ROUNDS: u64 = 1000;
+
+// Object data keys and signal names.
+const WEAK_CELL_BYTES: u64 = 8;
+const SYMBOL_PUSH: Str = "g_async_queue_push";
+// dlsym's RTLD_DEFAULT pseudo-handle: search every loaded object.
+const RTLD_DEFAULT: u64 = 0;
+// G_CONNECT_SWAPPED: call the handler as handler(user_data, instance).
+const CONNECT_SWAPPED: i32 = 2;
+const SIGNAL_CLICKED: Str = "clicked";
+const SIGNAL_CHANGED: Str = "changed";
+const SIGNAL_ENTER: Str = "enter";
+pub const FOCUS_CONTROLLER_NAME: Str = "aura-focus";
+
+// The GTK type name of each Aura kind.
+const TYPE_BOX: Str = "GtkBox";
+const TYPE_LABEL: Str = "GtkLabel";
+const TYPE_BUTTON: Str = "GtkButton";
+const TYPE_ENTRY: Str = "GtkEntry";
+
+// How a subscription is connected: a signal handler or a focus controller.
+const HANDLE_SIGNAL: u64 = 0;
+const HANDLE_FOCUS: u64 = 1;
+
+pub copy enum UiFault {
+    BadLimits,
+    ViewRefused(ViewFault),
+    ForeignPlan,
+    StalePlan,
+    SessionClosed,
+    BackendRefused(BackendFault),
+    // A value GTK cannot take: width above i32::MAX, text with a NUL.
+    Unsupported,
+    // GTK could not be initialized (no display).
+    NoDisplay,
+    // GTK disagreed with the shadow at this patch; now poisoned.
+    Desynchronized(u64),
+    Poisoned
+}
+
+// One routed user gesture: the live subscription, its handler, and the
+// length of the text it carries (an Input's text for Changed).
+pub copy struct UiEvent {
+    subscription: u64,
+    handler: u64,
+    text_len: u64
+}
+
+// Must be released with `close`.
+pub linear struct Gtk {
+    window: u64,
+    // The GAsyncQueue GTK pushes the emitting object onto (swapped handler).
+    queue: u64,
+    // Interned signal names (they live as long as the process).
+    sig_clicked: u64,
+    sig_changed: u64,
+    sig_enter: u64,
+    created: u64,
+    session: u64,
+    core: Reconciler,
+    shadow: Recorder,
+    poisoned: bool,
+    // Per widget serial: the GtkWidget, its Aura kind, and the handler id
+    // of its Changed registration (0 when none).
+    widget: ChunkSeq[u64],
+    // Per widget serial: a calloc'd cell GLib clears when the widget is
+    // finalized (the weak pointer), so a live widget is a non-NULL cell.
+    weak_cell: ChunkSeq[u64],
+    kind: ChunkSeq[u64],
+    changed_id: ChunkSeq[u64],
+    // Per slot serial: the widget serial and property it is bound to.
+    slot_widget: ChunkSeq[u64],
+    slot_property: ChunkSeq[u64],
+    // Per subscription serial: the object a handler was connected to (the
+    // widget, or the focus controller), the handler id, the widget serial,
+    // the Aura event and how it was connected.
+    sub_object: ChunkSeq[u64],
+    sub_id: ChunkSeq[u64],
+    sub_widget: ChunkSeq[u64],
+    sub_event: ChunkSeq[u64],
+    sub_handle: ChunkSeq[u64],
+    // The text of the event `next_event` returned last.
+    event_text_bytes: ChunkSeq[u8]
+}
+
+// What `close` reports: GTK widgets this backend created, and how many were
+// still alive after the window went (zero unless something kept a reference).
+pub copy struct TeardownReport {
+    created: u64,
+    still_alive: u64
+}
+
+fn word(in w: Slice[u64], i: u64) -> u64 {
+    match w.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn put(inout t: ChunkSeq[u64], i: u64, v: u64) {
+    if i >= t.len() {
+        t.resize(wrapping_add(i, 1), 0);
+    }
+    let _ = t.try_set(i, v);
+}
+
+fn flag(on: bool) -> i32 {
+    if on { GBOOLEAN_TRUE } else { GBOOLEAN_FALSE }
+}
+
+fn bytes_eq(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// ---- opening and closing ----------------------------------------------------
+
+// A backend for `session` bounded by the eight @vesper/aura limit words.
+// Initializes GTK on this thread.
+pub fn open(
+    session: u64,
+    in limits: Slice[u64]
+) -> Result[Gtk, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraLibc]] {
+    if !limits_valid(in limits) {
+        return Result::Err(UiFault::BadLimits);
+    }
+    if AuraGtk::gtk_init_check() == 0 {
+        return Result::Err(UiFault::NoDisplay);
+    }
+    Result::Ok(Gtk {
+        window: AuraGtk::gtk_window_new(),
+        queue: AuraGlib::g_async_queue_new(),
+        sig_clicked: intern(in SIGNAL_CLICKED.as_bytes()),
+        sig_changed: intern(in SIGNAL_CHANGED.as_bytes()),
+        sig_enter: intern(in SIGNAL_ENTER.as_bytes()),
+        created: 0,
+        session: session,
+        core: reconciler_new(session, in limits),
+        shadow: recorder_new(in limits),
+        poisoned: false,
+        widget: ChunkSeq::new[u64](),
+        weak_cell: ChunkSeq::new[u64](),
+        kind: ChunkSeq::new[u64](),
+        changed_id: ChunkSeq::new[u64](),
+        slot_widget: ChunkSeq::new[u64](),
+        slot_property: ChunkSeq::new[u64](),
+        sub_object: ChunkSeq::new[u64](),
+        sub_id: ChunkSeq::new[u64](),
+        sub_widget: ChunkSeq::new[u64](),
+        sub_event: ChunkSeq::new[u64](),
+        sub_handle: ChunkSeq::new[u64](),
+        event_text_bytes: ChunkSeq::new[u8]()
+    })
+}
+
+// Destroy the window and report how many of the GTK widgets this backend
+// created are still alive. Widgets the tree still held go with the window.
+pub fn close(
+    sink ui: Gtk
+) -> TeardownReport eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    let Gtk {
+        window,
+        queue,
+        sig_clicked,
+        sig_changed,
+        sig_enter,
+        created,
+        session,
+        core,
+        shadow,
+        poisoned,
+        widget,
+        weak_cell,
+        kind,
+        changed_id,
+        slot_widget,
+        slot_property,
+        sub_object,
+        sub_id,
+        sub_widget,
+        sub_event,
+        sub_handle,
+        event_text_bytes
+    } = ui;
+    AuraGtk::gtk_window_set_child(window, NULL);
+    // Release the reference this backend holds on every widget it created and
+    // did not destroy (each is owned by `widget` through g_object_ref_sink).
+    for i in 0..widget.len() {
+        let w = word(in widget.as_slice(), i);
+        if w != NULL {
+            AuraGobject::g_object_unref(w);
+        }
+    }
+    AuraGtk::gtk_window_destroy(window);
+    AuraGlib::g_async_queue_unref(queue);
+    let alive = count_alive(in weak_cell.as_slice());
+    // A widget that outlived the window must not write into a freed cell.
+    for i in 0..weak_cell.len() {
+        let cell = word(in weak_cell.as_slice(), i);
+        if cell != NULL {
+            let w = AuraGlib::g_atomic_pointer_get(cell);
+            if w != NULL {
+                AuraGobject::g_object_remove_weak_pointer(w, cell);
+            }
+            AuraLibc::free(cell);
+        }
+    }
+    TeardownReport { created: created, still_alive: alive }
+}
+
+// How many cells still hold a widget.
+fn count_alive(in cells: Slice[u64]) -> u64 eff [Ffi[AuraGlib]] {
+    let mut alive: u64 = 0;
+    for i in 0..cells.len() {
+        let cell = word(in cells, i);
+        if cell != NULL && AuraGlib::g_atomic_pointer_get(cell) != NULL {
+            alive = wrapping_add(alive, 1);
+        }
+    }
+    alive
+}
+
+// The interned copy of a signal name (never freed, never moves).
+fn intern(in name: Slice[u8]) -> u64 eff [Ffi[AuraGlib]] {
+    match AuraGlib::g_intern_string(in name) {
+        Result::Ok(p) => p,
+        Result::Err(_) => 0,
+    }
+}
+
+// Put the window on screen.
+pub fn present(in ui: Gtk) eff [Ffi[AuraGtk]] {
+    AuraGtk::gtk_window_present(ui.window);
+}
+
+// Run the GLib main context until nothing is pending (bounded), so GTK
+// processes layout, signals and focus changes.
+pub fn pump(in ui: Gtk) eff [Ffi[AuraGlib]] {
+    for _ in 0..DRAIN_ROUNDS {
+        if AuraGlib::g_main_context_pending(NULL) == 0 {
+            return;
+        }
+        let _ = AuraGlib::g_main_context_iteration(NULL, POLL_BLOCKING);
+    }
+}
+
+// How many GTK widgets this backend created are alive right now.
+pub fn live_widgets(in ui: Gtk) -> u64 eff [Ffi[AuraGlib]] {
+    count_alive(in ui.weak_cell.as_slice())
+}
+
+// ---- trees ------------------------------------------------------------------
+
+// The word index of each node's header in an encoded tree.
+fn node_offsets(in words: Slice[u64]) -> ChunkSeq[u64] {
+    let count = word(in words, TREE_COUNT);
+    let mut offsets: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut at = TREE_HEADER;
+    for _ in 0..count {
+        offsets.push(at);
+        let kids = word(in words, wrapping_add(at, NODE_KIDS));
+        at = wrapping_add(children_at(in words, at), kids);
+    }
+    offsets
+}
+
+// The word index of the first child key of the node whose header is at `at`.
+fn children_at(in words: Slice[u64], at: u64) -> u64 {
+    let props = wrapping_mul(word(in words, wrapping_add(at, NODE_PROPS)), PROP_WORDS);
+    let subs = wrapping_mul(word(in words, wrapping_add(at, NODE_SUBS)), SUB_WORDS);
+    wrapping_add(wrapping_add(at, NODE_HEADER), wrapping_add(props, subs))
+}
+
+// The value words (tag, payload, text start, text length) of `property` on
+// input node `node`.
+fn value_of(
+    in words: Slice[u64],
+    in offsets: ChunkSeq[u64],
+    node: u64,
+    property: u64
+) -> (u64, u64, u64, u64) {
+    let at = match offsets.try_get(node) {
+        Option::Some(at) => at,
+        Option::None => return (TAG_BOOL, 0, 0, 0),
+    };
+    let first = wrapping_add(at, NODE_HEADER);
+    for k in 0..word(in words, wrapping_add(at, NODE_PROPS)) {
+        let p = wrapping_add(first, wrapping_mul(k, PROP_WORDS));
+        if word(in words, p) == property {
+            return (
+                word(in words, wrapping_add(p, PROP_TAG)),
+                word(in words, wrapping_add(p, PROP_PAYLOAD)),
+                word(in words, wrapping_add(p, PROP_START)),
+                word(in words, wrapping_add(p, PROP_LEN))
+            );
+        }
+    }
+    (TAG_BOOL, 0, 0, 0)
+}
+
+// ---- patches ------------------------------------------------------------------
+
+fn push10(
+    inout w: ChunkSeq[u64],
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    w4: u64,
+    w5: u64,
+    w6: u64,
+    w7: u64,
+    w8: u64,
+    w9: u64
+) {
+    w.push(w0);
+    w.push(w1);
+    w.push(w2);
+    w.push(w3);
+    w.push(w4);
+    w.push(w5);
+    w.push(w6);
+    w.push(w7);
+    w.push(w8);
+    w.push(w9);
+}
+
+// One plan op as the recorder's ten patch words.
+fn encode(
+    inout w: ChunkSeq[u64],
+    session: u64,
+    o: Op,
+    in words: Slice[u64],
+    in offsets: ChunkSeq[u64]
+) {
+    let s = session;
+    if o.tag == OP_SET_ROOT && o.a == ROOT_PRESENT {
+        return push10(inout w, OP_SET_ROOT, ROOT_PRESENT, s, o.b, 0, 0, 0, 0, 0, 0);
+    }
+    if o.tag == OP_SET_ROOT {
+        return push10(inout w, OP_SET_ROOT, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+    if o.tag == OP_CREATE {
+        return push10(inout w, OP_CREATE, s, o.a, o.b, 0, 0, 0, 0, 0, 0);
+    }
+    if o.tag == OP_DESTROY || o.tag == OP_DISCONNECT {
+        return push10(inout w, o.tag, s, o.a, 0, 0, 0, 0, 0, 0, 0);
+    }
+    if o.tag == OP_BIND_SLOT {
+        let (tag, payload, start, len) = value_of(in words, in offsets, o.d, o.b);
+        return push10(inout w, OP_BIND_SLOT, s, o.a, o.b, s, o.c, tag, payload, start, len);
+    }
+    if o.tag == OP_SET_SLOT {
+        let (tag, payload, start, len) = value_of(in words, in offsets, o.d, o.b);
+        return push10(inout w, OP_SET_SLOT, s, o.a, tag, payload, start, len, 0, 0, 0);
+    }
+    if o.tag == OP_UNBIND_SLOT {
+        return push10(inout w, OP_UNBIND_SLOT, s, o.a, o.b, s, o.c, 0, 0, 0, 0);
+    }
+    if o.tag == OP_SUBSCRIBE {
+        return push10(inout w, OP_SUBSCRIBE, s, o.a, o.b, o.c, s, o.d, 0, 0, 0);
+    }
+    if o.tag == OP_REMOVE_CHILD || o.tag == OP_INSERT_CHILD {
+        return push10(inout w, o.tag, s, o.a, s, o.b, o.c, 0, 0, 0, 0);
+    }
+    push10(inout w, o.tag, s, o.a, s, o.b, o.c, o.d, 0, 0, 0);
+}
+
+// GTK's string setters take NUL-terminated C strings and `width-request` is
+// an i32: refuse before anything changes what GTK cannot take.
+fn supported(
+    in ops: Slice[Op],
+    in words: Slice[u64],
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8]
+) -> bool {
+    for o in ops {
+        if o.tag == OP_BIND_SLOT || o.tag == OP_SET_SLOT {
+            let (tag, payload, start, len) = value_of(in words, in offsets, o.d, o.b);
+            if tag == TAG_INT && payload > WIDTH_REQUEST_MAX {
+                return false;
+            }
+            if tag == TAG_TEXT {
+                let end = wrapping_add(start, len);
+                for i in start..end {
+                    if text.try_get(i) == Option::Some(0) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+// ---- GTK calls --------------------------------------------------------------
+
+fn new_label() -> u64 eff [Ffi[AuraGtk]] {
+    match AuraGtk::gtk_label_new(in "".as_bytes()) {
+        Result::Ok(w) => w,
+        Result::Err(_) => NULL,
+    }
+}
+
+fn new_widget(kind: u64) -> u64 eff [Ffi[AuraGtk]] {
+    if kind == KIND_CONTAINER {
+        return AuraGtk::gtk_box_new(ORIENTATION_VERTICAL, NO_SPACING);
+    }
+    if kind == KIND_TEXT {
+        return new_label();
+    }
+    if kind == KIND_BUTTON {
+        return AuraGtk::gtk_button_new();
+    }
+    AuraGtk::gtk_entry_new()
+}
+
+fn set_label(w: u64, in s: Slice[u8]) -> bool eff [Ffi[AuraGtk]] {
+    match AuraGtk::gtk_label_set_text(w, in s) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn set_button_label(w: u64, in s: Slice[u8]) -> bool eff [Ffi[AuraGtk]] {
+    match AuraGtk::gtk_button_set_label(w, in s) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn set_placeholder(w: u64, in s: Slice[u8]) -> bool eff [Ffi[AuraGtk]] {
+    match AuraGtk::gtk_entry_set_placeholder_text(w, in s) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn set_accessible_label(w: u64, in s: Slice[u8]) -> bool eff [Ffi[AuraGtk]] {
+    match AuraGtk::gtk_accessible_update_property(
+        w,
+        ACCESSIBLE_PROPERTY_LABEL,
+        in s,
+        ACCESSIBLE_LIST_END
+    ) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn set_text(w: u64, in s: Slice[u8]) -> bool eff [Ffi[AuraGtk]] {
+    match AuraGtk::gtk_editable_set_text(w, in s) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// Apply (or with `has_value` false, reset to GTK's default) one property of
+// widget serial `serial`. False when GTK and the shadow disagree.
+fn set_property(
+    in ui: Gtk,
+    serial: u64,
+    property: u64,
+    has_value: bool,
+    value: (u64, u64, u64, u64),
+    in text: Slice[u8]
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    let w = word(in ui.widget.as_slice(), serial);
+    let kind = word(in ui.kind.as_slice(), serial);
+    if w == NULL {
+        return false;
+    }
+    let (tag, payload, start, len) = value;
+    let end = wrapping_add(start, len);
+    if property == PROP_ENABLED || property == PROP_VISIBLE {
+        let on = if !has_value {
+            true
+        } else if tag == TAG_BOOL {
+            payload != 0
+        } else {
+            return false
+        };
+        if property == PROP_ENABLED {
+            AuraGtk::gtk_widget_set_sensitive(w, flag(on));
+        } else {
+            AuraGtk::gtk_widget_set_visible(w, flag(on));
+        }
+        return true;
+    }
+    if property == PROP_WIDTH {
+        let width = if !has_value {
+            UNSET_WIDTH_REQUEST
+        } else if tag == TAG_INT {
+            wrapping_i32(payload)
+        } else {
+            return false
+        };
+        AuraGtk::gtk_widget_set_size_request(w, width, UNSET_WIDTH_REQUEST);
+        return true;
+    }
+    if property == PROP_TEXT && (kind == KIND_TEXT || kind == KIND_BUTTON || kind == KIND_INPUT) {
+        if has_value && tag != TAG_TEXT {
+            return false;
+        }
+        let s = if has_value {
+            text[start..end]
+        } else {
+            "".as_bytes()
+        };
+        if kind == KIND_TEXT {
+            return set_label(w, in s);
+        }
+        if kind == KIND_BUTTON {
+            return set_button_label(w, in s);
+        }
+        // The placeholder is the entry's only visible description: expose it as
+        // the accessible name (AT-SPI `Name`).
+        if !set_placeholder(w, in s) {
+            return false;
+        }
+        if s.len() > 0 {
+            return set_accessible_label(w, in s);
+        }
+        AuraGtk::gtk_accessible_reset_property(w, ACCESSIBLE_PROPERTY_LABEL);
+        return true;
+    }
+    if property == PROP_VALUE && kind == KIND_INPUT {
+        if has_value && tag != TAG_TEXT {
+            return false;
+        }
+        let s = if has_value {
+            text[start..end]
+        } else {
+            "".as_bytes()
+        };
+        // A programmatic value is not a user edit: block this widget's Changed
+        // registration while setting it.
+        let id = word(in ui.changed_id.as_slice(), serial);
+        if id != 0 {
+            AuraGobject::g_signal_handler_block(w, id);
+        }
+        let ok = set_text(w, in s);
+        if id != 0 {
+            AuraGobject::g_signal_handler_unblock(w, id);
+        }
+        return ok;
+    }
+    false
+}
+
+// g_signal_connect_data for `object`: the handler id, or 0 when it did not connect.
+fn connect_data(object: u64, signal: u64, queue: u64) -> u64 eff [Ffi[AuraGobject]] {
+    // Swapped, the handler is g_async_queue_push(queue, emitting object).
+    let push = match AuraGobject::lookup_symbol(RTLD_DEFAULT, in SYMBOL_PUSH.as_bytes()) {
+        Result::Ok(p) => p,
+        Result::Err(_) => 0,
+    };
+    if push == NULL {
+        return 0;
+    }
+    AuraGobject::g_signal_connect_data(object, signal, push, queue, NULL, CONNECT_SWAPPED)
+}
+
+fn name_controller(controller: u64) eff [Ffi[AuraGtk]] {
+    let _ = AuraGtk::gtk_event_controller_set_name(controller, in FOCUS_CONTROLLER_NAME.as_bytes());
+}
+
+fn record_subscription(
+    inout ui: Gtk,
+    subscription: u64,
+    object: u64,
+    id: u64,
+    serial: u64,
+    event: u64,
+    handle: u64
+) {
+    put(inout ui.sub_object, subscription, object);
+    put(inout ui.sub_id, subscription, id);
+    put(inout ui.sub_widget, subscription, serial);
+    put(inout ui.sub_event, subscription, event);
+    put(inout ui.sub_handle, subscription, handle);
+    if event == EVENT_CHANGED && handle == HANDLE_SIGNAL {
+        put(inout ui.changed_id, serial, id);
+    }
+}
+
+// Connect the subscription's signal (or focus controller) for widget serial
+// `serial`. False when the event is not valid for the widget's kind.
+fn connect(
+    inout ui: Gtk,
+    serial: u64,
+    event: u64,
+    subscription: u64
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    let w = word(in ui.widget.as_slice(), serial);
+    let kind = word(in ui.kind.as_slice(), serial);
+    if w == NULL {
+        return false;
+    }
+    if kind == KIND_BUTTON && event == EVENT_CLICK {
+        return connect_signal(inout ui, w, serial, event, subscription, ui.sig_clicked);
+    }
+    if kind == KIND_INPUT && event == EVENT_CHANGED {
+        return connect_signal(inout ui, w, serial, event, subscription, ui.sig_changed);
+    }
+    if (kind == KIND_BUTTON || kind == KIND_INPUT) && event == EVENT_FOCUSED {
+        return connect_focus(inout ui, w, serial, event, subscription);
+    }
+    false
+}
+
+fn connect_focus(
+    inout ui: Gtk,
+    w: u64,
+    serial: u64,
+    event: u64,
+    subscription: u64
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    let controller = AuraGtk::gtk_event_controller_focus_new();
+    name_controller(controller);
+    let id = connect_data(controller, ui.sig_enter, ui.queue);
+    if id == 0 {
+        return false;
+    }
+    AuraGtk::gtk_widget_add_controller(w, controller);
+    record_subscription(inout ui, subscription, controller, id, serial, event, HANDLE_FOCUS);
+    true
+}
+
+fn connect_signal(
+    inout ui: Gtk,
+    w: u64,
+    serial: u64,
+    event: u64,
+    subscription: u64,
+    signal: u64
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    let id = connect_data(w, signal, ui.queue);
+    if id == 0 {
+        return false;
+    }
+    record_subscription(inout ui, subscription, w, id, serial, event, HANDLE_SIGNAL);
+    true
+}
+
+// The nth child of container `parent`, or NULL.
+fn nth_child(parent: u64, index: u64) -> u64 eff [Ffi[AuraGtk]] {
+    let mut child = AuraGtk::gtk_widget_get_first_child(parent);
+    let mut i: u64 = 0;
+    loop {
+        if child == NULL || i == index {
+            return child;
+        }
+        child = AuraGtk::gtk_widget_get_next_sibling(child);
+        i = wrapping_add(i, 1);
+    }
+}
+
+// Apply one accepted op to GTK. False when GTK and the shadow disagree.
+fn replay(
+    inout ui: Gtk,
+    o: Op,
+    in words: Slice[u64],
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8]
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
+    if o.tag == OP_SET_ROOT {
+        let child = if o.a == ROOT_PRESENT {
+            word(in ui.widget.as_slice(), o.b)
+        } else {
+            NULL
+        };
+        if o.a == ROOT_PRESENT && child == NULL {
+            return false;
+        }
+        AuraGtk::gtk_window_set_child(ui.window, child);
+        return true;
+    }
+    if o.tag == OP_CREATE {
+        let w = new_widget(o.b);
+        if w == NULL {
+            return false;
+        }
+        // GTK widgets start with a floating reference: take ownership.
+        let w = AuraGobject::g_object_ref_sink(w);
+        let cell = AuraLibc::calloc(1, WEAK_CELL_BYTES);
+        AuraGlib::g_atomic_pointer_set(cell, w);
+        AuraGobject::g_object_add_weak_pointer(w, cell);
+        put(inout ui.weak_cell, o.a, cell);
+        ui.created = wrapping_add(ui.created, 1);
+        put(inout ui.widget, o.a, w);
+        put(inout ui.kind, o.a, o.b);
+        return true;
+    }
+    if o.tag == OP_DESTROY {
+        let w = word(in ui.widget.as_slice(), o.a);
+        if w == NULL || AuraGtk::gtk_widget_get_parent(w) != NULL {
+            return false;
+        }
+        put(inout ui.widget, o.a, NULL);
+        // Dropping the last reference finalizes the GTK widget.
+        AuraGobject::g_object_unref(w);
+        return true;
+    }
+    if o.tag == OP_BIND_SLOT {
+        put(inout ui.slot_widget, o.c, o.a);
+        put(inout ui.slot_property, o.c, o.b);
+        let value = value_of(in words, in offsets, o.d, o.b);
+        return set_property(in ui, o.a, o.b, true, value, in text);
+    }
+    if o.tag == OP_SET_SLOT {
+        let serial = word(in ui.slot_widget.as_slice(), o.a);
+        let property = word(in ui.slot_property.as_slice(), o.a);
+        if serial == 0 {
+            return false;
+        }
+        let value = value_of(in words, in offsets, o.d, o.b);
+        return set_property(in ui, serial, property, true, value, in text);
+    }
+    if o.tag == OP_UNBIND_SLOT {
+        put(inout ui.slot_widget, o.c, 0);
+        return set_property(in ui, o.a, o.b, false, (TAG_BOOL, 0, 0, 0), in text);
+    }
+    if o.tag == OP_SUBSCRIBE {
+        return connect(inout ui, o.a, o.b, o.d);
+    }
+    if o.tag == OP_DISCONNECT {
+        let object = word(in ui.sub_object.as_slice(), o.a);
+        if object == NULL {
+            return false;
+        }
+        let id = word(in ui.sub_id.as_slice(), o.a);
+        let serial = word(in ui.sub_widget.as_slice(), o.a);
+        if word(in ui.sub_handle.as_slice(), o.a) == HANDLE_FOCUS {
+            let w = word(in ui.widget.as_slice(), serial);
+            AuraGtk::gtk_widget_remove_controller(w, object);
+        } else {
+            AuraGobject::g_signal_handler_disconnect(object, id);
+            if id == word(in ui.changed_id.as_slice(), serial) {
+                put(inout ui.changed_id, serial, 0);
+            }
+        }
+        // A signal queued before the disconnect belongs to this subscription
+        // generation: drop it so a replacement on the same object cannot
+        // inherit it.
+        purge_queue(ui.queue, object);
+        put(inout ui.sub_object, o.a, NULL);
+        return true;
+    }
+    if o.tag == OP_REMOVE_CHILD {
+        let parent = word(in ui.widget.as_slice(), o.a);
+        let child = word(in ui.widget.as_slice(), o.b);
+        if parent == NULL || child == NULL || nth_child(parent, o.c) != child {
+            return false;
+        }
+        AuraGtk::gtk_box_remove(parent, child);
+        return true;
+    }
+    if o.tag == OP_INSERT_CHILD {
+        let parent = word(in ui.widget.as_slice(), o.a);
+        let child = word(in ui.widget.as_slice(), o.b);
+        if parent == NULL || child == NULL || AuraGtk::gtk_widget_get_parent(child) != NULL {
+            return false;
+        }
+        let sibling = if o.c == 0 {
+            NULL
+        } else {
+            nth_child(parent, wrapping_sub(o.c, 1))
+        };
+        if o.c != 0 && sibling == NULL {
+            return false;
+        }
+        AuraGtk::gtk_box_insert_child_after(parent, child, sibling);
+        return true;
+    }
+    // MoveChild { parent: a, child: b, from: c, to: d }.
+    let parent = word(in ui.widget.as_slice(), o.a);
+    let child = word(in ui.widget.as_slice(), o.b);
+    if parent == NULL || child == NULL || nth_child(parent, o.c) != child {
+        return false;
+    }
+    // The sibling to land after: the (to-1)th child of the others.
+    let mut sibling = NULL;
+    if o.d != 0 {
+        let mut seen: u64 = 0;
+        let mut at = AuraGtk::gtk_widget_get_first_child(parent);
+        loop {
+            if at == NULL {
+                return false;
+            }
+            if at != child {
+                seen = wrapping_add(seen, 1);
+                if seen == o.d {
+                    sibling = at;
+                    break;
+                }
+            }
+            at = AuraGtk::gtk_widget_get_next_sibling(at);
+        }
+    }
+    AuraGtk::gtk_box_reorder_child_after(parent, child, sibling);
+    true
+}
+
+// Mount `words`/`text` (or, without `has_tree`, unmount) and return the new
+// revision. On any error before replay nothing native changed.
+pub fn render(
+    inout ui: Gtk,
+    has_tree: bool,
+    in words: Slice[u64],
+    in text: Slice[u8]
+) -> Result[u64, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
+    if ui.poisoned {
+        return Result::Err(UiFault::Poisoned);
+    }
+    let p = reconciler_prepare(in ui.core, has_tree, in words, in text);
+    reconciler_reserve(inout ui.core, in p);
+    match prepared_fault(in p) {
+        Option::Some(f) => return Result::Err(UiFault::ViewRefused(f)),
+        Option::None => (),
+    }
+    let check = reconciler_commit_check(in ui.core, in p);
+    if check == COMMIT_FOREIGN {
+        return Result::Err(UiFault::ForeignPlan);
+    }
+    if check == COMMIT_STALE {
+        return Result::Err(UiFault::StalePlan);
+    }
+    if check != COMMIT_OK {
+        return Result::Err(UiFault::SessionClosed);
+    }
+    let (session, base, next) = prepared_header(in p);
+    let ops = prepared_ops(in p);
+    let offsets = node_offsets(in words);
+    if !supported(in ops.as_slice(), in words, in offsets, in text) {
+        return Result::Err(UiFault::Unsupported);
+    }
+    let mut patch: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_mul(
+        ops.len(),
+        PATCH_WORDS
+    ));
+    for o in ops.as_slice() {
+        encode(inout patch, session, o, in words, in offsets);
+    }
+    match recorder_apply(inout ui.shadow, session, base, next, in patch.as_slice(), in text) {
+        Option::Some(f) => return Result::Err(UiFault::BackendRefused(f)),
+        Option::None => (),
+    }
+    let mut i: u64 = 0;
+    for o in ops.as_slice() {
+        if !replay(inout ui, o, in words, in offsets, in text) {
+            ui.poisoned = true;
+            return Result::Err(UiFault::Desynchronized(i));
+        }
+        i = wrapping_add(i, 1);
+    }
+    reconciler_adopt(inout ui.core, in p);
+    Result::Ok(next)
+}
+
+// ---- events ---------------------------------------------------------------
+
+// Remove every queued signal of `object`, keeping the order of the others.
+fn purge_queue(queue: u64, object: u64) eff [Ffi[AuraGlib]] {
+    let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    loop {
+        let queued = AuraGlib::g_async_queue_try_pop(queue);
+        if queued == NULL {
+            break;
+        }
+        if queued != object {
+            kept.push(queued);
+        }
+    }
+    for i in 0..kept.len() {
+        AuraGlib::g_async_queue_push(queue, word(in kept.as_slice(), i));
+    }
+}
+
+// The live subscription connected on `object` (its serials start at 1), or 0.
+fn subscription_of(in ui: Gtk, object: u64) -> u64 {
+    let objects = ui.sub_object.as_slice();
+    for s in 1..objects.len() {
+        if word(in objects, s) == object {
+            return s;
+        }
+    }
+    NULL
+}
+
+// The next routed signal of a live subscription, if any. Its text stays
+// readable through `event_text` until the next call. Run `pump` first so GTK
+// has emitted what the user did.
+pub fn next_event(inout ui: Gtk) -> Option[UiEvent] eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
+    loop {
+        let object = AuraGlib::g_async_queue_try_pop(ui.queue);
+        if object == NULL {
+            return Option::None;
+        }
+        // GTK queued the emitting object: find the live subscription on it.
+        // One disconnected after its signal was queued is stale.
+        let subscription = subscription_of(in ui, object);
+        if subscription == NULL {
+            continue;
+        }
+        match recorder_dispatch(in ui.shadow, ui.session, subscription) {
+            Result::Ok(handler) => {
+                ui.event_text_bytes.clear();
+                if word(in ui.sub_event.as_slice(), subscription) == EVENT_CHANGED {
+                    let w = word(
+                        in ui.widget.as_slice(),
+                        word(in ui.sub_widget.as_slice(), subscription)
+                    );
+                    if let Option::Some(t) = AuraGtk::gtk_editable_get_text(w) {
+                        ui.event_text_bytes.extend(in t.as_slice());
+                    }
+                }
+                return Option::Some(UiEvent {
+                    subscription: subscription,
+                    handler: handler,
+                    text_len: ui.event_text_bytes.len()
+                });
+            },
+            Result::Err(_) => continue,
+        }
+    }
+}
+
+// Copy the current event's text into `buf`; returns the bytes copied.
+pub fn event_text(in ui: Gtk, inout buf: ChunkSeq[u8]) -> u64 {
+    let n = ui.event_text_bytes.len();
+    buf.extend(in ui.event_text_bytes.as_slice());
+    n
+}
+
+// ---- user gestures (what the widgets do for a user) ---------------------------
+
+// Activate the button mounted for `key` as a click does. False if there is no
+// such button.
+pub fn click(in ui: Gtk, key: u64) -> bool eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    match reconciler_widget(in ui.core, key) {
+        Option::Some(serial) => {
+            if word(in ui.kind.as_slice(), serial) != KIND_BUTTON {
+                return false;
+            }
+            // What a user click ends in: the button emits `clicked`.
+            let w = word(in ui.widget.as_slice(), serial);
+            match AuraGobject::g_signal_emit_by_name(w, in SIGNAL_CLICKED.as_bytes()) {
+                Result::Ok(_) => true,
+                Result::Err(_) => false,
+            }
+        },
+        Option::None => false,
+    }
+}
+
+// Type `text` into the entry mounted for `key`, as a user edit (it emits
+// `changed`). False if there is no such entry.
+pub fn type_text(in ui: Gtk, key: u64, in text: Slice[u8]) -> bool eff [Ffi[AuraGtk]] {
+    match reconciler_widget(in ui.core, key) {
+        Option::Some(serial) => {
+            if word(in ui.kind.as_slice(), serial) != KIND_INPUT {
+                return false;
+            }
+            set_text(word(in ui.widget.as_slice(), serial), in text)
+        },
+        Option::None => false,
+    }
+}
+
+// ---- audit ------------------------------------------------------------------
+
+fn type_matches(w: u64, kind: u64) -> bool eff [Ffi[AuraGobject]] {
+    let want = if kind == KIND_CONTAINER {
+        TYPE_BOX
+    } else if kind == KIND_TEXT {
+        TYPE_LABEL
+    } else if kind == KIND_BUTTON {
+        TYPE_BUTTON
+    } else {
+        TYPE_ENTRY
+    };
+    match AuraGobject::g_type_name_from_instance(w) {
+        Option::Some(name) => bytes_eq(in name.as_slice(), in want.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn text_is(got: Option[ChunkSeq[u8]], in want: Slice[u8]) -> bool {
+    match got {
+        Option::Some(s) => bytes_eq(in s.as_slice(), in want),
+        Option::None => want.len() == 0,
+    }
+}
+
+// The expected boolean of a node's property: the bound bool, or `default`.
+fn expected_flag(
+    in words: Slice[u64],
+    in offsets: ChunkSeq[u64],
+    node: u64,
+    property: u64
+) -> bool {
+    let (tag, payload, _, _) = value_of(in words, in offsets, node, property);
+    if tag == TAG_BOOL && payload == 0 && has_property(in words, in offsets, node, property) {
+        return false;
+    }
+    true
+}
+
+fn has_property(in words: Slice[u64], in offsets: ChunkSeq[u64], node: u64, property: u64) -> bool {
+    let at = match offsets.try_get(node) {
+        Option::Some(at) => at,
+        Option::None => return false,
+    };
+    let first = wrapping_add(at, NODE_HEADER);
+    for k in 0..word(in words, wrapping_add(at, NODE_PROPS)) {
+        if word(in words, wrapping_add(first, wrapping_mul(k, PROP_WORDS))) == property {
+            return true;
+        }
+    }
+    false
+}
+
+// Read GTK's retained tree back through its own accessors and check it is
+// the mounted tree `words`: same root, kinds, child order, text, value,
+// sensitivity, visibility, width request and widget count.
+pub fn audit(
+    in ui: Gtk,
+    in words: Slice[u64],
+    in text: Slice[u8]
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
+    let count = word(in words, TREE_COUNT);
+    let root = match reconciler_widget(in ui.core, word(in words, TREE_ROOT)) {
+        Option::Some(w) => word(in ui.widget.as_slice(), w),
+        Option::None => return false,
+    };
+    if AuraGtk::gtk_window_get_child(ui.window) != root
+        || count_alive(in ui.weak_cell.as_slice()) != count
+    {
+        return false;
+    }
+    let offsets = node_offsets(in words);
+    for node in 0..offsets.len() {
+        let at = word(in offsets.as_slice(), node);
+        let serial = match reconciler_widget(
+            in ui.core,
+            word(in words, wrapping_add(at, NODE_KEY))
+        ) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        let w = word(in ui.widget.as_slice(), serial);
+        let kind = word(in words, wrapping_add(at, NODE_KIND));
+        if w == NULL || !type_matches(w, kind) {
+            return false;
+        }
+        if AuraGtk::gtk_widget_get_sensitive(w)
+            != flag(expected_flag(in words, in offsets, node, PROP_ENABLED))
+            || AuraGtk::gtk_widget_get_visible(w)
+                != flag(expected_flag(in words, in offsets, node, PROP_VISIBLE))
+        {
+            return false;
+        }
+        if !audit_texts(w, kind, in words, in offsets, node, in text) {
+            return false;
+        }
+        let mut width: i32 = 0;
+        let mut height: i32 = 0;
+        AuraGtk::gtk_widget_get_size_request(w, inout width, inout height);
+        let (wtag, wpayload, _, _) = value_of(in words, in offsets, node, PROP_WIDTH);
+        let want_width = if has_property(in words, in offsets, node, PROP_WIDTH)
+            && wtag == TAG_INT
+        {
+            wrapping_i32(wpayload)
+        } else {
+            UNSET_WIDTH_REQUEST
+        };
+        if width != want_width {
+            return false;
+        }
+        // Children, in order.
+        let kids = word(in words, wrapping_add(at, NODE_KIDS));
+        let first = children_at(in words, at);
+        let mut child = AuraGtk::gtk_widget_get_first_child(w);
+        for k in 0..kids {
+            let expected = match reconciler_widget(
+                in ui.core,
+                word(in words, wrapping_add(first, k))
+            ) {
+                Option::Some(c) => word(in ui.widget.as_slice(), c),
+                Option::None => return false,
+            };
+            if child == NULL || child != expected {
+                return false;
+            }
+            child = AuraGtk::gtk_widget_get_next_sibling(child);
+        }
+        if child != NULL && kind == KIND_CONTAINER {
+            return false;
+        }
+    }
+    true
+}
+
+// The text GTK shows for a node against the bound `Text` and `Value`.
+fn audit_texts(
+    w: u64,
+    kind: u64,
+    in words: Slice[u64],
+    in offsets: ChunkSeq[u64],
+    node: u64,
+    in text: Slice[u8]
+) -> bool eff [Ffi[AuraGtk]] {
+    if kind == KIND_CONTAINER {
+        return true;
+    }
+    let (_, _, start, len) = value_of(in words, in offsets, node, PROP_TEXT);
+    let bound = has_property(in words, in offsets, node, PROP_TEXT);
+    let want = if bound {
+        text[start..wrapping_add(start, len)]
+    } else {
+        "".as_bytes()
+    };
+    if kind == KIND_TEXT {
+        return text_is(AuraGtk::gtk_label_get_text(w), in want);
+    }
+    if kind == KIND_BUTTON {
+        return text_is(AuraGtk::gtk_button_get_label(w), in want);
+    }
+    if !text_is(AuraGtk::gtk_entry_get_placeholder_text(w), in want) {
+        return false;
+    }
+    let (_, _, vstart, vlen) = value_of(in words, in offsets, node, PROP_VALUE);
+    let vbound = has_property(in words, in offsets, node, PROP_VALUE);
+    let vwant = if vbound {
+        text[vstart..wrapping_add(vstart, vlen)]
+    } else {
+        "".as_bytes()
+    };
+    text_is(AuraGtk::gtk_editable_get_text(w), in vwant)
+}

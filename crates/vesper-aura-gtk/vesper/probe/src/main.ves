@@ -1,0 +1,260 @@
+// Drives @vesper/aura-gtk against real GTK 4 widgets under Xvfb, as
+// `aspect ci test-gtk-aura` runs it. Prints SUCCESS_MARKER only if every
+// check passed; the exit status is 0 then and the number of the first failed
+// check otherwise.
+use @vesper-std/fs::{IoError, write_stderr, write_stdout};
+use @vesper/aura-gtk::{
+    EVENT_CHANGED, EVENT_CLICK, EVENT_FOCUSED, Gtk, KIND_BUTTON, KIND_CONTAINER, KIND_INPUT,
+    KIND_TEXT, PROP_ENABLED, PROP_TEXT, PROP_VALUE, PROP_WIDTH, TAG_BOOL, TAG_INT, TAG_TEXT,
+    UiFault, audit, click, close, event_text, live_widgets, next_event, open, present, pump, render,
+    type_text
+};
+
+const SUCCESS_MARKER: Str = "GTK mount, update, reorder, events, rejection and unmount passed\n";
+const SESSION: u64 = 1;
+
+// @vesper/aura's default limits: nodes, children, depth, properties,
+// subscriptions, text bytes, total text bytes, patches.
+const MAX_NODES: u64 = 4096;
+const MAX_CHILDREN: u64 = 1024;
+const MAX_DEPTH: u64 = 64;
+const MAX_PROPERTIES: u64 = 5;
+const MAX_SUBSCRIPTIONS: u64 = 3;
+const MAX_TEXT_BYTES: u64 = 4096;
+const MAX_TOTAL_TEXT_BYTES: u64 = 1048576;
+const MAX_PATCHES: u64 = 100000;
+
+const ROOT: u64 = 1;
+const LABEL: u64 = 10;
+const BUTTON: u64 = 11;
+const FIELD: u64 = 12;
+const CLICK_HANDLER: u64 = 7;
+const CHANGE_HANDLER: u64 = 8;
+const FOCUS_HANDLER: u64 = 9;
+const TYPED: Str = "typed";
+const WIDTH: u64 = 120;
+const TOO_WIDE: u64 = 2147483648;
+const NODES: u64 = 4;
+const TYPED_LEN: u64 = 5;
+
+struct TreeBuf {
+    words: ChunkSeq[u64],
+    text: ChunkSeq[u8]
+}
+
+fn failure(in detail: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in detail.as_bytes());
+        write_stderr(in "\n".as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    };
+    false
+}
+
+fn limits() -> ChunkSeq[u64] {
+    let mut l: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    l.push(MAX_NODES);
+    l.push(MAX_CHILDREN);
+    l.push(MAX_DEPTH);
+    l.push(MAX_PROPERTIES);
+    l.push(MAX_SUBSCRIPTIONS);
+    l.push(MAX_TEXT_BYTES);
+    l.push(MAX_TOTAL_TEXT_BYTES);
+    l.push(MAX_PATCHES);
+    l
+}
+
+fn node(inout b: TreeBuf, key: u64, kind: u64, props: u64, subs: u64, kids: u64) {
+    b.words.push(key);
+    b.words.push(kind);
+    b.words.push(props);
+    b.words.push(subs);
+    b.words.push(kids);
+}
+
+fn text_prop(inout b: TreeBuf, property: u64, in s: Str) {
+    b.words.push(property);
+    b.words.push(TAG_TEXT);
+    b.words.push(0);
+    b.words.push(b.text.len());
+    b.words.push(s.as_bytes().len());
+    b.text.extend(in s.as_bytes());
+}
+
+fn int_prop(inout b: TreeBuf, property: u64, value: u64) {
+    b.words.push(property);
+    b.words.push(TAG_INT);
+    b.words.push(value);
+    b.words.push(0);
+    b.words.push(0);
+}
+
+fn bool_prop(inout b: TreeBuf, property: u64, value: u64) {
+    b.words.push(property);
+    b.words.push(TAG_BOOL);
+    b.words.push(value);
+    b.words.push(0);
+    b.words.push(0);
+}
+
+fn sub(inout b: TreeBuf, event: u64, handler: u64) {
+    b.words.push(event);
+    b.words.push(handler);
+}
+
+// A container of a label, a button and a text field, in the given order. The
+// label's text is `label`; the button is enabled unless `enabled` is 0; the
+// label's width request is `width`.
+fn tree(in label: Str, first: u64, second: u64, third: u64, enabled: u64, width: u64) -> TreeBuf {
+    let mut b = TreeBuf { words: ChunkSeq::new[u64](), text: ChunkSeq::new[u8]() };
+    b.words.push(ROOT);
+    b.words.push(NODES);
+    node(inout b, ROOT, KIND_CONTAINER, 0, 0, 3);
+    b.words.push(first);
+    b.words.push(second);
+    b.words.push(third);
+    node(inout b, LABEL, KIND_TEXT, 2, 0, 0);
+    text_prop(inout b, PROP_TEXT, in label);
+    int_prop(inout b, PROP_WIDTH, width);
+    node(inout b, BUTTON, KIND_BUTTON, 2, 2, 0);
+    text_prop(inout b, PROP_TEXT, in "Go");
+    bool_prop(inout b, PROP_ENABLED, enabled);
+    sub(inout b, EVENT_CLICK, CLICK_HANDLER);
+    sub(inout b, EVENT_FOCUSED, FOCUS_HANDLER);
+    node(inout b, FIELD, KIND_INPUT, 2, 1, 0);
+    text_prop(inout b, PROP_TEXT, in "Name");
+    text_prop(inout b, PROP_VALUE, in "");
+    sub(inout b, EVENT_CHANGED, CHANGE_HANDLER);
+    b
+}
+
+fn mount(inout ui: Gtk, in b: TreeBuf) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
+    match render(inout ui, true, in b.words.as_slice(), in b.text.as_slice()) {
+        Result::Ok(_) => {
+            pump(in ui);
+            audit(in ui, in b.words.as_slice(), in b.text.as_slice())
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// A rejected update changes nothing: the old tree still audits.
+fn check_rejection(
+    inout ui: Gtk,
+    in current: TreeBuf
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[StdFs]] {
+    let wide = tree(in "rejected", LABEL, BUTTON, FIELD, 1, TOO_WIDE);
+    match render(inout ui, true, in wide.words.as_slice(), in wide.text.as_slice()) {
+        Result::Ok(_) => return failure(in "a width above i32::MAX was accepted"),
+        Result::Err(fault) => match fault {
+            UiFault::Unsupported => (),
+            _ => return failure(in "the wide tree was rejected for the wrong reason"),
+        },
+    }
+    pump(in ui);
+    if !audit(in ui, in current.words.as_slice(), in current.text.as_slice()) {
+        return failure(in "a rejected update changed the native tree");
+    }
+    true
+}
+
+fn check_events(
+    inout ui: Gtk
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[StdFs], Ffi[AuraGobject]] {
+    if !click(in ui, BUTTON) {
+        return failure(in "the click was refused");
+    }
+    pump(in ui);
+    match next_event(inout ui) {
+        Option::Some(e) => {
+            if e.handler != CLICK_HANDLER {
+                return failure(in "the click reached the wrong handler");
+            }
+        },
+        Option::None => return failure(in "the click was not routed"),
+    }
+    if !type_text(in ui, FIELD, in TYPED.as_bytes()) {
+        return failure(in "the edit was refused");
+    }
+    pump(in ui);
+    match next_event(inout ui) {
+        Option::Some(e) => {
+            if e.handler != CHANGE_HANDLER || e.text_len != TYPED_LEN {
+                return failure(in "the edit reached the wrong handler or lost its text");
+            }
+            let mut got: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if event_text(in ui, inout got) != TYPED_LEN || got.len() != TYPED_LEN {
+                return failure(in "the edit text was not copied");
+            }
+        },
+        Option::None => return failure(in "the edit was not routed"),
+    }
+    match next_event(inout ui) {
+        Option::Some(_) => failure(in "an unexpected extra event was queued"),
+        Option::None => true,
+    }
+}
+
+fn run(inout ui: Gtk) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[StdFs]] {
+    present(in ui);
+    let first = tree(in "hello", LABEL, BUTTON, FIELD, 1, WIDTH);
+    if !mount(inout ui, in first) {
+        return failure(in "the first mount did not audit");
+    }
+    if live_widgets(in ui) != NODES {
+        return failure(in "the live widget count is wrong after the mount");
+    }
+    // A label update, a disabled button and a reorder.
+    let changed = tree(in "world", FIELD, LABEL, BUTTON, 0, WIDTH);
+    if !mount(inout ui, in changed) {
+        return failure(in "the update and reorder did not audit");
+    }
+    if !check_rejection(inout ui, in changed) {
+        return false;
+    }
+    let again = tree(in "world", LABEL, BUTTON, FIELD, 1, WIDTH);
+    if !mount(inout ui, in again) {
+        return failure(in "the second reorder did not audit");
+    }
+    if !check_events(inout ui) {
+        return false;
+    }
+    match render(inout ui, false, in again.words.as_slice(), in again.text.as_slice()) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return failure(in "the unmount was refused"),
+    }
+    pump(in ui);
+    if live_widgets(in ui) != 0 {
+        return failure(in "widgets survived the unmount");
+    }
+    true
+}
+
+fn main() -> i64 eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    let l = limits();
+    let mut ui = match open(SESSION, in l.as_slice()) {
+        Result::Ok(ui) => ui,
+        Result::Err(_) => {
+            let _ = failure(in "GTK could not open the X11 display");
+            return 1;
+        },
+    };
+    let passed = run(inout ui);
+    let report = close(sink ui);
+    if !passed {
+        return 2;
+    }
+    if report.still_alive != 0 || report.created != NODES {
+        let _ = failure(in "the teardown left GTK widgets alive");
+        return 3;
+    }
+    handle Fail[IoError] in {
+        write_stdout(in SUCCESS_MARKER.as_bytes());
+        0
+    } with {
+        return status => status,
+        raise(_, _) => 4,
+    }
+}

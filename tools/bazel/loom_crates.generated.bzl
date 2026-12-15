@@ -32,6 +32,17 @@ LOOM_CRATES = {
     ],
     "crates/vesper-aura-gtk": [
         struct(
+            name = "port_package",
+            directory = "vesper",
+            deps = ["//crates/vesper-aura:port_package"],
+            vsys = [
+                "glib-linux.vsys",
+                "gobject-linux.vsys",
+                "gtk-linux.vsys",
+                "libc-linux.vsys",
+            ],
+        ),
+        struct(
             name = "anvil_package",
             directory = "vesper/anvil",
             deps = ["//packages/vesper-std/fs:package"],
@@ -48,6 +59,15 @@ LOOM_CRATES = {
             deps = [
                 "//packages/vesper-anvil/blackbox:package",
                 "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
+            name = "probe_package",
+            directory = "vesper/probe",
+            deps = [
+                "//crates/vesper-aura-gtk:port_package",
+                "//crates/vesper-aura:port_package",
                 "//packages/vesper-std/fs:package",
             ],
         ),
