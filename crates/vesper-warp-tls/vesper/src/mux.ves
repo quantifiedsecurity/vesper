@@ -1,0 +1,922 @@
+// Reliable 1-RTT packetization for a multi-stream scheduler. Only
+// idempotent frames are admitted. ACKs are generated separately and
+// unreliable DATAGRAMs must not enter the retransmission history.
+use self::{QuicTls, Phase};
+use self::recovery::{
+    Recovery, RecoveryError, recovery_new, recovery_confirm, recovery_sent, recovery_ack,
+    recovery_timeout, recovery_event, recovery_can_send, EVENT_ACKED, EVENT_LOST
+};
+use self::space::{
+    ReceiveSpace, SpaceError, receive_space_new, receive_data, receive_prepared, ack_frame,
+    ack_sent, DATA_INDEX
+};
+use self::update::{OneRtt, Prepared, send_phase, seal, acked};
+use self::packet::{short_packet, PacketInfo};
+use self::params::MAX_CID_LEN;
+use self::datagram::{encode_datagram, TYPE_LEN};
+use @vesper/warp::{
+    AckErr, PktType, FrameErr, FrameW, HdrErr, RecErr, TimeoutOut, frame_parse_at, AckRange, Sp,
+    frame_encode, recovery_rtt_pto_base_ns, endpoint_negotiate_idle_timeout
+};
+use @vesper/crypto::{CryptoError, Size, zeros};
+use @vesper/warp-crypto::{WcErr, Opened};
+
+const PN_BYTES: u64 = 4;
+const SHORT_PREFIX: u64 = 1;
+const PROBES: u64 = 2;
+const HANDSHAKE_DONE: Str = "\x1e";
+const PING: Str = "\x01";
+const MAX_STORAGE: u64 = 16777216;
+
+copy struct Payload {
+    order: u64,
+    len: u64,
+    copies: u64
+}
+
+copy struct Attempt {
+    pn: u64,
+    slot: u64,
+    active: bool
+}
+
+// RFC 9000 sections 10.1 and 10.2. An authenticated receive permits
+// exactly one subsequent ack-eliciting send to restart the idle clock.
+pub copy enum ConnectionPhase {
+    Connected,
+    Closing,
+    PeerDraining,
+    TimedOut,
+    Terminated,
+}
+
+pub const NO_DEADLINE: u64 = 18446744073709551615;
+const QUIET_PERIODS: u64 = 3;
+
+pub copy struct Lifecycle {
+    phase: ConnectionPhase,
+    idle_ns: u64,
+    expires_ns: u64,
+    idle_set: bool,
+    may_restart: bool,
+    close_pending: bool,
+    repeat_ns: u64,
+}
+
+pub fn add_ns(a: u64, b: u64) -> u64 {
+    if a > NO_DEADLINE -% b {
+        NO_DEADLINE
+    } else {
+        a +% b
+    }
+}
+
+fn pto(in path: Mux) -> u64 {
+    add_ns(recovery_rtt_pto_base_ns(in path.recovery.rtt), path.recovery.state.max_ack_delay_ns)
+}
+
+fn quiet(in path: Mux) -> u64 {
+    quiet_period(pto(in path))
+}
+
+pub fn quiet_period(delay: u64) -> u64 {
+    if delay >= NO_DEADLINE / QUIET_PERIODS {
+        NO_DEADLINE
+    } else {
+        delay *% QUIET_PERIODS
+    }
+}
+
+fn restart(inout path: Mux, now_ns: u64, received: bool) {
+    if received || path.life.may_restart {
+        path.life.may_restart = received;
+        if path.life.idle_ns != 0 {
+            let floor = quiet(in path);
+            let interval = if path.life.idle_ns > floor {
+                path.life.idle_ns
+            } else {
+                floor
+            };
+            path.life.expires_ns = add_ns(now_ns, interval);
+        }
+    }
+}
+
+// Install the negotiated timeout before the first 1-RTT packet. Zero
+// means no limit from that endpoint. Clock units are nanoseconds.
+pub fn mux_idle(inout path: Mux, local_ms: u64, peer_ms: u64, now_ns: u64) -> bool {
+    if path.life.phase != ConnectionPhase::Connected
+        || path.life.idle_set
+        || path.numbers.state.has_largest
+        || path.recovery.state.last_sent_ns != 0
+    {
+        return false;
+    }
+    path.life.idle_set = true;
+    let local_ns = endpoint_negotiate_idle_timeout(0, local_ms);
+    path.life.idle_ns = endpoint_negotiate_idle_timeout(local_ns, peer_ms);
+    restart(inout path, now_ns, true);
+    true
+}
+
+pub fn mux_deadline(in path: Mux) -> u64 {
+    traffic_deadline(in path, true)
+}
+
+pub fn traffic_deadline(in path: Mux, include_ack: bool) -> u64 {
+    let mut at = path.life.expires_ns;
+    if path.life.phase == ConnectionPhase::Connected {
+        if path.recovery.bbr.wait_ns < at {
+            at = path.recovery.bbr.wait_ns;
+        }
+        if path.recovery.state.has_timer && path.recovery.state.timer_deadline_ns < at {
+            at = path.recovery.state.timer_deadline_ns;
+        }
+        if include_ack && path.numbers.state.has_deadline && path.numbers.state.deadline_ns < at {
+            at = path.numbers.state.deadline_ns;
+        }
+    } else if path.life.close_pending && path.life.repeat_ns < at {
+        at = path.life.repeat_ns;
+    }
+    at
+}
+
+fn expire(inout path: Mux, now_ns: u64) {
+    if path.life.expires_ns != NO_DEADLINE && now_ns >= path.life.expires_ns {
+        path.life.phase = if path.life.phase == ConnectionPhase::Connected {
+            ConnectionPhase::TimedOut
+        } else {
+            ConnectionPhase::Terminated
+        };
+        path.life.expires_ns = NO_DEADLINE;
+        path.life.close_pending = false;
+    }
+}
+
+pub fn mux_connected(inout path: Mux, now_ns: u64) -> bool {
+    expire(inout path, now_ns);
+    path.life.phase == ConnectionPhase::Connected
+}
+
+fn queue_close(inout path: Mux, in data: Slice[u8]) {
+    path.life.phase = ConnectionPhase::Closing;
+    path.life.expires_ns = NO_DEADLINE;
+    path.life.close_pending = true;
+    path.close_frame.extend(in data);
+}
+
+// Explicit close bypasses ordinary stream scheduling and retransmission.
+// A transport close includes the frame type. Application closes omit it.
+pub fn mux_close(
+    inout path: Mux,
+    application: bool,
+    code: u64,
+    frame_type: u64,
+    in reason: Slice[u8],
+    now_ns: u64
+) -> bool eff [Fail[FrameErr]] {
+    expire(inout path, now_ns);
+    if path.life.phase != ConnectionPhase::Connected {
+        return false;
+    }
+    let frame = FrameW::ConnectionClose {
+        error_code: code,
+        has_frame_type: !application,
+        frame_type,
+        reason: Sp { start: 0, len: reason.len() }
+    };
+    let mut dst = zeros(path.limit);
+    let ranges = ChunkSeq::new[AckRange]();
+    let len = frame_encode(
+        inout dst.as_slice_mut(),
+        frame,
+        in reason,
+        in "".as_bytes(),
+        in ranges.as_slice()
+    );
+    queue_close(inout path, in dst[0..len]);
+    path.life.expires_ns = add_ns(now_ns, quiet(in path));
+    true
+}
+
+fn send_close(
+    inout path: Mux,
+    inout keys: OneRtt,
+    in dcid: Slice[u8],
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[Crypto], Fail[WcErr], Fail[HdrErr], Fail[FrameErr]] {
+    if !path.life.close_pending || now_ns < path.life.repeat_ns {
+        return 0;
+    }
+    let pn = path.next_pn;
+    let frame = short_packet(
+        in dcid,
+        in path.close_frame.as_slice(),
+        pn,
+        PN_BYTES,
+        send_phase(in keys),
+        inout dst
+    );
+    path.next_pn = pn +% 1;
+    let size = seal(
+        inout keys,
+        pn,
+        inout dst[0..frame.packet_len],
+        frame.pn_offset,
+        frame.payload_len
+    );
+    if path.life.expires_ns == NO_DEADLINE {
+        path.life.expires_ns = add_ns(now_ns, quiet(in path));
+    }
+    path.life.repeat_ns = add_ns(now_ns, pto(in path));
+    path.life.close_pending = false;
+    size
+}
+
+fn before_receive(inout path: Mux, now_ns: u64) eff [Fail[SpaceError]] {
+    expire(inout path, now_ns);
+    if path.life.phase != ConnectionPhase::Connected
+        && path.life.phase != ConnectionPhase::Closing
+    {
+        Fail::raise(SpaceError::ConnectionEnded);
+    }
+}
+
+fn closing(inout path: Mux) eff [Fail[SpaceError]] {
+    if path.life.phase == ConnectionPhase::Closing {
+        path.life.close_pending = true;
+        Fail::raise(SpaceError::ConnectionEnded);
+    }
+}
+
+pub struct Mux {
+    life: Lifecycle,
+    close_frame: ChunkSeq[u8],
+    recovery: Recovery,
+    numbers: ReceiveSpace,
+    packets: ChunkSeq[Attempt],
+    slots: ChunkSeq[Payload],
+    data: ChunkSeq[u8],
+    // Newly acknowledged reliable payloads in data. Consume these spans
+    // immediately after mux_open, before the next queue operation.
+    delivered: ChunkSeq[Sp],
+    ack: ChunkSeq[u8],
+    mtu: u64,
+    limit: u64,
+    next_pn: u64,
+    order: u64,
+    probes: u8
+}
+
+fn capacity(mtu: u64, history: u64, reliable: bool) eff [Fail[RecoveryError]] {
+    let budget = if history == 0 {
+        0
+    } else {
+        MAX_STORAGE / history
+    };
+    if (reliable && history <= PROBES) || mtu > budget {
+        Fail::raise(RecoveryError::InvalidRecoveryConfig);
+    }
+}
+
+pub fn mux_new(
+    mtu: u64,
+    max_delay_ns: u64,
+    exponent: u8,
+    initial_rtt_ns: u64,
+    history: u64,
+    local_delay_ns: u64
+) -> Mux eff [Fail[RecoveryError], Fail[SpaceError]] {
+    build(mtu, max_delay_ns, exponent, initial_rtt_ns, history, local_delay_ns, true)
+}
+
+// A raw path never retains payload copies. Reserve neither retransmission
+// slots nor extra probe space. A full packet history must reject the probe
+// without evicting the original transmission.
+pub fn mux_raw(
+    mtu: u64,
+    max_delay_ns: u64,
+    exponent: u8,
+    initial_rtt_ns: u64,
+    history: u64
+) -> Mux eff [Fail[RecoveryError], Fail[SpaceError]] {
+    build(mtu, max_delay_ns, exponent, initial_rtt_ns, history, 0, false)
+}
+
+fn build(
+    mtu: u64,
+    max_delay_ns: u64,
+    exponent: u8,
+    initial_rtt_ns: u64,
+    history: u64,
+    local_delay_ns: u64,
+    reliable: bool
+) -> Mux eff [Fail[RecoveryError], Fail[SpaceError]] {
+    capacity(mtu, history, reliable);
+    let mut recovery = recovery_new(mtu, max_delay_ns, exponent, initial_rtt_ns, history);
+    recovery_confirm(inout recovery, 0);
+    let numbers = receive_space_new(PktType::OneRtt, local_delay_ns);
+    let copies = if reliable { history } else { 0 };
+    let mut slots = ChunkSeq::with_capacity[Payload](copies);
+    slots.resize(copies, Payload { order: 0, len: 0, copies: 0 });
+    let mut packets = ChunkSeq::with_capacity[Attempt](copies);
+    packets.resize(copies, Attempt { pn: 0, slot: 0, active: false });
+    let limit = mtu -% SHORT_PREFIX -% MAX_CID_LEN -% PN_BYTES -% Size::Tag;
+    Mux {
+        life: Lifecycle {
+            phase: ConnectionPhase::Connected,
+            idle_ns: 0,
+            expires_ns: NO_DEADLINE,
+            idle_set: false,
+            may_restart: true,
+            close_pending: false,
+            repeat_ns: 0
+        },
+        close_frame: ChunkSeq::new[u8](),
+        recovery,
+        numbers,
+        packets,
+        slots,
+        delivered: ChunkSeq::new[Sp](),
+        data: zeros(history *% limit),
+        ack: zeros(limit),
+        mtu,
+        limit,
+        next_pn: 0,
+        order: 0,
+        probes: 0
+    }
+}
+
+fn next(in path: Mux, probe: bool) -> u64 {
+    let mut slot = path.slots.len();
+    // Send the oldest outstanding payload on the first PTO probe. If
+    // possible, use the second probe for the newest one. Two copies of
+    // an old MAX_STREAM_DATA can strand a newer credit grant while ACKs
+    // are lost, leaving the peer unable to send anything but ACKs.
+    let newest = probe && path.probes == 1;
+    let mut order = path.order;
+    for i in 0..path.slots.len() {
+        match path.slots.try_get(i) {
+            Option::Some(p) => {
+                let preferred = if newest {
+                    p.order > order
+                } else {
+                    p.order < order
+                };
+                if p.len != 0
+                    && (probe || p.copies == 0)
+                    && (slot == path.slots.len() || preferred)
+                {
+                    order = p.order;
+                    slot = i;
+                }
+            },
+            Option::None => break,
+        }
+    }
+    slot
+}
+
+fn room(in path: Mux, reserve: u64) -> bool {
+    match path.recovery.spaces.try_get(widen_u64(DATA_INDEX)) {
+        Option::Some(s) => s.len +% reserve < path.recovery.state.cap,
+        Option::None => false,
+    }
+}
+
+// Reserve space before allowing a scheduler to advance its send offsets.
+// The caller can queue one payload and then must drain or wait for ACKs.
+pub fn mux_capacity(in path: Mux) -> u64 {
+    if path.life.phase != ConnectionPhase::Connected
+        || path.slots.try_get(0) == Option::None
+        || path.probes != 0
+        || !room(in path, PROBES)
+        || !recovery_can_send(in path.recovery, path.mtu)
+        || next(in path, false) < path.slots.len()
+    {
+        return 0;
+    }
+    path.limit
+}
+
+// Queue this once after the server verifies the client's Finished. Keep
+// it in the ordinary reliable send history until a copy is acknowledged.
+pub fn mux_handshake_done(inout path: Mux, in tls: QuicTls) -> bool eff [Fail[FrameErr]] {
+    tls.server
+        && tls.phase == Phase::Confirmed
+        && mux_offer(inout path, in HANDSHAKE_DONE.as_bytes())
+}
+
+pub fn mux_offer(inout path: Mux, in payload: Slice[u8]) -> bool eff [Fail[FrameErr]] {
+    if payload.try_get(0) == Option::None || payload.len() > mux_capacity(in path) {
+        return false;
+    }
+    let mut at: u64 = 0;
+    while at < payload.len() {
+        let start = at;
+        let frame = frame_parse_at(in payload, at, PktType::OneRtt);
+        at = frame.end;
+        match frame.f {
+            FrameW::Stream { .. } => {},
+            FrameW::ResetStream { .. } => {},
+            FrameW::StopSending { .. } => {},
+            FrameW::MaxData { .. } => {},
+            FrameW::MaxStreamData { .. } => {},
+            FrameW::MaxStreams { .. } => {},
+            FrameW::DataBlocked { .. } => {},
+            FrameW::StreamDataBlocked { .. } => {},
+            FrameW::StreamsBlocked { .. } => {},
+            FrameW::ConnectionClose { .. } => {
+                queue_close(inout path, in payload[start..at]);
+                return true;
+            },
+            FrameW::Crypto { .. } => {},
+            FrameW::HandshakeDone => {},
+            FrameW::NewToken { .. } => {},
+            FrameW::NewConnectionId { .. } => {},
+            FrameW::RetireConnectionId { .. } => {},
+            _ => return false,
+        }
+    }
+    for i in 0..path.slots.len() {
+        match path.slots.try_get(i) {
+            Option::Some(p) => {
+                if p.len == 0 {
+                    path.delivered.clear();
+                    path.data.try_copy_from(i *% path.limit, in payload);
+                    path.slots
+                        .try_set(i, Payload { order: path.order, len: payload.len(), copies: 0 });
+                    path.order = path.order +% 1;
+                    return true;
+                }
+            },
+            Option::None => break,
+        }
+    }
+    false
+}
+
+fn release(inout path: Mux, slot: u64, delivered: bool) {
+    match path.slots.try_get(slot) {
+        Option::Some(p) => {
+            let mut value = p;
+            if delivered {
+                path.delivered.push(Sp { start: slot *% path.limit, len: value.len });
+                value.len = 0;
+                value.copies = 0;
+                // A late ACK for another copy must not release a reused slot.
+                for i in 0..path.packets.len() {
+                    match path.packets.try_get(i) {
+                        Option::Some(a) => {
+                            if a.active && a.slot == slot {
+                                let mut inactive = a;
+                                inactive.active = false;
+                                path.packets.try_set(i, inactive);
+                            }
+                        },
+                        Option::None => break,
+                    }
+                }
+            } else if value.copies > 0 {
+                value.copies = value.copies -% 1;
+            }
+            path.slots.try_set(slot, value);
+        },
+        Option::None => {},
+    }
+}
+
+fn feedback(inout path: Mux, inout keys: OneRtt) eff [Fail[RecoveryError]] {
+    for j in 0..path.recovery.state.n_events {
+        let event = recovery_event(in path.recovery, j);
+        let delivered = event.kind == EVENT_ACKED;
+        if delivered {
+            acked(inout keys, event.pn);
+            path.probes = 0;
+        }
+        if delivered || event.kind == EVENT_LOST {
+            for i in 0..path.packets.len() {
+                match path.packets.try_get(i) {
+                    Option::Some(a) => {
+                        if a.active && a.pn == event.pn {
+                            let mut inactive = a;
+                            inactive.active = false;
+                            path.packets.try_set(i, inactive);
+                            release(inout path, a.slot, delivered);
+                            break;
+                        }
+                    },
+                    Option::None => break,
+                }
+            }
+        }
+    }
+}
+
+pub fn mux_timeout(
+    inout path: Mux,
+    inout keys: OneRtt,
+    now_ns: u64
+) -> TimeoutOut eff [Fail[RecoveryError]] {
+    expire(inout path, now_ns);
+    if path.life.phase != ConnectionPhase::Connected {
+        return TimeoutOut { kind: 0, space: 0, lost: 0, packets: 0, anti_deadlock: false };
+    }
+    path.delivered.clear();
+    if path.recovery.bbr.wait_ns <= now_ns {
+        path.recovery.bbr.wait_ns = NO_DEADLINE;
+    }
+    let result = recovery_timeout(inout path.recovery, now_ns);
+    feedback(inout path, inout keys);
+    if result.packets > 0 {
+        path.probes = result.packets;
+    }
+    result
+}
+
+pub fn mux_open(
+    inout path: Mux,
+    inout keys: OneRtt,
+    inout packet: Slice[u8],
+    in dcid: Slice[u8],
+    now_ns: u64
+) -> Opened eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[RecoveryError]
+] {
+    path.delivered.clear();
+    before_receive(inout path, now_ns);
+    let opened = receive_data(inout path.numbers, inout keys, inout packet, in dcid, now_ns);
+    on_open(inout path, inout keys, in packet, opened, now_ns)
+}
+
+pub fn mux_open_prepared(
+    inout path: Mux,
+    inout prepared: Prepared,
+    inout packet: Slice[u8],
+    in dcid: Slice[u8],
+    now_ns: u64
+) -> Opened eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[RecoveryError]
+] {
+    path.delivered.clear();
+    before_receive(inout path, now_ns);
+    let opened = receive_prepared(
+        inout path.numbers,
+        inout prepared,
+        inout packet,
+        in dcid,
+        now_ns
+    );
+    on_open(inout path, inout prepared.keys, in packet, opened, now_ns)
+}
+
+fn on_open(
+    inout path: Mux,
+    inout keys: OneRtt,
+    in packet: Slice[u8],
+    data: Opened,
+    now_ns: u64
+) -> Opened eff [Fail[SpaceError], Fail[RecoveryError]] {
+    let mut opened = data;
+    match path.numbers.peer_close {
+        Option::Some(signal) => {
+            path.life.phase = ConnectionPhase::PeerDraining;
+            path.life.close_pending = false;
+            path.life.expires_ns = add_ns(now_ns, quiet(in path));
+            // Only deliver the close itself. No application data, ACKs or
+            // migration commands in the same packet can restart this path.
+            opened.header_len = opened.header_len +% signal.start;
+            opened.payload_len = signal.end -% signal.start;
+            return opened;
+        },
+        Option::None => {},
+    }
+    closing(inout path);
+    let end = opened.header_len +% opened.payload_len;
+    let _ = recovery_ack(
+        inout path.recovery,
+        PktType::OneRtt,
+        in packet[opened.header_len..end],
+        now_ns
+    );
+    feedback(inout path, inout keys);
+    restart(inout path, now_ns, true);
+    opened
+}
+
+fn check_room(in path: Mux) eff [Fail[RecoveryError]] {
+    if !room(in path, 0) {
+        Fail::raise(RecoveryError::RecoveryKernel { error: RecErr::TooManyTracked });
+    }
+}
+
+fn record(inout path: Mux, slot: u64, pn: u64, value: Payload) eff [Fail[RecoveryError]] {
+    for i in 0..path.packets.len() {
+        match path.packets.try_get(i) {
+            Option::Some(a) => {
+                if !a.active {
+                    path.packets.try_set(i, Attempt { pn, slot, active: true });
+                    let mut p = value;
+                    p.copies = p.copies +% 1;
+                    path.slots.try_set(slot, p);
+                    return;
+                }
+            },
+            Option::None => break,
+        }
+    }
+    Fail::raise(RecoveryError::InvalidEvent);
+}
+
+// Adopt an accepted 0-RTT STREAM payload in packet order. Rebuild
+// recovery using the negotiated ACK parameters and original send times.
+// A lost copy will be retransmitted in 1-RTT under a fresh packet number.
+pub fn mux_adopt_early(
+    inout path: Mux,
+    in payload: Slice[u8],
+    pn: u64,
+    sent_ns: u64,
+    size: u32
+) eff [Fail[FrameErr], Fail[RecoveryError]] {
+    if pn >= path.next_pn || path.order != pn || !mux_offer(inout path, in payload) {
+        Fail::raise(RecoveryError::InvalidEvent);
+    }
+    let slot = next(in path, false);
+    let value = match path.slots.try_get(slot) {
+        Option::Some(v) => v,
+        Option::None => return Fail::raise(RecoveryError::InvalidEvent),
+    };
+    record(inout path, slot, pn, value);
+    recovery_sent(inout path.recovery, PktType::OneRtt, pn, sent_ns, size, true, true);
+}
+
+// A nonzero result is one datagram. The scheduler does not see losses
+// or retransmissions and consumes each byte of flow control exactly once.
+pub fn mux_send(
+    inout path: Mux,
+    inout keys: OneRtt,
+    in dcid: Slice[u8],
+    exponent: u8,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    expire(inout path, now_ns);
+    if path.life.phase != ConnectionPhase::Connected {
+        return send_close(inout path, inout keys, in dcid, now_ns, inout dst);
+    }
+    match schedule_packet(inout path, in keys, in dcid, exponent, now_ns, inout dst) {
+        Option::Some(plan) => transmit(inout path, inout keys, plan, now_ns, inout dst),
+        Option::None => 0,
+    }
+}
+
+// Packet number and send accounting are shared between one-shot and
+// prepared crypto handles. A departure is sealed once before commit.
+pub copy struct Departure {
+    frame: PacketInfo,
+    pn: u64,
+    eliciting: bool,
+    ack: bool,
+    pace: bool
+}
+
+fn transmit(
+    inout path: Mux,
+    inout keys: OneRtt,
+    plan: Departure,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[Crypto], Fail[WcErr], Fail[RecoveryError]] {
+    let size = seal(
+        inout keys,
+        plan.pn,
+        inout dst[0..plan.frame.packet_len],
+        plan.frame.pn_offset,
+        plan.frame.payload_len
+    );
+    commit_departure(inout path, plan, size, now_ns);
+    size
+}
+
+pub fn commit_departure(
+    inout path: Mux,
+    plan: Departure,
+    size: u64,
+    now_ns: u64
+) eff [Fail[RecoveryError]] {
+    recovery_sent(
+        inout path.recovery,
+        PktType::OneRtt,
+        plan.pn,
+        now_ns,
+        wrapping_u32(size),
+        plan.eliciting,
+        plan.eliciting
+    );
+    if plan.ack {
+        ack_sent(inout path.numbers);
+    }
+    if plan.eliciting {
+        if plan.pace {
+            let _ = self::delivery::schedule(inout path.recovery.bbr, wrapping_u32(size), now_ns);
+        }
+        restart(inout path, now_ns, false);
+    }
+}
+
+pub fn schedule_packet(
+    inout path: Mux,
+    in keys: OneRtt,
+    in dcid: Slice[u8],
+    exponent: u8,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> Option[Departure] eff [Fail[HdrErr], Fail[FrameErr], Fail[AckErr], Fail[RecoveryError]] {
+    let pn = path.next_pn;
+    let phase = send_phase(in keys);
+    let probe = path.probes != 0;
+    let slot = if probe
+        || (room(in path, PROBES) && recovery_can_send(in path.recovery, path.mtu))
+    {
+        next(in path, probe)
+    } else {
+        path.slots.len()
+    };
+    let ready = !probe
+        && slot < path.slots.len()
+        && self::delivery::ready(inout path.recovery.bbr, now_ns);
+    // A due ACK always has priority. Otherwise send a pending ACK early
+    // only when it can ride along with the next reliable frame.
+    let mut n = ack_frame(in path.numbers, now_ns, exponent, ready, inout path.ack.as_slice_mut());
+    let together = ready && n != 0 && match path.slots.try_get(slot) {
+        Option::Some(p) =>
+            n +% p.len <= path.limit
+                && n +% p.len +% SHORT_PREFIX +% dcid.len() +% PN_BYTES +% Size::Tag <= dst.len(),
+        Option::None => false,
+    };
+    if !together && now_ns < path.numbers.state.deadline_ns {
+        n = 0;
+    }
+    let eliciting = n == 0 || together;
+    let frame = if !eliciting {
+        short_packet(in dcid, in path.ack[0..n], pn, PN_BYTES, phase, inout dst)
+    } else {
+        if !probe && !ready {
+            return Option::None;
+        }
+        let info = match path.slots.try_get(slot) {
+            Option::Some(payload) => {
+                check_room(in path);
+                let at = slot *% path.limit;
+                // Store only reliable bytes in the recovery slot. A
+                // retransmission needs a new ACK range and delay.
+                let packet = if together {
+                    path.ack.try_copy_from(n, in path.data[at..at +% payload.len]);
+                    short_packet(
+                        in dcid,
+                        in path.ack[0..n +% payload.len],
+                        pn,
+                        PN_BYTES,
+                        phase,
+                        inout dst
+                    )
+                } else {
+                    short_packet(
+                        in dcid,
+                        in path.data[at..at +% payload.len],
+                        pn,
+                        PN_BYTES,
+                        phase,
+                        inout dst
+                    )
+                };
+                record(inout path, slot, pn, payload);
+                packet
+            },
+            Option::None => {
+                if !probe {
+                    return Option::None;
+                }
+                // A lost DATAGRAM never becomes reliable. A standalone
+                // PING can elicit an ACK and free the congestion window.
+                check_room(in path);
+                short_packet(in dcid, in PING.as_bytes(), pn, PN_BYTES, phase, inout dst)
+            },
+        };
+        if probe {
+            path.probes = path.probes -% 1;
+        }
+        info
+    };
+    path.next_pn = pn +% 1;
+    Option::Some(Departure { frame, pn, eliciting, ack: n != 0, pace: !probe })
+}
+
+// PATH_CHALLENGE, PATH_RESPONSE and DATAGRAM never enter the reliable
+// queue. Keep PN and in-flight accounting in the ordinary data space.
+pub fn mux_unreliable(
+    inout path: Mux,
+    inout keys: OneRtt,
+    in dcid: Slice[u8],
+    in frames: Slice[u8],
+    pad_to: u64,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[Crypto], Fail[WcErr], Fail[HdrErr], Fail[FrameErr], Fail[RecoveryError]] {
+    match schedule_unreliable(inout path, in keys, in dcid, in frames, pad_to, now_ns, inout dst) {
+        Option::Some(plan) => transmit(inout path, inout keys, plan, now_ns, inout dst),
+        Option::None => 0,
+    }
+}
+
+pub fn schedule_unreliable(
+    inout path: Mux,
+    in keys: OneRtt,
+    in dcid: Slice[u8],
+    in frames: Slice[u8],
+    pad_to: u64,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> Option[Departure] eff [Fail[HdrErr], Fail[FrameErr]] {
+    expire(inout path, now_ns);
+    if path.life.phase != ConnectionPhase::Connected {
+        return Option::None;
+    }
+    let overhead = SHORT_PREFIX +% dcid.len() +% PN_BYTES +% Size::Tag;
+    let n = if pad_to > overhead +% frames.len() {
+        pad_to -% overhead
+    } else {
+        frames.len()
+    };
+    let reserve = if path.slots.try_get(0) == Option::None {
+        0
+    } else {
+        PROBES
+    };
+    if n +% overhead > path.mtu
+        || !room(in path, reserve)
+        || !recovery_can_send(in path.recovery, n +% overhead)
+    {
+        return Option::None;
+    }
+    let pn = path.next_pn;
+    let phase = send_phase(in keys);
+    let frame = if n == frames.len() {
+        short_packet(in dcid, in frames, pn, PN_BYTES, phase, inout dst)
+    } else {
+        let mut payload = zeros(n);
+        payload.try_copy_from(0, in frames);
+        short_packet(in dcid, in payload.as_slice(), pn, PN_BYTES, phase, inout dst)
+    };
+    path.next_pn = pn +% 1;
+    Option::Some(Departure { frame, pn, eliciting: true, ack: false, pace: false })
+}
+
+pub fn mux_datagram(
+    inout path: Mux,
+    inout keys: OneRtt,
+    in dcid: Slice[u8],
+    peer_limit: u64,
+    in data: Slice[u8],
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[Crypto], Fail[WcErr], Fail[HdrErr], Fail[RecoveryError], Fail[FrameErr]] {
+    if data.len() >= path.limit || data.len() >= peer_limit {
+        Fail::raise(FrameErr::Encode);
+    }
+    if !self::delivery::ready(inout path.recovery.bbr, now_ns) {
+        return 0;
+    }
+    let mut payload = zeros(TYPE_LEN +% data.len());
+    let _ = encode_datagram(inout payload.as_slice_mut(), in data, false);
+    let size = mux_unreliable(
+        inout path,
+        inout keys,
+        in dcid,
+        in payload.as_slice(),
+        0,
+        now_ns,
+        inout dst
+    );
+    if size != 0 {
+        let _ = self::delivery::schedule(inout path.recovery.bbr, wrapping_u32(size), now_ns);
+    }
+    size
+}

@@ -7,7 +7,7 @@
 //
 // Narrowing against webpki: the payloads of the `...Context` error variants
 // are not produced.
-use @vesper/crypto::{EcdsaAlg, RsaAlg};
+use @vesper/crypto::{EcdsaAlg, RsaAlg, ed25519_verify};
 use self::distrusted::{DISTRUSTED_COUNT, DISTRUSTED_KEY_LEN, distrusted_byte};
 use self::pki_cert::{
     ABSENT, CERT_WORDS, C_ALG, C_BASIC_CONSTRAINTS, C_TBS, C_EKU, C_ISSUER, C_KEY_USAGE, C_SAN,
@@ -17,7 +17,7 @@ use self::pki_cert::{
 use self::pki_names::{check_certificate, constraint_lists};
 use self::pki_crl::{
     CRL_WORDS, K_ALG, K_ISSUER, K_SIG, K_TBS_END, K_TBS_FULL, crl_authoritative, crl_find_serial,
-    crl_get, crl_next_update, key_usage_crl_sign, parse_crl
+    crl_get, crl_next_update, crl_this_update, key_usage_crl_sign, parse_crl
 };
 use self::pki_der::{
     E_BAD_DER, E_CA_USED_AS_END_ENTITY, E_CERT_DISTRUSTED, E_CERT_EXPIRED, E_CERT_NOT_VALID_YET,
@@ -45,8 +45,8 @@ const M_SPANS: u64 = 8;
 
 // How CRLs apply (`RevocationScope`): none, every certificate (unknown
 // status is an error), or only those a CRL covers (unknown status passes).
-const SCOPE_NONE: u64 = 0;
-const SCOPE_EVERY_CERTIFICATE: u64 = 1;
+pub const SCOPE_NONE: u64 = 0;
+pub const SCOPE_EVERY_CERTIFICATE: u64 = 1;
 const SCOPE_ISSUED_BY_ROOT: u64 = 2;
 
 // What `verify_path` reports in its return value.
@@ -70,6 +70,7 @@ pub const OUT_WORDS: u64 = 4;
 const W_SIGNATURES: u64 = 0;
 const W_BUILD_CALLS: u64 = 1;
 const W_NAME_COMPARISONS: u64 = 2;
+const W_PURPOSE: u64 = 3;
 const W_STACK: u64 = 8;
 const F_PATH: u64 = 0;
 const F_ERR: u64 = 1;
@@ -110,6 +111,27 @@ const ALG_ECDSA_P384_SHA256: u64 = 3;
 const ALG_ECDSA_P384_SHA384: u64 = 4;
 const ALG_RSA_PSS_SHA384: u64 = 5;
 const ALG_AMD_RSA_PSS_SHA384: u64 = 6;
+// Additional TLS issuer algorithms. The attestation profile and the
+// standalone signature API keep their original CHAIN_ALGS selection.
+const ALG_RSA_PKCS1_SHA256: u64 = 7;
+const ALG_RSA_PKCS1_SHA384: u64 = 8;
+const ALG_RSA_PKCS1_SHA512: u64 = 9;
+const ALG_RSA_PSS_SHA256: u64 = 10;
+const ALG_RSA_PSS_SHA512: u64 = 11;
+const ALG_ED25519: u64 = 12;
+const SERVER_ALG_LAST: u64 = ALG_ED25519;
+const RSA_SIGNATURE_OID: u64 = 10;
+const RSA_SHA256_OID: u64 = 11;
+const RSA_SHA384_OID: u64 = 12;
+const RSA_SHA512_OID: u64 = 13;
+const PSS_HASH_OID: u64 = 27;
+const PSS_MGF_HASH_OID: u64 = 57;
+const PSS_SALT_SIZE: u64 = 64;
+const SHA256_OID: u64 = 1;
+const SHA512_OID: u64 = 3;
+const SHA256_BYTES: u64 = 32;
+const SHA512_BYTES: u64 = 64;
+const ED25519_ID: [u8; 5] = [6, 3, 43, 101, 112];
 
 // `sig_verify` results.
 pub const SIG_OK: u64 = 0;
@@ -123,7 +145,7 @@ const EC_P384_KEY_ID_LEN: u64 = 16;
 const RSA_KEY_ID_LEN: u64 = 13;
 const RSA_PSS_ID_LEN: u64 = 65;
 const AMD_RSA_PSS_ID_LEN: u64 = 70;
-const CLIENT_AUTH_ID_LEN: u64 = 8;
+const TLS_AUTH_ID_LEN: u64 = 8;
 const ECDSA_SHA256_ID: [u8; 10] = [6, 8, 42, 134, 72, 206, 61, 4, 3, 2];
 const ECDSA_SHA384_ID: [u8; 10] = [6, 8, 42, 134, 72, 206, 61, 4, 3, 3];
 const EC_P256_KEY_ID: [u8; 19] = [
@@ -141,8 +163,10 @@ const AMD_RSA_PSS_SHA384_ID: [u8; 70] = [
     3, 4, 2, 2, 5, 0, 161, 28, 48, 26, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 8, 48, 13, 6, 9, 96,
     134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 162, 3, 2, 1, 48, 163, 3, 2, 1, 1
 ];
-// id-kp-clientAuth, 1.3.6.1.5.5.7.3.2.
-const CLIENT_AUTH_ID: [u8; 8] = [43, 6, 1, 5, 5, 7, 3, 2];
+// TLS EKUs are id-kp (1.3.6.1.5.5.7.3) followed by the requested purpose.
+const ID_KP: [u8; 7] = [43, 6, 1, 5, 5, 7, 3];
+const ID_KP_SERVER_AUTH: u64 = 1;
+const ID_KP_CLIENT_AUTH: u64 = 2;
 
 // The byte getters below bound `i` with the array's literal length, which
 // is what lets the checker see the index in range; the `*_LEN` constants
@@ -196,17 +220,50 @@ fn amd_pss_byte(i: u64) -> u64 {
     widen_u64(AMD_RSA_PSS_SHA384_ID[i])
 }
 
-fn client_auth_byte(i: u64) -> u64 {
-    if i >= 8 {
+fn tls_auth_byte(i: u64, purpose: u64) -> u64 {
+    if i >= 7 {
+        return purpose;
+    }
+    widen_u64(ID_KP[i])
+}
+
+fn ed25519_byte(i: u64) -> u64 {
+    if i >= 5 {
         return 0;
     }
-    widen_u64(CLIENT_AUTH_ID[i])
+    widen_u64(ED25519_ID[i])
+}
+
+// The PKCS #1 v1.5 signature OIDs share rsaEncryption's prefix and NULL
+// parameters. In PSS both hashes match, with salt equal to digest size.
+fn rsa_sig_byte(i: u64, oid: u64) -> u64 {
+    if i == RSA_SIGNATURE_OID {
+        oid
+    } else {
+        rsa_key_byte(i)
+    }
+}
+
+fn rsa_pss_byte(i: u64, hash: u64, salt: u64) -> u64 {
+    if i == PSS_HASH_OID || i == PSS_MGF_HASH_OID {
+        hash
+    } else if i == PSS_SALT_SIZE {
+        salt
+    } else {
+        pss_byte(i)
+    }
 }
 
 // The signature AlgorithmIdentifier of `alg`: length, then byte `i`.
 fn sig_id_len(alg: u64) -> u64 {
     match alg {
         ALG_RSA_PSS_SHA384 => RSA_PSS_ID_LEN,
+        ALG_RSA_PSS_SHA256 => RSA_PSS_ID_LEN,
+        ALG_RSA_PSS_SHA512 => RSA_PSS_ID_LEN,
+        ALG_RSA_PKCS1_SHA256 => RSA_KEY_ID_LEN,
+        ALG_RSA_PKCS1_SHA384 => RSA_KEY_ID_LEN,
+        ALG_RSA_PKCS1_SHA512 => RSA_KEY_ID_LEN,
+        ALG_ED25519 => ED25519_ID.len(),
         ALG_AMD_RSA_PSS_SHA384 => AMD_RSA_PSS_ID_LEN,
         _ => ECDSA_ID_LEN,
     }
@@ -219,6 +276,12 @@ fn sig_id_byte(alg: u64, i: u64) -> u64 {
         ALG_ECDSA_P384_SHA256 => ecdsa_sha256_byte(i),
         ALG_ECDSA_P384_SHA384 => ecdsa_sha384_byte(i),
         ALG_RSA_PSS_SHA384 => pss_byte(i),
+        ALG_RSA_PSS_SHA256 => rsa_pss_byte(i, SHA256_OID, SHA256_BYTES),
+        ALG_RSA_PSS_SHA512 => rsa_pss_byte(i, SHA512_OID, SHA512_BYTES),
+        ALG_RSA_PKCS1_SHA256 => rsa_sig_byte(i, RSA_SHA256_OID),
+        ALG_RSA_PKCS1_SHA384 => rsa_sig_byte(i, RSA_SHA384_OID),
+        ALG_RSA_PKCS1_SHA512 => rsa_sig_byte(i, RSA_SHA512_OID),
+        ALG_ED25519 => ed25519_byte(i),
         _ => amd_pss_byte(i),
     }
 }
@@ -230,6 +293,7 @@ fn key_id_len(alg: u64) -> u64 {
         ALG_ECDSA_P256_SHA384 => EC_P256_KEY_ID_LEN,
         ALG_ECDSA_P384_SHA256 => EC_P384_KEY_ID_LEN,
         ALG_ECDSA_P384_SHA384 => EC_P384_KEY_ID_LEN,
+        ALG_ED25519 => ED25519_ID.len(),
         _ => RSA_KEY_ID_LEN,
     }
 }
@@ -240,8 +304,25 @@ fn key_id_byte(alg: u64, i: u64) -> u64 {
         ALG_ECDSA_P256_SHA384 => p256_key_byte(i),
         ALG_ECDSA_P384_SHA256 => p384_key_byte(i),
         ALG_ECDSA_P384_SHA384 => p384_key_byte(i),
+        ALG_ED25519 => ed25519_byte(i),
         _ => rsa_key_byte(i),
     }
+}
+
+pub fn is_p256_key_id(in b: Slice[u8], s: u64, e: u64) -> bool {
+    id_matches(in b, s, e, EC_P256_KEY_ID_LEN, ALG_ECDSA_P256_SHA256, true)
+}
+
+pub fn is_p384_key_id(in b: Slice[u8], s: u64, e: u64) -> bool {
+    id_matches(in b, s, e, EC_P384_KEY_ID_LEN, ALG_ECDSA_P384_SHA384, true)
+}
+
+pub fn is_rsa_key_id(in b: Slice[u8], s: u64, e: u64) -> bool {
+    id_matches(in b, s, e, RSA_KEY_ID_LEN, ALG_RSA_PSS_SHA384, true)
+}
+
+pub fn is_ed25519_key_id(in b: Slice[u8], s: u64, e: u64) -> bool {
+    id_matches(in b, s, e, ED25519_ID.len(), ALG_ED25519, true)
 }
 
 fn id_matches(in b: Slice[u8], s: u64, e: u64, len: u64, alg: u64, key: bool) -> bool {
@@ -279,6 +360,16 @@ fn crypto_verify(
         ALG_ECDSA_P256_SHA384 => ecdsa_check(EcdsaAlg::P256Sha384Asn1, in key, in msg, in sig),
         ALG_ECDSA_P384_SHA256 => ecdsa_check(EcdsaAlg::P384Sha256Asn1, in key, in msg, in sig),
         ALG_ECDSA_P384_SHA384 => ecdsa_check(EcdsaAlg::P384Sha384Asn1, in key, in msg, in sig),
+        ALG_RSA_PSS_SHA256 => rsa_check(RsaAlg::PssSha256, in key, in msg, in sig),
+        ALG_RSA_PSS_SHA512 => rsa_check(RsaAlg::PssSha512, in key, in msg, in sig),
+        ALG_RSA_PKCS1_SHA256 => rsa_check(RsaAlg::Pkcs1Sha256, in key, in msg, in sig),
+        ALG_RSA_PKCS1_SHA384 => rsa_check(RsaAlg::Pkcs1Sha384, in key, in msg, in sig),
+        ALG_RSA_PKCS1_SHA512 => rsa_check(RsaAlg::Pkcs1Sha512, in key, in msg, in sig),
+        ALG_ED25519 => if ed25519_verify(in key, in msg, in sig) {
+            1
+        } else {
+            0
+        },
         _ => rsa_check(RsaAlg::PssSha384, in key, in msg, in sig),
     }
 }
@@ -287,6 +378,7 @@ fn crypto_verify(
 // with the algorithm `alg` under the SubjectPublicKeyInfo contents
 // `spki`. `(err)` is an error word.
 fn verify_signed(
+    last: u64,
     in b: Slice[u8],
     spki_s: u64,
     spki_e: u64,
@@ -300,7 +392,7 @@ fn verify_signed(
     let mut invalid_for_key = false;
     let mut alg: u64 = ALG_FIRST;
     loop {
-        if alg > ALG_LAST {
+        if alg > last {
             break;
         }
         if id_matches(in b, alg_s, alg_e, sig_id_len(alg), alg, false) {
@@ -388,7 +480,12 @@ fn budgeted_verify(
         return E_MAXIMUM_SIGNATURE_CHECKS_EXCEEDED;
     }
     wset(inout w, W_SIGNATURES, wrapping_sub(left, 1));
-    verify_signed(in b, spki_s, spki_e, data_s, data_e, alg_s, alg_e, sig_s, sig_e)
+    let last = if wget(in w, W_PURPOSE) == ID_KP_SERVER_AUTH {
+        SERVER_ALG_LAST
+    } else {
+        ALG_LAST
+    };
+    verify_signed(last, in b, spki_s, spki_e, data_s, data_e, alg_s, alg_e, sig_s, sig_e)
 }
 
 // `crl_signature_err`.
@@ -438,7 +535,7 @@ fn spki_distrusted(in b: Slice[u8], s: u64, e: u64) -> bool {
 }
 
 // `check_issuer_independent_properties` (validity, basicConstraints,
-// extendedKeyUsage requiring clientAuth when present) of the certificate at
+// extendedKeyUsage requiring the requested purpose when present) of the certificate at
 // `base`.
 fn check_properties(
     in b: Slice[u8],
@@ -519,14 +616,16 @@ fn check_properties(
             if e5 != E_OK {
                 return e5;
             }
-            if wrapping_sub(oe, os) == CLIENT_AUTH_ID_LEN {
+            if wrapping_sub(oe, os) == TLS_AUTH_ID_LEN {
                 let mut same = true;
                 let mut i: u64 = 0;
                 loop {
-                    if i >= CLIENT_AUTH_ID_LEN {
+                    if i >= TLS_AUTH_ID_LEN {
                         break;
                     }
-                    if byte_at(in b, wrapping_add(os, i)) != client_auth_byte(i) {
+                    if byte_at(in b, wrapping_add(os, i))
+                        != tls_auth_byte(i, wget(in w, W_PURPOSE))
+                    {
                         same = false;
                         break;
                     }
@@ -552,7 +651,7 @@ fn stack_set(inout w: Slice[u64], f: u64, d: u64, v: u64) {
     wset(inout w, wrapping_add(W_STACK, wrapping_add(wrapping_mul(f, MAX_DEPTH), d)), v);
 }
 
-fn cert_base(i: u64) -> u64 {
+pub fn cert_base(i: u64) -> u64 {
     wrapping_add(HEADER_WORDS, wrapping_mul(i, CERT_WORDS))
 }
 
@@ -600,8 +699,15 @@ fn revocation_check(
             break;
         }
         if crl_authoritative(in b, in w, crl_base(n_inter, j), base, is_issuer) {
+            // A server trust store must supply one current authoritative
+            // list per certificate. Never choose by insertion order.
+            if found != ABSENT {
+                return E_UNKNOWN_REVOCATION_STATUS;
+            }
             found = j;
-            break;
+            if wget(in w, W_PURPOSE) != ID_KP_SERVER_AUTH {
+                break;
+            }
         }
         j = wrapping_add(j, 1);
     }
@@ -620,7 +726,9 @@ fn revocation_check(
     if sig_err != E_OK {
         return crl_error(sig_err);
     }
-    if now >= crl_next_update(in w, kb) {
+    if now >= crl_next_update(in w, kb)
+        || (wget(in w, W_PURPOSE) == ID_KP_SERVER_AUTH && now < crl_this_update(in w, kb))
+    {
         return E_CRL_EXPIRED;
     }
     let ku_err = key_usage_crl_sign(in b, iku_s, iku_e);
@@ -953,6 +1061,28 @@ pub fn anchor_check(in b: Slice[u8], inout w: Slice[u64]) -> u64 {
 // the list at fault, and the leaf's SubjectPublicKeyInfo TLV range. Returns
 // a `KIND_*`.
 pub fn verify_path(
+    in blob: Slice[u8],
+    in meta: Slice[u64],
+    inout w: Slice[u64],
+    inout r#out: Slice[u64]
+) -> u64 eff [Ffi[Crypto]] {
+    wset(inout w, W_PURPOSE, ID_KP_CLIENT_AUTH);
+    verify_usage(in blob, in meta, inout w, inout r#out)
+}
+
+// The same path and revocation checks with id-kp-serverAuth. The TLS
+// caller must also check the reference identity and intended key usage.
+pub fn verify_server_path(
+    in blob: Slice[u8],
+    in meta: Slice[u64],
+    inout w: Slice[u64],
+    inout r#out: Slice[u64]
+) -> u64 eff [Ffi[Crypto]] {
+    wset(inout w, W_PURPOSE, ID_KP_SERVER_AUTH);
+    verify_usage(in blob, in meta, inout w, inout r#out)
+}
+
+fn verify_usage(
     in blob: Slice[u8],
     in meta: Slice[u64],
     inout w: Slice[u64],

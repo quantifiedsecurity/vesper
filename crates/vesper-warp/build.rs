@@ -52,11 +52,11 @@ const DIVERGENT_EDITS: &[(&str, &str, &str)] = &[
     ),
     // stream.ves: an in-order insert no longer advances the readable prefix.
     ("stream", "if start <= s.contig {", "if start < s.contig {"),
-    // lib.ves (lifecycle.rs): a Retry token's ODCID is read one byte early.
+    // token.ves (lifecycle.rs) reads a Retry token's ODCID one byte early.
     (
         "lifecycle",
-        "in token[(TK_ODCID)..wrapping_add(TK_ODCID, len)]",
-        "in token[(TK_ODCID_LEN)..wrapping_add(TK_ODCID_LEN, len)]",
+        "in token[(TK_ODCID)..TK_ODCID +% len]",
+        "in token[(TK_ODCID_LEN)..TK_ODCID_LEN +% len]",
     ),
     // packet.ves (endpoint.rs): 1-RTT packets always carry key phase 0.
     ("packet", "let phase = key_phase;", "let phase = false;"),

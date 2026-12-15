@@ -10,10 +10,11 @@
 //! | AES-128/256-GCM, ChaCha20-Poly1305 | RustCrypto `aes-gcm`, `chacha20poly1305` |
 //! | AES block, ChaCha20 block (QUIC header protection) | RustCrypto `aes`, `chacha20` |
 //! | SHA-256/384/512, HMAC, HKDF | RustCrypto `sha2`, `hmac`, `hkdf` |
+//! | Ephemeral ECDH P-256/P-384 | `ring` |
 //! | X25519 | `x25519-dalek` |
 //! | Ed25519 (strict verification) | `ed25519-dalek` |
 //! | ML-KEM-768 (FIPS 203) | Cryspen `libcrux-ml-kem` (portable, AVX2, NEON) |
-//! | ECDSA P-256/P-384, RSA PSS and PKCS #1 v1.5 verification | `ring` |
+//! | ECDSA P-256/P-384, RSA PSS, PKCS #1 v1.5 verification | `ring` |
 //! | Operating-system randomness | `getrandom` |
 //! | Constant-time equality, zeroization | `subtle`, `zeroize` |
 //! | Locked secret pages (`mlock`, `MADV_DONTDUMP`, volatile wipe) | `region`, `libc` ([`pages`]) |
@@ -48,7 +49,7 @@
 pub mod pages;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicPtr, Ordering};
 
 use aes::cipher::typenum::Unsigned;
 use aes::cipher::{
@@ -125,6 +126,17 @@ pub mod rsa {
     pub const PKCS1_SHA512: u32 = 6;
 }
 
+/// PKCS #8 signing algorithms. ECDSA signatures use ASN.1 encoding.
+pub mod signing {
+    pub const P256_SHA256: u32 = 1;
+    pub const P384_SHA384: u32 = 2;
+    pub const RSA_PSS_SHA256: u32 = 3;
+    pub const RSA_PSS_SHA384: u32 = 4;
+    pub const RSA_PSS_SHA512: u32 = 5;
+    /// Upper bound for an 8192-bit RSA modulus.
+    pub const MAX_SIGNATURE_BYTES: usize = 1024;
+}
+
 /// The AEAD tag length of every supported algorithm.
 pub const TAG_LEN: usize = 16;
 /// The AEAD nonce length of every supported algorithm.
@@ -167,15 +179,17 @@ enum HandleKind {
     Block,
     Hash,
     Pages,
+    Ecdh,
 }
 
 /// The number of [`HandleKind`]s.
-const HANDLE_KINDS: usize = HandleKind::Pages as usize + 1;
+const HANDLE_KINDS: usize = HandleKind::Ecdh as usize + 1;
+const CORE_HANDLES: usize = HandleKind::Pages as usize + 1;
 
 static LIVE: [AtomicI64; HANDLE_KINDS] = [const { AtomicI64::new(0) }; HANDLE_KINDS];
 
 /// Live `(Aead, Block, Hash, Pages)` handles, for leak tests.
-pub fn live_handles() -> [i64; HANDLE_KINDS] {
+pub fn live_handles() -> [i64; CORE_HANDLES] {
     [
         HandleKind::Aead,
         HandleKind::Block,
@@ -183,6 +197,11 @@ pub fn live_handles() -> [i64; HANDLE_KINDS] {
         HandleKind::Pages,
     ]
     .map(|kind| LIVE[kind as usize].load(Ordering::SeqCst))
+}
+
+/// Outstanding ephemeral ECDH keys. Keep the original counters stable.
+pub fn live_ecdh_handles() -> i64 {
+    LIVE[HandleKind::Ecdh as usize].load(Ordering::SeqCst)
 }
 
 fn born<T>(kind: HandleKind, value: T) -> *mut T {
@@ -757,6 +776,122 @@ pub unsafe extern "C" fn vcr_chacha20_block(
 }
 
 // ---------------------------------------------------------------------------
+// Ephemeral ECDH. ring owns the private key until the caller completes
+// or abandons the agreement. No private scalar crosses the ABI.
+pub mod ecdh {
+    pub const P256: u32 = 1;
+    pub const P384: u32 = 2;
+    pub(super) const P256_BYTES: usize = 32;
+    pub(super) const P384_BYTES: usize = 48;
+}
+
+pub struct Ecdh(ring::agreement::EphemeralPrivateKey);
+
+/// Export ABI v4 lends extern handles to a call and cannot retain one
+/// inside an exported struct. Let its owner supply an opaque, initially
+/// empty slot across calls. The slot stores only the non-exportable key.
+pub type EcdhSlot = AtomicPtr<core::ffi::c_void>;
+
+/// Transfers a fresh handle to the slot. A failed transfer consumes the
+/// supplied key and leaves the previous occupant intact.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcr_ecdh_put(slot: &EcdhSlot, key: *mut Ecdh) -> u32 {
+    if key.is_null() {
+        return FAILED;
+    }
+    if slot
+        .compare_exchange(
+            std::ptr::null_mut(),
+            key.cast(),
+            Ordering::Release,
+            Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        // SAFETY: this sink received ownership and the transfer failed.
+        unsafe { vcr_ecdh_free(key) };
+        return FAILED;
+    }
+    OK
+}
+
+/// Returns the held key once. Owners must drain the slot on abandonment.
+#[unsafe(no_mangle)]
+pub extern "C" fn vcr_ecdh_take(slot: &EcdhSlot) -> *mut Ecdh {
+    slot.swap(std::ptr::null_mut(), Ordering::Acquire).cast()
+}
+
+/// Creates one ephemeral key and writes its uncompressed SEC1 public
+/// point. Returns null without writing on an unsupported curve or error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcr_ecdh_new(group: u32, public: *mut u8, len: usize) -> *mut Ecdh {
+    use ring::agreement::{ECDH_P256, ECDH_P384, EphemeralPrivateKey};
+    let alg = match group {
+        ecdh::P256 => &ECDH_P256,
+        ecdh::P384 => &ECDH_P384,
+        _ => return std::ptr::null_mut(),
+    };
+    // SAFETY: the caller provides an exclusive output slice.
+    let public = unsafe { slice_mut(public, len) };
+    catch_unwind(AssertUnwindSafe(|| {
+        let key = EphemeralPrivateKey::generate(alg, &ring::rand::SystemRandom::new()).ok()?;
+        let point = key.compute_public_key().ok()?;
+        if point.as_ref().len() != public.len() {
+            return None;
+        }
+        public.copy_from_slice(point.as_ref());
+        Some(born(HandleKind::Ecdh, Ecdh(key)))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Consumes the key even on error. The caller supplies a SEC1 point and
+/// an exact-width output buffer for the shared secret.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcr_ecdh_agree(
+    key: *mut Ecdh,
+    peer: *const u8,
+    peer_len: usize,
+    out: *mut u8,
+    out_len: usize,
+) -> u32 {
+    use ring::agreement::{UnparsedPublicKey, agree_ephemeral};
+    if key.is_null() {
+        return FAILED;
+    }
+    // SAFETY: the sink import transfers this live handle exactly once.
+    let Ecdh(private) = *unsafe { Box::from_raw(key) };
+    LIVE[HandleKind::Ecdh as usize].fetch_sub(1, Ordering::SeqCst);
+    // SAFETY: the input and exclusive output follow the .vsys contract.
+    let (peer, out) = unsafe { (slice(peer, peer_len), slice_mut(out, out_len)) };
+    guard(|| {
+        let expected = if private.algorithm() == &ring::agreement::ECDH_P256 {
+            ecdh::P256_BYTES
+        } else {
+            ecdh::P384_BYTES
+        };
+        if out.len() != expected {
+            return LENGTH;
+        }
+        let point = UnparsedPublicKey::new(private.algorithm(), peer);
+        agree_ephemeral(private, &point, |shared| {
+            out.copy_from_slice(shared);
+            OK
+        })
+        .unwrap_or(AUTH)
+    })
+}
+
+/// Abandons an unused key.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcr_ecdh_free(key: *mut Ecdh) {
+    // SAFETY: a null or unconsumed handle from vcr_ecdh_new.
+    unsafe { die(HandleKind::Ecdh, key) }
+}
+
+// ---------------------------------------------------------------------------
 // X25519 (RFC 7748).
 
 /// `out = X25519(scalar, point)`. Returns [`AUTH`] (and writes nothing)
@@ -1115,7 +1250,85 @@ pub unsafe extern "C" fn vcr_mlkem768_decaps(
 }
 
 // ---------------------------------------------------------------------------
-// ECDSA verification (ring).
+// PKCS #8 signing and verification (ring).
+
+/// Sign a message with a PKCS #8 key. On success `used[0]` gives the
+/// signature length in bytes. See [`signing`] for algorithm codes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcr_pkcs8_sign(
+    alg: u32,
+    key: *const u8,
+    key_len: usize,
+    msg: *const u8,
+    msg_len: usize,
+    out: *mut u8,
+    out_len: usize,
+    used: *mut u32,
+    used_len: usize,
+) -> u32 {
+    use ring::signature as s;
+    if used_len != 1 || used.is_null() {
+        return LENGTH;
+    }
+    // SAFETY: the `.vsys` contract guarantees disjoint, live slices.
+    let (key, msg, out) = unsafe {
+        (
+            slice(key, key_len),
+            slice(msg, msg_len),
+            slice_mut(out, out_len),
+        )
+    };
+    guard(|| {
+        let rng = ring::rand::SystemRandom::new();
+        let mut complete = |signature: &[u8]| {
+            let Some(dest) = out.get_mut(..signature.len()) else {
+                return LENGTH;
+            };
+            let Ok(len) = u32::try_from(signature.len()) else {
+                return LENGTH;
+            };
+            dest.copy_from_slice(signature);
+            // SAFETY: the single writable word was checked above.
+            unsafe { used.write(len) };
+            OK
+        };
+        match alg {
+            signing::P256_SHA256 | signing::P384_SHA384 => {
+                let scheme = if alg == signing::P256_SHA256 {
+                    &s::ECDSA_P256_SHA256_ASN1_SIGNING
+                } else {
+                    &s::ECDSA_P384_SHA384_ASN1_SIGNING
+                };
+                let Ok(pair) = s::EcdsaKeyPair::from_pkcs8(scheme, key, &rng) else {
+                    return AUTH;
+                };
+                let Ok(signature) = pair.sign(&rng, msg) else {
+                    return FAILED;
+                };
+                complete(signature.as_ref())
+            }
+            _ => {
+                let padding = match alg {
+                    signing::RSA_PSS_SHA256 => &s::RSA_PSS_SHA256,
+                    signing::RSA_PSS_SHA384 => &s::RSA_PSS_SHA384,
+                    signing::RSA_PSS_SHA512 => &s::RSA_PSS_SHA512,
+                    _ => return UNSUPPORTED,
+                };
+                let Ok(pair) = s::RsaKeyPair::from_pkcs8(key) else {
+                    return AUTH;
+                };
+                let mut scratch = [0; signing::MAX_SIGNATURE_BYTES];
+                let Some(signature) = scratch.get_mut(..pair.public().modulus_len()) else {
+                    return LENGTH;
+                };
+                if pair.sign(padding, &rng, msg, signature).is_err() {
+                    return FAILED;
+                }
+                complete(signature)
+            }
+        }
+    })
+}
 
 /// Verifies an ECDSA signature over `msg` with an uncompressed SEC1 public
 /// point, using ring's algorithm `alg` ([`ecdsa`] codes). [`AUTH`] for a
@@ -1220,6 +1433,11 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         ("vcr_aes_free", vcr_aes_free as *const u8),
         ("vcr_aes_encrypt_block", vcr_aes_encrypt_block as *const u8),
         ("vcr_chacha20_block", vcr_chacha20_block as *const u8),
+        ("vcr_ecdh_put", vcr_ecdh_put as *const u8),
+        ("vcr_ecdh_take", vcr_ecdh_take as *const u8),
+        ("vcr_ecdh_new", vcr_ecdh_new as *const u8),
+        ("vcr_ecdh_agree", vcr_ecdh_agree as *const u8),
+        ("vcr_ecdh_free", vcr_ecdh_free as *const u8),
         ("vcr_x25519", vcr_x25519 as *const u8),
         ("vcr_x25519_base", vcr_x25519_base as *const u8),
         ("vcr_ed25519_public", vcr_ed25519_public as *const u8),
@@ -1237,6 +1455,7 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         ("vcr_mlkem768_validate", vcr_mlkem768_validate as *const u8),
         ("vcr_mlkem768_encaps", vcr_mlkem768_encaps as *const u8),
         ("vcr_mlkem768_decaps", vcr_mlkem768_decaps as *const u8),
+        ("vcr_pkcs8_sign", vcr_pkcs8_sign as *const u8),
         ("vcr_ecdsa_verify", vcr_ecdsa_verify as *const u8),
         ("vcr_rsa_verify", vcr_rsa_verify as *const u8),
         ("vcr_pages_new", pages::vcr_pages_new as *const u8),

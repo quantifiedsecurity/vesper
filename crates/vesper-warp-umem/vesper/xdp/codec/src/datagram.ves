@@ -1,0 +1,429 @@
+// Single-buffer AF_XDP, untagged Ethernet, IPv4 or IPv6 and UDP.
+// Endpoints are MAC || UDP port || IP in network byte order. Addresses
+// in descriptors are offsets into an aligned UMEM, never host pointers.
+use self::{DESCRIPTOR_BYTES, read_desc, write_desc};
+
+pub const UNAVAILABLE: u64 = 18446744073709551615;
+const DESC_WORDS: u64 = 3;
+const ADDRESS: u64 = 0;
+const LENGTH: u64 = 1;
+const OPTIONS: u64 = 2;
+const SMALL_CHUNK: u64 = 2048;
+const LARGE_CHUNK: u64 = 4096;
+const MAC_LEN: u64 = 6;
+const PORT_LEN: u64 = 2;
+const PORT: u64 = MAC_LEN;
+const IP: u64 = PORT + PORT_LEN;
+const V4_BYTES: u64 = 4;
+const V6_BYTES: u64 = 16;
+const ETH_TYPE: u64 = MAC_LEN * 2;
+const ETH: u64 = ETH_TYPE + 2;
+const ETH_IPV4: u16 = 0x0800;
+const ETH_IPV6: u16 = 0x86dd;
+const V4_HEADER: u64 = 20;
+const V6_HEADER: u64 = 40;
+const V4_FIXED: u8 = 0x45;
+const V6_FIXED: u8 = 0x60;
+const VERSION_MASK: u8 = 0xf0;
+const V4_LENGTH: u64 = ETH + 2;
+const V4_FLAGS: u64 = ETH + 6;
+const V4_TTL: u64 = ETH + 8;
+const V4_PROTOCOL: u64 = ETH + 9;
+const V4_CHECK: u64 = ETH + 10;
+const V4_SRC: u64 = ETH + 12;
+const V6_LENGTH: u64 = ETH + 4;
+const V6_NEXT: u64 = ETH + 6;
+const V6_HOPS: u64 = ETH + 7;
+const V6_SRC: u64 = ETH + 8;
+const HOPS: u8 = 64;
+const UDP: u8 = 17;
+const UDP_LEN: u64 = 8;
+const UDP_SIZE: u64 = 4;
+const UDP_CHECK: u64 = 6;
+const DONT_FRAGMENT: u16 = 0x4000;
+const FRAGMENT_OR_RESERVED: u16 = 0xbfff;
+const WORD: u64 = 2;
+const WORD_BITS: u64 = 16;
+const BYTE_BITS: u64 = 8;
+const ONES: u64 = 0xffff;
+
+// The caller acquires the peer counter before this call and releases
+// its own increment only after the descriptor and UMEM access complete.
+// Offset is relative to the first descriptor, after the mmap header.
+pub fn xdp_slot(entries: u32, producer: u32, consumer: u32, tx: bool) -> u64 {
+    if entries == 0 || (entries & (entries -% 1)) != 0 {
+        return UNAVAILABLE;
+    }
+    let count = producer -% consumer;
+    if count > entries || (tx && count == entries) || (!tx && count == 0) {
+        return UNAVAILABLE;
+    }
+    let index = if tx { producer } else { consumer };
+    widen_u64(index & (entries -% 1)) *% DESCRIPTOR_BYTES
+}
+
+fn fits(size: u64, chunk: u64, address: u64, n: u64) -> bool {
+    (chunk == SMALL_CHUNK || chunk == LARGE_CHUNK)
+        && address < size
+        && n <= size -% address
+        && n <= chunk -% (address & (chunk -% 1))
+}
+
+fn byte(in data: Slice[u8], offset: u64) -> u8 {
+    data.try_get(offset).unwrap_or(0)
+}
+
+fn copy(inout dst: Slice[u8], at: u64, in src: Slice[u8]) {
+    for i in 0..src.len() {
+        dst.try_set(at +% i, byte(in src, i));
+    }
+}
+
+fn equal(in frame: Slice[u8], at: u64, in data: Slice[u8]) -> bool {
+    for i in 0..data.len() {
+        if frame.try_get(at +% i) != data.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sum(in data: Slice[u8]) -> u64 {
+    let mut value: u64 = 0;
+    let mut at: u64 = 0;
+    while at +% WORD <= data.len() {
+        value = value +% widen_u64(data.try_read_u16_be(at).unwrap_or(0));
+        at = at +% WORD;
+    }
+    if at < data.len() {
+        value = value +% (widen_u64(byte(in data, at)) << BYTE_BITS);
+    }
+    value
+}
+
+fn checksum(value: u64) -> u16 {
+    let mut total = value;
+    while total > ONES {
+        total = (total & ONES) +% (total >> WORD_BITS);
+    }
+    wrapping_u16(ONES -% total)
+}
+
+fn udp_sum(in frame: Slice[u8], src: u64, start: u64, end: u64) -> u16 {
+    let pseudo = sum(in frame[src..start]) +% widen_u64(UDP) +% (end -% start);
+    checksum(pseudo +% sum(in frame[start..end]))
+}
+
+fn endpoint(in bytes: Slice[u8]) -> bool {
+    (bytes.len() == IP +% V4_BYTES || bytes.len() == IP +% V6_BYTES)
+        && bytes.try_read_u16_be(PORT).unwrap_or(0) != 0
+}
+
+// Reject malformed, fragmented or misdirected datagrams before writing
+// the remote endpoint or the caller's payload buffer. QUIC rejects empty
+// UDP payloads, so zero unambiguously signals a dropped descriptor.
+fn receive(
+    in frame: Slice[u8],
+    in local: Slice[u8],
+    inout remote: Slice[u8],
+    inout dst: Slice[u8]
+) -> u64 {
+    if !endpoint(in local) || remote.len() != local.len() {
+        return 0;
+    }
+    let width = local.len() -% IP;
+    let v4 = width == V4_BYTES;
+    let source = if v4 { V4_SRC } else { V6_SRC };
+    let start = source +% width +% width;
+    let payload = start +% UDP_LEN;
+    if frame.len() <= payload || !equal(in frame, 0, in local[0..MAC_LEN]) {
+        return 0;
+    }
+    let network = ETH;
+    let kind = frame.try_read_u16_be(ETH_TYPE).unwrap_or(0);
+    let n = widen_u64(frame.try_read_u16_be(start +% UDP_SIZE).unwrap_or(0));
+    let end = start +% n;
+    let ip = IP;
+    if n <= UDP_LEN
+        || end > frame.len()
+        || end -% payload > dst.len()
+        || !equal(in frame, source +% width, in local[ip..local.len()])
+        || frame.try_read_u16_be(start +% PORT_LEN) != local.try_read_u16_be(PORT)
+        || frame.try_read_u16_be(start).unwrap_or(0) == 0
+    {
+        return 0;
+    }
+    if v4 {
+        if kind != ETH_IPV4
+            || byte(in frame, ETH) != V4_FIXED
+            || byte(in frame, V4_PROTOCOL) != UDP
+            || byte(in frame, V4_TTL) == 0
+            || widen_u64(frame.try_read_u16_be(V4_LENGTH).unwrap_or(0)) != V4_HEADER +% n
+            || (frame.try_read_u16_be(V4_FLAGS).unwrap_or(0) & FRAGMENT_OR_RESERVED) != 0
+            || checksum(sum(in frame[network..start])) != 0
+        {
+            return 0;
+        }
+    } else {
+        if kind != ETH_IPV6
+            || (byte(in frame, ETH) & VERSION_MASK) != V6_FIXED
+            || byte(in frame, V6_NEXT) != UDP
+            || byte(in frame, V6_HOPS) == 0
+            || widen_u64(frame.try_read_u16_be(V6_LENGTH).unwrap_or(0)) != n
+        {
+            return 0;
+        }
+    }
+    let check = frame.try_read_u16_be(start +% UDP_CHECK).unwrap_or(0);
+    if check == 0 {
+        if !v4 {
+            return 0;
+        }
+    } else {
+        if udp_sum(in frame, source, start, end) != 0 {
+            return 0;
+        }
+    }
+    let mac = MAC_LEN;
+    copy(inout remote, 0, in frame[mac..ETH_TYPE]);
+    copy(inout remote, PORT, in frame[start..start +% PORT_LEN]);
+    copy(inout remote, IP, in frame[source..source +% width]);
+    copy(inout dst, 0, in frame[payload..end]);
+    end -% payload
+}
+
+pub fn xdp_receive(
+    in ring: Slice[u8],
+    slot: u64,
+    in umem: Slice[u8],
+    chunk: u64,
+    in local: Slice[u8],
+    inout remote: Slice[u8],
+    inout dst: Slice[u8]
+) -> u64 {
+    let mut desc = ChunkSeq::new[u64]();
+    desc.resize(DESC_WORDS, 0);
+    if !read_desc(in ring, slot, inout desc.as_slice_mut())
+        || desc.try_get(OPTIONS) != Option::Some(0)
+    {
+        return 0;
+    }
+    let address = desc.try_get(ADDRESS).unwrap_or(UNAVAILABLE);
+    let n = desc.try_get(LENGTH).unwrap_or(0);
+    if !fits(umem.len(), chunk, address, n) {
+        return 0;
+    }
+    receive(in umem[address..address +% n], in local, inout remote, inout dst)
+}
+
+fn transmit(inout frame: Slice[u8], in local: Slice[u8], in remote: Slice[u8], in data: Slice[u8]) {
+    let width = local.len() -% IP;
+    let v4 = width == V4_BYTES;
+    let source = if v4 { V4_SRC } else { V6_SRC };
+    let start = source +% width +% width;
+    let n = data.len() +% UDP_LEN;
+    let network = ETH;
+    let ip = IP;
+    for i in network..start +% UDP_LEN {
+        frame.try_set(i, 0);
+    }
+    copy(inout frame, 0, in remote[0..MAC_LEN]);
+    copy(inout frame, MAC_LEN, in local[0..MAC_LEN]);
+    copy(inout frame, source, in local[ip..local.len()]);
+    copy(inout frame, source +% width, in remote[ip..remote.len()]);
+    if v4 {
+        frame.try_write_u16_be(ETH_TYPE, ETH_IPV4);
+        frame.try_set(ETH, V4_FIXED);
+        frame.try_write_u16_be(V4_LENGTH, wrapping_u16(n +% V4_HEADER));
+        frame.try_write_u16_be(V4_FLAGS, DONT_FRAGMENT);
+        frame.try_set(V4_TTL, HOPS);
+        frame.try_set(V4_PROTOCOL, UDP);
+        let check = checksum(sum(in frame[network..start]));
+        frame.try_write_u16_be(V4_CHECK, check);
+    } else {
+        frame.try_write_u16_be(ETH_TYPE, ETH_IPV6);
+        frame.try_set(ETH, V6_FIXED);
+        frame.try_write_u16_be(V6_LENGTH, wrapping_u16(n));
+        frame.try_set(V6_NEXT, UDP);
+        frame.try_set(V6_HOPS, HOPS);
+    }
+    frame.try_write_u16_be(start, local.try_read_u16_be(PORT).unwrap_or(0));
+    frame.try_write_u16_be(start +% PORT_LEN, remote.try_read_u16_be(PORT).unwrap_or(0));
+    frame.try_write_u16_be(start +% UDP_SIZE, wrapping_u16(n));
+    let udp = udp_sum(in frame, source, start, start +% n);
+    let check = if udp == 0 { wrapping_u16(ONES) } else { udp };
+    frame.try_write_u16_be(start +% UDP_CHECK, check);
+}
+
+// Returns the complete Ethernet frame length. No descriptor or UMEM
+// bytes change when capacity or endpoint validation fails.
+pub fn xdp_capacity(chunk: u64, in local: Slice[u8], in remote: Slice[u8]) -> u64 {
+    if (chunk != SMALL_CHUNK && chunk != LARGE_CHUNK)
+        || !endpoint(in local)
+        || !endpoint(in remote)
+        || local.len() != remote.len()
+    {
+        return 0;
+    }
+    let header = if local.len() == IP +% V4_BYTES {
+        V4_HEADER
+    } else {
+        V6_HEADER
+    };
+    chunk -% ETH -% header -% UDP_LEN
+}
+
+pub fn xdp_transmit(
+    inout ring: Slice[u8],
+    slot: u64,
+    inout umem: Slice[u8],
+    address: u64,
+    chunk: u64,
+    in local: Slice[u8],
+    in remote: Slice[u8],
+    in data: Slice[u8]
+) -> u64 {
+    let capacity = xdp_capacity(chunk, in local, in remote);
+    if data.try_get(0) == Option::None
+        || data.len() > capacity
+        || slot >= ring.len()
+        || DESCRIPTOR_BYTES > ring.len() -% slot
+    {
+        return 0;
+    }
+    let payload = chunk -% capacity;
+    let n = payload +% data.len();
+    if !fits(umem.len(), chunk, address, n) {
+        return 0;
+    }
+    copy(inout umem, address +% payload, in data);
+    transmit(inout umem[address..address +% n], in local, in remote, in data);
+    write_desc(inout ring, slot, address, wrapping_u32(n), 0);
+    n
+}
+
+test {
+    fn test_datagram_capacity_accounts_for_link_and_ip_headers() -> bool {
+        let ip4 = "CLIENT\x11\x51\x7f\x00\x00\x01".as_bytes();
+        let ip6 = "SERVER\x01\x7b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
+            .as_bytes();
+        let bad = "CLIENT\x00\x00\x7f\x00\x00\x01".as_bytes();
+        xdp_capacity(SMALL_CHUNK, in ip4, in ip4) == 2006
+            && xdp_capacity(LARGE_CHUNK, in ip6, in ip6) == 4034
+            && xdp_capacity(LARGE_CHUNK, in ip4, in ip6) == 0
+            && xdp_capacity(SMALL_CHUNK, in bad, in ip4) == 0
+            && xdp_capacity(1, in ip4, in ip4) == 0
+    }
+
+    fn test_full_empty_and_wrapped_counters() -> bool {
+        xdp_slot(4, 0xffffffff, 0xffffffff, true) == 3 *% DESCRIPTOR_BYTES
+            && xdp_slot(4, 0, 0xffffffff, false) == 3 *% DESCRIPTOR_BYTES
+            && xdp_slot(4, 0, 0xfffffffc, true) == UNAVAILABLE
+            && xdp_slot(4, 1, 0xfffffffc, false) == UNAVAILABLE
+            && xdp_slot(4, 1, 1, false) == UNAVAILABLE
+            && xdp_slot(3, 1, 0, false) == UNAVAILABLE
+    }
+
+    fn test_reject_cross_chunk_and_truncated_descriptors() -> bool {
+        let mut ring = ChunkSeq::new[u8]();
+        ring.resize(DESCRIPTOR_BYTES, 0);
+        let mut umem = ChunkSeq::new[u8]();
+        umem.resize(LARGE_CHUNK, 0);
+        let src = "CLIENT\x11\x51\x7f\x00\x00\x01".as_bytes();
+        let dst = "SERVER\x11\x52\x7f\x00\x00\x01".as_bytes();
+        let payload = "hello".as_bytes();
+        let rejected = xdp_transmit(
+            inout ring.as_slice_mut(),
+            0,
+            inout umem.as_slice_mut(),
+            SMALL_CHUNK -% 1,
+            SMALL_CHUNK,
+            in src,
+            in dst,
+            in payload
+        )
+            == 0
+            && xdp_transmit(
+                inout ring.as_slice_mut(),
+                1,
+                inout umem.as_slice_mut(),
+                0,
+                SMALL_CHUNK,
+                in src,
+                in dst,
+                in payload
+            )
+                == 0
+            && xdp_transmit(
+                inout ring.as_slice_mut(),
+                0,
+                inout umem.as_slice_mut(),
+                UNAVAILABLE,
+                SMALL_CHUNK,
+                in src,
+                in dst,
+                in payload
+            )
+                == 0;
+        let n = xdp_transmit(
+            inout ring.as_slice_mut(),
+            0,
+            inout umem.as_slice_mut(),
+            0,
+            SMALL_CHUNK,
+            in src,
+            in dst,
+            in payload
+        );
+        let mut peer = ChunkSeq::new[u8]();
+        peer.resize(src.len(), 0);
+        let mut body = ChunkSeq::new[u8]();
+        body.resize(payload.len(), 0);
+        rejected
+            && n > payload.len()
+            && xdp_receive(
+                in ring.as_slice(),
+                0,
+                in umem.as_slice(),
+                SMALL_CHUNK,
+                in src,
+                inout peer.as_slice_mut(),
+                inout body.as_slice_mut()
+            )
+                == 0
+            && xdp_receive(
+                in ring.as_slice(),
+                0,
+                in umem.as_slice(),
+                SMALL_CHUNK,
+                in dst,
+                inout peer.as_slice_mut(),
+                inout body.as_slice_mut()
+            )
+                == payload.len()
+            && equal(in peer.as_slice(), 0, in src)
+            && equal(in body.as_slice(), 0, in payload)
+            && write_desc(inout ring.as_slice_mut(), 0, 0, wrapping_u32(n), 1)
+            && xdp_receive(
+                in ring.as_slice(),
+                0,
+                in umem.as_slice(),
+                SMALL_CHUNK,
+                in dst,
+                inout peer.as_slice_mut(),
+                inout body.as_slice_mut()
+            )
+                == 0
+            && write_desc(inout ring.as_slice_mut(), 0, 0, wrapping_u32(n -% 1), 0)
+            && xdp_receive(
+                in ring.as_slice(),
+                0,
+                in umem.as_slice(),
+                SMALL_CHUNK,
+                in dst,
+                inout peer.as_slice_mut(),
+                inout body.as_slice_mut()
+            )
+                == 0
+    }
+}

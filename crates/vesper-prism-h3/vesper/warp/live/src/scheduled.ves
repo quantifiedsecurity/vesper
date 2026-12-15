@@ -1,0 +1,1417 @@
+// Shared end-to-end harness. All four DMA queues use real mappings,
+// with replay_forward playing the kernel in place of a live NIC.
+use self::{
+    LinkError, parameters, CLIENT_ID, SERVER_ID, ORIGINAL_ID, HOST, ALPN, MTU, HISTORY,
+    INITIAL_RTT_NS, MAX_POLLS, STREAM_SLOTS, RETIRE_NS, STEP_NS, NOW_SECS, ACK_DELAY_NS,
+    ACK_EXPONENT, HTTP_OK
+};
+use self::service::echo;
+use @vesper/prism-router::RouteFault;
+use @vesper-test/prism-warp-peer::fixture::config;
+use @vesper/prism-h3::{ClientCore, ServerCore, SessionError, client_core_new, server_core_new};
+use @vesper/prism-h3::session::CODE_DATAGRAM_ERROR;
+use @vesper/prism-h3-warp::{
+    warp_request, warp_accept_session, warp_events, headers_new, event_bytes, next_event
+};
+use @vesper/prism-h3-warp::events::EventKind;
+use @vesper/prism-h3-endpoint::service::{
+    Service, service_new, service_begin, service_pause, service_client_poll, service_server_poll,
+    service_datagram
+};
+use @vesper/crypto::{CryptoError, zeros, Size, random, wipe};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::{Cipher, WcErr};
+use @vesper/warp-tls::{
+    QuicTls, Phase, BufferError, HandshakeError, ServerSignature, server_chain_new,
+    server_chain_add, quic_tls_client, quic_tls_close
+};
+use @vesper/warp-tls::channel::{
+    Channel, Progress, ChannelError, channel_new, channel_listen, channel_receive, channel_accept,
+    channel_verify, channel_dispose
+};
+use @vesper/warp-tls::{
+    RawPath, Responder, raw_new, raw_offer, raw_open, raw_send, raw_timeout, raw_deadline, raw_stats
+};
+use @vesper/warp-tls::{
+    LaunchQueue, launch_new, launch_register, launch_offer, launch_poll, launch_open,
+    launch_dispatch, launch_release, launch_deadline
+};
+use @vesper/warp-tls::listener::ListenerError;
+use @vesper/warp-tls::mux::NO_DEADLINE;
+use @vesper/warp-tls::update::{Prepared, install, prepare, close_prepared};
+use @vesper/warp-tls::launch::launch_open_prepared;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::params::TransportParameterError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/prism-h3-endpoint::{
+    Endpoint, EndpointConfig, ORIGINAL_PATH, scheduled_attach, scheduled_receive, endpoint_ready,
+    endpoint_open, endpoint_write, endpoint_queue, endpoint_take, endpoint_dispose,
+    endpoint_set_key_interval, endpoint_generation, endpoint_reason, CloseReason
+};
+use @vesper/prism-h3-linux::{
+    Pending, pending_new, prepare_handshake, prepare_packet, prepare_launch, prepare_launch_cached,
+    prepare_raw_leased, prepare_raw_cached, retire_raw, flush_udp, flush_xdp, poll_udp, poll_xdp
+};
+use @vesper/warp-udp::{DatagramError, BoundSocket, udp_descriptor, udp_local, udp_same_peer};
+use @vesper/warp-xdp::{
+    Socket, ENTRIES, xdp_fill, xdp_counts, xdp_complete, xdp_close, xdp_send, xdp_replay_socket,
+    xdp_retire_owner
+};
+use @vesper/warp-xdp::queue::{replay_forward, replay_leases};
+
+const CLIENT_V4: Str = "CLIENT\x11\x51\x7f\x00\x00\x01";
+const SERVER_V4: Str = "SERVER\x01\x7b\x7f\x00\x00\x01";
+const CLIENT_V6: Str = "CLIENT\x11\x51\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+const SERVER_V6: Str = "SERVER\x01\x7b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+const RAW_ENDPOINTS: u64 = 2;
+const LAUNCH_CAPACITY: u64 = 1;
+const RAW_CLIENT: u64 = 1;
+const RAW_SERVER: u64 = 2;
+const RAW_DATA: Str = "raw";
+const BACKLOG: Str = "busy";
+// Two-byte QUIC variable integer missing its second byte.
+const TRUNCATED_QUARTER_ID: Str = "\x40";
+const ROTATE_AT: u64 = 8;
+const CLOCK_START: u64 = 1;
+
+pub fn open_replay() -> Socket eff [Ffi[XdpSys], Ffi[Atomic], Fail[LinkError]] {
+    let mut s = match xdp_replay_socket() {
+        Option::Some(mapped) => mapped,
+        Option::None => Fail::raise(LinkError::MissingFlight),
+    };
+    // One TX slot forces backpressure. Other frames remain on the fill ring.
+    for _ in 1..widen_u64(ENTRIES) {
+        if !xdp_fill(inout s) {
+            xdp_close(sink s);
+            Fail::raise(LinkError::MissingFlight);
+        }
+    }
+    s
+}
+
+pub fn close_replay(sink socket: Socket) eff [Ffi[XdpSys]] {
+    xdp_close(sink socket);
+}
+
+struct Peer {
+    channel: Channel,
+    tls: QuicTls,
+    pending: Pending,
+    address: ChunkSeq[u8],
+    replay: bool,
+    buffer: ChunkSeq[u8]
+}
+
+fn address(in ip: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in ip.as_bytes());
+    bytes
+}
+
+fn verified(ok: bool) eff [Fail[LinkError]] {
+    if !ok {
+        Fail::raise(LinkError::InvalidPacket);
+    }
+}
+
+pub fn link_address(server: bool, v6: bool) -> Str {
+    if server {
+        if v6 { SERVER_V6 } else { SERVER_V4 }
+    } else if v6 {
+        CLIENT_V6
+    } else {
+        CLIENT_V4
+    }
+}
+
+fn transfer(
+    inout a: Peer,
+    inout b: Peer,
+    in left: BoundSocket,
+    in right: BoundSocket,
+    inout tx: Socket,
+    inout rx: Socket,
+    busy: bool
+) -> u64 eff [Ffi[XdpSys], Ffi[Atomic], Ffi[WarpUdp], Fail[DatagramError], Fail[LinkError]] {
+    handoff(
+        inout a.pending,
+        in a.address.as_slice(),
+        in b.address.as_slice(),
+        inout b.buffer.as_slice_mut(),
+        a.replay,
+        in left,
+        in right,
+        inout tx,
+        inout rx,
+        busy
+    )
+}
+
+pub fn handoff(
+    inout pending: Pending,
+    in local: Slice[u8],
+    in remote: Slice[u8],
+    inout buffer: Slice[u8],
+    replay: bool,
+    in left: BoundSocket,
+    in right: BoundSocket,
+    inout tx: Socket,
+    inout rx: Socket,
+    busy: bool
+) -> u64 eff [Ffi[XdpSys], Ffi[Atomic], Ffi[WarpUdp], Fail[DatagramError], Fail[LinkError]] {
+    let packet = pending.packet;
+    if !replay {
+        verified(flush_udp(
+            inout pending,
+            packet.path,
+            in left,
+            udp_local(udp_descriptor(in right))
+        ));
+        let data = match poll_udp(in right, inout buffer) {
+            Option::Some(data) => data,
+            Option::None => Fail::raise(LinkError::MissingFlight),
+        };
+        verified(
+            udp_same_peer(data.peer, udp_local(udp_descriptor(in left))) && data.size == packet.len
+        );
+        return data.size;
+    }
+    let mut peer = zeros(local.len());
+    if busy {
+        while xdp_complete(inout tx) {}
+        verified(xdp_send(inout tx, in local, in remote, in BACKLOG.as_bytes()));
+        verified(!flush_xdp(inout pending, packet.path, inout tx, in local, in remote));
+        verified(pending.packet.len == packet.len && replay_forward(in tx, in rx));
+        let n = poll_xdp(inout rx, in remote, inout peer.as_slice_mut(), inout buffer);
+        verified(buffer[0..n].eq(in BACKLOG.as_bytes()));
+    }
+    verified(flush_xdp(inout pending, packet.path, inout tx, in local, in remote));
+    verified(replay_forward(in tx, in rx));
+    let n = poll_xdp(inout rx, in remote, inout peer.as_slice_mut(), inout buffer);
+    verified(n == packet.len && peer.as_slice().eq(in local));
+    n
+}
+
+fn flight(
+    inout a: Peer,
+    inout b: Peer,
+    in left: BoundSocket,
+    in right: BoundSocket,
+    inout tx: Socket,
+    inout rx: Socket,
+    inout now: u64,
+    expected: Progress
+) eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[LinkError]
+] {
+    for _ in 0..MAX_POLLS {
+        let p = prepare_handshake(inout a.pending, inout a.channel, in a.tls, now);
+        if p.len == 0 {
+            break;
+        }
+        let n = transfer(
+            inout a,
+            inout b,
+            in left,
+            in right,
+            inout tx,
+            inout rx,
+            now == CLOCK_START
+        );
+        now = now +% STEP_NS;
+        let end = channel_receive(inout b.channel, inout b.tls, inout b.buffer[0..n], now);
+        verified(end == n);
+        if b.channel.progress == expected {
+            return;
+        }
+    }
+    Fail::raise(LinkError::MissingFlight);
+}
+
+fn drain(
+    inout a: Peer,
+    inout b: Peer,
+    in left: BoundSocket,
+    in right: BoundSocket,
+    inout tx: Socket,
+    inout rx: Socket,
+    inout sender: Endpoint,
+    inout receiver: Endpoint,
+    inout now: u64
+) eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError]
+] {
+    for _ in 0..MAX_POLLS {
+        let p = prepare_packet(inout a.pending, inout a.channel, inout sender, in a.tls, now);
+        if p.len == 0 {
+            return;
+        }
+        let n = transfer(inout a, inout b, in left, in right, inout tx, inout rx, false);
+        now = now +% STEP_NS;
+        scheduled_receive(inout b.channel, inout receiver, inout b.tls, inout b.buffer[0..n], now);
+    }
+    Fail::raise(LinkError::PollLimit);
+}
+
+// Stage one reliable STREAM and leave its sealed packet waiting on
+// TX. The next transport operation is an inbound connection close.
+fn block_stream(
+    inout p: Peer,
+    inout e: Endpoint,
+    now: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[TransportError],
+    Fail[LinkError]
+] {
+    let id = endpoint_open(inout e, true);
+    verified(endpoint_write(inout e, id, in RAW_DATA.as_bytes()) == RAW_DATA.len());
+    let tx = prepare_packet(inout p.pending, inout p.channel, inout e, in p.tls, now);
+    verified(tx.len > 0 && p.pending.suppressed == 0);
+    // Staging a second write proves that the first left the one-frame
+    // stream buffer. Neither the sealed packet nor this write may escape.
+    verified(endpoint_write(inout e, id, in RAW_DATA.as_bytes()) == RAW_DATA.len());
+}
+
+fn pump(
+    inout a: Peer,
+    inout b: Peer,
+    in left: BoundSocket,
+    in right: BoundSocket,
+    inout tx: Socket,
+    inout rx: Socket,
+    inout sender: Service,
+    inout receiver: Service,
+    inout c: ClientCore,
+    inout s: ServerCore,
+    inout now: u64
+) eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError]
+] {
+    for _ in 0..MAX_POLLS {
+        let before = now;
+        verified(service_begin(inout sender, now));
+        verified(service_client_poll(inout sender, inout c));
+        drain(
+            inout a,
+            inout b,
+            in left,
+            in right,
+            inout tx,
+            inout rx,
+            inout sender.endpoint,
+            inout receiver.endpoint,
+            inout now
+        );
+        verified(service_begin(inout receiver, now));
+        verified(service_server_poll(inout receiver, inout s));
+        drain(
+            inout b,
+            inout a,
+            in right,
+            in left,
+            inout rx,
+            inout tx,
+            inout receiver.endpoint,
+            inout sender.endpoint,
+            inout now
+        );
+        if now == before {
+            return;
+        }
+    }
+    Fail::raise(LinkError::PollLimit);
+}
+
+linear struct Raw {
+    owner: u64,
+    path: RawPath,
+    cache: Prepared
+}
+
+fn dispose_raw(sink peer: Raw) -> RawPath eff [Ffi[Crypto]] {
+    let Raw { owner: _, path, cache } = peer;
+    close_prepared(sink cache);
+    path
+}
+
+fn detached(sink a: RawPath, sink b: RawPath, rounds: u64, replay: bool) -> bool {
+    if a.owner != Option::None || b.owner != Option::None || a.queued != 0 || b.queued != 0 {
+        return false;
+    }
+    // The replay-only lost STREAM must never reach the responder.
+    if a.report.stream_frames != rounds || b.report.stream_frames != rounds {
+        return false;
+    }
+    if b.report.lost != 0 || a.report.lost != if replay {
+        1
+    } else {
+        0
+    }
+    {
+        return false;
+    }
+    let sent = match raw_stats(in a, a.path.recovery.now_ns) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let received = match raw_stats(in b, b.path.recovery.now_ns) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    a.report.refused_replies == 0
+        && b.report.refused_replies == 0
+        && sent.inflight == 0
+        && received.inflight == 0
+        && sent.delivered > 0
+        && received.delivered > 0
+        && received.lost == 0
+        && (sent.lost != 0) == replay
+}
+
+fn idle(sink queue: LaunchQueue) -> bool {
+    launch_deadline(in queue) == NO_DEADLINE
+}
+
+fn cleaned(in socket: Socket) -> bool {
+    let frames = xdp_counts(in socket);
+    frames.free == 1
+        && frames.rx +% 1 == widen_u64(ENTRIES)
+        && frames.tx == 0
+        && frames.held == 0
+        && frames.leased == 0
+}
+
+fn raw_transfer(
+    inout queue: LaunchQueue,
+    inout a: Peer,
+    inout b: Peer,
+    in left: BoundSocket,
+    in right: BoundSocket,
+    inout tx: Socket,
+    inout rx: Socket,
+    cached: bool,
+    inout from: Raw,
+    inout to: Raw,
+    in dcid: Slice[u8],
+    inout now: u64
+) eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[ListenerError],
+    Fail[LinkError]
+] {
+    let work = match launch_poll(inout queue, now) {
+        Option::Some(value) => value,
+        Option::None => return Fail::raise(LinkError::MissingFlight),
+    };
+    verified(from.path.owner == Option::Some(work.owner));
+    if work.timeout {
+        let _ = raw_timeout(inout from.path, inout from.cache.keys, now);
+    }
+    let lease = if a.replay {
+        Option::Some(from.owner)
+    } else {
+        Option::None
+    };
+    let first = if cached {
+        prepare_launch_cached(
+            inout a.pending,
+            inout queue,
+            work.owner,
+            inout from.path,
+            inout from.cache,
+            in dcid,
+            lease,
+            ORIGINAL_PATH,
+            now
+        )
+    } else {
+        prepare_launch(
+            inout a.pending,
+            inout queue,
+            work.owner,
+            inout from.path,
+            inout from.cache.keys,
+            in dcid,
+            lease,
+            ORIGINAL_PATH,
+            now
+        )
+    };
+    verified(first.len > 0);
+    let leased = a.pending.lease != Option::None;
+    let pn = from.path.path.next_pn;
+    let next = prepare_launch_cached(
+        inout a.pending,
+        inout queue,
+        work.owner,
+        inout from.path,
+        inout from.cache,
+        in dcid,
+        lease,
+        ORIGINAL_PATH,
+        now
+    );
+    verified(next.len == first.len && from.path.path.next_pn == pn);
+    let n = transfer(inout a, inout b, in left, in right, inout tx, inout rx, true);
+    if a.replay {
+        let submitted = xdp_counts(in tx);
+        verified(
+            submitted.tx == 1 && submitted.free == 0 && submitted.rx +% 1 == widen_u64(ENTRIES)
+        );
+        verified(submitted.leased == if leased { 1 } else { 0 });
+        verified(xdp_retire_owner(inout tx, to.owner) == 0);
+        // Complete client sends before ACK. For the server wait until
+        // the client has sent the ACK, exercising both release orders.
+        if from.owner == RAW_CLIENT {
+            verified(xdp_complete(inout tx) && !xdp_complete(inout tx));
+            if leased {
+                let held = xdp_counts(in tx);
+                verified(held.free == 0 && held.tx == 0 && held.held == 1 && held.leased == 1);
+                verified(
+                    !xdp_send(
+                        inout tx,
+                        in a.address.as_slice(),
+                        in b.address.as_slice(),
+                        in BACKLOG.as_bytes()
+                    )
+                );
+            } else {
+                verified(cleaned(in tx));
+            }
+        }
+    }
+    now = now +% STEP_NS;
+    let target = launch_dispatch(in queue, in b.buffer[0..n]);
+    verified(to.path.owner == Option::Some(target.owner));
+    if cached {
+        let _ = launch_open_prepared(
+            inout queue,
+            target.owner,
+            inout to.path,
+            inout to.cache,
+            inout b.buffer[0..n],
+            now
+        );
+    } else {
+        let _ = launch_open(
+            inout queue,
+            target.owner,
+            inout to.path,
+            inout to.cache.keys,
+            inout b.buffer[0..n],
+            now
+        );
+    }
+    if a.replay {
+        let before = xdp_counts(in rx);
+        let retired = retire_raw(inout b.pending, in to.path, inout rx, to.owner);
+        verified(retired == before.leased);
+        verified(retire_raw(inout b.pending, in to.path, inout rx, to.owner) == 0);
+        if before.tx != 0 {
+            let returning = xdp_counts(in rx);
+            verified(returning.tx == 1 && returning.leased == 0 && returning.free == 0);
+            verified(xdp_complete(inout rx) && !xdp_complete(inout rx));
+        }
+        verified(cleaned(in rx));
+    }
+}
+
+// Drop the outbound data before it reaches recovery at the receiver.
+// Use a separate transmit buffer for the PTO probe so the original
+// completed frame stays parked while the path proves that packet lost.
+fn raw_loss(
+    inout sender: Raw,
+    inout receiver: Raw,
+    inout tx: Socket,
+    inout rx: Socket,
+    inout pending: Pending,
+    in local: Slice[u8],
+    in remote: Slice[u8],
+    inout wire: Slice[u8],
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[LinkError]
+] {
+    verified(raw_offer(inout sender.path, 0, 0, false, in RAW_DATA.as_bytes()));
+    let first = prepare_raw_cached(
+        inout pending,
+        inout sender.path,
+        inout sender.cache,
+        in SERVER_ID.as_bytes(),
+        Option::Some(sender.owner),
+        ORIGINAL_PATH,
+        now_ns
+    );
+    let retry = prepare_raw_leased(
+        inout pending,
+        inout sender.path,
+        inout sender.cache.keys,
+        in SERVER_ID.as_bytes(),
+        sender.owner,
+        ORIGINAL_PATH,
+        now_ns
+    );
+    verified(retry.len == first.len);
+    verified(
+        first.len > 0 && flush_xdp(inout pending, ORIGINAL_PATH, inout tx, in local, in remote)
+    );
+    verified(replay_forward(in tx, in rx) && xdp_complete(inout tx));
+    let mut peer = zeros(remote.len());
+    verified(poll_xdp(inout rx, in remote, inout peer.as_slice_mut(), inout wire) == first.len);
+    verified(xdp_counts(in tx).held == 1);
+
+    let at = raw_deadline(in sender.path);
+    let timeout = raw_timeout(inout sender.path, inout sender.cache.keys, at);
+    verified(timeout.packets != 0);
+    verified(retire_raw(inout pending, in sender.path, inout tx, sender.owner) == 0);
+    let n = raw_send(
+        inout sender.path,
+        inout sender.cache.keys,
+        in SERVER_ID.as_bytes(),
+        at,
+        inout wire
+    );
+    let _ = raw_open(
+        inout receiver.path,
+        inout receiver.cache.keys,
+        inout wire[0..n],
+        in SERVER_ID.as_bytes(),
+        at +% 1
+    );
+    let ack = raw_send(
+        inout receiver.path,
+        inout receiver.cache.keys,
+        in CLIENT_ID.as_bytes(),
+        at +% 1,
+        inout wire
+    );
+    let _ = raw_open(
+        inout sender.path,
+        inout sender.cache.keys,
+        inout wire[0..ack],
+        in CLIENT_ID.as_bytes(),
+        at +% STEP_NS
+    );
+    verified(sender.path.report.lost == 1);
+    verified(retire_raw(inout pending, in sender.path, inout tx, sender.owner) == 1);
+    verified(cleaned(in tx) && cleaned(in rx));
+}
+
+// Run a separate pair of established raw connections, with independent
+// keys and packet numbers, through the same I/O and completion path.
+fn raw_exchange(
+    rounds: u64,
+    inout a: Peer,
+    inout b: Peer,
+    in client: BoundSocket,
+    in server: BoundSocket,
+    inout left: Socket,
+    inout right: Socket,
+    inout now: u64,
+    in data: Slice[u8]
+) -> (RawPath, RawPath, bool) eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[ListenerError],
+    Fail[LinkError]
+] {
+    if a.replay {
+        verified(replay_leases());
+        while xdp_complete(inout left) {}
+        while xdp_complete(inout right) {}
+        verified(cleaned(in left) && cleaned(in right));
+    }
+    let mut up = zeros(Size::SharedSecret);
+    let mut down = zeros(Size::SharedSecret);
+    random(inout up.as_slice_mut());
+    random(inout down.as_slice_mut());
+    let sender_path = raw_new(
+        Responder::Discard,
+        MTU,
+        ACK_DELAY_NS,
+        ACK_EXPONENT,
+        ACK_EXPONENT,
+        INITIAL_RTT_NS,
+        HISTORY,
+        1,
+        INITIAL_RTT_NS,
+        now
+    );
+    let sender_keys = install(in up.as_slice(), in down.as_slice(), 1, RETIRE_NS);
+    let receiver_path = raw_new(
+        Responder::Echo,
+        MTU,
+        ACK_DELAY_NS,
+        ACK_EXPONENT,
+        ACK_EXPONENT,
+        INITIAL_RTT_NS,
+        HISTORY,
+        1,
+        INITIAL_RTT_NS,
+        now
+    );
+    let receiver_keys = install(in down.as_slice(), in up.as_slice(), 1, RETIRE_NS);
+    wipe(inout up.as_slice_mut());
+    wipe(inout down.as_slice_mut());
+    let mut sender = Raw { owner: RAW_CLIENT, path: sender_path, cache: prepare(sink sender_keys) };
+    let mut receiver = Raw {
+        owner: RAW_SERVER,
+        path: receiver_path,
+        cache: prepare(sink receiver_keys)
+    };
+    let ok = checked_raw_io(
+        rounds,
+        inout sender,
+        inout receiver,
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout now,
+        in data
+    );
+    let sent = dispose_raw(sink sender);
+    let received = dispose_raw(sink receiver);
+    (sent, received, ok)
+}
+
+// Handle failures inside the borrow so both linear key sets can be
+// released on every exit from the loopback or mapped-ring test.
+fn checked_raw_io(
+    rounds: u64,
+    inout sender: Raw,
+    inout receiver: Raw,
+    inout a: Peer,
+    inout b: Peer,
+    in client: BoundSocket,
+    in server: BoundSocket,
+    inout left: Socket,
+    inout right: Socket,
+    inout now: u64,
+    in data: Slice[u8]
+) -> bool eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[XdpSys], Ffi[Atomic]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WcErr] in {
+            handle Fail[SpaceError] in {
+                handle Fail[FrameErr] in {
+                    handle Fail[HdrErr] in {
+                        handle Fail[AckErr] in {
+                            handle Fail[RecoveryError] in {
+                                handle Fail[DatagramError] in {
+                                    handle Fail[ListenerError] in {
+                                        handle Fail[LinkError] in {
+                                            raw_io(
+                                                rounds,
+                                                inout sender,
+                                                inout receiver,
+                                                inout a,
+                                                inout b,
+                                                in client,
+                                                in server,
+                                                inout left,
+                                                inout right,
+                                                inout now,
+                                                in data
+                                            )
+                                        } with {
+                                            return ok => ok,
+                                            raise(_, _) => false,
+                                        }
+                                    } with {
+                                        return ok => ok,
+                                        raise(_, _) => false,
+                                    }
+                                } with {
+                                    return ok => ok,
+                                    raise(_, _) => false,
+                                }
+                            } with {
+                                return ok => ok,
+                                raise(_, _) => false,
+                            }
+                        } with {
+                            return ok => ok,
+                            raise(_, _) => false,
+                        }
+                    } with {
+                        return ok => ok,
+                        raise(_, _) => false,
+                    }
+                } with {
+                    return ok => ok,
+                    raise(_, _) => false,
+                }
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn raw_io(
+    rounds: u64,
+    inout sender: Raw,
+    inout receiver: Raw,
+    inout a: Peer,
+    inout b: Peer,
+    in client: BoundSocket,
+    in server: BoundSocket,
+    inout left: Socket,
+    inout right: Socket,
+    inout now: u64,
+    in data: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[ListenerError],
+    Fail[LinkError]
+] {
+    let mut queue = launch_new(RAW_ENDPOINTS, CLIENT_ID.len(), LAUNCH_CAPACITY);
+    let a_slot = launch_register(inout queue, inout sender.path, in CLIENT_ID.as_bytes());
+    let b_slot = launch_register(inout queue, inout receiver.path, in SERVER_ID.as_bytes());
+    for i in 0..rounds {
+        verified(launch_offer(inout queue, a_slot, inout sender.path, 0, i, false, in data));
+        raw_transfer(
+            inout queue,
+            inout a,
+            inout b,
+            in client,
+            in server,
+            inout left,
+            inout right,
+            i != 0,
+            inout sender,
+            inout receiver,
+            in SERVER_ID.as_bytes(),
+            inout now
+        );
+        raw_transfer(
+            inout queue,
+            inout b,
+            inout a,
+            in server,
+            in client,
+            inout right,
+            inout left,
+            i != 0,
+            inout receiver,
+            inout sender,
+            in CLIENT_ID.as_bytes(),
+            inout now
+        );
+        raw_transfer(
+            inout queue,
+            inout a,
+            inout b,
+            in client,
+            in server,
+            inout left,
+            inout right,
+            i != 0,
+            inout sender,
+            inout receiver,
+            in SERVER_ID.as_bytes(),
+            inout now
+        );
+    }
+    verified(queue.used == 0 && queue.refused == 0 && queue.abandoned == 0);
+    verified(queue.released == rounds *% RAW_ENDPOINTS && queue.reserved == queue.released);
+    verified(launch_release(inout queue, a_slot, inout sender.path));
+    verified(launch_release(inout queue, b_slot, inout receiver.path));
+    verified(idle(sink queue));
+    let sent = sender.path.report;
+    let received = receiver.path.report;
+    if a.replay {
+        raw_loss(
+            inout sender,
+            inout receiver,
+            inout left,
+            inout right,
+            inout a.pending,
+            in a.address.as_slice(),
+            in b.address.as_slice(),
+            inout b.buffer.as_slice_mut(),
+            now
+        );
+    }
+    sent.parked == rounds
+        && sent.acked == rounds
+        && sent.ack_only == rounds
+        && received.parked == rounds
+        && received.acked == rounds
+        && sent.received_bytes == rounds *% data.len()
+        && received.echoed_bytes == sent.received_bytes
+}
+
+fn released(sink a: Peer, sink b: Peer) -> bool {
+    if a.channel.progress != Progress::ChannelDone || b.channel.progress != Progress::ChannelDone {
+        return false;
+    }
+    a.tls.phase == Phase::TlsClosed && b.tls.phase == Phase::TlsClosed
+}
+
+fn inactive(sink a: Service, sink b: Service) -> bool {
+    if a.active || b.active {
+        return false;
+    }
+    ! endpoint_ready(in a.endpoint) && !endpoint_ready(in b.endpoint)
+}
+
+pub fn scheduled(
+    in client: BoundSocket,
+    in server: BoundSocket,
+    inout left: Socket,
+    inout right: Socket,
+    replay: bool,
+    in certificate: Slice[u8],
+    in key: Slice[u8],
+    in root: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportParameterError],
+    Fail[TransportError],
+    Fail[RouteFault],
+    Fail[ListenerError],
+    Fail[LinkError]
+] {
+    let v6 = udp_local(udp_descriptor(in client)).ipv6;
+    let mut now = CLOCK_START;
+    let cparams = parameters(false, in CLIENT_ID.as_bytes(), in ORIGINAL_ID.as_bytes());
+    let sparams = parameters(true, in SERVER_ID.as_bytes(), in ORIGINAL_ID.as_bytes());
+    let mut hello = ChunkSeq::new[u8]();
+    let ctls = quic_tls_client(
+        in HOST.as_bytes(),
+        in ALPN.as_bytes(),
+        in cparams.as_slice(),
+        inout hello
+    );
+    let stls = channel_listen(Cipher::Aes128Gcm);
+    let mut a = Peer {
+        channel: channel_new(
+            in ctls,
+            in ORIGINAL_ID.as_bytes(),
+            in CLIENT_ID.as_bytes(),
+            MTU,
+            INITIAL_RTT_NS,
+            HISTORY
+        ),
+        tls: ctls,
+        address: address(in link_address(false, v6)),
+        pending: pending_new(MTU),
+        replay,
+        buffer: zeros(MTU)
+    };
+    let mut b = Peer {
+        channel: channel_new(
+            in stls,
+            in ORIGINAL_ID.as_bytes(),
+            in SERVER_ID.as_bytes(),
+            MTU,
+            INITIAL_RTT_NS,
+            HISTORY
+        ),
+        tls: stls,
+        address: address(in link_address(true, v6)),
+        pending: pending_new(MTU),
+        replay,
+        buffer: zeros(MTU)
+    };
+    match poll_udp(in server, inout b.buffer.as_slice_mut()) {
+        Option::Some(_) => Fail::raise(LinkError::InvalidPacket),
+        Option::None => {},
+    }
+    flight(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout now,
+        Progress::AcceptClient
+    );
+    let mut chain = server_chain_new();
+    verified(server_chain_add(inout chain, in certificate));
+    channel_accept(
+        inout b.channel,
+        inout b.tls,
+        in ALPN.as_bytes(),
+        in sparams.as_slice(),
+        in chain,
+        ServerSignature::EcdsaP256,
+        in key
+    );
+    flight(
+        inout b,
+        inout a,
+        in server,
+        in client,
+        inout right,
+        inout left,
+        inout now,
+        Progress::VerifyServer
+    );
+    channel_verify(inout a.channel, inout a.tls, in root, NOW_SECS);
+    flight(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout now,
+        Progress::ChannelDone
+    );
+    let cfg = EndpointConfig {
+        slots: STREAM_SLOTS,
+        history: HISTORY,
+        mtu: MTU,
+        initial_rtt_ns: INITIAL_RTT_NS,
+        retire_window_ns: RETIRE_NS,
+        key_id: 1
+    };
+    let mut c = scheduled_attach(inout a.channel, inout a.tls, in cparams.as_slice(), cfg, now);
+    let mut s = scheduled_attach(inout b.channel, inout b.tls, in sparams.as_slice(), cfg, now);
+    drain(
+        inout b,
+        inout a,
+        in server,
+        in client,
+        inout right,
+        inout left,
+        inout s,
+        inout c,
+        inout now
+    );
+    verified(endpoint_ready(in c) && endpoint_ready(in s));
+    let mut sent = zeros(MTU);
+    let mut received = ChunkSeq::new[u8]();
+    // More than one full rotation including both RX and TX on each side.
+    for i in 1..widen_u64(ENTRIES) +% 1 {
+        sent.try_set(0, wrapping_u8(i));
+        endpoint_queue(inout c, in sent[0..i]);
+        drain(
+            inout a,
+            inout b,
+            in client,
+            in server,
+            inout left,
+            inout right,
+            inout c,
+            inout s,
+            inout now
+        );
+        received.clear();
+        verified(endpoint_take(inout s, inout received) && received.as_slice().eq(in sent[0..i]));
+        endpoint_queue(inout s, in received.as_slice());
+        drain(
+            inout b,
+            inout a,
+            in server,
+            in client,
+            inout right,
+            inout left,
+            inout s,
+            inout c,
+            inout now
+        );
+        received.clear();
+        verified(endpoint_take(inout c, inout received) && received.as_slice().eq(in sent[0..i]));
+    }
+    let mut outgoing = service_new(sink c, config());
+    let mut incoming = service_new(sink s, config());
+    let mut client_core = client_core_new(config());
+    let mut server_core = server_core_new(config());
+    // A nested turn or wrong-role poll cannot lend the namespace twice.
+    verified(service_begin(inout outgoing, now));
+    verified(!service_begin(inout outgoing, now));
+    verified(!service_server_poll(inout outgoing, inout server_core));
+    verified(endpoint_ready(in outgoing.endpoint));
+    verified(service_begin(inout incoming, now));
+    service_pause(inout incoming);
+    endpoint_set_key_interval(inout outgoing.endpoint, ROTATE_AT);
+    pump(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing,
+        inout incoming,
+        inout client_core,
+        inout server_core,
+        inout now
+    );
+    let fields = headers_new();
+    let mut bytes = zeros(MTU);
+    bytes.try_set(0, 1);
+    bytes.try_set(MTU -% 1, 2);
+    verified(service_begin(inout outgoing, now));
+    let id = match warp_request(
+        inout outgoing.driver,
+        inout client_core,
+        in "POST".as_bytes(),
+        in "https".as_bytes(),
+        in HOST.as_bytes(),
+        in "/echo/%69tem?q=one+two".as_bytes(),
+        in "".as_bytes(),
+        in fields,
+        in bytes.as_slice(),
+        false
+    ) {
+        Result::Ok(id) => id,
+        Result::Err(_) => return false,
+    };
+    verified(service_client_poll(inout outgoing, inout client_core));
+    pump(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing,
+        inout incoming,
+        inout client_core,
+        inout server_core,
+        inout now
+    );
+    verified(service_begin(inout incoming, now));
+    verified(echo(inout incoming.driver, inout server_core, id, in bytes.as_slice()));
+    verified(service_server_poll(inout incoming, inout server_core));
+    pump(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing,
+        inout incoming,
+        inout client_core,
+        inout server_core,
+        inout now
+    );
+    let mut events = warp_events(inout client_core.conn);
+    let reply = next_event(inout events);
+    verified(
+        reply.kind == EventKind::Response && reply.id == id && reply.status == widen_u64(HTTP_OK)
+    );
+    let payload = event_bytes(in events, reply.body);
+    verified(payload.as_slice().eq(in bytes.as_slice()));
+    verified(endpoint_generation(in incoming.endpoint, true) != 0);
+    verified(service_begin(inout outgoing, now));
+    let sid = match warp_request(
+        inout outgoing.driver,
+        inout client_core,
+        in "CONNECT".as_bytes(),
+        in "https".as_bytes(),
+        in HOST.as_bytes(),
+        in "/session".as_bytes(),
+        in "webtransport".as_bytes(),
+        in fields,
+        in "".as_bytes(),
+        false
+    ) {
+        Result::Ok(id) => id,
+        Result::Err(_) => return false,
+    };
+    verified(service_client_poll(inout outgoing, inout client_core));
+    pump(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing,
+        inout incoming,
+        inout client_core,
+        inout server_core,
+        inout now
+    );
+    let mut requests = warp_events(inout server_core.conn);
+    let request = next_event(inout requests);
+    verified(request.kind == EventKind::Connect && request.id == sid && request.webtransport);
+    verified(service_begin(inout incoming, now));
+    verified(
+        warp_accept_session(inout incoming.driver, inout server_core, sid, in fields)
+            == Result::Ok(())
+    );
+    verified(service_server_poll(inout incoming, inout server_core));
+    pump(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing,
+        inout incoming,
+        inout client_core,
+        inout server_core,
+        inout now
+    );
+    let mut sessions = warp_events(inout client_core.conn);
+    let session = next_event(inout sessions);
+    verified(session.kind == EventKind::SessionEstablished && session.id == sid);
+    verified(
+        service_datagram(inout outgoing, inout client_core.conn, sid, in RAW_DATA.as_bytes())
+            == Result::Ok(())
+    );
+    verified(
+        service_datagram(inout outgoing, inout client_core.conn, sid, in RAW_DATA.as_bytes())
+            == Result::Err(SessionError::NotReady)
+    );
+    pump(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing,
+        inout incoming,
+        inout client_core,
+        inout server_core,
+        inout now
+    );
+    let mut data = warp_events(inout server_core.conn);
+    let msg = next_event(inout data);
+    verified(msg.kind == EventKind::SessionDatagram && msg.id == sid);
+    let content = event_bytes(in data, msg.body);
+    verified(content.as_slice().eq(in RAW_DATA.as_bytes()));
+    verified(next_event(inout data).kind == EventKind::NoEvent);
+    // The transport accepts opaque datagrams. The H3 receiver rejects a
+    // truncated quarter stream ID and reports H3_DATAGRAM_ERROR at both ends.
+    block_stream(inout b, inout incoming.endpoint, now);
+    endpoint_queue(inout outgoing.endpoint, in TRUNCATED_QUARTER_ID.as_bytes());
+    drain(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing.endpoint,
+        inout incoming.endpoint,
+        inout now
+    );
+    block_stream(inout a, inout outgoing.endpoint, now);
+    verified(service_begin(inout incoming, now));
+    verified(service_server_poll(inout incoming, inout server_core));
+    verified(
+        endpoint_reason(in incoming.endpoint) == CloseReason::Application(CODE_DATAGRAM_ERROR)
+    );
+    // The stale stream must give way to the local CONNECTION_CLOSE.
+    // A second poll retains that close with no new packet number.
+    let close_packet = prepare_packet(
+        inout b.pending,
+        inout b.channel,
+        inout incoming.endpoint,
+        in b.tls,
+        now
+    );
+    let next_pn = incoming.endpoint.io.path.next_pn;
+    let retry = prepare_packet(
+        inout b.pending,
+        inout b.channel,
+        inout incoming.endpoint,
+        in b.tls,
+        now
+    );
+    verified(
+        close_packet.len != 0
+            && b.pending.suppressed == 1
+            && retry.len == close_packet.len
+            && incoming.endpoint.io.path.next_pn == next_pn
+    );
+    drain(
+        inout b,
+        inout a,
+        in server,
+        in client,
+        inout right,
+        inout left,
+        inout incoming.endpoint,
+        inout outgoing.endpoint,
+        inout now
+    );
+    verified(
+        endpoint_reason(in outgoing.endpoint) == CloseReason::PeerApplication(CODE_DATAGRAM_ERROR)
+    );
+    verified(!service_begin(inout outgoing, now) && !service_begin(inout incoming, now));
+    // The peer is draining and must suppress every outstanding send.
+    let quiet = prepare_packet(
+        inout a.pending,
+        inout a.channel,
+        inout outgoing.endpoint,
+        in a.tls,
+        now
+    );
+    verified(quiet.len == 0 && a.pending.suppressed == 1);
+    endpoint_dispose(inout outgoing.endpoint);
+    endpoint_dispose(inout incoming.endpoint);
+    verified(inactive(sink outgoing, sink incoming));
+    channel_dispose(inout a.channel);
+    channel_dispose(inout b.channel);
+    quic_tls_close(inout a.tls);
+    quic_tls_close(inout b.tls);
+    let rounds = widen_u64(ENTRIES) +% 1;
+    let (sent_path, received_path, ok) = raw_exchange(
+        rounds,
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout now,
+        in RAW_DATA.as_bytes()
+    );
+    let done = detached(sink sent_path, sink received_path, rounds, a.replay);
+    released(sink a, sink b) && done && ok
+}

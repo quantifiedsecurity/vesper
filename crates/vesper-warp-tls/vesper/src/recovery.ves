@@ -1,3 +1,10 @@
+use self::datagram::recovery_frame_at;
+use self::delivery::{
+    Delivery, BbrStats, disabled, start, events, record, retire, allowed, stats, app_limited,
+    schedule
+};
+use @vesper/warp-bbr::BbrFault;
+use @vesper/warp::AckOut;
 // RFC 9002. The Warp kernels own the RTT, loss, ACK range and PTO
 // calculations. This driver owns the three sent rings and feeds every
 // event to the path's single NewReno controller in kernel emission order.
@@ -8,9 +15,9 @@ use self::congestion::{
 };
 use @vesper/warp::{
     AckRange, FrameAt, FrameErr, FrameW, PktType, RecEntry, RecErr, RecEvent, RecSpace, RecState,
-    Rtt, TimeoutOut, frame_parse_at, recovery_ack_delay_ns, recovery_clear_space,
-    recovery_new as new_state, recovery_on_ack_received, recovery_on_packet_sent,
-    recovery_on_timeout, recovery_rtt_new, recovery_set_timer, recovery_space_new
+    Rtt, TimeoutOut, recovery_ack_delay_ns, recovery_clear_space, recovery_new as new_state,
+    recovery_on_ack_received, recovery_on_packet_sent, recovery_on_timeout, recovery_rtt_new,
+    recovery_set_timer, recovery_space_new
 };
 
 const SPACE_COUNT: u64 = 3;
@@ -22,8 +29,8 @@ const IN_FLIGHT: u8 = 0;
 const EXTRA_EVENTS: u64 = 2;
 pub const EVENT_ACKED: u8 = 0;
 pub const EVENT_LOST: u8 = 1;
-const EVENT_ECN_CE: u8 = 2;
-const EVENT_PERSISTENT: u8 = 3;
+pub const EVENT_ECN_CE: u8 = 2;
+pub const EVENT_PERSISTENT: u8 = 3;
 
 pub copy enum RecoveryError {
     InvalidRecoveryConfig,
@@ -41,6 +48,7 @@ pub struct Recovery {
     state: RecState,
     rtt: Rtt,
     cc: NewReno,
+    bbr: Delivery,
     spaces: ChunkSeq[RecSpace],
     entries: ChunkSeq[RecEntry],
     scratch: ChunkSeq[RecEvent],
@@ -112,6 +120,7 @@ pub fn recovery_new(
         state: new_state(max_ack_delay_ns, initial_rtt_ns, capacity, false, false, false, false),
         rtt: recovery_rtt_new(initial_rtt_ns),
         cc: new_reno(max_datagram),
+        bbr: disabled(),
         spaces,
         entries,
         scratch,
@@ -122,10 +131,86 @@ pub fn recovery_new(
     }
 }
 
+// Enable before the first send. Leave an existing controller intact on
+// late configuration, including an attempted switch with no packets in flight.
+pub fn recovery_bbr(inout rx: Recovery, max_lead_ns: u64, now_ns: u64) eff [Fail[RecoveryError]] {
+    check_time(in rx, now_ns);
+    if rx.bbr.capacity != 0 {
+        Fail::raise(RecoveryError::InvalidRecoveryConfig);
+    }
+    for i in 0..rx.spaces.len() {
+        match rx.spaces.try_get(i) {
+            Option::Some(s) => {
+                if s.has_last_sent || s.discarded {
+                    Fail::raise(RecoveryError::InvalidRecoveryConfig);
+                }
+            },
+            Option::None => Fail::raise(RecoveryError::InvalidRecoveryConfig),
+        }
+    }
+    start(inout rx.bbr, rx.cc.max_datagram, rx.state.cap, SPACE_COUNT, max_lead_ns, now_ns);
+    rx.now_ns = now_ns;
+}
+
+// The application path has distinct PN rings. After key discard no
+// snapshots remain in the handshake controller, so copy only its model.
+pub fn recovery_inherit(
+    inout dest: Recovery,
+    in source: Recovery,
+    now_ns: u64
+) eff [Fail[RecoveryError]] {
+    match source.bbr.controller {
+        Option::Some(b) => {
+            if b.inflight != 0
+                || dest.state.bytes_in_flight != 0
+                || b.smss != dest.cc.max_datagram
+                || now_ns < source.now_ns
+            {
+                Fail::raise(RecoveryError::InvalidRecoveryConfig);
+            }
+            // The unconfirmed client may already have sent ACK-only packets.
+            start(
+                inout dest.bbr,
+                b.smss,
+                dest.state.cap,
+                SPACE_COUNT,
+                source.bbr.max_lead_ns,
+                now_ns
+            );
+            dest.bbr.controller = Option::Some(b);
+            dest.bbr.local_ns = source.bbr.local_ns;
+        },
+        Option::None => {},
+    }
+}
+
+pub fn recovery_stats(in rx: Recovery, now_ns: u64) -> Option[BbrStats] {
+    stats(in rx.bbr, now_ns)
+}
+
+pub fn recovery_schedule(inout rx: Recovery, bytes: u32, now_ns: u64) -> u64 {
+    schedule(inout rx.bbr, bytes, now_ns)
+}
+
+pub fn recovery_limited(inout rx: Recovery, now_ns: u64) eff [Fail[RecoveryError]] {
+    check_time(in rx, now_ns);
+    handle Fail[BbrFault] in {
+        app_limited(inout rx.bbr, now_ns);
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(RecoveryError::InvalidEvent),
+    };
+    rx.now_ns = now_ns;
+}
+
 // Test before ordinary sends. PTO probes may bypass the window and
 // must still be recorded after transmission.
 pub fn recovery_can_send(in rx: Recovery, bytes: u64) -> bool {
-    can_send(in rx.cc, bytes)
+    if rx.bbr.capacity != 0 {
+        allowed(in rx.bbr)
+    } else {
+        can_send(in rx.cc, bytes)
+    }
 }
 
 pub fn recovery_sent(
@@ -153,6 +238,18 @@ pub fn recovery_sent(
         return value => value,
         raise(error, _) => Fail::raise(RecoveryError::RecoveryKernel { error }),
     };
+    if rx.bbr.capacity != 0 {
+        let s = match rx.spaces.try_get(widen_u64(i)) {
+            Option::Some(s) => s,
+            Option::None => return Fail::raise(RecoveryError::InvalidRecoverySpace),
+        };
+        handle Fail[BbrFault] in {
+            record(inout rx.bbr, widen_u64(i), s, packet);
+        } with {
+            return value => value,
+            raise(_, _) => Fail::raise(RecoveryError::InvalidEvent),
+        };
+    }
     if in_flight {
         sent(inout rx.cc, widen_u64(bytes));
     }
@@ -171,7 +268,21 @@ pub fn recovery_event(in rx: Recovery, nth: u64) -> RecEvent eff [Fail[RecoveryE
     }
 }
 
-fn replay(inout rx: Recovery, now_ns: u64) eff [Fail[RecoveryError]] {
+fn replay(inout rx: Recovery, now_ns: u64, outcome: Option[AckOut]) eff [Fail[RecoveryError]] {
+    if rx.bbr.capacity != 0 {
+        handle Fail[BbrFault] in {
+            events(
+                inout rx.bbr,
+                widen_u64(rx.event_space),
+                in rx.scratch[0..rx.state.n_events],
+                outcome,
+                now_ns
+            );
+        } with {
+            return value => value,
+            raise(_, _) => Fail::raise(RecoveryError::InvalidEvent),
+        };
+    }
     let mut latest: u64 = 0;
     for k in 0..rx.state.n_events {
         match rx.scratch.try_get(k) {
@@ -204,7 +315,7 @@ fn replay(inout rx: Recovery, now_ns: u64) eff [Fail[RecoveryError]] {
 
 fn frame(in payload: Slice[u8], at: u64, space: PktType) -> FrameAt eff [Fail[RecoveryError]] {
     handle Fail[FrameErr] in {
-        frame_parse_at(in payload, at, space)
+        recovery_frame_at(in payload, at, space)
     } with {
         return value => value,
         raise(error, _) => Fail::raise(RecoveryError::RecoveryFrame { error }),
@@ -301,7 +412,7 @@ pub fn recovery_ack(
                     raise(error, _) => Fail::raise(RecoveryError::RecoveryKernel { error }),
                 };
                 total = total +% widen_u64(outcome.newly_acked);
-                replay(inout rx, now_ns);
+                replay(inout rx, now_ns, Option::Some(outcome));
             },
             _ => {},
         }
@@ -323,7 +434,7 @@ pub fn recovery_timeout(inout rx: Recovery, now_ns: u64) -> TimeoutOut eff [Fail
     );
     rx.events.clear();
     rx.event_space = result.space;
-    replay(inout rx, now_ns);
+    replay(inout rx, now_ns, Option::None);
     rx.now_ns = now_ns;
     result
 }
@@ -347,6 +458,12 @@ pub fn recovery_discard(
         true,
         now_ns
     );
+    handle Fail[BbrFault] in {
+        retire(inout rx.bbr, widen_u64(i), now_ns);
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(RecoveryError::InvalidEvent),
+    };
     discarded(inout rx.cc, removed);
     rx.now_ns = now_ns;
     removed

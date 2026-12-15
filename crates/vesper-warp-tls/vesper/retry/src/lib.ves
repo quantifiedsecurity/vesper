@@ -1,0 +1,55 @@
+// Linux test driver. The Vesper client owns the ephemeral key while a
+// rustls QUIC server receives its second ClientHello over loopback.
+pub use @vesper/warp-tls::{
+    QuicTls, quic_tls_client_with_cipher, quic_tls_close, quic_tls_verified_server_flight,
+    quic_tls_confirm, quic_tls_store_ticket, handshake_message_len, quic_tls_resume_client,
+    quic_tls_begin_early, early_stream_offer, quic_tls_send_early_stream, quic_tls_finish_early
+};
+
+use @vesper/warp-tls::{MAX_FLIGHT, HandshakeError};
+use @vesper/warp-tls::retry::{RetryError, abandon, begin, finish};
+use @vesper/warp-tls::wire::{WireError, is_retry};
+use @vesper/warp-udp::{DatagramError, udp_receive, udp_send};
+use @vesper/crypto::{CryptoError, zeros};
+
+fn exchange(
+    fd: i32,
+    in second: ChunkSeq[u8],
+    inout response: ChunkSeq[u8]
+) -> u64 eff [Ffi[WarpUdp]] {
+    handle Fail[DatagramError] in {
+        let _ = udp_send(fd, in second.as_slice());
+        udp_receive(fd, inout response.as_slice_mut())
+    } with {
+        return value => value,
+        raise(_, _) => 0,
+    }
+}
+
+pub fn retry(
+    inout tls: QuicTls,
+    in hrr: Slice[u8],
+    fd: i32,
+    elapsed_ms: u64
+) -> bool eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Fail[RetryError],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[HandshakeError]
+] {
+    if !is_retry(in hrr) {
+        return false;
+    }
+    let mut second = ChunkSeq::new[u8]();
+    let pending = begin(inout tls, in hrr, elapsed_ms, inout second);
+    let mut response = zeros(MAX_FLIGHT);
+    let n = exchange(fd, in second, inout response);
+    if n == 0 {
+        abandon(sink pending);
+        return false;
+    }
+    finish(inout tls, sink pending, in response[0..n]);
+    true
+}

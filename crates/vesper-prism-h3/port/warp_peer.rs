@@ -5,6 +5,7 @@ extern crate vesper_crypto_sys;
 
 use wtransport_proto::{
     bytes::BufferReader,
+    datagram::Datagram,
     frame::Frame,
     headers::Headers,
     session::{SessionRequest, SessionResponse},
@@ -34,7 +35,7 @@ fn control_stream() -> Vec<u8> {
 }
 
 fn request(path: &str) -> Vec<u8> {
-    let mut req = SessionRequest::new(&format!("https://prism.test:4433/{path}")).unwrap();
+    let mut req = SessionRequest::new(format!("https://prism.test:4433/{path}")).unwrap();
     req.insert("origin", "https://app.test").unwrap();
     let mut payload = Vec::new();
     req.headers().generate_frame().write(&mut payload).unwrap();
@@ -57,7 +58,9 @@ fn webtransport_connect_over_warp_streams() {
                     limit,
                     &mut settings,
                     &mut response,
-                    &mut lengths
+                    &mut lengths,
+                    &[],
+                    &mut []
                 ),
                 "CONNECT {path:?}, payload limit {limit}"
             );
@@ -98,7 +101,47 @@ fn truncated_connect_is_not_accepted() {
             19,
             &mut [0; MAX_STREAM],
             &mut [0; MAX_STREAM],
-            &mut [0; 2]
+            &mut [0; 2],
+            &[],
+            &mut []
         ));
+    }
+}
+
+#[test]
+fn webtransport_datagrams_on_a_confirmed_session() {
+    const FIRST_SESSION: &[u8] = &[0];
+    const RECORDS: usize = 3;
+    let first = Datagram::read(FIRST_SESSION).unwrap().qstream_id();
+    for n in [0, 1, 63, 64, 127, 255, 1_100] {
+        let bytes = vec![0x81; n];
+        let data = Datagram::new(first, &bytes);
+        let mut wire = vec![0; data.write_size()];
+        data.write(&mut wire).unwrap();
+        let mut echo = vec![0; wire.len()];
+        let mut settings = [0; MAX_STREAM];
+        let mut lengths = [0; RECORDS];
+        assert!(h3_peer::exchange(
+            &control_stream(),
+            &request("datagrams"),
+            64,
+            &mut settings,
+            &mut [0; MAX_STREAM],
+            &mut lengths,
+            &wire,
+            &mut echo
+        ));
+        let mut ctl = BufferReader::new(&settings[..lengths[0] as usize]);
+        StreamHeader::read_from_buffer(&mut ctl).unwrap().unwrap();
+        let frame = Frame::read_from_buffer(&mut ctl).unwrap().unwrap();
+        let advertised = Settings::with_frame(&frame).unwrap();
+        assert_eq!(
+            advertised.get(SettingId::H3Datagram),
+            Some(VarInt::from_u32(1))
+        );
+        assert_eq!(lengths[2] as usize, wire.len());
+        let received = Datagram::read(&echo).unwrap();
+        assert_eq!(received.qstream_id(), first);
+        assert_eq!(received.payload(), bytes);
     }
 }

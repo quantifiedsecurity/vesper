@@ -9,7 +9,7 @@ impl Abi for crate::forward::target::abi::TargetError {
     const WORDS: usize = 1;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::forward::target::abi::TargetError::TooLong => {
+            crate::forward::target::abi::TargetError::TargetTooLong => {
                 out[0] = 0;
             }
             crate::forward::target::abi::TargetError::TooManySegments => {
@@ -48,14 +48,14 @@ impl Abi for crate::forward::target::abi::TargetError {
             crate::forward::target::abi::TargetError::EmptyQueryKey => {
                 out[0] = 12;
             }
-            crate::forward::target::abi::TargetError::AllocationFailed => {
+            crate::forward::target::abi::TargetError::TargetAllocationFailed => {
                 out[0] = 13;
             }
         }
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::forward::target::abi::TargetError::TooLong,
+            0 => crate::forward::target::abi::TargetError::TargetTooLong,
             1 => crate::forward::target::abi::TargetError::TooManySegments,
             2 => crate::forward::target::abi::TargetError::TooManyQueryEntries,
             3 => crate::forward::target::abi::TargetError::InvalidSyntax,
@@ -68,7 +68,7 @@ impl Abi for crate::forward::target::abi::TargetError {
             10 => crate::forward::target::abi::TargetError::InvalidUtf8,
             11 => crate::forward::target::abi::TargetError::EmptyQueryEntry,
             12 => crate::forward::target::abi::TargetError::EmptyQueryKey,
-            13 => crate::forward::target::abi::TargetError::AllocationFailed,
+            13 => crate::forward::target::abi::TargetError::TargetAllocationFailed,
             tag => panic!("invalid TargetError tag {tag} from Vesper"),
         }
     }

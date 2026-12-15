@@ -1,0 +1,305 @@
+// Serve whole requests through Prism's target decoder and route trie.
+// The application may answer from middleware before asking for a route.
+// Every request is answered once or reset before the next event is read.
+use self::events::{Event, EventBatch, EventKind, event_bytes, next_event, next_field, warp_events};
+use self::driver::Driver;
+use self::application::{HeaderList, headers_new, headers_add, warp_response};
+use @vesper/prism-target::{TargetLimits, TargetError, ParsedTarget, target_parse};
+use @vesper/prism-router::{RouterCore, RouteFault, Resolved, router_core_resolve};
+use @vesper/prism-router::matching::allow_header;
+use @vesper/prism-h3::{
+    ServerCore, server_core_reset_request, server_core_shutdown, h3_is_host_header,
+    h3_prism_response_name
+};
+use @vesper/prism-h3::server::CODE_INTERNAL_ERROR;
+use @vesper/prism-h3::int::word;
+use @vesper/prism-h3::message::HOST;
+
+const HTTP_BAD_REQUEST: u16 = 400;
+const HTTP_NOT_FOUND: u16 = 404;
+const HTTP_METHOD_NOT_ALLOWED: u16 = 405;
+const HTTP_INTERNAL_ERROR: u16 = 500;
+const HTTP_NOT_IMPLEMENTED: u16 = 501;
+const ROUTE_FOUND: u64 = 0;
+const WRONG_METHOD: u64 = 1;
+const ALLOW: Str = "allow";
+const FIELD_SENSITIVE: u64 = 2;
+const FIELD_WORDS: u64 = 3;
+
+pub copy struct ServeReport {
+    answered: u64,
+    failed_requests: u64,
+    reset: u64,
+    refused: u64,
+    goaway: bool
+}
+
+pub struct ServeBatch {
+    events: EventBatch,
+    pending: Option[u64],
+    report: ServeReport
+}
+
+pub struct PrismRequest {
+    id: u64,
+    method: ChunkSeq[u8],
+    raw_target: ChunkSeq[u8],
+    target: ParsedTarget,
+    headers: HeaderList,
+    body: ChunkSeq[u8]
+}
+
+pub fn prism_start(inout s: ServerCore) -> ServeBatch {
+    ServeBatch {
+        events: warp_events(inout s.conn),
+        pending: Option::None,
+        report: ServeReport { answered: 0, failed_requests: 0, reset: 0, refused: 0, goaway: false }
+    }
+}
+
+fn reset(inout batch: ServeBatch, inout d: Driver, inout s: ServerCore, id: u64) {
+    server_core_reset_request(inout s, inout d.dec, id, CODE_INTERNAL_ERROR);
+    batch.report.reset = batch.report.reset +% 1;
+    batch.pending = Option::None;
+}
+
+fn send(
+    inout batch: ServeBatch,
+    inout d: Driver,
+    inout s: ServerCore,
+    id: u64,
+    status: u16,
+    in headers: HeaderList,
+    in body: Slice[u8],
+    refused: bool
+) -> bool {
+    batch.pending = Option::None;
+    match warp_response(inout d, inout s, id, status, in headers, in body) {
+        Result::Ok(_) => {
+            if refused {
+                batch.report.refused = batch.report.refused +% 1;
+            } else {
+                batch.report.answered = batch.report.answered +% 1;
+            }
+            true
+        },
+        Result::Err(_) => {
+            reset(inout batch, inout d, inout s, id);
+            false
+        },
+    }
+}
+
+fn request_headers(in batch: EventBatch, event: Event) -> HeaderList {
+    let mut fields = headers_new();
+    match event.authority {
+        Option::Some(authority) => {
+            let value = event_bytes(in batch, authority);
+            headers_add(inout fields, in HOST.as_bytes(), in value.as_slice(), false);
+        },
+        Option::None => {},
+    }
+    let mut cursor = event.headers;
+    while cursor.count != 0 {
+        let field = match next_field(in batch, inout cursor) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        let name = event_bytes(in batch, field.name);
+        if !h3_is_host_header(in name.as_slice()) {
+            let value = event_bytes(in batch, field.value);
+            headers_add(inout fields, in name.as_slice(), in value.as_slice(), field.sensitive);
+        }
+    }
+    fields
+}
+
+// Keep the raw target for application code. The router consumes only
+// segments decoded here, never another interpretation of the raw bytes.
+pub fn prism_next(
+    inout batch: ServeBatch,
+    inout d: Driver,
+    inout s: ServerCore,
+    limits: TargetLimits
+) -> Option[PrismRequest] {
+    match batch.pending {
+        Option::Some(id) => reset(inout batch, inout d, inout s, id),
+        Option::None => {},
+    }
+    let empty = headers_new();
+    loop {
+        let event = next_event(inout batch.events);
+        match event.kind {
+            EventKind::NoEvent => return Option::None,
+            EventKind::RequestFailed => {
+                batch.report.failed_requests = batch.report.failed_requests +% 1;
+            },
+            EventKind::Connect => {
+                let _ = send(
+                    inout batch,
+                    inout d,
+                    inout s,
+                    event.id,
+                    HTTP_NOT_IMPLEMENTED,
+                    in empty,
+                    in "".as_bytes(),
+                    true
+                );
+            },
+            EventKind::StreamingRequest => reset(inout batch, inout d, inout s, event.id),
+            EventKind::Request => {
+                let raw_target = event_bytes(in batch.events, event.path);
+                let parsed = handle Fail[TargetError] in {
+                    Option::Some(target_parse(in raw_target.as_slice(), limits))
+                } with {
+                    return v => v,
+                    raise(_, _) => Option::None,
+                };
+                match parsed {
+                    Option::Some(target) => {
+                        batch.pending = Option::Some(event.id);
+                        return Option::Some(PrismRequest {
+                            id: event.id,
+                            method: event_bytes(in batch.events, event.method),
+                            raw_target,
+                            target,
+                            headers: request_headers(in batch.events, event),
+                            body: event_bytes(in batch.events, event.body)
+                        });
+                    },
+                    Option::None => {
+                        let _ = send(
+                            inout batch,
+                            inout d,
+                            inout s,
+                            event.id,
+                            HTTP_BAD_REQUEST,
+                            in empty,
+                            in "".as_bytes(),
+                            false
+                        );
+                    },
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// Middleware can short-circuit with prism_respond. Otherwise return a route
+// for application dispatch, or handle 404/405/work exhaustion here.
+pub fn prism_route(
+    inout batch: ServeBatch,
+    inout d: Driver,
+    inout s: ServerCore,
+    in request: PrismRequest,
+    in router: RouterCore
+) -> Option[Resolved] {
+    if batch.pending != Option::Some(request.id) {
+        return Option::None;
+    }
+    let result = handle Fail[RouteFault] in {
+        Option::Some(router_core_resolve(
+            in router,
+            in request.method.as_slice(),
+            request.target.asterisk,
+            in request.target.bytes.as_slice(),
+            in request.target.ends[0..request.target.segments],
+            request.target.trailing_slash
+        ))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    let mut fields = headers_new();
+    let mut status = HTTP_INTERNAL_ERROR;
+    match result {
+        Option::Some(resolved) => {
+            if resolved.kind == ROUTE_FOUND {
+                return Option::Some(resolved);
+            }
+            if resolved.kind == WRONG_METHOD {
+                status = HTTP_METHOD_NOT_ALLOWED;
+                let allow = allow_header(in router, in resolved);
+                headers_add(inout fields, in ALLOW.as_bytes(), in allow.as_slice(), false);
+            } else {
+                status = HTTP_NOT_FOUND;
+            }
+        },
+        Option::None => {},
+    }
+    let _ = send(
+        inout batch,
+        inout d,
+        inout s,
+        request.id,
+        status,
+        in fields,
+        in "".as_bytes(),
+        false
+    );
+    Option::None
+}
+
+fn response_headers(in fields: HeaderList) -> Option[HeaderList] {
+    let mut result = headers_new();
+    let mut name = ChunkSeq::new[u8]();
+    let mut pos: u64 = 0;
+    let mut at: u64 = 0;
+    while at < fields.meta.len() {
+        if fields.meta.len() -% at < FIELD_WORDS {
+            return Option::None;
+        }
+        let nl = word(in fields.meta.as_slice(), at);
+        let vl = word(in fields.meta.as_slice(), at +% 1);
+        let sensitive = word(in fields.meta.as_slice(), at +% FIELD_SENSITIVE) != 0;
+        if nl > fields.bytes.len() -% pos || vl > fields.bytes.len() -% pos -% nl {
+            return Option::None;
+        }
+        name.clear();
+        name.extend(in fields.bytes[pos..pos +% nl]);
+        pos = pos +% nl;
+        if h3_prism_response_name(inout name.as_slice_mut()) {
+            headers_add(
+                inout result,
+                in name.as_slice(),
+                in fields.bytes[pos..pos +% vl],
+                sensitive
+            );
+        }
+        pos = pos +% vl;
+        at = at +% FIELD_WORDS;
+    }
+    if pos != fields.bytes.len() {
+        return Option::None;
+    }
+    Option::Some(result)
+}
+
+pub fn prism_respond(
+    inout batch: ServeBatch,
+    inout d: Driver,
+    inout s: ServerCore,
+    id: u64,
+    status: u16,
+    in fields: HeaderList,
+    in body: Slice[u8],
+    close: bool
+) -> bool {
+    if batch.pending != Option::Some(id) {
+        return false;
+    }
+    let sent = match response_headers(in fields) {
+        Option::Some(headers) =>
+            send(inout batch, inout d, inout s, id, status, in headers, in body, false),
+        Option::None => {
+            reset(inout batch, inout d, inout s, id);
+            false
+        },
+    };
+    if close {
+        server_core_shutdown(inout s);
+        batch.report.goaway = true;
+    }
+    sent
+}

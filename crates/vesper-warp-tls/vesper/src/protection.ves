@@ -3,13 +3,13 @@
 // ticket checks, packet number limits and failure accounting stay shared.
 use self::schedule::{HASH_LEN, TrafficKeys};
 use @vesper/crypto::{
-    Aead, AeadAlg, Block, CryptoError, Size, Status, aead_free, aead_new, aes_free, aes_new, wipe,
-    zeros
+    Aead, CryptoError, Size, Status, aead_free, aead_new, aes_free, aes_new, wipe, zeros
 };
 use @vesper/warp-crypto::{
-    Cipher, Opened, OpenerSt, SealerSt, Unprot, WcErr, cipher_key_len, hp_apply_aes, hp_reapply,
-    hp_remove_aes, initial_secrets, key_material, opener_check_limit, opener_open, sealer_abandon,
-    sealer_seal, sealer_ticket, secret_check
+    Cipher, Opened, OpenerSt, SealerSt, Unprot, WcErr, cipher_aead, hp_apply_chacha,
+    hp_remove_chacha, cipher_key_len, hp_apply_aes, hp_reapply, hp_remove_aes, initial_secrets,
+    key_material, opener_check_limit, opener_open, sealer_abandon, sealer_seal, sealer_ticket,
+    secret_check
 };
 
 // @vesper/warp-crypto scratch contract, shared by all packet operations.
@@ -32,17 +32,76 @@ pub fn initial(
     TrafficKeys { client, server }
 }
 
+// Header protection uses the same algorithm throughout a key phase.
+// Keep the AES handle scoped to the mask operation so ChaCha needs no
+// block-cipher allocation, and release it on both success and error.
+pub fn apply_header(
+    cipher: Cipher,
+    in key: Slice[u8],
+    inout buf: Slice[u8],
+    pn_offset: u64,
+    inout scratch: Slice[u8]
+) eff [Ffi[Crypto], Fail[WcErr]] {
+    if cipher == Cipher::ChaCha20Poly1305 {
+        hp_apply_chacha(in key, inout buf, pn_offset, inout scratch);
+        return;
+    }
+    let block = match aes_new(in key) {
+        Option::Some(b) => b,
+        Option::None => return Fail::raise(WcErr::KeyRetired),
+    };
+    let result = handle Fail[WcErr] in {
+        hp_apply_aes(in block, inout buf, pn_offset, inout scratch);
+        Result::Ok[Unit, WcErr](())
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Unit, WcErr](e),
+    };
+    aes_free(sink block);
+    match result {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn remove_header(
+    cipher: Cipher,
+    in key: Slice[u8],
+    inout buf: Slice[u8],
+    pn_offset: u64,
+    inout scratch: Slice[u8]
+) -> Unprot eff [Ffi[Crypto], Fail[WcErr]] {
+    if cipher == Cipher::ChaCha20Poly1305 {
+        return hp_remove_chacha(in key, inout buf, pn_offset, inout scratch);
+    }
+    let block = match aes_new(in key) {
+        Option::Some(b) => b,
+        Option::None => return Fail::raise(WcErr::KeyRetired),
+    };
+    let result = handle Fail[WcErr] in {
+        Result::Ok[Unprot, WcErr](hp_remove_aes(in block, inout buf, pn_offset, inout scratch))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Unprot, WcErr](e),
+    };
+    aes_free(sink block);
+    match result {
+        Result::Ok(hdr) => hdr,
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
 linear struct Material {
     aead: Aead,
-    block: Block,
+    hp: ChunkSeq[u8],
     iv: ChunkSeq[u8]
 }
 
 fn derive(
+    cipher: Cipher,
     in secret: Slice[u8],
     inout scratch: Slice[u8]
 ) -> Material eff [Ffi[Crypto], Fail[WcErr], Fail[CryptoError]] {
-    let cipher = Cipher::Aes128Gcm;
     secret_check(cipher, secret.len());
     let mut key = zeros(cipher_key_len(cipher));
     let mut hp = zeros(cipher_key_len(cipher));
@@ -55,7 +114,7 @@ fn derive(
         inout hp.as_slice_mut(),
         inout scratch
     );
-    let packet = aead_new(AeadAlg::Aes128Gcm, in key.as_slice());
+    let packet = aead_new(cipher_aead(cipher), in key.as_slice());
     wipe(inout key.as_slice_mut());
     let aead = match packet {
         Option::Some(a) => a,
@@ -65,17 +124,7 @@ fn derive(
             return Fail::raise(CryptoError { status: Status::Failed });
         },
     };
-    let header = aes_new(in hp.as_slice());
-    wipe(inout hp.as_slice_mut());
-    let block = match header {
-        Option::Some(h) => h,
-        Option::None => {
-            aead_free(sink aead);
-            wipe(inout iv.as_slice_mut());
-            return Fail::raise(CryptoError { status: Status::Failed });
-        },
-    };
-    Material { aead, block, iv }
+    Material { aead, hp, iv }
 }
 
 // Keep one SealerSt per send secret. The packet number is consumed even
@@ -88,8 +137,21 @@ pub fn protect(
     pn_offset: u64,
     payload_len: u64
 ) -> u64 eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
+    protect_for(Cipher::Aes128Gcm, inout state, in secret, pn, inout buf, pn_offset, payload_len)
+}
+
+pub fn protect_for(
+    cipher: Cipher,
+    inout state: SealerSt,
+    in secret: Slice[u8],
+    pn: u64,
+    inout buf: Slice[u8],
+    pn_offset: u64,
+    payload_len: u64
+) -> u64 eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
     let mut scratch = zeros(SCRATCH_LEN);
-    let Material { aead, block, iv } = derive(in secret, inout scratch.as_slice_mut());
+    let Material { aead, hp, iv } = derive(cipher, in secret, inout scratch.as_slice_mut());
+    let mut header = hp;
     let mut nonce_iv = iv;
     let id = state.id;
     let generation = state.generation;
@@ -109,13 +171,19 @@ pub fn protect(
             payload_len,
             inout scratch.as_slice_mut()
         );
-        hp_apply_aes(in block, inout buf[0..len], pn_offset, inout scratch.as_slice_mut());
+        apply_header(
+            cipher,
+            in header.as_slice(),
+            inout buf[0..len],
+            pn_offset,
+            inout scratch.as_slice_mut()
+        );
         Result::Ok[u64, WcErr](len)
     } with {
         return v => v,
         raise(err, _) => Result::Err[u64, WcErr](err),
     };
-    aes_free(sink block);
+    wipe(inout header.as_slice_mut());
     aead_free(sink aead);
     wipe(inout nonce_iv.as_slice_mut());
     if state.issued != issued && state.sealed == sealed {
@@ -135,20 +203,36 @@ pub fn peek(
     inout buf: Slice[u8],
     pn_offset: u64
 ) -> Unprot eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
+    peek_for(Cipher::Aes128Gcm, in secret, inout buf, pn_offset)
+}
+
+pub fn peek_for(
+    cipher: Cipher,
+    in secret: Slice[u8],
+    inout buf: Slice[u8],
+    pn_offset: u64
+) -> Unprot eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
     let mut scratch = zeros(SCRATCH_LEN);
-    let Material { aead, block, iv } = derive(in secret, inout scratch.as_slice_mut());
+    let Material { aead, hp, iv } = derive(cipher, in secret, inout scratch.as_slice_mut());
+    let mut header = hp;
     let mut nonce_iv = iv;
     wipe(inout nonce_iv.as_slice_mut());
     aead_free(sink aead);
     let result = handle Fail[WcErr] in {
-        let hdr = hp_remove_aes(in block, inout buf, pn_offset, inout scratch.as_slice_mut());
+        let hdr = remove_header(
+            cipher,
+            in header.as_slice(),
+            inout buf,
+            pn_offset,
+            inout scratch.as_slice_mut()
+        );
         hp_reapply(inout buf, in hdr);
         Result::Ok[Unprot, WcErr](hdr)
     } with {
         return v => v,
         raise(err, _) => Result::Err[Unprot, WcErr](err),
     };
-    aes_free(sink block);
+    wipe(inout header.as_slice_mut());
     match result {
         Result::Ok(hdr) => hdr,
         Result::Err(e) => Fail::raise(e),
@@ -164,12 +248,30 @@ pub fn unprotect(
     inout buf: Slice[u8],
     pn_offset: u64
 ) -> Opened eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
+    unprotect_for(Cipher::Aes128Gcm, inout state, in secret, pn, inout buf, pn_offset)
+}
+
+pub fn unprotect_for(
+    cipher: Cipher,
+    inout state: OpenerSt,
+    in secret: Slice[u8],
+    pn: u64,
+    inout buf: Slice[u8],
+    pn_offset: u64
+) -> Opened eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
     opener_check_limit(in state);
     let mut scratch = zeros(SCRATCH_LEN);
-    let Material { aead, block, iv } = derive(in secret, inout scratch.as_slice_mut());
+    let Material { aead, hp, iv } = derive(cipher, in secret, inout scratch.as_slice_mut());
+    let mut header = hp;
     let mut nonce_iv = iv;
     let result: Result[Opened, WcErr] = handle Fail[WcErr] in {
-        let hdr = hp_remove_aes(in block, inout buf, pn_offset, inout scratch.as_slice_mut());
+        let hdr = remove_header(
+            cipher,
+            in header.as_slice(),
+            inout buf,
+            pn_offset,
+            inout scratch.as_slice_mut()
+        );
         let opened: Result[Opened, WcErr] = handle Fail[WcErr] in {
             Result::Ok[Opened, WcErr](opener_open(
                 inout state,
@@ -195,7 +297,7 @@ pub fn unprotect(
         return v => v,
         raise(err, _) => Result::Err[Opened, WcErr](err),
     };
-    aes_free(sink block);
+    wipe(inout header.as_slice_mut());
     aead_free(sink aead);
     wipe(inout nonce_iv.as_slice_mut());
     match result {

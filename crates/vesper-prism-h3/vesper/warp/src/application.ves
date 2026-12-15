@@ -1,0 +1,175 @@
+// Application-side HTTP and extended CONNECT operations. The queue is
+// drained by the next role poll, including when output is flow controlled.
+use self::driver::{Driver, ready};
+use self::streams::warp_open;
+use @vesper/prism-h3::{
+    ClientCore, ClientError, ServerCore, ConnectionError, SendError, TransportError,
+    client_core_check_open_session, client_core_ready_check, client_core_register_request,
+    server_core_accept_session_establish, server_core_accept_session_send, server_core_send_whole
+};
+use @vesper/prism-h3::core::{core_fail, push_u64_ascii};
+
+pub struct HeaderList {
+    bytes: ChunkSeq[u8],
+    meta: ChunkSeq[u64]
+}
+
+pub fn headers_new() -> HeaderList {
+    HeaderList { bytes: ChunkSeq::new[u8](), meta: ChunkSeq::new[u64]() }
+}
+
+pub fn headers_add(
+    inout fields: HeaderList,
+    in name: Slice[u8],
+    in value: Slice[u8],
+    sensitive: bool
+) {
+    fields.bytes.extend(in name);
+    fields.bytes.extend(in value);
+    fields.meta.push(name.len());
+    fields.meta.push(value.len());
+    fields.meta.push(if sensitive { 1 } else { 0 });
+}
+
+const METHOD: Str = ":method";
+const PROTOCOL: Str = ":protocol";
+const SCHEME: Str = ":scheme";
+const AUTHORITY: Str = ":authority";
+const PATH: Str = ":path";
+const LENGTH: Str = "content-length";
+const CONNECT: Str = "CONNECT";
+const HEAD: Str = "HEAD";
+const WEBTRANSPORT: Str = "webtransport";
+
+fn prepare(inout d: Driver, inout c: ClientCore) -> Result[Unit, ClientError] {
+    match client_core_ready_check(in c) {
+        Option::Some(e) => return Result::Err(e),
+        Option::None => {},
+    }
+    let result = handle Fail[ConnectionError] in {
+        Result::Ok[bool, ConnectionError](ready(inout d, inout c.conn))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[bool, ConnectionError](e),
+    };
+    match result {
+        Result::Ok(true) => Result::Ok(()),
+        Result::Ok(false) => Result::Err(ClientError::NotReady),
+        Result::Err(e) => {
+            core_fail(inout c.conn, e);
+            Result::Err(ClientError::Failed(e))
+        },
+    }
+}
+
+// A nonempty protocol opens an extended CONNECT session. For streaming
+// requests queue body chunks and FIN through the client core after opening.
+pub fn warp_request(
+    inout d: Driver,
+    inout c: ClientCore,
+    in method: Slice[u8],
+    in scheme: Slice[u8],
+    in authority: Slice[u8],
+    in path: Slice[u8],
+    in protocol: Slice[u8],
+    in extra: HeaderList,
+    in body: Slice[u8],
+    streaming: bool
+) -> Result[u64, ClientError] {
+    match prepare(inout d, inout c) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(_) => {},
+    }
+    let session = protocol.try_get(0) != Option::None;
+    let wt = protocol.eq(in WEBTRANSPORT.as_bytes());
+    if session {
+        match client_core_check_open_session(in c, true, method.eq(in CONNECT.as_bytes()), wt) {
+            Result::Err(e) => return Result::Err(e),
+            Result::Ok(_) => {},
+        }
+    }
+    let has_body = body.try_get(0) != Option::None;
+    if (streaming || session) && has_body {
+        return Result::Err(ClientError::Unsupported);
+    }
+    let id = match warp_open(inout d.io, false) {
+        Result::Ok(v) => v,
+        Result::Err(TransportError::NotReady) => return Result::Err(ClientError::NotReady),
+        Result::Err(e) => return Result::Err(ClientError::Failed(ConnectionError::Transport(e))),
+    };
+    let mut fields = headers_new();
+    headers_add(inout fields, in METHOD.as_bytes(), in method, false);
+    if session {
+        headers_add(inout fields, in PROTOCOL.as_bytes(), in protocol, false);
+    }
+    headers_add(inout fields, in SCHEME.as_bytes(), in scheme, false);
+    headers_add(inout fields, in AUTHORITY.as_bytes(), in authority, false);
+    headers_add(inout fields, in PATH.as_bytes(), in path, false);
+    fields.bytes.extend(in extra.bytes.as_slice());
+    fields.meta.extend(in extra.meta.as_slice());
+    if has_body {
+        fields.bytes.extend(in LENGTH.as_bytes());
+        let n = push_u64_ascii(inout fields.bytes, body.len());
+        fields.meta.push(LENGTH.len());
+        fields.meta.push(n);
+        fields.meta.push(0);
+    }
+    client_core_register_request(
+        inout c,
+        inout d.enc,
+        in d.huff,
+        id,
+        !session && !streaming,
+        method.eq(in HEAD.as_bytes()),
+        session,
+        session,
+        wt,
+        in fields.bytes.as_slice(),
+        in fields.meta.as_slice(),
+        in body
+    );
+    Result::Ok(id)
+}
+
+pub fn warp_response(
+    inout d: Driver,
+    inout s: ServerCore,
+    id: u64,
+    status: u16,
+    in fields: HeaderList,
+    in body: Slice[u8]
+) -> Result[Unit, SendError] {
+    server_core_send_whole(
+        inout s,
+        inout d.enc,
+        inout d.dec,
+        in d.huff,
+        id,
+        status,
+        in fields.bytes.as_slice(),
+        in fields.meta.as_slice(),
+        in body
+    )
+}
+
+pub fn warp_accept_session(
+    inout d: Driver,
+    inout s: ServerCore,
+    id: u64,
+    in fields: HeaderList
+) -> Result[Unit, SendError] {
+    match server_core_accept_session_send(
+        inout s,
+        inout d.enc,
+        in d.huff,
+        id,
+        in fields.bytes.as_slice(),
+        in fields.meta.as_slice()
+    ) {
+        Result::Ok(_) => {
+            server_core_accept_session_establish(inout s, id);
+            Result::Ok(())
+        },
+        Result::Err(e) => Result::Err(e),
+    }
+}

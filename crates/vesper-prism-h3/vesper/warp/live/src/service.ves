@@ -1,0 +1,83 @@
+// Exercise Prism's handler boundary over the same live H3 connection.
+use @vesper/prism-router::{RouterLimits, RouteFault, router_core_new, router_core_insert};
+use @vesper/prism-target::{TargetLimits, Utf8Policy};
+use @vesper/prism-h3::ServerCore;
+use @vesper/prism-h3-warp::driver::Driver;
+use @vesper/prism-h3-warp::{
+    prism_start, prism_next, prism_route, prism_respond, headers_new, headers_add
+};
+
+const HTTP_OK: u16 = 200;
+const MAX_ROUTES: u64 = 8;
+const MAX_DEPTH: u64 = 8;
+const MAX_MATCH_WORK: u64 = 128;
+const TARGET_LIMIT: u64 = 8192;
+const MAX_QUERY: u64 = 8;
+const SECOND_SEGMENT: u64 = 1;
+const PATH_SEGMENTS: u64 = 2;
+const FIRST_HOST: Str = "hostwarp.test";
+const DECODED_TARGET: Str = "echoitemqone two";
+
+pub fn echo(
+    inout d: Driver,
+    inout s: ServerCore,
+    id: u64,
+    in body: Slice[u8]
+) -> bool eff [Fail[RouteFault]] {
+    let mut router = router_core_new(RouterLimits {
+        max_routes: MAX_ROUTES,
+        max_route_segments: MAX_DEPTH,
+        max_match_work: MAX_MATCH_WORK
+    });
+    let route = match router_core_insert(
+        inout router,
+        in "POST".as_bytes(),
+        in "/echo/:item".as_bytes()
+    ) {
+        Result::Ok(index) => index,
+        Result::Err(_) => return false,
+    };
+    let limits = TargetLimits {
+        max_target_bytes: TARGET_LIMIT,
+        max_segments: MAX_DEPTH,
+        max_query_entries: MAX_QUERY,
+        utf8: Utf8Policy::Require
+    };
+    let mut batch = prism_start(inout s);
+    let request = match prism_next(inout batch, inout d, inout s, limits) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if request.id != id
+        || !request.body.as_slice().eq(in body)
+        || request.target.segments != PATH_SEGMENTS
+        || !request.target.bytes.as_slice().eq(in DECODED_TARGET.as_bytes())
+        || request.headers.bytes.len() < FIRST_HOST.len()
+        || !request.headers.bytes[0..FIRST_HOST.len()].eq(in FIRST_HOST.as_bytes())
+    {
+        return false;
+    }
+    let resolved = match prism_route(inout batch, inout d, inout s, in request, in router) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if resolved.route != route || resolved.captured.try_get(0) != Option::Some(SECOND_SEGMENT) {
+        return false;
+    }
+    let mut response = headers_new();
+    headers_add(inout response, in "X-Echo".as_bytes(), in "ok".as_bytes(), false);
+    headers_add(inout response, in "Connection".as_bytes(), in "close".as_bytes(), false);
+    headers_add(inout response, in "Content-Length".as_bytes(), in "0".as_bytes(), false);
+    prism_respond(
+        inout batch,
+        inout d,
+        inout s,
+        id,
+        HTTP_OK,
+        in response,
+        in request.body.as_slice(),
+        false
+    )
+        && batch.report.answered == 1
+        && batch.report.reset == 0
+}

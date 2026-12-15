@@ -1,8 +1,13 @@
 // RFC 8446 §4 handshake framing carried directly in QUIC CRYPTO data,
 // without TLS records. Each parser consumes exactly one whole message.
-// This full-handshake profile offers one cipher, group and ALPN protocol.
+// Full handshakes negotiate a cipher, key exchange group and ALPN.
 // Certificate trust, signature and Finished authentication belong to the
 // handshake driver. The original input bytes form the transcript.
+use @vesper/warp-crypto::{Cipher, cipher_secret_len};
+use @vesper/crypto::Size;
+use self::identity::{dns_length, ip_address};
+use @vesper/aegis::pki_names::ascii_lower;
+
 pub copy enum WireError {
     Decode,
     UnexpectedMessage,
@@ -14,10 +19,25 @@ pub copy enum WireError {
 }
 
 pub struct ClientHello {
+    pub group: u64,
     pub share: ChunkSeq[u8],
     pub name: ChunkSeq[u8],
     pub session_id: ChunkSeq[u8],
-    pub params: ChunkSeq[u8]
+    pub params: ChunkSeq[u8],
+    pub psk_dhe: bool,
+    pub identity: ChunkSeq[u8],
+    pub binder: ChunkSeq[u8],
+    pub truncated: u64,
+    pub age: u64,
+    pub early: bool
+}
+
+pub struct TicketWire {
+    pub lifetime: u64,
+    pub age_add: u64,
+    pub nonce: ChunkSeq[u8],
+    pub identity: ChunkSeq[u8],
+    pub early: bool
 }
 
 pub struct Verify {
@@ -27,6 +47,7 @@ pub struct Verify {
 
 pub const CLIENT_HELLO: u64 = 1;
 pub const SERVER_HELLO: u64 = 2;
+pub const NEW_SESSION_TICKET: u64 = 4;
 pub const ENCRYPTED_EXTENSIONS: u64 = 8;
 pub const CERTIFICATE: u64 = 11;
 pub const CERTIFICATE_VERIFY: u64 = 15;
@@ -36,8 +57,14 @@ const SERVER_NAME: u64 = 0;
 const SUPPORTED_GROUPS: u64 = 10;
 const SIGNATURE_ALGORITHMS: u64 = 13;
 const ALPN: u64 = 16;
+const PADDING: u64 = 21;
 const PRE_SHARED_KEY: u64 = 41;
 const EARLY_DATA: u64 = 42;
+const PSK_MODES: u64 = 45;
+const PSK_DHE_KE: u8 = 1;
+const EARLY_SIZE: u64 = 0xffffffff;
+const U32_BYTES: u64 = 4;
+pub const BINDER_PREFIX: u64 = U16_BYTES + 1;
 const SUPPORTED_VERSIONS: u64 = 43;
 const POST_HANDSHAKE_AUTH: u64 = 49;
 const KEY_SHARE: u64 = 51;
@@ -46,9 +73,25 @@ const QUIC_PARAMS: u64 = 0x39;
 const LEGACY_VERSION: u64 = 0x0303;
 const TLS13: u64 = 0x0304;
 const AES128_GCM_SHA256: u64 = 0x1301;
-const X25519: u64 = 0x001d;
+const AES256_GCM_SHA384: u64 = 0x1302;
+const CHACHA20_POLY1305_SHA256: u64 = 0x1303;
+const COOKIE: u64 = 44;
+const MESSAGE_HASH: u64 = 254;
+pub const X25519: u64 = 0x001d;
+pub const SECP256R1: u64 = 0x0017;
+pub const SECP384R1: u64 = 0x0018;
+pub const X25519_MLKEM768: u64 = 0x11ec;
+const UNCOMPRESSED_P256: u64 = 65;
+const UNCOMPRESSED_P384: u64 = 97;
 pub const ED25519: u64 = 0x0807;
 pub const ECDSA_P256: u64 = 0x0403;
+pub const ECDSA_P384: u64 = 0x0503;
+pub const RSA_PSS_SHA256: u64 = 0x0804;
+pub const RSA_PSS_SHA384: u64 = 0x0805;
+pub const RSA_PSS_SHA512: u64 = 0x0806;
+const RSA_PKCS1_SHA256: u64 = 0x0401;
+const RSA_PKCS1_SHA384: u64 = 0x0501;
+const RSA_PKCS1_SHA512: u64 = 0x0601;
 const HOST_NAME: u8 = 0;
 const NULL_COMPRESSION: u8 = 0;
 const QUIC_SESSION_ID_LEN: u64 = 0;
@@ -61,6 +104,7 @@ const HRR_LAST: u64 = 0x079e09e2c8a8339c;
 const U64_BYTES: u64 = 8;
 pub const SHARE_LEN: u64 = 32;
 pub const MAC_LEN: u64 = 32;
+pub const SHA384_LEN: u64 = 48;
 pub const ED25519_SIG_LEN: u64 = 64;
 
 const OCTET_BITS: u64 = 8;
@@ -70,6 +114,7 @@ const U8_MAX: u64 = 255;
 const U16_MAX: u64 = 65535;
 pub const U24_MAX: u64 = 16777215;
 pub const HEADER_LEN: u64 = 4;
+pub const HELLO_RANDOM_AT: u64 = HEADER_LEN +% U16_BYTES;
 const LENGTH_HIGH: u64 = 1;
 const LENGTH_MIDDLE: u64 = 2;
 const LENGTH_LOW: u64 = 3;
@@ -86,13 +131,22 @@ fn decoded(ok: bool) eff [Fail[WireError]] {
     }
 }
 
+pub fn rsa_pss(scheme: u64) -> bool {
+    scheme == RSA_PSS_SHA256 || scheme == RSA_PSS_SHA384 || scheme == RSA_PSS_SHA512
+}
+
 fn signature_supported(scheme: u64) -> bool {
-    scheme == ED25519 || scheme == ECDSA_P256
+    scheme == ED25519 || scheme == ECDSA_P256 || scheme == ECDSA_P384 || rsa_pss(scheme)
 }
 
 fn word(inout dst: ChunkSeq[u8], n: u64) {
     dst.push(wrapping_u8(n >> OCTET_BITS));
     dst.push(wrapping_u8(n));
+}
+
+fn dword(inout dst: ChunkSeq[u8], n: u64) {
+    word(inout dst, n >> (OCTET_BITS *% U16_BYTES));
+    word(inout dst, n);
 }
 
 fn opaque16(inout dst: ChunkSeq[u8], in bytes: Slice[u8]) eff [Fail[WireError]] {
@@ -154,9 +208,33 @@ fn hello_prefix(kind: u64, in random: Slice[u8]) -> ChunkSeq[u8] eff [Fail[WireE
     dst
 }
 
-fn append_share(inout dst: ChunkSeq[u8], in share: Slice[u8]) eff [Fail[WireError]] {
-    legal(share.len() == SHARE_LEN);
-    word(inout dst, X25519);
+pub fn share_size(group: u64, server: bool) -> u64 {
+    if group == SECP256R1 {
+        return UNCOMPRESSED_P256;
+    }
+    if group == SECP384R1 {
+        return UNCOMPRESSED_P384;
+    }
+    if group == X25519 {
+        return SHARE_LEN;
+    }
+    if group == X25519_MLKEM768 {
+        if server {
+            return Size::MlKem768Ct +% SHARE_LEN;
+        }
+        return Size::MlKem768Ek +% SHARE_LEN;
+    }
+    0
+}
+
+fn append_group(
+    inout dst: ChunkSeq[u8],
+    group: u64,
+    server: bool,
+    in share: Slice[u8]
+) eff [Fail[WireError]] {
+    legal(share.len() > 0 && share.len() == share_size(group, server));
+    word(inout dst, group);
     opaque16(inout dst, in share);
 }
 
@@ -180,52 +258,291 @@ fn append_quic(
     opaque16(inout dst, in params);
 }
 
-fn build_hello(
+fn suite_id(cipher: Cipher) -> u64 {
+    match cipher {
+        Cipher::Aes128Gcm => AES128_GCM_SHA256,
+        Cipher::Aes256Gcm => AES256_GCM_SHA384,
+        Cipher::ChaCha20Poly1305 => CHACHA20_POLY1305_SHA256,
+    }
+}
+
+// Bounded local preferences in priority order. Store wire vectors without
+// their outer lengths so the client and server use identical list parsing.
+pub struct Preferences {
+    suites: ChunkSeq[u8],
+    protocols: ChunkSeq[u8],
+}
+
+const MAX_PROTOCOL_BYTES: u64 = 4096;
+
+pub fn preferences_new() -> Preferences {
+    Preferences { suites: ChunkSeq::new[u8](), protocols: ChunkSeq::new[u8]() }
+}
+
+fn all(in b: Slice[u8]) -> Cursor {
+    Cursor { at: 0, end: b.len() }
+}
+
+pub fn preferences_cipher(
+    inout prefs.{suites}: Preferences,
+    cipher: Cipher
+) -> bool eff [Fail[WireError]] {
+    let id = suite_id(cipher);
+    let list = all(in prefs.suites.as_slice());
+    if includes(in prefs.suites.as_slice(), list, id) {
+        return false;
+    }
+    word(inout prefs.suites, id);
+    true
+}
+
+pub fn preferences_protocol(
+    inout prefs.{protocols}: Preferences,
+    in protocol: Slice[u8]
+) -> bool eff [Fail[WireError]] {
+    if protocol.try_get(0) == Option::None
+        || protocol.len() > U8_MAX
+        || prefs.protocols.len() +% 1 +% protocol.len() > MAX_PROTOCOL_BYTES
+    {
+        return false;
+    }
+    let list = all(in prefs.protocols.as_slice());
+    if has_protocol(in prefs.protocols.as_slice(), list, in protocol) {
+        return false;
+    }
+    prefs.protocols.push(wrapping_u8(protocol.len()));
+    prefs.protocols.extend(in protocol);
+    true
+}
+
+fn cipher_id(id: u64) -> Cipher eff [Fail[WireError]] {
+    match id {
+        AES128_GCM_SHA256 => Cipher::Aes128Gcm,
+        AES256_GCM_SHA384 => Cipher::Aes256Gcm,
+        CHACHA20_POLY1305_SHA256 => Cipher::ChaCha20Poly1305,
+        _ => Fail::raise(WireError::NoCommonAlgorithm),
+    }
+}
+
+pub fn first_cipher(in prefs: Preferences) -> Cipher eff [Fail[WireError]] {
+    let mut list = all(in prefs.suites.as_slice());
+    cipher_id(read(in prefs.suites.as_slice(), inout list, U16_BYTES))
+}
+
+fn client_vectors(in msg: Slice[u8]) -> (Cursor, Cursor) eff [Fail[WireError]] {
+    let mut c = hello_body(in msg, CLIENT_HELLO);
+    let suites = vector(in msg, inout c, U16_BYTES);
+    let _ = vector(in msg, inout c, 1);
+    let extensions = contents(in msg, c, U16_BYTES);
+    (suites, extensions)
+}
+
+fn client_lists(in msg: Slice[u8]) -> (Cursor, Cursor) eff [Fail[WireError]] {
+    let (suites, extensions) = client_vectors(in msg);
+    let protocols = find_protocols(in msg, extensions);
+    (suites, protocols)
+}
+
+// This is an untrusted lookup key. The normal ClientHello parser and
+// transcript binder check still run before a ticket can be accepted.
+pub fn proposed_ticket(in msg: Slice[u8]) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    let (_suites, extensions) = client_vectors(in msg);
+    let mut c = extensions;
+    while c.at < c.end {
+        let id = read(in msg, inout c, U16_BYTES);
+        let mut data = vector(in msg, inout c, U16_BYTES);
+        if id == PRE_SHARED_KEY {
+            legal(c.at == c.end);
+            let mut ids = vector(in msg, inout data, U16_BYTES);
+            let first = vector(in msg, inout ids, U16_BYTES);
+            decoded(remaining(first) > 0);
+            return bytes(in msg, first);
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+fn find_protocols(in msg: Slice[u8], extensions: Cursor) -> Cursor eff [Fail[WireError]] {
+    let mut c = extensions;
+    while c.at < c.end {
+        let id = read(in msg, inout c, U16_BYTES);
+        let data = vector(in msg, inout c, U16_BYTES);
+        if id == ALPN {
+            return contents(in msg, data, U16_BYTES);
+        }
+    }
+    Fail::raise(WireError::NoApplicationProtocol)
+}
+
+// These helpers only select candidates. The full parsers still check
+// extension uniqueness, legal combinations and all remaining fields.
+pub fn choose(
+    in prefs: Preferences,
+    in hello: Slice[u8]
+) -> (Cipher, ChunkSeq[u8]) eff [Fail[WireError]] {
+    let (suites, protocols) = client_lists(in hello);
+    let mut local = all(in prefs.suites.as_slice());
+    while local.at < local.end {
+        let id = read(in prefs.suites.as_slice(), inout local, U16_BYTES);
+        if includes(in hello, suites, id) {
+            let mut choices = all(in prefs.protocols.as_slice());
+            while choices.at < choices.end {
+                let name = vector(in prefs.protocols.as_slice(), inout choices, 1);
+                if has_protocol(in hello, protocols, in prefs.protocols[name.at..name.end]) {
+                    return (cipher_id(id), bytes(in prefs.protocols.as_slice(), name));
+                }
+            }
+            Fail::raise(WireError::NoApplicationProtocol);
+        }
+    }
+    Fail::raise(WireError::NoCommonAlgorithm)
+}
+
+pub fn selected_cipher(in msg: Slice[u8], in hello: Slice[u8]) -> Cipher eff [Fail[WireError]] {
+    let mut c = hello_body(in msg, SERVER_HELLO);
+    let id = read(in msg, inout c, U16_BYTES);
+    let mut sent = hello_body(in hello, CLIENT_HELLO);
+    let choices = vector(in hello, inout sent, U16_BYTES);
+    offered(in hello, choices, id);
+    cipher_id(id)
+}
+
+pub fn selected_protocol(
+    in msg: Slice[u8],
+    in hello: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    let body = payload(in msg, ENCRYPTED_EXTENSIONS);
+    let protocols = find_protocols(in msg, contents(in msg, body, U16_BYTES));
+    let selected = contents(in msg, protocols, 1);
+    let (_suites, offers) = client_lists(in hello);
+    if !has_protocol(in hello, offers, in msg[selected.at..selected.end]) {
+        Fail::raise(WireError::NoApplicationProtocol);
+    }
+    bytes(in msg, selected)
+}
+
+pub fn build_hello(
+    cipher: Cipher,
     in random: Slice[u8],
     in share: Slice[u8],
     in name: Slice[u8],
     in alpn: Slice[u8],
     in params: Slice[u8],
-    quic: bool
+    quic: bool,
+    in identity: Slice[u8],
+    age: u64,
+    early: bool
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    let mut prefs = preferences_new();
+    legal(preferences_cipher(inout prefs, cipher));
+    if quic || alpn.len() > 0 {
+        legal(preferences_protocol(inout prefs, in alpn));
+    }
+    build_offer(in prefs, in random, in share, in name, in params, quic, in identity, age, early)
+}
+
+pub fn build_offer(
+    in prefs: Preferences,
+    in random: Slice[u8],
+    in share: Slice[u8],
+    in name: Slice[u8],
+    in params: Slice[u8],
+    quic: bool,
+    in identity: Slice[u8],
+    age: u64,
+    early: bool
 ) -> ChunkSeq[u8] eff [Fail[WireError]] {
     let mut dst = hello_prefix(CLIENT_HELLO, in random);
-    word(inout dst, U16_BYTES);
-    word(inout dst, AES128_GCM_SHA256);
+    let cipher = first_cipher(in prefs);
+    opaque16(inout dst, in prefs.suites.as_slice());
     dst.push(1);
     dst.push(NULL_COMPRESSION);
     let extensions = begin16(inout dst);
-    legal(name.len() > 0);
-    word(inout dst, SERVER_NAME);
-    let sni = begin16(inout dst);
-    let names = begin16(inout dst);
-    dst.push(HOST_NAME);
-    opaque16(inout dst, in name);
-    end16(inout dst, names);
-    end16(inout dst, sni);
+    let host = dns_length(in name);
+    if host == 0 {
+        let ip = ip_address(in name);
+        legal(ip.len() > 0);
+    } else {
+        word(inout dst, SERVER_NAME);
+        let sni = begin16(inout dst);
+        let names = begin16(inout dst);
+        dst.push(HOST_NAME);
+        opaque16(inout dst, in name[0..host]);
+        end16(inout dst, names);
+        end16(inout dst, sni);
+    }
     word(inout dst, SUPPORTED_VERSIONS);
     word(inout dst, 1 +% U16_BYTES);
     dst.push(wrapping_u8(U16_BYTES));
     word(inout dst, TLS13);
     word(inout dst, SUPPORTED_GROUPS);
-    word(inout dst, U16_BYTES +% U16_BYTES);
-    word(inout dst, U16_BYTES);
+    let group_ext = begin16(inout dst);
+    let groups = begin16(inout dst);
     word(inout dst, X25519);
+    if quic {
+        word(inout dst, SECP256R1);
+        word(inout dst, SECP384R1);
+        word(inout dst, X25519_MLKEM768);
+    }
+    end16(inout dst, groups);
+    end16(inout dst, group_ext);
     word(inout dst, SIGNATURE_ALGORITHMS);
     let algorithms = begin16(inout dst);
-    word(inout dst, U16_BYTES +% U16_BYTES);
+    let schemes = begin16(inout dst);
     word(inout dst, ED25519);
     word(inout dst, ECDSA_P256);
+    word(inout dst, ECDSA_P384);
+    word(inout dst, RSA_PSS_SHA512);
+    word(inout dst, RSA_PSS_SHA384);
+    word(inout dst, RSA_PSS_SHA256);
+    // TLS 1.3 permits PKCS #1 only on certificates. CertificateVerify
+    // remains restricted by signature_supported.
+    word(inout dst, RSA_PKCS1_SHA512);
+    word(inout dst, RSA_PKCS1_SHA384);
+    word(inout dst, RSA_PKCS1_SHA256);
+    end16(inout dst, schemes);
     end16(inout dst, algorithms);
     word(inout dst, KEY_SHARE);
     let key = begin16(inout dst);
     let shares = begin16(inout dst);
-    append_share(inout dst, in share);
+    append_group(inout dst, X25519, false, in share);
     end16(inout dst, shares);
     end16(inout dst, key);
+    if quic || prefs.protocols.len() > 0 {
+        legal(prefs.protocols.len() > 0);
+        word(inout dst, ALPN);
+        let protocols = begin16(inout dst);
+        opaque16(inout dst, in prefs.protocols.as_slice());
+        end16(inout dst, protocols);
+    }
     if quic {
-        append_quic(inout dst, in alpn, in params);
-    } else if alpn.len() > 0 {
-        append_alpn(inout dst, in alpn);
+        word(inout dst, QUIC_PARAMS);
+        opaque16(inout dst, in params);
+        // Advertise DHE resumption on full connections so the server
+        // can issue tickets. A PSK-only key exchange is never offered.
+        word(inout dst, PSK_MODES);
+        word(inout dst, U16_BYTES);
+        dst.push(1);
+        dst.push(PSK_DHE_KE);
+        if identity.len() > 0 {
+            if early {
+                word(inout dst, EARLY_DATA);
+                word(inout dst, 0);
+            }
+            word(inout dst, PRE_SHARED_KEY);
+            let psk = begin16(inout dst);
+            let ids = begin16(inout dst);
+            opaque16(inout dst, in identity);
+            dword(inout dst, age);
+            end16(inout dst, ids);
+            // Include final enclosing lengths in Truncate(ClientHello).
+            // The caller replaces the placeholder with the actual binder.
+            let width = cipher_secret_len(cipher);
+            word(inout dst, width +% 1);
+            dst.push(wrapping_u8(width));
+            dst.resize(dst.len() +% width, 0);
+            end16(inout dst, psk);
+        }
     }
     end16(inout dst, extensions);
     end_message(inout dst);
@@ -239,7 +556,29 @@ pub fn client_hello(
     in alpn: Slice[u8],
     in params: Slice[u8]
 ) -> ChunkSeq[u8] eff [Fail[WireError]] {
-    build_hello(in random, in share, in name, in alpn, in params, true)
+    client_hello_for(Cipher::Aes128Gcm, in random, in share, in name, in alpn, in params)
+}
+
+pub fn client_hello_for(
+    cipher: Cipher,
+    in random: Slice[u8],
+    in share: Slice[u8],
+    in name: Slice[u8],
+    in alpn: Slice[u8],
+    in params: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    build_hello(
+        cipher,
+        in random,
+        in share,
+        in name,
+        in alpn,
+        in params,
+        true,
+        in "".as_bytes(),
+        0,
+        false
+    )
 }
 
 // TLS over TCP carries no QUIC transport parameters and permits an empty
@@ -250,7 +589,18 @@ pub fn stream_client_hello(
     in name: Slice[u8],
     in alpn: Slice[u8]
 ) -> ChunkSeq[u8] eff [Fail[WireError]] {
-    build_hello(in random, in share, in name, in alpn, in "".as_bytes(), false)
+    build_hello(
+        Cipher::Aes128Gcm,
+        in random,
+        in share,
+        in name,
+        in alpn,
+        in "".as_bytes(),
+        false,
+        in "".as_bytes(),
+        0,
+        false
+    )
 }
 
 pub fn server_hello(
@@ -258,9 +608,39 @@ pub fn server_hello(
     in share: Slice[u8],
     in session_id: Slice[u8]
 ) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    server_hello_for(Cipher::Aes128Gcm, in random, in share, in session_id)
+}
+
+pub fn server_hello_for(
+    cipher: Cipher,
+    in random: Slice[u8],
+    in share: Slice[u8],
+    in session_id: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    server_selection(cipher, in random, in share, in session_id, false)
+}
+
+pub fn server_selection(
+    cipher: Cipher,
+    in random: Slice[u8],
+    in share: Slice[u8],
+    in session_id: Slice[u8],
+    resumed: bool
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    server_selection_for(cipher, X25519, in random, in share, in session_id, resumed)
+}
+
+pub fn server_selection_for(
+    cipher: Cipher,
+    group: u64,
+    in random: Slice[u8],
+    in share: Slice[u8],
+    in session_id: Slice[u8],
+    resumed: bool
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
     legal(session_id.try_get(0) == Option::None);
     let mut dst = hello_prefix(SERVER_HELLO, in random);
-    word(inout dst, AES128_GCM_SHA256);
+    word(inout dst, suite_id(cipher));
     dst.push(NULL_COMPRESSION);
     let extensions = begin16(inout dst);
     word(inout dst, SUPPORTED_VERSIONS);
@@ -268,8 +648,13 @@ pub fn server_hello(
     word(inout dst, TLS13);
     word(inout dst, KEY_SHARE);
     let key = begin16(inout dst);
-    append_share(inout dst, in share);
+    append_group(inout dst, group, true, in share);
     end16(inout dst, key);
+    if resumed {
+        word(inout dst, PRE_SHARED_KEY);
+        word(inout dst, U16_BYTES);
+        word(inout dst, 0);
+    }
     end16(inout dst, extensions);
     end_message(inout dst);
     dst
@@ -279,24 +664,90 @@ pub fn encrypted_extensions(
     in alpn: Slice[u8],
     in params: Slice[u8]
 ) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    server_extensions(in alpn, in params, false)
+}
+
+pub fn server_extensions(
+    in alpn: Slice[u8],
+    in params: Slice[u8],
+    early: bool
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
     let mut dst = start_message(ENCRYPTED_EXTENSIONS);
     let extensions = begin16(inout dst);
     append_quic(inout dst, in alpn, in params);
+    if early {
+        word(inout dst, EARLY_DATA);
+        word(inout dst, 0);
+    }
     end16(inout dst, extensions);
     end_message(inout dst);
     dst
 }
 
-pub fn certificate(in der: Slice[u8]) -> ChunkSeq[u8] eff [Fail[WireError]] {
-    legal(der.len() > 0 && der.len() <= U24_MAX);
-    let mut dst = start_message(CERTIFICATE);
-    dst.push(0); // empty certificate_request_context
-    length24(inout dst, der.len() +% U24_BYTES +% U16_BYTES);
-    length24(inout dst, der.len());
-    dst.extend(in der);
-    word(inout dst, 0); // no CertificateEntry extensions
+pub fn encode_ticket(in ticket: TicketWire) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    let mut dst = start_message(NEW_SESSION_TICKET);
+    dword(inout dst, ticket.lifetime);
+    dword(inout dst, ticket.age_add);
+    legal(ticket.nonce.len() <= U8_MAX && ticket.identity.len() > 0);
+    dst.push(wrapping_u8(ticket.nonce.len()));
+    dst.extend(in ticket.nonce.as_slice());
+    opaque16(inout dst, in ticket.identity.as_slice());
+    let extensions = begin16(inout dst);
+    if ticket.early {
+        word(inout dst, EARLY_DATA);
+        word(inout dst, U32_BYTES);
+        dword(inout dst, EARLY_SIZE);
+    }
+    end16(inout dst, extensions);
     end_message(inout dst);
     dst
+}
+
+pub const MAX_CERTIFICATES: u64 = 32;
+const ENTRY_OVERHEAD: u64 = U24_BYTES +% U16_BYTES;
+const CERTIFICATE_OVERHEAD: u64 = HEADER_LEN +% 1 +% U24_BYTES;
+
+// Entries are held in TLS order, starting at the leaf. The signing
+// material stays with the caller and never enters this buffer.
+pub struct ServerChain {
+    entries: ChunkSeq[u8],
+    count: u64,
+}
+
+pub fn server_chain_new() -> ServerChain {
+    ServerChain { entries: ChunkSeq::new[u8](), count: 0 }
+}
+
+pub fn server_chain_add(inout chain: ServerChain, in der: Slice[u8]) -> bool eff [Fail[WireError]] {
+    if chain.count >= MAX_CERTIFICATES
+        || der.try_get(0) == Option::None
+        || der.len() > self::MAX_FLIGHT
+        || chain.entries.len() +% CERTIFICATE_OVERHEAD +% ENTRY_OVERHEAD +% der.len()
+            > self::MAX_FLIGHT
+    {
+        return false;
+    }
+    length24(inout chain.entries, der.len());
+    chain.entries.extend(in der);
+    word(inout chain.entries, 0);
+    chain.count = chain.count +% 1;
+    true
+}
+
+pub fn certificate_chain(in chain: ServerChain) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    legal(chain.count > 0);
+    let mut dst = start_message(CERTIFICATE);
+    dst.push(0);
+    length24(inout dst, chain.entries.len());
+    dst.extend(in chain.entries.as_slice());
+    end_message(inout dst);
+    dst
+}
+
+pub fn certificate(in der: Slice[u8]) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    let mut chain = server_chain_new();
+    legal(server_chain_add(inout chain, in der));
+    certificate_chain(in chain)
 }
 
 fn signature_length(scheme: u64, len: u64) eff [Fail[WireError]] {
@@ -317,7 +768,7 @@ pub fn certificate_verify(
 }
 
 pub fn finished(in mac: Slice[u8]) -> ChunkSeq[u8] eff [Fail[WireError]] {
-    legal(mac.len() == MAC_LEN);
+    legal(mac.len() == MAC_LEN || mac.len() == SHA384_LEN);
     let mut dst = start_message(FINISHED);
     dst.extend(in mac);
     end_message(inout dst);
@@ -396,16 +847,20 @@ fn payload(in msg: Slice[u8], kind: u64) -> Cursor eff [Fail[WireError]] {
     contents(in msg, c, U24_BYTES)
 }
 
-fn offered(in msg: Slice[u8], list: Cursor, target: u64) eff [Fail[WireError]] {
+fn includes(in msg: Slice[u8], list: Cursor, target: u64) -> bool eff [Fail[WireError]] {
     let mut c = list;
     let mut found = false;
-    decoded(remaining(c) > 0);
     while c.at < c.end {
         if read(in msg, inout c, U16_BYTES) == target {
             found = true;
         }
     }
-    if !found {
+    found
+}
+
+fn offered(in msg: Slice[u8], list: Cursor, target: u64) eff [Fail[WireError]] {
+    decoded(remaining(list) > 0);
+    if !includes(in msg, list, target) {
         Fail::raise(WireError::NoCommonAlgorithm);
     }
 }
@@ -429,13 +884,8 @@ fn mark(inout seen: ChunkSeq[u64], id: u64) eff [Fail[WireError]] {
     legal(seen.try_set(index, bits | bit));
 }
 
-fn check_alpn(
-    in msg: Slice[u8],
-    data: Cursor,
-    in alpn: Slice[u8],
-    selected: bool
-) eff [Fail[WireError]] {
-    let mut list = contents(in msg, data, U16_BYTES);
+fn has_protocol(in msg: Slice[u8], data: Cursor, in alpn: Slice[u8]) -> bool eff [Fail[WireError]] {
+    let mut list = data;
     let mut found = false;
     while list.at < list.end {
         let p = vector(in msg, inout list, 1);
@@ -443,11 +893,21 @@ fn check_alpn(
         if msg[p.at..p.end].eq(in alpn) {
             found = true;
         }
-        if selected {
-            done(list);
-        }
     }
-    if !found {
+    found
+}
+
+fn check_alpn(
+    in msg: Slice[u8],
+    data: Cursor,
+    in alpn: Slice[u8],
+    selected: bool
+) eff [Fail[WireError]] {
+    let list = contents(in msg, data, U16_BYTES);
+    if selected {
+        let _ = contents(in msg, list, 1);
+    }
+    if !has_protocol(in msg, list, in alpn) {
         Fail::raise(WireError::NoApplicationProtocol);
     }
 }
@@ -457,10 +917,26 @@ fn parse_name(in msg: Slice[u8], data: Cursor) -> ChunkSeq[u8] eff [Fail[WireErr
     legal(read(in msg, inout names, 1) == widen_u64(HOST_NAME));
     let name = contents(in msg, names, U16_BYTES);
     decoded(remaining(name) > 0);
-    bytes(in msg, name)
+    let len = dns_length(in msg[name.at..name.end]);
+    if len == 0 {
+        // Like rustls, ignore literal IPs incorrectly offered as SNI.
+        let address = ip_address(in msg[name.at..name.end]);
+        legal(address.len() > 0);
+        return ChunkSeq::new[u8]();
+    }
+    let mut normal = ChunkSeq::with_capacity[u8](len);
+    for i in name.at..(name.at +% len) {
+        normal.push(wrapping_u8(ascii_lower(widen_u64(msg.try_get(i).unwrap_or(0)))));
+    }
+    normal
 }
 
-fn parse_shares(in msg: Slice[u8], data: Cursor) -> ChunkSeq[u8] eff [Fail[WireError]] {
+fn parse_shares(
+    in msg: Slice[u8],
+    data: Cursor,
+    preferred: u64,
+    inout selected: u64
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
     let mut list = contents(in msg, data, U16_BYTES);
     let mut share = ChunkSeq::new[u8]();
     let mut seen = empty_bitmap();
@@ -469,13 +945,14 @@ fn parse_shares(in msg: Slice[u8], data: Cursor) -> ChunkSeq[u8] eff [Fail[WireE
         mark(inout seen, group);
         let key = vector(in msg, inout list, U16_BYTES);
         decoded(remaining(key) > 0);
-        if group == X25519 {
-            legal(remaining(key) == SHARE_LEN);
-            share = bytes(in msg, key);
+        let len = share_size(group, false);
+        if len > 0 {
+            legal(remaining(key) == len);
+            if group == preferred || (preferred == 0 && (selected == 0 || group == X25519)) {
+                selected = group;
+                share = bytes(in msg, key);
+            }
         }
-    }
-    if share.len() != SHARE_LEN {
-        Fail::raise(WireError::NoCommonAlgorithm);
     }
     share
 }
@@ -502,22 +979,122 @@ pub fn parse_client_hello(
     in alpn: Slice[u8],
     scheme: u64
 ) -> ClientHello eff [Fail[WireError]] {
+    parse_client_hello_for(Cipher::Aes128Gcm, in msg, in alpn, scheme)
+}
+
+pub fn parse_ticket(in msg: Slice[u8]) -> TicketWire eff [Fail[WireError]] {
+    let mut c = payload(in msg, NEW_SESSION_TICKET);
+    let lifetime = read(in msg, inout c, U32_BYTES);
+    let age_add = read(in msg, inout c, U32_BYTES);
+    let nonce = bytes(in msg, vector(in msg, inout c, 1));
+    let identity = bytes(in msg, vector(in msg, inout c, U16_BYTES));
+    decoded(identity.len() > 0);
+    let mut early = false;
+    let mut extensions = contents(in msg, c, U16_BYTES);
+    let mut seen = empty_bitmap();
+    while extensions.at < extensions.end {
+        let id = read(in msg, inout extensions, U16_BYTES);
+        mark(inout seen, id);
+        let mut data = vector(in msg, inout extensions, U16_BYTES);
+        if id == EARLY_DATA {
+            legal(read(in msg, inout data, U32_BYTES) == EARLY_SIZE);
+            done(data);
+            early = true;
+        }
+    }
+    TicketWire { lifetime, age_add, nonce, identity, early }
+}
+
+// This endpoint can select only the first identity. Validate the framing
+// and cardinality of all offered PSKs and binders before considering it.
+fn parse_psks(in msg: Slice[u8], data: Cursor, inout hello: ClientHello) eff [Fail[WireError]] {
+    let mut ext = data;
+    let mut ids = vector(in msg, inout ext, U16_BYTES);
+    let mut count: u64 = 0;
+    while ids.at < ids.end {
+        let id = vector(in msg, inout ids, U16_BYTES);
+        decoded(remaining(id) > 0);
+        let age = read(in msg, inout ids, U32_BYTES);
+        if count == 0 {
+            hello.identity = bytes(in msg, id);
+            hello.age = age;
+        }
+        count = count +% 1;
+    }
+    decoded(count != 0);
+    hello.truncated = ext.at;
+    let mut binders = contents(in msg, ext, U16_BYTES);
+    let mut n: u64 = 0;
+    while binders.at < binders.end {
+        let binder = vector(in msg, inout binders, 1);
+        decoded(remaining(binder) >= MAC_LEN);
+        if n == 0 {
+            hello.binder = bytes(in msg, binder);
+        }
+        n = n +% 1;
+    }
+    decoded(n == count);
+}
+
+pub fn parse_client_hello_for(
+    cipher: Cipher,
+    in msg: Slice[u8],
+    in alpn: Slice[u8],
+    scheme: u64
+) -> ClientHello eff [Fail[WireError]] {
+    parse_offer(cipher, in msg, in alpn, scheme, 0, false)
+}
+
+fn missing_share(
+    in msg: Slice[u8],
+    offered_groups: Cursor,
+    preferred: u64
+) -> u64 eff [Fail[WireError]] {
+    let mut groups = offered_groups;
+    while groups.at < groups.end {
+        let group = read(in msg, inout groups, U16_BYTES);
+        if share_size(group, false) != 0 && (preferred == 0 || preferred == group) {
+            return group;
+        }
+    }
+    Fail::raise(WireError::NoCommonAlgorithm)
+}
+
+// A server allowed to request one new share receives an empty share
+// with a mutually supported group. The regular parser still requires
+// a complete share in the first flight.
+pub fn parse_offer(
+    cipher: Cipher,
+    in msg: Slice[u8],
+    in alpn: Slice[u8],
+    scheme: u64,
+    preferred: u64,
+    allow_retry: bool
+) -> ClientHello eff [Fail[WireError]] {
     legal(signature_supported(scheme));
     let mut c = hello_body(in msg, CLIENT_HELLO);
     let suites = vector(in msg, inout c, U16_BYTES);
-    offered(in msg, suites, AES128_GCM_SHA256);
+    offered(in msg, suites, suite_id(cipher));
     legal(read(in msg, inout c, 1) == 1);
     legal(read(in msg, inout c, 1) == widen_u64(NULL_COMPRESSION));
     let mut extensions = contents(in msg, c, U16_BYTES);
     let mut seen = empty_bitmap();
     let mut hello = ClientHello {
+        group: 0,
         share: ChunkSeq::new[u8](),
         name: ChunkSeq::new[u8](),
         session_id: ChunkSeq::new[u8](),
-        params: ChunkSeq::new[u8]()
+        params: ChunkSeq::new[u8](),
+        psk_dhe: false,
+        identity: ChunkSeq::new[u8](),
+        binder: ChunkSeq::new[u8](),
+        truncated: 0,
+        age: 0,
+        early: false
     };
     let mut versions = false;
-    let mut groups = false;
+    let mut groups = all(in "".as_bytes());
+    let mut shares_present = false;
     let mut signatures = false;
     let mut protocol = false;
     let mut transport = false;
@@ -531,26 +1108,47 @@ pub fn parse_client_hello(
             offered(in msg, contents(in msg, data, 1), TLS13);
             versions = true;
         } else if id == SUPPORTED_GROUPS {
-            offered(in msg, contents(in msg, data, U16_BYTES), X25519);
-            groups = true;
+            groups = contents(in msg, data, U16_BYTES);
         } else if id == SIGNATURE_ALGORITHMS {
             offered(in msg, contents(in msg, data, U16_BYTES), scheme);
             signatures = true;
         } else if id == KEY_SHARE {
-            hello.share = parse_shares(in msg, data);
+            shares_present = true;
+            hello.share = parse_shares(in msg, data, preferred, inout hello.group);
         } else if id == ALPN {
             check_alpn(in msg, data, in alpn, false);
             protocol = true;
         } else if id == QUIC_PARAMS {
             hello.params = bytes(in msg, data);
             transport = true;
-        } else if id == PRE_SHARED_KEY || id == EARLY_DATA || id == POST_HANDSHAKE_AUTH {
-            // Full handshakes only. Never interpret a resumption attempt
-            // as authenticated or negotiate post-handshake client auth.
+        } else if id == PSK_MODES {
+            let mut modes = contents(in msg, data, 1);
+            decoded(remaining(modes) > 0);
+            while modes.at < modes.end {
+                if read(in msg, inout modes, 1) == widen_u64(PSK_DHE_KE) {
+                    hello.psk_dhe = true;
+                }
+            }
+        } else if id == EARLY_DATA {
+            done(data);
+            hello.early = true;
+        } else if id == PRE_SHARED_KEY {
+            legal(extensions.at == extensions.end);
+            require(hello.psk_dhe);
+            parse_psks(in msg, data, inout hello);
+        } else if id == POST_HANDSHAKE_AUTH {
             Fail::raise(WireError::UnsupportedExtension);
         }
     }
-    require(versions && groups && signatures && transport && hello.share.len() > 0);
+    legal(!hello.early || hello.identity.len() > 0);
+    require(versions && groups.end > 0 && signatures && transport && shares_present);
+    if hello.share.try_get(0) == Option::None {
+        if !allow_retry {
+            Fail::raise(WireError::NoCommonAlgorithm);
+        }
+        hello.group = missing_share(in msg, groups, preferred);
+    }
+    offered(in msg, groups, hello.group);
     if !protocol {
         Fail::raise(WireError::NoApplicationProtocol);
     }
@@ -558,8 +1156,263 @@ pub fn parse_client_hello(
 }
 
 pub fn parse_server_hello(in msg: Slice[u8]) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    parse_server_hello_for(Cipher::Aes128Gcm, in msg)
+}
+
+pub fn parse_server_hello_for(
+    cipher: Cipher,
+    in msg: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    let mut resumed = false;
+    let share = parse_selection(cipher, in msg, inout resumed);
+    legal(!resumed);
+    share
+}
+
+// HelloRetryRequest selects a cipher from the first offer. The requested
+// group must be supported, and cannot repeat an existing key share.
+pub struct RetryRequest {
+    group: u64,
+    cipher: Cipher,
+    cookie: ChunkSeq[u8]
+}
+
+fn append64(inout dst: ChunkSeq[u8], piece: u64) {
+    dword(inout dst, piece >> (U32_BYTES *% OCTET_BITS));
+    dword(inout dst, piece);
+}
+
+pub fn retry_message(cipher: Cipher, group: u64) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    legal(share_size(group, false) != 0);
+    let mut dst = start_message(SERVER_HELLO);
+    word(inout dst, LEGACY_VERSION);
+    append64(inout dst, HRR_FIRST);
+    append64(inout dst, HRR_SECOND);
+    append64(inout dst, HRR_THIRD);
+    append64(inout dst, HRR_LAST);
+    dst.push(wrapping_u8(QUIC_SESSION_ID_LEN));
+    word(inout dst, suite_id(cipher));
+    dst.push(NULL_COMPRESSION);
+    let extensions = begin16(inout dst);
+    word(inout dst, SUPPORTED_VERSIONS);
+    word(inout dst, U16_BYTES);
+    word(inout dst, TLS13);
+    word(inout dst, KEY_SHARE);
+    word(inout dst, U16_BYTES);
+    word(inout dst, group);
+    end16(inout dst, extensions);
+    end_message(inout dst);
+    dst
+}
+
+// RFC 8446 §4.1.4. Preserve the original random, suites, compression
+// and all immutable extensions. A second offer can change padding,
+// remove early_data, replace the key share and update PSK ages/binders.
+fn stable_fields(in msg: Slice[u8], group: u64) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    let (_, list) = client_vectors(in msg);
+    let mut extensions = list;
+    let mut fields = ChunkSeq::new[u8]();
+    fields.extend(in msg[(HEADER_LEN)..list.at -% U16_BYTES]);
+    while extensions.at < extensions.end {
+        let start = extensions.at;
+        let kind = read(in msg, inout extensions, U16_BYTES);
+        let data = vector(in msg, inout extensions, U16_BYTES);
+        if kind == KEY_SHARE {
+            if group != 0 {
+                let mut shares = contents(in msg, data, U16_BYTES);
+                legal(read(in msg, inout shares, U16_BYTES) == group);
+                let _ = vector(in msg, inout shares, U16_BYTES);
+                done(shares);
+            }
+            word(inout fields, KEY_SHARE);
+        } else if kind == PADDING {
+            for at in data.at..data.end {
+                legal(msg.try_get(at) == Option::Some(0));
+            }
+        } else if kind == EARLY_DATA {
+            legal(group == 0);
+        } else if kind == COOKIE {
+            Fail::raise(WireError::UnsupportedExtension);
+        } else if kind != PRE_SHARED_KEY {
+            fields.extend(in msg[start..extensions.at]);
+        }
+    }
+    fields
+}
+
+fn psk_ids(in msg: Slice[u8]) -> Cursor eff [Fail[WireError]] {
+    let (_, list) = client_vectors(in msg);
+    let mut extensions = list;
+    while extensions.at < extensions.end {
+        let kind = read(in msg, inout extensions, U16_BYTES);
+        let mut ext = vector(in msg, inout extensions, U16_BYTES);
+        if kind == PRE_SHARED_KEY {
+            return vector(in msg, inout ext, U16_BYTES);
+        }
+    }
+    Cursor { at: 0, end: 0 }
+}
+
+pub fn check_second(in first: Slice[u8], in second: Slice[u8], group: u64) eff [Fail[WireError]] {
+    legal(group != 0);
+    let original = stable_fields(in first, 0);
+    let current = stable_fields(in second, group);
+    legal(original.as_slice().eq(in current.as_slice()));
+    // A client can drop incompatible PSKs, but cannot introduce a new
+    // identity or reorder identities from the original offer.
+    let mut old = psk_ids(in first);
+    let mut offered_ids = psk_ids(in second);
+    while offered_ids.at < offered_ids.end {
+        let next = vector(in second, inout offered_ids, U16_BYTES);
+        let _ = read(in second, inout offered_ids, U32_BYTES);
+        let mut matched = false;
+        while old.at < old.end {
+            let candidate = vector(in first, inout old, U16_BYTES);
+            let _ = read(in first, inout old, U32_BYTES);
+            if first[candidate.at..candidate.end].eq(in second[next.at..next.end]) {
+                matched = true;
+                break;
+            }
+        }
+        legal(matched);
+    }
+}
+
+pub fn is_retry(in msg: Slice[u8]) -> bool {
+    let at = HELLO_RANDOM_AT;
+    msg.try_get(0) == Option::Some(wrapping_u8(SERVER_HELLO))
+        && msg.len() >= at +% RANDOM_LEN
+        && retry_random(in msg[at..at +% RANDOM_LEN])
+}
+
+pub fn parse_retry(in msg: Slice[u8], in first: Slice[u8]) -> RetryRequest eff [Fail[WireError]] {
+    let mut c = payload(in msg, SERVER_HELLO);
+    legal(is_retry(in msg));
+    legal(read(in msg, inout c, U16_BYTES) == LEGACY_VERSION);
+    let _ = take(inout c, RANDOM_LEN);
+    legal(read(in msg, inout c, 1) == QUIC_SESSION_ID_LEN);
+    let id = read(in msg, inout c, U16_BYTES);
+    let mut original = hello_body(in first, CLIENT_HELLO);
+    let suites = vector(in first, inout original, U16_BYTES);
+    offered(in first, suites, id);
+    let cipher = cipher_id(id);
+    legal(read(in msg, inout c, 1) == widen_u64(NULL_COMPRESSION));
+    let mut extensions = contents(in msg, c, U16_BYTES);
+    let mut cookie = ChunkSeq::new[u8]();
+    let mut group = X25519;
+    let mut version = false;
+    while extensions.at < extensions.end {
+        let kind = read(in msg, inout extensions, U16_BYTES);
+        let mut data = vector(in msg, inout extensions, U16_BYTES);
+        if kind == KEY_SHARE {
+            legal(group == X25519);
+            group = read(in msg, inout data, U16_BYTES);
+            legal(group != X25519 && share_size(group, false) > 0);
+            done(data);
+        } else if kind == COOKIE {
+            legal(cookie.try_get(0) == Option::None);
+            let value = contents(in msg, data, U16_BYTES);
+            decoded(remaining(value) > 0);
+            cookie = bytes(in msg, value);
+        } else if kind == SUPPORTED_VERSIONS {
+            legal(!version && read(in msg, inout data, U16_BYTES) == TLS13);
+            done(data);
+            version = true;
+        } else {
+            Fail::raise(WireError::UnsupportedExtension);
+        }
+    }
+    require(version);
+    legal(group != X25519 || cookie.len() > 0);
+    let _ = vector(in first, inout original, 1);
+    let mut offered_ext = contents(in first, original, U16_BYTES);
+    let mut supported = false;
+    while offered_ext.at < offered_ext.end {
+        let kind = read(in first, inout offered_ext, U16_BYTES);
+        let data = vector(in first, inout offered_ext, U16_BYTES);
+        if kind == SUPPORTED_GROUPS {
+            offered(in first, contents(in first, data, U16_BYTES), group);
+            supported = true;
+        }
+    }
+    require(supported);
+    RetryRequest { group, cipher, cookie }
+}
+
+// Rebuild the second ClientHello from exact first-flight octets. The
+// cookie precedes pre_shared_key, which always stays last. The caller
+// recomputes the binder over the synthetic transcript and this prefix.
+pub fn second_offer(
+    in first: Slice[u8],
+    in retry: RetryRequest,
+    in share: Slice[u8],
+    elapsed_ms: u64
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    let mut c = hello_body(in first, CLIENT_HELLO);
+    let _ = vector(in first, inout c, U16_BYTES);
+    let _ = vector(in first, inout c, 1);
+    let mut dst = ChunkSeq::new[u8]();
+    dst.extend(in first[0..c.at]);
+    let extensions = begin16(inout dst);
+    let mut exts = contents(in first, c, U16_BYTES);
+    while exts.at < exts.end {
+        let start = exts.at;
+        let id = read(in first, inout exts, U16_BYTES);
+        let mut data = vector(in first, inout exts, U16_BYTES);
+        if id == KEY_SHARE {
+            word(inout dst, KEY_SHARE);
+            let key = begin16(inout dst);
+            let list = begin16(inout dst);
+            append_group(inout dst, retry.group, false, in share);
+            end16(inout dst, list);
+            end16(inout dst, key);
+            if retry.cookie.len() > 0 {
+                word(inout dst, COOKIE);
+                let at = begin16(inout dst);
+                opaque16(inout dst, in retry.cookie.as_slice());
+                end16(inout dst, at);
+            }
+        } else if id == PRE_SHARED_KEY {
+            let mut ids = vector(in first, inout data, U16_BYTES);
+            let _ = vector(in first, inout ids, U16_BYTES);
+            dst.extend(in first[start..ids.at]);
+            let age = read(in first, inout ids, U32_BYTES);
+            done(ids);
+            dword(inout dst, age +% elapsed_ms);
+            dst.extend(in first[ids.end..exts.at]);
+        } else if id != EARLY_DATA {
+            dst.extend(in first[start..exts.at]);
+        }
+    }
+    end16(inout dst, extensions);
+    end_message(inout dst);
+    dst
+}
+
+pub fn message_hash(in digest: Slice[u8]) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    let mut dst = start_message(MESSAGE_HASH);
+    dst.extend(in digest);
+    end_message(inout dst);
+    dst
+}
+
+pub fn parse_selection(
+    cipher: Cipher,
+    in msg: Slice[u8],
+    inout resumed: bool
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    parse_selection_for(cipher, X25519, in msg, inout resumed)
+}
+
+pub fn parse_selection_for(
+    cipher: Cipher,
+    group: u64,
+    in msg: Slice[u8],
+    inout resumed: bool
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    resumed = false;
     let mut c = hello_body(in msg, SERVER_HELLO);
-    legal(read(in msg, inout c, U16_BYTES) == AES128_GCM_SHA256);
+    legal(read(in msg, inout c, U16_BYTES) == suite_id(cipher));
     legal(read(in msg, inout c, 1) == widen_u64(NULL_COMPRESSION));
     let mut extensions = contents(in msg, c, U16_BYTES);
     let mut version = false;
@@ -573,11 +1426,15 @@ pub fn parse_server_hello(in msg: Slice[u8]) -> ChunkSeq[u8] eff [Fail[WireError
             done(data);
             version = true;
         } else if id == KEY_SHARE {
-            legal(share.len() != SHARE_LEN);
-            legal(read(in msg, inout data, U16_BYTES) == X25519);
+            legal(share.try_get(0) == Option::None);
+            legal(read(in msg, inout data, U16_BYTES) == group);
             let key = contents(in msg, data, U16_BYTES);
-            legal(remaining(key) == SHARE_LEN);
+            legal(remaining(key) == share_size(group, true));
             share = bytes(in msg, key);
+        } else if id == PRE_SHARED_KEY {
+            legal(!resumed && read(in msg, inout data, U16_BYTES) == 0);
+            done(data);
+            resumed = true;
         } else {
             Fail::raise(WireError::UnsupportedExtension);
         }
@@ -590,6 +1447,27 @@ pub fn parse_encrypted_extensions(
     in msg: Slice[u8],
     in alpn: Slice[u8]
 ) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    let mut early = false;
+    let params = parse_server_extensions(in msg, in alpn, inout early);
+    legal(!early);
+    params
+}
+
+pub fn parse_server_extensions(
+    in msg: Slice[u8],
+    in alpn: Slice[u8],
+    inout early: bool
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    parse_server_extensions_for(in msg, in alpn, true, inout early)
+}
+
+pub fn parse_server_extensions_for(
+    in msg: Slice[u8],
+    in alpn: Slice[u8],
+    offered_name: bool,
+    inout early: bool
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    early = false;
     let body = payload(in msg, ENCRYPTED_EXTENSIONS);
     let mut extensions = contents(in msg, body, U16_BYTES);
     let mut seen = empty_bitmap();
@@ -607,7 +1485,13 @@ pub fn parse_encrypted_extensions(
             params = bytes(in msg, data);
             transport = true;
         } else if id == SERVER_NAME {
+            if !offered_name {
+                Fail::raise(WireError::UnsupportedExtension);
+            }
             done(data);
+        } else if id == EARLY_DATA {
+            done(data);
+            early = true;
         } else if id == SUPPORTED_GROUPS {
             let groups = contents(in msg, data, U16_BYTES);
             decoded(remaining(groups) > 0 && remaining(groups) % U16_BYTES == 0);
@@ -625,6 +1509,16 @@ pub fn parse_encrypted_extensions(
 // A pinned leaf is the trust input. Still validate every entry's framing
 // and reject unrequested CertificateEntry extensions throughout the chain.
 pub fn parse_certificate(in msg: Slice[u8]) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    let mut spans = ChunkSeq::new[u64]();
+    parse_chain(in msg, inout spans)
+}
+
+// Preserve each DER range within the Certificate message so path validation
+// can use the original bytes without independently decoding TLS lengths.
+pub fn parse_chain(
+    in msg: Slice[u8],
+    inout spans: ChunkSeq[u64]
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
     let mut c = payload(in msg, CERTIFICATE);
     legal(read(in msg, inout c, 1) == 0);
     let mut entries = contents(in msg, c, U24_BYTES);
@@ -634,6 +1528,8 @@ pub fn parse_certificate(in msg: Slice[u8]) -> ChunkSeq[u8] eff [Fail[WireError]
         let start = entries.at;
         let der = vector(in msg, inout entries, U24_BYTES);
         decoded(remaining(der) > 0);
+        spans.push(der.at);
+        spans.push(der.end);
         let extensions = vector(in msg, inout entries, U16_BYTES);
         if remaining(extensions) != 0 {
             Fail::raise(WireError::UnsupportedExtension);
@@ -656,7 +1552,7 @@ pub fn parse_certificate_verify(in msg: Slice[u8]) -> Verify eff [Fail[WireError
 
 pub fn parse_finished(in msg: Slice[u8]) -> ChunkSeq[u8] eff [Fail[WireError]] {
     let c = payload(in msg, FINISHED);
-    decoded(remaining(c) == MAC_LEN);
+    decoded(remaining(c) == MAC_LEN || remaining(c) == SHA384_LEN);
     bytes(in msg, c)
 }
 
@@ -741,6 +1637,192 @@ test {
         } with {
             return value => value,
             raise(err, _) => err == WireError::UnexpectedMessage,
+        }
+    }
+
+    fn test_reference_identity_omits_ip_sni_and_strips_root_dot() -> bool {
+        let random = "random 0123456789012345678901234".as_bytes();
+        let share = "share 01234567890123456789012345".as_bytes();
+        let alpn = "h3".as_bytes();
+        let params = "\x0f\x00".as_bytes();
+        handle Fail[WireError] in {
+            let v4 = client_hello(
+                in random,
+                in share,
+                in "127.0.0.1".as_bytes(),
+                in alpn,
+                in params
+            );
+            let v6 = client_hello(in random, in share, in "::1".as_bytes(), in alpn, in params);
+            let a = client_hello(
+                in random,
+                in share,
+                in "Warp.test.".as_bytes(),
+                in alpn,
+                in params
+            );
+            let b = client_hello(
+                in random,
+                in share,
+                in "Warp.test".as_bytes(),
+                in alpn,
+                in params
+            );
+            let ip = parse_client_hello(in v4.as_slice(), in alpn, ED25519);
+            let host = parse_client_hello(in a.as_slice(), in alpn, ED25519);
+            v4.as_slice().eq(in v6.as_slice())
+                && ip.name.len() == 0
+                && a.as_slice().eq(in b.as_slice())
+                && host.name.as_slice().eq(in "warp.test".as_bytes())
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_reference_identity_rejects_unsolicited_sni_reply() -> bool {
+        let env = hex(in "08000015001300000000001000050003026833003900020f00");
+        let mut early = false;
+        handle Fail[WireError] in {
+            let _ = parse_server_extensions_for(
+                in env.as_slice(),
+                in "h3".as_bytes(),
+                false,
+                inout early
+            );
+            false
+        } with {
+            return value => value,
+            raise(err, _) => err == WireError::UnsupportedExtension,
+        }
+    }
+
+    fn changed(in first: Slice[u8], in second: Slice[u8], group: u64) -> bool {
+        handle Fail[WireError] in {
+            check_second(in first, in second, group);
+            false
+        } with {
+            return value => value,
+            raise(_, _) => true,
+        }
+    }
+
+    fn test_server_retry_preserves_client_offer() -> bool {
+        let alpn = "h3".as_bytes();
+        let group = SECP256R1;
+        let cipher = Cipher::Aes128Gcm;
+        handle Fail[WireError] in {
+            let first = client_hello(
+                in "random 0123456789012345678901234".as_bytes(),
+                in "share 01234567890123456789012345".as_bytes(),
+                in "example.com".as_bytes(),
+                in alpn,
+                in "\x0f\x00".as_bytes()
+            );
+            let offer = parse_offer(cipher, in first.as_slice(), in alpn, ED25519, group, true);
+            let message = retry_message(cipher, offer.group);
+            let request = parse_retry(in message.as_slice(), in first.as_slice());
+            let mut share = ChunkSeq::new[u8]();
+            share.resize(share_size(group, false), 0);
+            let mut second = second_offer(in first.as_slice(), in request, in share.as_slice(), 0);
+            check_second(in first.as_slice(), in second.as_slice(), group);
+            let parsed = parse_offer(cipher, in second.as_slice(), in alpn, ED25519, group, false);
+            second.try_set(HELLO_RANDOM_AT, 0);
+            offer.group == group
+                && offer.share.try_get(0) == Option::None
+                && parsed.group == group
+                && parsed.share.as_slice().eq(in share.as_slice())
+                && changed(in first.as_slice(), in second.as_slice(), group)
+                && changed(in first.as_slice(), in first.as_slice(), group)
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_server_retry_empty_share_list() -> bool {
+        let alpn = "h3".as_bytes();
+        let cipher = Cipher::Aes128Gcm;
+        handle Fail[WireError] in {
+            let first = client_hello(
+                in "random 0123456789012345678901234".as_bytes(),
+                in "share 01234567890123456789012345".as_bytes(),
+                in "example.com".as_bytes(),
+                in alpn,
+                in "\x0f\x00".as_bytes()
+            );
+            let (_, list) = client_vectors(in first.as_slice());
+            let mut extensions = list;
+            let mut empty = ChunkSeq::new[u8]();
+            empty.extend(in first[0..list.at -% U16_BYTES]);
+            let start = begin16(inout empty);
+            while extensions.at < extensions.end {
+                let at = extensions.at;
+                let kind = read(in first.as_slice(), inout extensions, U16_BYTES);
+                let _ = vector(in first.as_slice(), inout extensions, U16_BYTES);
+                if kind == KEY_SHARE {
+                    word(inout empty, KEY_SHARE);
+                    word(inout empty, U16_BYTES);
+                    word(inout empty, 0);
+                } else {
+                    empty.extend(in first[at..extensions.at]);
+                }
+            }
+            end16(inout empty, start);
+            end_message(inout empty);
+            let offer = parse_offer(cipher, in empty.as_slice(), in alpn, ED25519, 0, true);
+            share_size(offer.group, false) > 0 && offer.share.try_get(0) == Option::None
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_hello_retry_cookie_only() -> bool {
+        let message = hex(
+            in "020000360303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c00130100000e002b00020304002c00040002beef"
+        );
+        let share = "share 01234567890123456789012345".as_bytes();
+        let alpn = "h3".as_bytes();
+        handle Fail[WireError] in {
+            let first = client_hello(
+                in "random 0123456789012345678901234".as_bytes(),
+                in share,
+                in "example.com".as_bytes(),
+                in alpn,
+                in "\x0f\x00".as_bytes()
+            );
+            let request = parse_retry(in message.as_slice(), in first.as_slice());
+            let cookie = hex(in "beef");
+            let second = second_offer(in first.as_slice(), in request, in share, 0);
+            let hello = parse_client_hello(in second.as_slice(), in alpn, ED25519);
+            request.group == X25519
+                && request.cookie.as_slice().eq(in cookie.as_slice())
+                && second.len() == first.len() +% 8
+                && hello.share.as_slice().eq(in share)
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_hello_retry_rejects_already_offered_share() -> bool {
+        let message = hex(
+            in "020000340303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c00130100000c002b0002030400330002001d"
+        );
+        handle Fail[WireError] in {
+            let first = client_hello(
+                in "random 0123456789012345678901234".as_bytes(),
+                in "share 01234567890123456789012345".as_bytes(),
+                in "example.com".as_bytes(),
+                in "h3".as_bytes(),
+                in "\x0f\x00".as_bytes()
+            );
+            let _ = parse_retry(in message.as_slice(), in first.as_slice());
+            false
+        } with {
+            return value => value,
+            raise(err, _) => err == WireError::IllegalParameter,
         }
     }
 

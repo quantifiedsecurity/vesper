@@ -598,6 +598,68 @@ fn mlkem768_round_trips_on_every_backend() {
 }
 
 #[test]
+fn pkcs8_signs_interoperable_signatures_and_preserves_outputs_on_failure() {
+    use ring::rand::SystemRandom;
+    use ring::signature::{self as sig, EcdsaKeyPair, KeyPair, RsaKeyPair, UnparsedPublicKey};
+    let rng = SystemRandom::new();
+    let msg = b"test message";
+    let sign = |alg, key: &[u8], output: &mut [u8], len: &mut u32| unsafe {
+        vcr_pkcs8_sign(
+            alg,
+            key.as_ptr(),
+            key.len(),
+            msg.as_ptr(),
+            msg.len(),
+            output.as_mut_ptr(),
+            output.len(),
+            len,
+            1,
+        )
+    };
+    let check =
+        |alg, key: &[u8], verify: &'static dyn sig::VerificationAlgorithm, public: &[u8]| {
+            let mut output = [0; signing::MAX_SIGNATURE_BYTES];
+            let mut len = 0;
+            assert_eq!(sign(alg, key, &mut output, &mut len), OK);
+            UnparsedPublicKey::new(verify, public)
+                .verify(msg, &output[..len as usize])
+                .unwrap();
+            let mut small = [0xaa];
+            assert_eq!(sign(alg, key, &mut small, &mut len), LENGTH);
+            assert_eq!(small, [0xaa]);
+            let saved = (len, output);
+            assert_eq!(sign(alg, &[], &mut output, &mut len), AUTH);
+            assert_eq!((len, output), saved);
+        };
+    for (alg, signing, verify) in [
+        (
+            signing::P256_SHA256,
+            &sig::ECDSA_P256_SHA256_ASN1_SIGNING,
+            &sig::ECDSA_P256_SHA256_ASN1,
+        ),
+        (
+            signing::P384_SHA384,
+            &sig::ECDSA_P384_SHA384_ASN1_SIGNING,
+            &sig::ECDSA_P384_SHA384_ASN1,
+        ),
+    ] {
+        let key = EcdsaKeyPair::generate_pkcs8(signing, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(signing, key.as_ref(), &rng).unwrap();
+        check(alg, key.as_ref(), verify, pair.public_key().as_ref());
+    }
+    let key = include_bytes!("fixtures/rsa2048.pk8");
+    let pair = RsaKeyPair::from_pkcs8(key).unwrap();
+    for (alg, verify) in [
+        (signing::RSA_PSS_SHA256, &sig::RSA_PSS_2048_8192_SHA256),
+        (signing::RSA_PSS_SHA384, &sig::RSA_PSS_2048_8192_SHA384),
+        (signing::RSA_PSS_SHA512, &sig::RSA_PSS_2048_8192_SHA512),
+    ] {
+        check(alg, key, verify, pair.public_key().as_ref());
+    }
+    assert_eq!(sign(0, key, &mut [], &mut 0), UNSUPPORTED);
+}
+
+#[test]
 fn ecdsa_verifies_ring_signatures() {
     use ring::rand::SystemRandom;
     use ring::signature::{self, EcdsaKeyPair, KeyPair};
@@ -734,4 +796,63 @@ fn rsa_verifies_ring_signatures() {
         unsafe { vcr_rsa_verify(9, [].as_ptr(), 0, [].as_ptr(), 0, [].as_ptr(), 0) },
         UNSUPPORTED
     );
+}
+
+// The private keys are non-exportable. Check mutual agreement and
+// consumption on success, malformed peer input and abandoned exchange.
+#[test]
+fn ephemeral_ecdh_consumes_the_key_on_every_exit() {
+    let _lock = SERIAL.lock().unwrap();
+    let before = live_ecdh_handles();
+    const SENTINEL: u8 = 0xa5;
+    for (group, point_len, shared_len) in [(ecdh::P256, 65, 32), (ecdh::P384, 97, 48)] {
+        let new = |point: &mut [u8]| {
+            // SAFETY: the call writes only the provided public point buffer.
+            unsafe { vcr_ecdh_new(group, point.as_mut_ptr(), point.len()) }
+        };
+        let mut public_a = vec![0; point_len];
+        let mut public_b = vec![0; point_len];
+        let a = new(&mut public_a);
+        let b = new(&mut public_b);
+        assert!(!a.is_null() && !b.is_null());
+        assert_eq!(live_ecdh_handles(), before + 2);
+        let agree = |key, peer: &[u8], dst: &mut [u8]| {
+            // SAFETY: callers consume each newly generated handle once.
+            unsafe { vcr_ecdh_agree(key, peer.as_ptr(), peer.len(), dst.as_mut_ptr(), dst.len()) }
+        };
+        let slot = EcdhSlot::default();
+        assert!(vcr_ecdh_take(&slot).is_null());
+        // SAFETY: each call consumes the supplied live key.
+        unsafe {
+            assert_eq!(vcr_ecdh_put(&slot, a), OK);
+            assert_eq!(vcr_ecdh_put(&slot, new(&mut vec![0; point_len])), FAILED);
+        }
+        assert_eq!(live_ecdh_handles(), before + 2);
+        let a = vcr_ecdh_take(&slot);
+        assert!(!a.is_null());
+        assert!(vcr_ecdh_take(&slot).is_null());
+        let mut first = vec![SENTINEL; shared_len];
+        let mut second = vec![0; shared_len];
+        assert_eq!(agree(a, &public_b, &mut first), OK);
+        assert_eq!(agree(b, &public_a, &mut second), OK);
+        assert_eq!(first, second);
+        assert_eq!(live_ecdh_handles(), before);
+
+        let mut unchanged = vec![SENTINEL; shared_len];
+        public_b.fill(0);
+        assert_eq!(agree(new(&mut public_a), &public_b, &mut unchanged), AUTH);
+        assert_eq!(
+            agree(new(&mut public_a), &public_b, &mut unchanged[1..]),
+            LENGTH
+        );
+        assert!(new(&mut unchanged).is_null());
+        assert_eq!(unchanged, vec![SENTINEL; shared_len]);
+        // SAFETY: the freshly generated handle has not been consumed.
+        unsafe {
+            assert_eq!(vcr_ecdh_put(&slot, new(&mut public_a)), OK);
+            vcr_ecdh_free(vcr_ecdh_take(&slot));
+        }
+        assert!(vcr_ecdh_take(&slot).is_null());
+        assert_eq!(live_ecdh_handles(), before);
+    }
 }

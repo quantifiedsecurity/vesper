@@ -1,0 +1,54 @@
+//! Linux test-only native allocation probe. GNU ld and LLD redirect
+//! references to the C allocator in this executable. Arm only the current
+//! thread around a borrowed Vesper call, with buffers prepared by the host.
+use std::{cell::Cell, ffi::c_void};
+
+thread_local! {
+    static ACTIVE: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+pub(super) fn measure<T>(call: impl FnOnce() -> T) -> (T, u64) {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.set(None);
+        }
+    }
+    assert!(ACTIVE.replace(Some(0)).is_none());
+    let _guard = Guard;
+    let result = call();
+    (result, ACTIVE.get().unwrap())
+}
+
+fn count() {
+    if let Some(n) = ACTIVE.get() {
+        ACTIVE.set(Some(n.wrapping_add(1)));
+    }
+}
+
+unsafe extern "C" {
+    fn __real_malloc(size: usize) -> *mut c_void;
+    fn __real_calloc(count: usize, size: usize) -> *mut c_void;
+    fn __real_realloc(ptr: *mut c_void, size: usize) -> *mut c_void;
+}
+
+// SAFETY: These are the three C allocation entry points selected by
+// --wrap on the Linux test binary. Each forwards the original arguments
+// and result unchanged. Counting uses const TLS with no allocation.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __wrap_malloc(size: usize) -> *mut c_void {
+    count();
+    unsafe { __real_malloc(size) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __wrap_calloc(items: usize, size: usize) -> *mut c_void {
+    count();
+    unsafe { __real_calloc(items, size) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __wrap_realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
+    count();
+    unsafe { __real_realloc(ptr, size) }
+}

@@ -1,11 +1,14 @@
 //! Native @vesper/warp-tls against the existing rustls QUIC driver.
+#[cfg(target_os = "linux")]
+mod allocation;
 #[path = "../tests/common/mod.rs"]
 mod common;
 mod params;
 mod quinn;
+mod resumption;
 
 use common::*;
-use port::{self, Phase};
+use port::{self, Phase, vesper__warp_2crypto__Cipher as Cipher};
 use vesper_warp_tls::{CryptoBufferError, CryptoReassembler, Side, Space, TransportParameters};
 
 // SEC1 uncompressed public key of tests/fixtures/server.der.
@@ -38,11 +41,36 @@ fn fragmented(bytes: &[u8], server: bool, initial: bool) -> Vec<u8> {
 }
 
 fn exchange() -> (port::QuicTls, Peer, Vec<u8>) {
+    exchange_named(SERVER_NAME)
+}
+
+fn exchange_named(name: &str) -> (port::QuicTls, Peer, Vec<u8>) {
+    exchange_with(name, Cipher::Aes128Gcm)
+}
+
+fn exchange_with(name: &str, cipher: Cipher) -> (port::QuicTls, Peer, Vec<u8>) {
+    exchange_server(name, cipher, new_server())
+}
+
+fn exchange_server(
+    name: &str,
+    cipher: Cipher,
+    endpoint: vesper_warp_tls::QuicTls,
+) -> (port::QuicTls, Peer, Vec<u8>) {
     let mut hello = vec![];
     let params = client_params().encode(Side::Client).unwrap();
-    let mut client =
-        port::QuicTls::client(SERVER_NAME.as_bytes(), ALPN, &params, &mut hello).unwrap();
-    let mut server = Peer::new(new_server(), CLIENT_SCID);
+    let client =
+        port::QuicTls::client_with_cipher(cipher, name.as_bytes(), ALPN, &params, &mut hello)
+            .unwrap();
+    exchange_generated(client, hello, endpoint)
+}
+
+fn exchange_generated(
+    mut client: port::QuicTls,
+    hello: Vec<u8>,
+    endpoint: vesper_warp_tls::QuicTls,
+) -> (port::QuicTls, Peer, Vec<u8>) {
+    let mut server = Peer::new(endpoint, CLIENT_SCID);
     server.receive(vec![(Space::Initial, 0, hello)]).unwrap();
     let mut flight = vec![];
     for (space, offset, bytes) in server.send() {
@@ -67,6 +95,398 @@ fn exchange() -> (port::QuicTls, Peer, Vec<u8>) {
         hs.local().as_bytes()
     );
     (client, server, fragmented(&flight, true, false))
+}
+
+#[test]
+fn rustls_server_selects_from_multiple_protocols_and_ciphers() {
+    let mut prefs = port::Preferences::new();
+    assert!(prefs.protocol(b"other").unwrap());
+    assert!(prefs.protocol(ALPN).unwrap());
+    assert!(!prefs.protocol(ALPN).unwrap());
+    assert!(!prefs.protocol(&[]).unwrap());
+    for cipher in [
+        Cipher::Aes256Gcm,
+        Cipher::Aes128Gcm,
+        Cipher::ChaCha20Poly1305,
+    ] {
+        assert!(prefs.cipher(cipher).unwrap());
+        assert!(!prefs.cipher(cipher).unwrap());
+    }
+    let mut hello = vec![];
+    let client = port::QuicTls::negotiate_client(
+        &prefs,
+        SERVER_NAME.as_bytes(),
+        &client_params().encode(Side::Client).unwrap(),
+        &mut hello,
+    )
+    .unwrap();
+    let (mut client, mut server, flight) = exchange_generated(client, hello, new_server());
+    let reply = client
+        .verified_server_flight(&flight, TEST_CA, NOW_SECS, SERVER_SCID, ODCID, false, &[])
+        .unwrap();
+    server.receive(vec![(Space::Handshake, 0, reply)]).unwrap();
+    assert!(server.tls.is_handshake_confirmed());
+    assert_eq!(client.as_ref().alpn().to_vec(), ALPN);
+    client.close();
+}
+
+#[test]
+fn vesper_server_negotiates_preferences_and_rejects_disjoint_offers() {
+    use vesper_warp_tls::ConnectionId;
+    let mut client = Peer::new(new_client(), SERVER_SCID);
+    let hello = client.send().pop().unwrap().2;
+    let params = TransportParameters {
+        original_destination_connection_id: Some(ConnectionId::new(ODCID).unwrap()),
+        ..server_params()
+    }
+    .encode(Side::Server)
+    .unwrap();
+    let mut chain = port::ServerChain::new();
+    assert!(chain.add(SERVER_CERT).unwrap());
+    let mut prefs = port::Preferences::new();
+    assert!(prefs.protocol(b"unavailable").unwrap());
+    let negotiate = |prefs: &port::Preferences, initial: &mut Vec<u8>, flight: &mut Vec<u8>| {
+        port::QuicTls::negotiate_server(
+            prefs,
+            &hello,
+            &params,
+            CLIENT_SCID,
+            &chain,
+            port::ServerSignature::EcdsaP256,
+            SERVER_KEY,
+            initial,
+            flight,
+        )
+    };
+    let (mut initial, mut flight) = (vec![], vec![]);
+    assert!(negotiate(&prefs, &mut initial, &mut flight).is_err());
+    assert!(prefs.cipher(Cipher::ChaCha20Poly1305).unwrap());
+    assert!(prefs.cipher(Cipher::Aes128Gcm).unwrap());
+    assert!(negotiate(&prefs, &mut initial, &mut flight).is_err());
+    assert!(initial.is_empty() && flight.is_empty());
+    assert!(prefs.protocol(ALPN).unwrap());
+    let server = negotiate(&prefs, &mut initial, &mut flight).unwrap();
+    assert_eq!(server.as_ref().cipher(), Cipher::ChaCha20Poly1305);
+    assert_eq!(server.as_ref().alpn().to_vec(), ALPN);
+    client
+        .receive(vec![
+            (Space::Initial, 0, initial),
+            (Space::Handshake, 0, flight),
+        ])
+        .unwrap();
+    let finished = client.send().pop().unwrap().2;
+    verify_server((server, client, finished));
+}
+
+const RSA_ROOT: &[u8] = include_bytes!("../tests/fixtures/rsa-ca.der");
+const CHAINED: &[u8] = include_bytes!("../tests/fixtures/p384-chained.der");
+const ISSUER: &[u8] = include_bytes!("../tests/fixtures/issuer.der");
+const P384_TEST_KEY: &[u8] = include_bytes!("../tests/fixtures/p384.key.der");
+const RSA: &[u8] = include_bytes!("../tests/fixtures/rsa.der");
+const RSA_TEST_KEY: &[u8] = include_bytes!(concat!(
+    env!("VESPER_TEST_ROOT"),
+    "/crates/vesper-crypto-sys/tests/fixtures/rsa2048.pk8"
+));
+
+#[test]
+fn accepts_only_the_ip_or_dns_identity_authenticated_by_rustls() {
+    use vesper_warp_tls::{ClientSetup, QuicTls, ServerCids, rustls};
+    const SAN: &[u8] = include_bytes!("../tests/fixtures/ip-san.der");
+    let mut store = rustls::RootCertStore::empty();
+    store
+        .add(rustls::pki_types::CertificateDer::from(RSA_ROOT))
+        .unwrap();
+    let setup = ClientSetup::with_time(store, vec![ALPN.to_vec()], time(NOW_SECS)).unwrap();
+    let server = || {
+        QuicTls::server(
+            &server_setup_with(SAN, P384_TEST_KEY, ALPN),
+            &server_params(),
+            ServerCids {
+                original_dcid: ODCID,
+                client_scid: CLIENT_SCID,
+                retry_scid: None,
+            },
+        )
+        .unwrap()
+    };
+    for (name, expected) in [
+        ("127.0.0.1", true),
+        ("::1", true),
+        ("2001:db8::c000:201", true),
+        ("2001:DB8:0:0:0:0:C000:0201", true),
+        ("2001:db8::192.0.2.1", true),
+        ("warp.test", true),
+        ("WaRp.TeSt.", true),
+        ("127.0.0.2", false),
+        ("::ffff:127.0.0.1", false),
+        ("::", false),
+        // This string occurs only in a dNSName entry, never an iPAddress.
+        ("192.0.2.8", false),
+        ("wrong.test", false),
+    ] {
+        let mut oracle = Peer::new(
+            QuicTls::client(&setup, name, &client_params(), ODCID).unwrap(),
+            SERVER_SCID,
+        );
+        let mut peer = Peer::new(server(), CLIENT_SCID);
+        peer.receive(oracle.send()).unwrap();
+        assert_eq!(
+            oracle.receive(peer.send()).is_ok(),
+            expected,
+            "rustls {name}"
+        );
+        let (mut client, mut peer, flight) = exchange_server(name, Cipher::Aes128Gcm, server());
+        let observed = client.verified_server_flight(
+            &flight,
+            RSA_ROOT,
+            NOW_SECS,
+            SERVER_SCID,
+            ODCID,
+            false,
+            &[],
+        );
+        assert_eq!(observed.is_ok(), expected, "Vesper {name}");
+        if let Ok(reply) = observed {
+            peer.receive(vec![(Space::Handshake, 0, reply)]).unwrap();
+            assert!(peer.tls.is_handshake_confirmed());
+        } else {
+            assert_eq!(client.phase(), Phase::TlsClosed);
+        }
+        client.close();
+    }
+}
+
+#[test]
+fn client_identity_syntax_matches_rustls() {
+    use vesper_warp_tls::rustls::pki_types::ServerName;
+    let params = client_params().encode(Side::Client).unwrap();
+    for name in [
+        "",
+        ".",
+        "abc..def",
+        "a.",
+        "a..",
+        "a-.test",
+        "-warp.test",
+        "api_warp.test",
+        "10.255.0.001",
+        "00.1.2.3",
+        "256.1.2.3",
+        "127.1",
+        "1234",
+        "host.0xff",
+        "a.0xg",
+        "a.4",
+        "one.test.",
+        "127.0.0.1.",
+        "0.0.0.0",
+        "255.255.255.255",
+        "1:2:3:4:5:6:7:8",
+        "::",
+        "::1",
+        "::ffff:192.0.2.1",
+        "::ffff:192.0.2.256",
+        "1:2:3:4:5:6:127.0.0.1",
+        "1:2:3:4:5:6::127.0.0.1",
+        "127.0.0.1::",
+        "fe80::1%lo",
+        "::ffff:",
+        "[::1]",
+        "10000::1",
+        "1::2::3",
+        "1:::2",
+        "1:2:3:4:5:6:7:8::",
+        "::1:2:3:4:5:6:7:8",
+    ] {
+        let mut hello = vec![];
+        let attempted = port::QuicTls::client(name.as_bytes(), ALPN, &params, &mut hello);
+        assert_eq!(
+            attempted.is_ok(),
+            ServerName::try_from(name).is_ok(),
+            "{name}"
+        );
+        if let Ok(mut client) = attempted {
+            client.close();
+        } else {
+            assert!(hello.is_empty());
+        }
+    }
+}
+
+#[test]
+fn authenticated_peer_chain_preserves_rustls_wire_order() {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use vesper_warp_tls::{ClientSetup, QuicTls, ServerCids, ServerSetup, rustls};
+    let identity = ServerSetup::new(
+        vec![CertificateDer::from(CHAINED), CertificateDer::from(ISSUER)],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(P384_TEST_KEY)),
+        vec![ALPN.to_vec()],
+    )
+    .unwrap();
+    let server = || {
+        QuicTls::server(
+            &identity,
+            &server_params(),
+            ServerCids {
+                original_dcid: ODCID,
+                client_scid: CLIENT_SCID,
+                retry_scid: None,
+            },
+        )
+        .unwrap()
+    };
+    let mut anchors = rustls::RootCertStore::empty();
+    anchors.add(CertificateDer::from(RSA_ROOT)).unwrap();
+    let setup = ClientSetup::with_time(anchors, vec![ALPN.to_vec()], time(NOW_SECS)).unwrap();
+    let mut oracle = Peer::new(
+        QuicTls::client(&setup, SERVER_NAME, &client_params(), ODCID).unwrap(),
+        SERVER_SCID,
+    );
+    let mut remote = Peer::new(server(), CLIENT_SCID);
+    remote.receive(oracle.send()).unwrap();
+    oracle.receive(remote.send()).unwrap();
+    let chain = oracle.tls.peer_certificates().unwrap();
+    assert_eq!(chain.len(), 2);
+    let (mut client, mut peer, flight) = exchange_server(SERVER_NAME, Cipher::Aes128Gcm, server());
+    assert_eq!(client.peer_certificate_count(), 0);
+    assert!(client.peer_certificate(0).is_empty());
+    let reply = client
+        .verified_server_flight(&flight, RSA_ROOT, NOW_SECS, SERVER_SCID, ODCID, false, &[])
+        .unwrap();
+    peer.receive(vec![(Space::Handshake, 0, reply)]).unwrap();
+    assert_eq!(client.peer_certificate_count(), chain.len() as u64);
+    for (index, der) in chain.iter().enumerate() {
+        assert_eq!(client.peer_certificate(index as u64), der.as_ref());
+    }
+    assert!(client.peer_certificate(chain.len() as u64).is_empty());
+    assert!(client.peer_certificate(u64::MAX).is_empty());
+    client.close();
+    assert_eq!(client.peer_certificate_count(), 0);
+    assert!(client.peer_certificate(0).is_empty());
+}
+
+#[test]
+fn authenticates_rsa_pss_and_p384_server_flights_under_an_rsa_ca() {
+    const P384: &[u8] = include_bytes!("../tests/fixtures/p384.der");
+    for (cert, key) in [(RSA, RSA_TEST_KEY), (P384, P384_TEST_KEY)] {
+        for cipher in [
+            Cipher::Aes128Gcm,
+            Cipher::Aes256Gcm,
+            Cipher::ChaCha20Poly1305,
+        ] {
+            let oracle = vesper_warp_tls::QuicTls::server(
+                &server_setup_with(cert, key, ALPN),
+                &server_params(),
+                vesper_warp_tls::ServerCids {
+                    original_dcid: ODCID,
+                    client_scid: CLIENT_SCID,
+                    retry_scid: None,
+                },
+            )
+            .unwrap();
+            let (mut client, mut server, flight) = exchange_server(SERVER_NAME, cipher, oracle);
+            let reply = client
+                .verified_server_flight(&flight, RSA_ROOT, NOW_SECS, SERVER_SCID, ODCID, false, &[])
+                .unwrap();
+            server.receive(vec![(Space::Handshake, 0, reply)]).unwrap();
+            assert!(server.tls.is_handshake_confirmed());
+            client.close();
+        }
+    }
+}
+
+#[test]
+fn server_trust_store_requires_current_unambiguous_revocation_status() {
+    const CLEAN: &[u8] = include_bytes!("../tests/fixtures/clean-crl.der");
+    const REVOKED: &[u8] = include_bytes!("../tests/fixtures/revoked-crl.der");
+    const BEFORE_THIS_UPDATE: u64 = 1_830_297_600;
+    const NEXT_UPDATE: u64 = 1_956_528_000;
+    let mut store = port::TrustStore::new(false);
+    assert!(!store.crl(CLEAN));
+    assert!(!store.anchor(&[]));
+    let verify = |store: &port::TrustStore, now| {
+        let oracle = vesper_warp_tls::QuicTls::server(
+            &server_setup_with(RSA, RSA_TEST_KEY, ALPN),
+            &server_params(),
+            vesper_warp_tls::ServerCids {
+                original_dcid: ODCID,
+                client_scid: CLIENT_SCID,
+                retry_scid: None,
+            },
+        )
+        .unwrap();
+        let (mut client, mut server, flight) =
+            exchange_server(SERVER_NAME, Cipher::Aes128Gcm, oracle);
+        let reply = client.verified_with_store(&flight, store, now, SERVER_SCID, ODCID, false, &[]);
+        client.close();
+        match reply {
+            Ok(bytes) => {
+                server.receive(vec![(Space::Handshake, 0, bytes)]).unwrap();
+                server.tls.is_handshake_confirmed()
+            }
+            Err(port::QuicTlsVerifiedWithStoreError::HandshakeError(
+                port::HandshakeError::UntrustedCertificate,
+            )) => false,
+            Err(other) => panic!("unexpected verification failure {other:?}"),
+        }
+    };
+    assert!(!verify(&store, NOW_SECS));
+    assert!(store.anchor(TEST_CA));
+    assert!(!verify(&store, NOW_SECS));
+    assert!(store.anchor(RSA_ROOT));
+    assert!(verify(&store, NOW_SECS));
+
+    let mut strict = port::TrustStore::new(true);
+    assert!(strict.anchor(TEST_CA));
+    assert!(strict.anchor(RSA_ROOT));
+    assert!(!verify(&strict, NOW_SECS));
+    assert!(strict.crl(CLEAN));
+    assert!(verify(&strict, NOW_SECS));
+    assert!(!verify(&strict, BEFORE_THIS_UPDATE));
+    assert!(!verify(&strict, NEXT_UPDATE));
+    assert!(strict.crl(REVOKED));
+    assert!(!verify(&strict, NOW_SECS));
+    let mut revoked = port::TrustStore::new(true);
+    assert!(revoked.anchor(RSA_ROOT));
+    assert!(revoked.crl(REVOKED));
+    assert!(!verify(&revoked, NOW_SECS));
+    let mut bad = port::TrustStore::new(true);
+    assert!(bad.anchor(RSA_ROOT));
+    let mut damaged = CLEAN.to_vec();
+    *damaged.last_mut().unwrap() ^= 1;
+    assert!(bad.crl(&damaged));
+    assert!(!verify(&bad, NOW_SECS));
+}
+
+#[test]
+fn validates_aegis_server_path_and_binds_identity_to_original_client_hello() {
+    let (mut client, mut server, flight) = exchange_named("WaRp.TeSt");
+    let reply = client
+        .verified_server_flight(&flight, TEST_CA, NOW_SECS, SERVER_SCID, ODCID, false, &[])
+        .unwrap();
+    server.receive(vec![(Space::Handshake, 0, reply)]).unwrap();
+    assert!(server.tls.is_handshake_confirmed());
+    assert_eq!(client.as_ref().phase(), Phase::TlsComplete);
+    client.close();
+
+    const AFTER_EXPIRY: u64 = 5_000_000_000;
+    for (name, anchor, now) in [
+        ("wrong.test", TEST_CA, NOW_SECS),
+        ("server", TEST_CA, NOW_SECS),
+        (SERVER_NAME, ROGUE_CERT, NOW_SECS),
+        (SERVER_NAME, TEST_CA, 0),
+        (SERVER_NAME, TEST_CA, AFTER_EXPIRY),
+    ] {
+        let (mut client, _, flight) = exchange_named(name);
+        assert!(
+            client
+                .verified_server_flight(&flight, anchor, now, SERVER_SCID, ODCID, false, &[])
+                .is_err()
+        );
+        assert_eq!(client.as_ref().phase(), Phase::TlsClosed);
+        assert!(client.as_ref().hs().client().iter().all(|b| b == 0));
+        assert!(client.as_ref().traffic().client().is_empty());
+    }
 }
 
 #[test]
@@ -208,13 +628,63 @@ const TEST_SEED: &[u8] = &[
 const ED_CERT: &[u8] = include_bytes!("../tests/fixtures/ed25519.der");
 
 fn server_exchange() -> (port::QuicTls, Peer, Vec<u8>) {
-    use vesper_warp_tls::{ClientSetup, ConnectionId, QuicTls, rustls};
+    server_exchange_with(Cipher::Aes128Gcm)
+}
+
+fn server_exchange_with(cipher: Cipher) -> (port::QuicTls, Peer, Vec<u8>) {
+    server_exchange_identity(cipher, ED_CERT, None)
+}
+
+fn server_exchange_identity(
+    cipher: Cipher,
+    root: &[u8],
+    identity: Option<(&port::ServerChain, port::ServerSignature, &[u8])>,
+) -> (port::QuicTls, Peer, Vec<u8>) {
+    use vesper_warp_tls::{ClientSetup, rustls};
     let mut store = rustls::RootCertStore::empty();
     store
-        .add(rustls::pki_types::CertificateDer::from(ED_CERT))
+        .add(rustls::pki_types::CertificateDer::from(root.to_vec()))
         .unwrap();
     let setup = ClientSetup::with_time(store, vec![ALPN.to_vec()], time(NOW_SECS)).unwrap();
-    let client = QuicTls::client(&setup, SERVER_NAME, &client_params(), ODCID).unwrap();
+    server_with_setup(cipher, &setup, identity)
+}
+
+#[test]
+fn accepts_each_aws_lc_group_without_a_retry_when_the_share_is_present() {
+    use rustls::crypto::aws_lc_rs::{
+        default_provider,
+        kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768},
+    };
+    use vesper_warp_tls::{ClientSetup, rustls};
+    let mut chain = port::ServerChain::new();
+    assert!(chain.add(SERVER_CERT).unwrap());
+    for group in [X25519, SECP256R1, SECP384R1, X25519MLKEM768] {
+        let mut provider = default_provider();
+        provider.kx_groups = vec![group];
+        let config = rustls::ClientConfig::builder_with_details(
+            std::sync::Arc::new(provider),
+            time(NOW_SECS),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots())
+        .with_no_client_auth();
+        let setup = ClientSetup::from_config(config, vec![ALPN.to_vec()]).unwrap();
+        verify_server(server_with_setup(
+            Cipher::Aes128Gcm,
+            &setup,
+            Some((&chain, port::ServerSignature::EcdsaP256, SERVER_KEY)),
+        ));
+    }
+}
+
+fn server_with_setup(
+    cipher: Cipher,
+    setup: &vesper_warp_tls::ClientSetup,
+    identity: Option<(&port::ServerChain, port::ServerSignature, &[u8])>,
+) -> (port::QuicTls, Peer, Vec<u8>) {
+    use vesper_warp_tls::{ConnectionId, QuicTls};
+    let client = QuicTls::client(setup, SERVER_NAME, &client_params(), ODCID).unwrap();
     let mut client = Peer::new(client, SERVER_SCID);
     let hello = fragmented(&client.send().pop().unwrap().2, false, true);
     let params = TransportParameters {
@@ -223,17 +693,34 @@ fn server_exchange() -> (port::QuicTls, Peer, Vec<u8>) {
     };
     let encoded = params.encode(Side::Server).unwrap();
     let (mut initial, mut flight) = (vec![], vec![]);
-    let server = port::QuicTls::server(
-        &hello,
-        ALPN,
-        &encoded,
-        CLIENT_SCID,
-        ED_CERT,
-        TEST_SEED,
-        &mut initial,
-        &mut flight,
-    )
-    .unwrap();
+    let server = if let Some((chain, scheme, key)) = identity {
+        port::QuicTls::server_with_chain(
+            cipher,
+            &hello,
+            ALPN,
+            &encoded,
+            CLIENT_SCID,
+            chain,
+            scheme,
+            key,
+            &mut initial,
+            &mut flight,
+        )
+        .unwrap()
+    } else {
+        port::QuicTls::server_with_cipher(
+            cipher,
+            &hello,
+            ALPN,
+            &encoded,
+            CLIENT_SCID,
+            ED_CERT,
+            TEST_SEED,
+            &mut initial,
+            &mut flight,
+        )
+        .unwrap()
+    };
     client
         .receive(vec![
             (Space::Initial, 0, initial),
@@ -255,8 +742,47 @@ fn server_exchange() -> (port::QuicTls, Peer, Vec<u8>) {
 }
 
 #[test]
+fn rustls_client_accepts_pkcs8_signers_and_intermediate_certificates() {
+    use port::ServerSignature;
+    for (scheme, root, leaf, key) in [
+        (ServerSignature::EcdsaP256, TEST_CA, SERVER_CERT, SERVER_KEY),
+        (ServerSignature::EcdsaP384, RSA_ROOT, CHAINED, P384_TEST_KEY),
+        (ServerSignature::RsaPssSha256, RSA_ROOT, RSA, RSA_TEST_KEY),
+        (ServerSignature::RsaPssSha384, RSA_ROOT, RSA, RSA_TEST_KEY),
+        (ServerSignature::RsaPssSha512, RSA_ROOT, RSA, RSA_TEST_KEY),
+    ] {
+        let mut chain = port::ServerChain::new();
+        assert!(!chain.add(&[]).unwrap());
+        assert!(chain.add(leaf).unwrap());
+        if scheme == ServerSignature::EcdsaP384 {
+            assert!(chain.add(ISSUER).unwrap());
+        }
+        for cipher in [
+            Cipher::Aes128Gcm,
+            Cipher::Aes256Gcm,
+            Cipher::ChaCha20Poly1305,
+        ] {
+            verify_server(server_exchange_identity(
+                cipher,
+                root,
+                Some((&chain, scheme, key)),
+            ));
+        }
+    }
+}
+
+#[test]
 fn rustls_client_verifies_ed25519_server() {
-    let (mut server, client, finished) = server_exchange();
+    for cipher in [
+        Cipher::Aes128Gcm,
+        Cipher::Aes256Gcm,
+        Cipher::ChaCha20Poly1305,
+    ] {
+        verify_server(server_exchange_with(cipher));
+    }
+}
+
+fn verify_server((mut server, client, finished): (port::QuicTls, Peer, Vec<u8>)) {
     server.client_finished(&finished).unwrap();
     assert_eq!(server.as_ref().phase(), Phase::Confirmed);
     let keys = client.keys[Space::Data.index()].as_ref().unwrap();
@@ -283,6 +809,16 @@ fn server_rejects_changed_client_finished() {
 
 #[test]
 fn rust_peer_follows_key_updates_and_phase_wrap() {
+    for cipher in [
+        Cipher::Aes128Gcm,
+        Cipher::Aes256Gcm,
+        Cipher::ChaCha20Poly1305,
+    ] {
+        phase_wrap(cipher);
+    }
+}
+
+fn phase_wrap(cipher: Cipher) {
     use vesper_warp_crypto::TAG_LEN;
     const RETIRE_NS: u64 = 1_000_000;
     const SHORT_HEADER: u8 = 0x40;
@@ -290,7 +826,7 @@ fn rust_peer_follows_key_updates_and_phase_wrap() {
     const PN_OFFSET: usize = 1; // no destination CID
     const ROUNDS: u8 = 3;
     const DATA: &[u8] = b"phase check";
-    let (mut client, mut server, flight) = exchange();
+    let (mut client, mut server, flight) = exchange_with(SERVER_NAME, cipher);
     let reply = client
         .server_flight(
             &flight,

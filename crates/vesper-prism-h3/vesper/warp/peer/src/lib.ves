@@ -1,67 +1,31 @@
 // Rust wtransport-proto supplies HTTP/3 bytes at the two client stream
 // boundaries. Both directions pass through the Vesper QUIC stream codec.
-use @vesper/prism-h3-warp::streams::{
-    WarpError, WarpTransport, transport, warp_open, warp_receive, warp_read, warp_write
-};
+use @vesper/prism-h3-warp::streams::{WarpError, transport, warp_open, warp_read, warp_write};
 use @vesper/prism-h3-warp::driver::{Driver, driver_new, warp_server_poll};
-use @vesper/warp::{PeerParams, PktType, FrameErr, HdrErr};
+use @vesper/warp-tls::datagram::encode_datagram;
+use @vesper/warp-tls::mux::mux_unreliable;
+use @vesper/warp::{AckErr, FrameErr, HdrErr};
+use self::fixture::{params, config};
 use @vesper/crypto::{CryptoError, zeros};
 use @vesper/warp-crypto::WcErr;
-use @vesper/warp-tls::{receive_space_new, receive_data, short_packet};
-use @vesper/warp-tls::space::{ReceiveSpace, SpaceError};
-use @vesper/warp-tls::update::{OneRtt, install, seal, send_phase, close};
-use @vesper/prism-h3::{
-    ServerCore, H3ConfigAbi, Settings, EncoderConfig, server_core_new,
-    server_core_accept_session_send, server_core_accept_session_establish
+use @vesper/warp-tls::{mux_new, mux_offer, mux_send};
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/prism-h3-warp::protected::{PacketIo, packet_receive, packet_timeout};
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::update::{OneRtt, install, close};
+use @vesper/prism-h3::{ServerCore, server_core_new};
+use @vesper/prism-h3-warp::events::EventKind;
+use @vesper/prism-h3-warp::{
+    headers_new, warp_accept_session, warp_events, event_bytes, next_event, packet_datagram
 };
-use @vesper/prism-h3::pool::HEV_CONNECT;
 
+const STREAM_LENGTHS: u64 = 2;
+const ECHO_LEN: u64 = STREAM_LENGTHS;
 const STREAM_SLOTS: u64 = 16;
 const SERVER_CONTROL: u64 = 3;
 const MAX_POLLS: u64 = 64;
 const MIN_PACKET: u64 = 12;
 const MAX_PACKET: u64 = 1200;
-
-fn params() -> PeerParams {
-    PeerParams {
-        initial_max_data: 8192,
-        initial_max_stream_data_bidi_local: 256,
-        initial_max_stream_data_bidi_remote: 256,
-        initial_max_stream_data_uni: 256,
-        initial_max_streams_bidi: 4,
-        initial_max_streams_uni: 4
-    }
-}
-
-fn config() -> H3ConfigAbi {
-    H3ConfigAbi {
-        settings: Settings {
-            qpack_max_table_capacity: 128,
-            qpack_blocked_streams: 2,
-            max_field_section_size: Option::Some(4096),
-            enable_connect_protocol: true,
-            h3_datagram: true,
-            webtransport_max_sessions: Option::Some(1),
-            no_rfc7540_priorities: true
-        },
-        encoder: EncoderConfig {
-            max_table_capacity: 128,
-            max_entry_share: 64,
-            max_outstanding_sections: 16
-        },
-        max_frame_payload: 4096,
-        max_body_bytes: 4096,
-        max_concurrent_requests: 4,
-        max_peer_uni_streams: 4,
-        max_blocked_bytes: 4096,
-        max_stream_buffer: 4096,
-        streaming_request_bodies: false,
-        stream_body_window: 256,
-        max_connection_buffer: 8192,
-        incremental_quantum: 128,
-        work_conserving: true
-    }
-}
 
 // This deterministic peer starts at confirmation. Every poll crosses an
 // authenticated short-header packet, including the control streams. Retain
@@ -70,22 +34,38 @@ const CLIENT_SECRET: Str = "client secret 012345678901234567";
 const SERVER_SECRET: Str = "server secret 012345678901234567";
 const SERVER_CID: Str = "server";
 const CLIENT_CID: Str = "client";
-const NUMBER_BYTES: u64 = 4;
-const PACKET_OVERHEAD: u64 = 64;
+const HISTORY: u64 = 128;
+const INITIAL_RTT_NS: u64 = 333000000;
+const ACK_EXPONENT: u8 = 3;
+const FRAME_RESERVE: u64 = 64;
 const RETIRE_NS: u64 = 3000000;
 const ACK_DELAY_NS: u64 = 25000000;
 
 struct Endpoint {
     keys: OneRtt,
-    rx: ReceiveSpace,
-    next_pn: u64
+    io: PacketIo,
+    now: u64
+}
+
+fn setup(in own: Str, in peer: Str) -> PacketIo eff [Fail[SpaceError], Fail[RecoveryError]] {
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in own.as_bytes());
+    let mut destination = ChunkSeq::new[u8]();
+    destination.extend(in peer.as_bytes());
+    let mtu = MAX_PACKET +% FRAME_RESERVE;
+    PacketIo {
+        path: mux_new(mtu, ACK_DELAY_NS, ACK_EXPONENT, INITIAL_RTT_NS, HISTORY, ACK_DELAY_NS),
+        frames: zeros(mtu),
+        source,
+        destination,
+        exponent: ACK_EXPONENT
+    }
 }
 
 fn deliver(
     inout sender: Endpoint,
     inout peer: Endpoint,
-    inout transport: WarpTransport,
-    in cid: Str,
+    inout transport: Driver,
     in frames: Slice[u8]
 ) -> bool eff [
     Ffi[Crypto],
@@ -93,43 +73,64 @@ fn deliver(
     Fail[WcErr],
     Fail[SpaceError],
     Fail[FrameErr],
-    Fail[HdrErr]
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
 ] {
-    let mut wire = zeros(frames.len() +% PACKET_OVERHEAD);
-    let pn = sender.next_pn;
-    let phase = send_phase(in sender.keys);
-    let info = short_packet(
-        in cid.as_bytes(),
-        in frames,
-        pn,
-        NUMBER_BYTES,
-        phase,
-        inout wire.as_slice_mut()
-    );
-    sender.next_pn = pn +% 1;
-    let len = seal(
-        inout sender.keys,
-        pn,
-        inout wire[0..info.packet_len],
-        info.pn_offset,
-        info.payload_len
-    );
-    let packet = receive_data(
-        inout peer.rx,
-        inout peer.keys,
-        inout wire[0..len],
-        in cid.as_bytes(),
-        pn +% 1
-    );
-    let end = packet.header_len +% packet.payload_len;
-    packet.packet_number == pn
-        && warp_receive(inout transport, in wire[packet.header_len..end]) == Result::Ok(())
+    let mut wire = zeros(MAX_PACKET +% FRAME_RESERVE);
+    if !mux_offer(inout sender.io.path, in frames) {
+        return false;
+    }
+    // Drop the first protected packet. The peer must receive a freshly
+    // sealed retransmission, without any duplicate QPACK field sections.
+    let drop_first = sender.io.path.next_pn == 0;
+    for _i in 0..MAX_POLLS {
+        let now = if sender.now < peer.now {
+            peer.now +% 1
+        } else {
+            sender.now +% 1
+        };
+        sender.now = now;
+        let pn = sender.io.path.next_pn;
+        let n = mux_send(
+            inout sender.io.path,
+            inout sender.keys,
+            in sender.io.destination.as_slice(),
+            ACK_EXPONENT,
+            now,
+            inout wire.as_slice_mut()
+        );
+        if n == 0 {
+            return true;
+        }
+        if drop_first && pn == 0 && sender.io.path.recovery.state.bytes_in_flight > 0 {
+            let deadline = sender.io.path.recovery.state.timer_deadline_ns;
+            let timeout = packet_timeout(inout sender.io, inout sender.keys, deadline);
+            if timeout.packets == 0 {
+                return false;
+            }
+            sender.now = deadline;
+        } else {
+            peer.now = now;
+            let result = packet_receive(
+                inout peer.io,
+                inout peer.keys,
+                inout transport,
+                inout wire[0..n],
+                now
+            );
+            if result != Result::Ok(()) {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 fn feed(
     inout a: Endpoint,
     inout b: Endpoint,
-    inout client: WarpTransport,
+    inout client: Driver,
     inout server: Driver,
     id: u64,
     in data: Slice[u8],
@@ -140,14 +141,14 @@ fn feed(
     Fail[WcErr],
     Fail[SpaceError],
     Fail[FrameErr],
-    Fail[HdrErr]
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
 ] {
     let mut pos: u64 = 0;
     while pos < data.len() {
-        let sent = warp_write(inout client, id, in data[pos..data.len()], inout packet);
-        if sent.len == 0
-            || !deliver(inout a, inout b, inout server.io, in SERVER_CID, in packet[0..sent.used])
-        {
+        let sent = warp_write(inout client.io, id, in data[pos..data.len()], inout packet);
+        if sent.len == 0 || !deliver(inout a, inout b, inout server, in packet[0..sent.used]) {
             return false;
         }
         pos = pos +% sent.len;
@@ -158,7 +159,7 @@ fn feed(
 fn poll(
     inout a: Endpoint,
     inout b: Endpoint,
-    inout client: WarpTransport,
+    inout client: Driver,
     inout server: Driver,
     inout core: ServerCore,
     inout packet: Slice[u8]
@@ -168,7 +169,9 @@ fn poll(
     Fail[WcErr],
     Fail[SpaceError],
     Fail[FrameErr],
-    Fail[HdrErr]
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
 ] {
     for _i in 0..MAX_POLLS {
         let n = warp_server_poll(inout server, inout core, inout packet);
@@ -178,11 +181,101 @@ fn poll(
         if n == 0 {
             return true;
         }
-        if !deliver(inout b, inout a, inout client, in CLIENT_CID, in packet[0..n]) {
+        if !deliver(inout b, inout a, inout client, in packet[0..n]) {
             return false;
         }
     }
     false
+}
+
+fn echo_datagram(
+    inout a: Endpoint,
+    inout b: Endpoint,
+    inout client: Driver,
+    inout server: Driver,
+    inout core: ServerCore,
+    sid: u64,
+    in datagram: Slice[u8],
+    inout echo: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[RecoveryError]
+] {
+    if datagram.len() > MAX_PACKET {
+        return 0;
+    }
+    let now = if a.now > b.now {
+        a.now +% 1
+    } else {
+        b.now +% 1
+    };
+    let mut wire = zeros(MAX_PACKET +% FRAME_RESERVE);
+    let n = encode_datagram(inout a.io.frames.as_slice_mut(), in datagram, true);
+    let count = mux_unreliable(
+        inout a.io.path,
+        inout a.keys,
+        in a.io.destination.as_slice(),
+        in a.io.frames[0..n],
+        0,
+        now,
+        inout wire.as_slice_mut()
+    );
+    if count == 0
+        || packet_receive(inout b.io, inout b.keys, inout server, inout wire[0..count], now)
+            != Result::Ok(())
+    {
+        return 0;
+    }
+    let _ = warp_server_poll(inout server, inout core, inout b.io.frames.as_slice_mut());
+    let mut events = warp_events(inout core.conn);
+    loop {
+        let event = next_event(inout events);
+        if event.kind == EventKind::NoEvent {
+            return 0;
+        }
+        if event.kind == EventKind::SessionDatagram {
+            if event.id != sid {
+                return 0;
+            }
+            let data = event_bytes(in events, event.body);
+            let len = match packet_datagram(
+                inout b.io,
+                inout b.keys,
+                in server,
+                inout core.conn,
+                sid,
+                in data.as_slice(),
+                now +% 1,
+                inout wire.as_slice_mut()
+            ) {
+                Result::Ok(v) => v,
+                Result::Err(_) => return 0,
+            };
+            if len == 0
+                || packet_receive(
+                    inout a.io,
+                    inout a.keys,
+                    inout client,
+                    inout wire[0..len],
+                    now +% 1
+                )
+                    != Result::Ok(())
+            {
+                return 0;
+            }
+            if client.io.datagrams.len() != 1
+                || !echo.try_copy_from(0, in client.io.contents.as_slice())
+            {
+                return 0;
+            }
+            return client.io.contents.len();
+        }
+    }
 }
 
 fn connect(
@@ -193,7 +286,9 @@ fn connect(
     limit: u64,
     inout settings: Slice[u8],
     inout response: Slice[u8],
-    inout lengths: Slice[u64]
+    inout lengths: Slice[u64],
+    in datagram: Slice[u8],
+    inout echo: Slice[u8]
 ) -> bool eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -201,18 +296,32 @@ fn connect(
     Fail[SpaceError],
     Fail[FrameErr],
     Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
     Fail[WarpError]
 ] {
-    if limit < MIN_PACKET || limit > MAX_PACKET || lengths.len() != 2 {
+    let enabled = datagram.try_get(0) != Option::None;
+    let required = if enabled {
+        STREAM_LENGTHS +% 1
+    } else {
+        STREAM_LENGTHS
+    };
+    if limit < MIN_PACKET || limit > MAX_PACKET || lengths.len() != required {
         return false;
     }
     let cfg = config();
-    let mut client = transport(false, params(), params(), STREAM_SLOTS);
+    let mut client = driver_new(sink transport(false, params(), params(), STREAM_SLOTS), cfg);
     let mut server = driver_new(sink transport(true, params(), params(), STREAM_SLOTS), cfg);
+    if enabled {
+        client.io.local_datagram = MAX_PACKET;
+        client.io.peer_datagram = MAX_PACKET;
+        server.io.local_datagram = MAX_PACKET;
+        server.io.peer_datagram = MAX_PACKET;
+    }
     let mut core = server_core_new(cfg);
     let mut packet = ChunkSeq::new[u8]();
     packet.resize(limit, 0);
-    let uni = match warp_open(inout client, true) {
+    let uni = match warp_open(inout client.io, true) {
         Result::Ok(id) => id,
         Result::Err(_) => return false,
     };
@@ -236,7 +345,7 @@ fn connect(
     {
         return false;
     }
-    let sid = match warp_open(inout client, false) {
+    let sid = match warp_open(inout client.io, false) {
         Result::Ok(id) => id,
         Result::Err(_) => return false,
     };
@@ -257,24 +366,19 @@ fn connect(
             inout core,
             inout packet.as_slice_mut()
         )
-        || core.conn.hev.kinds.try_get(0) != Option::Some(HEV_CONNECT)
     {
         return false;
     }
-    let meta = ChunkSeq::new[u64]();
-    if server_core_accept_session_send(
-        inout core,
-        inout server.enc,
-        in server.huff,
-        sid,
-        in "".as_bytes(),
-        in meta.as_slice()
-    )
-        != Result::Ok(())
+    let mut events = warp_events(inout core.conn);
+    let request_event = next_event(inout events);
+    let fields = headers_new();
+    if request_event.kind != EventKind::Connect
+        || !request_event.webtransport
+        || request_event.id != sid
+        || warp_accept_session(inout server, inout core, sid, in fields) != Result::Ok(())
     {
         return false;
     }
-    server_core_accept_session_establish(inout core, sid);
     if !poll(
         inout a,
         inout b,
@@ -285,10 +389,26 @@ fn connect(
     ) {
         return false;
     }
-    let ctl = warp_read(inout client, SERVER_CONTROL, inout settings);
-    let reply = warp_read(inout client, sid, inout response);
+    let ctl = warp_read(inout client.io, SERVER_CONTROL, inout settings);
+    let reply = warp_read(inout client.io, sid, inout response);
     lengths.try_set(0, ctl.len);
     lengths.try_set(1, reply.len);
+    if enabled {
+        let n = echo_datagram(
+            inout a,
+            inout b,
+            inout client,
+            inout server,
+            inout core,
+            sid,
+            in datagram,
+            inout echo
+        );
+        if n == 0 {
+            return false;
+        }
+        lengths.try_set(ECHO_LEN, n);
+    }
     ctl.len > 0 && reply.len > 0 && !ctl.fin && !reply.fin
 }
 
@@ -298,44 +418,58 @@ pub fn exchange(
     limit: u64,
     inout settings: Slice[u8],
     inout response: Slice[u8],
-    inout lengths: Slice[u64]
+    inout lengths: Slice[u64],
+    in datagram: Slice[u8],
+    inout echo: Slice[u8]
 ) -> bool eff [Ffi[Crypto]] {
     handle Fail[CryptoError] in {
         handle Fail[WcErr] in {
-            handle Fail[SpaceError] in {
-                let mut a = Endpoint {
-                    keys: install(
-                        in CLIENT_SECRET.as_bytes(),
-                        in SERVER_SECRET.as_bytes(),
-                        1,
-                        RETIRE_NS
-                    ),
-                    rx: receive_space_new(PktType::OneRtt, ACK_DELAY_NS),
-                    next_pn: 0
-                };
-                let mut b = Endpoint {
-                    keys: install(
-                        in SERVER_SECRET.as_bytes(),
-                        in CLIENT_SECRET.as_bytes(),
-                        2,
-                        RETIRE_NS
-                    ),
-                    rx: receive_space_new(PktType::OneRtt, ACK_DELAY_NS),
-                    next_pn: 0
-                };
-                let result = handle Fail[FrameErr] in {
-                    handle Fail[HdrErr] in {
-                        handle Fail[WarpError] in {
-                            connect(
-                                inout a,
-                                inout b,
-                                in control,
-                                in request,
-                                limit,
-                                inout settings,
-                                inout response,
-                                inout lengths
-                            )
+            handle Fail[RecoveryError] in {
+                handle Fail[SpaceError] in {
+                    let mut a = Endpoint {
+                        keys: install(
+                            in CLIENT_SECRET.as_bytes(),
+                            in SERVER_SECRET.as_bytes(),
+                            1,
+                            RETIRE_NS
+                        ),
+                        io: setup(in CLIENT_CID, in SERVER_CID),
+                        now: 0
+                    };
+                    let mut b = Endpoint {
+                        keys: install(
+                            in SERVER_SECRET.as_bytes(),
+                            in CLIENT_SECRET.as_bytes(),
+                            2,
+                            RETIRE_NS
+                        ),
+                        io: setup(in SERVER_CID, in CLIENT_CID),
+                        now: 0
+                    };
+                    let result = handle Fail[AckErr] in {
+                        handle Fail[FrameErr] in {
+                            handle Fail[HdrErr] in {
+                                handle Fail[WarpError] in {
+                                    connect(
+                                        inout a,
+                                        inout b,
+                                        in control,
+                                        in request,
+                                        limit,
+                                        inout settings,
+                                        inout response,
+                                        inout lengths,
+                                        in datagram,
+                                        inout echo
+                                    )
+                                } with {
+                                    return ok => ok,
+                                    raise(_, _) => false,
+                                }
+                            } with {
+                                return ok => ok,
+                                raise(_, _) => false,
+                            }
                         } with {
                             return ok => ok,
                             raise(_, _) => false,
@@ -343,14 +477,14 @@ pub fn exchange(
                     } with {
                         return ok => ok,
                         raise(_, _) => false,
-                    }
+                    };
+                    close(inout a.keys);
+                    close(inout b.keys);
+                    result
                 } with {
                     return ok => ok,
                     raise(_, _) => false,
-                };
-                close(inout a.keys);
-                close(inout b.keys);
-                result
+                }
             } with {
                 return ok => ok,
                 raise(_, _) => false,

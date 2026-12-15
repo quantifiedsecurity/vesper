@@ -1,22 +1,29 @@
+pub use self::prism::{prism_start, prism_next, prism_route, prism_respond};
 pub use self::streams::{
     warp_attach, warp_open, warp_write, warp_finish, warp_read, warp_control, warp_receive
 };
+pub use self::events::{warp_events, next_event, event_bytes, next_field};
+pub use self::application::{
+    headers_new, headers_add, warp_request, warp_response, warp_accept_session
+};
 pub use self::driver::{
-    warp_client_poll, warp_server_poll, warp_wt_finish, warp_wt_open, warp_wt_read, warp_wt_write
+    warp_client_poll, warp_server_poll, warp_wt_finish, warp_wt_open, warp_wt_read, warp_wt_write,
+    warp_wt_reset, warp_wt_stop_sending, warp_wt_session_of
+};
+pub use self::protected::{
+    packet_io_pending, packet_confirm, packet_io_new, packet_idle, packet_deadline, packet_close,
+    packet_receive, packet_timeout, packet_client_poll, packet_server_poll, packet_wt_write,
+    packet_datagram, packet_receive_from, packet_route_poll
 };
 use self::driver::{Driver, driver_new};
 use @vesper/warp-tls::QuicTls;
-use @vesper/warp-tls::params::TransportParameterError;
+use @vesper/warp-tls::params::{TransportParameterError, TransportParameters, params_decode};
 use self::streams::{WarpError, transport, warp_accept};
 use @vesper/warp::{PeerParams, RecvErr};
 use @vesper/prism-h3::{
-    ClientCore, EncoderConfig, H3ConfigAbi, ServerCore, Settings, client_core_check_open_session,
-    client_core_new, client_core_register_request, server_core_accept_session_establish,
-    server_core_accept_session_send, server_core_new, server_core_send_whole
+    ClientCore, EncoderConfig, H3ConfigAbi, ServerCore, Settings, client_core_new, server_core_new
 };
-use @vesper/prism-h3::pool::{
-    HEV_CLIENT_RESPONSE, HEV_CLIENT_SESSION_EST, HEV_CONNECT, HEV_REQUEST, SEV_STREAM
-};
+use self::events::EventKind;
 
 pub fn driver_attach(
     inout tls: QuicTls,
@@ -28,7 +35,41 @@ pub fn driver_attach(
     driver_new(sink io, cfg)
 }
 
+// Use the exact local transport parameters authenticated by TLS. This
+// also enables QUIC DATAGRAM when both endpoints advertised support.
+pub fn driver_attach_params(
+    inout tls: QuicTls,
+    in local_params: Slice[u8],
+    slots: u64,
+    cfg: H3ConfigAbi
+) -> Driver eff [Fail[WarpError], Fail[TransportParameterError]] {
+    let p = params_decode(in local_params, tls.server);
+    let local = local_credit(p);
+    let mut io = warp_attach(inout tls, local, slots);
+    io.local_datagram = p.max_datagram_frame_size;
+    driver_new(sink io, cfg)
+}
+
+pub fn local_credit(p: TransportParameters) -> PeerParams {
+    PeerParams {
+        initial_max_data: p.initial_max_data,
+        initial_max_stream_data_bidi_local: p.initial_max_stream_data_bidi_local,
+        initial_max_stream_data_bidi_remote: p.initial_max_stream_data_bidi_remote,
+        initial_max_stream_data_uni: p.initial_max_stream_data_uni,
+        initial_max_streams_bidi: p.initial_max_streams_bidi,
+        initial_max_streams_uni: p.initial_max_streams_uni
+    }
+}
+
 test {
+    use @vesper/prism-h3::{TransportError, SessionError, h3_code_webtransport};
+    use @vesper/warp::FrameErr;
+    use self::streams::{
+        StreamEvent, warp_stream_event, warp_reset, warp_stage, warp_ack, warp_known
+    };
+    use @vesper/prism-router::{RouterLimits, RouteFault, router_core_new, router_core_insert};
+    use @vesper/prism-target::{TargetLimits, Utf8Policy};
+
     fn params() -> PeerParams {
         PeerParams {
             initial_max_data: 8192,
@@ -40,17 +81,101 @@ test {
         }
     }
 
+    fn test_datagram_limits_and_both_rfc9221_forms() -> bool {
+        handle Fail[WarpError] in {
+            let mut t = transport(true, params(), params(), 16);
+            let payload = "\x31\x01a\x30b".as_bytes();
+            let disabled = warp_receive(inout t, in payload);
+            t.local_datagram = 3;
+            let ok = warp_receive(inout t, in payload);
+            let too_big = warp_receive(inout t, in "\x31\x02ab".as_bytes());
+            disabled == Result::Err(WarpError::DatagramLimit)
+                && ok == Result::Ok(())
+                && too_big == disabled
+                && t.datagrams.len() == 2
+                && t.contents.as_slice().eq(in "ab".as_bytes())
+                && warp_receive(inout t, in "\x31\x02a".as_bytes()) != ok
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_bidirectional_stream_credit_recycles_one_slot() -> bool {
+        handle Fail[WarpError] in {
+            let mut p = params();
+            p.initial_max_streams_bidi = 1;
+            p.initial_max_streams_uni = 0;
+            let mut a = transport(false, p, p, 2);
+            let mut b = transport(true, p, p, 2);
+            let mut wire = ChunkSeq::new[u8]();
+            wire.resize(64, 0);
+            let mut dst = ChunkSeq::new[u8]();
+            dst.resize(4, 0);
+            let mut ok = true;
+            for i in 0..96 {
+                let id = i *% 4;
+                ok = ok && warp_open(inout a, false) == Result::Ok(id);
+                let sent = warp_write(inout a, id, in "x".as_bytes(), inout wire.as_slice_mut());
+                warp_finish(inout a, id);
+                let n = warp_control(inout a, inout wire[sent.used..64]);
+                ok = ok
+                    && sent.len == 1
+                    && n > 0
+                    && warp_receive(inout b, in wire[0..sent.used +% n]) == Result::Ok(())
+                    && warp_accept(inout b) == Option::Some(id);
+                let read = warp_read(inout b, id, inout dst.as_slice_mut());
+                ok = ok && read.fin && read.len == 1 && dst.try_get(0) == Option::Some(120);
+                warp_finish(inout b, id);
+                // A one-byte buffer cannot commit the FIN or MAX_STREAMS.
+                ok = ok
+                    && warp_control(inout b, inout wire[0..1]) == 0
+                    && b.local.initial_max_streams_bidi == i +% 1;
+                let size = warp_control(inout b, inout wire.as_slice_mut());
+                ok = ok
+                    && warp_receive(inout a, in wire[0..size]) == Result::Ok(())
+                    && warp_read(inout a, id, inout dst.as_slice_mut()).fin
+                    && warp_control(inout a, inout wire.as_slice_mut()) == 0;
+                if i > 0 {
+                    // A delayed copy of stream zero must never populate
+                    // the newest stream's ring or consume more credit.
+                    ok = ok
+                        && warp_receive(inout b, in "\x0b\x00\x01x".as_bytes()) == Result::Ok(());
+                }
+                if !ok {
+                    break;
+                }
+            }
+            ok
+                && a.streams.len() == 1
+                && b.streams.len() == 1
+                && b.data.len() == p.initial_max_stream_data_bidi_remote
+                && b.highest == 96
+                && a.peer.initial_max_streams_bidi == 97
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
     fn test_reordering_duplicate_fin_and_implicit_stream_open() -> bool {
         handle Fail[WarpError] in {
             let mut t = transport(true, params(), params(), 16);
+            t.track_delivery = true;
             let mut buf = ChunkSeq::new[u8]();
             buf.resize(8, 0);
             let tail = warp_receive(inout t, in "\x0f\x04\x03\x03def".as_bytes());
+            let opened = warp_stream_event(inout t) == Option::Some(StreamEvent::Opened(0))
+                && warp_stream_event(inout t) == Option::Some(StreamEvent::Opened(4))
+                && warp_stream_event(inout t) == Option::None;
             let gap = warp_read(inout t, 4, inout buf.as_slice_mut());
             let head = warp_receive(inout t, in "\x0a\x04\x03abc".as_bytes());
             let dup = warp_receive(inout t, in "\x0f\x04\x03\x03def".as_bytes());
             let r = warp_read(inout t, 4, inout buf.as_slice_mut());
             tail == Result::Ok(())
+                && opened
+                && warp_stream_event(inout t) == Option::Some(StreamEvent::Readable(4))
+                && warp_stream_event(inout t) == Option::None
                 && head == tail
                 && dup == head
                 && gap.len == 0
@@ -78,11 +203,227 @@ test {
             let mut t = transport(true, p, params(), 16);
             warp_receive(inout t, in "\x0a\x03\x01x".as_bytes())
                 == Result::Err(WarpError::InvalidDirection)
+                && warp_receive(inout t, in "\x15\x03\x00".as_bytes())
+                    == Result::Err(WarpError::InvalidDirection)
                 && warp_receive(inout t, in "\x0a\x10\x01x".as_bytes())
                     == Result::Err(WarpError::StreamBounds)
                 && warp_receive(inout t, in "\x0a\x00\x03abc".as_bytes()) == Result::Ok(())
                 && warp_receive(inout t, in "\x04\x04\x00\x02".as_bytes())
                     == Result::Err(WarpError::ReceiveLimits(RecvErr::FlowControl))
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_sliding_credit_and_ring_wrap() -> bool {
+        handle Fail[WarpError] in {
+            let mut p = params();
+            p.initial_max_data = 4;
+            p.initial_max_stream_data_bidi_remote = 4;
+            let mut a = transport(false, params(), p, 16);
+            let mut b = transport(true, p, params(), 16);
+            let mut wire = ChunkSeq::new[u8]();
+            wire.resize(32, 0);
+            let mut dst = ChunkSeq::new[u8]();
+            dst.resize(4, 0);
+            let opened = warp_open(inout a, false) == Result::Ok(0);
+            let mut ok = opened;
+            for i in 0..6 {
+                let w = warp_write(inout a, 0, in "abcd!".as_bytes(), inout wire.as_slice_mut());
+                ok = ok
+                    && w.len == 4
+                    && warp_receive(inout b, in wire[0..w.used]) == Result::Ok(());
+                let blocked = warp_write(inout a, 0, in "!".as_bytes(), inout wire.as_slice_mut());
+                let read = warp_read(inout b, 0, inout dst.as_slice_mut());
+                ok = ok
+                    && blocked.len == 0
+                    && read.len == 4
+                    && dst.as_slice().eq(in "abcd".as_bytes());
+                // The first tiny packet fits neither grant, the second
+                // fits only MAX_DATA. MAX_STREAM_DATA is still pending.
+                let empty = warp_control(inout b, inout wire[0..1]);
+                let connection = warp_control(inout b, inout wire[0..2]);
+                ok = ok
+                    && empty == 0
+                    && connection == 2
+                    && warp_receive(inout a, in wire[0..connection]) == Result::Ok(());
+                let stream = warp_control(inout b, inout wire.as_slice_mut());
+                ok = ok
+                    && stream == 3
+                    && warp_receive(inout a, in wire[0..stream]) == Result::Ok(());
+                ok = ok && b.data.len() == 4 && b.consumed == (i +% 1) *% 4;
+            }
+            ok && warp_control(inout b, inout wire.as_slice_mut()) == 0
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_blocked_frames_report_once_per_limit() -> bool {
+        handle Fail[WarpError] in {
+            let mut p = params();
+            p.initial_max_data = 2;
+            p.initial_max_stream_data_bidi_remote = 1;
+            p.initial_max_streams_bidi = 1;
+            p.initial_max_streams_uni = 0;
+            let mut t = transport(false, params(), p, 16);
+            let mut buf = ChunkSeq::new[u8]();
+            buf.resize(32, 0);
+            if warp_open(inout t, false) != Result::Ok(0) {
+                return false;
+            }
+            for _ in 0..2 {
+                if warp_open(inout t, false) != Result::Err(TransportError::NotReady)
+                    || warp_open(inout t, true) != Result::Err(TransportError::NotReady)
+                {
+                    return false;
+                }
+            }
+            let first = warp_write(inout t, 0, in "abc".as_bytes(), inout buf.as_slice_mut());
+            let tiny = warp_control(inout t, inout buf[0..1]);
+            let n = warp_control(inout t, inout buf.as_slice_mut());
+            if first.len != 1
+                || tiny != 0
+                || !buf[0..n].eq(in "\x16\x01\x17\x00\x15\x00\x01".as_bytes())
+                || warp_control(inout t, inout buf.as_slice_mut()) != 0
+            {
+                return false;
+            }
+            let stream = warp_receive(inout t, in "\x11\x00\x03\x12\x02\x13\x01".as_bytes());
+            let second = warp_write(inout t, 0, in "bc".as_bytes(), inout buf.as_slice_mut());
+            let m = warp_control(inout t, inout buf.as_slice_mut());
+            if stream != Result::Ok(())
+                || second.len != 1
+                || !buf[0..m].eq(in "\x14\x02".as_bytes())
+                || warp_control(inout t, inout buf.as_slice_mut()) != 0
+            {
+                return false;
+            }
+            let connection = warp_receive(inout t, in "\x10\x03".as_bytes());
+            let third = warp_write(inout t, 0, in "cd".as_bytes(), inout buf.as_slice_mut());
+            let k = warp_control(inout t, inout buf.as_slice_mut());
+            connection == Result::Ok(())
+                && third.len == 1
+                && buf[0..k].eq(in "\x15\x00\x03".as_bytes())
+                && warp_open(inout t, false) == Result::Ok(4)
+                && warp_open(inout t, true) == Result::Ok(2)
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn direct_delivery(fin_first: bool) -> bool eff [Fail[WarpError], Fail[FrameErr]] {
+        let mut t = transport(false, params(), params(), 16);
+        t.track_delivery = true;
+        let id = match warp_open(inout t, true) {
+            Result::Ok(id) => id,
+            Result::Err(_) => return false,
+        };
+        let mut data = ChunkSeq::new[u8]();
+        data.resize(32, 0);
+        let w = warp_write(inout t, id, in "body".as_bytes(), inout data.as_slice_mut());
+        warp_finish(inout t, id);
+        let mut fin = ChunkSeq::new[u8]();
+        fin.resize(32, 0);
+        let n = warp_control(inout t, inout fin.as_slice_mut());
+        if w.len != 4 || n == 0 {
+            return false;
+        }
+        if fin_first {
+            warp_ack(inout t, in fin[0..n]);
+        } else {
+            warp_ack(inout t, in data[0..w.used]);
+        }
+        let mut scratch = ChunkSeq::new[u8]();
+        scratch.resize(32, 0);
+        let _ = warp_control(inout t, inout scratch.as_slice_mut());
+        if warp_stream_event(inout t) != Option::None || !warp_known(in t, id, false) {
+            return false;
+        }
+        if fin_first {
+            warp_ack(inout t, in data[0..w.used]);
+        } else {
+            warp_ack(inout t, in fin[0..n]);
+        }
+        warp_stream_event(inout t) == Option::Some(StreamEvent::Finished(id))
+            && warp_stream_event(inout t) == Option::None
+    }
+
+    fn test_scheduled_direct_delivery_waits_for_data_and_fin() -> bool {
+        handle Fail[WarpError] in {
+            handle Fail[FrameErr] in {
+                direct_delivery(false) && direct_delivery(true)
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_connection_credit_wakes_a_blocked_writer_once() -> bool {
+        handle Fail[WarpError] in {
+            let mut p = params();
+            p.initial_max_data = 1;
+            let mut t = transport(false, params(), p, 16);
+            t.track_delivery = true;
+            let mut buf = ChunkSeq::new[u8]();
+            buf.resize(16, 0);
+            let opened = warp_open(inout t, false) == Result::Ok(0)
+                && warp_open(inout t, false) == Result::Ok(4);
+            let a = warp_stage(inout t, 0, in "a".as_bytes(), inout buf.as_slice_mut());
+            let b = warp_stage(inout t, 4, in "b".as_bytes(), inout buf.as_slice_mut());
+            warp_reset(inout t, 0, 0);
+            let freed = warp_stream_event(inout t) == Option::Some(StreamEvent::Writable(4))
+                && warp_stream_event(inout t) == Option::None;
+            let c = warp_stage(inout t, 4, in "b".as_bytes(), inout buf.as_slice_mut());
+            opened
+                && a.len == 1
+                && b.len == 0
+                && freed
+                && c.len == 1
+                && warp_open(inout t, false) == Result::Ok(8)
+                && warp_stage(inout t, 8, in "c".as_bytes(), inout buf.as_slice_mut()).len == 0
+                && warp_receive(inout t, in "\x10\x02\x10\x02".as_bytes()) == Result::Ok(())
+                && warp_stream_event(inout t) == Option::Some(StreamEvent::Writable(8))
+                && warp_stream_event(inout t) == Option::None
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_reset_reclaims_connection_credit_once() -> bool {
+        handle Fail[WarpError] in {
+            let mut p = params();
+            p.initial_max_data = 4;
+            let mut t = transport(true, p, params(), 16);
+            t.track_delivery = true;
+            let mut buf = ChunkSeq::new[u8]();
+            buf.resize(16, 0);
+            let first = warp_receive(inout t, in "\x0a\x00\x01x".as_bytes());
+            let read = warp_read(inout t, 0, inout buf.as_slice_mut());
+            let reset = warp_receive(inout t, in "\x04\x00\x00\x04".as_bytes());
+            let dup = warp_receive(inout t, in "\x04\x00\x00\x04".as_bytes());
+            let n = warp_control(inout t, inout buf.as_slice_mut());
+            first == Result::Ok(())
+                && reset == first
+                && dup == first
+                && read.len == 1
+                && t.consumed == 4
+                && n == 2
+                && t.advertised == 8
+                && warp_stream_event(inout t) == Option::Some(StreamEvent::Opened(0))
+                && warp_stream_event(inout t) == Option::Some(StreamEvent::Readable(0))
+                && warp_stream_event(inout t)
+                    == Option::Some(StreamEvent::PeerReset { stream_id: 0, error_code: 0 })
+                && warp_stream_event(inout t) == Option::None
+                && warp_receive(inout t, in "\x0a\x04\x04test".as_bytes()) == first
         } with {
             return ok => ok,
             raise(_, _) => false,
@@ -143,14 +484,6 @@ test {
         false
     }
 
-    fn field(inout bytes: ChunkSeq[u8], inout meta: ChunkSeq[u64], in name: Str, in value: Str) {
-        bytes.extend(in name.as_bytes());
-        bytes.extend(in value.as_bytes());
-        meta.push(name.len());
-        meta.push(value.len());
-        meta.push(0);
-    }
-
     fn loopback(wt: bool) -> bool eff [Fail[WarpError]] {
         let cfg = config();
         let client = transport(false, params(), params(), 16);
@@ -165,93 +498,120 @@ test {
         {
             return false;
         }
-        let mut bytes = ChunkSeq::new[u8]();
-        let mut meta = ChunkSeq::new[u64]();
-        if wt {
-            if client_core_check_open_session(in c, true, true, true) != Result::Ok(()) {
-                return false;
-            }
-            field(inout bytes, inout meta, in ":method", in "CONNECT");
-            field(inout bytes, inout meta, in ":protocol", in "webtransport");
+        let mut headers = headers_new();
+        headers_add(inout headers, in "x-test".as_bytes(), in "one".as_bytes(), false);
+        headers_add(inout headers, in "x-test".as_bytes(), in "two".as_bytes(), true);
+        let request = if wt {
+            warp_request(
+                inout cd,
+                inout c,
+                in "CONNECT".as_bytes(),
+                in "https".as_bytes(),
+                in "test.example".as_bytes(),
+                in "/".as_bytes(),
+                in "webtransport".as_bytes(),
+                in headers,
+                in "".as_bytes(),
+                false
+            )
         } else {
-            field(inout bytes, inout meta, in ":method", in "GET");
-        }
-        field(inout bytes, inout meta, in ":scheme", in "https");
-        field(inout bytes, inout meta, in ":authority", in "test.example");
-        field(inout bytes, inout meta, in ":path", in "/");
-        let id = match warp_open(inout cd.io, false) {
+            warp_request(
+                inout cd,
+                inout c,
+                in "POST".as_bytes(),
+                in "https".as_bytes(),
+                in "test.example".as_bytes(),
+                in "/".as_bytes(),
+                in "".as_bytes(),
+                in headers,
+                in "body".as_bytes(),
+                false
+            )
+        };
+        let id = match request {
             Result::Ok(v) => v,
             Result::Err(_) => return false,
         };
-        client_core_register_request(
-            inout c,
-            inout cd.enc,
-            in cd.huff,
-            id,
-            !wt,
-            false,
-            wt,
-            wt,
-            wt,
-            in bytes.as_slice(),
-            in meta.as_slice(),
-            in "".as_bytes()
-        );
         if !exchange(inout cd, inout c, inout sd, inout s) {
             return false;
         }
-        bytes.clear();
-        meta.clear();
+        let mut events = warp_events(inout s.conn);
+        let req = next_event(inout events);
+        let mut cursor = req.headers;
+        let first = match next_field(in events, inout cursor) {
+            Option::Some(f) => event_bytes(in events, f.value),
+            Option::None => return false,
+        };
+        let second = match next_field(in events, inout cursor) {
+            Option::Some(f) => event_bytes(in events, f.value),
+            Option::None => return false,
+        };
+        let path = event_bytes(in events, req.path);
+        if !first.as_slice().eq(in "one".as_bytes())
+            || !second.as_slice().eq(in "two".as_bytes())
+            || req.id != id
+            || !path.as_slice().eq(in "/".as_bytes())
+        {
+            return false;
+        }
+        let mut drained = warp_events(inout s.conn);
+        let empty = next_event(inout drained);
+        if empty.kind != EventKind::NoEvent {
+            return false;
+        }
         if !wt {
-            if s.conn.hev.kinds.try_get(0) != Option::Some(HEV_REQUEST) {
+            let body = event_bytes(in events, req.body);
+            let method = event_bytes(in events, req.method);
+            if req.kind != EventKind::Request
+                || req.content_length != Option::Some(4)
+                || !method.as_slice().eq(in "POST".as_bytes())
+                || !body.as_slice().eq(in "body".as_bytes())
+            {
                 return false;
             }
-            let sent = server_core_send_whole(
-                inout s,
-                inout sd.enc,
-                inout sd.dec,
-                in sd.huff,
-                id,
-                200,
-                in bytes.as_slice(),
-                in meta.as_slice(),
-                in "ok".as_bytes()
-            );
-            return sent == Result::Ok(())
-                && exchange(inout cd, inout c, inout sd, inout s)
-                && c.conn.hev.kinds.try_get(0) == Option::Some(HEV_CLIENT_RESPONSE)
-                && c.conn.hev.bytes.try_get(c.conn.hev.bytes.len() -% 1) == Option::Some(107);
+            if warp_response(inout sd, inout s, id, 200, in headers, in "ok".as_bytes())
+                != Result::Ok(())
+                || !exchange(inout cd, inout c, inout sd, inout s)
+            {
+                return false;
+            }
+            let mut replies = warp_events(inout c.conn);
+            let reply = next_event(inout replies);
+            let content = event_bytes(in replies, reply.body);
+            return reply.kind == EventKind::Response
+                && reply.status == 200
+                && reply.id == id
+                && content.as_slice().eq(in "ok".as_bytes());
         }
-        if s.conn.hev.kinds.try_get(0) != Option::Some(HEV_CONNECT) {
-            return false;
-        }
-        if server_core_accept_session_send(
-            inout s,
-            inout sd.enc,
-            in sd.huff,
-            id,
-            in bytes.as_slice(),
-            in meta.as_slice()
-        )
-            != Result::Ok(())
+        if req.kind != EventKind::Connect
+            || !req.webtransport
+            || warp_accept_session(inout sd, inout s, id, in headers) != Result::Ok(())
+            || !exchange(inout cd, inout c, inout sd, inout s)
         {
             return false;
         }
-        server_core_accept_session_establish(inout s, id);
-        if !exchange(inout cd, inout c, inout sd, inout s)
-            || c.conn.hev.kinds.try_get(0) != Option::Some(HEV_CLIENT_SESSION_EST)
-        {
+        let mut replies = warp_events(inout c.conn);
+        let opened = next_event(inout replies);
+        if opened.kind != EventKind::SessionEstablished || opened.id != id {
             return false;
         }
         let stream = match warp_wt_open(inout sd, inout s.conn, id, true) {
             Result::Ok(v) => v,
             Result::Err(_) => return false,
         };
-        if !exchange(inout cd, inout c, inout sd, inout s)
-            || c.conn.sev.kinds.try_get(0) != Option::Some(SEV_STREAM)
+        if !exchange(inout cd, inout c, inout sd, inout s) {
+            return false;
+        }
+        let mut sessions = warp_events(inout c.conn);
+        let arrival = next_event(inout sessions);
+        if arrival.kind != EventKind::SessionStream
+            || arrival.id != id
+            || arrival.stream_id != stream
+            || !arrival.bidi
         {
             return false;
         }
+        let mut bytes = ChunkSeq::new[u8]();
         bytes.resize(64, 0);
         let w = match warp_wt_write(
             inout sd,
@@ -270,13 +630,28 @@ test {
         {
             return false;
         }
-        match warp_wt_read(inout cd, inout c.conn, stream, inout bytes.as_slice_mut()) {
-            Result::Ok(r) =>
-                r.fin
-                    && r.bytes == 2
-                    && bytes.try_get(0) == Option::Some(119)
-                    && bytes.try_get(1) == Option::Some(116),
-            Result::Err(_) => false,
+        let read = match warp_wt_read(inout cd, inout c.conn, stream, inout bytes.as_slice_mut()) {
+            Result::Ok(r) => r,
+            Result::Err(_) => return false,
+        };
+        // The server finished its half. The client's sending half is
+        // still live and can end with an application reset.
+        let code: u32 = 31;
+        if !read.fin
+            || !bytes[0..read.bytes].eq(in "wt".as_bytes())
+            || warp_wt_session_of(in c.conn, stream) != Option::Some(id)
+            || warp_wt_stop_sending(inout cd, inout c.conn, stream, code) != Result::Ok(())
+            || warp_wt_reset(inout cd, inout c.conn, stream, code) != Result::Ok(())
+            || warp_wt_session_of(in c.conn, stream) != Option::None
+            || !exchange(inout cd, inout c, inout sd, inout s)
+        {
+            return false;
+        }
+        match warp_wt_read(inout sd, inout s.conn, stream, inout bytes.as_slice_mut()) {
+            Result::Err(SessionError::StreamReset(error)) =>
+                error == h3_code_webtransport(code)
+                    && warp_wt_session_of(in s.conn, stream) == Option::None,
+            _ => false,
         }
     }
 
@@ -292,6 +667,148 @@ test {
     fn test_webtransport_connect_server_stream_and_fin() -> bool {
         handle Fail[WarpError] in {
             loopback(true)
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn dispatch_case(
+        in path: Str,
+        expected: u64,
+        budget: u64,
+        reject: bool
+    ) -> bool eff [Fail[WarpError], Fail[RouteFault]] {
+        let mut router = router_core_new(RouterLimits {
+            max_routes: 8,
+            max_route_segments: 8,
+            max_match_work: budget
+        });
+        if router_core_insert(inout router, in "GET".as_bytes(), in "/ok".as_bytes())
+            != Result::Ok(0)
+        {
+            return false;
+        }
+        let limits = TargetLimits {
+            max_target_bytes: 256,
+            max_segments: 8,
+            max_query_entries: 8,
+            utf8: Utf8Policy::Require
+        };
+        let cfg = config();
+        let mut cd = driver_new(sink transport(false, params(), params(), 16), cfg);
+        let mut sd = driver_new(sink transport(true, params(), params(), 16), cfg);
+        let mut c = client_core_new(cfg);
+        let mut s = server_core_new(cfg);
+        if !exchange(inout cd, inout c, inout sd, inout s) {
+            return false;
+        }
+        let headers = headers_new();
+        let id = match warp_request(
+            inout cd,
+            inout c,
+            in "POST".as_bytes(),
+            in "https".as_bytes(),
+            in "test.example".as_bytes(),
+            in path.as_bytes(),
+            in "".as_bytes(),
+            in headers,
+            in "".as_bytes(),
+            false
+        ) {
+            Result::Ok(v) => v,
+            Result::Err(_) => return false,
+        };
+        if !exchange(inout cd, inout c, inout sd, inout s) {
+            return false;
+        }
+        let mut batch = prism_start(inout s);
+        match prism_next(inout batch, inout sd, inout s, limits) {
+            Option::Some(req) => {
+                if reject {
+                    if !prism_respond(
+                        inout batch,
+                        inout sd,
+                        inout s,
+                        id,
+                        403,
+                        in headers,
+                        in "".as_bytes(),
+                        true
+                    )
+                        || prism_respond(
+                            inout batch,
+                            inout sd,
+                            inout s,
+                            id,
+                            200,
+                            in headers,
+                            in "".as_bytes(),
+                            false
+                        )
+                    {
+                        return false;
+                    }
+                } else {
+                    match prism_route(inout batch, inout sd, inout s, in req, in router) {
+                        Option::Some(_) => return false,
+                        Option::None => {},
+                    }
+                }
+            },
+            Option::None => if expected != 400 {
+                return false;
+            },
+        }
+        if batch.report.answered != 1
+            || batch.report.reset != 0
+            || batch.report.goaway != reject
+            || !exchange(inout cd, inout c, inout sd, inout s)
+        {
+            return false;
+        }
+        let mut responses = warp_events(inout c.conn);
+        loop {
+            let event = next_event(inout responses);
+            if event.kind == EventKind::NoEvent {
+                return false;
+            }
+            if event.kind == EventKind::Response {
+                if event.id != id || event.status != expected {
+                    return false;
+                }
+                if expected != 405 {
+                    return true;
+                }
+                let mut fields = event.headers;
+                while fields.count > 0 {
+                    let field = match next_field(in responses, inout fields) {
+                        Option::Some(value) => value,
+                        Option::None => return false,
+                    };
+                    let name = event_bytes(in responses, field.name);
+                    if name.as_slice().eq(in "allow".as_bytes()) {
+                        let value = event_bytes(in responses, field.value);
+                        return value.as_slice().eq(in "GET, HEAD".as_bytes());
+                    }
+                }
+                return false;
+            }
+        }
+    }
+
+    fn test_prism_middleware_and_dispatch_statuses() -> bool {
+        handle Fail[WarpError] in {
+            handle Fail[RouteFault] in {
+                dispatch_case(in "/bad%2fpath", 400, 16, false)
+                    && dispatch_case(in "/other", 404, 16, false)
+                    && dispatch_case(in "/ok", 405, 16, false)
+                    && dispatch_case(in "/ok", 500, 1, false)
+                    && dispatch_case(in "/ok", 403, 16, true)
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
         } with {
             return ok => ok,
             raise(_, _) => false,

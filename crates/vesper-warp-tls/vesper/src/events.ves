@@ -1,0 +1,93 @@
+// One queue per connection. Callers already hold the owning connection
+// handle and can read its close reason after the terminal notification.
+pub copy enum ConnectionEvent {
+    Accepted,
+    Retried,
+    ZeroRttAccepted,
+    ZeroRttRejected,
+    HandshakeComplete,
+    HandshakeConfirmed,
+    TokenStored,
+    PeerMigrated,
+    PathValidated,
+    PathFailed,
+    MovedToPreferredAddress,
+    ConnectionClosed
+}
+
+const EVENT_CAPACITY: u64 = 32;
+
+pub struct EventQueue {
+    entries: ChunkSeq[ConnectionEvent],
+    head: u64,
+    count: u64,
+    dropped: u64,
+    closed: bool
+}
+
+pub fn queue() -> EventQueue {
+    EventQueue {
+        entries: ChunkSeq::new[ConnectionEvent](),
+        head: 0,
+        count: 0,
+        dropped: 0,
+        closed: false
+    }
+}
+
+// Preserve the oldest notifications if a caller stops draining. The
+// terminal event is generated separately so it can never be dropped.
+pub fn notify(inout q: EventQueue, event: ConnectionEvent) {
+    if q.closed {
+        return;
+    }
+    if q.count == EVENT_CAPACITY {
+        q.dropped = q.dropped +% 1;
+        return;
+    }
+    let at = (q.head +% q.count) % EVENT_CAPACITY;
+    if at == q.entries.len() {
+        q.entries.push(event);
+    } else {
+        q.entries.try_set(at, event);
+    }
+    q.count = q.count +% 1;
+}
+
+pub fn poll(inout q: EventQueue, terminal: bool) -> Option[ConnectionEvent] {
+    if q.count > 0 {
+        let value = q.entries.try_get(q.head);
+        q.head = (q.head +% 1) % EVENT_CAPACITY;
+        q.count = q.count -% 1;
+        return value;
+    }
+    if terminal && !q.closed {
+        q.closed = true;
+        return Option::Some(ConnectionEvent::ConnectionClosed);
+    }
+    Option::None
+}
+
+test {
+    fn test_event_queue_wrap_and_terminal_delivery() -> bool {
+        let mut q = queue();
+        for _ in 0..EVENT_CAPACITY {
+            notify(inout q, ConnectionEvent::TokenStored);
+        }
+        notify(inout q, ConnectionEvent::PathFailed);
+        if poll(inout q, false) != Option::Some(ConnectionEvent::TokenStored) {
+            return false;
+        }
+        notify(inout q, ConnectionEvent::PathValidated);
+        for _ in 1..EVENT_CAPACITY {
+            if poll(inout q, true) != Option::Some(ConnectionEvent::TokenStored) {
+                return false;
+            }
+        }
+        q.entries.len() == EVENT_CAPACITY
+            && q.dropped == 1
+            && poll(inout q, true) == Option::Some(ConnectionEvent::PathValidated)
+            && poll(inout q, true) == Option::Some(ConnectionEvent::ConnectionClosed)
+            && poll(inout q, true) == Option::None
+    }
+}

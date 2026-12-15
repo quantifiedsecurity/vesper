@@ -191,7 +191,7 @@ impl Frame {
 
 /// Reads the stream type at the start of a unidirectional stream.
 pub fn stream_type(buf: &[u8]) -> Option<(u64, usize)> {
-    vesper_warp::varint::decode(buf).ok()
+    port::h3_stream_type(buf).map(|n| (n.value, n.used as usize))
 }
 
 // ---------------------------------------------------------------------

@@ -1,0 +1,176 @@
+// TLS reference names are either ASCII DNS identifiers or literal IP
+// addresses. Only DNS identifiers appear on the wire in server_name.
+// Keep IP comparison in octets so alternate IPv6 spellings are equivalent.
+use @vesper/aegis::pki_der::byte_at;
+use @vesper/aegis::pki_names::{ascii_lower, dns_valid};
+
+const DOT: u64 = 0x2e;
+const COLON: u64 = 0x3a;
+const ZERO: u64 = 0x30;
+const NINE: u64 = 0x39;
+const LOWER_A: u64 = 0x61;
+const LOWER_F: u64 = 0x66;
+const LOWER_X: u64 = 0x78;
+const DECIMAL: u64 = 10;
+const HEX: u64 = 16;
+const MAX_BYTE: u64 = 255;
+const IPV4_BYTES: u64 = 4;
+const IPV6_BYTES: u64 = 16;
+const MAX_IP_TEXT: u64 = 45;
+const MAX_DNS_TEXT: u64 = 253;
+const MAX_HEX_DIGITS: u64 = 4;
+const BYTE_BITS: u64 = 8;
+const DOUBLE_COLON: u64 = 2;
+
+fn digit(c: u64) -> u64 {
+    if c >= ZERO && c <= NINE {
+        return c -% ZERO;
+    }
+    let lower = ascii_lower(c);
+    if lower >= LOWER_A && lower <= LOWER_F {
+        return lower -% LOWER_A +% DECIMAL;
+    }
+    HEX
+}
+
+// The TLS reference syntax also excludes final hexadecimal numeric
+// labels. Aegis uses a different syntax for presented DNS names.
+pub fn dns_length(in text: Slice[u8]) -> u64 {
+    if text.len() > MAX_DNS_TEXT || text.try_get(0) == Option::None {
+        return 0;
+    }
+    let mut end = text.len();
+    if byte_at(in text, end -% 1) == DOT {
+        end = end -% 1;
+    }
+    if !dns_valid(in text, 0, end, false, false) {
+        return 0;
+    }
+    let mut start = end;
+    while start > 0 && byte_at(in text, start -% 1) != DOT {
+        start = start -% 1;
+    }
+    if byte_at(in text, start) == ZERO && ascii_lower(byte_at(in text, start +% 1)) == LOWER_X {
+        for i in (start +% 2)..end {
+            if digit(byte_at(in text, i)) == HEX {
+                return end;
+            }
+        }
+        return 0;
+    }
+    end
+}
+
+fn v4(in text: Slice[u8], inout dst: ChunkSeq[u8]) -> bool {
+    let mut at: u64 = 0;
+    for part in 0..IPV4_BYTES {
+        if part > 0 {
+            if at == text.len() || byte_at(in text, at) != DOT {
+                return false;
+            }
+            at = at +% 1;
+        }
+        let start = at;
+        let mut value: u64 = 0;
+        while at < text.len() && byte_at(in text, at) != DOT {
+            let d = digit(byte_at(in text, at));
+            if d >= DECIMAL || (at > start && value == 0) {
+                return false;
+            }
+            value = value *% DECIMAL +% d;
+            if value > MAX_BYTE {
+                return false;
+            }
+            at = at +% 1;
+        }
+        if at == start {
+            return false;
+        }
+        dst.push(wrapping_u8(value));
+    }
+    at == text.len()
+}
+
+// One side of a compressed address, or an entire uncompressed address.
+// A dotted quad is only permitted at the end of the complete address.
+fn words(in text: Slice[u8], tail: bool, inout dst: ChunkSeq[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at < text.len() {
+        if at != 0 {
+            at = at +% 1;
+        }
+        let start = at;
+        let mut word: u64 = 0;
+        while at < text.len() && byte_at(in text, at) != COLON {
+            let c = byte_at(in text, at);
+            if c == DOT {
+                return tail && v4(in text[start..text.len()], inout dst);
+            }
+            let d = digit(c);
+            if d == HEX || at -% start >= MAX_HEX_DIGITS {
+                return false;
+            }
+            word = word *% HEX +% d;
+            at = at +% 1;
+        }
+        if start == at {
+            return false;
+        }
+        dst.push(wrapping_u8(word >> BYTE_BITS));
+        dst.push(wrapping_u8(word));
+    }
+    true
+}
+
+// Empty means the original reference is not a literal IP address.
+pub fn ip_address(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut head = ChunkSeq::new[u8]();
+    if text.len() > MAX_IP_TEXT {
+        return head;
+    }
+    let mut colon = false;
+    for at in 0..text.len() {
+        if byte_at(in text, at) == COLON {
+            colon = true;
+            if at +% 1 < text.len() && byte_at(in text, at +% 1) == COLON {
+                let mut tail = ChunkSeq::new[u8]();
+                if words(in text[0..at], false, inout head)
+                    && words(in text[at +% DOUBLE_COLON..text.len()], true, inout tail)
+                    && head.len() +% tail.len() < IPV6_BYTES
+                {
+                    head.resize(IPV6_BYTES -% tail.len(), 0);
+                    head.extend(in tail.as_slice());
+                    return head;
+                }
+                return ChunkSeq::new[u8]();
+            }
+        }
+    }
+    if colon {
+        if words(in text, true, inout head) && head.len() == IPV6_BYTES {
+            return head;
+        }
+    } else if v4(in text, inout head) {
+        return head;
+    }
+    ChunkSeq::new[u8]()
+}
+
+test {
+    fn invalid_literal(in text: Str) -> bool {
+        let address = ip_address(in text.as_bytes());
+        address.try_get(0) == Option::None
+    }
+
+    fn test_reference_identity_ipv6_compression_and_strict_ipv4_tail() -> bool {
+        let a = ip_address(in "2001:db8::192.0.2.1".as_bytes());
+        let b = ip_address(in "2001:DB8:0:0:0:0:C000:0201".as_bytes());
+        a.len() == IPV6_BYTES
+            && a.as_slice().eq(in b.as_slice())
+            && invalid_literal(in "1:2:3:4:5:6:7:8::")
+            && invalid_literal(in "1:::2")
+            && invalid_literal(in "::1:2:3:4:5:6:7:8")
+            && invalid_literal(in "01.2.3.4")
+            && invalid_literal(in "::ffff:192.168.001.1")
+    }
+}

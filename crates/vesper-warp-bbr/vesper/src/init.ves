@@ -1,15 +1,24 @@
-// @vesper/warp-bbr, part 4 of 8: configuration, `OnInit()` and validation.
+// @vesper/warp-bbr: configuration, `OnInit()` and validation.
+use self::types::{
+    INFINITY, U32_MAX, Gain, INITIAL_WINDOW_FLOOR_BYTES, MAX_SMSS, MAX_PACKET_NUMBER,
+    DEFAULT_PROBE_SEED, BbrState, OffloadModel, BbrConfig, RateSample, CycleMax,
+    PacketDeliveryState, BbrFault, Bbrv3
+};
+use self::arith::{min, max, sat_add};
+use self::pacing::{windowed_max_new};
+use self::model::{init_pacing_rate, enter_startup};
+use self::control::{set_send_quantum};
 
 // Configuration, state predicates and small outputs.
 
 // QUIC defaults: RFC 9002 section 7.2 initial window
 // min(10 * smss, max(14720, 2 * smss)), selective ACKs, QUIC offload.
 pub fn bbr_config_quic(smss: u32) -> BbrConfig {
-    let ten = wrapping_mul(widen_u64(smss), 10);
-    let two = wrapping_mul(widen_u64(smss), 2);
+    let ten = widen_u64(smss) *% 10;
+    let two = widen_u64(smss) *% 2;
     let iw = min(ten, max(two, INITIAL_WINDOW_FLOOR_BYTES));
     BbrConfig {
-        smss: smss,
+        smss,
         initial_cwnd: wrapping_u32(min(iw, U32_MAX)),
         has_selective_acks: true,
         offload: OffloadModel::Quic,
@@ -58,7 +67,7 @@ fn config_fault(c: BbrConfig) -> Option[BbrFault] {
     }
 }
 
-fn empty_rate_sample() -> RateSample {
+pub fn empty_rate_sample() -> RateSample {
     RateSample {
         delivery_rate: 0,
         is_app_limited: false,
@@ -87,8 +96,8 @@ pub fn bbrv3_new(config: BbrConfig, now_ns: u64) -> Result[Bbrv3, BbrFault] {
     let smss = widen_u64(config.smss);
     let initial_cwnd = widen_u64(config.initial_cwnd);
     let mut b = Bbrv3 {
-        smss: smss,
-        initial_cwnd: initial_cwnd,
+        smss,
+        initial_cwnd,
         has_selective_acks: config.has_selective_acks,
         offload: config.offload,
         rng: config.probe_seed,
@@ -101,7 +110,7 @@ pub fn bbrv3_new(config: BbrConfig, now_ns: u64) -> Result[Bbrv3, BbrFault] {
         inflight: 0,
         cwnd: initial_cwnd,
         pacing_rate: 1,
-        send_quantum: wrapping_mul(smss, 2),
+        send_quantum: smss *% 2,
         next_edt_ns: 0,
         srtt_ns: Option::None,
         lifetime_min_rtt_ns: Option::None,
@@ -180,39 +189,39 @@ pub fn bbrv3_new(config: BbrConfig, now_ns: u64) -> Result[Bbrv3, BbrFault] {
 // The event time must not precede the latest one.
 pub fn check_time(last_ns: u64, now_ns: u64) eff [Fail[BbrFault]] {
     if now_ns < last_ns {
-        Fail::raise(BbrFault::TimeWentBackwards { last_ns: last_ns, now_ns: now_ns });
+        Fail::raise(BbrFault::TimeWentBackwards { last_ns, now_ns });
     }
 }
 
-fn pn_fault(pn: u64) -> Option[BbrFault] {
+pub fn pn_fault(pn: u64) -> Option[BbrFault] {
     if pn > MAX_PACKET_NUMBER {
-        Option::Some(BbrFault::PacketNumberOutOfRange { pn: pn })
+        Option::Some(BbrFault::BbrPacketNumberOutOfRange { pn })
     } else {
         Option::None
     }
 }
 
-fn congested(in b: Bbrv3) -> u64 {
+pub fn congested(in b: Bbrv3) -> u64 {
     sat_add(b.lost, b.ce_bytes)
 }
 
-fn snapshot_fault(
+pub fn snapshot_fault(
     pn: u64,
     s: PacketDeliveryState,
     delivered: u64,
     congested_bytes: u64
 ) -> Option[BbrFault] {
     if s.delivered > delivered || s.lost > congested_bytes {
-        Option::Some(BbrFault::ForeignSnapshot { pn: pn })
+        Option::Some(BbrFault::ForeignSnapshot { pn })
     } else {
         Option::None
     }
 }
 
-fn min_pipe_cwnd(in b: Bbrv3) -> u64 {
-    wrapping_mul(b.smss, 4)
+pub fn min_pipe_cwnd(in b: Bbrv3) -> u64 {
+    b.smss *% 4
 }
 
-fn is_probe_bw(in b: Bbrv3) -> bool {
+pub fn is_probe_bw(in b: Bbrv3) -> bool {
     bbr_state_is_probe_bw(b.bbr_state)
 }

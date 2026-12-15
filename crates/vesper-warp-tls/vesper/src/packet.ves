@@ -19,10 +19,11 @@ pub copy struct PacketInfo {
 
 // RFC 9000 §§17.2 and 17.3. The fixed long prefix has a flags octet,
 // version and two CID lengths. RFC 9001 §5.4.2 samples at pn_offset + 4.
-const LONG_PREFIX: u64 = 7;
+pub const LONG_PREFIX: u64 = 7;
 const INITIAL_TYPE: u8 = 0;
+const ZERO_RTT_TYPE: u8 = 1;
 const HANDSHAKE_TYPE: u8 = 2;
-const PN_MAX_WIDTH: u64 = 4;
+pub const PN_MAX_WIDTH: u64 = 4;
 const SHORT_PREFIX: u64 = 1;
 
 fn check_number(pn: u64, width: u64) eff [Fail[HdrErr]] {
@@ -79,11 +80,17 @@ fn padded_length(prefix: u64, body: u64, pad_to: u64) -> u64 {
     len
 }
 
-fn validate_packet(ty: PktType, token_len: u64, offset: u64, pad_to: u64) eff [Fail[HdrErr]] {
+fn validate_packet(
+    ty: PktType,
+    token_len: u64,
+    offset: u64,
+    pad_to: u64,
+    crypto: bool
+) eff [Fail[HdrErr]] {
     if ty != PktType::Initial && (token_len != 0 || pad_to != 0) {
         Fail::raise(HdrErr::WrongForm);
     }
-    if ty == PktType::ZeroRtt || (ty == PktType::OneRtt && offset != 0) {
+    if (ty == PktType::ZeroRtt && crypto) || (!crypto && offset != 0) {
         Fail::raise(HdrErr::WrongForm);
     }
     if token_len > VARINT_MAX || pad_to > VARINT_MAX {
@@ -106,9 +113,31 @@ pub fn plain_packet(
     pad_to: u64,
     inout dst: Slice[u8]
 ) -> PacketInfo eff [Fail[HdrErr], Fail[FrameErr]] {
-    validate_packet(ty, token.len(), offset, pad_to);
     if ty == PktType::OneRtt {
+        validate_packet(ty, token.len(), offset, pad_to, false);
         return short_packet(in dcid, in data, pn, width, false, inout dst);
+    }
+    long_packet(ty, in dcid, in scid, in token, in data, pn, width, offset, pad_to, true, inout dst)
+}
+
+// A raw long-header payload can carry an ACK or an anti-deadlock PING.
+// Only CRYPTO consumes a byte offset in the outgoing handshake flight.
+pub fn long_packet(
+    ty: PktType,
+    in dcid: Slice[u8],
+    in scid: Slice[u8],
+    in token: Slice[u8],
+    in data: Slice[u8],
+    pn: u64,
+    width: u64,
+    offset: u64,
+    pad_to: u64,
+    crypto: bool,
+    inout dst: Slice[u8]
+) -> PacketInfo eff [Fail[HdrErr], Fail[FrameErr]] {
+    validate_packet(ty, token.len(), offset, pad_to, crypto);
+    if ty == PktType::OneRtt {
+        Fail::raise(FrameErr::Encode);
     }
     check_number(pn, width);
     check_id(in dcid);
@@ -116,7 +145,11 @@ pub fn plain_packet(
     if data.len() > VARINT_MAX || offset > VARINT_MAX -% data.len() {
         Fail::raise(FrameErr::Encode);
     }
-    let frame_len = frame_crypto_header_len(offset, data.len());
+    let frame_len = if crypto {
+        frame_crypto_header_len(offset, data.len())
+    } else {
+        0
+    };
     let body = width +% frame_len +% data.len() +% Size::Tag;
     if body > VARINT_MAX {
         Fail::raise(FrameErr::Encode);
@@ -126,6 +159,8 @@ pub fn plain_packet(
     if ty == PktType::Initial {
         kind = INITIAL_TYPE;
         prefix = prefix +% vi_len_or_zero(token.len()) +% token.len();
+    } else if ty == PktType::ZeroRtt {
+        kind = ZERO_RTT_TYPE;
     }
     let len = padded_length(prefix, body, pad_to);
     let info = packet_info(
@@ -145,11 +180,13 @@ pub fn plain_packet(
         width,
         len -% width
     );
-    let _ = frame_encode_crypto_header(
-        inout dst[header.header_len..header.packet_len],
-        offset,
-        data.len()
-    );
+    if crypto {
+        let _ = frame_encode_crypto_header(
+            inout dst[header.header_len..header.packet_len],
+            offset,
+            data.len()
+        );
+    }
     finish_packet(info, in data, inout dst);
     info
 }

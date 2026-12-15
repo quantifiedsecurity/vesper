@@ -1,7 +1,8 @@
 // Confirmed 1-RTT path with one send stream. Every emitted packet owns
 // one packet number. Buffer the stream offsets, not ciphertext, so a lost
 // range is sealed under a fresh number and the current key phase.
-use self::BufferError;
+use self::{BufferError, HandshakeError};
+use self::params::{TransportParameterError, params_decode};
 use self::packet::short_packet;
 use self::space::{DATA_INDEX, ReceiveSpace, SpaceError, ack_frame, ack_sent, receive_data};
 use self::receive::{ReceiveError, Receiver, receiver_packet};
@@ -21,8 +22,11 @@ use @vesper/warp-crypto::WcErr;
 
 // RFC 9002 permits at most two probes on a PTO. Keep room in the sent
 // ring when the stream has occupied every ordinary history slot.
-const PROBE_RESERVE: u64 = 2;
+pub const PROBE_RESERVE: u64 = 2;
 const PING: u8 = 1;
+const NS_PER_MS: u64 = 1000000;
+pub const CLIENT_FIRST_BIDI: u64 = 0;
+const SERVER_FIRST_BIDI: u64 = 1;
 
 copy struct Flight {
     pn: u64,
@@ -38,6 +42,7 @@ pub struct StreamPath {
     flights: ChunkSeq[Flight],
     probes: u8,
     next_pn: u64,
+    first_regular: u64,
     mtu: u64,
     stream_id: u64,
     stream_credit: u64,
@@ -69,11 +74,55 @@ pub fn stream_path_new(
         flights,
         probes: 0,
         next_pn: 0,
+        first_regular: 0,
         mtu,
         stream_id,
         stream_credit,
         connection_credit
     }
+}
+
+pub fn path_for_peer(
+    in params: Slice[u8],
+    server: bool,
+    first_pn: u64,
+    buffer: u64,
+    local_mtu: u64,
+    initial_rtt_ns: u64,
+    history: u64
+) -> StreamPath eff [
+    Fail[TransportParameterError],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[HandshakeError]
+] {
+    let peer = params_decode(in params, !server);
+    if peer.initial_max_streams_bidi == 0 {
+        Fail::raise(HandshakeError::NoBidirectionalCredit);
+    }
+    let mtu = if local_mtu < peer.max_udp_payload_size {
+        local_mtu
+    } else {
+        peer.max_udp_payload_size
+    };
+    let mut path = stream_path_new(
+        if server {
+            SERVER_FIRST_BIDI
+        } else {
+            CLIENT_FIRST_BIDI
+        },
+        buffer,
+        peer.initial_max_stream_data_bidi_remote,
+        peer.initial_max_data,
+        mtu,
+        peer.max_ack_delay_ms *% NS_PER_MS,
+        wrapping_u8(peer.ack_delay_exponent),
+        initial_rtt_ns,
+        history
+    );
+    path.next_pn = first_pn;
+    path.first_regular = path.next_pn;
+    path
 }
 
 pub fn stream_path_offer(inout path.{tx}: StreamPath, in data: Slice[u8], fin: bool) -> u64 {
@@ -154,11 +203,13 @@ pub fn stream_path_send(
         frame.payload_len
     );
     recovery_sent(inout path.recovery, PktType::OneRtt, pn, now_ns, wrapping_u32(n), true, true);
-    path.flights.try_set(
-        at,
-        Flight { pn, offset: frame.offset, len: frame.len, fin: frame.fin, pending: true }
-    );
+    path_record(inout path, pn, frame.offset, frame.len, frame.fin);
     n
+}
+
+pub fn path_record(inout path.{flights}: StreamPath, pn: u64, offset: u64, len: u64, fin: bool) {
+    let at = slot(pn, path.flights.len());
+    path.flights.try_set(at, Flight { pn, offset, len, fin, pending: true });
 }
 
 // ACK-only packets consume packet numbers and may appear in subsequent
@@ -220,7 +271,10 @@ fn dispatch(inout path: StreamPath, inout keys: OneRtt) eff [Fail[RecoveryError]
         let event = recovery_event(in path.recovery, i);
         if event.kind == EVENT_ACKED || event.kind == EVENT_LOST {
             if event.kind == EVENT_ACKED {
-                acked(inout keys, event.pn);
+                // An ACK of 0-RTT cannot demonstrate receipt under this key phase.
+                if event.pn >= path.first_regular {
+                    acked(inout keys, event.pn);
+                }
                 path.probes = 0;
             }
             let at = slot(event.pn, path.flights.len());

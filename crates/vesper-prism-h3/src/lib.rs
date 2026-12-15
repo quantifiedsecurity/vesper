@@ -10,7 +10,8 @@
 //!   obligations ([`connection::Responder`]).
 //! * [`prism`]: the bridge that serves a [`vesper_prism::service::Service`]
 //!   over HTTP/3 with the same handler that answers HTTP/1.1.
-//! * [`warp`]: the [`connection::Transport`] for a Warp endpoint connection.
+//! * `warp` adapts a Warp endpoint connection under the default `warp-compat` feature.
+//! * `endpoint` exposes the Vesper QUIC transport under `vesper-endpoint`.
 //!
 //! * [`session`]: Extended CONNECT (RFC 9220) sessions, WebTransport over
 //!   HTTP/3 streams and datagrams, and HTTP Datagrams (RFC 9297).
@@ -26,6 +27,8 @@
 pub mod capsule;
 pub mod client;
 pub mod connection;
+#[cfg(feature = "vesper-endpoint")]
+pub mod endpoint;
 pub mod error;
 pub mod frame;
 pub mod message;
@@ -34,4 +37,5 @@ pub mod prism;
 pub mod qpack;
 pub mod session;
 pub mod transport;
+#[cfg(feature = "warp-compat")]
 pub mod warp;

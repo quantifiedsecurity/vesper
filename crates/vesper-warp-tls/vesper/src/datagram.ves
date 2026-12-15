@@ -1,0 +1,84 @@
+// RFC 9221 is an optional extension of the base Warp frame codec.
+// Keep DATAGRAM out of reliable queues, even during loss recovery.
+use @vesper/warp::{
+    FrameAt, FrameErr, FrameW, PktType, Sp, VarIntErr, frame_parse_at, varint_decode
+};
+use @vesper/warp::varint::{vi_len_or_zero, vi_put};
+use self::{Phase, QuicTls};
+use self::params::{params_decode, TransportParameterError};
+
+const DATAGRAM: u8 = 48;
+const DATAGRAM_LEN: u8 = 49;
+pub const TYPE_LEN: u64 = 1;
+
+pub fn quic_tls_datagram_limit(in tls: QuicTls) -> u64 eff [Fail[TransportParameterError]] {
+    if tls.phase != Phase::Confirmed {
+        return 0;
+    }
+    let p = params_decode(in tls.peer_params.as_slice(), !tls.server);
+    p.max_datagram_frame_size
+}
+
+fn read_length(in data: Slice[u8]) -> (u64, u64) eff [Fail[FrameErr]] {
+    handle Fail[VarIntErr] in {
+        varint_decode(in data)
+    } with {
+        return v => v,
+        raise(_, _) => Fail::raise(FrameErr::Truncated { frame_type: widen_u64(DATAGRAM_LEN) }),
+    }
+}
+
+pub fn datagram_at(in buf: Slice[u8], at: u64, pt: PktType) -> Option[Sp] eff [Fail[FrameErr]] {
+    let ty = match buf.try_get(at) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    if ty != DATAGRAM && ty != DATAGRAM_LEN {
+        return Option::None;
+    }
+    if pt != PktType::ZeroRtt && pt != PktType::OneRtt {
+        Fail::raise(FrameErr::NotAllowed { frame_type: widen_u64(ty), packet_type: pt });
+    }
+    let next = at +% TYPE_LEN;
+    if ty == DATAGRAM_LEN {
+        let (len, width) = read_length(in buf[next..buf.len()]);
+        let start = next +% width;
+        if len > buf.len() -% start {
+            Fail::raise(FrameErr::Truncated { frame_type: widen_u64(ty) });
+        }
+        return Option::Some(Sp { start, len });
+    }
+    Option::Some(Sp { start: next, len: buf.len() -% next })
+}
+
+// For ACK, loss and migration classification only. DATAGRAM has the
+// same ack-eliciting and non-probing behavior as PING. This view never
+// supplies application data or retransmission content.
+pub fn recovery_frame_at(in buf: Slice[u8], at: u64, pt: PktType) -> FrameAt eff [Fail[FrameErr]] {
+    match datagram_at(in buf, at, pt) {
+        Option::Some(data) => FrameAt { f: FrameW::Ping, end: data.start +% data.len },
+        Option::None => frame_parse_at(in buf, at, pt),
+    }
+}
+
+pub fn encode_datagram(
+    inout dst: Slice[u8],
+    in data: Slice[u8],
+    explicit: bool
+) -> u64 eff [Fail[FrameErr]] {
+    let width = if explicit {
+        vi_len_or_zero(data.len())
+    } else {
+        0
+    };
+    let start = TYPE_LEN +% width;
+    if (explicit && width == 0) || start > dst.len() || data.len() > dst.len() -% start {
+        Fail::raise(FrameErr::Encode);
+    }
+    dst.try_set(0, if explicit { DATAGRAM_LEN } else { DATAGRAM });
+    if explicit {
+        vi_put(data.len(), width, inout dst, TYPE_LEN);
+    }
+    dst.try_copy_from(start, in data);
+    start +% data.len()
+}

@@ -1,6 +1,41 @@
-// @vesper/warp-bbr, part 7 of 8: draft procedures (ProbeBW, loss, ProbeRTT).
+// @vesper/warp-bbr: draft procedures (ProbeBW, loss, ProbeRTT).
+use self::types::{
+    INFINITY, Nanos, Gain, RENO_ROUNDS_CAP, MAX_PROBE_UP_ROUNDS, BbrState, PacketDeliveryState,
+    Bbrv3
+};
+use self::arith::{min, max, sat_add, sat_sub, sat_mul, div, pow2, mul_gain};
+use self::pacing::{splitmix_below};
+use self::init::{congested, min_pipe_cwnd, is_probe_bw};
+use self::model::{
+    enter_startup, mark_connection_app_limited, reset_congestion_signals, reset_short_term_model,
+    start_round, advance_max_bw_filter, reset_full_bw
+};
+use self::control::{
+    bdp_multiple, inflight_with_gain, probe_rtt_cwnd_bound, inflight_at_loss,
+    bbrv3_is_inflight_too_high
+};
 
-fn start_probe_bw_down(inout b: Bbrv3, now_ns: u64) {
+pub fn start_probe_bw_down(
+    inout b.{
+        bbr_state,
+        bw_latest,
+        bw_probe_wait_ns,
+        ce_in_loss_round,
+        cwnd_gain,
+        cycle_stamp_ns,
+        delivered,
+        inflight_latest,
+        is_bw_probe_stopping,
+        is_loss_in_round,
+        loss_events_in_round,
+        next_round_delivered,
+        pacing_gain,
+        probe_up_acked_per_inc,
+        rng,
+        rounds_since_probe_up
+    }: Bbrv3,
+    now_ns: u64
+) {
     reset_congestion_signals(inout b);
     b.probe_up_acked_per_inc = INFINITY;
     pick_probe_wait(inout b);
@@ -12,13 +47,27 @@ fn start_probe_bw_down(inout b: Bbrv3, now_ns: u64) {
     b.cwnd_gain = Gain::DefaultCwnd;
 }
 
-fn start_probe_bw_cruise(inout b: Bbrv3) {
+fn start_probe_bw_cruise(inout b.{bbr_state, cwnd_gain, pacing_gain}: Bbrv3) {
     b.bbr_state = BbrState::ProbeBwCruise;
     b.pacing_gain = Gain::UnitPacing;
     b.cwnd_gain = Gain::DefaultCwnd;
 }
 
-fn start_probe_bw_refill(inout b: Bbrv3) {
+pub fn start_probe_bw_refill(
+    inout b.{
+        bbr_state,
+        bw_probe_up_acked,
+        bw_probe_up_rounds,
+        bw_shortterm,
+        cwnd_gain,
+        delivered,
+        inflight_shortterm,
+        is_bw_probe_stopping,
+        next_round_delivered,
+        pacing_gain,
+        prev_probe_precautionary
+    }: Bbrv3
+) {
     reset_short_term_model(inout b);
     b.bw_probe_up_rounds = 0;
     b.bw_probe_up_acked = 0;
@@ -30,7 +79,23 @@ fn start_probe_bw_refill(inout b: Bbrv3) {
     b.cwnd_gain = Gain::DefaultCwnd;
 }
 
-fn start_probe_bw_up(inout b: Bbrv3) {
+fn start_probe_bw_up(
+    inout b.{
+        bbr_state,
+        bw_probe_up_rounds,
+        cwnd,
+        cwnd_gain,
+        delivered,
+        full_bw,
+        full_bw_count,
+        full_bw_now,
+        next_round_delivered,
+        pacing_gain,
+        probe_up_acked_per_inc,
+        rs.delivery_rate,
+        smss
+    }: Bbrv3
+) {
     start_round(inout b);
     reset_full_bw(inout b);
     b.full_bw = b.rs.delivery_rate;
@@ -40,7 +105,7 @@ fn start_probe_bw_up(inout b: Bbrv3) {
     raise_inflight_longterm_slope(inout b);
 }
 
-fn update_probe_bw_cycle_phase(inout b: Bbrv3, now_ns: u64) {
+pub fn update_probe_bw_cycle_phase(inout b: Bbrv3, now_ns: u64) {
     if !b.full_bw_reached {
         return;
     }
@@ -83,7 +148,20 @@ fn is_time_to_cruise(inout b: Bbrv3) -> bool {
     b.inflight <= target
 }
 
-fn is_time_to_go_down(inout b: Bbrv3) -> bool {
+pub fn is_time_to_go_down(
+    inout b.{
+        cwnd,
+        full_bw,
+        full_bw_count,
+        full_bw_now,
+        inflight,
+        inflight_longterm,
+        is_cwnd_limited,
+        prev_probe_precautionary,
+        prev_probe_too_high,
+        rs.delivery_rate
+    }: Bbrv3
+) -> bool {
     if b.prev_probe_too_high && b.inflight >= b.inflight_longterm {
         b.prev_probe_precautionary = true;
         return true;
@@ -97,7 +175,7 @@ fn is_time_to_go_down(inout b: Bbrv3) -> bool {
     false
 }
 
-fn is_probing_bw(in b: Bbrv3) -> bool {
+pub fn is_probing_bw(in b: Bbrv3) -> bool {
     match b.bbr_state {
         BbrState::Startup | BbrState::ProbeBwRefill | BbrState::ProbeBwUp => true,
         _ => false,
@@ -113,10 +191,10 @@ fn is_time_to_probe_bw(inout b: Bbrv3, now_ns: u64) -> bool {
     false
 }
 
-fn pick_probe_wait(inout b: Bbrv3) {
+fn pick_probe_wait(inout b.{bw_probe_wait_ns, rng, rounds_since_probe_up}: Bbrv3) {
     b.rounds_since_probe_up = splitmix_below(inout b.rng, 2);
     let wait = splitmix_below(inout b.rng, Nanos::ProbeWaitDraws);
-    b.bw_probe_wait_ns = wrapping_add(Nanos::ProbeWaitBase, wait);
+    b.bw_probe_wait_ns = Nanos::ProbeWaitBase +% wait;
 }
 
 // The draft counts Reno rounds in packets: TargetInflight() is converted
@@ -130,7 +208,7 @@ fn target_inflight(in b: Bbrv3) -> u64 {
     min(b.bdp, b.cwnd)
 }
 
-fn inflight_with_headroom(in b: Bbrv3) -> u64 {
+pub fn inflight_with_headroom(in b: Bbrv3) -> u64 {
     if b.inflight_longterm == INFINITY {
         return INFINITY;
     }
@@ -138,9 +216,11 @@ fn inflight_with_headroom(in b: Bbrv3) -> u64 {
     max(sat_sub(b.inflight_longterm, headroom), min_pipe_cwnd(in b))
 }
 
-fn raise_inflight_longterm_slope(inout b: Bbrv3) {
+pub fn raise_inflight_longterm_slope(
+    inout b.{bw_probe_up_rounds, cwnd, probe_up_acked_per_inc, smss}: Bbrv3
+) {
     let growth_this_round = pow2(b.bw_probe_up_rounds);
-    let next: u32 = wrapping_add(b.bw_probe_up_rounds, 1);
+    let next: u32 = b.bw_probe_up_rounds +% 1;
     b.bw_probe_up_rounds = if next < MAX_PROBE_UP_ROUNDS {
         next
     } else {
@@ -149,15 +229,27 @@ fn raise_inflight_longterm_slope(inout b: Bbrv3) {
     b.probe_up_acked_per_inc = max(div(b.cwnd, growth_this_round), b.smss);
 }
 
-fn probe_inflight_longterm_upward(inout b: Bbrv3) {
+pub fn probe_inflight_longterm_upward(
+    inout b.{
+        bw_probe_up_acked,
+        bw_probe_up_rounds,
+        cwnd,
+        inflight_longterm,
+        is_cwnd_limited,
+        probe_up_acked_per_inc,
+        round_start,
+        rs.newly_acked,
+        smss
+    }: Bbrv3
+) {
     if !b.is_cwnd_limited || b.cwnd < b.inflight_longterm {
         return;
     }
     b.bw_probe_up_acked = sat_add(b.bw_probe_up_acked, b.rs.newly_acked);
     if b.bw_probe_up_acked >= b.probe_up_acked_per_inc {
         let delta = div(b.bw_probe_up_acked, b.probe_up_acked_per_inc);
-        let used = wrapping_mul(delta, b.probe_up_acked_per_inc);
-        b.bw_probe_up_acked = wrapping_sub(b.bw_probe_up_acked, used);
+        let used = delta *% b.probe_up_acked_per_inc;
+        b.bw_probe_up_acked = b.bw_probe_up_acked -% used;
         b.inflight_longterm = sat_add(b.inflight_longterm, sat_mul(delta, b.smss));
     }
     if b.round_start {
@@ -165,7 +257,7 @@ fn probe_inflight_longterm_upward(inout b: Bbrv3) {
     }
 }
 
-fn adapt_long_term_model(inout b: Bbrv3, now_ns: u64) -> bool {
+pub fn adapt_long_term_model(inout b: Bbrv3, now_ns: u64) -> bool {
     if b.is_bw_probe_stopping && b.round_start {
         b.check_probe_loss = false;
         b.is_bw_probe_stopping = false;
@@ -202,7 +294,7 @@ fn adapt_long_term_model(inout b: Bbrv3, now_ns: u64) -> bool {
     false
 }
 
-fn is_inflight_too_high(in b: Bbrv3, lost: u64, tx_in_flight: u64) -> bool {
+pub fn is_inflight_too_high(in b: Bbrv3, lost: u64, tx_in_flight: u64) -> bool {
     bbrv3_is_inflight_too_high(b.has_selective_acks, lost, tx_in_flight)
 }
 
@@ -218,7 +310,25 @@ fn handle_inflight_too_high(inout b: Bbrv3, now_ns: u64, is_app_limited: bool, t
     }
 }
 
-fn note_loss(inout b: Bbrv3) {
+pub fn note_loss(
+    inout b.{
+        bbr_state,
+        bw_shortterm,
+        cwnd,
+        delivered,
+        in_recovery,
+        inflight_longterm,
+        inflight_shortterm,
+        is_loss_in_round,
+        loss_events_in_round,
+        loss_round_delivered,
+        prior_cwnd,
+        undo_bw_shortterm,
+        undo_inflight_longterm,
+        undo_inflight_shortterm,
+        undo_state
+    }: Bbrv3
+) {
     if !b.is_loss_in_round {
         b.loss_round_delivered = b.delivered;
         save_state_upon_loss(inout b);
@@ -227,7 +337,7 @@ fn note_loss(inout b: Bbrv3) {
     b.loss_events_in_round = sat_add(b.loss_events_in_round, 1);
 }
 
-fn handle_lost_packet(inout b: Bbrv3, now_ns: u64, size: u64, p: PacketDeliveryState) {
+pub fn handle_lost_packet(inout b: Bbrv3, now_ns: u64, size: u64, p: PacketDeliveryState) {
     note_loss(inout b);
     if !b.check_probe_loss {
         return;
@@ -240,7 +350,21 @@ fn handle_lost_packet(inout b: Bbrv3, now_ns: u64, size: u64, p: PacketDeliveryS
     }
 }
 
-fn save_state_upon_loss(inout b: Bbrv3) {
+pub fn save_state_upon_loss(
+    inout b.{
+        bbr_state,
+        bw_shortterm,
+        cwnd,
+        in_recovery,
+        inflight_longterm,
+        inflight_shortterm,
+        prior_cwnd,
+        undo_bw_shortterm,
+        undo_inflight_longterm,
+        undo_inflight_shortterm,
+        undo_state
+    }: Bbrv3
+) {
     save_cwnd(inout b);
     b.undo_state = Option::None;
     b.undo_bw_shortterm = b.bw_shortterm;
@@ -248,7 +372,7 @@ fn save_state_upon_loss(inout b: Bbrv3) {
     b.undo_inflight_longterm = b.inflight_longterm;
 }
 
-fn save_cwnd(inout b: Bbrv3) {
+pub fn save_cwnd(inout b.{bbr_state, cwnd, in_recovery, prior_cwnd}: Bbrv3) {
     if !b.in_recovery && b.bbr_state != BbrState::ProbeRtt {
         b.prior_cwnd = b.cwnd;
     } else {
@@ -256,11 +380,23 @@ fn save_cwnd(inout b: Bbrv3) {
     }
 }
 
-fn restore_cwnd(inout b: Bbrv3) {
+pub fn restore_cwnd(inout b.{cwnd, prior_cwnd}: Bbrv3) {
     b.cwnd = max(b.cwnd, b.prior_cwnd);
 }
 
-fn update_min_rtt(inout b: Bbrv3, now_ns: u64) {
+pub fn update_min_rtt(
+    inout b.{
+        bdp,
+        bw,
+        initial_cwnd,
+        min_rtt_expired,
+        min_rtt_ns,
+        min_rtt_stamp_ns,
+        probe_rtt_cwnd,
+        rs.rtt_ns
+    }: Bbrv3,
+    now_ns: u64
+) {
     b.min_rtt_expired = now_ns > sat_add(b.min_rtt_stamp_ns, Nanos::MinRttFilterLen);
     if b.min_rtt_expired {
         b.probe_rtt_cwnd = bdp_multiple(inout b, Gain::ProbeRttCwnd);
@@ -280,7 +416,7 @@ fn update_min_rtt(inout b: Bbrv3, now_ns: u64) {
     }
 }
 
-fn check_probe_rtt(inout b: Bbrv3, now_ns: u64) {
+pub fn check_probe_rtt(inout b: Bbrv3, now_ns: u64) {
     if b.bbr_state != BbrState::ProbeRtt && b.min_rtt_expired && !b.idle_restart {
         save_cwnd(inout b);
         enter_probe_rtt(inout b);
@@ -296,7 +432,7 @@ fn check_probe_rtt(inout b: Bbrv3, now_ns: u64) {
     }
 }
 
-fn enter_probe_rtt(inout b: Bbrv3) {
+fn enter_probe_rtt(inout b.{bbr_state, cwnd_gain, pacing_gain}: Bbrv3) {
     b.bbr_state = BbrState::ProbeRtt;
     b.pacing_gain = Gain::UnitPacing;
     b.cwnd_gain = Gain::ProbeRttCwnd;
@@ -330,7 +466,34 @@ fn handle_probe_rtt(inout b: Bbrv3, now_ns: u64) {
     }
 }
 
-fn check_probe_rtt_done(inout b: Bbrv3, now_ns: u64) {
+pub fn check_probe_rtt_done(
+    inout b.{
+        bbr_state,
+        bw_latest,
+        bw_probe_wait_ns,
+        bw_shortterm,
+        ce_in_loss_round,
+        cwnd,
+        cwnd_gain,
+        cycle_stamp_ns,
+        delivered,
+        full_bw_reached,
+        inflight_latest,
+        inflight_shortterm,
+        is_bw_probe_stopping,
+        is_loss_in_round,
+        loss_events_in_round,
+        min_rtt_stamp_ns,
+        next_round_delivered,
+        pacing_gain,
+        prior_cwnd,
+        probe_rtt_done_stamp_ns,
+        probe_up_acked_per_inc,
+        rng,
+        rounds_since_probe_up
+    }: Bbrv3,
+    now_ns: u64
+) {
     match b.probe_rtt_done_stamp_ns {
         Option::Some(done) => {
             if now_ns > done {
@@ -343,7 +506,30 @@ fn check_probe_rtt_done(inout b: Bbrv3, now_ns: u64) {
     }
 }
 
-fn exit_probe_rtt(inout b: Bbrv3, now_ns: u64) {
+fn exit_probe_rtt(
+    inout b.{
+        bbr_state,
+        bw_latest,
+        bw_probe_wait_ns,
+        bw_shortterm,
+        ce_in_loss_round,
+        cwnd_gain,
+        cycle_stamp_ns,
+        delivered,
+        full_bw_reached,
+        inflight_latest,
+        inflight_shortterm,
+        is_bw_probe_stopping,
+        is_loss_in_round,
+        loss_events_in_round,
+        next_round_delivered,
+        pacing_gain,
+        probe_up_acked_per_inc,
+        rng,
+        rounds_since_probe_up
+    }: Bbrv3,
+    now_ns: u64
+) {
     reset_short_term_model(inout b);
     if b.full_bw_reached {
         start_probe_bw_down(inout b, now_ns);

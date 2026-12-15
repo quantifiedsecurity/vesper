@@ -1,0 +1,276 @@
+// TLS 1.3 server authentication with caller-supplied DER trust anchors.
+// Aegis validates the path, issuer constraints, signatures, validity and
+// extended key usage. The TLS layer checks SAN, digitalSignature usage
+// and the binding between CertificateVerify and the leaf SPKI.
+use @vesper/aegis::pki_cert::{C_KEY_USAGE, C_SAN, C_SPKI, cert_field, has_field};
+use @vesper/aegis::pki_der::{
+    E_OK, TAG_BIT_STRING, TAG_SEQUENCE, TWO_BYTE_DER_SIZE, bit_string_whole, byte_at, expect, tlv,
+    wget
+};
+use @vesper/aegis::pki_names::{ascii_lower, dns_valid};
+use @vesper/aegis::pki_path::{
+    KIND_OK, OUT_WORDS, SCOPE_NONE, SCOPE_EVERY_CERTIFICATE, cert_base, is_p256_key_id,
+    is_p384_key_id, is_ed25519_key_id, is_rsa_key_id, verify_server_path, work_words
+};
+use self::wire::{ECDSA_P256, ECDSA_P384, ED25519, MAX_CERTIFICATES, rsa_pss};
+
+use self::identity::{dns_length, ip_address};
+use self::HandshakeError;
+const DNS_NAME: u64 = 0x82;
+const IP_ADDRESS: u64 = 0x87;
+const DOT: u64 = 0x2e;
+const STAR: u64 = 0x2a;
+const DIGITAL_SIGNATURE: u64 = 0x80;
+const BITS_PER_BYTE: u64 = 8;
+const ED25519_LENGTH: u64 = 32;
+const UNCOMPRESSED_POINT: u64 = 4;
+const P384_LENGTH: u64 = 97;
+const P256_LENGTH: u64 = 65;
+pub const SPAN_WORDS: u64 = 2;
+const META_FIXED_WORDS: u64 = 6;
+const MAX_ROOTS: u64 = 256;
+const MAX_CRLS: u64 = 64;
+const MAX_STORE_BYTES: u64 = 4194304;
+
+// Cache externally supplied DER only. Never install peer certificates
+// into this store. Build a fresh store on trust or revocation changes.
+pub struct TrustStore {
+    bytes: ChunkSeq[u8],
+    roots: ChunkSeq[u64],
+    crls: ChunkSeq[u64],
+    require_crls: bool,
+}
+
+pub fn trust_store_new(require_crls: bool) -> TrustStore {
+    TrustStore {
+        bytes: ChunkSeq::new[u8](),
+        roots: ChunkSeq::new[u64](),
+        crls: ChunkSeq::new[u64](),
+        require_crls,
+    }
+}
+
+fn append_der(inout bytes: ChunkSeq[u8], inout spans: ChunkSeq[u64], in der: Slice[u8]) -> bool {
+    if der.try_get(0) == Option::None || der.len() > MAX_STORE_BYTES -% bytes.len() {
+        return false;
+    }
+    spans.push(bytes.len());
+    bytes.extend(in der);
+    spans.push(bytes.len());
+    true
+}
+
+pub fn trust_store_anchor(inout store.{bytes, roots}: TrustStore, in der: Slice[u8]) -> bool {
+    if der.len() > self::MAX_FLIGHT || store.roots.len() >= MAX_ROOTS *% SPAN_WORDS {
+        return false;
+    }
+    append_der(inout store.bytes, inout store.roots, in der)
+}
+
+pub fn single_root(in anchor: Slice[u8]) -> TrustStore eff [Fail[HandshakeError]] {
+    let mut trust = trust_store_new(false);
+    if !trust_store_anchor(inout trust, in anchor) {
+        Fail::raise(HandshakeError::UntrustedCertificate);
+    }
+    trust
+}
+
+pub fn trust_store_crl(
+    inout store.{bytes, crls, require_crls}: TrustStore,
+    in der: Slice[u8]
+) -> bool {
+    if !store.require_crls || store.crls.len() >= MAX_CRLS *% SPAN_WORDS {
+        return false;
+    }
+    append_der(inout store.bytes, inout store.crls, in der)
+}
+
+fn matches_dns(in host: Slice[u8], in names: Slice[u8], start: u64, end: u64) -> bool {
+    if !dns_valid(in names, start, end, false, true) {
+        return false;
+    }
+    let mut at = start;
+    let mut i: u64 = 0;
+    if byte_at(in names, at) == STAR {
+        // A wildcard consumes exactly one label, never the separator.
+        while i < host.len() && byte_at(in host, i) != DOT {
+            i = i +% 1;
+        }
+        at = at +% 1;
+    }
+    if host.len() -% i != end -% at {
+        return false;
+    }
+    while i < host.len() {
+        if ascii_lower(byte_at(in host, i)) != ascii_lower(byte_at(in names, at)) {
+            return false;
+        }
+        i = i +% 1;
+        at = at +% 1;
+    }
+    true
+}
+
+fn matches_host(in b: Slice[u8], in w: Slice[u64], in host: Slice[u8]) -> bool {
+    let leaf = cert_base(0);
+    let dns = dns_length(in host);
+    let ip = if dns == 0 {
+        ip_address(in host)
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    if !has_field(in w, leaf, C_SAN) || (dns == 0 && ip.try_get(0) == Option::None) {
+        return false;
+    }
+    let (s, e) = cert_field(in w, leaf, C_SAN);
+    let mut p = s;
+    let mut found = false;
+    while p < e {
+        let (err, tag, start, end) = tlv(in b, p, e, TWO_BYTE_DER_SIZE);
+        if err != E_OK {
+            return false;
+        }
+        if dns == 0 {
+            if tag == IP_ADDRESS && ip.as_slice().eq(in b[start..end]) {
+                found = true;
+            }
+        } else if tag == DNS_NAME && matches_dns(in host[0..dns], in b, start, end) {
+            found = true;
+        }
+        p = end;
+    }
+    found
+}
+
+fn signing_allowed(in b: Slice[u8], in w: Slice[u64]) -> bool {
+    let leaf = cert_base(0);
+    if !has_field(in w, leaf, C_KEY_USAGE) {
+        return true;
+    }
+    let (s, e) = cert_field(in w, leaf, C_KEY_USAGE);
+    let (err, count, end) = expect(in b, s, e, TAG_BIT_STRING);
+    if err != E_OK || end != e || count +% 1 >= end {
+        return false;
+    }
+    let unused = byte_at(in b, count);
+    if unused >= BITS_PER_BYTE {
+        return false;
+    }
+    let mask = wrapping_shl_u64(1, wrapping_u32(unused)) -% 1;
+    (byte_at(in b, end -% 1) & mask) == 0 && (byte_at(in b, count +% 1) & DIGITAL_SIGNATURE) != 0
+}
+
+fn leaf_key(in b: Slice[u8], in w: Slice[u64], scheme: u64) -> ChunkSeq[u8] {
+    let mut key = ChunkSeq::new[u8]();
+    let (s, e) = cert_field(in w, cert_base(0), C_SPKI);
+    let (err, start, end) = expect(in b, s, e, TAG_SEQUENCE);
+    if err != E_OK {
+        return key;
+    }
+    let (bits_err, ks, ke) = bit_string_whole(in b, end, e);
+    if bits_err != E_OK {
+        return key;
+    }
+    let valid = if scheme == ED25519 {
+        ke -% ks == ED25519_LENGTH && is_ed25519_key_id(in b, start, end)
+    } else if rsa_pss(scheme) {
+        is_rsa_key_id(in b, start, end)
+    } else {
+        let point = byte_at(in b, ks) == UNCOMPRESSED_POINT;
+        point
+            && ((scheme == ECDSA_P256
+                && ke -% ks == P256_LENGTH
+                && is_p256_key_id(in b, start, end))
+                || (scheme == ECDSA_P384
+                    && ke -% ks == P384_LENGTH
+                    && is_p384_key_id(in b, start, end)))
+    };
+    if !valid {
+        return key;
+    }
+    for i in ks..ke {
+        key.push(wrapping_u8(byte_at(in b, i)));
+    }
+    key
+}
+
+pub fn verified_key(
+    in msg: Slice[u8],
+    in spans: Slice[u64],
+    in store: TrustStore,
+    in host: Slice[u8],
+    now: u64,
+    scheme: u64
+) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let n = spans.len() / SPAN_WORDS;
+    let roots = store.roots.len() / SPAN_WORDS;
+    let crls = store.crls.len() / SPAN_WORDS;
+    if n == 0 || n > MAX_CERTIFICATES || roots == 0 || (store.require_crls && crls == 0) {
+        return ChunkSeq::new[u8]();
+    }
+    let mut blob = ChunkSeq::with_capacity[u8](msg.len() +% store.bytes.len());
+    blob.extend(in msg);
+    blob.extend(in store.bytes.as_slice());
+    // Aegis metadata orders the leaf and trust anchor before intermediates.
+    let mut meta = ChunkSeq::with_capacity[u64](
+        spans.len() +% META_FIXED_WORDS +% store.crls.len()
+    );
+    meta.push(now);
+    meta.push(
+        if store.require_crls {
+            SCOPE_EVERY_CERTIFICATE
+        } else {
+            SCOPE_NONE
+        }
+    );
+    meta.push(n -% 1);
+    meta.push(crls);
+    meta.push(wget(in spans, 0));
+    meta.push(wget(in spans, 1));
+    let anchor_at = meta.len();
+    meta.push(0);
+    meta.push(0);
+    for i in SPAN_WORDS..spans.len() {
+        meta.push(wget(in spans, i));
+    }
+    for i in 0..store.crls.len() {
+        meta.push(msg.len() +% wget(in store.crls.as_slice(), i));
+    }
+    for i in 0..roots {
+        let at = i *% SPAN_WORDS;
+        meta.try_set(anchor_at, msg.len() +% wget(in store.roots.as_slice(), at));
+        meta.try_set(anchor_at +% 1, msg.len() +% wget(in store.roots.as_slice(), at +% 1));
+        let mut w = ChunkSeq::new[u64]();
+        w.resize(work_words(n -% 1, crls), 0);
+        let mut result = ChunkSeq::new[u64]();
+        result.resize(OUT_WORDS, 0);
+        if verify_server_path(
+            in blob.as_slice(),
+            in meta.as_slice(),
+            inout w.as_slice_mut(),
+            inout result.as_slice_mut()
+        )
+            == KIND_OK
+        {
+            if matches_host(in msg, in w.as_slice(), in host)
+                && signing_allowed(in msg, in w.as_slice())
+            {
+                return leaf_key(in msg, in w.as_slice(), scheme);
+            }
+            break;
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+test {
+    fn test_dns_subject_alt_name() -> bool {
+        let wildcard = "*.warp.test".as_bytes();
+        let host = "api.WARP.test".as_bytes();
+        matches_dns(in host, in wildcard, 0, wildcard.len())
+            && !matches_dns(in "warp.test".as_bytes(), in wildcard, 0, wildcard.len())
+            && !matches_dns(in "one.two.warp.test".as_bytes(), in wildcard, 0, wildcard.len())
+            && !matches_dns(in host, in "a*i.warp.test".as_bytes(), 0, host.len())
+            && !matches_dns(in "host.test".as_bytes(), in "*.test".as_bytes(), 0, 6)
+    }
+}

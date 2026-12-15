@@ -1,0 +1,113 @@
+// Address-validation token wire format shared by the endpoint and TLS.
+// The kind is the sole associated data byte. The nonce is unencrypted.
+// The sealed region contains the issue time, address, and original CID.
+pub const TOKEN_RETRY: u8 = 1;
+pub const TOKEN_NEW: u8 = 2;
+pub const TK_NONCE: u64 = 1;
+pub const TK_ISSUED: u64 = 13;
+const TK_ADDR: u64 = 21;
+pub const ADDR_LEN: u64 = 19;
+const TK_ODCID_LEN: u64 = TK_ADDR + ADDR_LEN;
+const TK_ODCID: u64 = TK_ODCID_LEN + 1;
+const TAG_LEN: u64 = 16;
+const MAX_CID_LEN: u64 = 20;
+const TK_MIN_LEN: u64 = TK_ODCID + TAG_LEN;
+pub const TK_MAX_LEN: u64 = TK_MIN_LEN + MAX_CID_LEN;
+
+pub const OPENED_RETRY: u64 = 0;
+pub const OPENED_NEW: u64 = 1;
+pub const INVALID: u64 = 2;
+pub const EXPIRED: u64 = 3;
+pub const WRONG_ADDRESS: u64 = 4;
+
+pub fn format(
+    kind: u8,
+    in odcid: Slice[u8],
+    in addr: Slice[u8],
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 {
+    let n = odcid.len();
+    let total = TK_MIN_LEN +% n;
+    if n > MAX_CID_LEN || addr.len() != ADDR_LEN || dst.len() < total {
+        return 0;
+    }
+    dst.try_set(0, kind);
+    dst.try_write_u64_be(TK_ISSUED, now_ns);
+    dst.try_copy_from(TK_ADDR, in addr);
+    dst.try_set(TK_ODCID_LEN, wrapping_u8(n));
+    dst.try_copy_from(TK_ODCID, in odcid);
+    total
+}
+
+pub fn header_valid(in token: Slice[u8]) -> bool {
+    let kind = token.try_get(0);
+    token.len() >= TK_MIN_LEN
+        && token.len() <= TK_MAX_LEN
+        && (kind == Option::Some(TOKEN_RETRY) || kind == Option::Some(TOKEN_NEW))
+}
+
+// Equal lengths and bytes, reading every byte.
+pub fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc: u8 = 0;
+    for i in 0..a.len() {
+        let left = match a.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => return false
+        };
+        let right = match b.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => return false
+        };
+        acc = acc | (left ^ right);
+    }
+    acc == 0
+}
+
+// Only call with a successfully authenticated and decrypted token.
+pub fn validate(
+    in token: Slice[u8],
+    in addr: Slice[u8],
+    now_ns: u64,
+    retry_lifetime_ns: u64,
+    new_lifetime_ns: u64,
+    inout odcid: Slice[u8]
+) -> (u64, u64) {
+    if !header_valid(in token) {
+        return (INVALID, 0);
+    }
+    let issued = match token.try_read_u64_be(TK_ISSUED) {
+        Option::Some(v) => v,
+        Option::None => return (INVALID, 0),
+    };
+    let retry = token.try_get(0) == Option::Some(TOKEN_RETRY);
+    let lifetime = if retry {
+        retry_lifetime_ns
+    } else {
+        new_lifetime_ns
+    };
+    if now_ns < issued || now_ns -% issued > lifetime {
+        return (EXPIRED, 0);
+    }
+    if !same(in token[(TK_ADDR)..TK_ODCID_LEN], in addr) {
+        return (WRONG_ADDRESS, 0);
+    }
+    let len = token.len() -% TK_MIN_LEN;
+    if token.try_get(TK_ODCID_LEN) != Option::Some(wrapping_u8(len)) {
+        return (INVALID, 0);
+    }
+    if !retry {
+        return if len == 0 {
+            (OPENED_NEW, 0)
+        } else {
+            (INVALID, 0)
+        };
+    }
+    if !odcid.try_copy_from(0, in token[(TK_ODCID)..TK_ODCID +% len]) {
+        return (INVALID, 0);
+    }
+    (OPENED_RETRY, len)
+}

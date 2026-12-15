@@ -8,7 +8,7 @@ use vesper_warp_tls::{
     ConnectionId, PreferredAddress, Side, TransportParameterError as Error, TransportParameters,
 };
 
-fn port_error(e: PortError) -> Error {
+pub(super) fn port_error(e: PortError) -> Error {
     match e {
         PortError::TruncatedParameter => Error::Truncated,
         PortError::DuplicateParameter { id } => Error::Duplicate(id),
@@ -50,6 +50,21 @@ fn full_server_params() -> TransportParameters {
         initial_max_streams_bidi: MAX_STREAMS_LIMIT,
         ..common::server_params()
     }
+}
+
+#[test]
+fn rfc9221_transport_parameter_is_an_opt_in_extension() {
+    const LIMIT: &[u8] = &[0x20, 2, 0x44, 0xb0];
+    let base = common::client_params().encode(Side::Client).unwrap();
+    let mut encoded = base.clone();
+    encoded.extend_from_slice(LIMIT);
+    assert_eq!(port::canonical_parameters(&encoded, false).unwrap(), base);
+    assert_eq!(
+        port::canonical_parameters_rfc9221(&encoded, false).unwrap(),
+        encoded
+    );
+    encoded.extend_from_slice(LIMIT);
+    assert!(port::canonical_parameters_rfc9221(&encoded, false).is_err());
 }
 
 #[test]

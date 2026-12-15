@@ -2801,6 +2801,7 @@ impl<'a> vesper__prism_2h3__table__TableRef<'a> {
 const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<Option<crate::qpack::port::abi::ClientError> as Abi>::WORDS == 7);
 const _: () = assert!(<Option<crate::qpack::port::abi::HuffmanError> as Abi>::WORDS == 2);
+const _: () = assert!(<Option<crate::qpack::port::abi::IntRead> as Abi>::WORDS == 3);
 const _: () = assert!(<Option<crate::qpack::port::abi::MessageError> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(), crate::qpack::port::abi::ClientError> as Abi>::WORDS == 7);
@@ -2959,17 +2960,20 @@ unsafe extern "C" {
     fn vesper_h3_h3_code_webtransport(n: i64) -> i64;
     fn vesper_h3_h3_code_webtransport_decode(code: i64) -> i64;
     fn vesper_h3_h3_is_hop_by_hop_header(name: *mut u64) -> i64;
+    fn vesper_h3_h3_is_host_header(name: *mut u64) -> i64;
     fn vesper_h3_h3_parse_request(result: *mut u64, bytes: *mut u64, meta: *mut u64) -> i64;
     fn vesper_h3_h3_parse_response(result: *mut u64, bytes: *mut u64, meta: *mut u64) -> i64;
     fn vesper_h3_h3_priority_parse(result: *mut u64, value: *mut u64) -> i64;
     fn vesper_h3_h3_priority_serialize(p: *mut u64) -> i64;
     fn vesper_h3_h3_priority_update_encode(u: *mut u64) -> i64;
     fn vesper_h3_h3_priority_update_parse(result: *mut u64, frame_type: i64, payload: *mut u64) -> i64;
+    fn vesper_h3_h3_prism_response_name(name: *mut u64) -> i64;
     fn vesper_h3_h3_put_varint(value: i64) -> i64;
     fn vesper_h3_h3_record_header(ty: i64, len: i64) -> i64;
     fn vesper_h3_h3_schedule(streams: *mut u64, rotate: i64) -> i64;
     fn vesper_h3_h3_settings_encode(s: *mut u64) -> i64;
     fn vesper_h3_h3_settings_parse(result: *mut u64, payload: *mut u64) -> i64;
+    fn vesper_h3_h3_stream_type(result: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_h3_h3_varint_frame(ty: i64, value: i64) -> i64;
     fn vesper_h3_huff_append(h: *mut u64, data: *mut u64, out: *mut u64) -> i64;
     fn vesper_h3_huff_decode_int(result: *mut u64, h: *mut u64, buf: *mut u64, bits: i64) -> i64;
@@ -3812,6 +3816,15 @@ pub fn h3_is_hop_by_hop_header(name: &[u8]) -> bool {
     raw != 0
 }
 
+/// Calls `h3_is_host_header` of the Vesper library `h3` (`vesper_h3_h3_is_host_header`).
+pub fn h3_is_host_header(name: &[u8]) -> bool {
+    // SAFETY: `vesper_h3_h3_is_host_header` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_h3_h3_is_host_header(view_name) });
+    raw != 0
+}
+
 /// Calls `h3_parse_request` of the Vesper library `h3` (`vesper_h3_h3_parse_request`).
 pub fn h3_parse_request(bytes: &[u8], meta: &[u64]) -> Result<crate::qpack::port::abi::RequestParts, crate::qpack::port::abi::MessageError> {
     let mut result = [0u64; 16];
@@ -3874,6 +3887,15 @@ pub fn h3_priority_update_parse(frame_type: u64, payload: &[u8]) -> Result<crate
     <Result<crate::qpack::port::abi::PriorityUpdate, crate::qpack::port::abi::FrameError> as Abi>::get(&result[0..])
 }
 
+/// Calls `h3_prism_response_name` of the Vesper library `h3` (`vesper_h3_h3_prism_response_name`).
+pub fn h3_prism_response_name(name: &mut [u8]) -> bool {
+    // SAFETY: `vesper_h3_h3_prism_response_name` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(name, |view_name| unsafe { vesper_h3_h3_prism_response_name(view_name) });
+    raw != 0
+}
+
 /// Calls `h3_put_varint` of the Vesper library `h3` (`vesper_h3_h3_put_varint`).
 pub fn h3_put_varint(value: u64) -> Vec<u8> {
     // SAFETY: `vesper_h3_h3_put_varint` has exactly this signature in the export ABI; every
@@ -3920,6 +3942,16 @@ pub fn h3_settings_parse(payload: &[u8]) -> Result<crate::qpack::port::abi::Sett
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(payload, |view_payload| unsafe { vesper_h3_h3_settings_parse(result.as_mut_ptr(), view_payload) });
     <Result<crate::qpack::port::abi::Settings, crate::qpack::port::abi::FrameError> as Abi>::get(&result[0..])
+}
+
+/// Calls `h3_stream_type` of the Vesper library `h3` (`vesper_h3_h3_stream_type`).
+pub fn h3_stream_type(bytes: &[u8]) -> Option<crate::qpack::port::abi::IntRead> {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_h3_h3_stream_type` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_h3_h3_stream_type(result.as_mut_ptr(), view_bytes) });
+    <Option<crate::qpack::port::abi::IntRead> as Abi>::get(&result[0..])
 }
 
 /// Calls `h3_varint_frame` of the Vesper library `h3` (`vesper_h3_h3_varint_frame`).

@@ -1,0 +1,225 @@
+// RFC 9000 §§8.1 and 10.3. Reuse Warp's token layout and lifetime
+// rules with explicit caller-owned keys and fresh per-token nonces.
+use @vesper/warp::token::{
+    ADDR_LEN, TK_NONCE, TK_ISSUED, TK_MAX_LEN, TOKEN_RETRY, TOKEN_NEW, OPENED_RETRY, OPENED_NEW,
+    EXPIRED, WRONG_ADDRESS, format, header_valid, validate
+};
+use @vesper/warp::{
+    lifecycle_encode_addr, endpoint_stateless_reset_len, endpoint_stateless_reset_first_byte,
+    AckRange, FrameErr, FrameW, Sp, frame_encode
+};
+use @vesper/crypto::{
+    AeadAlg, HashAlg, Size, Status, CryptoError, aead_new, aead_free, aead_seal, aead_open, random,
+    zeros, hmac, wipe
+};
+use self::ids::MIN_RESET_LEN;
+use self::params::{MAX_CID_LEN, RESET_TOKEN_LEN};
+
+const KEY_BYTES: u64 = 32;
+const IPV4_BYTES: u64 = 4;
+const IPV6_BYTES: u64 = 16;
+const IPV4: u8 = 4;
+const IPV6: u8 = 6;
+const MAX_RESET_LEN: u64 = 43;
+const FIXED_BIT: u8 = 0x40;
+const HEADER_FORM: u8 = 0x80;
+const SHA256_BYTES: u64 = 32;
+pub const MAX_CACHED_TOKEN: u64 = 128;
+
+pub copy enum AddressError {
+    InvalidTokenKey,
+    InvalidPeerAddress,
+    InvalidToken,
+    ExpiredToken,
+    WrongPeerAddress
+}
+
+pub struct AddressGrant {
+    retry: bool,
+    original_dcid: ChunkSeq[u8]
+}
+
+fn address(in ip: Slice[u8], port: u16) -> ChunkSeq[u8] eff [Fail[AddressError]] {
+    let family = match ip.len() {
+        IPV4_BYTES => IPV4,
+        IPV6_BYTES => IPV6,
+        _ => Fail::raise(AddressError::InvalidPeerAddress),
+    };
+    let mut encoded = zeros(ADDR_LEN);
+    lifecycle_encode_addr(family, in ip, widen_u64(port), inout encoded.as_slice_mut());
+    encoded
+}
+
+fn require_key(in key: Slice[u8]) eff [Fail[AddressError]] {
+    if key.len() != KEY_BYTES {
+        Fail::raise(AddressError::InvalidTokenKey);
+    }
+}
+
+// @vesper/crypto operates on a contiguous AAD || message || tag buffer.
+// The wire format places the nonce after the authenticated kind byte.
+fn protect(
+    in key: Slice[u8],
+    inout token: Slice[u8],
+    sealing: bool
+) -> bool eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut buffer = ChunkSeq::new[u8]();
+    buffer.extend(in token[0..TK_NONCE]);
+    buffer.extend(in token[(TK_ISSUED)..token.len()]);
+    let aead = match aead_new(AeadAlg::Aes256Gcm, in key) {
+        Option::Some(a) => a,
+        Option::None => return Fail::raise(CryptoError { status: Status::Failed }),
+    };
+    let size = buffer.len() -% TK_NONCE -% Size::Tag;
+    let result = handle Fail[CryptoError] in {
+        if sealing {
+            aead_seal(
+                in aead,
+                in token[(TK_NONCE)..TK_ISSUED],
+                inout buffer.as_slice_mut(),
+                TK_NONCE,
+                size
+            );
+        } else {
+            aead_open(
+                in aead,
+                in token[(TK_NONCE)..TK_ISSUED],
+                inout buffer.as_slice_mut(),
+                TK_NONCE
+            );
+        }
+        Option::None[CryptoError]()
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    aead_free(sink aead);
+    match result {
+        Option::Some(error) => {
+            if !sealing && error.status == Status::Auth {
+                return false;
+            }
+            Fail::raise(error);
+        },
+        Option::None => {},
+    }
+    token.try_copy_from(TK_ISSUED, in buffer[(TK_NONCE)..buffer.len()])
+}
+
+pub fn address_token(
+    in key: Slice[u8],
+    in ip: Slice[u8],
+    port: u16,
+    retry: bool,
+    in original_dcid: Slice[u8],
+    now_ns: u64
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError], Fail[AddressError]] {
+    require_key(in key);
+    let peer = address(in ip, port);
+    let kind = if retry { TOKEN_RETRY } else { TOKEN_NEW };
+    if !retry && original_dcid.try_get(0) != Option::None {
+        Fail::raise(AddressError::InvalidToken);
+    }
+    let mut token = zeros(TK_MAX_LEN);
+    let n = format(kind, in original_dcid, in peer.as_slice(), now_ns, inout token.as_slice_mut());
+    if n == 0 {
+        Fail::raise(AddressError::InvalidToken);
+    }
+    token.resize(n, 0);
+    random(inout token[(TK_NONCE)..TK_ISSUED]);
+    if !protect(in key, inout token.as_slice_mut(), true) {
+        Fail::raise(AddressError::InvalidToken);
+    }
+    token
+}
+
+pub fn address_validate(
+    in key: Slice[u8],
+    in ip: Slice[u8],
+    port: u16,
+    in token: Slice[u8],
+    now_ns: u64,
+    retry_lifetime_ns: u64,
+    new_lifetime_ns: u64
+) -> AddressGrant eff [Ffi[Crypto], Fail[CryptoError], Fail[AddressError]] {
+    require_key(in key);
+    let peer = address(in ip, port);
+    if !header_valid(in token) {
+        Fail::raise(AddressError::InvalidToken);
+    }
+    let mut decrypted = ChunkSeq::new[u8]();
+    decrypted.extend(in token);
+    if !protect(in key, inout decrypted.as_slice_mut(), false) {
+        Fail::raise(AddressError::InvalidToken);
+    }
+    let mut original_dcid = zeros(MAX_CID_LEN);
+    let (code, len) = validate(
+        in decrypted.as_slice(),
+        in peer.as_slice(),
+        now_ns,
+        retry_lifetime_ns,
+        new_lifetime_ns,
+        inout original_dcid.as_slice_mut()
+    );
+    let retry = match code {
+        OPENED_RETRY => true,
+        OPENED_NEW => false,
+        EXPIRED => Fail::raise(AddressError::ExpiredToken),
+        WRONG_ADDRESS => Fail::raise(AddressError::WrongPeerAddress),
+        _ => Fail::raise(AddressError::InvalidToken),
+    };
+    original_dcid.resize(len, 0);
+    AddressGrant { retry, original_dcid }
+}
+
+pub fn new_token_frame(in token: Slice[u8], inout dst: Slice[u8]) -> u64 eff [Fail[FrameErr]] {
+    let ranges = ChunkSeq::new[AckRange]();
+    let f = FrameW::NewToken { token: Sp { start: 0, len: token.len() } };
+    frame_encode(inout dst, f, in token, in "".as_bytes(), in ranges.as_slice())
+}
+
+pub fn reset_secret(
+    in key: Slice[u8],
+    in cid: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError], Fail[AddressError]] {
+    require_key(in key);
+    if cid.try_get(0) == Option::None || cid.len() > MAX_CID_LEN {
+        Fail::raise(AddressError::InvalidToken);
+    }
+    let mut mac = zeros(SHA256_BYTES);
+    hmac(HashAlg::Sha256, in key, in cid, inout mac.as_slice_mut());
+    let mut token = ChunkSeq::new[u8]();
+    token.extend(in mac[0..RESET_TOKEN_LEN]);
+    wipe(inout mac.as_slice_mut());
+    token
+}
+
+// Use only on unknown short-header destinations. A reset must be
+// strictly smaller than the triggering packet to avoid reset loops.
+pub fn stateless_reset(
+    in key: Slice[u8],
+    in cid: Slice[u8],
+    received_len: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[Crypto], Fail[CryptoError], Fail[AddressError]] {
+    let n = endpoint_stateless_reset_len(
+        true,
+        cid.len(),
+        received_len,
+        MIN_RESET_LEN,
+        MAX_RESET_LEN
+    );
+    if n == 0 || dst.len() < n {
+        return 0;
+    }
+    let token = reset_secret(in key, in cid);
+    let at = n -% RESET_TOKEN_LEN;
+    random(inout dst[0..at]);
+    let first = match dst.try_get(0) {
+        Option::Some(v) => v,
+        Option::None => return 0,
+    };
+    dst.try_set(0, endpoint_stateless_reset_first_byte(first, FIXED_BIT, HEADER_FORM));
+    dst.try_copy_from(at, in token.as_slice());
+    n
+}

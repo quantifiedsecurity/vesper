@@ -16,7 +16,7 @@ use vesper_prism::{Header, Request as PrismRequest, RequestHead as PrismHead};
 use crate::connection::{Event, Request, Response, ResponseSent, ServerConnection};
 use crate::error::Code;
 use crate::message::RequestHead;
-use crate::qpack::Field;
+use crate::qpack::{Field, port::binding};
 use crate::transport::Transport;
 
 /// The application: answers a routed request.
@@ -72,7 +72,7 @@ pub fn to_prism(head: &RequestHead, body: Vec<u8>) -> Result<PrismRequest, Bridg
         });
     }
     for f in &head.fields {
-        if f.name == b"host" {
+        if binding::h3_is_host_header(&f.name) {
             continue;
         }
         let name = String::from_utf8(f.name.clone()).map_err(|_| BridgeError::FieldName)?;
@@ -101,12 +101,8 @@ pub fn from_prism(response: PrismResponse) -> (Response, bool) {
         .headers
         .into_iter()
         .filter_map(|(name, value)| {
-            let name = name.to_ascii_lowercase();
-            if crate::qpack::port::binding::h3_is_hop_by_hop_header(name.as_bytes()) {
-                None
-            } else {
-                Some(Field::new(name, value))
-            }
+            let mut name = name.into_bytes();
+            binding::h3_prism_response_name(&mut name).then(|| Field::new(name, value))
         })
         .collect();
     (
@@ -208,4 +204,88 @@ pub fn serve<T, X: Transport>(
     }
     conn.poll(t);
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::parse_request;
+
+    #[test]
+    fn authority_replaces_host_once_and_preserves_field_order() {
+        let mut head = parse_request(vec![
+            Field::new(":method", "GET"),
+            Field::new(":scheme", "https"),
+            Field::new(":authority", "example.test"),
+            Field::new(":path", "/"),
+            Field::new("a", "first"),
+            Field::new("host", "example.test"),
+            Field::new("x-host", "last"),
+        ])
+        .unwrap();
+        let request = to_prism(&head, Vec::new()).unwrap();
+        let names: Vec<_> = request
+            .head
+            .headers
+            .iter()
+            .map(|h| h.name.as_str())
+            .collect();
+        assert_eq!(names, ["host", "a", "x-host"]);
+        assert_eq!(request.head.headers[0].value, b"example.test");
+        head.fields.push(Field::new([0xff], "bad"));
+        assert_eq!(
+            to_prism(&head, Vec::new()).unwrap_err(),
+            BridgeError::FieldName
+        );
+    }
+
+    #[test]
+    fn prism_hop_by_hop_filter_matches_every_ascii_case_and_keeps_near_misses() {
+        const NAMES: &[&str] = &[
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "upgrade",
+            "content-length",
+        ];
+        for &name in NAMES {
+            let letters = name.bytes().filter(u8::is_ascii_alphabetic).count();
+            for mask in 0..1_u32 << letters {
+                let mut index = 0;
+                let mixed: String = name
+                    .chars()
+                    .map(|mut ch| {
+                        if ch.is_ascii_alphabetic() {
+                            if mask & (1 << index) != 0 {
+                                ch.make_ascii_uppercase();
+                            }
+                            index += 1;
+                        }
+                        ch
+                    })
+                    .collect();
+                let (response, _) =
+                    from_prism(PrismResponse::new(200, Vec::new()).header(&mixed, b"x"));
+                assert!(response.fields.is_empty(), "{mixed}");
+            }
+            let near = format!("X-{}", name.to_ascii_uppercase());
+            let reply = PrismResponse::new(200, b"body".to_vec())
+                .header(&near, b"one")
+                .header("TE", b"trailers")
+                .header(&near, b"two")
+                .with_close();
+            let (response, close) = from_prism(reply);
+            assert!(close);
+            assert_eq!(response.body, b"body");
+            assert_eq!(
+                response.fields,
+                [
+                    Field::new(near.to_ascii_lowercase(), "one"),
+                    Field::new("te", "trailers"),
+                    Field::new(near.to_ascii_lowercase(), "two"),
+                ]
+            );
+        }
+    }
 }

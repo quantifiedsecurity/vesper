@@ -1,4 +1,19 @@
-// @vesper/warp-bbr, part 5 of 8: the controller's input events.
+// @vesper/warp-bbr: the controller's input events.
+use self::types::{
+    U32_MAX, Nanos, BbrState, SentPacket, AckedPacket, LostPacket, RttSample, PacketDeliveryState,
+    BbrFault, Bbrv3, AckProgress
+};
+use self::arith::{min, max, add_overflows, sat_add, sat_sub, sat_mul, mul_div_sat};
+use self::pacing::{pacing_delay_ns, edt_step, send_allowed};
+use self::init::{empty_rate_sample, check_time, pn_fault, congested, snapshot_fault};
+use self::model::{
+    note_rtt, enter_startup, handle_restart_from_idle, mark_connection_app_limited,
+    update_model_and_state, update_control_parameters, reset_full_bw
+};
+use self::probe::{
+    start_probe_bw_refill, note_loss, handle_lost_packet, save_state_upon_loss, save_cwnd,
+    restore_cwnd
+};
 
 // Inputs.
 
@@ -36,7 +51,7 @@ pub fn bbrv3_record_send(
             b.first_sent_ns = packet.sent_ns;
             b.delivered_ns = packet.sent_ns;
         }
-        b.inflight = wrapping_add(b.inflight, bytes);
+        b.inflight = b.inflight +% bytes;
         if b.inflight >= b.cwnd {
             b.cwnd_limited_this_round = true;
             b.is_cwnd_limited = true;
@@ -92,7 +107,7 @@ pub fn ack_check(
     delivered: u64,
     lost: u64,
     ce_bytes: u64,
-    inout p: AckProgress,
+    inout p.{newly_delivered, released}: AckProgress,
     packet: AckedPacket,
     snapshot: PacketDeliveryState,
     previously_lost: bool
@@ -119,9 +134,9 @@ pub fn ack_check(
     if add_overflows(p.newly_delivered, bytes) {
         Fail::raise(BbrFault::CounterOverflow);
     }
-    p.newly_delivered = wrapping_add(p.newly_delivered, bytes);
+    p.newly_delivered = p.newly_delivered +% bytes;
     if !previously_lost {
-        p.released = wrapping_add(p.released, bytes);
+        p.released = p.released +% bytes;
     }
 }
 
@@ -148,7 +163,15 @@ pub fn bbrv3_ack_step(
     inout b: Bbrv3,
     now_ns: u64,
     rtt: Option[RttSample],
-    inout p: AckProgress,
+    inout p.{
+        has_newest,
+        newest_lost,
+        newest_sent_ns,
+        newest_tx_in_flight,
+        newly_delivered,
+        released,
+        rs
+    }: AckProgress,
     packet: Option[AckedPacket],
     snapshot: PacketDeliveryState,
     first: bool,
@@ -163,7 +186,7 @@ pub fn bbrv3_ack_step(
             },
             Option::None => (),
         }
-        b.inflight = wrapping_sub(b.inflight, p.released);
+        b.inflight = b.inflight -% p.released;
     }
     match packet {
         Option::Some(x) => {
@@ -180,13 +203,24 @@ pub fn bbrv3_ack_step(
 
 // `UpdateRateSample(P)` for one counted packet.
 fn update_rate_sample(
-    inout b: Bbrv3,
+    inout b.{delivered, delivered_ns, first_sent_ns}: Bbrv3,
     now_ns: u64,
-    inout p: AckProgress,
+    inout p.{
+        has_newest,
+        newest_lost,
+        newest_sent_ns,
+        newest_tx_in_flight,
+        rs.ack_elapsed_ns,
+        rs.is_app_limited,
+        rs.last_acked_pn,
+        rs.prior_delivered,
+        rs.prior_time_ns,
+        rs.send_elapsed_ns
+    }: AckProgress,
     packet: AckedPacket,
     snapshot: PacketDeliveryState
 ) {
-    b.delivered = wrapping_add(b.delivered, widen_u64(packet.bytes));
+    b.delivered = b.delivered +% widen_u64(packet.bytes);
     b.delivered_ns = now_ns;
     let is_newest = !p.has_newest
         || packet.sent_ns > b.first_sent_ns
@@ -207,7 +241,18 @@ fn update_rate_sample(
 }
 
 // `GenerateRateSample()` and `UpdateOnACK()`.
-fn finish_ack(inout b: Bbrv3, now_ns: u64, inout p: AckProgress) {
+fn finish_ack(
+    inout b: Bbrv3,
+    now_ns: u64,
+    inout p.{
+        has_newest,
+        newest_lost,
+        newest_sent_ns,
+        newest_tx_in_flight,
+        newly_delivered,
+        rs
+    }: AckProgress
+) {
     p.rs.newly_acked = p.newly_delivered;
     if b.app_limited != 0 && b.delivered > b.app_limited {
         b.app_limited = 0;
@@ -219,11 +264,8 @@ fn finish_ack(inout b: Bbrv3, now_ns: u64, inout p: AckProgress) {
     }
     let mut rs = p.rs;
     rs.interval_ns = max(rs.send_elapsed_ns, rs.ack_elapsed_ns);
-    rs.delivered = wrapping_sub(b.delivered, rs.prior_delivered);
-    let lifetime = match b.lifetime_min_rtt_ns {
-        Option::Some(m) => m,
-        Option::None => 0,
-    };
+    rs.delivered = b.delivered -% rs.prior_delivered;
+    let lifetime = b.lifetime_min_rtt_ns.unwrap_or(0);
     if rs.interval_ns >= lifetime && rs.interval_ns != 0 {
         rs.delivery_rate = mul_div_sat(rs.delivered, Nanos::PerSec, rs.interval_ns);
     }
@@ -275,8 +317,8 @@ pub fn bbrv3_on_packet_lost(
         Fail::raise(BbrFault::CounterOverflow);
     }
     b.last_now_ns = now_ns;
-    b.inflight = wrapping_sub(b.inflight, bytes);
-    b.lost = wrapping_add(b.lost, bytes);
+    b.inflight = b.inflight -% bytes;
+    b.lost = b.lost +% bytes;
     if !b.in_recovery {
         save_cwnd(inout b);
         save_state_upon_loss(inout b);
@@ -288,7 +330,32 @@ pub fn bbrv3_on_packet_lost(
 
 // `count` newly reported ECN-CE marks: each counts as one SMSS of
 // congested data and as one loss event.
-pub fn bbrv3_on_ecn_ce(inout b: Bbrv3, now_ns: u64, count: u64) eff [Fail[BbrFault]] {
+pub fn bbrv3_on_ecn_ce(
+    inout b.{
+        bbr_state,
+        bw_shortterm,
+        ce_bytes,
+        ce_in_loss_round,
+        ce_pending,
+        cwnd,
+        delivered,
+        in_recovery,
+        inflight_longterm,
+        inflight_shortterm,
+        is_loss_in_round,
+        last_now_ns,
+        loss_events_in_round,
+        loss_round_delivered,
+        prior_cwnd,
+        smss,
+        undo_bw_shortterm,
+        undo_inflight_longterm,
+        undo_inflight_shortterm,
+        undo_state
+    }: Bbrv3,
+    now_ns: u64,
+    count: u64
+) eff [Fail[BbrFault]] {
     check_time(b.last_now_ns, now_ns);
     b.last_now_ns = now_ns;
     if count == 0 {
@@ -296,13 +363,32 @@ pub fn bbrv3_on_ecn_ce(inout b: Bbrv3, now_ns: u64, count: u64) eff [Fail[BbrFau
     }
     b.ce_bytes = sat_add(b.ce_bytes, sat_mul(count, b.smss));
     note_loss(inout b);
-    b.loss_events_in_round = sat_add(b.loss_events_in_round, wrapping_sub(count, 1));
+    b.loss_events_in_round = sat_add(b.loss_events_in_round, count -% 1);
     b.ce_pending = true;
     b.ce_in_loss_round = true;
 }
 
 // RFC 9002 persistent congestion, handled as the draft's `OnEnterRTO()`.
-pub fn bbrv3_on_persistent_congestion(inout b: Bbrv3, now_ns: u64) eff [Fail[BbrFault]] {
+pub fn bbrv3_on_persistent_congestion(
+    inout b.{
+        bbr_state,
+        bw_shortterm,
+        cwnd,
+        in_recovery,
+        inflight,
+        inflight_longterm,
+        inflight_shortterm,
+        last_now_ns,
+        prior_cwnd,
+        recovery_start_ns,
+        smss,
+        undo_bw_shortterm,
+        undo_inflight_longterm,
+        undo_inflight_shortterm,
+        undo_state
+    }: Bbrv3,
+    now_ns: u64
+) eff [Fail[BbrFault]] {
     check_time(b.last_now_ns, now_ns);
     b.last_now_ns = now_ns;
     save_cwnd(inout b);
@@ -313,7 +399,10 @@ pub fn bbrv3_on_persistent_congestion(inout b: Bbrv3, now_ns: u64) eff [Fail[Bbr
 }
 
 // The application ran out of data (`MarkConnectionAppLimited()`).
-pub fn bbrv3_on_app_limited(inout b: Bbrv3, now_ns: u64) eff [Fail[BbrFault]] {
+pub fn bbrv3_on_app_limited(
+    inout b.{app_limited, delivered, inflight, last_now_ns}: Bbrv3,
+    now_ns: u64
+) eff [Fail[BbrFault]] {
     check_time(b.last_now_ns, now_ns);
     b.last_now_ns = now_ns;
     mark_connection_app_limited(inout b);
@@ -321,7 +410,37 @@ pub fn bbrv3_on_app_limited(inout b: Bbrv3, now_ns: u64) eff [Fail[BbrFault]] {
 
 // The transport declared the last loss episode spurious
 // (`HandleSpuriousLossDetection()`); ends loss recovery.
-pub fn bbrv3_on_spurious_loss_detected(inout b: Bbrv3, now_ns: u64) eff [Fail[BbrFault]] {
+pub fn bbrv3_on_spurious_loss_detected(
+    inout b.{
+        bbr_state,
+        bw_probe_up_acked,
+        bw_probe_up_rounds,
+        bw_shortterm,
+        cwnd,
+        cwnd_gain,
+        delivered,
+        full_bw,
+        full_bw_count,
+        full_bw_now,
+        full_bw_reached,
+        in_recovery,
+        inflight_longterm,
+        inflight_shortterm,
+        is_bw_probe_stopping,
+        is_loss_in_round,
+        last_now_ns,
+        loss_events_in_round,
+        next_round_delivered,
+        pacing_gain,
+        prev_probe_precautionary,
+        prior_cwnd,
+        undo_bw_shortterm,
+        undo_inflight_longterm,
+        undo_inflight_shortterm,
+        undo_state
+    }: Bbrv3,
+    now_ns: u64
+) eff [Fail[BbrFault]] {
     check_time(b.last_now_ns, now_ns);
     b.last_now_ns = now_ns;
     restore_cwnd(inout b);

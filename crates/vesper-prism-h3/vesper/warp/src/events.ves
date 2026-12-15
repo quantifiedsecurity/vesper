@@ -1,0 +1,303 @@
+// Drain the role core's HTTP events, then its session events, in the same
+// order as the public client and server adapters. The batch owns its byte
+// pools. Event spans stay valid while the application polls the next flight.
+use @vesper/prism-h3::ConnCore;
+use @vesper/prism-h3::int::word;
+use @vesper/prism-h3::pool::{
+    HevBuf, SevBuf, hev_buf_new, sev_buf_new, HEV_REQUEST, HEV_STREAMING_REQUEST, HEV_CONNECT,
+    HEV_REQUEST_FAILED, HEV_BODY_READABLE, HEV_RESPONSE_ABANDONED, HEV_GOAWAY, HEV_CLIENT_RESPONSE,
+    HEV_CLIENT_INTERIM, HEV_CLIENT_SESSION_EST, HEV_CLIENT_FAILED, HEV_CLIENT_GOAWAY, SEV_STREAM,
+    SEV_DATAGRAM, SEV_DRAINING, SEV_CLOSED, SEV_STRIDE
+};
+
+pub struct EventBatch {
+    http: HevBuf,
+    sessions: SevBuf,
+    next_http: u64,
+    next_session: u64
+}
+
+pub copy enum EventKind {
+    NoEvent,
+    Request,
+    StreamingRequest,
+    BodyReadable,
+    Connect,
+    RequestFailed,
+    ResponseAbandoned,
+    PeerGoAway,
+    Response,
+    Interim,
+    SessionEstablished,
+    ResponseFailed,
+    SessionStream,
+    SessionDatagram,
+    Draining,
+    SessionClosed
+}
+
+pub copy struct EventSpan {
+    start: u64,
+    len: u64,
+    session: bool
+}
+
+pub copy struct Fields {
+    meta: u64,
+    count: u64,
+    start: u64
+}
+
+pub copy struct EventField {
+    name: EventSpan,
+    value: EventSpan,
+    sensitive: bool
+}
+
+pub copy struct Event {
+    kind: EventKind,
+    id: u64,
+    status: u64,
+    code: u64,
+    webtransport: bool,
+    method: EventSpan,
+    scheme: EventSpan,
+    authority: Option[EventSpan],
+    path: EventSpan,
+    protocol: Option[EventSpan],
+    content_length: Option[u64],
+    headers: Fields,
+    trailers: Fields,
+    body: EventSpan,
+    stream_id: u64,
+    bidi: bool,
+    reset: Option[u64]
+}
+
+pub fn warp_events(inout c: ConnCore) -> EventBatch {
+    EventBatch {
+        http: replace(inout c.hev, hev_buf_new()),
+        sessions: replace(inout c.sev, sev_buf_new()),
+        next_http: 0,
+        next_session: 0
+    }
+}
+
+fn span(start: u64, len: u64) -> EventSpan {
+    EventSpan { start, len, session: false }
+}
+
+fn empty() -> Event {
+    let no_fields = Fields { meta: 0, count: 0, start: 0 };
+    Event {
+        kind: EventKind::NoEvent,
+        id: 0,
+        status: 0,
+        code: 0,
+        webtransport: false,
+        method: span(0, 0),
+        scheme: span(0, 0),
+        authority: Option::None,
+        path: span(0, 0),
+        protocol: Option::None,
+        content_length: Option::None,
+        headers: no_fields,
+        trailers: no_fields,
+        body: span(0, 0),
+        stream_id: 0,
+        bidi: false,
+        reset: Option::None
+    }
+}
+
+// HTTP record words from server.ves and client.ves. String spans have
+// start/end pairs. Body spans have start/length pairs.
+const ID: u64 = 0;
+const CODE: u64 = 1;
+const CONNECT_KIND: u64 = 1;
+const WEBTRANSPORT: u64 = 0;
+const METHOD: u64 = 2;
+const SCHEME: u64 = 4;
+const HAS_AUTHORITY: u64 = 6;
+const AUTHORITY: u64 = 7;
+const PATH: u64 = 9;
+const HAS_PROTOCOL: u64 = 11;
+const PROTOCOL: u64 = 12;
+const REQUEST_LENGTH: u64 = 14;
+const REQUEST_FIELDS: u64 = 16;
+const REQUEST_BODY: u64 = 19;
+const REQUEST_TRAILERS: u64 = 21;
+const STATUS: u64 = 1;
+const RESPONSE_LENGTH: u64 = 2;
+const RESPONSE_FIELDS: u64 = 4;
+const RESPONSE_BODY: u64 = 7;
+const RESPONSE_TRAILERS: u64 = 9;
+const FIELD_BYTE_OFFSET: u64 = 2;
+const FIELD_STRIDE: u64 = 3;
+const FIELD_SENSITIVE: u64 = 2;
+
+fn text_span(in words: Slice[u64], at: u64) -> EventSpan {
+    let start = word(in words, at);
+    span(start, word(in words, at +% 1) -% start)
+}
+
+fn length(in words: Slice[u64], at: u64) -> Option[u64] {
+    if word(in words, at) == 0 {
+        Option::None
+    } else {
+        Option::Some(word(in words, at +% 1))
+    }
+}
+
+fn fields(in words: Slice[u64], at: u64) -> Fields {
+    Fields {
+        meta: word(in words, at) *% FIELD_STRIDE,
+        count: word(in words, at +% 1),
+        start: word(in words, at +% FIELD_BYTE_OFFSET)
+    }
+}
+
+fn http_event(in words: Slice[u64], kind: u64) -> Event {
+    let mut e = empty();
+    e.id = word(in words, ID);
+    e.kind = match kind {
+        HEV_REQUEST => EventKind::Request,
+        HEV_STREAMING_REQUEST => EventKind::StreamingRequest,
+        HEV_BODY_READABLE => EventKind::BodyReadable,
+        HEV_CONNECT => EventKind::Connect,
+        HEV_REQUEST_FAILED => EventKind::RequestFailed,
+        HEV_RESPONSE_ABANDONED => EventKind::ResponseAbandoned,
+        HEV_GOAWAY | HEV_CLIENT_GOAWAY => EventKind::PeerGoAway,
+        HEV_CLIENT_RESPONSE => EventKind::Response,
+        HEV_CLIENT_INTERIM => EventKind::Interim,
+        HEV_CLIENT_SESSION_EST => EventKind::SessionEstablished,
+        HEV_CLIENT_FAILED => EventKind::ResponseFailed,
+        _ => EventKind::NoEvent,
+    };
+    match kind {
+        HEV_REQUEST | HEV_STREAMING_REQUEST | HEV_CONNECT => {
+            e.method = text_span(in words, METHOD);
+            e.scheme = text_span(in words, SCHEME);
+            if word(in words, HAS_AUTHORITY) != 0 {
+                e.authority = Option::Some(text_span(in words, AUTHORITY));
+            }
+            e.path = text_span(in words, PATH);
+            if word(in words, HAS_PROTOCOL) != 0 {
+                e.protocol = Option::Some(text_span(in words, PROTOCOL));
+            }
+            e.webtransport = kind == HEV_CONNECT && word(in words, CONNECT_KIND) == WEBTRANSPORT;
+            e.content_length = length(in words, REQUEST_LENGTH);
+            e.headers = fields(in words, REQUEST_FIELDS);
+            if kind == HEV_REQUEST {
+                e.body = span(word(in words, REQUEST_BODY), word(in words, REQUEST_BODY +% 1));
+                e.trailers = fields(in words, REQUEST_TRAILERS);
+            }
+        },
+        HEV_CLIENT_RESPONSE | HEV_CLIENT_INTERIM | HEV_CLIENT_SESSION_EST => {
+            e.status = word(in words, STATUS);
+            e.content_length = length(in words, RESPONSE_LENGTH);
+            e.headers = fields(in words, RESPONSE_FIELDS);
+            if kind == HEV_CLIENT_RESPONSE {
+                e.body = span(word(in words, RESPONSE_BODY), word(in words, RESPONSE_BODY +% 1));
+                e.trailers = fields(in words, RESPONSE_TRAILERS);
+            }
+        },
+        HEV_REQUEST_FAILED | HEV_RESPONSE_ABANDONED | HEV_CLIENT_FAILED => {
+            e.code = word(in words, CODE);
+        },
+        _ => {},
+    }
+    e
+}
+
+const STREAM_ID: u64 = 1;
+const STREAM_BIDI: u64 = 2;
+const DATAGRAM_START: u64 = 1;
+const DATAGRAM_LEN: u64 = 2;
+const REASON_START: u64 = 2;
+const REASON_LEN: u64 = 3;
+const HAS_RESET: u64 = 4;
+const RESET_CODE: u64 = 5;
+
+fn session_event(in words: Slice[u64], kind: u64) -> Event {
+    let mut e = empty();
+    e.id = word(in words, ID);
+    match kind {
+        SEV_STREAM => {
+            e.kind = EventKind::SessionStream;
+            e.stream_id = word(in words, STREAM_ID);
+            e.bidi = word(in words, STREAM_BIDI) != 0;
+        },
+        SEV_DATAGRAM => {
+            e.kind = EventKind::SessionDatagram;
+            e.body = EventSpan {
+                start: word(in words, DATAGRAM_START),
+                len: word(in words, DATAGRAM_LEN),
+                session: true
+            };
+        },
+        SEV_DRAINING => e.kind = EventKind::Draining,
+        SEV_CLOSED => {
+            e.kind = EventKind::SessionClosed;
+            e.code = word(in words, CODE);
+            e.body = EventSpan {
+                start: word(in words, REASON_START),
+                len: word(in words, REASON_LEN),
+                session: true
+            };
+            if word(in words, HAS_RESET) != 0 {
+                e.reset = Option::Some(word(in words, RESET_CODE));
+            }
+        },
+        _ => {},
+    }
+    e
+}
+
+pub fn next_event(inout batch: EventBatch) -> Event {
+    if batch.next_http < batch.http.kinds.len() {
+        let i = batch.next_http;
+        batch.next_http = i +% 1;
+        let start = word(in batch.http.wpos.as_slice(), i);
+        let kind = word(in batch.http.kinds.as_slice(), i);
+        return http_event(in batch.http.words[start..batch.http.words.len()], kind);
+    }
+    if batch.next_session < batch.sessions.kinds.len() {
+        let i = batch.next_session;
+        batch.next_session = i +% 1;
+        let start = i *% SEV_STRIDE;
+        let kind = word(in batch.sessions.kinds.as_slice(), i);
+        return session_event(in batch.sessions.words[start..start +% SEV_STRIDE], kind);
+    }
+    empty()
+}
+
+pub fn event_bytes(in batch: EventBatch, part: EventSpan) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    let end = part.start +% part.len;
+    if end >= part.start {
+        if part.session && end <= batch.sessions.bytes.len() {
+            data.extend(in batch.sessions.bytes[part.start..end]);
+        } else if !part.session && end <= batch.http.bytes.len() {
+            data.extend(in batch.http.bytes[part.start..end]);
+        }
+    }
+    data
+}
+
+// Consume a copy of the event's field cursor so repeated names and their
+// sensitivity flags remain in the order received.
+pub fn next_field(in batch: EventBatch, inout cursor: Fields) -> Option[EventField] {
+    if cursor.count == 0 {
+        return Option::None;
+    }
+    let nl = word(in batch.http.meta.as_slice(), cursor.meta);
+    let vl = word(in batch.http.meta.as_slice(), cursor.meta +% 1);
+    let sensitive = word(in batch.http.meta.as_slice(), cursor.meta +% FIELD_SENSITIVE) != 0;
+    let name = span(cursor.start, nl);
+    let value = span(cursor.start +% nl, vl);
+    cursor.meta = cursor.meta +% FIELD_STRIDE;
+    cursor.start = value.start +% vl;
+    cursor.count = cursor.count -% 1;
+    Option::Some(EventField { name, value, sensitive })
+}

@@ -1,0 +1,324 @@
+// Single-stream 0-RTT is opt in. The caller may only queue operations
+// that are safe to replay. 0-RTT and 1-RTT share packet numbers, but
+// rejected 0-RTT consumes neither flow nor congestion credit (RFC 9001 §4.6).
+use self::{BufferError, HandshakeError, Phase, QuicTls, quic_tls_open_early};
+use self::wire::{HELLO_RANDOM_AT, RANDOM_LEN};
+use self::congestion::{MAX_DATAGRAM, MIN_DATAGRAM, NewReno, can_send, new_reno, sent};
+use self::packet::{LONG_PREFIX, PN_MAX_WIDTH, long_packet};
+use self::params::{TransportParameterError, params_decode};
+use self::path::{CLIENT_FIRST_BIDI, PROBE_RESERVE, StreamPath, path_for_peer, path_record};
+use self::protection::protect_for;
+use self::receive::{ReceiveError, Receiver, receiver_packet};
+use self::space::{ReceiveSpace, SpaceError};
+use self::recovery::{MAX_TRACKED, RecoveryError, recovery_sent};
+use self::sender::{
+    Sender, commit_range, fit, select_range, sender_credit, sender_new, sender_offer
+};
+use @vesper/crypto::{CryptoError, Size, zeros};
+use @vesper/warp::{
+    FrameErr, HdrErr, PktType, RecvErr, frame_encode_stream_header, send_stream_fin_due
+};
+use @vesper/warp::varint::vi_len_or_zero;
+use @vesper/warp-crypto::WcErr;
+
+copy struct EarlySent {
+    offset: u64,
+    len: u64,
+    fin: bool,
+    sent_ns: u64,
+    wire_bytes: u32
+}
+
+pub struct EarlyStream {
+    tx: Sender,
+    random: ChunkSeq[u8],
+    flights: ChunkSeq[EarlySent],
+    scratch: ChunkSeq[u8],
+    cc: NewReno,
+    local_mtu: u64,
+    initial_rtt_ns: u64,
+    history: u64,
+    last_ns: u64,
+    committed: bool
+}
+
+fn check_limits(mtu: u64, initial_rtt_ns: u64, history: u64) eff [Fail[RecoveryError]] {
+    if history <= PROBE_RESERVE
+        || history > MAX_TRACKED
+        || initial_rtt_ns == 0
+        || mtu < MIN_DATAGRAM
+        || mtu > MAX_DATAGRAM
+    {
+        Fail::raise(RecoveryError::InvalidRecoveryConfig);
+    }
+}
+
+pub fn quic_tls_begin_early(
+    inout tls: QuicTls,
+    buffer: u64,
+    local_mtu: u64,
+    initial_rtt_ns: u64,
+    history: u64
+) -> EarlyStream eff [
+    Fail[TransportParameterError],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[HandshakeError]
+] {
+    if tls.server
+        || tls.phase != Phase::AwaitServerHello
+        || tls.opened_stream
+        || tls.transcript.len() < HELLO_RANDOM_AT +% RANDOM_LEN
+        || !tls.session.offered
+        || tls.session.early_tx.next_pn != 0
+    {
+        Fail::raise(HandshakeError::WrongPhase);
+    }
+    let old = params_decode(in tls.session.server_params.as_slice(), true);
+    if old.initial_max_streams_bidi == 0 {
+        Fail::raise(HandshakeError::NoBidirectionalCredit);
+    }
+    let mtu = if local_mtu < old.max_udp_payload_size {
+        local_mtu
+    } else {
+        old.max_udp_payload_size
+    };
+    check_limits(mtu, initial_rtt_ns, history);
+    let tx = sender_new(
+        CLIENT_FIRST_BIDI,
+        buffer,
+        old.initial_max_stream_data_bidi_remote,
+        old.initial_max_data
+    );
+    let mut random = ChunkSeq::new[u8]();
+    let at = HELLO_RANDOM_AT;
+    random.extend(in tls.transcript[at..at +% RANDOM_LEN]);
+    tls.opened_stream = true;
+    EarlyStream {
+        tx,
+        random,
+        flights: ChunkSeq::with_capacity[EarlySent](history),
+        scratch: zeros(mtu),
+        cc: new_reno(mtu),
+        local_mtu,
+        initial_rtt_ns,
+        history,
+        last_ns: 0,
+        committed: false
+    }
+}
+
+pub fn early_stream_offer(inout stream: EarlyStream, in data: Slice[u8], fin: bool) -> u64 {
+    if stream.committed {
+        return 0;
+    }
+    sender_offer(inout stream.tx, in data, fin)
+}
+
+// A retry replaces the first ClientHello with message_hash, but the
+// client random survives unchanged in the second ClientHello (RFC 8446 §4.1.2).
+fn belongs(in stream: EarlyStream, in tls: QuicTls) -> bool {
+    let start = tls.session.second_hello +% HELLO_RANDOM_AT;
+    if stream.committed
+        || tls.server
+        || !tls.opened_stream
+        || stream.flights.len() != tls.session.early_tx.next_pn
+        || start +% RANDOM_LEN > tls.transcript.len()
+    {
+        return false;
+    }
+    for i in 0..RANDOM_LEN {
+        if stream.random.try_get(i) != tls.transcript.try_get(start +% i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Emit before processing ServerHello. No ACKs are consumed before
+// confirmation, so the send ring starts at zero and cannot have wrapped.
+pub fn quic_tls_send_early_stream(
+    inout tls: QuicTls,
+    inout stream: EarlyStream,
+    in dcid: Slice[u8],
+    in scid: Slice[u8],
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[HandshakeError]
+] {
+    if tls.phase != Phase::AwaitServerHello
+        || !belongs(in stream, in tls)
+        || now_ns < stream.last_ns
+    {
+        Fail::raise(HandshakeError::WrongPhase);
+    }
+    let pn = stream.flights.len();
+    let mtu = stream.scratch.len();
+    if pn +% PROBE_RESERVE >= stream.history || !can_send(in stream.cc, mtu) {
+        return 0;
+    }
+    let range = select_range(inout stream.tx, mtu);
+    if range.len == 0 && !send_stream_fin_due(stream.tx.flags, in stream.tx.state) {
+        return 0;
+    }
+    let overhead = LONG_PREFIX
+        +% dcid.len()
+        +% scid.len()
+        +% vi_len_or_zero(mtu)
+        +% PN_MAX_WIDTH
+        +% Size::Tag;
+    let len = fit(CLIENT_FIRST_BIDI, range.off, range.len, overhead, mtu);
+    let end = range.off +% len;
+    let fin = stream.tx.flags.has_fin && stream.tx.flags.fin == end;
+    let header = frame_encode_stream_header(
+        inout stream.scratch.as_slice_mut(),
+        CLIENT_FIRST_BIDI,
+        range.off,
+        len,
+        fin
+    );
+    let _ = stream.scratch.try_copy_from(header, in stream.tx.ring[range.off..end]);
+    let info = long_packet(
+        PktType::ZeroRtt,
+        in dcid,
+        in scid,
+        in "".as_bytes(),
+        in stream.scratch[0..header +% len],
+        pn,
+        PN_MAX_WIDTH,
+        0,
+        0,
+        false,
+        inout dst
+    );
+    let n = protect_for(
+        tls.cipher,
+        inout tls.session.early_tx,
+        in tls.session.early.as_slice(),
+        pn,
+        inout dst[0..info.packet_len],
+        info.pn_offset,
+        info.payload_len
+    );
+    commit_range(inout stream.tx, false, len);
+    if fin {
+        stream.tx.flags.fin_sent = true;
+    }
+    sent(inout stream.cc, n);
+    stream.last_ns = now_ns;
+    stream.flights.push(EarlySent {
+        offset: range.off,
+        len,
+        fin,
+        sent_ns: now_ns,
+        wire_bytes: wrapping_u32(n)
+    });
+    n
+}
+
+pub fn quic_tls_finish_early(
+    in tls: QuicTls,
+    inout stream: EarlyStream
+) -> StreamPath eff [
+    Fail[TransportParameterError],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[HandshakeError]
+] {
+    if tls.phase != Phase::Confirmed || !belongs(in stream, in tls) {
+        Fail::raise(HandshakeError::WrongPhase);
+    }
+    let mut path = path_for_peer(
+        in tls.peer_params.as_slice(),
+        false,
+        stream.flights.len(),
+        stream.tx.ring.len(),
+        stream.local_mtu,
+        stream.initial_rtt_ns,
+        stream.history
+    );
+    if tls.session.accepted {
+        // Only 1-RTT ACKs can now retire these offsets. Rebuild loss and
+        // congestion history with the authenticated ACK delay parameters.
+        for pn in 0..stream.flights.len() {
+            match stream.flights.try_get(pn) {
+                Option::Some(f) => {
+                    recovery_sent(
+                        inout path.recovery,
+                        PktType::OneRtt,
+                        pn,
+                        f.sent_ns,
+                        f.wire_bytes,
+                        true,
+                        true
+                    );
+                    path_record(inout path, pn, f.offset, f.len, f.fin);
+                },
+                Option::None => Fail::raise(HandshakeError::InvalidEarlyData),
+            }
+        }
+        swap(inout path.tx, inout stream.tx);
+        sender_credit(inout path.tx, path.stream_credit, path.connection_credit);
+    } else {
+        // The server may now grant less credit. Requeue all bytes and any
+        // pending FIN locally. Normal 1-RTT sends enforce the new limits.
+        let _ = sender_offer(
+            inout path.tx,
+            in stream.tx.ring[0..stream.tx.state.end],
+            stream.tx.flags.has_fin
+        );
+    }
+    stream.committed = true;
+    path
+}
+
+// On acceptance, preserve the same application packet-number space and
+// receive ring through the transition. A late 1-RTT retransmission can
+// then fill a hole in early data without delivering the suffix twice.
+fn check_early_receiver(in rx: Receiver) eff [Fail[HandshakeError]] {
+    if rx.packet_type != PktType::ZeroRtt
+        || rx.from_server
+        || rx.stream_id != CLIENT_FIRST_BIDI
+        || rx.failed
+    {
+        Fail::raise(HandshakeError::InvalidEarlyData);
+    }
+}
+
+pub fn quic_tls_receive_early_stream(
+    inout tls: QuicTls,
+    inout numbers: ReceiveSpace,
+    inout rx: Receiver,
+    inout packet: Slice[u8],
+    in dcid: Slice[u8],
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[BufferError],
+    Fail[RecvErr],
+    Fail[ReceiveError],
+    Fail[HandshakeError]
+] {
+    check_early_receiver(in rx);
+    let info = quic_tls_open_early(inout tls, inout numbers, inout packet, in dcid, now_ns);
+    let end = info.header_len +% info.payload_len;
+    receiver_packet(inout rx, in packet[info.header_len..end]);
+}
+
+pub fn quic_tls_promote_early(in tls: QuicTls, inout rx: Receiver) eff [Fail[HandshakeError]] {
+    if !tls.server || !tls.session.accepted || tls.phase != Phase::Confirmed {
+        Fail::raise(HandshakeError::WrongPhase);
+    }
+    check_early_receiver(in rx);
+    rx.packet_type = PktType::OneRtt;
+}

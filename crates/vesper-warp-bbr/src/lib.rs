@@ -76,7 +76,7 @@ mod port_types {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BbrFault {
     InvalidConfig(u64),
-    PacketNumberOutOfRange { pn: u64 },
+    BbrPacketNumberOutOfRange { pn: u64 },
     EmptyInFlightPacket { pn: u64 },
     CwndFull { bytes_in_flight: u64, cwnd: u64 },
     InflightUnderflow { bytes_in_flight: u64, released: u64 },

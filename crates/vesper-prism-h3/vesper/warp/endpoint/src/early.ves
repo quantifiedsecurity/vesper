@@ -1,0 +1,415 @@
+// Opt-in 0-RTT for replay-safe operations. Only the sender opens streams
+// until Finished, so incoming requests cannot reach an application on an
+// unauthenticated connection. No 0-RTT packet numbers are reused.
+use self::{Endpoint, EndpointConfig, scheduled_attach};
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3::core::{
+    FLUSH_STATUS_OK, FLUSH_STATUS_BLOCKED, FLUSH_STATUS_RESET, FLUSH_STATUS_CLOSED
+};
+use @vesper/prism-h3-warp::local_credit;
+use @vesper/prism-h3-warp::streams::{
+    WarpTransport, WarpError, H3_ALPN, transport, warp_open, warp_finish_checked, warp_scheduled,
+    warp_control, warp_receive, warp_promote, warp_stage
+};
+use @vesper/warp-tls::{
+    QuicTls, Phase, HandshakeError, quic_tls_seal_early, quic_tls_open_early, receive_space_new,
+    recovery_bbr, mux_issue_ticket
+};
+use @vesper/warp-tls::space::{ReceiveSpace, SpaceError, stale_packet};
+use @vesper/warp-tls::channel::{Channel, Progress};
+use @vesper/warp-tls::congestion::{sent, can_send, new_reno};
+use @vesper/warp-tls::recovery::{RecoveryError, recovery_can_send};
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::mux::mux_adopt_early;
+use @vesper/warp-tls::packet::{LONG_PREFIX, PN_MAX_WIDTH, long_packet};
+use @vesper/warp-tls::path::PROBE_RESERVE;
+use @vesper/warp-tls::resumption::{Ticket, TicketError};
+use @vesper/warp-tls::params::{
+    TransportParameterError, params_decode, MIN_UDP_PAYLOAD, MAX_CID_LEN
+};
+use @vesper/warp-tls::wire::{WireError, HELLO_RANDOM_AT, RANDOM_LEN};
+use @vesper/warp::{FrameErr, HdrErr, PktType, Parsed, header_parse};
+use @vesper/warp::varint::vi_len_or_zero;
+use @vesper/warp-crypto::WcErr;
+use @vesper/crypto::{CryptoError, Size, zeros};
+
+copy struct Flight {
+    offset: u64,
+    len: u64,
+    sent_ns: u64,
+    wire: u32
+}
+
+pub struct EarlyTransport {
+    active: bool,
+    local: ChunkSeq[u8],
+    random: ChunkSeq[u8],
+    streams: WarpTransport,
+    numbers: ReceiveSpace,
+    frames: ChunkSeq[u8],
+    sent: ChunkSeq[Flight],
+    payload: ChunkSeq[u8],
+    last_ns: u64,
+    in_flight: u64
+}
+
+// The ticket must be single-use across all server workers.
+pub fn endpoint_issue_early_ticket(
+    inout e: Endpoint,
+    in tls: QuicTls,
+    now_ms: u64,
+    lifetime_secs: u64
+) -> Ticket eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[TicketError]] {
+    mux_issue_ticket(inout e.io.path, in tls, now_ms, lifetime_secs, true)
+}
+
+fn check(valid: bool) eff [Fail[WarpError]] {
+    if !valid {
+        Fail::raise(WarpError::WrongProtocol);
+    }
+}
+
+fn belongs(in early: EarlyTransport, in c: Channel, in tls: QuicTls) -> bool {
+    let start = tls.session.second_hello +% HELLO_RANDOM_AT;
+    let end = start +% RANDOM_LEN;
+    early.active
+        && c.early_active
+        && c.path.server == tls.server
+        && early.streams.server == tls.server
+        && early.sent.len() == tls.session.early_tx.next_pn
+        && end <= tls.transcript.len()
+        && tls.transcript[start..end].eq(in early.random.as_slice())
+}
+
+// A client uses the ticket's remembered peer credit. The server has
+// already verified the binder and checked that its limits did not shrink.
+pub fn early_start(
+    inout c: Channel,
+    in tls: QuicTls,
+    in local: Slice[u8],
+    slots: u64
+) -> EarlyTransport eff [Fail[SpaceError], Fail[TransportParameterError], Fail[WarpError]] {
+    let at = HELLO_RANDOM_AT;
+    check(
+        tls.alpn.as_slice().eq(in H3_ALPN.as_bytes())
+            && !c.early_active
+            && c.path.server == tls.server
+            && !tls.opened_stream
+            && tls.session.offered
+            && tls.session.second_hello == 0
+            && tls.session.early_tx.next_pn == 0
+            && tls.transcript.len() >= at +% RANDOM_LEN
+    );
+    let peer = if tls.server {
+        check(
+            tls.session.accepted
+                && tls.phase == Phase::AwaitClientFinished
+                && tls.session.server_params.as_slice().eq(in local)
+        );
+        params_decode(in tls.peer_params.as_slice(), false)
+    } else {
+        check(tls.phase == Phase::AwaitServerHello);
+        params_decode(in tls.session.server_params.as_slice(), true)
+    };
+    let ours = params_decode(in local, tls.server);
+    let mut streams = transport(tls.server, local_credit(ours), local_credit(peer), slots);
+    streams.track_delivery = true;
+    streams.local_datagram = ours.max_datagram_frame_size;
+    streams.peer_datagram = peer.max_datagram_frame_size;
+    let numbers = receive_space_new(PktType::OneRtt, ours.max_ack_delay_ms *% self::NS_PER_MS);
+    let mut random = ChunkSeq::new[u8]();
+    random.extend(in tls.transcript[at..at +% RANDOM_LEN]);
+    let mut params = ChunkSeq::new[u8]();
+    params.extend(in local);
+    // The payload fits a 1-RTT retransmission even after Retry,
+    // CID rotation or a reduction in the negotiated UDP payload size.
+    let overhead = LONG_PREFIX
+        +% MAX_CID_LEN
+        +% MAX_CID_LEN
+        +% vi_len_or_zero(MIN_UDP_PAYLOAD)
+        +% PN_MAX_WIDTH
+        +% Size::Tag;
+    c.early_active = true;
+    EarlyTransport {
+        active: true,
+        local: params,
+        random,
+        streams,
+        numbers,
+        frames: zeros(MIN_UDP_PAYLOAD -% overhead),
+        sent: ChunkSeq::new[Flight](),
+        payload: ChunkSeq::new[u8](),
+        last_ns: 0,
+        in_flight: 0
+    }
+}
+
+fn client(in early: EarlyTransport) eff [Fail[TransportError]] {
+    if !early.active || early.streams.server {
+        Fail::raise(TransportError::NotReady);
+    }
+}
+
+pub fn early_open(inout early: EarlyTransport, uni: bool) -> u64 eff [Fail[TransportError]] {
+    client(in early);
+    match warp_open(inout early.streams, uni) {
+        Result::Ok(id) => id,
+        Result::Err(err) => Fail::raise(err),
+    }
+}
+
+pub fn early_write(
+    inout early: EarlyTransport,
+    id: u64,
+    in data: Slice[u8]
+) -> u64 eff [Fail[TransportError]] {
+    client(in early);
+    stage(inout early.streams, id, in data, inout early.frames.as_slice_mut())
+}
+
+pub fn early_finish(inout early: EarlyTransport, id: u64) eff [Fail[TransportError]] {
+    client(in early);
+    warp_finish_checked(inout early.streams, id);
+}
+
+pub fn early_send(
+    inout early: EarlyTransport,
+    in c: Channel,
+    inout tls: QuicTls,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[HandshakeError],
+    Fail[WarpError]
+] {
+    check(
+        belongs(in early, in c, in tls)
+            && !tls.server
+            && now_ns >= early.last_ns
+            && c.sent_ns <= now_ns
+            && dst.len() >= MIN_UDP_PAYLOAD
+    );
+    let pn = early.sent.len();
+    // Include the early flight in the window without treating its
+    // aggregate size as a single oversized datagram.
+    let mut cc = c.path.recovery.cc;
+    let fresh = new_reno(MIN_UDP_PAYLOAD);
+    if cc.window > fresh.window {
+        cc.window = fresh.window;
+    }
+    sent(inout cc, early.in_flight);
+    if c.progress != Progress::PollHandshake
+        || tls.phase != Phase::AwaitServerHello
+        || tls.session.second_hello != 0
+        || !tls.session.offered
+        || pn +% PROBE_RESERVE >= c.path.recovery.state.cap
+        || !can_send(in cc, MIN_UDP_PAYLOAD)
+        || !recovery_can_send(in c.path.recovery, MIN_UDP_PAYLOAD)
+    {
+        return 0;
+    }
+    let mut n = warp_control(inout early.streams, inout early.frames.as_slice_mut());
+    if n == 0 {
+        n = warp_scheduled(inout early.streams, inout early.frames.as_slice_mut());
+    }
+    if n == 0 {
+        return 0;
+    }
+    let info = long_packet(
+        PktType::ZeroRtt,
+        in c.peer.as_slice(),
+        in c.source.as_slice(),
+        in "".as_bytes(),
+        in early.frames[0..n],
+        pn,
+        PN_MAX_WIDTH,
+        0,
+        0,
+        false,
+        inout dst
+    );
+    let wire = quic_tls_seal_early(
+        inout tls,
+        pn,
+        inout dst[0..info.packet_len],
+        info.pn_offset,
+        info.payload_len
+    );
+    let offset = early.payload.len();
+    early.payload.extend(in early.frames[0..n]);
+    early.sent.push(Flight { offset, len: n, sent_ns: now_ns, wire: wrapping_u32(wire) });
+    early.in_flight = early.in_flight +% wire;
+    early.last_ns = now_ns;
+    wire
+}
+
+pub fn stage(
+    inout streams: WarpTransport,
+    id: u64,
+    in data: Slice[u8],
+    inout scratch: Slice[u8]
+) -> u64 eff [Fail[TransportError]] {
+    let w = warp_stage(inout streams, id, in data, inout scratch);
+    if w.status == FLUSH_STATUS_BLOCKED {
+        return 0;
+    }
+    if w.status == FLUSH_STATUS_RESET {
+        Fail::raise(TransportError::Reset(w.code));
+    }
+    if w.status == FLUSH_STATUS_CLOSED {
+        Fail::raise(TransportError::Closed);
+    }
+    if w.status != FLUSH_STATUS_OK {
+        Fail::raise(TransportError::UnknownStream);
+    }
+    w.len
+}
+
+// Return exactly the bytes consumed from the 0-RTT prefix. The ordinary
+// scheduler handles the remaining Handshake or 1-RTT bytes.
+pub fn early_receive(
+    inout early: EarlyTransport,
+    in c: Channel,
+    inout tls: QuicTls,
+    inout datagram: Slice[u8],
+    now_ns: u64
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[HandshakeError],
+    Fail[SpaceError],
+    Fail[WarpError]
+] {
+    check(belongs(in early, in c, in tls) && tls.server);
+    let mut at: u64 = 0;
+    while at < datagram.len() {
+        let h = match header_parse(in datagram[at..datagram.len()], c.source.len()) {
+            Parsed::Protected { h } => h,
+            _ => break,
+        };
+        if h.packet_type != PktType::ZeroRtt {
+            break;
+        }
+        let d = at +% h.dcid.start;
+        let s = at +% h.scid.start;
+        let end = at +% h.packet_end;
+        let original = datagram[d..d +% h.dcid.len].eq(in c.original.as_slice());
+        check(
+            (original || datagram[d..d +% h.dcid.len].eq(in c.source.as_slice()))
+                && datagram[s..s +% h.scid.len].eq(in c.peer.as_slice())
+        );
+        let issue = handle Fail[SpaceError] in {
+            let info = if original {
+                quic_tls_open_early(
+                    inout tls,
+                    inout early.numbers,
+                    inout datagram[at..end],
+                    in c.original.as_slice(),
+                    now_ns
+                )
+            } else {
+                quic_tls_open_early(
+                    inout tls,
+                    inout early.numbers,
+                    inout datagram[at..end],
+                    in c.source.as_slice(),
+                    now_ns
+                )
+            };
+            let start = at +% info.header_len;
+            match warp_receive(inout early.streams, in datagram[start..start +% info.payload_len]) {
+                Result::Ok(_) => {},
+                Result::Err(error) => receive_failure(error),
+            }
+            Option::None[SpaceError]()
+        } with {
+            return v => v,
+            raise(err, _) => Option::Some(err),
+        };
+        match issue {
+            Option::Some(err) => check_duplicate(err),
+            Option::None => {},
+        }
+        at = end;
+    }
+    at
+}
+
+fn receive_failure(error: WarpError) eff [Fail[WarpError]] {
+    Fail::raise(error);
+}
+
+fn check_duplicate(error: SpaceError) eff [Fail[SpaceError]] {
+    if !stale_packet(error) {
+        Fail::raise(error);
+    }
+}
+
+// On rejection, expose a fresh stream namespace and let the application
+// decide whether to retry the operation. Packet numbers always continue.
+pub fn scheduled_attach_early(
+    inout c: Channel,
+    inout tls: QuicTls,
+    inout early: EarlyTransport,
+    in local: Slice[u8],
+    config: EndpointConfig,
+    now_ns: u64
+) -> Endpoint eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HandshakeError],
+    Fail[TransportParameterError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[RouteError],
+    Fail[WarpError]
+] {
+    check(
+        belongs(in early, in c, in tls)
+            && early.local.as_slice().eq(in local)
+            && early.streams.slots == config.slots
+            && now_ns >= early.last_ns
+            && config.history == c.path.recovery.state.cap
+    );
+    c.early_active = false;
+    early.active = false;
+    let mut e = scheduled_attach(inout c, inout tls, in local, config, now_ns);
+    if !tls.session.accepted {
+        return e;
+    }
+    warp_promote(inout early.streams, in e.streams);
+    swap(inout early.streams, inout e.streams);
+    if tls.server {
+        // Keep ticket reassembly and the 1-RTT opener from endpoint_attach.
+        swap(inout early.numbers.state, inout e.io.path.numbers.state);
+        swap(inout early.numbers.ranges, inout e.io.path.numbers.ranges);
+    } else {
+        for pn in 0..early.sent.len() {
+            let p = match early.sent.try_get(pn) {
+                Option::Some(v) => v,
+                Option::None => return Fail::raise(WarpError::InvalidBudget),
+            };
+            if pn == 0 && c.path.recovery.bbr.capacity != 0 {
+                recovery_bbr(inout e.io.path.recovery, c.path.recovery.bbr.max_lead_ns, p.sent_ns);
+            }
+            mux_adopt_early(
+                inout e.io.path,
+                in early.payload[p.offset..p.offset +% p.len],
+                pn,
+                p.sent_ns,
+                p.wire
+            );
+        }
+    }
+    e
+}

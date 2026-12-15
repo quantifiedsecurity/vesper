@@ -71,7 +71,7 @@ impl From<BbrFault> for BbrError {
                 Self::InvalidConfig("smss must be in 1..=65535")
             }
             BbrFault::InvalidConfig(_) => Self::InvalidConfig("initial_cwnd must be >= smss"),
-            BbrFault::PacketNumberOutOfRange { pn } => Self::PacketNumberOutOfRange { pn },
+            BbrFault::BbrPacketNumberOutOfRange { pn } => Self::PacketNumberOutOfRange { pn },
             BbrFault::EmptyInFlightPacket { pn } => Self::EmptyInFlightPacket { pn },
             BbrFault::CwndFull {
                 bytes_in_flight,

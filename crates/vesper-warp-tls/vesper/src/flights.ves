@@ -5,12 +5,12 @@
 use self::MAX_FLIGHT;
 use self::wire::{
     CERTIFICATE, CERTIFICATE_VERIFY, CLIENT_HELLO, ENCRYPTED_EXTENSIONS, FINISHED, HEADER_LEN,
-    MAC_LEN, SERVER_HELLO, U24_MAX, WireError
+    MAC_LEN, SHA384_LEN, SERVER_HELLO, U24_MAX, WireError
 };
 
 // Reserve room for the remaining messages even before their headers
 // arrive. All messages in this profile have a nonempty body and the
-// SHA-256 Finished has a fixed size. Field validation is done by wire.
+// shortest Finished uses SHA-256. The negotiated hash is checked by TLS.
 fn minimum_tail(kind: u64) -> u64 {
     let last = HEADER_LEN +% MAC_LEN;
     let minimum = HEADER_LEN +% 1;
@@ -43,6 +43,15 @@ pub fn flight_complete(
     server: bool,
     initial: bool
 ) -> bool eff [Fail[WireError]] {
+    complete(in bytes, server, initial, false)
+}
+
+pub fn complete(
+    in bytes: Slice[u8],
+    server: bool,
+    initial: bool,
+    resumed: bool
+) -> bool eff [Fail[WireError]] {
     if bytes.len() > MAX_FLIGHT {
         Fail::raise(WireError::Decode);
     }
@@ -60,9 +69,14 @@ pub fn flight_complete(
             Option::None => return false,
         };
         let end = at +% HEADER_LEN +% body;
+        let tail = if kind == ENCRYPTED_EXTENSIONS && resumed {
+            HEADER_LEN +% MAC_LEN
+        } else {
+            minimum_tail(kind)
+        };
         if body == 0
-            || (kind == FINISHED && body != MAC_LEN)
-            || end +% minimum_tail(kind) > MAX_FLIGHT
+            || (kind == FINISHED && body != MAC_LEN && body != SHA384_LEN)
+            || end +% tail > MAX_FLIGHT
         {
             Fail::raise(WireError::Decode);
         }
@@ -71,7 +85,7 @@ pub fn flight_complete(
         }
         at = end;
         if kind == ENCRYPTED_EXTENSIONS {
-            kind = CERTIFICATE;
+            kind = if resumed { FINISHED } else { CERTIFICATE };
         } else if kind == CERTIFICATE {
             kind = CERTIFICATE_VERIFY;
         } else if kind == CERTIFICATE_VERIFY {

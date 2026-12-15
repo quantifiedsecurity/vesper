@@ -5,7 +5,48 @@ use crate::target::{OriginTarget, Query, QueryEntry, Segment, Target, TargetErro
 
 /// The types at the library boundary (`--rust-types`).
 pub(crate) mod abi {
-    pub use crate::target::{TargetError, TargetLimits, Utf8Policy};
+    pub use crate::target::{TargetLimits, Utf8Policy};
+
+    // Vesper variant names share the namespace of every linked package.
+    // Preserve the public Rust error names when H3 and the router are linked.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum TargetError {
+        TargetTooLong,
+        TooManySegments,
+        TooManyQueryEntries,
+        InvalidSyntax,
+        InvalidEscape,
+        EmptySegment,
+        DotSegment,
+        EncodedSlash,
+        EncodedBackslash,
+        EncodedNul,
+        InvalidUtf8,
+        EmptyQueryEntry,
+        EmptyQueryKey,
+        TargetAllocationFailed,
+    }
+}
+
+impl From<abi::TargetError> for TargetError {
+    fn from(error: abi::TargetError) -> Self {
+        match error {
+            abi::TargetError::TargetTooLong => Self::TooLong,
+            abi::TargetError::TooManySegments => Self::TooManySegments,
+            abi::TargetError::TooManyQueryEntries => Self::TooManyQueryEntries,
+            abi::TargetError::InvalidSyntax => Self::InvalidSyntax,
+            abi::TargetError::InvalidEscape => Self::InvalidEscape,
+            abi::TargetError::EmptySegment => Self::EmptySegment,
+            abi::TargetError::DotSegment => Self::DotSegment,
+            abi::TargetError::EncodedSlash => Self::EncodedSlash,
+            abi::TargetError::EncodedBackslash => Self::EncodedBackslash,
+            abi::TargetError::EncodedNul => Self::EncodedNul,
+            abi::TargetError::InvalidUtf8 => Self::InvalidUtf8,
+            abi::TargetError::EmptyQueryEntry => Self::EmptyQueryEntry,
+            abi::TargetError::EmptyQueryKey => Self::EmptyQueryKey,
+            abi::TargetError::TargetAllocationFailed => Self::AllocationFailed,
+        }
+    }
 }
 
 #[allow(unsafe_code)]

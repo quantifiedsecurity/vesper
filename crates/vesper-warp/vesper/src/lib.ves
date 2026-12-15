@@ -1139,76 +1139,6 @@ copy struct TokenOpened {
     len: u64
 }
 
-fn tk_byte(in b: Slice[u8], i: u64) -> u64 {
-    match b.try_get(i) {
-        Option::Some(x) => widen_u64(x),
-        Option::None => 0,
-    }
-}
-
-fn tk_put_be64(inout b: Slice[u8], at: u64, v: u64) {
-    let mut i: u64 = 0;
-    loop {
-        if i >= 8 {
-            break;
-        }
-        b.try_set(
-            wrapping_add(at, i),
-            wrapping_u8(wrapping_shr_u64(v, wrapping_u32(wrapping_mul(wrapping_sub(7, i), 8))))
-        );
-        i = wrapping_add(i, 1);
-    }
-}
-
-fn tk_get_be64(in b: Slice[u8], at: u64) -> u64 {
-    let mut v: u64 = 0;
-    let mut i: u64 = 0;
-    loop {
-        if i >= 8 {
-            break;
-        }
-        v = v << 8 | tk_byte(in b, wrapping_add(at, i));
-        i = wrapping_add(i, 1);
-    }
-    v
-}
-
-// Equal lengths and bytes, reading every byte (no early exit).
-fn ct_eq(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut acc: u64 = 0;
-    let mut i: u64 = 0;
-    loop {
-        if i >= a.len() {
-            break;
-        }
-        acc = acc | tk_byte(in a, i) ^ tk_byte(in b, i);
-        i = wrapping_add(i, 1);
-    }
-    acc == 0
-}
-
-fn tk_opened(code: u64, len: u64) -> TokenOpened {
-    TokenOpened { code: code, len: len }
-}
-
-// Token layout (src/lifecycle.rs): kind, a 12-byte nonce, then the sealed
-// plaintext (issued_ns, the 19 address bytes, the ODCID length and the
-// ODCID) and a 16-byte AEAD tag.
-const TOKEN_RETRY: u64 = 1;
-const TOKEN_NEW: u64 = 2;
-const TK_NONCE: u64 = 1;
-const TK_ISSUED: u64 = 13;
-const TK_ADDR: u64 = 21;
-const ADDR_LEN: u64 = 19;
-const TK_ODCID_LEN: u64 = 40;
-const TK_ODCID: u64 = 41;
-// TK_ODCID plus the tag, and that plus a 20-byte ODCID.
-const TK_MIN_LEN: u64 = 57;
-const TK_MAX_LEN: u64 = 77;
-const MAX_CID_LEN: u64 = 20;
 const RESET_TOKEN_LEN: u64 = 16;
 
 // Seals a token of `kind` (1 Retry, 2 NEW_TOKEN) for the 19 address bytes
@@ -1220,17 +1150,11 @@ pub fn token_seal(
     now_ns: u64,
     inout r#out: Slice[u8]
 ) -> u64 eff [Ffi[WarpKeys]] {
-    let n = odcid.len();
-    let total = wrapping_add(TK_MIN_LEN, n);
-    if n > MAX_CID_LEN || addr.len() != ADDR_LEN || r#out.len() < total {
+    let total = self::token::format(kind, in odcid, in addr, now_ns, inout r#out);
+    if total == 0 {
         return 0;
     }
-    r#out.try_set(0, kind);
-    WarpKeys::vesper_warp_keys_random(inout r#out[(TK_NONCE)..TK_ISSUED]);
-    tk_put_be64(inout r#out, TK_ISSUED, now_ns);
-    let _a = r#out.try_copy_from(TK_ADDR, in addr);
-    r#out.try_set(TK_ODCID_LEN, wrapping_u8(n));
-    let _o = r#out.try_copy_from(TK_ODCID, in odcid);
+    WarpKeys::vesper_warp_keys_random(inout r#out[(self::token::TK_NONCE)..self::token::TK_ISSUED]);
     if WarpKeys::vesper_warp_keys_seal(inout r#out[0..total]) != 0 {
         return 0;
     }
@@ -1247,41 +1171,18 @@ pub fn token_open(
     new_lifetime_ns: u64,
     inout odcid: Slice[u8]
 ) -> TokenOpened eff [Ffi[WarpKeys]] {
-    let t = token.len();
-    if t < TK_MIN_LEN || t > TK_MAX_LEN {
-        return tk_opened(2, 0);
+    if !self::token::header_valid(in token) || WarpKeys::vesper_warp_keys_open(inout token) != 0 {
+        return TokenOpened { code: self::token::INVALID, len: 0 };
     }
-    let kind = tk_byte(in token, 0);
-    if kind != TOKEN_RETRY && kind != TOKEN_NEW {
-        return tk_opened(2, 0);
-    }
-    if WarpKeys::vesper_warp_keys_open(inout token[0..t]) != 0 {
-        return tk_opened(2, 0);
-    }
-    let issued = tk_get_be64(in token, TK_ISSUED);
-    let lifetime = if kind == TOKEN_RETRY {
-        retry_lifetime_ns
-    } else {
-        new_lifetime_ns
-    };
-    if now_ns < issued || wrapping_sub(now_ns, issued) > lifetime {
-        return tk_opened(3, 0);
-    }
-    if !ct_eq(in token[(TK_ADDR)..TK_ODCID_LEN], in addr) {
-        return tk_opened(4, 0);
-    }
-    let len = tk_byte(in token, TK_ODCID_LEN);
-    if wrapping_add(len, TK_MIN_LEN) != t || len > MAX_CID_LEN {
-        return tk_opened(2, 0);
-    }
-    if kind == TOKEN_NEW {
-        if len == 0 {
-            return tk_opened(1, 0);
-        }
-        return tk_opened(2, 0);
-    }
-    let _c = odcid.try_copy_from(0, in token[(TK_ODCID)..wrapping_add(TK_ODCID, len)]);
-    tk_opened(0, len)
+    let (code, len) = self::token::validate(
+        in token,
+        in addr,
+        now_ns,
+        retry_lifetime_ns,
+        new_lifetime_ns,
+        inout odcid
+    );
+    TokenOpened { code, len }
 }
 
 // The stateless reset token of one of our connection IDs: HMAC-SHA-256
@@ -1296,7 +1197,7 @@ pub fn reset_token(
 
 // A received stateless reset token against one of ours, in constant time.
 pub fn reset_token_eq(in ours: Slice[u8], in theirs: Slice[u8]) -> bool {
-    theirs.len() == RESET_TOKEN_LEN && ct_eq(in ours, in theirs)
+    theirs.len() == RESET_TOKEN_LEN && self::token::same(in ours, in theirs)
 }
 
 // ---------------------------------------------------------------------------

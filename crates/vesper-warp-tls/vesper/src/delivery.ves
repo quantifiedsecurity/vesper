@@ -1,0 +1,387 @@
+// Attach BBR's delivery snapshots to the corresponding recovery slots.
+// A space keeps increasing packet numbers in a circular buffer. Remember
+// its layout on each send, before a future ACK advances the recovery head.
+// No slot is reused until a send, so later ACKs can still find snapshots.
+use self::recovery::{RecoveryError, EVENT_ACKED, EVENT_LOST, EVENT_ECN_CE, EVENT_PERSISTENT};
+use @vesper/warp::{
+    RecEntry, RecEvent, RecSpace, AckOut, recovery_space_new, cc_bbr_next_edt_ns,
+    cc_bbr_lead_exceeded, cc_bbr_clamp_edt
+};
+use @vesper/warp-bbr::{
+    BbrFault, Bbrv3, PacketDeliveryState, SentPacket, AckedPacket, LostPacket, RttSample,
+    bbr_config_quic, bbrv3_new, bbrv3_record_send, bbrv3_on_packet_lost, bbrv3_on_ecn_ce,
+    bbrv3_on_persistent_congestion, bbrv3_on_app_limited, ack_check, ack_check_totals,
+    ack_progress_new, bbrv3_ack_step, send_allowed, schedule_edt_ns, pacing_delay_ns, edt_step
+};
+
+const NONE: u64 = 18446744073709551615;
+
+copy struct Snapshot {
+    packet: AckedPacket,
+    state: PacketDeliveryState
+}
+
+pub struct Delivery {
+    controller: Option[Bbrv3],
+    slots: ChunkSeq[Snapshot],
+    layout: ChunkSeq[RecSpace],
+    batch: ChunkSeq[Snapshot],
+    capacity: u64,
+    max_lead_ns: u64,
+    local_ns: Option[u64],
+    wait_ns: u64
+}
+
+pub copy struct BbrStats {
+    window: u64,
+    inflight: u64,
+    delivered: u64,
+    lost: u64,
+    ce_bytes: u64,
+    max_bw: u64,
+    min_rtt_ns: u64,
+    pacing_rate: u64,
+    next_edt_ns: u64
+}
+
+pub fn disabled() -> Delivery {
+    Delivery {
+        controller: Option::None,
+        slots: ChunkSeq::new[Snapshot](),
+        layout: ChunkSeq::new[RecSpace](),
+        batch: ChunkSeq::new[Snapshot](),
+        capacity: 0,
+        max_lead_ns: 0,
+        local_ns: Option::None,
+        wait_ns: NONE
+    }
+}
+
+fn empty() -> Snapshot {
+    Snapshot {
+        packet: AckedPacket { pn: 0, sent_ns: 0, bytes: 0 },
+        state: PacketDeliveryState {
+            delivered: 0,
+            delivered_ns: 0,
+            first_sent_ns: 0,
+            is_app_limited: false,
+            tx_in_flight: 0,
+            lost: 0,
+            counted: false
+        }
+    }
+}
+
+pub fn start(
+    inout d: Delivery,
+    mtu: u64,
+    capacity: u64,
+    spaces: u64,
+    max_lead_ns: u64,
+    now_ns: u64
+) eff [Fail[RecoveryError]] {
+    let controller = match bbrv3_new(bbr_config_quic(wrapping_u32(mtu)), now_ns) {
+        Result::Ok(b) => b,
+        Result::Err(_) => return Fail::raise(RecoveryError::InvalidRecoveryConfig),
+    };
+    d.controller = Option::Some(controller);
+    d.capacity = capacity;
+    d.slots.resize(capacity *% spaces, empty());
+    d.layout.resize(spaces, recovery_space_new());
+    d.batch = ChunkSeq::with_capacity[Snapshot](capacity);
+    d.max_lead_ns = max_lead_ns;
+    d.local_ns = Option::None;
+}
+
+// Migration to another network invalidates the old rate samples. Keep
+// recovery's packet records for retransmission but forget their snapshots.
+pub fn reset(inout d: Delivery, now_ns: u64) {
+    match d.controller {
+        Option::Some(b) => {
+            match bbrv3_new(bbr_config_quic(wrapping_u32(b.smss)), now_ns) {
+                Result::Err(_) => return,
+                Result::Ok(fresh) => d.controller = Option::Some(fresh),
+            }
+            for i in 0..d.layout.len() {
+                d.layout.try_set(i, recovery_space_new());
+            }
+            for i in 0..d.slots.len() {
+                d.slots.try_set(i, empty());
+            }
+            d.local_ns = Option::None;
+            d.wait_ns = NONE;
+        },
+        Option::None => {},
+    }
+}
+
+pub fn next_edt(in d: Delivery, now_ns: u64) -> u64 {
+    match d.controller {
+        Option::None => now_ns,
+        Option::Some(b) => cc_bbr_next_edt_ns(
+            b.next_edt_ns,
+            now_ns,
+            d.max_lead_ns,
+            d.local_ns != Option::None,
+            d.local_ns.unwrap_or(now_ns)
+        ),
+    }
+}
+
+// Arm a pacing deadline only for work that could otherwise depart now.
+// ACKs and PTO probes bypass the pacer and leave queued work untouched.
+pub fn ready(inout d: Delivery, now_ns: u64) -> bool {
+    let launch = next_edt(in d, now_ns);
+    d.wait_ns = if launch > now_ns { launch } else { NONE };
+    launch <= now_ns
+}
+
+pub fn stats(in d: Delivery, now_ns: u64) -> Option[BbrStats] {
+    match d.controller {
+        Option::None => Option::None,
+        Option::Some(b) => Option::Some(BbrStats {
+            window: b.cwnd,
+            inflight: b.inflight,
+            delivered: b.delivered,
+            lost: b.lost,
+            ce_bytes: b.ce_bytes,
+            max_bw: b.max_bw,
+            min_rtt_ns: b.min_rtt_ns.unwrap_or(NONE),
+            pacing_rate: b.pacing_rate,
+            next_edt_ns: next_edt(in d, now_ns)
+        }),
+    }
+}
+
+pub fn allowed(in d: Delivery) -> bool {
+    match d.controller {
+        Option::Some(b) => send_allowed(b.inflight, b.cwnd),
+        Option::None => true,
+    }
+}
+
+pub fn schedule(inout d: Delivery, bytes: u32, now_ns: u64) -> u64 {
+    let mut b = match d.controller {
+        Option::None => return now_ns,
+        Option::Some(b) => b,
+    };
+    if cc_bbr_lead_exceeded(b.next_edt_ns, now_ns, d.max_lead_ns) {
+        let delay = pacing_delay_ns(bytes, b.pacing_rate);
+        let (launch, next) = edt_step(d.local_ns.unwrap_or(now_ns), now_ns, delay);
+        d.local_ns = Option::Some(cc_bbr_clamp_edt(next, now_ns, d.max_lead_ns));
+        return launch;
+    }
+    d.local_ns = Option::None;
+    let launch = schedule_edt_ns(inout b.next_edt_ns, b.pacing_rate, bytes, now_ns);
+    d.controller = Option::Some(b);
+    launch
+}
+
+pub fn app_limited(inout d: Delivery, now_ns: u64) eff [Fail[BbrFault]] {
+    match d.controller {
+        Option::Some(b) => {
+            let mut controller = b;
+            bbrv3_on_app_limited(inout controller, now_ns);
+            d.controller = Option::Some(controller);
+        },
+        Option::None => {},
+    }
+}
+
+fn slot(cap: u64, space: u64, s: RecSpace, index: u64) -> u64 {
+    if cap == 0 {
+        return NONE;
+    }
+    space *% cap +% (s.head +% index) % cap
+}
+
+pub fn record(inout d: Delivery, space: u64, s: RecSpace, packet: RecEntry) eff [Fail[BbrFault]] {
+    let mut b = match d.controller {
+        Option::Some(b) => b,
+        Option::None => return,
+    };
+    let pn = packet.pn;
+    let sent_ns = packet.sent_ns;
+    let bytes = packet.bytes;
+    let sent = SentPacket {
+        pn,
+        sent_ns,
+        bytes,
+        in_flight: packet.in_flight,
+        ack_eliciting: packet.ack_eliciting
+    };
+    // The packet scheduler already applied the window or PTO exemption.
+    let state = bbrv3_record_send(inout b, sent_ns, sent, false);
+    if packet.in_flight {
+        let index = slot(d.capacity, space, s, s.len -% 1);
+        d.slots.try_set(index, Snapshot { packet: AckedPacket { pn, sent_ns, bytes }, state });
+        d.layout.try_set(space, s);
+    }
+    d.controller = Option::Some(b);
+}
+
+fn take(inout d: Delivery, space: u64, pn: u64) -> Option[Snapshot] {
+    let s = match d.layout.try_get(space) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut lo: u64 = 0;
+    let mut hi = s.len;
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / 2;
+        let index = slot(d.capacity, space, s, mid);
+        let value = match d.slots.try_get(index) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if value.packet.pn < pn {
+            lo = mid +% 1;
+        } else if value.packet.pn > pn {
+            hi = mid;
+        } else {
+            if !value.state.counted {
+                return Option::None;
+            }
+            let mut consumed = value;
+            consumed.state.counted = false;
+            d.slots.try_set(index, consumed);
+            return Option::Some(value);
+        }
+    }
+    Option::None
+}
+
+fn acknowledge(
+    inout b: Bbrv3,
+    in batch: Slice[Snapshot],
+    rtt: Option[RttSample],
+    now_ns: u64
+) eff [Fail[BbrFault]] {
+    let mut progress = ack_progress_new();
+    if batch.try_get(0) == Option::None {
+        if rtt != Option::None {
+            let dummy = empty();
+            bbrv3_ack_step(
+                inout b,
+                now_ns,
+                rtt,
+                inout progress,
+                Option::None,
+                dummy.state,
+                true,
+                true
+            );
+        }
+        return;
+    }
+    for i in 0..batch.len() {
+        match batch.try_get(i) {
+            Option::Some(s) => ack_check(
+                now_ns,
+                b.delivered,
+                b.lost,
+                b.ce_bytes,
+                inout progress,
+                s.packet,
+                s.state,
+                false
+            ),
+            Option::None => return,
+        }
+    }
+    ack_check_totals(progress, b.inflight, b.delivered);
+    for i in 0..batch.len() {
+        match batch.try_get(i) {
+            Option::Some(s) => bbrv3_ack_step(
+                inout b,
+                now_ns,
+                rtt,
+                inout progress,
+                Option::Some(s.packet),
+                s.state,
+                i == 0,
+                i +% 1 == batch.len()
+            ),
+            Option::None => return,
+        }
+    }
+}
+
+pub fn events(
+    inout d: Delivery,
+    space: u64,
+    in batch: Slice[RecEvent],
+    outcome: Option[AckOut],
+    now_ns: u64
+) eff [Fail[BbrFault]] {
+    let mut b = match d.controller {
+        Option::Some(b) => b,
+        Option::None => return,
+    };
+    d.batch.clear();
+    for i in 0..batch.len() {
+        let ev = match batch.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        if ev.kind == EVENT_ACKED || ev.kind == EVENT_LOST {
+            let value = match take(inout d, space, ev.pn) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            if ev.kind == EVENT_ACKED {
+                d.batch.push(value);
+            } else {
+                let lost = LostPacket { pn: ev.pn, sent_ns: ev.sent_ns, bytes: ev.bytes };
+                bbrv3_on_packet_lost(inout b, now_ns, lost, value.state);
+            }
+        } else if ev.kind == EVENT_ECN_CE {
+            bbrv3_on_ecn_ce(inout b, now_ns, ev.count);
+        } else if ev.kind == EVENT_PERSISTENT {
+            bbrv3_on_persistent_congestion(inout b, now_ns);
+        }
+    }
+    let mut rtt: Option[RttSample] = Option::None;
+    match outcome {
+        Option::Some(o) => {
+            if o.has_rtt {
+                rtt = Option::Some(RttSample {
+                    latest_ns: o.rtt_latest_ns,
+                    min_ns: o.rtt_min_ns,
+                    smoothed_ns: o.rtt_smoothed_ns,
+                    ack_delay_ns: o.rtt_ack_delay_ns
+                });
+            }
+        },
+        Option::None => {},
+    }
+    acknowledge(inout b, in d.batch.as_slice(), rtt, now_ns);
+    d.controller = Option::Some(b);
+}
+
+// Key discard releases a whole packet number space without loss or
+// RTT sampling. Warp's QuicBbr uses a single delivery batch for this.
+pub fn retire(inout d: Delivery, space: u64, now_ns: u64) eff [Fail[BbrFault]] {
+    let mut b = match d.controller {
+        Option::Some(b) => b,
+        Option::None => return,
+    };
+    let s = match d.layout.try_get(space) {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    d.batch.clear();
+    for i in 0..s.len {
+        match d.slots.try_get(slot(d.capacity, space, s, i)) {
+            Option::Some(value) => {
+                if value.state.counted {
+                    d.batch.push(value);
+                }
+            },
+            Option::None => break,
+        }
+    }
+    acknowledge(inout b, in d.batch.as_slice(), Option::None, now_ns);
+    d.layout.try_set(space, recovery_space_new());
+    d.controller = Option::Some(b);
+}

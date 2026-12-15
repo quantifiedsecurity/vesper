@@ -11,6 +11,7 @@ use self::capsule::{valid_utf8};
 // Words per field in `meta`: name length, value length, and where the
 // field begins in the bytes.
 const META_WORDS: u64 = 3;
+const META_START: u64 = 2;
 // `find_not_in` class bitmaps (bit `x` of LO for bytes below 64, of HI
 // for 64..128). RFC 9110 §5.6.2 tchar: `!#$%&'*+-.0-9` in LO; `^_`a-z|~`
 // in HI; field names (RFC 9114 §4.2) exclude uppercase.
@@ -44,6 +45,27 @@ const ASCII_SPACE: u8 = 0x20;
 const ASCII_ZERO: u8 = 0x30;
 const ASCII_NINE: u8 = 0x39;
 const ASCII_COLON: u8 = 0x3a;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_OFFSET: u8 = 32;
+pub const HOST: Str = "host";
+const CONTENT_LENGTH: Str = "content-length";
+const CONNECTION: Str = "connection";
+const KEEP_ALIVE: Str = "keep-alive";
+const PROXY_CONNECTION: Str = "proxy-connection";
+const TRANSFER_ENCODING: Str = "transfer-encoding";
+const UPGRADE: Str = "upgrade";
+const TE: Str = "te";
+const TRAILERS: Str = "trailers";
+const METHOD_FIELD: Str = ":method";
+const SCHEME_FIELD: Str = ":scheme";
+const PATH_FIELD: Str = ":path";
+const PROTOCOL_FIELD: Str = ":protocol";
+const AUTHORITY_FIELD: Str = ":authority";
+const STATUS_FIELD: Str = ":status";
+const CONNECT_METHOD: Str = "CONNECT";
+const HTTP_SCHEME: Str = "http";
+const HTTPS_SCHEME: Str = "https";
 
 // Field `i`: its name is `bytes[start..start + nlen]`, then its value.
 copy struct Line {
@@ -58,24 +80,21 @@ fn count(in meta: Slice[u64]) -> u64 {
 }
 
 fn line(in meta: Slice[u64], i: u64) -> Line {
-    let lo = word(in meta, wrapping_add(wrapping_mul(i, META_WORDS), 2));
-    let mid = wrapping_add(lo, word(in meta, wrapping_mul(i, META_WORDS)));
-    Line {
-        lo: lo,
-        mid: mid,
-        hi: wrapping_add(mid, word(in meta, inc(wrapping_mul(i, META_WORDS))))
-    }
+    let base = i *% META_WORDS;
+    let lo = word(in meta, base +% META_START);
+    let mid = lo +% word(in meta, base);
+    Line { lo, mid, hi: mid +% word(in meta, inc(base)) }
 }
 
 fn is(in b: Slice[u8], lo: u64, hi: u64, in lit: Slice[u8]) -> bool {
-    if wrapping_sub(hi, lo) != lit.len() || hi > b.len() || lo > hi {
+    if hi -% lo != lit.len() || hi > b.len() || lo > hi {
         return false;
     }
     lit.eq(in b[lo..hi])
 }
 
 fn same(in b: Slice[u8], a: Span, c: Span) -> bool {
-    if wrapping_sub(a.hi, a.lo) != wrapping_sub(c.hi, c.lo)
+    if a.hi -% a.lo != c.hi -% c.lo
         || a.hi > b.len()
         || c.hi > b.len()
         || a.lo > a.hi
@@ -109,6 +128,36 @@ fn space(c: u8) -> bool {
     c == ASCII_SPACE || c == ASCII_TAB
 }
 
+// Share the connection-specific field list between HTTP/3 validation
+// and the Prism HTTP/1.1 response bridge. Only the bridge strips length.
+fn connection_specific(in name: Slice[u8]) -> bool {
+    name.eq(in CONNECTION.as_bytes())
+        || name.eq(in KEEP_ALIVE.as_bytes())
+        || name.eq(in PROXY_CONNECTION.as_bytes())
+        || name.eq(in TRANSFER_ENCODING.as_bytes())
+        || name.eq(in UPGRADE.as_bytes())
+}
+
+pub fn h3_is_hop_by_hop_header(in name: Slice[u8]) -> bool {
+    name.eq(in CONTENT_LENGTH.as_bytes()) || connection_specific(in name)
+}
+
+pub fn h3_is_host_header(in name: Slice[u8]) -> bool {
+    name.eq(in HOST.as_bytes())
+}
+
+// Normalize in place, preserving bytes outside ASCII uppercase. A false
+// result tells the caller to omit the field from the response.
+pub fn h3_prism_response_name(inout name: Slice[u8]) -> bool {
+    for i in 0..name.len() {
+        let b = byte(in name, i);
+        if b >= UPPER_A && b <= UPPER_Z {
+            name.try_set(i, b +% LOWER_OFFSET);
+        }
+    }
+    ! h3_is_hop_by_hop_header(in name)
+}
+
 fn check_regular(in b: Slice[u8], l: Line) -> Option[MessageError] {
     if l.mid == l.lo {
         return Option::Some(MessageError::InvalidFieldName);
@@ -119,22 +168,13 @@ fn check_regular(in b: Slice[u8], l: Line) -> Option[MessageError] {
     if !none(first_nul_or_line_break(in b[l.mid..l.hi])) {
         return Option::Some(MessageError::InvalidFieldValue);
     }
-    if l.hi > l.mid && (space(byte(in b, l.mid)) || space(byte(in b, wrapping_sub(l.hi, 1)))) {
+    if l.hi > l.mid && (space(byte(in b, l.mid)) || space(byte(in b, l.hi -% 1))) {
         return Option::Some(MessageError::InvalidFieldValue);
     }
-    if (wrapping_sub(l.mid, l.lo) == 10 && is(in b, l.lo, l.mid, in "connection".as_bytes()))
-        || (wrapping_sub(l.mid, l.lo) == 10 && is(in b, l.lo, l.mid, in "keep-alive".as_bytes()))
-        || (wrapping_sub(l.mid, l.lo) == 16
-            && is(in b, l.lo, l.mid, in "proxy-connection".as_bytes()))
-        || (wrapping_sub(l.mid, l.lo) == 17
-            && is(in b, l.lo, l.mid, in "transfer-encoding".as_bytes()))
-        || (wrapping_sub(l.mid, l.lo) == 7 && is(in b, l.lo, l.mid, in "upgrade".as_bytes()))
-    {
+    if l.lo <= l.mid && l.mid <= b.len() && connection_specific(in b[l.lo..l.mid]) {
         return Option::Some(MessageError::ConnectionSpecificField);
     }
-    if (wrapping_sub(l.mid, l.lo) == 2 && is(in b, l.lo, l.mid, in "te".as_bytes()))
-        && !(wrapping_sub(l.hi, l.mid) == 8 && is(in b, l.mid, l.hi, in "trailers".as_bytes()))
-    {
+    if is(in b, l.lo, l.mid, in TE.as_bytes()) && !is(in b, l.mid, l.hi, in TRAILERS.as_bytes()) {
         return Option::Some(MessageError::ConnectionSpecificField);
     }
     Option::None
@@ -177,10 +217,8 @@ fn content_length(
     let mut found: Option[u64] = Option::None;
     for i in first..count(in meta) {
         let l = line(in meta, i);
-        if (wrapping_sub(l.mid, l.lo) == 14
-            && is(in b, l.lo, l.mid, in "content-length".as_bytes()))
-        {
-            let len = wrapping_sub(l.hi, l.mid);
+        if is(in b, l.lo, l.mid, in CONTENT_LENGTH.as_bytes()) {
+            let len = l.hi -% l.mid;
             if len == 0 || len > MAX_CONTENT_LENGTH_DIGITS {
                 return Result::Err(MessageError::InvalidContentLength);
             }
@@ -190,10 +228,7 @@ fn content_length(
                 if !is_digit(c) {
                     return Result::Err(MessageError::InvalidContentLength);
                 }
-                v = wrapping_add(
-                    wrapping_mul(v, DECIMAL_BASE),
-                    widen_u64(wrapping_sub(c, ASCII_ZERO))
-                );
+                v = v *% DECIMAL_BASE +% widen_u64(c -% ASCII_ZERO);
             }
             match found {
                 Option::Some(prev) => {
@@ -232,22 +267,15 @@ pub fn message_parse_request(
     for i in 0..pseudo {
         let l = line(in meta, i);
         let v = Option::Some(Span { lo: l.mid, hi: l.hi });
-        let which: u64 = if (wrapping_sub(l.mid, l.lo) == 7
-            && is(in b, l.lo, l.mid, in ":method".as_bytes()))
-        {
+        let which: u64 = if is(in b, l.lo, l.mid, in METHOD_FIELD.as_bytes()) {
             PSEUDO_METHOD
-        } else if (wrapping_sub(l.mid, l.lo) == 7 && is(in b, l.lo, l.mid, in ":scheme".as_bytes()))
-        {
+        } else if is(in b, l.lo, l.mid, in SCHEME_FIELD.as_bytes()) {
             PSEUDO_SCHEME
-        } else if (wrapping_sub(l.mid, l.lo) == 10
-            && is(in b, l.lo, l.mid, in ":authority".as_bytes()))
-        {
+        } else if is(in b, l.lo, l.mid, in AUTHORITY_FIELD.as_bytes()) {
             PSEUDO_AUTHORITY
-        } else if (wrapping_sub(l.mid, l.lo) == 5 && is(in b, l.lo, l.mid, in ":path".as_bytes())) {
+        } else if is(in b, l.lo, l.mid, in PATH_FIELD.as_bytes()) {
             PSEUDO_PATH
-        } else if (wrapping_sub(l.mid, l.lo) == 9
-            && is(in b, l.lo, l.mid, in ":protocol".as_bytes()))
-        {
+        } else if is(in b, l.lo, l.mid, in PROTOCOL_FIELD.as_bytes()) {
             PSEUDO_PROTOCOL
         } else {
             return Result::Err(MessageError::UnknownPseudoHeader);
@@ -280,7 +308,7 @@ pub fn message_parse_request(
     if !none(first_not_lower_token(in b[m.lo..m.hi], true, TOKEN_LO, METHOD_HI)) {
         return Result::Err(MessageError::InvalidPseudoHeader);
     }
-    let connect = (wrapping_sub(m.hi, m.lo) == 7 && is(in b, m.lo, m.hi, in "CONNECT".as_bytes()));
+    let connect = is(in b, m.lo, m.hi, in CONNECT_METHOD.as_bytes());
     match protocol {
         Option::None => {
             if connect {
@@ -308,7 +336,7 @@ pub fn message_parse_request(
     let mut hosts: u64 = 0;
     for i in pseudo..count(in meta) {
         let l = line(in meta, i);
-        if (wrapping_sub(l.mid, l.lo) == 4 && is(in b, l.lo, l.mid, in "host".as_bytes())) {
+        if is(in b, l.lo, l.mid, in HOST.as_bytes()) {
             if hosts == 0 {
                 host = Option::Some(Span { lo: l.mid, hi: l.hi });
             }
@@ -341,8 +369,8 @@ pub fn message_parse_request(
             Option::None => Option::None,
         },
     };
-    if ((wrapping_sub(s.hi, s.lo) == 4 && is(in b, s.lo, s.hi, in "http".as_bytes()))
-        || (wrapping_sub(s.hi, s.lo) == 5 && is(in b, s.lo, s.hi, in "https".as_bytes())))
+    if (is(in b, s.lo, s.hi, in HTTP_SCHEME.as_bytes())
+        || is(in b, s.lo, s.hi, in HTTPS_SCHEME.as_bytes()))
         && empty_or_none(auth)
     {
         return Result::Err(MessageError::MissingPseudoHeader);
@@ -381,10 +409,10 @@ pub fn message_parse_response(
     let mut seen = false;
     for i in 0..pseudo {
         let l = line(in meta, i);
-        if !(wrapping_sub(l.mid, l.lo) == 7 && is(in b, l.lo, l.mid, in ":status".as_bytes())) {
+        if !is(in b, l.lo, l.mid, in STATUS_FIELD.as_bytes()) {
             return Result::Err(MessageError::UnknownPseudoHeader);
         }
-        if wrapping_sub(l.hi, l.mid) != STATUS_DIGITS {
+        if l.hi -% l.mid != STATUS_DIGITS {
             return Result::Err(MessageError::InvalidStatus);
         }
         let mut v: u64 = 0;
@@ -393,7 +421,7 @@ pub fn message_parse_response(
             if !is_digit(c) {
                 return Result::Err(MessageError::InvalidStatus);
             }
-            v = wrapping_add(wrapping_mul(v, DECIMAL_BASE), widen_u64(wrapping_sub(c, ASCII_ZERO)));
+            v = v *% DECIMAL_BASE +% widen_u64(c -% ASCII_ZERO);
         }
         status = v;
         seen = true;

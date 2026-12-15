@@ -1,0 +1,1187 @@
+// @export abi 4 options
+// A single HTTP/3 Transport for applications that keep their own HTTP
+// client or service object. Warp owns the stream rings, packet numbers,
+// keys, recovery and flow control together until endpoint_dispose.
+pub use self::early::{
+    EarlyTransport, early_start, early_open, early_write, early_finish, early_send, early_receive,
+    scheduled_attach_early, endpoint_issue_early_ticket
+};
+pub use @vesper/warp-tls::events::ConnectionEvent;
+pub use @vesper/prism-h3-warp::streams::StreamEvent;
+use @vesper/warp-tls::events::notify;
+pub use @vesper/warp-tls::closing::{HandshakeClose, channel_close};
+use @vesper/warp-tls::closing::{
+    PROTOCOL_VIOLATION, CRYPTO_FRAME, CRYPTO_BUFFER_EXCEEDED, UNEXPECTED_HANDSHAKE
+};
+pub use @vesper/warp-tls::channel::{
+    Channel, Progress, KeyGroup, channel_allow_early, channel_bbr, channel_group, channel_negotiate,
+    channel_resume, channel_identity, channel_listen, channel_new, channel_admitted,
+    channel_use_token, channel_accept, channel_verify, channel_verify_with_store, channel_send,
+    channel_receive, channel_receive_client, channel_timeout, channel_deadline, channel_dispose,
+    channel_confirm, channel_event
+};
+pub use @vesper/warp-tls::{
+    TrustStore, trust_store_new, trust_store_anchor, trust_store_crl, QuicTls, ServerSignature,
+    Preferences, preferences_new, preferences_protocol, preferences_cipher,
+    quic_tls_negotiate_client, quic_tls_resume_client, ticket_close, server_chain_new,
+    server_chain_add, quic_tls_client, quic_tls_client_with_cipher, quic_tls_server,
+    quic_tls_server_with_chain, quic_tls_server_hello, quic_tls_verified_server_flight,
+    quic_tls_client_finished, quic_tls_close, quic_tls_peer_certificate_count,
+    quic_tls_peer_certificate
+};
+use @vesper/warp-tls::{
+    ConnectionPhase, HandshakeError, Phase, quic_tls_one_rtt, mux_capacity, mux_send, mux_connected,
+    mux_close, mux_offer, mux_datagram, mux_handshake_done
+};
+pub use @vesper/warp-tls::admission::{
+    Admission, admit_initial, admit_version, admit_retry, admit_parameters
+};
+pub use @vesper/warp-tls::address::{reset_secret, stateless_reset};
+use @vesper/warp-tls::address::{AddressError, address_token, new_token_frame};
+pub use @vesper/warp-tls::listener::{
+    Listener, ListenerSlot, ListenerError, Dispatch, DispatchAction, listener_new,
+    listener_register, listener_live, listener_release, listener_dispatch, ListenerWork,
+    listener_arm, listener_deadline, listener_poll
+};
+use @vesper/warp-tls::listener::listener_sync;
+pub use @vesper/warp-tls::params::{params_default, params_encode, params_with_preferred};
+pub use @vesper/warp-tls::resumption::Ticket;
+use @vesper/warp-tls::resumption::TicketError;
+use @vesper/warp-tls::{mux_ticket_ready, mux_issue_ticket, mux_take_ticket};
+use @vesper/warp-tls::route::{
+    Route, Routed, initial_route, route_issue, route_migrate, route_feedback, route_destination,
+    route_stateless_reset, route_deadline, route_open, route_poll, route_preferred,
+    route_preferred_path, route_event
+};
+use @vesper/warp-tls::ids::{RouteError, id};
+use @vesper/warp-tls::channel::{ChannelError, channel_close_prefix, channel_allows_streams};
+use @vesper/warp-tls::wire::WireError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::BufferError;
+use @vesper/warp::RecvErr;
+use @vesper/warp-tls::update::{OneRtt, close, initiate, permitted, retire, KEY_UPDATE_INTERVAL};
+use @vesper/warp-tls::params::{TransportParameterError, params_decode};
+use @vesper/warp-tls::delivery::BbrStats;
+use @vesper/warp-tls::recovery::{RecoveryError, recovery_stats, recovery_inherit, recovery_bbr};
+use @vesper/warp-tls::space::{SpaceError, stale_packet};
+use @vesper/warp-tls::datagram::TYPE_LEN;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, TimeoutOut};
+use @vesper/warp-crypto::WcErr;
+pub use @vesper/crypto::ecdh_clear;
+use @vesper/crypto::CryptoError;
+use @vesper/prism-h3::int::min64;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::{
+    local_credit, packet_io_new, packet_io_pending, packet_confirm, packet_idle, packet_deadline,
+    packet_timeout
+};
+use @vesper/prism-h3-warp::protected::PacketIo;
+use @vesper/prism-h3-warp::streams::{
+    WarpTransport, WarpError, authenticated_streams, warp_open, warp_accept, warp_control,
+    warp_read, warp_scheduled, warp_ack, warp_finish_checked, warp_receive_tagged, warp_known,
+    warp_reset, warp_stop, warp_priority, warp_stream_event
+};
+
+pub const ORIGINAL_PATH: u64 = 0;
+const NO_DEADLINE: u64 = 18446744073709551615;
+
+pub copy enum CloseReason {
+    Active,
+    Application(u64),
+    LocalTransport {
+        code: u64,
+        frame_type: u64
+    },
+    PeerApplication(u64),
+    PeerTransport {
+        code: u64,
+        frame_type: u64
+    },
+    IdleTimeout,
+    StatelessReset
+}
+
+pub const NS_PER_MS: u64 = 1000000;
+
+pub copy struct EndpointConfig {
+    slots: u64,
+    history: u64,
+    mtu: u64,
+    initial_rtt_ns: u64,
+    retire_window_ns: u64,
+    key_id: u64
+}
+
+pub struct Endpoint {
+    confirmed: bool,
+    unconfirmed_writes: bool,
+    reason: CloseReason,
+    token_issued: bool,
+    route: Route,
+    io: PacketIo,
+    keys: OneRtt,
+    update_interval: u64,
+    streams: WarpTransport,
+    now_ns: u64,
+    datagram: ChunkSeq[u8],
+    queued: bool,
+    incoming: u64
+}
+
+// A server accepts only after client Finished. The client can ACK and
+// buffer server streams while still waiting for HANDSHAKE_DONE.
+pub fn endpoint_attach(
+    inout state: QuicTls,
+    in local: Slice[u8],
+    in source: Slice[u8],
+    in destination: Slice[u8],
+    config: EndpointConfig,
+    now_ns: u64
+) -> Endpoint eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HandshakeError],
+    Fail[TransportParameterError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[RouteError],
+    Fail[WarpError]
+] {
+    let mut e = attach(inout state, in local, in source, in destination, config, now_ns);
+    notify(inout e.route.events, ConnectionEvent::HandshakeComplete);
+    if e.confirmed {
+        notify(inout e.route.events, ConnectionEvent::HandshakeConfirmed);
+    }
+    e
+}
+
+pub fn endpoint_event(inout e: Endpoint) -> Option[ConnectionEvent] {
+    route_event(inout e.route, in e.io.path)
+}
+
+pub fn endpoint_dropped_events(in e: Endpoint) -> u64 {
+    e.route.events.dropped
+}
+
+pub fn endpoint_stream_event(inout e: Endpoint) -> Option[StreamEvent] {
+    if !e.confirmed {
+        return Option::None;
+    }
+    warp_stream_event(inout e.streams)
+}
+
+pub fn endpoint_dropped_stream_events(in e: Endpoint) -> u64 {
+    e.streams.events_dropped
+}
+
+fn attach(
+    inout state: QuicTls,
+    in local: Slice[u8],
+    in source: Slice[u8],
+    in destination: Slice[u8],
+    config: EndpointConfig,
+    now_ns: u64
+) -> Endpoint eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HandshakeError],
+    Fail[TransportParameterError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[RouteError],
+    Fail[WarpError]
+] {
+    let p = params_decode(in local, state.server);
+    let mut streams = authenticated_streams(in state, local_credit(p), config.slots);
+    streams.local_datagram = p.max_datagram_frame_size;
+    streams.track_delivery = true;
+    let delay = p.max_ack_delay_ms *% NS_PER_MS;
+    let exp = wrapping_u8(p.ack_delay_exponent);
+    let mut io = if state.phase == Phase::Confirmed {
+        state.opened_stream = true;
+        packet_io_new(
+            in state,
+            in source,
+            in destination,
+            config.mtu,
+            delay,
+            exp,
+            config.initial_rtt_ns,
+            config.history
+        )
+    } else {
+        packet_io_pending(
+            in state,
+            in source,
+            in destination,
+            config.mtu,
+            delay,
+            exp,
+            config.initial_rtt_ns,
+            config.history
+        )
+    };
+    if !packet_idle(inout io, in state, in local, now_ns)
+        || (state.server && !mux_handshake_done(inout io.path, in state))
+    {
+        Fail::raise(WarpError::InvalidBudget);
+    }
+    let route = initial_route(in state, in local, ORIGINAL_PATH);
+    let keys = quic_tls_one_rtt(inout state, config.key_id, config.retire_window_ns);
+    Endpoint {
+        update_interval: KEY_UPDATE_INTERVAL,
+        token_issued: false,
+        reason: CloseReason::Active,
+        confirmed: state.phase == Phase::Confirmed,
+        unconfirmed_writes: false,
+        streams,
+        route,
+        io,
+        keys,
+        now_ns,
+        datagram: ChunkSeq::new[u8](),
+        queued: false,
+        incoming: 0
+    }
+}
+
+pub fn endpoint_dispose(inout e: Endpoint) eff [Ffi[Crypto]] {
+    e.confirmed = false;
+    e.unconfirmed_writes = false;
+    close(inout e.keys);
+}
+
+pub fn endpoint_ready(in e: Endpoint) -> bool {
+    e.confirmed
+        && e.streams.closed == Option::None
+        && e.io.path.life.phase == ConnectionPhase::Connected
+}
+
+pub fn endpoint_set_key_interval(inout e.{update_interval}: Endpoint, packets: u64) {
+    e.update_interval = packets;
+}
+
+pub fn endpoint_generation(in e: Endpoint, receive: bool) -> u64 {
+    if receive {
+        e.keys.state.recv_generation
+    } else {
+        e.keys.sealer.generation
+    }
+}
+
+pub fn endpoint_update_allowed(in e: Endpoint) -> bool {
+    permitted(in e.keys, endpoint_ready(in e))
+}
+
+pub fn endpoint_update_keys(inout e: Endpoint) eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
+    let ready = endpoint_ready(in e);
+    initiate(inout e.keys, ready);
+}
+
+pub fn endpoint_receive(
+    inout e.{confirmed, unconfirmed_writes, now_ns, streams, io, keys, route, reason}: Endpoint,
+    inout tls: QuicTls,
+    inout packet: Slice[u8],
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HandshakeError],
+    Fail[SpaceError],
+    Fail[RecoveryError],
+    Fail[FrameErr],
+    Fail[RouteError],
+    Fail[WarpError]
+] {
+    let from = e.route.current;
+    endpoint_receive_from(inout e, inout tls, inout packet, from, false, now_ns);
+}
+
+fn reject_source() eff [Fail[RouteError]] {
+    Fail::raise(RouteError::UnconfirmedRoute);
+}
+
+pub fn endpoint_receive_from(
+    inout e.{confirmed, unconfirmed_writes, now_ns, streams, io, keys, route, reason}: Endpoint,
+    inout tls: QuicTls,
+    inout packet: Slice[u8],
+    from: u64,
+    port_only: bool,
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HandshakeError],
+    Fail[SpaceError],
+    Fail[RecoveryError],
+    Fail[FrameErr],
+    Fail[RouteError],
+    Fail[WarpError]
+] {
+    // Late packets during closing can trigger a rate-limited close
+    // response. A draining connection silently discards them.
+    let issue = handle Fail[SpaceError] in {
+        receive(inout e, inout tls, inout packet, from, port_only, now_ns);
+        Option::None[SpaceError]()
+    } with {
+        return value => value,
+        raise(err, _) => Option::Some(err),
+    };
+    match issue {
+        Option::Some(err) => {
+            match err {
+                SpaceError::ClientSentServerFrame { frame_type } =>
+                    endpoint_transport_close(inout e, PROTOCOL_VIOLATION, frame_type),
+                SpaceError::SpaceFrame { error } => frame_violation(inout e, error),
+                SpaceError::Header { error: HdrErr::ReservedBitsSet } =>
+                    endpoint_transport_close(inout e, PROTOCOL_VIOLATION, 0),
+                SpaceError::UnexpectedPostHandshake =>
+                    endpoint_transport_close(inout e, UNEXPECTED_HANDSHAKE, CRYPTO_FRAME),
+                SpaceError::PostHandshakeLimit =>
+                    endpoint_transport_close(inout e, CRYPTO_BUFFER_EXCEEDED, CRYPTO_FRAME),
+                _ => {},
+            }
+            receive_error(err);
+        },
+        Option::None => {},
+    }
+}
+
+// RFC 9000 section 20.1. Decode failures use the tag reported by Warp.
+// Stream validation runs after decoding and records the original wire
+// tag, including the offset and length bits of STREAM frames.
+const FLOW_CONTROL_ERROR: u64 = 0x03;
+const STREAM_LIMIT_ERROR: u64 = 0x04;
+const STREAM_STATE_ERROR: u64 = 0x05;
+const FINAL_SIZE_ERROR: u64 = 0x06;
+const FRAME_ENCODING_ERROR: u64 = 0x07;
+
+fn stream_code(err: WarpError) -> u64 {
+    match err {
+        WarpError::ReceiveLimits(RecvErr::FlowControl) => FLOW_CONTROL_ERROR,
+        WarpError::ReceiveLimits(RecvErr::FinalSize) => FINAL_SIZE_ERROR,
+        WarpError::StreamBounds => STREAM_LIMIT_ERROR,
+        WarpError::InvalidDirection => STREAM_STATE_ERROR,
+        WarpError::DatagramLimit => PROTOCOL_VIOLATION,
+        _ => FRAME_ENCODING_ERROR,
+    }
+}
+
+fn frame_violation(inout e.{io, now_ns, reason}: Endpoint, err: FrameErr) eff [Fail[FrameErr]] {
+    let tag = match err {
+        FrameErr::Truncated { frame_type }
+        | FrameErr::Malformed { frame_type }
+        | FrameErr::OffsetOverflow { frame_type } => frame_type,
+        FrameErr::UnknownType { ty } | FrameErr::NonMinimalType { ty } => ty,
+        FrameErr::NotAllowed { frame_type, .. } =>
+            return endpoint_transport_close(inout e, PROTOCOL_VIOLATION, frame_type),
+        FrameErr::EmptyPayload => return endpoint_transport_close(inout e, PROTOCOL_VIOLATION, 0),
+        FrameErr::Encode => return,
+    };
+    endpoint_transport_close(inout e, FRAME_ENCODING_ERROR, tag);
+}
+
+fn receive_error(err: SpaceError) eff [Fail[SpaceError]] {
+    if err != SpaceError::ConnectionEnded && !stale_packet(err) {
+        Fail::raise(err);
+    }
+}
+
+fn receive(
+    inout e.{confirmed, unconfirmed_writes, now_ns, streams, io, keys, route, reason}: Endpoint,
+    inout tls: QuicTls,
+    inout packet: Slice[u8],
+    from: u64,
+    port_only: bool,
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HandshakeError],
+    Fail[SpaceError],
+    Fail[RecoveryError],
+    Fail[FrameErr],
+    Fail[RouteError],
+    Fail[WarpError]
+] {
+    e.now_ns = now_ns;
+    let opened = if !e.confirmed {
+        if from != e.route.current {
+            reject_source();
+        }
+        let p = packet_confirm(inout e.io, inout e.keys, inout tls, inout packet, now_ns);
+        if tls.phase == Phase::Confirmed {
+            notify(inout e.route.events, ConnectionEvent::HandshakeConfirmed);
+        }
+        let end = p.header_len +% p.payload_len;
+        let largest = e.io.path.numbers.state.largest == p.packet_number;
+        route_feedback(
+            inout e.route,
+            inout e.io.path,
+            in packet[p.header_len..end],
+            0,
+            from,
+            false,
+            largest,
+            packet.len(),
+            now_ns
+        );
+        p
+    } else {
+        route_open(
+            inout e.route,
+            inout e.io.path,
+            inout e.keys,
+            inout packet,
+            from,
+            port_only,
+            now_ns
+        )
+    };
+    match e.io.path.numbers.peer_close {
+        Option::Some(signal) => {
+            if e.reason == CloseReason::Active {
+                e.reason = if signal.application {
+                    CloseReason::PeerApplication(signal.code)
+                } else {
+                    CloseReason::PeerTransport { code: signal.code, frame_type: signal.frame_type }
+                };
+            }
+            return;
+        },
+        Option::None => {},
+    }
+    e.io.destination = route_destination(in e.route);
+    if tls.phase == Phase::Confirmed {
+        tls.opened_stream = true;
+        e.confirmed = true;
+        e.unconfirmed_writes = false;
+    }
+    let end = opened.header_len +% opened.payload_len;
+    let mut tag: u64 = 0;
+    match warp_receive_tagged(inout e.streams, in packet[opened.header_len..end], inout tag) {
+        Result::Ok(_) => {},
+        Result::Err(err) => {
+            endpoint_transport_close(inout e, stream_code(err), tag);
+            Fail::raise(err);
+        },
+    }
+    // Apply peer STREAM, RESET_STREAM and STOP_SENDING before reporting
+    // local delivery, even when the same packet carries an ACK.
+    for i in 0..e.io.path.delivered.len() {
+        match e.io.path.delivered.try_get(i) {
+            Option::Some(span) =>
+                warp_ack(inout e.streams, in e.io.path.data[span.start..span.start +% span.len]),
+            Option::None => break,
+        }
+    }
+}
+
+pub fn endpoint_bbr(in e: Endpoint, now_ns: u64) -> Option[BbrStats] {
+    recovery_stats(in e.io.path.recovery, now_ns)
+}
+
+pub fn endpoint_deadline(in e: Endpoint) -> u64 {
+    let next = min64(packet_deadline(in e.io), route_deadline(in e.route, in e.io.path));
+    if e.keys.state.has_previous && e.io.path.life.phase == ConnectionPhase::Connected {
+        min64(next, e.keys.state.previous_deadline)
+    } else {
+        next
+    }
+}
+
+pub fn endpoint_timeout(
+    inout e: Endpoint,
+    now_ns: u64
+) -> TimeoutOut eff [Ffi[Crypto], Fail[RecoveryError]] {
+    e.now_ns = now_ns;
+    retire(inout e.keys, now_ns);
+    packet_timeout(inout e.io, inout e.keys, now_ns)
+}
+
+fn enqueue(inout e.{io}: Endpoint, n: u64) eff [Fail[FrameErr]] {
+    if n != 0 && !mux_offer(inout e.io.path, in e.io.frames[0..n]) {
+        Fail::raise(FrameErr::Encode);
+    }
+}
+
+fn require_current(in e: Endpoint) eff [Fail[RouteError]] {
+    if endpoint_ready(in e)
+        && (e.route.probing || (e.route.respond && e.route.reply != e.route.current))
+    {
+        Fail::raise(RouteError::MigrationUnavailable);
+    }
+}
+
+pub fn endpoint_send(
+    inout e: Endpoint,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[CryptoError],
+    Fail[RecoveryError],
+    Fail[RouteError]
+] {
+    require_current(in e);
+    let result = endpoint_send_to(inout e, now_ns, inout dst);
+    result.len
+}
+
+pub fn endpoint_send_to(
+    inout e: Endpoint,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[CryptoError],
+    Fail[RecoveryError],
+    Fail[RouteError]
+] {
+    e.now_ns = now_ns;
+    // A peer-initiated update also resets the sealer's per-key count.
+    // The current generation must have been acknowledged before rotating.
+    if e.keys.sealer.issued_this_key >= e.update_interval && endpoint_update_allowed(in e) {
+        endpoint_update_keys(inout e);
+    }
+    if e.confirmed {
+        let probe = route_poll(inout e.route, inout e.io.path, inout e.keys, now_ns, inout dst);
+        e.io.destination = route_destination(in e.route);
+        if probe.len > 0 {
+            return probe;
+        }
+    }
+    let len = application_send(inout e, now_ns, inout dst);
+    Routed { path: e.route.current, len }
+}
+
+fn schedule_stream(inout e.{streams, io}: Endpoint, cap: u64) -> bool eff [Fail[FrameErr]] {
+    if cap == 0 {
+        return false;
+    }
+    let mut n = warp_control(inout e.streams, inout e.io.frames[0..cap]);
+    if n == 0 {
+        n = warp_scheduled(inout e.streams, inout e.io.frames[0..cap]);
+    }
+    enqueue(inout e, n);
+    n != 0
+}
+
+fn application_send(
+    inout e: Endpoint,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    e.now_ns = now_ns;
+    if mux_connected(inout e.io.path, now_ns) && (endpoint_ready(in e) || e.unconfirmed_writes) {
+        let cap = mux_capacity(in e.io.path);
+        let _ = schedule_stream(inout e, cap);
+    }
+    let n = mux_send(
+        inout e.io.path,
+        inout e.keys,
+        in e.io.destination.as_slice(),
+        e.io.exponent,
+        now_ns,
+        inout dst
+    );
+    if n != 0 || !e.queued || !endpoint_ready(in e) {
+        return n;
+    }
+    let sent = mux_datagram(
+        inout e.io.path,
+        inout e.keys,
+        in e.io.destination.as_slice(),
+        e.streams.peer_datagram,
+        in e.datagram.as_slice(),
+        now_ns,
+        inout dst
+    );
+    if sent != 0 {
+        e.datagram.clear();
+        e.queued = false;
+    }
+    sent
+}
+
+fn require_ready(in e: Endpoint, writing: bool) eff [Fail[TransportError]] {
+    if e.streams.closed != Option::None || e.io.path.life.phase != ConnectionPhase::Connected {
+        Fail::raise(TransportError::Closed);
+    }
+    if !e.confirmed && !(writing && e.unconfirmed_writes) {
+        Fail::raise(TransportError::NotReady);
+    }
+}
+
+pub fn endpoint_open(inout e: Endpoint, uni: bool) -> u64 eff [Fail[TransportError]] {
+    require_ready(in e, true);
+    match warp_open(inout e.streams, uni) {
+        Result::Ok(id) => id,
+        Result::Err(err) => Fail::raise(err),
+    }
+}
+
+pub fn endpoint_accept(inout e: Endpoint) -> Option[u64] {
+    if !endpoint_ready(in e) {
+        return Option::None;
+    }
+    warp_accept(inout e.streams)
+}
+
+pub fn endpoint_write(
+    inout e: Endpoint,
+    id: u64,
+    in data: Slice[u8]
+) -> u64 eff [Fail[TransportError]] {
+    require_ready(in e, true);
+    // An accepted early stream may already own a shorter staging stride.
+    let cap = if e.streams.frame_limit == 0 {
+        e.io.path.limit
+    } else {
+        e.streams.frame_limit
+    };
+    self::early::stage(inout e.streams, id, in data, inout e.io.frames[0..cap])
+}
+
+pub fn endpoint_finish(inout e: Endpoint, id: u64) eff [Fail[TransportError]] {
+    require_ready(in e, true);
+    warp_finish_checked(inout e.streams, id);
+}
+
+pub copy struct ReadOutcome {
+    len: u64,
+    fin: bool
+}
+
+pub fn endpoint_read(
+    inout e: Endpoint,
+    id: u64,
+    inout dst: Slice[u8]
+) -> ReadOutcome eff [Fail[TransportError]] {
+    require_ready(in e, false);
+    if !warp_known(in e.streams, id, true) {
+        Fail::raise(TransportError::UnknownStream);
+    }
+    let r = warp_read(inout e.streams, id, inout dst);
+    match r.reset {
+        Option::None => ReadOutcome { len: r.len, fin: r.fin },
+        Option::Some(code) => Fail::raise(TransportError::Reset(code)),
+    }
+}
+
+pub fn endpoint_reset(inout e: Endpoint, id: u64, code: u64) {
+    if (endpoint_ready(in e) || e.unconfirmed_writes) && warp_known(in e.streams, id, false) {
+        warp_reset(inout e.streams, id, code);
+    }
+}
+
+pub fn endpoint_stop(inout e: Endpoint, id: u64, code: u64) {
+    if endpoint_ready(in e) && warp_known(in e.streams, id, true) {
+        warp_stop(inout e.streams, id, code);
+    }
+}
+
+pub fn endpoint_priority(inout e: Endpoint, id: u64, urgency: u8, incremental: bool) {
+    warp_priority(inout e.streams, id, urgency, incremental);
+}
+
+pub fn endpoint_reason(in e: Endpoint) -> CloseReason {
+    if e.io.path.life.phase == ConnectionPhase::TimedOut {
+        return CloseReason::IdleTimeout;
+    }
+    e.reason
+}
+
+pub fn endpoint_phase(in e: Endpoint) -> ConnectionPhase {
+    e.io.path.life.phase
+}
+
+// Only call after packet authentication failed. Use the original wire
+// bytes. A valid reset terminates immediately without sending a close.
+pub fn endpoint_accept_reset(inout e: Endpoint, in packet: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    if !endpoint_ready(in e) || !route_stateless_reset(in e.route, in packet) {
+        return false;
+    }
+    e.io.path.life.phase = ConnectionPhase::Terminated;
+    e.io.path.life.expires_ns = NO_DEADLINE;
+    e.io.path.life.close_pending = false;
+    e.reason = CloseReason::StatelessReset;
+    true
+}
+
+pub fn endpoint_transport_close(
+    inout e.{io, now_ns, reason}: Endpoint,
+    code: u64,
+    frame_type: u64
+) eff [Fail[FrameErr]] {
+    if mux_close(inout e.io.path, false, code, frame_type, in "".as_bytes(), e.now_ns) {
+        e.reason = CloseReason::LocalTransport { code, frame_type };
+    }
+}
+
+pub fn endpoint_close(
+    inout e.{now_ns, io, streams, reason}: Endpoint,
+    code: u64
+) eff [Fail[FrameErr]] {
+    if mux_close(inout e.io.path, true, code, 0, in "".as_bytes(), e.now_ns) {
+        e.reason = CloseReason::Application(code);
+        e.streams.closed = Option::Some(code);
+    }
+}
+
+pub fn endpoint_max_datagram(in e: Endpoint) -> Option[u64] {
+    let limit = min64(e.io.path.limit, e.streams.peer_datagram);
+    if !endpoint_ready(in e) || limit < TYPE_LEN || e.streams.local_datagram == 0 {
+        return Option::None;
+    }
+    Option::Some(limit -% TYPE_LEN)
+}
+
+// One outbound unreliable payload waits behind any reliable packet.
+// Empty datagrams are valid, so length cannot signal queue occupancy.
+pub fn endpoint_queue(inout e: Endpoint, in data: Slice[u8]) eff [Fail[TransportError]] {
+    require_ready(in e, false);
+    let max = match endpoint_max_datagram(in e) {
+        Option::Some(limit) => limit,
+        Option::None => Fail::raise(TransportError::Unsupported),
+    };
+    if data.len() > max {
+        Fail::raise(TransportError::H3TooLarge);
+    }
+    if e.queued {
+        Fail::raise(TransportError::NotReady);
+    }
+    e.datagram.extend(in data);
+    e.queued = true;
+}
+
+pub fn endpoint_take(inout e: Endpoint, inout dst: ChunkSeq[u8]) -> bool {
+    if !endpoint_ready(in e) {
+        return false;
+    }
+    let span = match e.streams.datagrams.try_get(e.incoming) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    dst.extend(in e.streams.contents[span.start..span.start +% span.len]);
+    e.incoming = e.incoming +% 1;
+    if e.incoming == e.streams.datagrams.len() {
+        e.streams.datagrams.clear();
+        e.streams.contents.clear();
+        e.incoming = 0;
+    }
+    true
+}
+
+// Publish the complete set after issuing or retiring an alias. The
+// initial-DCID alias must remain installed through client Finished.
+pub fn endpoint_sync(
+    in e: Endpoint,
+    inout listener: Listener,
+    owner: ListenerSlot
+) eff [Fail[ListenerError], Fail[RouteError]] {
+    if !e.confirmed {
+        Fail::raise(RouteError::UnconfirmedRoute);
+    }
+    listener_sync(inout listener, owner, in e.route);
+}
+
+pub fn endpoint_current(in e: Endpoint) -> u64 {
+    e.route.current
+}
+
+pub fn endpoint_destination_sequence(in e: Endpoint) -> u64 {
+    id(in e.route.peer, e.route.peer.active).seq
+}
+
+pub fn endpoint_issue(
+    inout e: Endpoint,
+    in cid: Slice[u8],
+    in token: Slice[u8]
+) -> u64 eff [Fail[RouteError]] {
+    if !endpoint_ready(in e) {
+        Fail::raise(RouteError::UnconfirmedRoute);
+    }
+    route_issue(inout e.route, in cid, in token)
+}
+
+pub fn endpoint_preferred(in e: Endpoint, current_is_v6: bool, inout ip: ChunkSeq[u8]) -> u16 {
+    route_preferred(in e.route, current_is_v6, inout ip)
+}
+
+pub fn endpoint_preferred_path(
+    inout e: Endpoint,
+    target: u64,
+    port_only: bool,
+    now_ns: u64
+) eff [Fail[RouteError]] {
+    if !endpoint_ready(in e) {
+        Fail::raise(RouteError::UnconfirmedRoute);
+    }
+    route_preferred_path(inout e.route, in e.io.path, target, port_only, now_ns);
+}
+
+pub fn endpoint_migrate(inout e: Endpoint, target: u64, now_ns: u64) eff [Fail[RouteError]] {
+    if !endpoint_ready(in e) {
+        Fail::raise(RouteError::UnconfirmedRoute);
+    }
+    route_migrate(inout e.route, in e.io.path, target, now_ns);
+}
+
+pub fn endpoint_reset_matches(in e: Endpoint, in wire_image: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    route_stateless_reset(in e.route, in wire_image)
+}
+
+// Keep Initial/Handshake retransmission and 1-RTT confirmation on the
+// same clock. A HANDSHAKE_DONE or ACK of a 1-RTT packet retires the
+// client Handshake keys. Server keys retire at verified client Finished.
+pub fn scheduled_attach(
+    inout c.{attached, events, early_active, progress, path, installed, source, peer}: Channel,
+    inout tls: QuicTls,
+    in local: Slice[u8],
+    config: EndpointConfig,
+    now_ns: u64
+) -> Endpoint eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HandshakeError],
+    Fail[TransportParameterError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[RouteError],
+    Fail[WarpError]
+] {
+    let expected = if tls.server {
+        Progress::ChannelDone
+    } else {
+        Progress::AttachApplication
+    };
+    if c.attached
+        || c.early_active
+        || c.progress != expected
+        || c.path.server != tls.server
+        || !c.installed
+    {
+        Fail::raise(WarpError::WrongProtocol);
+    }
+    let mut e = attach(
+        inout tls,
+        in local,
+        in c.source.as_slice(),
+        in c.peer.as_slice(),
+        config,
+        now_ns
+    );
+    swap(inout c.events, inout e.route.events);
+    c.attached = true;
+    if e.confirmed {
+        recovery_inherit(inout e.io.path.recovery, in c.path.recovery, now_ns);
+    }
+    e
+}
+
+// Explicit opt-in after the client's certificate or PSK was verified.
+// Stream writes use 1-RTT keys. Reads and migration still await confirmation.
+pub fn scheduled_enable_writes(
+    in c: Channel,
+    inout e.{unconfirmed_writes, io, now_ns}: Endpoint
+) -> bool eff [Fail[RecoveryError]] {
+    if !c.attached
+        || c.progress != Progress::AttachApplication
+        || c.path.server
+        || e.io.path.life.phase != ConnectionPhase::Connected
+    {
+        return false;
+    }
+    if c.path.recovery.bbr.capacity != 0 && e.io.path.recovery.bbr.capacity == 0 {
+        recovery_bbr(inout e.io.path.recovery, c.path.recovery.bbr.max_lead_ns, e.now_ns);
+    }
+    e.unconfirmed_writes = true;
+    true
+}
+
+// A short header consumes the rest of the datagram. Keep the complete
+// stream frame pending if it cannot fit after the handshake packet.
+fn append_stream(
+    inout e: Endpoint,
+    prefix: u64,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    let cap = mux_capacity(in e.io.path);
+    if prefix >= cap
+        || (e.io.path.numbers.state.has_deadline && now_ns >= e.io.path.numbers.state.deadline_ns)
+        || dst.len() < e.io.path.mtu -% prefix
+    {
+        return 0;
+    }
+    if !schedule_stream(inout e, cap -% prefix) {
+        return 0;
+    }
+    e.now_ns = now_ns;
+    mux_send(
+        inout e.io.path,
+        inout e.keys,
+        in e.io.destination.as_slice(),
+        e.io.exponent,
+        now_ns,
+        inout dst
+    )
+}
+
+pub fn scheduled_send(
+    inout c: Channel,
+    inout e: Endpoint,
+    in tls: QuicTls,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[RouteError]
+] {
+    require_current(in e);
+    let result = scheduled_send_to(inout c, inout e, in tls, now_ns, inout dst);
+    result.len
+}
+
+pub fn scheduled_send_to(
+    inout c: Channel,
+    inout e: Endpoint,
+    in tls: QuicTls,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[RouteError]
+] {
+    if mux_connected(inout e.io.path, now_ns) {
+        let n = channel_send(inout c, in tls, now_ns, inout dst);
+        if !e.confirmed && e.unconfirmed_writes {
+            if !channel_allows_streams(
+                in c,
+                e.io.path.recovery.state.bytes_in_flight,
+                e.io.path.mtu
+            ) {
+                return Routed { path: ORIGINAL_PATH, len: n };
+            }
+            if n != 0 {
+                let tail = append_stream(inout e, n, now_ns, inout dst[n..dst.len()]);
+                return Routed { path: ORIGINAL_PATH, len: n +% tail };
+            }
+        }
+        if n != 0 {
+            return Routed { path: ORIGINAL_PATH, len: n };
+        }
+    } else if !e.confirmed && e.io.path.life.close_pending && now_ns >= e.io.path.life.repeat_ns {
+        let prefix = match e.reason {
+            CloseReason::Application(_) =>
+                channel_close_prefix(inout c, in tls, true, 0, 0, now_ns, inout dst),
+            CloseReason::LocalTransport { code, frame_type } =>
+                channel_close_prefix(inout c, in tls, false, code, frame_type, now_ns, inout dst),
+            _ => 0,
+        };
+        if prefix > 0 {
+            let size = application_send(inout e, now_ns, inout dst[prefix..dst.len()]);
+            return Routed { path: ORIGINAL_PATH, len: prefix +% size };
+        }
+    }
+    endpoint_send_to(inout e, now_ns, inout dst)
+}
+
+pub fn scheduled_receive(
+    inout c: Channel,
+    inout e: Endpoint,
+    inout tls: QuicTls,
+    inout datagram: Slice[u8],
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[ReceiveError],
+    Fail[FrameErr],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[HdrErr],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError]
+] {
+    let from = e.route.current;
+    scheduled_receive_from(inout c, inout e, inout tls, inout datagram, from, false, now_ns);
+}
+
+pub fn scheduled_receive_from(
+    inout c: Channel,
+    inout e: Endpoint,
+    inout tls: QuicTls,
+    inout datagram: Slice[u8],
+    from: u64,
+    port_only: bool,
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[ReceiveError],
+    Fail[FrameErr],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[HdrErr],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError]
+] {
+    let at = channel_receive(inout c, inout tls, inout datagram, now_ns);
+    if c.progress == Progress::ChannelFailed && c.failure.phase == ConnectionPhase::PeerDraining {
+        e.io.path.life.phase = ConnectionPhase::PeerDraining;
+        e.io.path.life.expires_ns = c.failure.expires_ns;
+        e.io.path.life.close_pending = false;
+        e.reason = CloseReason::PeerTransport {
+            code: c.failure.code,
+            frame_type: c.failure.frame_type
+        };
+        return;
+    }
+    if at < datagram.len() {
+        endpoint_receive_from(
+            inout e,
+            inout tls,
+            inout datagram[at..datagram.len()],
+            from,
+            port_only,
+            now_ns
+        );
+        if tls.phase == Phase::Confirmed && c.progress != Progress::ChannelDone {
+            channel_confirm(inout c, in tls, now_ns);
+            if e.io.path.recovery.bbr.capacity == 0 {
+                recovery_inherit(inout e.io.path.recovery, in c.path.recovery, now_ns);
+            }
+        }
+    }
+}
+
+pub fn scheduled_deadline(in c: Channel, in e: Endpoint) -> u64 {
+    if e.io.path.life.phase == ConnectionPhase::Connected {
+        min64(channel_deadline(in c), endpoint_deadline(in e))
+    } else {
+        endpoint_deadline(in e)
+    }
+}
+
+pub fn scheduled_timeout(
+    inout c: Channel,
+    inout e: Endpoint,
+    now_ns: u64
+) -> TimeoutOut eff [Ffi[Crypto], Fail[RecoveryError]] {
+    if e.io.path.life.phase == ConnectionPhase::Connected
+        && channel_deadline(in c) < endpoint_deadline(in e)
+    {
+        return channel_timeout(inout c, now_ns);
+    }
+    endpoint_timeout(inout e, now_ns)
+}
+
+pub fn endpoint_ticket_ready(in e: Endpoint) -> bool {
+    mux_ticket_ready(in e.io.path)
+}
+
+pub fn endpoint_take_ticket(
+    inout e: Endpoint,
+    in tls: QuicTls,
+    now_ms: u64
+) -> Ticket eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[TicketError]] {
+    mux_take_ticket(inout e.io.path, in tls, now_ms)
+}
+
+// NEW_TOKEN uses the reliable mux queue, independently of TLS tickets.
+pub fn endpoint_issue_token(
+    inout e: Endpoint,
+    in key: Slice[u8],
+    in ip: Slice[u8],
+    port: u16,
+    now_ns: u64
+) -> bool eff [Ffi[Crypto], Fail[CryptoError], Fail[AddressError], Fail[FrameErr]] {
+    if !endpoint_ready(in e)
+        || !e.route.server
+        || e.token_issued
+        || mux_capacity(in e.io.path) == 0
+    {
+        return false;
+    }
+    let token = address_token(in key, in ip, port, false, in "".as_bytes(), now_ns);
+    let n = new_token_frame(in token.as_slice(), inout e.io.frames.as_slice_mut());
+    e.token_issued = mux_offer(inout e.io.path, in e.io.frames[0..n]);
+    e.token_issued
+}
+
+pub fn endpoint_take_token(inout e: Endpoint) -> ChunkSeq[u8] {
+    let mut token = ChunkSeq::new[u8]();
+    if endpoint_ready(in e) && !e.route.server {
+        token.extend(in e.route.saved_token.as_slice());
+        e.route.saved_token.clear();
+    }
+    token
+}
+
+pub fn endpoint_issue_ticket(
+    inout e: Endpoint,
+    in tls: QuicTls,
+    now_ms: u64,
+    lifetime_secs: u64
+) -> Ticket eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[TicketError]] {
+    mux_issue_ticket(inout e.io.path, in tls, now_ms, lifetime_secs, false)
+}

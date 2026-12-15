@@ -3,6 +3,8 @@
 // For locally constructed parameters, spans refer to the caller's source
 // buffer. Neither direction allocates storage based on a peer's lengths.
 
+use @vesper/warp::lifecycle_choose_preferred;
+
 enum Id: _ {
     OriginalDcid = 0,
     IdleTimeout = 1,
@@ -20,20 +22,21 @@ enum Id: _ {
     PreferredAddress = 13,
     ActiveCidLimit = 14,
     InitialScid = 15,
-    RetryScid = 16
+    RetryScid = 16,
+    MaxDatagramFrame = 32
 }
 
 pub const MAX_CID_LEN: u64 = 20;
-const RESET_TOKEN_LEN: u64 = 16;
+pub const RESET_TOKEN_LEN: u64 = 16;
 const IPV4_LEN: u64 = 4;
 const IPV6_LEN: u64 = 16;
 const PORT_LEN: u64 = 2;
-const CID_LEN_OFFSET: u64 = IPV4_LEN + PORT_LEN + IPV6_LEN + PORT_LEN;
+pub const CID_LEN_OFFSET: u64 = IPV4_LEN + PORT_LEN + IPV6_LEN + PORT_LEN;
 const PREFERRED_FIXED_LEN: u64 = CID_LEN_OFFSET + 1 + RESET_TOKEN_LEN;
 const MAX_STREAMS_LIMIT: u64 = 1152921504606846976;
 pub const MIN_UDP_PAYLOAD: u64 = 1200;
 pub const MAX_UDP_PAYLOAD: u64 = 65527;
-const MAX_ACK_EXPONENT: u64 = 20;
+pub const MAX_ACK_EXPONENT: u64 = 20;
 const MAX_ACK_DELAY_LIMIT_MS: u64 = 16384;
 const MIN_ACTIVE_CID_LIMIT: u64 = 2;
 
@@ -70,6 +73,7 @@ pub copy struct TransportParameters {
     max_idle_timeout_ms: u64,
     stateless_reset_token: ParamSpan,
     max_udp_payload_size: u64,
+    max_datagram_frame_size: u64,
     initial_max_data: u64,
     initial_max_stream_data_bidi_local: u64,
     initial_max_stream_data_bidi_remote: u64,
@@ -92,6 +96,7 @@ pub fn params_default() -> TransportParameters {
         max_idle_timeout_ms: 0,
         stateless_reset_token: absent,
         max_udp_payload_size: MAX_UDP_PAYLOAD,
+        max_datagram_frame_size: 0,
         initial_max_data: 0,
         initial_max_stream_data_bidi_local: 0,
         initial_max_stream_data_bidi_remote: 0,
@@ -174,6 +179,9 @@ fn check_preferred(in source: Slice[u8], span: ParamSpan) eff [Fail[TransportPar
 }
 
 fn check_values(p: TransportParameters) eff [Fail[TransportParameterError]] {
+    if p.max_datagram_frame_size > VARINT_MAX {
+        invalid(Id::MaxDatagramFrame);
+    }
     if p.max_udp_payload_size < MIN_UDP_PAYLOAD {
         invalid(Id::UdpPayload);
     }
@@ -203,9 +211,26 @@ fn required(p: TransportParameters, server: bool) eff [Fail[TransportParameterEr
     }
 }
 
+// RFC 9000 canonicalization treats extensions as opaque unknown IDs.
+// TLS and transports that opt in also parse the RFC 9221 limit.
+pub fn params_base(
+    in wire: Slice[u8],
+    server: bool
+) -> TransportParameters eff [Fail[TransportParameterError]] {
+    decode(in wire, server, false)
+}
+
 pub fn params_decode(
     in wire: Slice[u8],
     server: bool
+) -> TransportParameters eff [Fail[TransportParameterError]] {
+    decode(in wire, server, true)
+}
+
+fn decode(
+    in wire: Slice[u8],
+    server: bool,
+    datagrams: bool
 ) -> TransportParameters eff [Fail[TransportParameterError]] {
     let mut p = params_default();
     let mut seen: u64 = 0;
@@ -232,7 +257,7 @@ pub fn params_decode(
         }
         pos = start +% len;
         // Skip unknown and reserved parameters even if repeated.
-        if id > Id::RetryScid {
+        if id > Id::RetryScid && (!datagrams || id != Id::MaxDatagramFrame) {
             continue;
         }
         let bit = wrapping_shl_u64(1, wrapping_u32(id));
@@ -281,6 +306,8 @@ pub fn params_decode(
                 p.max_idle_timeout_ms = v;
             } else if id == Id::UdpPayload {
                 p.max_udp_payload_size = v;
+            } else if id == Id::MaxDatagramFrame {
+                p.max_datagram_frame_size = v;
             } else if id == Id::MaxData {
                 p.initial_max_data = v;
             } else if id == Id::BidiLocal {
@@ -456,7 +483,106 @@ pub fn params_encode(
     put_bytes(inout dst, Id::PreferredAddress, p.preferred_address, in source);
     put_bytes(inout dst, Id::InitialScid, p.initial_source_connection_id, in source);
     put_bytes(inout dst, Id::RetryScid, p.retry_source_connection_id, in source);
+    if p.max_datagram_frame_size != 0 {
+        put_integer(inout dst, Id::MaxDatagramFrame, p.max_datagram_frame_size);
+    }
     dst
+}
+
+fn any_octet(in bytes: Slice[u8]) -> bool {
+    for i in 0..bytes.len() {
+        if param_octet(in bytes, i) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn preferred_socket(
+    inout dst: ChunkSeq[u8],
+    in ip: Slice[u8],
+    size: u64,
+    port: u16
+) eff [Fail[TransportParameterError]] {
+    if ip.try_get(0) == Option::None && port == 0 {
+        for _ in 0..size +% PORT_LEN {
+            dst.push(0);
+        }
+    } else {
+        if ip.len() != size || port == 0 || !any_octet(in ip) {
+            invalid(Id::PreferredAddress);
+        }
+        dst.extend(in ip);
+        dst.push(wrapping_u8(widen_u64(port) >> BYTE_BITS));
+        dst.push(wrapping_u8(widen_u64(port)));
+    }
+}
+
+// The local short-header dispatcher uses one CID length per listener.
+pub fn params_with_preferred(
+    in template: Slice[u8],
+    in ipv4: Slice[u8],
+    port4: u16,
+    in ipv6: Slice[u8],
+    port6: u16,
+    in cid: Slice[u8],
+    in token: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[TransportParameterError]] {
+    let mut p = params_decode(in template, true);
+    if (port4 == 0 && port6 == 0)
+        || cid.len() != p.initial_source_connection_id.len
+        || matches_cid(in template, p.initial_source_connection_id, in cid)
+        || token.len() != RESET_TOKEN_LEN
+        || matches_cid(in template, p.stateless_reset_token, in token)
+    {
+        invalid(Id::PreferredAddress);
+    }
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in template);
+    preferred_socket(inout source, in ipv4, IPV4_LEN, port4);
+    preferred_socket(inout source, in ipv6, IPV6_LEN, port6);
+    source.push(wrapping_u8(cid.len()));
+    source.extend(in cid);
+    source.extend(in token);
+    p.preferred_address = ParamSpan {
+        present: true,
+        start: template.len(),
+        len: source.len() -% template.len()
+    };
+    params_encode(p, in source.as_slice(), true)
+}
+
+const IPV6_START: u64 = IPV4_LEN + PORT_LEN;
+const CHOOSE_IPV4: u8 = 1;
+const CHOOSE_IPV6: u8 = 2;
+
+// A family with zero address or port is unavailable (RFC 9000 §18.2).
+pub fn preferred_port(in sockets: Slice[u8], current_is_v6: bool, inout ip: ChunkSeq[u8]) -> u16 {
+    ip.clear();
+    if sockets.len() < CID_LEN_OFFSET {
+        return 0;
+    }
+    let start6 = IPV6_START;
+    let v4 = match sockets.try_read_u16_be(IPV4_LEN) {
+        Some(port) => port,
+        None => return 0,
+    };
+    let v6 = match sockets.try_read_u16_be(IPV6_START +% IPV6_LEN) {
+        Some(port) => port,
+        None => return 0,
+    };
+    let has4 = v4 != 0 && any_octet(in sockets[0..IPV4_LEN]);
+    let has6 = v6 != 0 && any_octet(in sockets[start6..IPV6_START +% IPV6_LEN]);
+    let family = lifecycle_choose_preferred(has4, has6, current_is_v6);
+    if family == CHOOSE_IPV6 {
+        ip.extend(in sockets[start6..IPV6_START +% IPV6_LEN]);
+        return v6;
+    }
+    if family == CHOOSE_IPV4 {
+        ip.extend(in sockets[0..IPV4_LEN]);
+        return v4;
+    }
+    0
 }
 
 fn matches_cid(in wire: Slice[u8], span: ParamSpan, in expected: Slice[u8]) -> bool {

@@ -1,0 +1,219 @@
+// All group selection and TLS ordering lives here. The crypto boundary
+// performs the primitive operations and owns non-exportable NIST keys.
+use @vesper/crypto::{
+    CryptoError, EcdhAlg, Size, Status, ecdh_agree, ecdh_free, ecdh_new, mlkem768_decaps,
+    mlkem768_encaps, mlkem768_isa_detect, mlkem768_keygen, mlkem768_validate, random, x25519, zeros
+};
+use self::wire::{SECP256R1, SECP384R1, SHARE_LEN, X25519, X25519_MLKEM768, share_size};
+use self::schedule::public_share;
+use self::resumption::erase;
+
+const KEM_SEED: u64 = 64;
+const P256_SECRET: u64 = 32;
+const P384_SECRET: u64 = 48;
+
+pub linear struct ClientKey {
+    group: u64,
+    private: Option[Ecdh],
+    decapsulation: ChunkSeq[u8]
+}
+
+fn nist(group: u64, inout point: Slice[u8]) -> Option[Ecdh] eff [Ffi[Crypto]] {
+    ecdh_new(
+        if group == SECP256R1 {
+            EcdhAlg::P256
+        } else {
+            EcdhAlg::P384
+        },
+        inout point
+    )
+}
+
+fn agreement(
+    group: u64,
+    sink key: Ecdh,
+    in peer: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut secret = zeros(
+        if group == SECP256R1 {
+            P256_SECRET
+        } else {
+            P384_SECRET
+        }
+    );
+    ecdh_agree(sink key, in peer, inout secret.as_slice_mut());
+    secret
+}
+
+fn append_x25519(
+    inout secret: ChunkSeq[u8],
+    in scalar: Slice[u8],
+    in peer: Slice[u8]
+) eff [Ffi[Crypto], Fail[CryptoError]] {
+    let at = secret.len();
+    secret.resize(at +% SHARE_LEN, 0);
+    let status = handle Fail[CryptoError] in {
+        x25519(in scalar, in peer, inout secret[at..at +% SHARE_LEN]);
+        Status::Ok
+    } with {
+        return value => value,
+        raise(error, _) => error.status,
+    };
+    if status != Status::Ok {
+        erase(inout secret);
+        Fail::raise(CryptoError { status });
+    }
+}
+
+pub fn server_secret(
+    group: u64,
+    in scalar: Slice[u8],
+    in peer: Slice[u8],
+    inout point: ChunkSeq[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
+    if peer.len() != share_size(group, false) {
+        Fail::raise(CryptoError { status: Status::Length });
+    }
+    if group == SECP256R1 || group == SECP384R1 {
+        point.resize(share_size(group, true), 0);
+        return match nist(group, inout point.as_slice_mut()) {
+            Option::Some(key) => agreement(group, sink key, in peer),
+            Option::None => Fail::raise(CryptoError { status: Status::Failed }),
+        };
+    }
+    let mut shared = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    if group == X25519_MLKEM768 {
+        let isa = mlkem768_isa_detect();
+        at = Size::MlKem768Ek;
+        if !mlkem768_validate(isa, in peer[0..at]) {
+            Fail::raise(CryptoError { status: Status::Auth });
+        }
+        let mut coins = zeros(Size::SharedSecret);
+        let status = handle Fail[CryptoError] in {
+            random(inout coins.as_slice_mut());
+            point.resize(Size::MlKem768Ct, 0);
+            shared.resize(Size::SharedSecret, 0);
+            mlkem768_encaps(
+                isa,
+                in peer[0..at],
+                in coins.as_slice(),
+                inout point.as_slice_mut(),
+                inout shared.as_slice_mut()
+            );
+            Status::Ok
+        } with {
+            return value => value,
+            raise(error, _) => error.status,
+        };
+        erase(inout coins);
+        if status != Status::Ok {
+            erase(inout shared);
+            Fail::raise(CryptoError { status });
+        }
+    } else if group != X25519 {
+        Fail::raise(CryptoError { status: Status::Unsupported });
+    }
+    let public = public_share(in scalar);
+    point.extend(in public.as_slice());
+    append_x25519(inout shared, in scalar, in peer[at..peer.len()]);
+    shared
+}
+
+pub fn client_key(
+    group: u64,
+    inout scalar: Slice[u8],
+    inout point: ChunkSeq[u8]
+) -> ClientKey eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut decapsulation = ChunkSeq::new[u8]();
+    if group == SECP256R1 || group == SECP384R1 {
+        point.resize(share_size(group, false), 0);
+        return match nist(group, inout point.as_slice_mut()) {
+            Option::Some(key) => ClientKey { group, private: Option::Some(key), decapsulation },
+            Option::None => Fail::raise(CryptoError { status: Status::Failed }),
+        };
+    }
+    if group == X25519_MLKEM768 {
+        // Fresh classical key for the new group, alongside the KEM key.
+        random(inout scalar);
+        let mut seed = zeros(KEM_SEED);
+        let status = handle Fail[CryptoError] in {
+            random(inout seed.as_slice_mut());
+            point.resize(Size::MlKem768Ek, 0);
+            decapsulation.resize(Size::MlKem768Dk, 0);
+            mlkem768_keygen(
+                mlkem768_isa_detect(),
+                in seed.as_slice(),
+                inout point.as_slice_mut(),
+                inout decapsulation.as_slice_mut()
+            );
+            Status::Ok
+        } with {
+            return value => value,
+            raise(error, _) => error.status,
+        };
+        erase(inout seed);
+        if status != Status::Ok {
+            erase(inout decapsulation);
+            Fail::raise(CryptoError { status });
+        }
+    } else if group != X25519 {
+        Fail::raise(CryptoError { status: Status::Unsupported });
+    }
+    let public = public_share(in scalar);
+    point.extend(in public.as_slice());
+    ClientKey { group, private: Option::None, decapsulation }
+}
+
+pub fn release(sink exchange: ClientKey) eff [Ffi[Crypto]] {
+    let ClientKey { group: _, private, decapsulation } = exchange;
+    let mut dk = decapsulation;
+    erase(inout dk);
+    match private {
+        Option::Some(key) => ecdh_free(sink key),
+        Option::None => (),
+    }
+}
+
+pub fn client_secret(
+    sink exchange: ClientKey,
+    in scalar: Slice[u8],
+    in peer: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
+    let ClientKey { group, private, decapsulation } = exchange;
+    let mut dk = decapsulation;
+    match private {
+        Option::Some(key) => agreement(group, sink key, in peer),
+        Option::None => {
+            let mut shared = ChunkSeq::new[u8]();
+            let mut at: u64 = 0;
+            if peer.len() != share_size(group, true) {
+                erase(inout dk);
+                Fail::raise(CryptoError { status: Status::Length });
+            }
+            if group == X25519_MLKEM768 {
+                shared.resize(Size::SharedSecret, 0);
+                at = Size::MlKem768Ct;
+                let status = handle Fail[CryptoError] in {
+                    mlkem768_decaps(
+                        mlkem768_isa_detect(),
+                        in dk.as_slice(),
+                        in peer[0..at],
+                        inout shared.as_slice_mut()
+                    );
+                    Status::Ok
+                } with {
+                    return value => value,
+                    raise(error, _) => error.status,
+                };
+                erase(inout dk);
+                if status != Status::Ok {
+                    erase(inout shared);
+                    Fail::raise(CryptoError { status });
+                }
+            }
+            append_x25519(inout shared, in scalar, in peer[at..peer.len()]);
+            shared
+        },
+    }
+}

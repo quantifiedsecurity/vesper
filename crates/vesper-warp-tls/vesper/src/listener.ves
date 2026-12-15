@@ -1,0 +1,627 @@
+// Sans-I/O dispatch for one listener with a fixed local CID length.
+// Keep a sorted list of active aliases. The packet hot path is a binary
+// search with no allocation. Only registration, retirement and replacement
+// move entries. Caller-owned connection state uses the same slot and epoch.
+use self::route::Route;
+use self::mux::NO_DEADLINE;
+use self::ids::{id, NO_ID, STRIDE};
+use self::params::{MAX_CID_LEN, MIN_UDP_PAYLOAD};
+use @vesper/warp::{HdrErr, Parsed, PktType, Sp, header_parse};
+
+const MAX_ALIASES: u64 = 262144;
+const WORD_BYTES: u64 = 8;
+const BITS: u64 = 8;
+const PRIMARY_AND_ORIGINAL: u64 = 2;
+const MIN_ORIGINAL: u64 = 8;
+
+pub copy struct ListenerSlot {
+    index: u64,
+    epoch: u64
+}
+
+pub copy enum DispatchAction {
+    DeliverPacket,
+    AcceptInitial,
+    ResetCandidate,
+    IgnorePacket
+}
+
+pub copy struct Dispatch {
+    action: DispatchAction,
+    owner: ListenerSlot,
+    packet_len: u64,
+    dcid: Sp,
+    scid: Sp,
+    token: Sp
+}
+
+pub copy enum ListenerError {
+    ListenerCapacity,
+    ListenerConflict,
+    InvalidLocalCid,
+    ExpiredSlot,
+    ListenerClockWentBackwards
+}
+
+copy struct Binding {
+    first: u64,
+    second: u64,
+    last: u64,
+    len: u64,
+    owner: ListenerSlot,
+    initial_only: bool
+}
+
+pub struct Listener {
+    cid_len: u64,
+    epochs: ChunkSeq[u64],
+    bindings: ChunkSeq[Binding],
+    used: u64,
+    vacant: ChunkSeq[u64],
+    free: u64,
+    schedule: Schedule
+}
+
+fn empty_slot() -> ListenerSlot {
+    ListenerSlot { index: NO_ID, epoch: 0 }
+}
+
+fn empty_binding() -> Binding {
+    Binding { first: 0, second: 0, last: 0, len: 0, owner: empty_slot(), initial_only: false }
+}
+
+pub fn listener_new(
+    capacity: u64,
+    aliases: u64,
+    cid_len: u64
+) -> Listener eff [Fail[ListenerError]] {
+    if cid_len == 0 || cid_len > MAX_CID_LEN {
+        Fail::raise(ListenerError::InvalidLocalCid);
+    }
+    if capacity == 0 || capacity > aliases || aliases > MAX_ALIASES {
+        Fail::raise(ListenerError::ListenerCapacity);
+    }
+    let mut epochs = ChunkSeq::new[u64]();
+    epochs.resize(capacity, 0);
+    let mut vacant = ChunkSeq::new[u64]();
+    for i in 0..capacity {
+        vacant.push(capacity -% 1 -% i);
+    }
+    let mut bindings = ChunkSeq::new[Binding]();
+    bindings.resize(aliases, empty_binding());
+    Listener {
+        cid_len,
+        epochs,
+        bindings,
+        used: 0,
+        vacant,
+        free: capacity,
+        schedule: schedule_new(capacity)
+    }
+}
+
+fn limb(in bytes: Slice[u8], start: u64) -> u64 {
+    let mut v: u64 = 0;
+    for j in 0..WORD_BYTES {
+        match bytes.try_get(start +% j) {
+            Option::Some(b) => v = v << BITS | widen_u64(b),
+            Option::None => break,
+        }
+    }
+    v
+}
+
+fn key(in cid: Slice[u8], owner: ListenerSlot, initial_only: bool) -> Binding {
+    Binding {
+        first: limb(in cid, 0),
+        second: limb(in cid, WORD_BYTES),
+        last: limb(in cid, WORD_BYTES +% WORD_BYTES),
+        len: cid.len(),
+        owner,
+        initial_only
+    }
+}
+
+fn equal(a: Binding, b: Binding) -> bool {
+    a.len == b.len && a.first == b.first && a.second == b.second && a.last == b.last
+}
+
+fn less(a: Binding, b: Binding) -> bool {
+    if a.len != b.len {
+        return a.len < b.len;
+    }
+    if a.first != b.first {
+        return a.first < b.first;
+    }
+    if a.second != b.second {
+        return a.second < b.second;
+    }
+    a.last < b.last
+}
+
+fn entry(in t: Listener, at: u64) -> Binding {
+    match t.bindings.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => empty_binding(),
+    }
+}
+
+const HALF: u64 = 2;
+
+fn lower_bound(in t: Listener, item: Binding) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = t.used;
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / HALF;
+        if less(entry(in t, mid), item) {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn find(in t: Listener, item: Binding) -> Binding {
+    let i = lower_bound(in t, item);
+    if i < t.used && equal(entry(in t, i), item) {
+        return entry(in t, i);
+    }
+    empty_binding()
+}
+
+fn insert(inout t: Listener, item: Binding) {
+    let at = lower_bound(in t, item);
+    let mut i = t.used;
+    while i > at {
+        let previous = entry(in t, i -% 1);
+        t.bindings.try_set(i, previous);
+        i = i -% 1;
+    }
+    t.bindings.try_set(at, item);
+    t.used = t.used +% 1;
+}
+
+// Reserve the caller's local CID and optionally the destination of the
+// client's original Initial. The latter accepts only Initial and 0-RTT.
+pub fn listener_register(
+    inout t: Listener,
+    in local: Slice[u8],
+    in original: Slice[u8]
+) -> ListenerSlot eff [Fail[ListenerError]] {
+    if local.len() != t.cid_len || original.len() > MAX_CID_LEN {
+        Fail::raise(ListenerError::InvalidLocalCid);
+    }
+    let alias = original.len() > 0 && !original.eq(in local);
+    let needed: u64 = if alias { PRIMARY_AND_ORIGINAL } else { 1 };
+    if t.free == 0 || t.used +% needed > t.bindings.len() {
+        Fail::raise(ListenerError::ListenerCapacity);
+    }
+    let index = match t.vacant.try_get(t.free -% 1) {
+        Option::Some(i) => i,
+        Option::None => return Fail::raise(ListenerError::ListenerCapacity),
+    };
+    let epoch = match t.epochs.try_get(index) {
+        Option::Some(v) => v +% 1,
+        Option::None => return Fail::raise(ListenerError::ListenerCapacity),
+    };
+    let owner = ListenerSlot { index, epoch };
+    let primary = key(in local, owner, false);
+    let secondary = key(in original, owner, true);
+    if find(in t, primary).owner.index != NO_ID
+        || (alias && find(in t, secondary).owner.index != NO_ID)
+    {
+        Fail::raise(ListenerError::ListenerConflict);
+    }
+    t.free = t.free -% 1;
+    t.epochs.try_set(index, epoch);
+    insert(inout t, primary);
+    if alias {
+        insert(inout t, secondary);
+    }
+    owner
+}
+
+// Odd epochs are live. Retiring a slot advances the epoch before reuse.
+pub fn listener_live(in t: Listener, owner: ListenerSlot) -> bool {
+    (owner.epoch & 1) == 1 && t.epochs.try_get(owner.index) == Option::Some(owner.epoch)
+}
+
+fn detach(inout t: Listener, owner: ListenerSlot) {
+    let mut keep: u64 = 0;
+    for i in 0..t.used {
+        let old = entry(in t, i);
+        if old.owner.index != owner.index {
+            if i != keep {
+                t.bindings.try_set(keep, old);
+            }
+            keep = keep +% 1;
+        }
+    }
+    t.used = keep;
+}
+
+pub fn listener_release(inout t: Listener, owner: ListenerSlot) -> bool {
+    if !listener_live(in t, owner) {
+        return false;
+    }
+    cancel(inout t.schedule, owner.index);
+    detach(inout t, owner);
+    t.epochs.try_set(owner.index, owner.epoch +% 1);
+    if owner.epoch != NO_ID {
+        t.vacant.try_set(t.free, owner.index);
+        t.free = t.free +% 1;
+    }
+    true
+}
+
+// Replace all aliases with the active local IDs from a confirmed route.
+// Preflight capacity and conflicts before removing a single existing key.
+pub fn listener_sync(
+    inout t: Listener,
+    owner: ListenerSlot,
+    in route: Route
+) eff [Fail[ListenerError]] {
+    if !listener_live(in t, owner) {
+        Fail::raise(ListenerError::ExpiredSlot);
+    }
+    if route.local.initial_len != t.cid_len {
+        Fail::raise(ListenerError::InvalidLocalCid);
+    }
+    let mut count: u64 = 0;
+    for i in 0..t.used {
+        if entry(in t, i).owner.index != owner.index {
+            count = count +% 1;
+        }
+    }
+    let mut known = false;
+    let mut fresh = ChunkSeq::new[Binding]();
+    for i in 0..route.local.entries.len() {
+        let item = id(in route.local, i);
+        if item.seq != NO_ID {
+            let at = i *% STRIDE;
+            let data = key(in route.local.storage[at..at +% item.len], owner, false);
+            let old = find(in t, data);
+            if old.owner.index != NO_ID && old.owner.index != owner.index {
+                Fail::raise(ListenerError::ListenerConflict);
+            }
+            known = known || old.owner.index == owner.index && !old.initial_only;
+            fresh.push(data);
+        }
+    }
+    if !known {
+        Fail::raise(ListenerError::InvalidLocalCid);
+    }
+    if fresh.len() +% count > t.bindings.len() {
+        Fail::raise(ListenerError::ListenerCapacity);
+    }
+    detach(inout t, owner);
+    for i in 0..fresh.len() {
+        match fresh.try_get(i) {
+            Option::Some(v) => insert(inout t, v),
+            Option::None => break,
+        }
+    }
+}
+
+pub fn listener_dispatch(in t: Listener, in datagram: Slice[u8]) -> Dispatch eff [Fail[HdrErr]] {
+    let none = Sp { start: 0, len: 0 };
+    let mut result = Dispatch {
+        action: DispatchAction::IgnorePacket,
+        owner: empty_slot(),
+        packet_len: datagram.len(),
+        dcid: none,
+        scid: none,
+        token: none
+    };
+    let mut original = false;
+    match header_parse(in datagram, t.cid_len) {
+        Parsed::Protected { h } => {
+            result.packet_len = h.packet_end;
+            result.dcid = h.dcid;
+            result.scid = h.scid;
+            result.token = h.token;
+            original = h.packet_type == PktType::Initial || h.packet_type == PktType::ZeroRtt;
+            if h.packet_type == PktType::Initial
+                && datagram.len() >= MIN_UDP_PAYLOAD
+                && (h.dcid.len >= MIN_ORIGINAL || h.token.len > 0)
+            {
+                result.action = DispatchAction::AcceptInitial;
+            } else if h.packet_type == PktType::OneRtt {
+                result.action = DispatchAction::ResetCandidate;
+            }
+        },
+        Parsed::Retry { dcid, scid, token, .. } => {
+            result.dcid = dcid;
+            result.scid = scid;
+            result.token = token;
+        },
+        Parsed::VersionNegotiation { dcid, scid, .. } => {
+            result.dcid = dcid;
+            result.scid = scid;
+        },
+    }
+    let s = result.dcid;
+    if s.len > 0 && s.len <= MAX_CID_LEN {
+        let binding = find(in t, key(in datagram[s.start..s.start +% s.len], empty_slot(), false));
+        if binding.len != 0 && (!binding.initial_only || original) {
+            result.action = DispatchAction::DeliverPacket;
+            result.owner = binding.owner;
+        }
+    }
+    result
+}
+
+// One wake per active slot. The inverse index keeps cancellation and
+// rearming logarithmic, even when a peer changes deadlines every packet.
+const FANOUT: u64 = 2;
+
+pub copy struct ListenerWork {
+    owner: ListenerSlot,
+    ready: bool,
+    timeout: bool
+}
+
+copy struct Wake {
+    owner: ListenerSlot,
+    ready: bool,
+    deadline: u64,
+    at: u64,
+    order: u64
+}
+
+struct Schedule {
+    heap: ChunkSeq[Wake],
+    positions: ChunkSeq[u64],
+    used: u64,
+    order: u64,
+    now: u64
+}
+
+fn empty_wake() -> Wake {
+    Wake { owner: empty_slot(), ready: false, deadline: NO_DEADLINE, at: NO_DEADLINE, order: 0 }
+}
+
+fn schedule_new(capacity: u64) -> Schedule {
+    let mut heap = ChunkSeq::with_capacity[Wake](capacity);
+    heap.resize(capacity, empty_wake());
+    let mut positions = ChunkSeq::with_capacity[u64](capacity);
+    positions.resize(capacity, NO_ID);
+    Schedule { heap, positions, used: 0, order: 0, now: 0 }
+}
+
+fn earlier(a: Wake, b: Wake) -> bool {
+    a.at < b.at || (a.at == b.at && a.order < b.order)
+}
+
+fn wake_at(in q: Schedule, at: u64) -> Wake {
+    match q.heap.try_get(at) {
+        Option::Some(w) => w,
+        Option::None => empty_wake(),
+    }
+}
+
+fn place(inout q.{heap, positions}: Schedule, at: u64, w: Wake) {
+    q.heap.try_set(at, w);
+    q.positions.try_set(w.owner.index, at);
+}
+
+// Restore the heap around a single empty position, moving the entire
+// wake and updating its slot index together on every step.
+fn restore(inout q: Schedule, index: u64, w: Wake) {
+    let mut at = index;
+    while at > 0 {
+        let parent = (at -% 1) / FANOUT;
+        let ancestor = wake_at(in q, parent);
+        if !earlier(w, ancestor) {
+            break;
+        }
+        place(inout q, at, ancestor);
+        at = parent;
+    }
+    if at == index {
+        loop {
+            let mut child = at *% FANOUT +% 1;
+            if child >= q.used {
+                break;
+            }
+            let mut next = wake_at(in q, child);
+            if child +% 1 < q.used {
+                let right = wake_at(in q, child +% 1);
+                if earlier(right, next) {
+                    next = right;
+                    child = child +% 1;
+                }
+            }
+            if !earlier(next, w) {
+                break;
+            }
+            place(inout q, at, next);
+            at = child;
+        }
+    }
+    place(inout q, at, w);
+}
+
+fn cancel(inout q: Schedule, index: u64) {
+    let at = q.positions.try_get(index).unwrap_or(NO_ID);
+    if at >= q.used {
+        return;
+    }
+    q.positions.try_set(index, NO_ID);
+    q.used = q.used -% 1;
+    if at < q.used {
+        let last = wake_at(in q, q.used);
+        restore(inout q, at, last);
+    }
+}
+
+// Set both inputs atomically. A ready connection can make progress now.
+// A blocked writer should wait for external readiness or its next timer.
+// An already queued immediate turn keeps its place across repeated input.
+pub fn listener_arm(
+    inout t: Listener,
+    owner: ListenerSlot,
+    deadline_ns: u64,
+    ready: bool
+) eff [Fail[ListenerError]] {
+    if !listener_live(in t, owner) {
+        Fail::raise(ListenerError::ExpiredSlot);
+    }
+    arm(inout t.schedule, owner, deadline_ns, ready);
+}
+
+fn arm(inout q: Schedule, owner: ListenerSlot, deadline: u64, ready: bool) {
+    if !ready && deadline == NO_DEADLINE {
+        cancel(inout q, owner.index);
+        return;
+    }
+    let at = if ready || deadline < q.now {
+        q.now
+    } else {
+        deadline
+    };
+    let mut index = q.positions.try_get(owner.index).unwrap_or(NO_ID);
+    let mut wake = Wake { owner, ready, deadline, at, order: q.order };
+    if index == NO_ID {
+        index = q.used;
+        q.used = q.used +% 1;
+    } else {
+        let old = wake_at(in q, index);
+        if old.at == at || (old.ready && ready) {
+            wake.at = old.at;
+            wake.order = old.order;
+            place(inout q, index, wake);
+            return;
+        }
+    }
+    q.order = q.order +% 1;
+    restore(inout q, index, wake);
+}
+
+pub fn listener_deadline(in t: Listener) -> u64 {
+    if t.schedule.used == 0 {
+        NO_DEADLINE
+    } else {
+        wake_at(in t.schedule, 0).at
+    }
+}
+
+// Pop a single connection. Process its timeout before sending and rearm
+// after a bounded turn. An immediately rearmed connection joins the end
+// of the current time slice, behind all other already-due connections.
+pub fn listener_poll(
+    inout t.{schedule}: Listener,
+    now_ns: u64
+) -> Option[ListenerWork] eff [Fail[ListenerError]] {
+    listener_advance(inout t, now_ns);
+    poll_due(inout t, now_ns)
+}
+
+pub fn listener_advance(inout t.{schedule}: Listener, now_ns: u64) eff [Fail[ListenerError]] {
+    if now_ns < t.schedule.now {
+        Fail::raise(ListenerError::ListenerClockWentBackwards);
+    }
+    t.schedule.now = now_ns;
+}
+
+fn poll_due(inout t.{schedule}: Listener, now_ns: u64) -> Option[ListenerWork] {
+    if t.schedule.used == 0 {
+        return Option::None;
+    }
+    let w = wake_at(in t.schedule, 0);
+    if w.at > now_ns {
+        return Option::None;
+    }
+    cancel(inout t.schedule, w.owner.index);
+    let timeout = w.deadline != NO_DEADLINE && w.deadline <= now_ns;
+    Option::Some(ListenerWork { owner: w.owner, ready: w.ready, timeout })
+}
+
+test {
+    fn next(
+        inout listener: Listener,
+        owner: ListenerSlot,
+        now: u64,
+        ready: bool,
+        timeout: bool
+    ) -> bool eff [Fail[ListenerError]] {
+        match listener_poll(inout listener, now) {
+            Option::Some(work) =>
+                work.owner == owner && work.ready == ready && work.timeout == timeout,
+            Option::None => false,
+        }
+    }
+
+    fn test_listener_scheduler_fairness() -> bool {
+        handle Fail[ListenerError] in {
+            let mut t = listener_new(3, 3, 1);
+            let a = listener_register(inout t, in "a".as_bytes(), in "".as_bytes());
+            let b = listener_register(inout t, in "b".as_bytes(), in "".as_bytes());
+            let c = listener_register(inout t, in "c".as_bytes(), in "".as_bytes());
+            listener_arm(inout t, a, 30, false);
+            listener_arm(inout t, b, 30, false);
+            listener_arm(inout t, c, 40, false);
+            listener_arm(inout t, c, 10, false);
+            let first = listener_deadline(in t) == 10
+                && listener_poll(inout t, 9) == Option::None
+                && next(inout t, c, 10, false, true);
+            listener_arm(inout t, c, NO_DEADLINE, true);
+            let second = next(inout t, c, 30, true, false);
+            // Continuously ready C cannot starve A or B at this instant.
+            listener_arm(inout t, c, 29, true);
+            listener_arm(inout t, c, 28, true);
+            first
+                && second
+                && next(inout t, a, 30, false, true)
+                && next(inout t, b, 30, false, true)
+                && next(inout t, c, 30, true, true)
+                && listener_deadline(in t) == NO_DEADLINE
+                && listener_poll(inout t, 30) == Option::None
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_listener_scheduler_reuse_and_cancellation() -> bool {
+        handle Fail[ListenerError] in {
+            let mut t = listener_new(2, 2, 1);
+            let a = listener_register(inout t, in "a".as_bytes(), in "".as_bytes());
+            let b = listener_register(inout t, in "b".as_bytes(), in "".as_bytes());
+            listener_arm(inout t, a, 20, false);
+            listener_arm(inout t, b, 30, false);
+            listener_arm(inout t, a, 40, false);
+            let changed = listener_deadline(in t) == 30 && listener_release(inout t, b);
+            let c = listener_register(inout t, in "c".as_bytes(), in "".as_bytes());
+            listener_arm(inout t, c, 50, false);
+            listener_arm(inout t, a, NO_DEADLINE, false);
+            let stale = handle Fail[ListenerError] in {
+                listener_arm(inout t, b, 5, true);
+                false
+            } with {
+                return value => value,
+                raise(e, _) => e == ListenerError::ExpiredSlot,
+            };
+            let _ = listener_poll(inout t, 10);
+            let backwards = handle Fail[ListenerError] in {
+                let _ = listener_poll(inout t, 9);
+                false
+            } with {
+                return value => value,
+                raise(e, _) => e == ListenerError::ListenerClockWentBackwards,
+            };
+            changed
+                && stale
+                && backwards
+                && c.index == b.index
+                && c.epoch != b.epoch
+                && listener_deadline(in t) == 50
+                && next(inout t, c, 50, false, true)
+                && listener_poll(inout t, 51) == Option::None
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+}

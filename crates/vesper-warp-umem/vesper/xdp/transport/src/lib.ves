@@ -1,0 +1,643 @@
+// Mapped AF_XDP socket and queues. Registration uses aligned frames.
+use @vesper/warp-xdp-codec::{write_desc, ring_bytes, ADDRESS_STRIDE, DESCRIPTOR_BYTES};
+use self::queue::{Layout, replay_queue, fill, completion, send, receive};
+use @vesper/warp-xdp-codec::datagram::{UNAVAILABLE as NONE};
+const PASSED: Str = "AF_XDP descriptor replay passed\n";
+const STDOUT: i32 = 1;
+pub const ACQUIRE: i32 = 2;
+pub const RELEASE: i32 = 3;
+
+const AF_XDP: i32 = 44;
+const SOCK_RAW_CLOEXEC: i32 = 0x80003;
+const SOL_XDP: i32 = 283;
+const OFFSETS: i32 = 1;
+const RX_RING: i32 = 2;
+const TX_RING: i32 = 3;
+const UMEM_REG: i32 = 4;
+const FILL_RING: i32 = 5;
+const COMPLETION_RING: i32 = 6;
+const RX_OFFSET: i64 = 0;
+const TX_OFFSET: i64 = 0x80000000;
+const FILL_OFFSET: i64 = 0x100000000;
+const COMPLETION_OFFSET: i64 = 0x180000000;
+const COPY: u16 = 2;
+const ZERO_COPY: u16 = 4;
+const ADDRESS_BYTES: u32 = 16;
+const U32_BYTES: u32 = 4;
+const REG_BYTES: u32 = 32;
+const OFFSETS_BYTES: u32 = 128;
+pub const FRAME_SIZE: u32 = 4096;
+// One bit per frame in each of the RX and TX ownership masks.
+pub const ENTRIES: u32 = 64;
+const FRAME_INDEX_MASK: u64 = 63;
+pub const REPLAY_FD: i32 = -1;
+const REPLAY_CHUNKS: u64 = 2;
+const READ_WRITE: i32 = 3;
+const PRIVATE_ANON: i32 = 0x22;
+const SHARED: i32 = 1;
+const MAP_FAILED: u64 = 0xffffffffffffffff;
+const MSG_DONTWAIT: i32 = 64;
+
+fn configure(fd: i32, option: i32) -> bool eff [Ffi[XdpSys]] {
+    let count = ENTRIES;
+    let (rc, _) = XdpSys::configure(fd, SOL_XDP, option, in count, U32_BYTES);
+    rc == 0
+}
+
+fn bind_queue(fd: i32, index: u32, queue: u32, flags: u16) -> bool eff [Ffi[XdpSys]] {
+    let addr = XdpAddress {
+        family: wrapping_u16(wrapping_u64(widen_i64(AF_XDP))),
+        flags,
+        ifindex: index,
+        queue_id: queue,
+        shared: 0,
+    };
+    let (rc, _) = XdpSys::bind(fd, in addr, ADDRESS_BYTES);
+    rc == 0
+}
+
+// Both backends keep exactly one owner of the mapping. ring_bytes checks
+// the length, alignment and offsets before the first atomic access.
+pub linear struct XdpRing {
+    address: u64,
+    length: u64,
+}
+
+fn map(fd: i32, offset: i64, length: u64, mode: i32) -> Option[XdpRing] eff [Ffi[XdpSys]] {
+    let address = XdpSys::allocate(0, length, READ_WRITE, mode, fd, offset);
+    if address == MAP_FAILED {
+        return Option::None;
+    }
+    Option::Some(XdpRing { address, length })
+}
+
+fn unmap(sink ring: XdpRing) eff [Ffi[XdpSys]] {
+    let XdpRing { address, length } = ring;
+    let _ = XdpSys::release(address, length);
+}
+
+fn ring(
+    fd: i32,
+    offset: i64,
+    desc: u64,
+    stride: u64,
+    producer: u64,
+    consumer: u64,
+    flags: u64
+) -> Option[XdpRing] eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let len = ring_bytes(desc, stride, ENTRIES, producer, consumer, flags);
+    if len == 0 {
+        return Option::None;
+    }
+    match map(fd, offset, len, SHARED) {
+        Option::None => Option::None,
+        Option::Some(mapped) => {
+            let head = Atomic::load(mapped.address +% producer, ACQUIRE);
+            let tail = Atomic::load(mapped.address +% consumer, ACQUIRE);
+            let _ = Atomic::load(mapped.address +% flags, ACQUIRE);
+            if head == tail {
+                Option::Some(mapped)
+            } else {
+                unmap(sink mapped);
+                Option::None
+            }
+        },
+    }
+}
+
+fn configure_umem(fd: i32, address: u64, length: u64) -> Option[Offsets] eff [Ffi[XdpSys]] {
+    let reg = UmemReg {
+        address,
+        length,
+        chunk_size: FRAME_SIZE,
+        headroom: 0,
+        flags: 0,
+        tx_metadata_len: 0,
+    };
+    let (rc, _) = XdpSys::register(fd, SOL_XDP, UMEM_REG, in reg, REG_BYTES);
+    if rc != 0
+        || !configure(fd, FILL_RING)
+        || !configure(fd, COMPLETION_RING)
+        || !configure(fd, RX_RING)
+        || !configure(fd, TX_RING)
+    {
+        return Option::None;
+    }
+    let mut off = Offsets {
+        rx_producer: 0,
+        rx_consumer: 0,
+        rx_desc: 0,
+        rx_flags: 0,
+        tx_producer: 0,
+        tx_consumer: 0,
+        tx_desc: 0,
+        tx_flags: 0,
+        fill_producer: 0,
+        fill_consumer: 0,
+        fill_desc: 0,
+        fill_flags: 0,
+        completion_producer: 0,
+        completion_consumer: 0,
+        completion_desc: 0,
+        completion_flags: 0,
+    };
+    let mut size = OFFSETS_BYTES;
+    let (read, _) = XdpSys::getsockopt(fd, SOL_XDP, OFFSETS, inout off, inout size);
+    if read == 0 && size == OFFSETS_BYTES {
+        Option::Some(off)
+    } else {
+        Option::None
+    }
+}
+
+// Give each connection incarnation a distinct owner, even if its slot
+// is reused. Packet numbers here belong to the application data space.
+pub copy struct Lease {
+    owner: u64,
+    pn: u64
+}
+
+pub linear struct Socket {
+    fd: i32,
+    memory: XdpRing,
+    rx: XdpRing,
+    tx: XdpRing,
+    fill_ring: XdpRing,
+    completion_ring: XdpRing,
+    rx_layout: Layout,
+    tx_layout: Layout,
+    fill_layout: Layout,
+    completion_layout: Layout,
+    rx_mask: u64,
+    tx_mask: u64,
+    lease_mask: u64,
+    // One entry per frame. Array extents require a literal.
+    leases: [Lease; 64],
+    zero_copy: bool
+}
+
+pub copy enum OpenError {
+    Unavailable,
+    SetupFailed
+}
+
+fn mapped(
+    fd: i32,
+    offset: i64,
+    layout: Layout,
+    stride: u64
+) -> Option[XdpRing] eff [Ffi[XdpSys], Ffi[Atomic]] {
+    if fd == REPLAY_FD {
+        let bytes = ring_bytes(
+            layout.slots,
+            stride,
+            ENTRIES,
+            layout.head,
+            layout.tail,
+            layout.flags
+        );
+        return map(REPLAY_FD, 0, bytes, PRIVATE_ANON);
+    }
+    ring(fd, offset, layout.slots, stride, layout.head, layout.tail, layout.flags)
+}
+
+fn activate(
+    fd: i32,
+    index: u32,
+    queue: u32,
+    sink memory: XdpRing,
+    in off: Offsets
+) -> Option[Socket] eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let rx_layout = Layout {
+        head: off.rx_producer,
+        tail: off.rx_consumer,
+        flags: off.rx_flags,
+        slots: off.rx_desc
+    };
+    let tx_layout = Layout {
+        head: off.tx_producer,
+        tail: off.tx_consumer,
+        flags: off.tx_flags,
+        slots: off.tx_desc
+    };
+    let fill_layout = Layout {
+        head: off.fill_producer,
+        tail: off.fill_consumer,
+        flags: off.fill_flags,
+        slots: off.fill_desc
+    };
+    let completion_layout = Layout {
+        head: off.completion_producer,
+        tail: off.completion_consumer,
+        flags: off.completion_flags,
+        slots: off.completion_desc
+    };
+    let rx = match mapped(fd, RX_OFFSET, rx_layout, DESCRIPTOR_BYTES) {
+        Option::Some(v) => v,
+        Option::None => {
+            unmap(sink memory);
+            return Option::None;
+        },
+    };
+    let tx = match mapped(fd, TX_OFFSET, tx_layout, DESCRIPTOR_BYTES) {
+        Option::Some(v) => v,
+        Option::None => {
+            unmap(sink rx);
+            unmap(sink memory);
+            return Option::None;
+        },
+    };
+    let fill_ring = match mapped(fd, FILL_OFFSET, fill_layout, ADDRESS_STRIDE) {
+        Option::Some(v) => v,
+        Option::None => {
+            unmap(sink tx);
+            unmap(sink rx);
+            unmap(sink memory);
+            return Option::None;
+        },
+    };
+    let completion_ring = match mapped(fd, COMPLETION_OFFSET, completion_layout, ADDRESS_STRIDE) {
+        Option::Some(v) => v,
+        Option::None => {
+            unmap(sink fill_ring);
+            unmap(sink tx);
+            unmap(sink rx);
+            unmap(sink memory);
+            return Option::None;
+        },
+    };
+    let zero_copy = fd != REPLAY_FD && bind_queue(fd, index, queue, ZERO_COPY);
+    if fd != REPLAY_FD && !zero_copy && !bind_queue(fd, index, queue, COPY) {
+        unmap(sink completion_ring);
+        unmap(sink fill_ring);
+        unmap(sink tx);
+        unmap(sink rx);
+        unmap(sink memory);
+        return Option::None;
+    }
+    let leases = [Lease { owner: 0, pn: 0 }; 64];
+    Option::Some(Socket {
+        fd,
+        memory,
+        rx,
+        tx,
+        fill_ring,
+        completion_ring,
+        rx_layout,
+        tx_layout,
+        fill_layout,
+        completion_layout,
+        rx_mask: 0,
+        tx_mask: 0,
+        lease_mask: 0,
+        leases,
+        zero_copy
+    })
+}
+
+// Anonymous UMEM with the same four queues and frame ownership as a live
+// socket. Only queue::replay_forward can play the kernel side.
+pub fn xdp_replay_socket() -> Option[Socket] eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let len = widen_u64(ENTRIES) *% widen_u64(FRAME_SIZE);
+    let memory = match map(REPLAY_FD, 0, len, PRIVATE_ANON) {
+        Option::Some(m) => m,
+        Option::None => return Option::None,
+    };
+    let layout = self::queue::replay_layout();
+    let offsets = Offsets {
+        rx_producer: layout.head,
+        rx_consumer: layout.tail,
+        rx_desc: layout.slots,
+        rx_flags: layout.flags,
+        tx_producer: layout.head,
+        tx_consumer: layout.tail,
+        tx_desc: layout.slots,
+        tx_flags: layout.flags,
+        fill_producer: layout.head,
+        fill_consumer: layout.tail,
+        fill_desc: layout.slots,
+        fill_flags: layout.flags,
+        completion_producer: layout.head,
+        completion_consumer: layout.tail,
+        completion_desc: layout.slots,
+        completion_flags: layout.flags,
+    };
+    activate(REPLAY_FD, 0, 0, sink memory, in offsets)
+}
+
+pub fn xdp_open(
+    in interface: Slice[u8],
+    queue: u32
+) -> Result[Socket, OpenError] eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let (fd, _) = XdpSys::socket(AF_XDP, SOCK_RAW_CLOEXEC, 0);
+    if fd < 0 {
+        return Result::Err(OpenError::Unavailable);
+    }
+    let index = match XdpSys::if_nametoindex(in interface) {
+        Result::Ok(i) => i,
+        Result::Err(_) => 0,
+    };
+    if index == 0 {
+        let _ = XdpSys::close(fd);
+        return Result::Err(OpenError::SetupFailed);
+    }
+    let len = widen_u64(ENTRIES) *% widen_u64(FRAME_SIZE);
+    let memory = match map(-1, 0, len, PRIVATE_ANON) {
+        Option::Some(m) => m,
+        Option::None => {
+            let _ = XdpSys::close(fd);
+            return Result::Err(OpenError::SetupFailed);
+        },
+    };
+    let off = match configure_umem(fd, memory.address, memory.length) {
+        Option::Some(v) => v,
+        Option::None => {
+            let _ = XdpSys::close(fd);
+            unmap(sink memory);
+            return Result::Err(OpenError::SetupFailed);
+        },
+    };
+    match activate(fd, index, queue, sink memory, in off) {
+        Option::Some(s) => Result::Ok(s),
+        Option::None => {
+            let _ = XdpSys::close(fd);
+            Result::Err(OpenError::SetupFailed)
+        },
+    }
+}
+
+pub fn xdp_close(sink socket: Socket) eff [Ffi[XdpSys]] {
+    let Socket {
+        fd,
+        memory,
+        rx,
+        tx,
+        fill_ring,
+        completion_ring,
+        rx_layout,
+        tx_layout,
+        fill_layout,
+        completion_layout,
+        rx_mask,
+        tx_mask,
+        lease_mask,
+        leases,
+        zero_copy
+    } = socket;
+    if fd != REPLAY_FD {
+        let _ = XdpSys::close(fd);
+    }
+    unmap(sink completion_ring);
+    unmap(sink fill_ring);
+    unmap(sink tx);
+    unmap(sink rx);
+    unmap(sink memory);
+}
+
+fn frame_bit(index: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(index))
+}
+
+fn free(in socket: Socket) -> u64 {
+    let busy = socket.rx_mask | socket.tx_mask | socket.lease_mask;
+    for i in 0..widen_u64(ENTRIES) {
+        if (busy & frame_bit(i)) == 0 {
+            return i;
+        }
+    }
+    NONE
+}
+
+// Ownership includes descriptors queued to the kernel until the
+// corresponding RX read or TX completion returns the frame.
+pub copy struct FrameCounts {
+    free: u64,
+    rx: u64,
+    tx: u64,
+    held: u64,
+    leased: u64
+}
+
+pub fn xdp_counts(in socket: Socket) -> FrameCounts {
+    // free + rx + tx + held == ENTRIES. A lease overlaps either tx
+    // (the NIC still owns the frame) or held (only recovery owns it).
+    let mut counts = FrameCounts { free: 0, rx: 0, tx: 0, held: 0, leased: 0 };
+    for i in 0..widen_u64(ENTRIES) {
+        let bit = frame_bit(i);
+        if (socket.rx_mask & bit) != 0 {
+            counts.rx = counts.rx +% 1;
+        }
+        if (socket.tx_mask & bit) != 0 {
+            counts.tx = counts.tx +% 1;
+        }
+        if (socket.lease_mask & bit) != 0 {
+            counts.leased = counts.leased +% 1;
+            if (socket.tx_mask & bit) == 0 {
+                counts.held = counts.held +% 1;
+            }
+        }
+        if ((socket.rx_mask | socket.tx_mask | socket.lease_mask) & bit) == 0 {
+            counts.free = counts.free +% 1;
+        }
+    }
+    counts
+}
+
+// Reserve a frame for inbound datagrams. Leave free frames for TX.
+pub fn xdp_fill(inout socket: Socket) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let i = free(in socket);
+    if i == NONE
+        || !fill(
+            in socket.fill_ring,
+            socket.fill_layout,
+            i *% widen_u64(FRAME_SIZE),
+            socket.memory.length
+        )
+    {
+        return false;
+    }
+    socket.rx_mask = socket.rx_mask | frame_bit(i);
+    true
+}
+
+fn set_lease(inout leases: [Lease; 64], index: u64, lease: Lease) {
+    leases[index & FRAME_INDEX_MASK] = lease;
+}
+
+fn find(in socket: Socket, lease: Lease) -> u64 {
+    for i in 0..widen_u64(ENTRIES) {
+        if (socket.lease_mask & frame_bit(i)) != 0 && socket.leases[i & FRAME_INDEX_MASK] == lease {
+            return i;
+        }
+    }
+    NONE
+}
+
+// The completion ring and QUIC recovery can return their interests
+// in either order. Each clears only the bit it owns.
+pub fn xdp_retire(inout socket: Socket, lease: Lease) -> bool {
+    let i = find(in socket, lease);
+    if i == NONE {
+        return false;
+    }
+    socket.lease_mask = socket.lease_mask ^ frame_bit(i);
+    true
+}
+
+pub fn xdp_retire_owner(inout socket.{lease_mask, leases}: Socket, owner: u64) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..widen_u64(ENTRIES) {
+        let bit = frame_bit(i);
+        if (socket.lease_mask & bit) != 0 && socket.leases[i & FRAME_INDEX_MASK].owner == owner {
+            socket.lease_mask = socket.lease_mask ^ bit;
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn xdp_send(
+    inout socket: Socket,
+    in local: Slice[u8],
+    in remote: Slice[u8],
+    in body: Slice[u8]
+) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    xdp_submit(inout socket, in local, in remote, in body, Option::None)
+}
+
+// A false result has no effect on the TX ring or lease table.
+pub fn xdp_submit(
+    inout socket: Socket,
+    in local: Slice[u8],
+    in remote: Slice[u8],
+    in body: Slice[u8],
+    lease: Option[Lease]
+) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    match lease {
+        Option::Some(id) => {
+            if find(in socket, id) != NONE {
+                return false;
+            }
+        },
+        Option::None => {},
+    }
+    let i = free(in socket);
+    if i == NONE
+        || !send(
+            in socket.tx,
+            socket.tx_layout,
+            in socket.memory,
+            i *% widen_u64(FRAME_SIZE),
+            in local,
+            in remote,
+            in body
+        )
+    {
+        return false;
+    }
+    socket.tx_mask = socket.tx_mask | frame_bit(i);
+    match lease {
+        Option::Some(id) => {
+            set_lease(inout socket.leases, i, id);
+            socket.lease_mask = socket.lease_mask | frame_bit(i);
+        },
+        Option::None => {},
+    }
+    true
+}
+
+pub fn xdp_wake(in socket: Socket) -> bool eff [Ffi[XdpSys]] {
+    let (n, _) = XdpSys::send(socket.fd, in "".as_bytes(), MSG_DONTWAIT);
+    n >= 0
+}
+
+fn recycle(inout mask: u64, address: u64) -> bool {
+    let size = widen_u64(FRAME_SIZE);
+    if size == 0 {
+        return false;
+    }
+    if address >= widen_u64(ENTRIES) *% size {
+        return false;
+    }
+    let bit = frame_bit(address / size);
+    if (mask & bit) == 0 {
+        return false;
+    }
+    mask = mask ^ bit;
+    true
+}
+
+pub fn xdp_complete(
+    inout socket.{tx_mask, completion_ring, completion_layout}: Socket
+) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let address = completion(in socket.completion_ring, socket.completion_layout);
+    recycle(inout socket.tx_mask, address)
+}
+
+pub fn xdp_read(
+    inout socket: Socket,
+    in local: Slice[u8],
+    inout remote: Slice[u8],
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let (address, n) = receive(
+        in socket.rx,
+        socket.rx_layout,
+        in socket.memory,
+        in local,
+        inout remote,
+        inout dst
+    );
+    if !recycle(inout socket.rx_mask, address) {
+        return 0;
+    }
+    let _ = xdp_fill(inout socket);
+    n
+}
+
+pub fn replay() -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let length = widen_u64(FRAME_SIZE);
+    let mapped = match map(-1, 0, length, PRIVATE_ANON) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let mut encoded = ChunkSeq::new[u8]();
+    encoded.resize(length, 0);
+    let valid = write_desc(
+        inout encoded.as_slice_mut(),
+        64,
+        0x8877665544332211,
+        0x40302010,
+        0x80706050
+    )
+        && !write_desc(inout encoded.as_slice_mut(), 4081, 0, 1, 0);
+    let _ = XdpSys::memcpy(mapped.address, in encoded.as_slice());
+    Atomic::store(mapped.address, 1, RELEASE);
+    let producer = Atomic::load(mapped.address, ACQUIRE);
+    let mut received = ChunkSeq::new[u8]();
+    received.resize(length, 0);
+    XdpSys::bcopy(mapped.address, inout received.as_slice_mut());
+    let queues = match map(-1, 0, length *% REPLAY_CHUNKS, PRIVATE_ANON) {
+        Option::None => false,
+        Option::Some(memory) => {
+            let ok = replay_queue(in mapped, in memory);
+            unmap(sink memory);
+            ok
+        },
+    };
+    unmap(sink mapped);
+    valid
+        && queues
+        && producer == 1
+        && received.as_slice().try_read_u64_le(64) == Option::Some(0x8877665544332211)
+        && received.as_slice().try_read_u64_le(72) == Option::Some(0x8070605040302010)
+}
+
+fn report(in message: Slice[u8]) -> bool eff [Ffi[XdpSys]] {
+    let (written, _) = XdpSys::write(STDOUT, in message);
+    written == wrapping_i64(message.len())
+}
+
+pub fn replay_report() -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    replay() && self::queue::replay_leases() && report(in PASSED.as_bytes())
+}

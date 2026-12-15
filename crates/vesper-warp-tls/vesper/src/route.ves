@@ -1,0 +1,675 @@
+use self::events::{ConnectionEvent, EventQueue, queue, notify, poll};
+use self::datagram::recovery_frame_at;
+// RFC 9000 §§5, 8 and 9. The socket owner maps (local,remote) address
+// pairs to stable path handles. A candidate never replaces a validated
+// path on the strength of an address change or a probe alone.
+use self::{QuicTls, Phase};
+use self::params::{
+    TransportParameterError, RESET_TOKEN_LEN, MIN_UDP_PAYLOAD, params_decode, preferred_port,
+    CID_LEN_OFFSET
+};
+use self::ids::{
+    Ids, RouteError, NO_ID, ids_new, issue, learn, identify, destination, id, spare, control, reset,
+    retire_local, release, reserve_preferred, PREFERRED_SEQ
+};
+use self::space::SpaceError;
+use self::recovery::RecoveryError;
+use self::congestion::new_reno;
+use self::mux::{Mux, mux_capacity, mux_offer, mux_open, mux_unreliable};
+use self::update::OneRtt;
+use @vesper/warp::{
+    AckRange, FrameErr, FrameW, HdrErr, PktType, endpoint_migrate_check,
+    endpoint_peer_migration_action, endpoint_should_probe_preferred, endpoint_life_timer_action,
+    endpoint_idle_deadline, frame_encode, handshake_amp_allows, recovery_rtt_new,
+    recovery_rtt_pto_base_ns, recovery_set_timer
+};
+use @vesper/warp-crypto::{Opened, WcErr};
+use @vesper/crypto::{CryptoError, random, zeros};
+
+const PROBE_ATTEMPTS: u64 = 3;
+const CHALLENGE_BYTES: u64 = 8;
+const CONTROL_BYTES: u64 = 64;
+const MIGRATE: u8 = 2;
+const FAILED: u8 = 3;
+const RETRY: u8 = 4;
+const NO_DEADLINE: u64 = 18446744073709551615;
+const TIMER_TICK: u64 = 1;
+const ALLOWED: u8 = 0;
+
+pub struct Route {
+    events: EventQueue,
+    saved_token: ChunkSeq[u8],
+    server: bool,
+    migration: bool,
+    disabled: bool,
+    current: u64,
+    original: u64,
+    preferred: ChunkSeq[u8],
+    preferred_target: Option[u64],
+    local: Ids,
+    peer: Ids,
+    probing: bool,
+    candidate: u64,
+    candidate_id: u64,
+    candidate_seq: u64,
+    port_only: bool,
+    received: u64,
+    sent: u64,
+    challenges: ChunkSeq[u64],
+    // An address can be validated by a short challenge before the
+    // path is known to carry the minimum QUIC datagram (RFC 9000 §8.2.3).
+    short_probes: u64,
+    address_validated: bool,
+    sent_ns: u64,
+    deadline_ns: u64,
+    respond: bool,
+    reply: u64,
+    response: u64,
+    allowance: u64
+}
+
+pub copy struct Routed {
+    path: u64,
+    len: u64
+}
+
+fn confirmed(in tls: QuicTls) eff [Fail[RouteError]] {
+    if tls.phase != Phase::Confirmed {
+        Fail::raise(RouteError::UnconfirmedRoute);
+    }
+}
+
+pub fn quic_tls_route(
+    in tls: QuicTls,
+    in local_params: Slice[u8],
+    current: u64
+) -> Route eff [Fail[TransportParameterError], Fail[RouteError]] {
+    confirmed(in tls);
+    initial_route(in tls, in local_params, current)
+}
+
+// Install the CID tables while the client awaits HANDSHAKE_DONE. A
+// peer can send NEW_CONNECTION_ID in its first 1-RTT packet. Do not
+// permit migration or issue local aliases until confirmation.
+pub fn initial_route(
+    in tls: QuicTls,
+    in local_params: Slice[u8],
+    current: u64
+) -> Route eff [Fail[TransportParameterError], Fail[RouteError]] {
+    if tls.server || tls.phase != Phase::TlsComplete {
+        confirmed(in tls);
+    }
+    let own = params_decode(in local_params, tls.server);
+    let remote = params_decode(in tls.peer_params.as_slice(), !tls.server);
+    let src = own.initial_source_connection_id;
+    let dst = remote.initial_source_connection_id;
+    let token = remote.stateless_reset_token;
+    let mut local = ids_new(
+        in local_params[src.start..src.start +% src.len],
+        in "".as_bytes(),
+        remote.active_connection_id_limit
+    );
+    let mut peer = ids_new(
+        in tls.peer_params[dst.start..dst.start +% dst.len],
+        in tls.peer_params[token.start..token.start +% token.len],
+        own.active_connection_id_limit
+    );
+    let mut preferred = ChunkSeq::new[u8]();
+    if tls.server && own.preferred_address.present {
+        let span = own.preferred_address;
+        install_preferred(
+            inout local,
+            true,
+            in local_params[span.start..span.start +% span.len],
+            inout preferred
+        );
+    }
+    if !tls.server && remote.preferred_address.present {
+        let span = remote.preferred_address;
+        install_preferred(
+            inout peer,
+            false,
+            in tls.peer_params[span.start..span.start +% span.len],
+            inout preferred
+        );
+    }
+    Route {
+        events: queue(),
+        preferred,
+        preferred_target: Option::None,
+        original: current,
+        saved_token: ChunkSeq::new[u8](),
+        server: tls.server,
+        migration: !own.disable_active_migration,
+        disabled: remote.disable_active_migration,
+        current,
+        local,
+        peer,
+        probing: false,
+        candidate: current,
+        candidate_id: 0,
+        candidate_seq: 0,
+        port_only: false,
+        received: 0,
+        sent: 0,
+        challenges: ChunkSeq::new[u64](),
+        short_probes: 0,
+        address_validated: false,
+        sent_ns: 0,
+        deadline_ns: NO_DEADLINE,
+        respond: false,
+        reply: 0,
+        response: 0,
+        allowance: 0
+    }
+}
+
+// params_decode already checked the fixed address block and variable CID length.
+fn install_preferred(
+    inout ids: Ids,
+    local: bool,
+    in bytes: Slice[u8],
+    inout preferred: ChunkSeq[u8]
+) eff [Fail[RouteError]] {
+    let start = CID_LEN_OFFSET +% 1;
+    let end = bytes.len() -% RESET_TOKEN_LEN;
+    if local {
+        reserve_preferred(inout ids, in bytes[start..end], in bytes[end..bytes.len()]);
+    } else {
+        learn(inout ids, PREFERRED_SEQ, 0, in bytes[start..end], in bytes[end..bytes.len()]);
+    }
+    preferred.extend(in bytes[0..CID_LEN_OFFSET]);
+}
+
+pub fn route_preferred(in route: Route, current_is_v6: bool, inout ip: ChunkSeq[u8]) -> u16 {
+    preferred_port(in route.preferred.as_slice(), current_is_v6, inout ip)
+}
+
+// The socket owner supplies a handle for the advertised address pair.
+// Server registration waits for a packet on that local socket. Clients
+// can decline the offer by leaving it unbound. RFC 9000 §18.2 exempts
+// this move from disable_active_migration.
+pub fn route_preferred_path(
+    inout route: Route,
+    in path: Mux,
+    target: u64,
+    port_only: bool,
+    now_ns: u64
+) eff [Fail[RouteError]] {
+    let mut ip = ChunkSeq::new[u8]();
+    if route.probing
+        || route.current != route.original
+        || target == route.current
+        || route.preferred_target != Option::None
+        || route_preferred(in route, false, inout ip) == 0
+    {
+        Fail::raise(RouteError::MigrationUnavailable);
+    }
+    if !route.server {
+        let mut slot = NO_ID;
+        for i in 0..route.peer.entries.len() {
+            if id(in route.peer, i).seq == PREFERRED_SEQ {
+                slot = i;
+            }
+        }
+        if slot == NO_ID || slot == route.peer.active {
+            Fail::raise(RouteError::MigrationUnavailable);
+        }
+        begin(inout route, target, slot, port_only, now_ns, pto(in path));
+    }
+    route.preferred_target = Option::Some(target);
+}
+
+pub fn route_event(inout route: Route, in path: Mux) -> Option[ConnectionEvent] {
+    let phase = path.life.phase;
+    let terminal = phase == self::mux::ConnectionPhase::Terminated
+        || phase == self::mux::ConnectionPhase::TimedOut;
+    poll(inout route.events, terminal)
+}
+
+pub fn route_issue(
+    inout route.{local}: Route,
+    in cid: Slice[u8],
+    in token: Slice[u8]
+) -> u64 eff [Fail[RouteError]] {
+    issue(inout route.local, in cid, in token)
+}
+
+pub fn route_destination(in route: Route) -> ChunkSeq[u8] eff [Fail[RouteError]] {
+    destination(in route.peer, route.peer.active)
+}
+
+// Check only the unmodified wire image of an otherwise undecryptable packet.
+pub fn route_stateless_reset(in route: Route, in packet: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    reset(in route.peer, in packet)
+}
+
+fn pto(in path: Mux) -> u64 {
+    let base = recovery_rtt_pto_base_ns(in path.recovery.rtt);
+    let initial = recovery_rtt_new(path.recovery.state.initial_rtt_ns);
+    let fresh = recovery_rtt_pto_base_ns(in initial);
+    let delay = path.recovery.state.max_ack_delay_ns;
+    let slow = if base > fresh { base } else { fresh };
+    if slow >= NO_DEADLINE -% delay {
+        NO_DEADLINE
+    } else {
+        slow +% delay
+    }
+}
+
+pub fn route_deadline(in route: Route, in path: Mux) -> u64 {
+    if !route.probing || path.life.phase != self::mux::ConnectionPhase::Connected {
+        return NO_DEADLINE;
+    }
+    let sent = route.challenges.len();
+    if sent > 0 && sent < PROBE_ATTEMPTS {
+        let delay = pto(in path);
+        if delay <= NO_DEADLINE -% route.sent_ns {
+            let retry = route.sent_ns +% delay;
+            if retry < route.deadline_ns {
+                return retry;
+            }
+        }
+    }
+    route.deadline_ns
+}
+
+fn begin(inout route: Route, from: u64, slot: u64, port_only: bool, now_ns: u64, timeout: u64) {
+    route.probing = true;
+    route.candidate = from;
+    route.candidate_id = slot;
+    route.candidate_seq = id(in route.peer, slot).seq;
+    route.port_only = port_only;
+    route.received = 0;
+    route.sent = 0;
+    route.short_probes = 0;
+    route.address_validated = false;
+    route.challenges.clear();
+    route.deadline_ns = endpoint_idle_deadline(now_ns, TIMER_TICK, timeout, PROBE_ATTEMPTS);
+}
+
+pub fn route_migrate(
+    inout route: Route,
+    in path: Mux,
+    target: u64,
+    now_ns: u64
+) eff [Fail[RouteError]] {
+    let slot = spare(in route.peer);
+    let check = endpoint_migrate_check(
+        !route.server,
+        route.migration,
+        false,
+        true,
+        route.disabled,
+        slot != NO_ID
+    );
+    if check != ALLOWED || route.probing || target == route.current {
+        Fail::raise(RouteError::MigrationUnavailable);
+    }
+    begin(inout route, target, slot, false, now_ns, pto(in path));
+}
+
+fn abandon(inout route: Route) eff [Fail[RouteError]] {
+    if route.candidate_id != route.peer.active && route.challenges.try_get(0) != Option::None {
+        let slot = route.candidate_id;
+        release(inout route.peer, slot);
+    }
+    route.probing = false;
+    notify(inout route.events, ConnectionEvent::PathFailed);
+}
+
+fn timer(inout route: Route, in path: Mux, now_ns: u64) -> bool eff [Fail[RouteError]] {
+    if !route.probing {
+        return false;
+    }
+    let action = endpoint_life_timer_action(
+        now_ns,
+        false,
+        0,
+        false,
+        NO_DEADLINE,
+        true,
+        route.deadline_ns,
+        route.sent_ns,
+        pto(in path)
+    );
+    if action == FAILED {
+        abandon(inout route);
+        return false;
+    }
+    route.challenges.try_get(0) == Option::None
+        || (action == RETRY && route.challenges.len() < PROBE_ATTEMPTS)
+}
+
+fn probe_mask(index: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(index))
+}
+
+fn promote(inout route: Route, inout path: Mux, now_ns: u64) eff [Fail[RouteError]] {
+    if route.candidate_id != route.peer.active {
+        let old = route.peer.active;
+        release(inout route.peer, old);
+        route.peer.active = route.candidate_id;
+    }
+    route.current = route.candidate;
+    route.probing = false;
+    notify(inout route.events, ConnectionEvent::PathValidated);
+    if route.preferred_target == Option::Some(route.current) {
+        notify(inout route.events, ConnectionEvent::MovedToPreferredAddress);
+    }
+    if !route.port_only {
+        path.recovery.rtt = recovery_rtt_new(path.recovery.state.initial_rtt_ns);
+        path.recovery.cc = new_reno(path.mtu);
+        self::delivery::reset(inout path.recovery.bbr, now_ns);
+        path.recovery.cc.bytes_in_flight = path.recovery.state.bytes_in_flight;
+        path.recovery.state.has_first_sample = false;
+        path.recovery.state.pto_count = 0;
+        recovery_set_timer(
+            inout path.recovery.state,
+            in path.recovery.rtt,
+            in path.recovery.spaces.as_slice(),
+            now_ns
+        );
+    }
+}
+
+// The caller may feed authenticated packets obtained before HANDSHAKE_DONE
+// once the handshake is confirmed, including its first NEW_CONNECTION_IDs.
+pub fn route_feedback(
+    inout route: Route,
+    inout path: Mux,
+    in payload: Slice[u8],
+    local_slot: u64,
+    from: u64,
+    port_only: bool,
+    largest: bool,
+    wire_bytes: u64,
+    now_ns: u64
+) eff [Fail[FrameErr], Fail[RouteError]] {
+    let _ = timer(inout route, in path, now_ns);
+    let mut at: u64 = 0;
+    let mut non_probing = false;
+    let mut validated = false;
+    let mut short_response = false;
+    while at < payload.len() {
+        let frame = recovery_frame_at(in payload, at, PktType::OneRtt);
+        at = frame.end;
+        match frame.f {
+            FrameW::Padding { .. } => {},
+            FrameW::NewToken { token } => {
+                if route.server {
+                    Fail::raise(RouteError::TokenFromClient);
+                }
+                if token.len <= self::address::MAX_CACHED_TOKEN {
+                    route.saved_token.clear();
+                    route.saved_token.extend(in payload[token.start..token.start +% token.len]);
+                    notify(inout route.events, ConnectionEvent::TokenStored);
+                }
+                non_probing = true;
+            },
+            FrameW::NewConnectionId { seq, retire_prior_to, cid, reset_token } => {
+                learn(
+                    inout route.peer,
+                    seq,
+                    retire_prior_to,
+                    in payload[cid.start..cid.start +% cid.len],
+                    in payload[reset_token..reset_token +% RESET_TOKEN_LEN]
+                );
+            },
+            FrameW::RetireConnectionId { seq } => {
+                retire_local(inout route.local, seq, local_slot);
+                non_probing = true;
+            },
+            FrameW::PathChallenge { data } => {
+                route.respond = true;
+                route.reply = from;
+                route.response = data;
+                route.allowance = wire_bytes;
+            },
+            FrameW::PathResponse { data } => {
+                if route.probing && route.candidate == from {
+                    for i in 0..route.challenges.len() {
+                        if route.challenges.try_get(i) == Option::Some(data) {
+                            validated = true;
+                            short_response = (route.short_probes & probe_mask(i)) != 0;
+                            break;
+                        }
+                    }
+                }
+            },
+            _ => {
+                non_probing = true;
+            },
+        }
+    }
+    if route.probing && id(in route.peer, route.candidate_id).seq != route.candidate_seq {
+        route.probing = false;
+        notify(inout route.events, ConnectionEvent::PathFailed);
+        validated = false;
+    }
+    if validated {
+        if short_response {
+            // Lift the amplification limit on this candidate only. Use
+            // fresh challenges so a duplicate cannot verify the MTU.
+            route.address_validated = true;
+            route.challenges.clear();
+            route.short_probes = 0;
+            route
+                .deadline_ns = endpoint_idle_deadline(
+                    now_ns,
+                    TIMER_TICK,
+                    pto(in path),
+                    PROBE_ATTEMPTS
+                );
+            return;
+        }
+        promote(inout route, inout path, now_ns);
+        return;
+    }
+    // An in-flight packet from the original path must not undo a
+    // validated move to the preferred local socket.
+    if route.preferred_target == Option::Some(route.current) && from == route.original {
+        return;
+    }
+    let preferred = endpoint_should_probe_preferred(
+        route.server,
+        true,
+        route.preferred_target == Option::Some(from),
+        from == route.current,
+        true,
+        non_probing,
+        largest,
+        route.probing && route.candidate == from
+    );
+    let action = endpoint_peer_migration_action(
+        route.server,
+        true,
+        from == route.current,
+        true,
+        route.migration,
+        port_only,
+        true,
+        non_probing,
+        largest,
+        route.probing
+    );
+    if preferred || (action == MIGRATE && (!route.probing || route.candidate != from)) {
+        if route.probing {
+            abandon(inout route);
+        }
+        let slot = spare(in route.peer);
+        let use_slot = if slot == NO_ID {
+            route.peer.active
+        } else {
+            slot
+        };
+        begin(inout route, from, use_slot, port_only, now_ns, pto(in path));
+        if !preferred {
+            notify(inout route.events, ConnectionEvent::PeerMigrated);
+        }
+    }
+    if route.probing && route.candidate == from {
+        route.received = if wire_bytes > NO_DEADLINE -% route.received {
+            NO_DEADLINE
+        } else {
+            route.received +% wire_bytes
+        };
+    }
+}
+
+fn accept_path(in route: Route, from: u64) eff [Fail[RouteError]] {
+    if route.preferred_target == Option::Some(route.current) && from == route.original {
+        return;
+    }
+    if !route.server && from != route.current && (!route.probing || from != route.candidate) {
+        Fail::raise(RouteError::UnknownDestination);
+    }
+}
+
+pub fn route_open(
+    inout route: Route,
+    inout path: Mux,
+    inout keys: OneRtt,
+    inout packet: Slice[u8],
+    from: u64,
+    port_only: bool,
+    now_ns: u64
+) -> Opened eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[RecoveryError],
+    Fail[FrameErr],
+    Fail[RouteError]
+] {
+    accept_path(in route, from);
+    let slot = identify(in route.local, in packet);
+    let cid = destination(in route.local, slot);
+    let opened = mux_open(inout path, inout keys, inout packet, in cid.as_slice(), now_ns);
+    if path.life.phase != self::mux::ConnectionPhase::Connected {
+        return opened;
+    }
+    let end = opened.header_len +% opened.payload_len;
+    let largest = path.numbers.state.largest == opened.packet_number;
+    route_feedback(
+        inout route,
+        inout path,
+        in packet[opened.header_len..end],
+        slot,
+        from,
+        port_only,
+        largest,
+        packet.len(),
+        now_ns
+    );
+    opened
+}
+
+fn challenge() -> u64 eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut bytes = zeros(CHALLENGE_BYTES);
+    random(inout bytes.as_slice_mut());
+    match bytes.as_slice().try_read_u64_be(0) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn encode(inout dst: Slice[u8], frame: FrameW) -> u64 eff [Fail[FrameErr]] {
+    let empty = ChunkSeq::new[AckRange]();
+    frame_encode(inout dst, frame, in "".as_bytes(), in "".as_bytes(), in empty.as_slice())
+}
+
+// Poll this before scheduling new frames. A zero-length result indicates
+// that the caller can use mux_send on current with route_destination.
+// A nonzero result MUST be sent on the returned path, including replies
+// to challenges received on an address other than the current address.
+pub fn route_poll(
+    inout route: Route,
+    inout path: Mux,
+    inout keys: OneRtt,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[RecoveryError],
+    Fail[RouteError]
+] {
+    if !self::mux::mux_connected(inout path, now_ns) {
+        return Routed { path: route.current, len: 0 };
+    }
+    let probe = timer(inout route, in path, now_ns);
+    let mut bytes = zeros(CONTROL_BYTES);
+    let idle = Routed { path: route.current, len: 0 };
+    if !route.respond && !probe {
+        if mux_capacity(in path) >= CONTROL_BYTES {
+            let n = control(inout route.local, inout route.peer, inout bytes.as_slice_mut());
+            if n != 0 {
+                let _ = mux_offer(inout path, in bytes[0..n]);
+            }
+        }
+        return idle;
+    }
+    let reply = route.respond;
+    let target = if reply { route.reply } else { route.candidate };
+    let candidate = route.probing && target == route.candidate;
+    let slot = if candidate {
+        route.candidate_id
+    } else {
+        route.peer.active
+    };
+    let cid = destination(in route.peer, slot);
+    let validated = !route.server
+        || target == route.current
+        || (candidate && route.address_validated);
+    let received = if candidate {
+        route.received
+    } else {
+        route.allowance
+    };
+    let sent = if candidate { route.sent } else { 0 };
+    let pad = handshake_amp_allows(validated, sent, received, MIN_UDP_PAYLOAD);
+    if !pad && !handshake_amp_allows(validated, sent, received, CONTROL_BYTES) {
+        return idle;
+    }
+    let data = if reply { route.response } else { challenge() };
+    let frame = if reply {
+        FrameW::PathResponse { data }
+    } else {
+        FrameW::PathChallenge { data }
+    };
+    let mut n = encode(inout bytes.as_slice_mut(), frame);
+    if !reply && !route.server {
+        n = n +% encode(inout bytes[n..CONTROL_BYTES], FrameW::Ping);
+    }
+    let pad_to = if pad { MIN_UDP_PAYLOAD } else { 0 };
+    let len = mux_unreliable(
+        inout path,
+        inout keys,
+        in cid.as_slice(),
+        in bytes[0..n],
+        pad_to,
+        now_ns,
+        inout dst
+    );
+    if len == 0 {
+        return idle;
+    }
+    if candidate {
+        route.sent = route.sent +% len;
+    }
+    if reply {
+        route.respond = false;
+    } else {
+        if !pad {
+            route.short_probes = route.short_probes | probe_mask(route.challenges.len());
+        }
+        route.challenges.push(data);
+        route.sent_ns = now_ns;
+    }
+    Routed { path: target, len }
+}

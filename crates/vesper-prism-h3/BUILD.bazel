@@ -1,3 +1,4 @@
+load("@rules_rs//rs:cargo_build_script.bzl", "cargo_build_script")
 load("@rules_rs//rs/private:all_crate_deps.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 load("@vesper_cargo//:packages.bzl", "PACKAGES")
@@ -76,6 +77,7 @@ _CRATE_DATA = PACKAGES["crates/vesper-prism-h3"].crate_data()
 rust_library(
     name = "port",
     srcs = glob(["src/**/*.rs"]) + ["port/binding.rs"],
+    crate_features = ["warp-compat"],
     crate_name = "vesper_prism_h3",
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -86,6 +88,145 @@ rust_library(
         platforms = _CRATE_DATA["platforms"],
     ),
 )
+
+# Opt-in Vesper endpoint. Reuse the same Prism and WebTransport tests
+# that exercise the default Rust application entry points.
+vesper_port_object(
+    name = "h3_endpoint",
+    library = "h3_endpoint",
+    package = ":endpoint_package",
+    target = VESPER_TARGET,
+)
+
+rust_library(
+    name = "endpoint_port",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]) + [
+        "port/binding.rs",
+        "port/endpoint_binding.rs",
+    ],
+    crate_features = [
+        "vesper-endpoint",
+        "warp-compat",
+    ],
+    crate_name = "vesper_prism_h3",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = ["//crates/vesper-crypto-sys"] + all_crate_deps(
+        _CRATE_DATA,
+        normal = True,
+        platforms = _CRATE_DATA["platforms"],
+    ),
+)
+
+filegroup(
+    name = "h3_endpoint_binding",
+    srcs = [":h3_endpoint"],
+    output_group = "rust_binding",
+)
+
+# Match Cargo --no-default-features --features vesper-endpoint. Let the
+# host's build script check the bindings and link both Vesper libraries
+# so callers depend only on :standalone_port.
+cargo_build_script(
+    name = "standalone_build_script",
+    srcs = ["build.rs"],
+    build_script_env = {
+        "VESPER_PORT_GENERATED_BINDING_H3": "$(execpath :h3_vesper_binding)",
+        "VESPER_PORT_GENERATED_BINDING_H3_ENDPOINT": "$(execpath :h3_endpoint_binding)",
+        "VESPER_PORT_OBJECT_H3": "$(execpath :h3_vesper)",
+        "VESPER_PORT_OBJECT_H3_ENDPOINT": "$(execpath :h3_endpoint)",
+    },
+    crate_features = ["vesper-endpoint"],
+    crate_root = "build.rs",
+    data = [
+        "port/binding.rs",
+        "port/endpoint_binding.rs",
+        ":h3_endpoint",
+        ":h3_endpoint_binding",
+        ":h3_vesper",
+        ":h3_vesper_binding",
+    ],
+    edition = "2024",
+    pkg_name = "vesper-prism-h3",
+    version = "0.1.0",
+    deps = ["//crates/vesper-port-harness"],
+)
+
+rust_library(
+    name = "standalone_port",
+    srcs = glob(["src/**/*.rs"]) + [
+        "port/binding.rs",
+        "port/endpoint_binding.rs",
+    ],
+    crate_features = ["vesper-endpoint"],
+    crate_name = "vesper_prism_h3",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":standalone_build_script",
+        "//crates/vesper-crypto-sys",
+        "//crates/vesper-port-abi",
+        "//crates/vesper-prism",
+    ],
+)
+
+rust_test(
+    name = "endpoint_standalone",
+    srcs = [
+        "tests/endpoint_standalone.rs",
+        "tests/support/endpoint.rs",
+        "tests/support/wire.rs",
+    ],
+    compile_data = glob(["tests/fixtures/*.der"]),
+    crate_name = "endpoint_standalone",
+    crate_root = "tests/endpoint_standalone.rs",
+    edition = "2024",
+    deps = [
+        ":standalone_port",
+        "//crates/vesper-port-abi",
+    ],
+)
+
+[
+    rust_test(
+        name = "endpoint_" + entry,
+        srcs = [
+            "tests/%s.rs" % entry,
+            "tests/support/endpoint.rs",
+            "tests/support/wire.rs",
+        ],
+        compile_data = [
+            ":h3_endpoint",
+            ":h3_vesper",
+        ] + glob(["tests/fixtures/*.der"]) + ([
+            "//crates/vesper-warp-tls:h3_revocation_identity",
+        ] if entry == "quinn_datagrams" else []),
+        crate_features = ["vesper-endpoint"],
+        crate_name = entry,
+        crate_root = "tests/%s.rs" % entry,
+        edition = "2024",
+        rustc_flags = [
+            "-Clink-arg=$(location :h3_endpoint)",
+            "-Clink-arg=$(location :h3_vesper)",
+        ],
+        deps = [
+            ":endpoint_port",
+            "@crates//bytes-1.12.1",
+            "@crates//quinn-proto-0.11.13",
+        ] + all_crate_deps(
+            _CRATE_DATA,
+            normal = True,
+            platforms = _CRATE_DATA["platforms"],
+        ),
+    )
+    for entry in [
+        "quinn_datagrams",
+        "warp_prism",
+        "warp_webtransport",
+    ]
+]
 
 # The divergence check: each module's divergent object linked into the test
 # file that guards it (CHECKS, the same pairs as port/check.sh);
@@ -190,5 +331,56 @@ rust_test(
         ":h3_peer",
         "//crates/vesper-crypto-sys",
         "@crates//wtransport-proto-0.7.2",
+    ],
+)
+
+vesper_port_object(
+    name = "h3_live_vesper",
+    testonly = True,
+    library = "h3_live",
+    package = ":live_package",
+    target = VESPER_TARGET,
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+filegroup(
+    name = "h3_live_binding",
+    testonly = True,
+    srcs = [":h3_live_vesper"],
+    output_group = "rust_binding",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+rust_library(
+    name = "h3_live",
+    testonly = True,
+    srcs = [":h3_live_binding"],
+    crate_name = "h3_live",
+    crate_root = ":h3_live_binding",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = ["//crates/vesper-port-abi"],
+)
+
+rust_test(
+    name = "live_differential",
+    srcs = ["port/warp_live.rs"],
+    compile_data = [
+        ":h3_live_vesper",
+        "@llvm//runtimes/compiler-rt:clang_rt.builtins.static",
+        "//crates/vesper-warp-tls:h3_loopback_identity",
+    ],
+    crate_root = "port/warp_live.rs",
+    edition = "2024",
+    rustc_env = {"VESPER_TEST_ROOT": "$${pwd}"},
+    rustc_flags = [
+        "-Clink-arg=$(location :h3_live_vesper)",
+        # The hermetic Linux toolchain supplies the atomic ABI through compiler-rt.
+        "-Clink-arg=$(location @llvm//runtimes/compiler-rt:clang_rt.builtins.static)",
+    ],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        ":h3_live",
+        "//crates/vesper-crypto-sys",
     ],
 )

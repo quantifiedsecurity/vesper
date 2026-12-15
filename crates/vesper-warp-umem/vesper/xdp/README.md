@@ -1,4 +1,57 @@
-# Linux AF_XDP smoke test
+# Linux AF_XDP transport
+
+`transport` provides the Vesper package `@vesper/warp-xdp`. Call
+`xdp_open` with an interface name and queue number. A successful
+linear `Socket` owns the fd, UMEM and four mappings. The driver attempts
+zero-copy first and records the selected mode in `zero_copy`. It uses
+64 aligned 4096-byte frames. The caller supplies an XDP redirect program
+and registers the fd in its socket map.
+
+- Reserve receive frames with `xdp_fill`. Leave some free for transmission.
+- Pass a local address to `xdp_read`. It fills the peer address and datagram
+  buffers and recycles the frame. Zero bytes indicate an empty ring or a
+  discarded frame.
+- Call `xdp_send` with the local address, destination and QUIC packet.
+  A true result publishes the descriptor. Use `xdp_wake` to notify the
+  driver and drain `xdp_complete` to release transmitted frames.
+- For a QUIC application packet tracked by recovery, call `xdp_submit`
+  with a `Lease` containing the connection owner and packet number.
+  Give each connection incarnation a distinct owner for the socket's
+  lifetime. The owner and packet number pair must never be reused.
+  Duplicate active leases and a full ring return false. Call `xdp_retire`
+  on ACK or loss, and `xdp_retire_owner` when closing a connection.
+  A leased frame becomes available after both retirement and completion,
+  in either order.
+- Inspect ownership with `xdp_counts`. The `tx` count includes every
+  frame awaiting completion. The `held` count covers completed frames
+  still awaiting retirement. The `rx` count includes the fill ring and
+  unread RX descriptors. Check that `free + rx + tx + held` equals
+  `ENTRIES`. The separate `leased` count spans both `tx` and `held`.
+- Remove the redirect entry and consume the socket with `xdp_close`.
+
+Each address is six MAC octets, two network-order UDP port octets and
+four IPv4 or sixteen IPv6 octets. This path handles untagged Ethernet and
+single-buffer, unfragmented UDP with fixed IP headers. It verifies IP
+lengths, checksums and destination addresses before delivering the payload.
+The Vesper driver copies data between caller buffers and mapped UMEM.
+
+The `codec` package also supports caller-owned descriptor and UMEM slices.
+Use `xdp_slot` after acquiring the peer counter. An available slot is a
+byte offset relative to the first descriptor. The all-ones sentinel means
+the ring is unavailable. Release the local counter only after calling
+`xdp_transmit` or `xdp_receive`. Both accept aligned chunks of 2048 or
+4096 bytes.
+
+For a deterministic fixture, create two `xdp_replay_socket` instances.
+Each owns anonymous mappings and follows the normal fill, transmit,
+receive and completion paths. `queue::replay_forward` moves one frame
+from the first TX queue into a buffer on the second fill queue and
+publishes a completion and an RX descriptor. It rejects live sockets.
+Use this operation in place of the driver wake. Close both instances
+with `xdp_close`. The Prism H3 `:live_differential` target exercises this
+path alongside real Linux UDP with IPv4 and IPv6.
+
+## Smoke test
 
 Run `aspect acceptance test-host-packages --compiler /path/to/vesper` on
 Linux x86-64. For the standalone compiler, use
@@ -11,8 +64,9 @@ exactly once, including partial setup failures.
 The executable first encodes an AF_XDP descriptor into a page, copies
 the bytes into an anonymous mapping, publishes the producer counter and
 reads it back before checking both descriptor words. It also rejects an
-overrun. Run `vesper test crates/vesper-warp-umem/vesper/xdp/codec` for
-the two pure tests of ring alignment, bounds and descriptor round trips.
+overrun and replays address and datagram queue operations against anonymous
+mappings. Run `vesper test crates/vesper-warp-umem/vesper/xdp/codec` for
+ring alignment, counter wrap, descriptor and datagram tests.
 
 The device probe uses loopback queue 0. It registers UMEM, maps the RX,
 TX, fill and completion rings and attempts zero-copy binding with copy

@@ -1,0 +1,220 @@
+// TLS HelloRetryRequest is independent of QUIC Retry. Send the second
+// ClientHello at the next Initial CRYPTO offset, retaining Initial keys.
+// The linear exchange owns the ephemeral scalar until finish or abandon.
+use self::{HandshakeError, MAX_FLIGHT, Phase, QuicTls};
+use self::wire::{
+    BINDER_PREFIX, RetryRequest, WireError, message_hash, parse_retry, parse_selection_for,
+    second_offer
+};
+use self::schedule::{binder, digest_algorithm, handshake_shared};
+use self::exchange::{ClientKey, client_key, client_secret, release};
+use self::resumption::erase;
+use @vesper/crypto::{CryptoError, hash, ecdh_put, ecdh_take};
+use @vesper/warp-crypto::cipher_secret_len;
+
+pub linear struct RetryKey {
+    group: u64,
+    key: ClientKey
+}
+
+// Export ABI v4 can only lend an opaque .vsys value for one call.
+// A native caller retains RetryKey directly. A host-driven scheduler
+// lends a slot for the NIST key while Vesper retains the other fields.
+pub fn save(
+    sink pending: RetryKey,
+    in slot: EcdhSlot,
+    inout saved: ChunkSeq[u8]
+) -> u64 eff [Ffi[Crypto], Fail[CryptoError]] {
+    let RetryKey { group, key } = pending;
+    let ClientKey { group: _, private, decapsulation } = key;
+    saved = decapsulation;
+    match private {
+        Option::Some(k) => ecdh_put(in slot, sink k),
+        Option::None => (),
+    }
+    group
+}
+
+pub fn restore(
+    group: u64,
+    in slot: EcdhSlot,
+    inout saved: ChunkSeq[u8]
+) -> RetryKey eff [Ffi[Crypto], Fail[RetryError]] {
+    let private = if group == self::wire::SECP256R1 || group == self::wire::SECP384R1 {
+        match ecdh_take(in slot) {
+            Option::Some(k) => Option::Some(k),
+            Option::None => return Fail::raise(RetryError::RetryState),
+        }
+    } else {
+        Option::None[Ecdh]()
+    };
+    let mut decapsulation = ChunkSeq::new[u8]();
+    decapsulation.extend(in saved.as_slice());
+    erase(inout saved);
+    RetryKey { group, key: ClientKey { group, private, decapsulation } }
+}
+
+fn build(
+    inout tls: QuicTls,
+    in request: RetryRequest,
+    in retry_message: Slice[u8],
+    in share: Slice[u8],
+    elapsed_ms: u64,
+    inout initial: ChunkSeq[u8]
+) eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError]] {
+    let alg = digest_algorithm(cipher_secret_len(request.cipher));
+    let digest = hash(alg, in tls.transcript.as_slice());
+    let mut transcript = message_hash(in digest.as_slice());
+    transcript.extend(in retry_message);
+    let second = transcript.len();
+    let hello = second_offer(in tls.transcript.as_slice(), in request, in share, elapsed_ms);
+    if hello.len() > MAX_FLIGHT -% tls.transcript.len() {
+        Fail::raise(WireError::IllegalParameter);
+    }
+    transcript.extend(in hello.as_slice());
+    if tls.session.psk.len() > 0 {
+        let at = transcript.len() -% tls.session.psk.len();
+        let mut mac = binder(in tls.session.psk.as_slice(), in transcript[0..at -% BINDER_PREFIX]);
+        let ok = transcript.try_copy_from(at, in mac.as_slice());
+        erase(inout mac);
+        if !ok {
+            Fail::raise(WireError::Decode);
+        }
+    }
+    // RFC 8446 §4.1.4 prohibits early data on a second ClientHello.
+    tls.session.offered = false;
+    erase(inout tls.session.early);
+    tls.cipher = request.cipher;
+    tls.session.second_hello = second;
+    initial.extend(in transcript[second..transcript.len()]);
+    tls.transcript = transcript;
+}
+
+pub copy enum RetryError {
+    RetryBuildFailed,
+    RetryState
+}
+
+fn try_build(
+    inout tls: QuicTls,
+    in request: RetryRequest,
+    in message: Slice[u8],
+    in point: ChunkSeq[u8],
+    elapsed_ms: u64,
+    inout initial: ChunkSeq[u8]
+) -> bool eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WireError] in {
+            build(
+                inout tls,
+                in request,
+                in message,
+                in point.as_slice(),
+                elapsed_ms,
+                inout initial
+            );
+            true
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn selection(
+    in tls: QuicTls,
+    group: u64,
+    in message: Slice[u8],
+    inout resumed: bool,
+    inout point: ChunkSeq[u8]
+) -> WireError {
+    handle Fail[WireError] in {
+        point = parse_selection_for(tls.cipher, group, in message, inout resumed);
+        // An empty key share cannot be a successful selection.
+        WireError::IllegalParameter
+    } with {
+        return value => value,
+        raise(error, _) => error,
+    }
+}
+
+pub fn begin(
+    inout tls: QuicTls,
+    in message: Slice[u8],
+    elapsed_ms: u64,
+    inout initial: ChunkSeq[u8]
+) -> RetryKey eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[RetryError]] {
+    if tls.server
+        || tls.phase != Phase::AwaitServerHello
+        || tls.session.second_hello != 0
+        || message.len() > MAX_FLIGHT
+    {
+        Fail::raise(RetryError::RetryState);
+    }
+    tls.phase = Phase::TlsClosed;
+    let request = parse_retry(in message, in tls.transcript.as_slice());
+    let mut point = ChunkSeq::new[u8]();
+    let key = client_key(request.group, inout tls.scalar.as_slice_mut(), inout point);
+    if !try_build(inout tls, in request, in message, in point, elapsed_ms, inout initial) {
+        release(sink key);
+        Fail::raise(RetryError::RetryBuildFailed);
+    }
+    tls.phase = Phase::AwaitServerHello;
+    RetryKey { group: request.group, key }
+}
+
+pub fn abandon(sink pending: RetryKey) eff [Ffi[Crypto]] {
+    let RetryKey { group: _, key } = pending;
+    release(sink key);
+}
+
+pub fn finish(
+    inout tls: QuicTls,
+    sink pending: RetryKey,
+    in message: Slice[u8]
+) eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[HandshakeError]] {
+    if tls.server
+        || tls.phase != Phase::AwaitServerHello
+        || tls.session.second_hello == 0
+        || message.len() > MAX_FLIGHT
+    {
+        abandon(sink pending);
+        Fail::raise(HandshakeError::WrongPhase);
+    }
+    tls.phase = Phase::TlsClosed;
+    let RetryKey { group, key } = pending;
+    let mut resumed = false;
+    let mut peer = ChunkSeq::new[u8]();
+    let problem = selection(in tls, group, in message, inout resumed, inout peer);
+    if peer.try_get(0) == Option::None {
+        release(sink key);
+        reject(problem);
+    } else {
+        let mut secret = client_secret(sink key, in tls.scalar.as_slice(), in peer.as_slice());
+        erase(inout tls.scalar);
+        if resumed && tls.session.psk.len() != cipher_secret_len(tls.cipher) {
+            erase(inout secret);
+            Fail::raise(HandshakeError::UnexpectedPsk);
+        }
+        if !resumed {
+            erase(inout tls.session.psk);
+        }
+        tls.transcript.extend(in message);
+        tls.hs = handshake_shared(
+            tls.cipher,
+            inout secret,
+            in tls.transcript.as_slice(),
+            in tls.session.psk.as_slice()
+        );
+        erase(inout tls.session.psk);
+        tls.session.resumed = resumed;
+        tls.phase = Phase::AwaitServerFlight;
+    }
+}
+
+fn reject(error: WireError) eff [Fail[WireError]] {
+    Fail::raise(error);
+}

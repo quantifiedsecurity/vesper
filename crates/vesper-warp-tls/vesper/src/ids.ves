@@ -1,0 +1,510 @@
+// Active connection IDs. Slots are reused after retirement. Locally
+// issued IDs have a fixed length so a short header is unambiguous.
+use self::params::{MAX_CID_LEN, RESET_TOKEN_LEN, VARINT_MAX};
+use @vesper/crypto::{ct_eq, zeros};
+use @vesper/warp::{
+    AckRange, FrameErr, FrameW, Sp, frame_encode, endpoint_new_cid_retire_check,
+    lifecycle_cids_add_peer_check, lifecycle_cids_spare_peer
+};
+
+const MAX_IDS: u64 = 16;
+const MIN_IDS: u64 = 2;
+pub const STRIDE: u64 = MAX_CID_LEN + RESET_TOKEN_LEN;
+const MAX_RETIREMENTS: u64 = MAX_IDS * 2;
+const INSERT: u8 = 0;
+const ALREADY_KNOWN: u8 = 1;
+const TOO_MANY: u8 = 3;
+const APPLY_RETIREMENTS: u8 = 2;
+pub const MIN_RESET_LEN: u64 = 21;
+const FIRST_CID_BYTE: u64 = 1;
+pub const PREFERRED_SEQ: u64 = 1;
+pub const NO_ID: u64 = 18446744073709551615;
+
+pub copy enum RouteError {
+    InvalidId,
+    IdLimit,
+    InvalidRetirement,
+    UnknownDestination,
+    MigrationUnavailable,
+    TokenFromClient,
+    UnconfirmedRoute
+}
+
+pub copy struct Id {
+    seq: u64,
+    len: u64,
+    token: bool,
+    announce: bool
+}
+
+pub struct Ids {
+    entries: ChunkSeq[Id],
+    storage: ChunkSeq[u8],
+    limit: u64,
+    initial_len: u64,
+    active: u64,
+    next_seq: u64,
+    retire_prior_to: u64,
+    retiring: ChunkSeq[u64],
+    retired: ChunkSeq[u64]
+}
+
+fn require(ok: bool) eff [Fail[RouteError]] {
+    if !ok {
+        Fail::raise(RouteError::InvalidId);
+    }
+}
+
+pub fn id(in ids: Ids, slot: u64) -> Id {
+    match ids.entries.try_get(slot) {
+        Option::Some(v) => v,
+        Option::None => Id { seq: NO_ID, len: 0, token: false, announce: false },
+    }
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn put(inout dst: ChunkSeq[u8], at: u64, in bytes: Slice[u8]) {
+    for i in 0..bytes.len() {
+        match bytes.try_get(i) {
+            Option::Some(b) => {
+                dst.try_set(at +% i, b);
+            },
+            Option::None => break,
+        }
+    }
+}
+
+fn insert(
+    inout ids: Ids,
+    seq: u64,
+    in cid: Slice[u8],
+    in token: Slice[u8],
+    announce: bool
+) eff [Fail[RouteError]] {
+    require(
+        cid.len() <= MAX_CID_LEN
+            && (token.len() == RESET_TOKEN_LEN || token.try_get(0) == Option::None)
+    );
+    let mut seqs = ChunkSeq::new[u64]();
+    let mut matches = ChunkSeq::new[bool]();
+    let mut free = ids.entries.len();
+    for i in 0..ids.entries.len() {
+        let entry = id(in ids, i);
+        if entry.seq == NO_ID {
+            free = i;
+            continue;
+        }
+        let at = i *% STRIDE;
+        let start = at +% MAX_CID_LEN;
+        let equal_cid = same(in ids.storage[at..at +% entry.len], in cid);
+        let equal_token = entry.token
+            && same(in ids.storage[start..start +% RESET_TOKEN_LEN], in token);
+        require(entry.seq == seq || (!equal_cid && !equal_token));
+        seqs.push(entry.seq);
+        matches.push(equal_cid && equal_token);
+    }
+    let decision = lifecycle_cids_add_peer_check(
+        in seqs.as_slice(),
+        in matches.as_slice(),
+        seq,
+        ids.retire_prior_to,
+        ids.limit,
+        MAX_IDS
+    );
+    if decision == ALREADY_KNOWN {
+        return;
+    }
+    if decision == TOO_MANY {
+        Fail::raise(RouteError::IdLimit);
+    }
+    require(decision == INSERT);
+    let at = free *% STRIDE;
+    let start = at +% MAX_CID_LEN;
+    put(inout ids.storage, at, in cid);
+    put(inout ids.storage, start, in token);
+    let entry = Id { seq, len: cid.len(), token: token.try_get(0) != Option::None, announce };
+    if free == ids.entries.len() {
+        ids.entries.push(entry);
+    } else {
+        ids.entries.try_set(free, entry);
+    }
+}
+
+pub fn ids_new(
+    in initial: Slice[u8],
+    in token: Slice[u8],
+    limit: u64
+) -> Ids eff [Fail[RouteError]] {
+    if limit < MIN_IDS {
+        Fail::raise(RouteError::IdLimit);
+    }
+    let mut ids = Ids {
+        entries: ChunkSeq::new[Id](),
+        storage: zeros(MAX_IDS *% STRIDE),
+        limit,
+        initial_len: initial.len(),
+        active: 0,
+        next_seq: 1,
+        retire_prior_to: 0,
+        retiring: ChunkSeq::new[u64](),
+        retired: ChunkSeq::new[u64]()
+    };
+    insert(inout ids, 0, in initial, in token, false);
+    ids
+}
+
+pub fn issue(inout ids: Ids, in cid: Slice[u8], in token: Slice[u8]) -> u64 eff [Fail[RouteError]] {
+    issue_local(inout ids, in cid, in token, true)
+}
+
+// The transport parameter itself announces sequence 1.
+pub fn reserve_preferred(
+    inout ids: Ids,
+    in cid: Slice[u8],
+    in token: Slice[u8]
+) eff [Fail[RouteError]] {
+    require(ids.next_seq == PREFERRED_SEQ);
+    let _ = issue_local(inout ids, in cid, in token, false);
+}
+
+fn issue_local(
+    inout ids: Ids,
+    in cid: Slice[u8],
+    in token: Slice[u8],
+    announce: bool
+) -> u64 eff [Fail[RouteError]] {
+    let seq = ids.next_seq;
+    require(
+        cid.try_get(0) != Option::None
+            && cid.len() == ids.initial_len
+            && token.len() == RESET_TOKEN_LEN
+            && seq <= VARINT_MAX
+    );
+    insert(inout ids, seq, in cid, in token, announce);
+    ids.next_seq = seq +% 1;
+    seq
+}
+
+pub fn destination(in ids: Ids, slot: u64) -> ChunkSeq[u8] eff [Fail[RouteError]] {
+    let entry = id(in ids, slot);
+    if entry.seq == NO_ID {
+        Fail::raise(RouteError::UnknownDestination);
+    }
+    let at = slot *% STRIDE;
+    let mut cid = ChunkSeq::new[u8]();
+    cid.extend(in ids.storage[at..at +% entry.len]);
+    cid
+}
+
+pub fn identify(in ids: Ids, in packet: Slice[u8]) -> u64 eff [Fail[RouteError]] {
+    let start = FIRST_CID_BYTE;
+    let end = start +% ids.initial_len;
+    if end <= packet.len() {
+        for i in 0..ids.entries.len() {
+            let entry = id(in ids, i);
+            let at = i *% STRIDE;
+            if entry.seq != NO_ID
+                && same(in ids.storage[at..at +% entry.len], in packet[start..end])
+            {
+                return i;
+            }
+        }
+    }
+    Fail::raise(RouteError::UnknownDestination)
+}
+
+pub fn reset(in ids: Ids, in packet: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    if packet.len() < MIN_RESET_LEN {
+        return false;
+    }
+    let end = packet.len();
+    let mut matched = false;
+    for i in 0..ids.entries.len() {
+        let entry = id(in ids, i);
+        let at = i *% STRIDE +% MAX_CID_LEN;
+        if entry.seq != NO_ID && entry.token {
+            matched = ct_eq(
+                in ids.storage[at..at +% RESET_TOKEN_LEN],
+                in packet[end -% RESET_TOKEN_LEN..end]
+            )
+                || matched;
+        }
+    }
+    matched
+}
+
+pub fn spare(in ids: Ids) -> u64 {
+    let mut seqs = ChunkSeq::new[u64]();
+    for i in 0..ids.entries.len() {
+        seqs.push(id(in ids, i).seq);
+    }
+    let slot = lifecycle_cids_spare_peer(in seqs.as_slice(), id(in ids, ids.active).seq);
+    if id(in ids, slot).seq == NO_ID {
+        NO_ID
+    } else {
+        slot
+    }
+}
+
+fn remove(inout ids: Ids, slot: u64) {
+    let mut entry = id(in ids, slot);
+    entry.seq = NO_ID;
+    entry.announce = false;
+    ids.entries.try_set(slot, entry);
+}
+
+pub fn retire_local(inout ids: Ids, seq: u64, received: u64) eff [Fail[RouteError]] {
+    if seq >= ids.next_seq || seq == id(in ids, received).seq {
+        Fail::raise(RouteError::InvalidRetirement);
+    }
+    for i in 0..ids.entries.len() {
+        if id(in ids, i).seq == seq {
+            remove(inout ids, i);
+        }
+    }
+}
+
+fn queue(inout ids: Ids, seq: u64) eff [Fail[RouteError]] {
+    for i in 0..ids.retiring.len() {
+        if ids.retiring.try_get(i) == Option::Some(seq) {
+            return;
+        }
+    }
+    if ids.retiring.len() >= MAX_RETIREMENTS {
+        Fail::raise(RouteError::IdLimit);
+    }
+    ids.retiring.push(seq);
+}
+
+fn retire_peer(inout ids: Ids, slot: u64) eff [Fail[RouteError]] {
+    let seq = id(in ids, slot).seq;
+    if seq != NO_ID {
+        queue(inout ids, seq);
+        remove(inout ids, slot);
+    }
+}
+
+// Locally retired peer IDs must stay retired even after their control
+// frames have left the queue. Advance the floor over contiguous sequences
+// and keep only a bounded number of gaps for out-of-order arrivals.
+fn compact(inout ids: Ids) {
+    let mut at: u64 = 0;
+    while at < ids.retired.len() {
+        let seq = match ids.retired.try_get(at) {
+            Option::Some(value) => value,
+            Option::None => break,
+        };
+        if seq > ids.retire_prior_to {
+            at = at +% 1;
+            continue;
+        }
+        if seq == ids.retire_prior_to {
+            ids.retire_prior_to = ids.retire_prior_to +% 1;
+        }
+        let last = ids.retired.len() -% 1;
+        match ids.retired.try_get(last) {
+            Option::Some(value) => {
+                ids.retired.try_set(at, value);
+            },
+            Option::None => break,
+        }
+        ids.retired.truncate(last);
+        at = 0;
+    }
+}
+
+pub fn release(inout ids: Ids, slot: u64) eff [Fail[RouteError]] {
+    let seq = id(in ids, slot).seq;
+    if seq != NO_ID {
+        retire_peer(inout ids, slot);
+        ids.retired.push(seq);
+        compact(inout ids);
+        if ids.retired.len() > MAX_RETIREMENTS {
+            Fail::raise(RouteError::IdLimit);
+        }
+    }
+}
+
+pub fn learn(
+    inout ids: Ids,
+    seq: u64,
+    retire_prior_to: u64,
+    in cid: Slice[u8],
+    in token: Slice[u8]
+) eff [Fail[RouteError]] {
+    require(ids.initial_len != 0 && seq >= retire_prior_to);
+    for i in 0..ids.retired.len() {
+        if ids.retired.try_get(i) == Option::Some(seq) {
+            queue(inout ids, seq);
+            return;
+        }
+    }
+    if seq < ids.retire_prior_to {
+        queue(inout ids, seq);
+        return;
+    }
+    let mut replace = false;
+    if endpoint_new_cid_retire_check(seq, retire_prior_to, ids.retire_prior_to)
+        == APPLY_RETIREMENTS
+    {
+        for i in 0..ids.entries.len() {
+            if id(in ids, i).seq < retire_prior_to {
+                replace = replace || i == ids.active;
+                retire_peer(inout ids, i);
+            }
+        }
+        ids.retire_prior_to = retire_prior_to;
+        compact(inout ids);
+    }
+    insert(inout ids, seq, in cid, in token, false);
+    if replace {
+        for i in 0..ids.entries.len() {
+            if id(in ids, i).seq != NO_ID {
+                ids.active = i;
+                break;
+            }
+        }
+    }
+}
+
+// Call only with reserved reliable mux capacity.
+pub fn control(
+    inout local: Ids,
+    inout peer: Ids,
+    inout dst: Slice[u8]
+) -> u64 eff [Fail[FrameErr]] {
+    let ranges = ChunkSeq::new[AckRange]();
+    if peer.retiring.try_get(0) != Option::None {
+        let last = peer.retiring.len() -% 1;
+        match peer.retiring.try_get(last) {
+            Option::Some(seq) => {
+                let n = frame_encode(
+                    inout dst,
+                    FrameW::RetireConnectionId { seq },
+                    in "".as_bytes(),
+                    in "".as_bytes(),
+                    in ranges.as_slice()
+                );
+                peer.retiring.truncate(last);
+                return n;
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..local.entries.len() {
+        let mut entry = id(in local, i);
+        if entry.announce {
+            let at = i *% STRIDE;
+            let start = at +% MAX_CID_LEN;
+            let frame = FrameW::NewConnectionId {
+                seq: entry.seq,
+                retire_prior_to: 0,
+                cid: Sp { start: 0, len: entry.len },
+                reset_token: 0
+            };
+            let n = frame_encode(
+                inout dst,
+                frame,
+                in local.storage[at..at +% entry.len],
+                in local.storage[start..start +% RESET_TOKEN_LEN],
+                in ranges.as_slice()
+            );
+            entry.announce = false;
+            local.entries.try_set(i, entry);
+            return n;
+        }
+    }
+    0
+}
+
+test {
+    fn test_peer_id_limit_and_duplicate_retirement() -> bool {
+        handle Fail[RouteError] in {
+            let mut ids = ids_new(in "old".as_bytes(), in "".as_bytes(), 2);
+            let token = "abcdefghijklmnop".as_bytes();
+            learn(inout ids, 1, 0, in "new".as_bytes(), in token);
+            learn(inout ids, 1, 0, in "new".as_bytes(), in token);
+            let once = ids.entries.len() == 2 && spare(in ids) == 1;
+            learn(inout ids, 2, 1, in "two".as_bytes(), in "ponmlkjihgfedcba".as_bytes());
+            learn(inout ids, 0, 0, in "old".as_bytes(), in token);
+            once
+                && ids.retiring.len() == 1
+                && ids.retiring.try_get(0) == Option::Some(0)
+                && id(in ids, ids.active).seq != 0
+                && ids.entries.len() == 2
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_peer_id_rejects_conflicting_token() -> bool {
+        handle Fail[RouteError] in {
+            let mut ids = ids_new(in "old".as_bytes(), in "".as_bytes(), 2);
+            learn(inout ids, 1, 0, in "new".as_bytes(), in "abcdefghijklmnop".as_bytes());
+            learn(inout ids, 1, 0, in "new".as_bytes(), in "abcdefghijklmnox".as_bytes());
+            false
+        } with {
+            return value => value,
+            raise(e, _) => e == RouteError::InvalidId,
+        }
+    }
+
+    fn test_peer_cannot_reuse_retired_id_after_new_path_fails() -> bool {
+        handle Fail[RouteError] in {
+            let mut ids = ids_new(in "old".as_bytes(), in "".as_bytes(), 2);
+            let token = "abcdefghijklmnop".as_bytes();
+            learn(inout ids, 1, 0, in "new".as_bytes(), in token);
+            release(inout ids, 1);
+            ids.retiring.clear();
+            learn(inout ids, 1, 0, in "new".as_bytes(), in token);
+            spare(in ids) == NO_ID && ids.retiring.try_get(0) == Option::Some(1)
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_local_id_retirement_routes_only_active_headers() -> bool {
+        handle Fail[RouteError] in {
+            let mut ids = ids_new(in "old".as_bytes(), in "".as_bytes(), 2);
+            let seq = issue(inout ids, in "new".as_bytes(), in "abcdefghijklmnop".as_bytes());
+            let current = identify(in ids, in "@new...".as_bytes());
+            retire_local(inout ids, 0, current);
+            retire_local(inout ids, 0, current);
+            let removed = handle Fail[RouteError] in {
+                let _ = identify(in ids, in "@old...".as_bytes());
+                false
+            } with {
+                return value => value,
+                raise(e, _) => e == RouteError::UnknownDestination,
+            };
+            removed && current == 1 && seq == 1
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_local_id_cannot_retire_packet_destination() -> bool {
+        handle Fail[RouteError] in {
+            let mut ids = ids_new(in "old".as_bytes(), in "".as_bytes(), 2);
+            retire_local(inout ids, 0, 0);
+            false
+        } with {
+            return value => value,
+            raise(e, _) => e == RouteError::InvalidRetirement,
+        }
+    }
+}

@@ -55,7 +55,7 @@ impl Abi for crate::port_types::BbrFault {
                 out[0] = 0;
                 Abi::put(f0, &mut out[1..]);
             }
-            crate::port_types::BbrFault::PacketNumberOutOfRange { pn: f0 } => {
+            crate::port_types::BbrFault::BbrPacketNumberOutOfRange { pn: f0 } => {
                 out[0] = 1;
                 Abi::put(f0, &mut out[1..]);
             }
@@ -94,7 +94,7 @@ impl Abi for crate::port_types::BbrFault {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::port_types::BbrFault::InvalidConfig(Abi::get(&words[1..])),
-            1 => crate::port_types::BbrFault::PacketNumberOutOfRange { pn: Abi::get(&words[1..]) },
+            1 => crate::port_types::BbrFault::BbrPacketNumberOutOfRange { pn: Abi::get(&words[1..]) },
             2 => crate::port_types::BbrFault::EmptyInFlightPacket { pn: Abi::get(&words[1..]) },
             3 => crate::port_types::BbrFault::CwndFull { bytes_in_flight: Abi::get(&words[1..]), cwnd: Abi::get(&words[2..]) },
             4 => crate::port_types::BbrFault::InflightUnderflow { bytes_in_flight: Abi::get(&words[1..]), released: Abi::get(&words[2..]) },

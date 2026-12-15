@@ -1,0 +1,445 @@
+// Packet-level API for a confirmed H3 connection. The scheduler produces
+// reliable frames only when the common 1-RTT congestion window permits.
+// Timer probes, ACK-only packets and retransmissions share its PN space.
+use self::streams::{WarpError, warp_receive};
+use self::driver::{Driver, warp_client_poll, warp_server_poll, warp_wt_write};
+use @vesper/prism-h3::{ClientCore, ServerCore, ConnCore, DgramSendPlan, SessionError};
+use @vesper/prism-h3::session::send_datagram_prepare;
+use @vesper/prism-h3::int::{inc, min64};
+use @vesper/warp-tls::datagram::{TYPE_LEN, recovery_frame_at};
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, TimeoutOut, FrameW, PktType};
+use @vesper/warp-crypto::{WcErr, Opened};
+use @vesper/warp-tls::{
+    QuicTls, HandshakeError, quic_tls_confirm, Phase, mux_enable_tickets, mux_connected, mux_idle,
+    mux_close, mux_deadline, mux_new, mux_send, mux_offer, mux_open, mux_capacity, mux_timeout
+};
+use @vesper/warp-tls::params::{TransportParameterError, MAX_CID_LEN, params_decode};
+use @vesper/warp-tls::mux::{Mux, mux_datagram};
+use @vesper/warp-tls::update::OneRtt;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::route::{Route, Routed, route_open, route_poll, route_destination};
+
+const NS_PER_MS: u64 = 1000000;
+const MAX_EXPONENT: u8 = 20;
+
+pub struct PacketIo {
+    path: Mux,
+    source: ChunkSeq[u8],
+    destination: ChunkSeq[u8],
+    frames: ChunkSeq[u8],
+    exponent: u8
+}
+
+// Use the same connection as driver_attach and retain the single 1-RTT
+// key state obtained from quic_tls_one_rtt. The local ACK parameters
+// are the values sent with the TLS transport parameters.
+pub fn packet_io_new(
+    in tls: QuicTls,
+    in source: Slice[u8],
+    in destination: Slice[u8],
+    local_mtu: u64,
+    local_delay_ns: u64,
+    exponent: u8,
+    initial_rtt_ns: u64,
+    history: u64
+) -> PacketIo eff [
+    Fail[TransportParameterError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[WarpError]
+] {
+    if tls.phase != Phase::Confirmed || !tls.opened_stream {
+        Fail::raise(WarpError::WrongProtocol);
+    }
+    make_io(
+        in tls,
+        in source,
+        in destination,
+        local_mtu,
+        local_delay_ns,
+        exponent,
+        initial_rtt_ns,
+        history
+    )
+}
+
+// A client that has sent Finished already owns the negotiated application
+// keys. Keep the same receive window and packet history through confirmation.
+pub fn packet_io_pending(
+    in tls: QuicTls,
+    in source: Slice[u8],
+    in destination: Slice[u8],
+    local_mtu: u64,
+    local_delay_ns: u64,
+    exponent: u8,
+    initial_rtt_ns: u64,
+    history: u64
+) -> PacketIo eff [
+    Fail[TransportParameterError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[WarpError]
+] {
+    if tls.server || tls.phase != Phase::TlsComplete || tls.opened_stream {
+        Fail::raise(WarpError::WrongProtocol);
+    }
+    make_io(
+        in tls,
+        in source,
+        in destination,
+        local_mtu,
+        local_delay_ns,
+        exponent,
+        initial_rtt_ns,
+        history
+    )
+}
+
+// A coalesced packet can have application data as well as HANDSHAKE_DONE.
+// The caller retains the decrypted payload for delivery once attached.
+pub fn packet_confirm(
+    inout p: PacketIo,
+    inout keys: OneRtt,
+    inout tls: QuicTls,
+    inout packet: Slice[u8],
+    now_ns: u64
+) -> Opened eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[RecoveryError],
+    Fail[FrameErr],
+    Fail[HandshakeError],
+    Fail[WarpError]
+] {
+    if tls.server || tls.phase != Phase::TlsComplete || tls.opened_stream {
+        Fail::raise(WarpError::WrongProtocol);
+    }
+    let opened = mux_open(inout p.path, inout keys, inout packet, in p.source.as_slice(), now_ns);
+    let end = opened.header_len +% opened.payload_len;
+    let mut at: u64 = 0;
+    let mut done = false;
+    while at < opened.payload_len {
+        let frame = recovery_frame_at(in packet[opened.header_len..end], at, PktType::OneRtt);
+        at = frame.end;
+        match frame.f {
+            FrameW::HandshakeDone => done = true,
+            _ => {},
+        }
+    }
+    // RFC 9001 §4.1.2. A valid ACK of a sent 1-RTT packet is also
+    // handshake confirmation. The current key phase excludes 0-RTT PNs.
+    if done || keys.state.send_phase_acked {
+        quic_tls_confirm(inout tls);
+    }
+    opened
+}
+
+fn make_io(
+    in tls: QuicTls,
+    in source: Slice[u8],
+    in destination: Slice[u8],
+    local_mtu: u64,
+    local_delay_ns: u64,
+    exponent: u8,
+    initial_rtt_ns: u64,
+    history: u64
+) -> PacketIo eff [
+    Fail[TransportParameterError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[WarpError]
+] {
+    if source.len() > MAX_CID_LEN || destination.len() > MAX_CID_LEN || exponent > MAX_EXPONENT {
+        Fail::raise(WarpError::InvalidBudget);
+    }
+    let p = params_decode(in tls.peer_params.as_slice(), !tls.server);
+    let mtu = if local_mtu < p.max_udp_payload_size {
+        local_mtu
+    } else {
+        p.max_udp_payload_size
+    };
+    let mut path = mux_new(
+        mtu,
+        p.max_ack_delay_ms *% NS_PER_MS,
+        wrapping_u8(p.ack_delay_exponent),
+        initial_rtt_ns,
+        history,
+        local_delay_ns
+    );
+    path.next_pn = tls.session.early_tx.next_pn;
+    let _ = mux_enable_tickets(inout path, in tls);
+    let mut scid = ChunkSeq::new[u8]();
+    scid.extend(in source);
+    let mut dcid = ChunkSeq::new[u8]();
+    dcid.extend(in destination);
+    PacketIo { path, source: scid, destination: dcid, frames: zeros(mtu), exponent }
+}
+
+// Install idle policy from the original local and authenticated peer
+// parameters. Call before the first application packet on this path.
+pub fn packet_idle(
+    inout p: PacketIo,
+    in tls: QuicTls,
+    in local: Slice[u8],
+    now_ns: u64
+) -> bool eff [Fail[TransportParameterError]] {
+    let ours = params_decode(in local, tls.server);
+    let peer = params_decode(in tls.peer_params.as_slice(), !tls.server);
+    mux_idle(inout p.path, ours.max_idle_timeout_ms, peer.max_idle_timeout_ms, now_ns)
+}
+
+pub fn packet_deadline(in p: PacketIo) -> u64 {
+    mux_deadline(in p.path)
+}
+
+pub fn packet_close(
+    inout p: PacketIo,
+    inout d: Driver,
+    code: u64,
+    in reason: Slice[u8],
+    now_ns: u64
+) -> bool eff [Fail[FrameErr]] {
+    if !mux_close(inout p.path, true, code, 0, in reason, now_ns) {
+        return false;
+    }
+    d.io.closed = Option::Some(code);
+    true
+}
+
+pub fn packet_receive(
+    inout p: PacketIo,
+    inout keys: OneRtt,
+    inout d: Driver,
+    inout packet: Slice[u8],
+    now_ns: u64
+) -> Result[Unit, WarpError] eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[RecoveryError]
+] {
+    let opened = mux_open(inout p.path, inout keys, inout packet, in p.source.as_slice(), now_ns);
+    let end = opened.header_len +% opened.payload_len;
+    warp_receive(inout d.io, in packet[opened.header_len..end])
+}
+
+pub fn packet_timeout(
+    inout p.{path}: PacketIo,
+    inout keys: OneRtt,
+    now_ns: u64
+) -> TimeoutOut eff [Fail[RecoveryError]] {
+    mux_timeout(inout p.path, inout keys, now_ns)
+}
+
+// Use with quic_tls_route on a multi-address connection. Accept only
+// active local CIDs, then feed authenticated transport and HTTP frames.
+pub fn packet_receive_from(
+    inout route: Route,
+    inout p: PacketIo,
+    inout keys: OneRtt,
+    inout d: Driver,
+    inout packet: Slice[u8],
+    from: u64,
+    port_only: bool,
+    now_ns: u64
+) -> Result[Unit, WarpError] eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[RecoveryError],
+    Fail[FrameErr],
+    Fail[RouteError]
+] {
+    let opened = route_open(
+        inout route,
+        inout p.path,
+        inout keys,
+        inout packet,
+        from,
+        port_only,
+        now_ns
+    );
+    p.destination = route_destination(in route);
+    let end = opened.header_len +% opened.payload_len;
+    warp_receive(inout d.io, in packet[opened.header_len..end])
+}
+
+// Before each client/server poll send any validation datagram on the
+// indicated path. A zero length allows the scheduler to use that path.
+pub fn packet_route_poll(
+    inout route: Route,
+    inout p: PacketIo,
+    inout keys: OneRtt,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[RecoveryError],
+    Fail[RouteError]
+] {
+    p.destination = route_destination(in route);
+    route_poll(inout route, inout p.path, inout keys, now_ns, inout dst)
+}
+
+fn enqueue(inout p: PacketIo, n: u64) eff [Fail[FrameErr]] {
+    if n != 0 && !mux_offer(inout p.path, in p.frames[0..n]) {
+        Fail::raise(FrameErr::Encode);
+    }
+}
+
+fn send(
+    inout p: PacketIo,
+    inout keys: OneRtt,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    mux_send(inout p.path, inout keys, in p.destination.as_slice(), p.exponent, now_ns, inout dst)
+}
+
+pub fn packet_server_poll(
+    inout p: PacketIo,
+    inout keys: OneRtt,
+    inout d: Driver,
+    inout s: ServerCore,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    if !mux_connected(inout p.path, now_ns) {
+        return send(inout p, inout keys, now_ns, inout dst);
+    }
+    let cap = mux_capacity(in p.path);
+    let n = warp_server_poll(inout d, inout s, inout p.frames[0..cap]);
+    enqueue(inout p, n);
+    send(inout p, inout keys, now_ns, inout dst)
+}
+
+pub fn packet_client_poll(
+    inout p: PacketIo,
+    inout keys: OneRtt,
+    inout d: Driver,
+    inout c: ClientCore,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    if !mux_connected(inout p.path, now_ns) {
+        return send(inout p, inout keys, now_ns, inout dst);
+    }
+    let cap = mux_capacity(in p.path);
+    let n = warp_client_poll(inout d, inout c, inout p.frames[0..cap]);
+    enqueue(inout p, n);
+    send(inout p, inout keys, now_ns, inout dst)
+}
+
+// Opaque WebTransport stream data is subject to the same flow control
+// and loss recovery. Poll the role after queueing these bytes.
+pub fn packet_wt_write(
+    inout p: PacketIo,
+    inout d: Driver,
+    inout c: ConnCore,
+    id: u64,
+    in data: Slice[u8]
+) -> Result[u64, SessionError] eff [Fail[FrameErr]] {
+    let cap = mux_capacity(in p.path);
+    match warp_wt_write(inout d, inout c, id, in data, inout p.frames[0..cap]) {
+        Result::Ok(w) => {
+            enqueue(inout p, w.wire);
+            Result::Ok(w.bytes)
+        },
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+// Return a protected, unreliable QUIC datagram, or zero if the existing
+// capsule path queued the bytes on CONNECT. NotReady never commits a
+// QUIC send. An implicit-length DATAGRAM must be the last frame.
+pub fn packet_datagram(
+    inout p: PacketIo,
+    inout keys: OneRtt,
+    in d: Driver,
+    inout c: ConnCore,
+    session: u64,
+    in payload: Slice[u8],
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> Result[u64, SessionError] eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[RecoveryError]
+] {
+    if !mux_connected(inout p.path, now_ns) {
+        return Result::Err(SessionError::NotReady);
+    }
+    let limit = min64(d.io.peer_datagram, p.path.limit);
+    let max_dgram = if limit != 0 {
+        Option::Some(limit -% TYPE_LEN)
+    } else {
+        Option::None
+    };
+    match send_datagram_prepare(
+        inout c.sess,
+        inout c.pool,
+        inout c.r#out,
+        inout c.scratch,
+        c.error,
+        c.sent_settings,
+        c.peer_settings,
+        max_dgram,
+        c.cfg.max_frame_payload,
+        c.cfg.max_stream_buffer,
+        session,
+        in payload
+    ) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(DgramSendPlan::SentCapsule) => Result::Ok(0),
+        Result::Ok(DgramSendPlan::SendQuic) => {
+            let wire = mux_datagram(
+                inout p.path,
+                inout keys,
+                in p.destination.as_slice(),
+                limit,
+                in c.scratch.as_slice(),
+                now_ns,
+                inout dst
+            );
+            if wire == 0 {
+                return Result::Err(SessionError::NotReady);
+            }
+            c.sess.stats.datagrams_sent = inc(c.sess.stats.datagrams_sent);
+            Result::Ok(wire)
+        },
+    }
+}

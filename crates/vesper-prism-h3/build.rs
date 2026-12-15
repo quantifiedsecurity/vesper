@@ -18,6 +18,10 @@ fn main() {
             .fold(port, |port, (_, from, to)| port.edit(from, to))
     };
     port.build();
+    #[cfg(feature = "vesper-endpoint")]
+    vesper_port_harness::Port::new("h3_endpoint", "vesper/warp/endpoint")
+        .binding("port/endpoint_binding.rs")
+        .build();
 }
 
 /// The divergence check: one wrong line per ported module (mirrored in

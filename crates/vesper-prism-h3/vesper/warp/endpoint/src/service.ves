@@ -1,0 +1,124 @@
+// A scheduled connection has exactly one set of stream offsets, flow
+// limits and delivery notifications. Lend that state to the application
+// while it runs, then return it before the next transport operation.
+use self::{Endpoint, endpoint_ready, endpoint_close, endpoint_max_datagram};
+use @vesper/prism-h3::{ClientCore, ConnCore, ServerCore, H3ConfigAbi, SessionError, DgramSendPlan};
+use @vesper/prism-h3::session::{CODE_NO_ERROR, send_datagram_prepare};
+use @vesper/prism-h3::int::inc;
+use @vesper/prism-h3-warp::driver::{Driver, driver_new, warp_client_poll, warp_server_poll};
+use @vesper/prism-h3-warp::streams::parked_transport;
+use @vesper/warp::FrameErr;
+use @vesper/warp-tls::{mux_capacity, mux_connected, mux_offer};
+
+pub struct Service {
+    endpoint: Endpoint,
+    driver: Driver,
+    active: bool
+}
+
+pub fn service_new(sink endpoint: Endpoint, cfg: H3ConfigAbi) -> Service {
+    let idle = parked_transport(endpoint.streams.server, CODE_NO_ERROR);
+    let driver = driver_new(sink idle, cfg);
+    Service { endpoint, driver, active: false }
+}
+
+// Enter only after confirmation. During the turn, use the driver for
+// requests, Prism dispatch and WebTransport. Hand off frames with
+// service_client_poll or service_server_poll to end the turn.
+pub fn service_begin(inout s: Service, now_ns: u64) -> bool {
+    if s.active
+        || !endpoint_ready(in s.endpoint)
+        || !mux_connected(inout s.endpoint.io.path, now_ns)
+    {
+        return false;
+    }
+    s.endpoint.now_ns = now_ns;
+    swap(inout s.endpoint.streams, inout s.driver.io);
+    s.active = true;
+    true
+}
+
+// Return stream ownership without sending, including after a handler error.
+pub fn service_pause(inout s: Service) {
+    if s.active {
+        swap(inout s.endpoint.streams, inout s.driver.io);
+        s.active = false;
+    }
+}
+
+fn commit(inout s: Service, n: u64) eff [Fail[FrameErr]] {
+    service_pause(inout s);
+    match s.endpoint.streams.closed {
+        Option::Some(code) => endpoint_close(inout s.endpoint, code),
+        Option::None => {
+            if n != 0 && !mux_offer(inout s.endpoint.io.path, in s.endpoint.io.frames[0..n]) {
+                Fail::raise(FrameErr::Encode);
+            }
+        },
+    }
+}
+
+pub fn service_client_poll(inout s: Service, inout c: ClientCore) -> bool eff [Fail[FrameErr]] {
+    if !s.active || s.driver.io.server {
+        service_pause(inout s);
+        return false;
+    }
+    let cap = mux_capacity(in s.endpoint.io.path);
+    let n = warp_client_poll(inout s.driver, inout c, inout s.endpoint.io.frames[0..cap]);
+    commit(inout s, n);
+    true
+}
+
+pub fn service_server_poll(
+    inout s: Service,
+    inout server: ServerCore
+) -> bool eff [Fail[FrameErr]] {
+    if !s.active || !s.driver.io.server {
+        service_pause(inout s);
+        return false;
+    }
+    let cap = mux_capacity(in s.endpoint.io.path);
+    let n = warp_server_poll(inout s.driver, inout server, inout s.endpoint.io.frames[0..cap]);
+    commit(inout s, n);
+    true
+}
+
+// Queue a QUIC DATAGRAM on the current path or a capsule on CONNECT.
+// Do this between turns. The transport owns destination selection and
+// packet protection, including changes between enqueue and transmission.
+pub fn service_datagram(
+    inout s: Service,
+    inout c: ConnCore,
+    session: u64,
+    in data: Slice[u8]
+) -> Result[Unit, SessionError] {
+    if s.active || !endpoint_ready(in s.endpoint) || s.endpoint.streams.server != c.server {
+        return Result::Err(SessionError::NotReady);
+    }
+    match send_datagram_prepare(
+        inout c.sess,
+        inout c.pool,
+        inout c.r#out,
+        inout c.scratch,
+        c.error,
+        c.sent_settings,
+        c.peer_settings,
+        endpoint_max_datagram(in s.endpoint),
+        c.cfg.max_frame_payload,
+        c.cfg.max_stream_buffer,
+        session,
+        in data
+    ) {
+        Result::Err(err) => Result::Err(err),
+        Result::Ok(DgramSendPlan::SentCapsule) => Result::Ok(()),
+        Result::Ok(DgramSendPlan::SendQuic) => {
+            if s.endpoint.queued {
+                return Result::Err(SessionError::NotReady);
+            }
+            s.endpoint.datagram.extend(in c.scratch.as_slice());
+            s.endpoint.queued = true;
+            c.sess.stats.datagrams_sent = inc(c.sess.stats.datagrams_sent);
+            Result::Ok(())
+        },
+    }
+}

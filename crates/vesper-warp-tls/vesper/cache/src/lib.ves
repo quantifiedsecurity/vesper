@@ -1,0 +1,248 @@
+// Compare the prepared and one-shot raw packet paths. Rust measures a
+// whole run, including setup and teardown, on the calling thread.
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{FrameErr, AckErr, HdrErr};
+use @vesper/warp-crypto::{Opened, Cipher, WcErr, cipher_secret_len};
+use @vesper/warp-tls::{
+    RawPath, Responder, raw_new, raw_set_key_interval, raw_offer, raw_next, raw_send, raw_open
+};
+use @vesper/warp-tls::raw::{raw_send_prepared, raw_open_prepared};
+use @vesper/warp-tls::update::{Prepared, install_for, prepare, close_prepared};
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+
+pub copy enum Mode {
+    OneShot,
+    PreparedKeys,
+    Mixed,
+    Rotate,
+    Damaged
+}
+
+const CLIENT: Str = "client";
+const SERVER: Str = "server";
+const MTU: u64 = 1200;
+const STEP_NS: u64 = 10000000;
+const RETIRE_NS: u64 = 30000000;
+const RTT_NS: u64 = 333000000;
+const ACK_NS: u64 = 25000000;
+const EXPONENT: u8 = 3;
+const HISTORY: u64 = 128;
+const SLOTS: u64 = 2;
+const UPDATE_INTERVAL: u64 = 16;
+const BODY_SIZE: u64 = 512;
+const STREAM: u64 = 12;
+
+fn new_raw_peer(role: Responder) -> RawPath eff [Fail[SpaceError], Fail[RecoveryError]] {
+    raw_new(role, MTU, ACK_NS, EXPONENT, EXPONENT, RTT_NS, HISTORY, SLOTS, RTT_NS, 0)
+}
+
+fn send(
+    inout path: RawPath,
+    inout cache: Prepared,
+    in destination: Str,
+    now: u64,
+    inout wire: Slice[u8],
+    warm: bool
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    if warm {
+        raw_send_prepared(inout path, inout cache, in destination.as_bytes(), now, inout wire)
+    } else {
+        raw_send(inout path, inout cache.keys, in destination.as_bytes(), now, inout wire)
+    }
+}
+
+fn accept(
+    inout path: RawPath,
+    inout cache: Prepared,
+    in destination: Str,
+    now: u64,
+    inout wire: Slice[u8],
+    warm: bool
+) -> Opened eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[SpaceError],
+    Fail[RecoveryError]
+] {
+    if warm {
+        raw_open_prepared(inout path, inout cache, inout wire, in destination.as_bytes(), now)
+    } else {
+        raw_open(inout path, inout cache.keys, inout wire, in destination.as_bytes(), now)
+    }
+}
+
+fn matches_frame(
+    in wire: Slice[u8],
+    info: Opened,
+    offset: u64,
+    in body: Slice[u8]
+) -> bool eff [Fail[FrameErr]] {
+    let payload = wire[info.header_len..info.header_len +% info.payload_len];
+    match raw_next(in payload, 0) {
+        Option::Some(f) =>
+            f.stream_id == STREAM
+                && f.offset == offset
+                && !f.fin
+                && payload[f.start..f.end].eq(in body),
+        Option::None => false,
+    }
+}
+
+fn exchange(
+    inout a: Prepared,
+    inout b: Prepared,
+    rounds: u64,
+    mode: Mode
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[SpaceError],
+    Fail[RecoveryError]
+] {
+    let mut tx = new_raw_peer(Responder::Discard);
+    let mut rx = new_raw_peer(Responder::Echo);
+    if mode == Mode::Rotate {
+        raw_set_key_interval(inout tx, UPDATE_INTERVAL);
+    }
+    let mut wire = zeros(MTU);
+    let mut body = zeros(BODY_SIZE);
+    let mut now: u64 = 0;
+    let first = mode != Mode::OneShot;
+    let second = first && mode != Mode::Mixed;
+    for round in 0..rounds {
+        let offset = round *% BODY_SIZE;
+        body.try_set(0, wrapping_u8(round));
+        if !raw_offer(inout tx, STREAM, offset, false, in body.as_slice()) {
+            return false;
+        }
+        let n = send(inout tx, inout a, in SERVER, now, inout wire.as_slice_mut(), first);
+        if n == 0 {
+            return false;
+        }
+        now = now +% STEP_NS;
+        if mode == Mode::Damaged && round == 0 {
+            let at = n -% 1;
+            let byte = match wire.try_get(at) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            wire.try_set(at, byte ^ 1);
+            let rejected = handle Fail[WcErr] in {
+                let _ = accept(inout rx, inout b, in SERVER, now, inout wire[0..n], true);
+                false
+            } with {
+                return ok => ok,
+                raise(e, _) => e == WcErr::AuthenticationFailed,
+            };
+            if !rejected || rx.queued != 0 {
+                return false;
+            }
+            wire.try_set(at, byte);
+        }
+        let request = accept(inout rx, inout b, in SERVER, now, inout wire[0..n], second);
+        if !matches_frame(in wire.as_slice(), request, offset, in body.as_slice()) {
+            return false;
+        }
+        let reply = send(inout rx, inout b, in CLIENT, now, inout wire.as_slice_mut(), second);
+        now = now +% STEP_NS;
+        let response = accept(inout tx, inout a, in CLIENT, now, inout wire[0..reply], first);
+        if !matches_frame(in wire.as_slice(), response, offset, in body.as_slice()) {
+            return false;
+        }
+        let ack = send(inout tx, inout a, in SERVER, now, inout wire.as_slice_mut(), first);
+        now = now +% STEP_NS;
+        let _ = accept(inout rx, inout b, in SERVER, now, inout wire[0..ack], second);
+    }
+    if mode == Mode::Rotate
+        && (a.send_generation != b.recv_generation || a.recv_generation != b.send_generation)
+    {
+        return false;
+    }
+    completed(sink tx, sink rx, rounds, mode)
+}
+
+fn completed(sink tx: RawPath, sink rx: RawPath, rounds: u64, mode: Mode) -> bool {
+    if tx.report.stream_frames != rounds || rx.report.acked != rounds {
+        return false;
+    }
+    mode != Mode::Rotate || tx.report.key_updates != 0
+}
+
+pub fn run(
+    cipher: Cipher,
+    rounds: u64,
+    mode: Mode
+) -> bool eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
+    let size = cipher_secret_len(cipher);
+    let mut client = zeros(size);
+    let mut server = zeros(size);
+    client.try_set(0, 1);
+    server.try_set(0, 2);
+    let client_keys = install_for(cipher, in client.as_slice(), in server.as_slice(), 1, RETIRE_NS);
+    let server_keys = install_for(cipher, in server.as_slice(), in client.as_slice(), 2, RETIRE_NS);
+    let mut a = prepare(sink client_keys);
+    let mut b = prepare(sink server_keys);
+    let result = checked_exchange(inout a, inout b, rounds, mode);
+    close_prepared(sink b);
+    close_prepared(sink a);
+    result
+}
+
+fn checked_exchange(
+    inout a: Prepared,
+    inout b: Prepared,
+    rounds: u64,
+    mode: Mode
+) -> bool eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WcErr] in {
+            handle Fail[FrameErr] in {
+                handle Fail[HdrErr] in {
+                    handle Fail[AckErr] in {
+                        handle Fail[SpaceError] in {
+                            handle Fail[RecoveryError] in {
+                                exchange(inout a, inout b, rounds, mode)
+                            } with {
+                                return ok => ok,
+                                raise(_, _) => false,
+                            }
+                        } with {
+                            return ok => ok,
+                            raise(_, _) => false,
+                        }
+                    } with {
+                        return ok => ok,
+                        raise(_, _) => false,
+                    }
+                } with {
+                    return ok => ok,
+                    raise(_, _) => false,
+                }
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}

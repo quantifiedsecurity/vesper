@@ -1,0 +1,572 @@
+// Linux packet scheduling for a caller-owned readiness loop. QUIC counts
+// a packet as sent when sealed. Keep a single immutable datagram across
+// transient stalls so a retry does not consume another packet number.
+use @vesper/prism-h3::{ClientCore, ConnCore, ServerCore, SessionError};
+use @vesper/prism-h3-warp::driver::Driver;
+use @vesper/prism-h3-warp::protected::PacketIo;
+use @vesper/prism-h3-warp::{packet_client_poll, packet_server_poll, packet_datagram};
+use @vesper/prism-h3-endpoint::{Endpoint, ORIGINAL_PATH, scheduled_send_to};
+use @vesper/warp-tls::{
+    QuicTls, ConnectionPhase, mux_connected, RawPath, raw_send, raw_event, LaunchQueue,
+    ListenerSlot, launch_send
+};
+use @vesper/warp-tls::closing::expired;
+use @vesper/warp-tls::mux::Mux;
+use @vesper/warp-tls::listener::ListenerError;
+use @vesper/warp-tls::update::{OneRtt, Prepared};
+use @vesper/warp-tls::launch::launch_send_prepared;
+use @vesper/warp-tls::raw::raw_send_prepared;
+use @vesper/warp-tls::channel::{Channel, ChannelError, Progress, channel_send};
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::{RecoveryError, EVENT_ACKED, EVENT_LOST};
+use @vesper/warp-tls::route::Routed;
+use @vesper/crypto::CryptoError;
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp::{AckErr, FrameErr, HdrErr};
+use @vesper/warp-udp::{
+    BoundSocket, DatagramError, UdpPeer, ReceivedDatagram, udp_descriptor, udp_send_to,
+    udp_poll_from
+};
+use @vesper/warp-xdp::{FRAME_SIZE, Lease, Socket, xdp_complete, xdp_read, xdp_submit, xdp_retire};
+use @vesper/warp-xdp-codec::datagram::xdp_capacity;
+
+pub struct Pending {
+    wire: ChunkSeq[u8],
+    packet: Routed,
+    phase: ConnectionPhase,
+    suppressed: u64,
+    lease: Option[Lease],
+    slot: Option[ListenerSlot]
+}
+
+pub fn pending_new(mtu: u64) -> Pending {
+    let mut wire = ChunkSeq::new[u8]();
+    wire.resize(mtu, 0);
+    Pending {
+        wire,
+        packet: Routed { path: ORIGINAL_PATH, len: 0 },
+        phase: ConnectionPhase::Connected,
+        suppressed: 0,
+        lease: Option::None,
+        slot: Option::None
+    }
+}
+
+// A sealed application packet cannot outlive its connection phase.
+// Preserve a blocked CONNECTION_CLOSE until the peer closes or the
+// draining timer fires, without sealing another copy on each retry.
+fn retain(inout pending: Pending, phase: ConnectionPhase) -> bool {
+    if pending.packet.len != 0 && pending.phase != phase {
+        discard(inout pending);
+        pending.suppressed = pending.suppressed +% 1;
+    }
+    pending.phase = phase;
+    pending.packet.len != 0
+}
+
+fn retry(inout pending: Pending, inout path: Mux, now_ns: u64) -> bool {
+    let _ = mux_connected(inout path, now_ns);
+    retain(inout pending, path.life.phase)
+}
+
+pub fn prepare_handshake(
+    inout pending: Pending,
+    inout c: Channel,
+    in tls: QuicTls,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError]
+] {
+    let phase = if c.progress == Progress::ChannelFailed {
+        let _ = expired(inout c.failure, now_ns);
+        c.failure.phase
+    } else if c.progress == Progress::ChannelDone {
+        ConnectionPhase::Terminated
+    } else {
+        ConnectionPhase::Connected
+    };
+    if !retain(inout pending, phase) {
+        pending.lease = Option::None;
+        let len = channel_send(inout c, in tls, now_ns, inout pending.wire.as_slice_mut());
+        pending.packet = Routed { path: ORIGINAL_PATH, len };
+    }
+    pending.packet
+}
+
+// Use only with the raw stream path. Pending owns the sealed packet
+// across a blocked send, including a retry of the same destination.
+pub fn prepare_raw(
+    inout pending: Pending,
+    inout raw: RawPath,
+    inout keys: OneRtt,
+    in dcid: Slice[u8],
+    path: u64,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    if !retry(inout pending, inout raw.path, now_ns) {
+        pending.lease = Option::None;
+        let len = raw_send(
+            inout raw,
+            inout keys,
+            in dcid,
+            now_ns,
+            inout pending.wire.as_slice_mut()
+        );
+        pending.packet = Routed { path, len };
+    }
+    pending.packet
+}
+
+pub fn prepare_raw_cached(
+    inout pending: Pending,
+    inout raw: RawPath,
+    inout keys: Prepared,
+    in dcid: Slice[u8],
+    owner: Option[u64],
+    path: u64,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    if retry(inout pending, inout raw.path, now_ns) {
+        return pending.packet;
+    }
+    let pn = raw.path.next_pn;
+    let parked = raw.report.parked;
+    let len = raw_send_prepared(
+        inout raw,
+        inout keys,
+        in dcid,
+        now_ns,
+        inout pending.wire.as_slice_mut()
+    );
+    hold_packet(inout pending, in raw, Option::None, owner, path, pn, parked, len)
+}
+
+// Use one owner per raw connection incarnation for the lifetime of the
+// socket. ACK-only packets and close frames need no recovery lease.
+pub fn prepare_raw_leased(
+    inout pending: Pending,
+    inout raw: RawPath,
+    inout keys: OneRtt,
+    in dcid: Slice[u8],
+    owner: u64,
+    path: u64,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    let pn = raw.path.next_pn;
+    let parked = raw.report.parked;
+    let packet = prepare_raw(inout pending, inout raw, inout keys, in dcid, path, now_ns);
+    if raw.report.parked != parked {
+        pending.lease = Option::Some(Lease { owner, pn });
+    }
+    packet
+}
+
+// Stage a single departure from a shared launch queue. A pending
+// datagram belongs to one slot incarnation, even after a failed flush.
+// Use a distinct socket lease owner for each live XDP connection.
+pub fn prepare_launch(
+    inout pending: Pending,
+    inout q: LaunchQueue,
+    slot: ListenerSlot,
+    inout raw: RawPath,
+    inout keys: OneRtt,
+    in dcid: Slice[u8],
+    owner: Option[u64],
+    path: u64,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ListenerError]
+] {
+    if pending_launch(inout pending, slot, inout raw, path, now_ns) {
+        return pending.packet;
+    }
+    let pn = raw.path.next_pn;
+    let parked = raw.report.parked;
+    let len = launch_send(
+        inout q,
+        slot,
+        inout raw,
+        inout keys,
+        in dcid,
+        now_ns,
+        inout pending.wire.as_slice_mut()
+    );
+    hold_packet(inout pending, in raw, Option::Some(slot), owner, path, pn, parked, len)
+}
+
+pub fn prepare_launch_cached(
+    inout pending: Pending,
+    inout q: LaunchQueue,
+    slot: ListenerSlot,
+    inout raw: RawPath,
+    inout keys: Prepared,
+    in dcid: Slice[u8],
+    owner: Option[u64],
+    path: u64,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ListenerError]
+] {
+    if pending_launch(inout pending, slot, inout raw, path, now_ns) {
+        return pending.packet;
+    }
+    let pn = raw.path.next_pn;
+    let parked = raw.report.parked;
+    let len = launch_send_prepared(
+        inout q,
+        slot,
+        inout raw,
+        inout keys,
+        in dcid,
+        now_ns,
+        inout pending.wire.as_slice_mut()
+    );
+    hold_packet(inout pending, in raw, Option::Some(slot), owner, path, pn, parked, len)
+}
+
+fn pending_launch(
+    inout pending: Pending,
+    slot: ListenerSlot,
+    inout raw: RawPath,
+    path: u64,
+    now_ns: u64
+) -> bool eff [Fail[ListenerError]] {
+    if raw.owner != Option::Some(slot) {
+        Fail::raise(ListenerError::ExpiredSlot);
+    }
+    if pending.packet.len != 0
+        && (pending.slot != Option::Some(slot) || pending.packet.path != path)
+    {
+        Fail::raise(ListenerError::ListenerConflict);
+    }
+    retry(inout pending, inout raw.path, now_ns)
+}
+
+fn hold_packet(
+    inout pending.{slot, packet, lease}: Pending,
+    in raw: RawPath,
+    slot: Option[ListenerSlot],
+    owner: Option[u64],
+    path: u64,
+    pn: u64,
+    parked: u64,
+    len: u64
+) -> Routed {
+    if len > 0 {
+        pending.slot = slot;
+        pending.packet = Routed { path, len };
+        pending.lease = if raw.report.parked != parked {
+            match owner {
+                Option::Some(id) => Option::Some(Lease { owner: id, pn }),
+                Option::None => Option::None,
+            }
+        } else {
+            Option::None
+        };
+    }
+    pending.packet
+}
+
+// Consume the current batch before the next receive or timeout. If a
+// blocked packet expires before publication, discard its pending copy.
+pub fn retire_raw(
+    inout pending: Pending,
+    in raw: RawPath,
+    inout socket: Socket,
+    owner: u64
+) -> u64 eff [Fail[RecoveryError]] {
+    let mut count: u64 = 0;
+    for i in 0..raw.path.recovery.state.n_events {
+        let event = raw_event(in raw, i);
+        if event.kind == EVENT_ACKED || event.kind == EVENT_LOST {
+            let id = Lease { owner, pn: event.pn };
+            if pending.lease == Option::Some(id) {
+                discard(inout pending);
+            } else if xdp_retire(inout socket, id) {
+                count = count +% 1;
+            }
+        }
+    }
+    count
+}
+
+pub fn prepare_h3_client(
+    inout pending: Pending,
+    inout io: PacketIo,
+    inout keys: OneRtt,
+    inout driver: Driver,
+    inout core: ClientCore,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    if !retry(inout pending, inout io.path, now_ns) {
+        pending.lease = Option::None;
+        let len = packet_client_poll(
+            inout io,
+            inout keys,
+            inout driver,
+            inout core,
+            now_ns,
+            inout pending.wire.as_slice_mut()
+        );
+        pending.phase = io.path.life.phase;
+        pending.packet = Routed { path: ORIGINAL_PATH, len };
+    }
+    pending.packet
+}
+
+pub fn prepare_h3_server(
+    inout pending: Pending,
+    inout io: PacketIo,
+    inout keys: OneRtt,
+    inout driver: Driver,
+    inout core: ServerCore,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    if !retry(inout pending, inout io.path, now_ns) {
+        pending.lease = Option::None;
+        let len = packet_server_poll(
+            inout io,
+            inout keys,
+            inout driver,
+            inout core,
+            now_ns,
+            inout pending.wire.as_slice_mut()
+        );
+        pending.phase = io.path.life.phase;
+        pending.packet = Routed { path: ORIGINAL_PATH, len };
+    }
+    pending.packet
+}
+
+// A datagram offer always represents a new message. Refuse it while
+// blocked, even if it is identical to the current packet. A successful
+// zero length means that CONNECT will carry the data in a capsule.
+pub fn prepare_h3_datagram(
+    inout pending: Pending,
+    inout io: PacketIo,
+    inout keys: OneRtt,
+    in driver: Driver,
+    inout core: ConnCore,
+    session: u64,
+    in payload: Slice[u8],
+    now_ns: u64
+) -> Result[u64, SessionError] eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[RecoveryError]
+] {
+    if retry(inout pending, inout io.path, now_ns) {
+        return Result::Err(SessionError::NotReady);
+    }
+    pending.lease = Option::None;
+    match packet_datagram(
+        inout io,
+        inout keys,
+        in driver,
+        inout core,
+        session,
+        in payload,
+        now_ns,
+        inout pending.wire.as_slice_mut()
+    ) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(len) => {
+            pending.packet = Routed { path: ORIGINAL_PATH, len };
+            Result::Ok(len)
+        },
+    }
+}
+
+pub fn prepare_packet(
+    inout pending: Pending,
+    inout c: Channel,
+    inout e: Endpoint,
+    in tls: QuicTls,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[RouteError]
+] {
+    if c.progress == Progress::ChannelFailed && e.io.path.life.phase == ConnectionPhase::Connected {
+        return prepare_handshake(inout pending, inout c, in tls, now_ns);
+    }
+    if !retry(inout pending, inout e.io.path, now_ns) {
+        pending.lease = Option::None;
+        pending
+            .packet = scheduled_send_to(
+                inout c,
+                inout e,
+                in tls,
+                now_ns,
+                inout pending.wire.as_slice_mut()
+            );
+    }
+    pending.packet
+}
+
+// Also use this to abandon a stale datagram. The ordinary loss timer
+// will recover its reliable contents if the connection is still live.
+pub fn discard(inout pending.{packet, lease, slot}: Pending) {
+    pending.lease = Option::None;
+    pending.packet.len = 0;
+    pending.slot = Option::None;
+}
+
+fn check_path(in pending: Pending, path: u64) eff [Fail[DatagramError]] {
+    if pending.packet.path != path {
+        Fail::raise(DatagramError::BadAddress);
+    }
+    if pending.packet.len == 0 || pending.packet.len > pending.wire.len() {
+        Fail::raise(DatagramError::BadDatagramSize);
+    }
+}
+
+// False means the socket is not writable. Fatal errors leave the
+// datagram intact until the caller redirects or discards the packet.
+pub fn flush_udp(
+    inout pending: Pending,
+    path: u64,
+    in socket: BoundSocket,
+    remote: UdpPeer
+) -> bool eff [Ffi[WarpUdp], Fail[DatagramError]] {
+    check_path(in pending, path);
+    let issue = handle Fail[DatagramError] in {
+        let _ = udp_send_to(
+            udp_descriptor(in socket),
+            remote,
+            in pending.wire[0..pending.packet.len]
+        );
+        Option::None[DatagramError]()
+    } with {
+        return value => value,
+        raise(err, _) => Option::Some(err),
+    };
+    match issue {
+        Option::None => {
+            discard(inout pending);
+            true
+        },
+        Option::Some(DatagramError::WouldBlock) => false,
+        Option::Some(err) => Fail::raise(err),
+    }
+}
+
+// The source tuple must be checked against the listener's path table
+// before forwarding the datagram to channel_receive or scheduled_receive_from.
+pub fn poll_udp(
+    in socket: BoundSocket,
+    inout dst: Slice[u8]
+) -> Option[ReceivedDatagram] eff [Ffi[WarpUdp], Fail[DatagramError]] {
+    udp_poll_from(udp_descriptor(in socket), inout dst)
+}
+
+// Reclaim completed frames before publishing TX. Wake the driver once
+// after a batch. A failed wake must never republish its descriptors.
+pub fn flush_xdp(
+    inout pending: Pending,
+    path: u64,
+    inout socket: Socket,
+    in local: Slice[u8],
+    in remote: Slice[u8]
+) -> bool eff [Ffi[XdpSys], Ffi[Atomic], Fail[DatagramError]] {
+    check_path(in pending, path);
+    let capacity = xdp_capacity(widen_u64(FRAME_SIZE), in local, in remote);
+    if capacity == 0 {
+        Fail::raise(DatagramError::BadAddress);
+    }
+    if pending.packet.len > capacity {
+        Fail::raise(DatagramError::BadDatagramSize);
+    }
+    while xdp_complete(inout socket) {}
+    if !xdp_submit(
+        inout socket,
+        in local,
+        in remote,
+        in pending.wire[0..pending.packet.len],
+        pending.lease
+    ) {
+        return false;
+    }
+    discard(inout pending);
+    true
+}
+
+pub fn poll_xdp(
+    inout socket: Socket,
+    in local: Slice[u8],
+    inout remote: Slice[u8],
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[XdpSys], Ffi[Atomic], Fail[DatagramError]] {
+    if xdp_capacity(widen_u64(FRAME_SIZE), in local, in local) == 0 || remote.len() < local.len() {
+        Fail::raise(DatagramError::BadAddress);
+    }
+    xdp_read(inout socket, in local, inout remote, inout dst)
+}

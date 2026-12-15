@@ -1,0 +1,327 @@
+// RFC 8446 sections 4.2.11, 4.6.1, 7.1 and RFC 9001 section 4.6.
+// A cache owns individual tickets. Its lookup must be scoped to a single
+// TLS configuration, including the trust policy and server identity. Each
+// ticket may resume at most one connection. Early data is opt-in at both
+// ends and requires unchanged or increased remembered QUIC limits.
+use @vesper/crypto::{CryptoError, ct_eq, random, wipe, zeros};
+use @vesper/warp-crypto::{Cipher, SealerSt, OpenerSt, sealer_new, opener_new, cipher_secret_len};
+use self::{Phase, QuicTls, MAX_FLIGHT};
+use self::params::{TransportParameterError, params_decode};
+use self::wire::{
+    ClientHello, TicketWire, WireError, build_hello, encode_ticket, parse_ticket, BINDER_PREFIX
+};
+use self::schedule::{binder, early_traffic, ticket_psk};
+
+const MAX_LIFETIME: u64 = 604800;
+const MS_PER_SECOND: u64 = 1000;
+const AGE_MASK: u64 = 0xffffffff;
+const AGE_TOLERANCE_MS: u64 = 10000;
+const AGE_ADD_LEN: u64 = 4;
+const NONCE_LEN: u64 = 16;
+const IDENTITY_LEN: u64 = 32;
+
+pub copy enum TicketError {
+    TicketUnavailable,
+    TicketExpired,
+    TicketContextMismatch,
+    InvalidTicketBinder,
+    InvalidTicketLifetime,
+    InvalidTicketSize
+}
+
+pub struct Session {
+    second_hello: u64,
+    name: ChunkSeq[u8],
+    server_params: ChunkSeq[u8],
+    peer_chain: ChunkSeq[u8],
+    peer_spans: ChunkSeq[u64],
+    master: ChunkSeq[u8],
+    psk: ChunkSeq[u8],
+    early: ChunkSeq[u8],
+    early_tx: SealerSt,
+    early_rx: OpenerSt,
+    resumed: bool,
+    offered: bool,
+    accepted: bool,
+    supports_tickets: bool
+}
+
+pub struct Ticket {
+    server: bool,
+    cipher: Cipher,
+    name: ChunkSeq[u8],
+    alpn: ChunkSeq[u8],
+    server_params: ChunkSeq[u8],
+    peer_chain: ChunkSeq[u8],
+    peer_spans: ChunkSeq[u64],
+    identity: ChunkSeq[u8],
+    psk: ChunkSeq[u8],
+    issued_ms: u64,
+    lifetime_ms: u64,
+    age_add: u64,
+    early: bool
+}
+
+pub fn session_new() -> Session {
+    Session {
+        second_hello: 0,
+        name: ChunkSeq::new[u8](),
+        server_params: ChunkSeq::new[u8](),
+        peer_chain: ChunkSeq::new[u8](),
+        peer_spans: ChunkSeq::new[u64](),
+        master: ChunkSeq::new[u8](),
+        psk: ChunkSeq::new[u8](),
+        early: ChunkSeq::new[u8](),
+        early_tx: sealer_new(1, Cipher::Aes128Gcm, 0),
+        early_rx: opener_new(Cipher::Aes128Gcm),
+        resumed: false,
+        offered: false,
+        accepted: false,
+        supports_tickets: false
+    }
+}
+
+pub fn erase(inout secret: ChunkSeq[u8]) eff [Ffi[Crypto]] {
+    wipe(inout secret.as_slice_mut());
+    secret.clear();
+}
+
+pub fn close_session(inout session: Session) eff [Ffi[Crypto]] {
+    session.peer_chain.clear();
+    session.peer_spans.clear();
+    erase(inout session.psk);
+    erase(inout session.master);
+    erase(inout session.early);
+}
+
+pub fn ticket_close(inout ticket: Ticket) eff [Ffi[Crypto]] {
+    ticket.peer_chain.clear();
+    ticket.peer_spans.clear();
+    erase(inout ticket.psk);
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::with_capacity[u8](bytes.len());
+    result.extend(in bytes);
+    result
+}
+
+fn check_state(in tls: QuicTls, server: bool) eff [Fail[TicketError]] {
+    // A client can receive a ticket before QUIC HANDSHAKE_DONE.
+    let authenticated = tls.phase == Phase::Confirmed
+        || (!server && tls.phase == Phase::TlsComplete);
+    if !authenticated
+        || tls.server != server
+        || !tls.session.supports_tickets
+        || tls.session.master.len() != cipher_secret_len(tls.cipher)
+    {
+        Fail::raise(TicketError::TicketUnavailable);
+    }
+}
+
+fn check_lifetime(lifetime: u64) eff [Fail[TicketError]] {
+    if lifetime == 0 || lifetime > MAX_LIFETIME {
+        Fail::raise(TicketError::InvalidTicketLifetime);
+    }
+}
+
+fn cache(
+    in tls: QuicTls,
+    in wire: TicketWire,
+    now_ms: u64
+) -> Ticket eff [Ffi[Crypto], Fail[CryptoError], Fail[TicketError]] {
+    check_lifetime(wire.lifetime);
+    let mut peer_spans = ChunkSeq::new[u64]();
+    peer_spans.extend(in tls.session.peer_spans.as_slice());
+    Ticket {
+        peer_chain: copy_of(in tls.session.peer_chain.as_slice()),
+        peer_spans,
+        server: tls.server,
+        cipher: tls.cipher,
+        name: copy_of(in tls.session.name.as_slice()),
+        alpn: copy_of(in tls.alpn.as_slice()),
+        server_params: copy_of(in tls.session.server_params.as_slice()),
+        identity: copy_of(in wire.identity.as_slice()),
+        psk: ticket_psk(in tls.session.master.as_slice(), in wire.nonce.as_slice()),
+        issued_ms: now_ms,
+        lifetime_ms: wire.lifetime *% MS_PER_SECOND,
+        age_add: wire.age_add,
+        early: wire.early
+    }
+}
+
+// One authenticated post-handshake NewSessionTicket per call.
+pub fn quic_tls_store_ticket(
+    in tls: QuicTls,
+    in msg: Slice[u8],
+    now_ms: u64
+) -> Ticket eff [Ffi[Crypto], Fail[WireError], Fail[CryptoError], Fail[TicketError]] {
+    check_state(in tls, false);
+    if msg.len() > MAX_FLIGHT {
+        Fail::raise(TicketError::InvalidTicketSize);
+    }
+    let wire = parse_ticket(in msg);
+    cache(in tls, in wire, now_ms)
+}
+
+fn fresh(n: u64) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut bytes = zeros(n);
+    random(inout bytes.as_slice_mut());
+    bytes
+}
+
+// The server keeps the returned handle. Only the encoded message is sent
+// on the post-handshake CRYPTO stream, never the PSK or remembered limits.
+pub fn quic_tls_issue_ticket(
+    in tls: QuicTls,
+    now_ms: u64,
+    lifetime_secs: u64,
+    early: bool,
+    inout msg: ChunkSeq[u8]
+) -> Ticket eff [Ffi[Crypto], Fail[WireError], Fail[CryptoError], Fail[TicketError]] {
+    check_state(in tls, true);
+    check_lifetime(lifetime_secs);
+    let salt = fresh(AGE_ADD_LEN);
+    let age_add = match salt.as_slice().try_read_u32_be(0) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => return Fail::raise(TicketError::InvalidTicketSize),
+    };
+    let wire = TicketWire {
+        lifetime: lifetime_secs,
+        age_add,
+        nonce: fresh(NONCE_LEN),
+        identity: fresh(IDENTITY_LEN),
+        early
+    };
+    let bytes = encode_ticket(in wire);
+    let ticket = cache(in tls, in wire, now_ms);
+    msg.extend(in bytes.as_slice());
+    ticket
+}
+
+fn age(
+    in t: Ticket,
+    server: bool,
+    in name: Slice[u8],
+    in alpn: Slice[u8],
+    now_ms: u64
+) -> u64 eff [Fail[TicketError]] {
+    if t.server != server || t.psk.len() != cipher_secret_len(t.cipher) {
+        Fail::raise(TicketError::TicketUnavailable);
+    }
+    if !t.name.as_slice().eq(in name) || !t.alpn.as_slice().eq(in alpn) {
+        Fail::raise(TicketError::TicketContextMismatch);
+    }
+    if now_ms < t.issued_ms || now_ms -% t.issued_ms >= t.lifetime_ms {
+        Fail::raise(TicketError::TicketExpired);
+    }
+    now_ms -% t.issued_ms
+}
+
+pub fn offer(
+    inout t: Ticket,
+    inout state: Session,
+    in name: Slice[u8],
+    in alpn: Slice[u8],
+    in params: Slice[u8],
+    in nonce: Slice[u8],
+    in share: Slice[u8],
+    now_ms: u64,
+    early: bool
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[TicketError]] {
+    let obfuscated = (age(in t, false, in name, in alpn, now_ms) +% t.age_add) & AGE_MASK;
+    let requested = early && t.early;
+    let mut hello = build_hello(
+        t.cipher,
+        in nonce,
+        in share,
+        in name,
+        in alpn,
+        in params,
+        true,
+        in t.identity.as_slice(),
+        obfuscated,
+        requested
+    );
+    let at = hello.len() -% t.psk.len();
+    let truncated = at -% BINDER_PREFIX;
+    let mut mac = binder(in t.psk.as_slice(), in hello[0..truncated]);
+    let ok = hello.try_copy_from(at, in mac.as_slice());
+    erase(inout mac);
+    if !ok || hello.len() > MAX_FLIGHT {
+        Fail::raise(TicketError::InvalidTicketSize);
+    }
+    if requested {
+        state.early_tx = sealer_new(1, t.cipher, 0);
+        state.early = early_traffic(in t.psk.as_slice(), in hello.as_slice());
+    }
+    state.offered = requested;
+    state.supports_tickets = true;
+    state.name.extend(in name);
+    state.server_params.extend(in t.server_params.as_slice());
+    swap(inout state.peer_chain, inout t.peer_chain);
+    swap(inout state.peer_spans, inout t.peer_spans);
+    state.psk = replace(inout t.psk, ChunkSeq::new[u8]());
+    hello
+}
+
+pub fn limits_valid(
+    in previous: Slice[u8],
+    in current: Slice[u8]
+) -> bool eff [Fail[TransportParameterError]] {
+    let old = params_decode(in previous, true);
+    let new = params_decode(in current, true);
+    new.initial_max_data >= old.initial_max_data
+        && new.initial_max_stream_data_bidi_local >= old.initial_max_stream_data_bidi_local
+        && new.initial_max_stream_data_bidi_remote >= old.initial_max_stream_data_bidi_remote
+        && new.initial_max_stream_data_uni >= old.initial_max_stream_data_uni
+        && new.initial_max_streams_bidi >= old.initial_max_streams_bidi
+        && new.initial_max_streams_uni >= old.initial_max_streams_uni
+        && new.active_connection_id_limit >= old.active_connection_id_limit
+        && new.max_datagram_frame_size >= old.max_datagram_frame_size
+}
+
+pub fn accept(
+    inout t: Ticket,
+    in peer: ClientHello,
+    in hello: Slice[u8],
+    in alpn: Slice[u8],
+    in params: Slice[u8],
+    now_ms: u64,
+    early: bool
+) -> Session eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[TransportParameterError],
+    Fail[TicketError]
+] {
+    let elapsed = age(in t, true, in peer.name.as_slice(), in alpn, now_ms);
+    if !peer.psk_dhe
+        || !t.identity.as_slice().eq(in peer.identity.as_slice())
+        || peer.truncated > hello.len()
+    {
+        Fail::raise(TicketError::TicketUnavailable);
+    }
+    let mut mac = binder(in t.psk.as_slice(), in hello[0..peer.truncated]);
+    let valid = ct_eq(in mac.as_slice(), in peer.binder.as_slice());
+    erase(inout mac);
+    if !valid {
+        Fail::raise(TicketError::InvalidTicketBinder);
+    }
+    let reported = (peer.age -% t.age_add) & AGE_MASK;
+    let timely = reported <= elapsed +% AGE_TOLERANCE_MS && elapsed <= reported +% AGE_TOLERANCE_MS;
+    let mut state = session_new();
+    state.resumed = true;
+    state.offered = peer.early;
+    state.accepted = early
+        && peer.early
+        && t.early
+        && timely
+        && limits_valid(in t.server_params.as_slice(), in params);
+    if state.accepted {
+        state.early_rx = opener_new(t.cipher);
+        state.early = early_traffic(in t.psk.as_slice(), in hello);
+    }
+    state.psk = replace(inout t.psk, ChunkSeq::new[u8]());
+    state
+}

@@ -25,6 +25,29 @@ fn read_all(r: &mut FrameReader, parts: &[&[u8]]) -> Vec<Frame> {
 }
 
 #[test]
+fn stream_types_accept_nonminimal_varints_and_leave_payload_unread() {
+    for wire in [
+        &[0x02][..],
+        &[0x40, 0x02],
+        &[0x80, 0, 0, 0x02],
+        &[0xc0, 0, 0, 0, 0, 0, 0, 0x02],
+        &[0xff; 8],
+    ] {
+        for end in 0..wire.len() {
+            assert_eq!(frame::stream_type(&wire[..end]), None);
+        }
+        let value = if wire == [0xff; 8] {
+            (1u64 << 62) - 1
+        } else {
+            2
+        };
+        let mut payload = wire.to_vec();
+        payload.extend(b"payload");
+        assert_eq!(frame::stream_type(&payload), Some((value, wire.len())));
+    }
+}
+
+#[test]
 fn frames_round_trip_split_anywhere() {
     let settings = Settings {
         qpack_max_table_capacity: 4096,

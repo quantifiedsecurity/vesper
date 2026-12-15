@@ -1,0 +1,228 @@
+// RFC 9000 §8.1. Inspect a complete Initial datagram before allocating
+// connection state. Retry tokens must validate. A stale NEW_TOKEN only
+// removes the address validation shortcut.
+use self::address::{AddressError, address_token, address_validate};
+use self::crypto_path::{retry_packet, QUIC_V1};
+use self::params::{
+    ParamSpan, MIN_UDP_PAYLOAD, TransportParameterError, params_decode, params_encode
+};
+use @vesper/warp::{
+    HdrErr, PktType, Parsed, Sp, header_parse, header_vn_version, header_write_version_negotiation
+};
+use @vesper/warp::token::TOKEN_RETRY;
+use @vesper/warp-crypto::WcErr;
+use @vesper/crypto::{CryptoError, random};
+
+pub const MIN_ORIGINAL_CID: u64 = 8;
+
+const VERSION_BYTES: u64 = 4;
+const DESTINATION_LENGTH_AT: u64 = 1 +% VERSION_BYTES;
+const DESTINATION_AT: u64 = DESTINATION_LENGTH_AT +% 1;
+const GREASE_VERSION: u32 = 0x1a2a3a4a;
+
+// RFC 8999 §5.1. Unknown versions share the invariant long-header prefix,
+// but their CIDs can be wider than v1's. The caller routes the response
+// to the datagram source without allocating any connection state.
+pub fn admit_version(
+    in datagram: Slice[u8],
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[Crypto], Fail[CryptoError], Fail[HdrErr]] {
+    if datagram.len() < MIN_UDP_PAYLOAD {
+        return 0;
+    }
+    let unknown = handle Fail[HdrErr] in {
+        let _ = header_parse(in datagram, 0);
+        false
+    } with {
+        return value => value,
+        raise(err, _) => match err {
+            HdrErr::UnsupportedVersion { .. } => true,
+            _ => false,
+        },
+    };
+    if !unknown {
+        return 0;
+    }
+    let end = DESTINATION_AT
+        +% widen_u64(match datagram.try_get(DESTINATION_LENGTH_AT) {
+            Option::Some(n) => n,
+            Option::None => return 0,
+        });
+    let start = end +% 1;
+    let last = start
+        +% widen_u64(match datagram.try_get(end) {
+            Option::Some(n) => n,
+            Option::None => return 0,
+        });
+    if last > datagram.len() {
+        return 0;
+    }
+    if dst.try_get(0) == Option::None {
+        Fail::raise(HdrErr::BufferTooSmall { needed: 1, available: 0 });
+    }
+    random(inout dst[0..1]);
+    let unused = match dst.try_get(0) {
+        Option::Some(v) => v,
+        Option::None => return 0,
+    };
+    let mut versions = ChunkSeq::new[u32]();
+    versions.push(QUIC_V1);
+    versions.push(GREASE_VERSION);
+    header_write_version_negotiation(
+        inout dst,
+        unused,
+        in datagram[start..last],
+        in datagram[(DESTINATION_AT)..end],
+        in versions.as_slice()
+    )
+}
+
+// Only use spans returned by header_parse.
+pub fn lists_v1(in datagram: Slice[u8], versions: Sp) -> bool {
+    let mut at = versions.start;
+    while at < versions.start +% versions.len {
+        if header_vn_version(in datagram, at) == QUIC_V1 {
+            return true;
+        }
+        at = at +% VERSION_BYTES;
+    }
+    false
+}
+
+pub struct Admission {
+    validated: bool,
+    retried: bool,
+    original: ChunkSeq[u8],
+    destination: ChunkSeq[u8],
+    peer: ChunkSeq[u8]
+}
+
+fn grant(
+    inout a: Admission,
+    in key: Slice[u8],
+    in ip: Slice[u8],
+    port: u16,
+    in token: Slice[u8],
+    now_ns: u64,
+    retry_ns: u64,
+    new_ns: u64
+) -> Option[AddressError] eff [Ffi[Crypto], Fail[CryptoError]] {
+    handle Fail[AddressError] in {
+        let g = address_validate(in key, in ip, port, in token, now_ns, retry_ns, new_ns);
+        a.validated = true;
+        a.retried = g.retry;
+        a.original.extend(in g.original_dcid.as_slice());
+        Option::None[AddressError]()
+    } with {
+        return v => v,
+        raise(err, _) => Option::Some(err),
+    }
+}
+
+fn require_initial(valid: bool) eff [Fail[HdrErr]] {
+    if !valid {
+        Fail::raise(HdrErr::WrongForm);
+    }
+}
+
+pub fn admit_initial(
+    in key: Slice[u8],
+    in ip: Slice[u8],
+    port: u16,
+    in datagram: Slice[u8],
+    now_ns: u64,
+    retry_ns: u64,
+    new_ns: u64
+) -> Admission eff [Ffi[Crypto], Fail[CryptoError], Fail[HdrErr], Fail[AddressError]] {
+    require_initial(datagram.len() >= MIN_UDP_PAYLOAD);
+    let h = match header_parse(in datagram, 0) {
+        Parsed::Protected { h } => h,
+        _ => return Fail::raise(AddressError::InvalidToken)
+    };
+    require_initial(h.packet_type == PktType::Initial);
+    let mut a = Admission {
+        validated: false,
+        retried: false,
+        original: ChunkSeq::new[u8](),
+        destination: ChunkSeq::new[u8](),
+        peer: ChunkSeq::new[u8]()
+    };
+    a.peer.extend(in datagram[h.scid.start..h.scid.start +% h.scid.len]);
+    a.destination.extend(in datagram[h.dcid.start..h.dcid.start +% h.dcid.len]);
+    if h.token.len != 0 {
+        let start = h.token.start;
+        let end = start +% h.token.len;
+        let result = grant(
+            inout a,
+            in key,
+            in ip,
+            port,
+            in datagram[start..end],
+            now_ns,
+            retry_ns,
+            new_ns
+        );
+        match result {
+            Option::None => {},
+            Option::Some(err) => {
+                if datagram.try_get(start) == Option::Some(TOKEN_RETRY)
+                    || err == AddressError::InvalidTokenKey
+                    || err == AddressError::InvalidPeerAddress
+                {
+                    Fail::raise(err);
+                }
+            },
+        }
+    }
+    if !a.retried {
+        a.original.extend(in datagram[h.dcid.start..h.dcid.start +% h.dcid.len]);
+    }
+    require_initial(a.original.len() >= MIN_ORIGINAL_CID);
+    a
+}
+
+pub fn admit_retry(
+    in a: Admission,
+    in key: Slice[u8],
+    in ip: Slice[u8],
+    port: u16,
+    in source: Slice[u8],
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[Crypto], Fail[CryptoError], Fail[AddressError], Fail[WcErr], Fail[HdrErr]] {
+    require_initial(!a.validated);
+    let token = address_token(in key, in ip, port, true, in a.original.as_slice(), now_ns);
+    retry_packet(
+        in a.original.as_slice(),
+        in a.peer.as_slice(),
+        in source,
+        in token.as_slice(),
+        inout dst
+    )
+}
+
+fn append(inout bytes: ChunkSeq[u8], in cid: Slice[u8]) -> ParamSpan {
+    let start = bytes.len();
+    bytes.extend(in cid);
+    ParamSpan { present: true, start, len: cid.len() }
+}
+
+// Keep the application's transport limits and address fields. The
+// authenticated DCIDs always come from this admission, never the template.
+pub fn admit_parameters(
+    in a: Admission,
+    in source: Slice[u8],
+    in template: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[TransportParameterError]] {
+    let mut p = params_decode(in template, true);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in template);
+    p.initial_source_connection_id = append(inout bytes, in source);
+    p.original_destination_connection_id = append(inout bytes, in a.original.as_slice());
+    p.retry_source_connection_id = if a.retried {
+        append(inout bytes, in a.destination.as_slice())
+    } else {
+        ParamSpan { present: false, start: 0, len: 0 }
+    };
+    params_encode(p, in bytes.as_slice(), true)
+}

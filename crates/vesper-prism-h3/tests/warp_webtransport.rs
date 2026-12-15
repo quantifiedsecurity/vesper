@@ -593,3 +593,153 @@ fn urgent_first(streams: StreamConfig) {
     }
     assert_eq!(order, [ids[1], ids[0]]);
 }
+
+#[cfg(feature = "vesper-endpoint")]
+#[path = "support/endpoint.rs"]
+mod endpoint;
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn webtransport_over_vesper_endpoint() {
+    use vesper_prism_h3::endpoint::Cipher;
+    let cipher = Cipher::ChaCha20Poly1305;
+    let mut net = endpoint::Pair::new(cipher);
+    let resumed = net.reconnect(cipher, false);
+    session_exchange(net);
+    session_exchange(resumed);
+}
+
+#[cfg(feature = "vesper-endpoint")]
+fn session_exchange(mut net: endpoint::Pair) {
+    const POLLS: usize = 2_000;
+    const SESSION_LIMIT: u64 = 2;
+    const READ: usize = 641;
+    const CLOSE_CODE: u32 = 42;
+    const UP: &[u8] = b"WebTransport to server";
+    const DOWN: &[u8] = b"WebTransport to client";
+    const CLOSE_REASON: &[u8] = b"session complete";
+
+    let config = || H3Config::default().with_webtransport(SESSION_LIMIT);
+    let mut client = ClientConnection::new(config());
+    let mut server = ServerConnection::new(config());
+    fn step(
+        net: &mut endpoint::Pair,
+        client: &mut ClientConnection,
+        server: &mut ServerConnection,
+    ) {
+        client.poll(&mut net.client);
+        server.poll(&mut net.server);
+        net.step();
+    }
+    for _ in 0..POLLS {
+        step(&mut net, &mut client, &mut server);
+        if client.peer_settings().is_some() && server.peer_settings().is_some() {
+            break;
+        }
+    }
+    assert!(client.peer_settings().unwrap().h3_datagram);
+    let request = ClientRequest::connect("prism.test", "/chat", "webtransport");
+    let sid = client.open_session(&mut net.client, &request).unwrap();
+    let mut accepted = None;
+    let mut ready = false;
+    for _ in 0..POLLS {
+        step(&mut net, &mut client, &mut server);
+        if let Some(Event::Connect(c)) = server.poll_event() {
+            assert_eq!(c.stream_id, sid);
+            accepted = Some(
+                c.responder
+                    .accept_session(&mut server, &mut net.server, vec![])
+                    .unwrap(),
+            );
+        }
+        if let Some(ClientEvent::SessionEstablished { session_id, head }) = client.poll_event() {
+            assert_eq!((session_id, head.status), (sid, 200));
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready);
+    let session = accepted.unwrap();
+    assert_eq!(
+        client.send_datagram(&mut net.client, sid, UP).unwrap(),
+        DatagramPath::Quic
+    );
+    assert_eq!(
+        server
+            .send_datagram(&mut net.server, &session, DOWN)
+            .unwrap(),
+        DatagramPath::Quic
+    );
+    let id = client.open_stream(&mut net.client, sid, true).unwrap();
+    let data = pattern(32_768, 17);
+    let mut sent = 0;
+    let mut received = vec![];
+    let mut readable = false;
+    let mut fin = false;
+    let mut delivered = (false, false);
+    for _ in 0..POLLS {
+        if sent < data.len() {
+            let n = client
+                .write_stream(&mut net.client, id, &data[sent..])
+                .unwrap();
+            sent += n;
+            if sent == data.len() {
+                client.finish_stream(&mut net.client, id).unwrap();
+            }
+        }
+        step(&mut net, &mut client, &mut server);
+        while let Some(event) = server.poll_event() {
+            match event {
+                Event::Session(SessionEvent::Datagram { session, payload }) => {
+                    assert_eq!((session, payload.as_slice()), (sid, UP));
+                    delivered.0 = true;
+                }
+                Event::Session(SessionEvent::Stream {
+                    stream_id, bidi, ..
+                }) => {
+                    assert_eq!((stream_id, bidi), (id, true));
+                    readable = true;
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        if let Some(ClientEvent::Session(SessionEvent::Datagram { session, payload })) =
+            client.poll_event()
+        {
+            assert_eq!((session, payload.as_slice()), (sid, DOWN));
+            delivered.1 = true;
+        }
+        if readable && !fin {
+            let mut out = [0; READ];
+            let r = server.read_stream(&mut net.server, id, &mut out).unwrap();
+            received.extend_from_slice(&out[..r.len]);
+            fin = r.fin;
+        }
+        if fin && delivered == (true, true) {
+            break;
+        }
+    }
+    assert_eq!(delivered, (true, true));
+    assert!(fin);
+    assert_eq!(received, data);
+    let _ = session
+        .close(&mut server, &mut net.server, CLOSE_CODE, CLOSE_REASON)
+        .unwrap();
+    for _ in 0..POLLS {
+        step(&mut net, &mut client, &mut server);
+        if let Some(ClientEvent::Session(SessionEvent::Closed {
+            session,
+            code,
+            reason,
+            reset,
+        })) = client.poll_event()
+        {
+            assert_eq!(
+                (session, code, reason.as_slice(), reset),
+                (sid, CLOSE_CODE, CLOSE_REASON, None)
+            );
+            return;
+        }
+    }
+    panic!("session close was not delivered");
+}
