@@ -1008,6 +1008,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-semver",
         "@vesper/semver, interface comparison, projection subsets and the release-version policy in Vesper, built under Stage 2 as a dependency of @vesper/semver-core, @vesper/tool-semver, @vesper/tool-publish and @vesper/doc-engine; its Rust tests are replayed from tests/goldens/semver (#7820, the Rust crate retired)",
     ),
+    (
+        "vesper-serde",
+        "@vesper/serde, the JSON, float, binary, archive, record and stage 1 codecs in Vesper, built under Stage 2 as a dependency of most tool and engine packages; its Rust tests are replayed from tests/goldens/serde and its own stage 1 tests (#7820, #7986, the Rust crate retired)",
+    ),
 ];
 
 pub fn compiler_package_probe(

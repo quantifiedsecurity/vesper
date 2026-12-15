@@ -1,0 +1,274 @@
+// @vesper/serde: stage 1 of the two-stage parser (src/simd/mod.rs and
+// src/simd/scalar.rs), in Vesper (#7986). It classifies the input in 64-byte
+// blocks into the five raw byte-class masks (backslash, quote, operator,
+// whitespace, control), derives the escaped bytes, the unescaped quotes, the
+// string interiors, the structural positions, the escape starts and the
+// control bytes inside strings, and records the positions stage 2 walks.
+//
+// Every ISA path of the Rust crate (SSE4.2, AVX2, AVX-512, NEON, SVE, RVV)
+// computed these same masks, block by block; this is the portable
+// definition they were checked against. The ISA arms were speed paths and
+// are a follow-up (#7988). The final partial block is padded with spaces, as
+// `load_masked(.., 0x20)`.
+use self::{Doc, Error, ErrorKind, Limits};
+use self::ascii::{Ascii};
+use self::helpers::escaped_mask;
+use self::index::{at, raise, utf8_valid_up_to};
+use self::stage2::{stage2_admit, stage2_build};
+
+pub const BLOCK_BYTES: u64 = 64;
+const LAST_BIT: u64 = 63;
+const ALL_ONES: u64 = 0xffffffffffffffff;
+// An absent position (`Option::None` in the Rust index).
+const NONE: u64 = 0xffffffffffffffff;
+// Positions are `u32`, so one document is below 4 GiB: `u32::MAX - 64`.
+const MAX_INDEX_INPUT: u64 = 4294967231;
+// Words of one block's record in `stage1_blocks`.
+pub const BLOCK_WORDS: u64 = 11;
+// The prefix-XOR cascade's shifts.
+const XOR_SHIFT_1: u64 = 1;
+const XOR_SHIFT_2: u64 = 2;
+const XOR_SHIFT_4: u64 = 4;
+const XOR_SHIFT_8: u64 = 8;
+const XOR_SHIFT_16: u64 = 16;
+const XOR_SHIFT_32: u64 = 32;
+
+// Byte classes of one block; bit `i` describes byte `i` (`RawMasks`).
+copy struct Raw {
+    backslash: u64,
+    quote: u64,
+    op: u64,
+    whitespace: u64,
+    control: u64
+}
+
+// Everything stage 1 derives for one block (`BlockMasks`).
+copy struct Block {
+    raw: Raw,
+    escaped: u64,
+    quotes: u64,
+    in_string: u64,
+    structurals: u64,
+    escape_starts: u64,
+    string_controls: u64
+}
+
+// The carries between blocks (`Carry`): all-ones or zero for the string
+// state, the low bit for the scalar run.
+copy struct Carry {
+    escaped: bool,
+    in_string: u64,
+    scalar: u64
+}
+
+// The stage 1 index: what `StructuralIndex` holds after a build.
+pub struct Stage1 {
+    pub structurals: ChunkSeq[u32],
+    pub escapes: ChunkSeq[u32],
+    // The first control byte inside a string, or NONE.
+    pub control: u64,
+    // The position of the first entry that did not fit, or NONE.
+    pub truncated: u64,
+    pub unclosed: bool
+}
+
+fn ones(x: u64) -> u64 {
+    widen_u64(count_ones_u64(x))
+}
+
+fn tz(x: u64) -> u64 {
+    // The count of the ones below the lowest set bit.
+    let low = x & wrapping_sub(0, x);
+    ones(wrapping_sub(low, 1))
+}
+
+// `classify`: the five masks of the block at `base`, padded with spaces.
+fn classify(in input: Slice[u8], base: u64) -> Raw {
+    let n = input.len();
+    let mut m = Raw { backslash: 0, quote: 0, op: 0, whitespace: 0, control: 0 };
+    for i in 0..BLOCK_BYTES {
+        let p = wrapping_add(base, i);
+        let b = if p < n { at(in input, p) } else { Ascii::Space };
+        let bit = bit_shl(1, i);
+        if b == Ascii::Backslash {
+            m.backslash = m.backslash | bit;
+        } else if b == Ascii::Quote {
+            m.quote = m.quote | bit;
+        } else if b == Ascii::Lbrace
+            || b == Ascii::Rbrace
+            || b == Ascii::Lbracket
+            || b == Ascii::Rbracket
+            || b == Ascii::Colon
+            || b == Ascii::Comma
+        {
+            m.op = m.op | bit;
+        }
+        if b == Ascii::Space || b == Ascii::Tab || b == Ascii::Lf || b == Ascii::Cr {
+            m.whitespace = m.whitespace | bit;
+        }
+        if b < Ascii::Space {
+            m.control = m.control | bit;
+        }
+    }
+    m
+}
+
+// `prefix_xor_shifts`: bit `i` is the parity of bits `0..=i`.
+fn prefix_xor(x0: u64) -> u64 {
+    let mut x = x0;
+    x = x ^ bit_shl(x, XOR_SHIFT_1);
+    x = x ^ bit_shl(x, XOR_SHIFT_2);
+    x = x ^ bit_shl(x, XOR_SHIFT_4);
+    x = x ^ bit_shl(x, XOR_SHIFT_8);
+    x = x ^ bit_shl(x, XOR_SHIFT_16);
+    x ^ bit_shl(x, XOR_SHIFT_32)
+}
+
+fn not(x: u64) -> u64 {
+    x ^ ALL_ONES
+}
+
+// `reference_block` / `block_quotes` + `block_finish`.
+fn block_step(raw: Raw, inout carry: Carry) -> Block {
+    let (escaped, escape_carry) = escaped_mask(raw.backslash, carry.escaped);
+    carry.escaped = escape_carry;
+    let quotes = raw.quote & not(escaped);
+    let in_string = prefix_xor(quotes) ^ carry.in_string;
+    carry.in_string = if bit_shr(in_string, LAST_BIT) == 1 {
+        ALL_ONES
+    } else {
+        0
+    };
+    let string_tail = in_string ^ quotes;
+    let scalar = not(raw.op | raw.whitespace);
+    let non_quote_scalar = scalar & not(quotes);
+    let follows_scalar = bit_shl(non_quote_scalar, 1) | carry.scalar;
+    carry.scalar = bit_shr(non_quote_scalar, LAST_BIT);
+    let scalar_start = scalar & not(follows_scalar);
+    let closing_quotes = quotes & not(in_string);
+    let structurals = ((raw.op | scalar_start) & not(string_tail)) | closing_quotes;
+    Block {
+        raw: raw,
+        escaped: escaped,
+        quotes: quotes,
+        in_string: in_string,
+        structurals: structurals,
+        escape_starts: raw.backslash & not(escaped) & string_tail,
+        string_controls: raw.control & string_tail
+    }
+}
+
+// `stage1_blocks`: the blocks' masks, `BLOCK_WORDS` words each in the order
+// of `Block` (raw masks first), for differential tests.
+pub fn stage1_blocks(in input: Slice[u8]) -> ChunkSeq[u64] {
+    let n = input.len();
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut carry = Carry { escaped: false, in_string: 0, scalar: 0 };
+    let mut base: u64 = 0;
+    loop {
+        if base >= n {
+            break;
+        }
+        let m = block_step(classify(in input, base), inout carry);
+        words.push(m.raw.backslash);
+        words.push(m.raw.quote);
+        words.push(m.raw.op);
+        words.push(m.raw.whitespace);
+        words.push(m.raw.control);
+        words.push(m.escaped);
+        words.push(m.quotes);
+        words.push(m.in_string);
+        words.push(m.structurals);
+        words.push(m.escape_starts);
+        words.push(m.string_controls);
+        base = wrapping_add(base, BLOCK_BYTES);
+    }
+    words
+}
+
+fn push_positions(inout dst: ChunkSeq[u32], bits0: u64, base: u64) {
+    let mut bits = bits0;
+    loop {
+        if bits == 0 {
+            break;
+        }
+        dst.push(wrapping_u32(wrapping_add(base, tz(bits))));
+        bits = bits & wrapping_sub(bits, 1);
+    }
+}
+
+// `StructuralIndex::build` for `Isa::Scalar` (and so every ISA): stage 1
+// over `input`, keeping at most `max_entries` structural and escape
+// positions in total. Invalid UTF-8 is the only error here; string control
+// bytes, an unclosed string and truncation are recorded for stage 2.
+pub fn stage1_build(in input: Slice[u8], max_entries: u64) -> Stage1 eff [Fail[Error]] {
+    let n = input.len();
+    if n > MAX_INDEX_INPUT {
+        raise(ErrorKind::InputLimit, 0);
+    }
+    let mut s = Stage1 {
+        structurals: ChunkSeq::new[u32](),
+        escapes: ChunkSeq::new[u32](),
+        control: NONE,
+        truncated: NONE,
+        unclosed: false
+    };
+    let mut carry = Carry { escaped: false, in_string: 0, scalar: 0 };
+    let mut base: u64 = 0;
+    loop {
+        if base >= n {
+            break;
+        }
+        let m = block_step(classify(in input, base), inout carry);
+        // `Sink::push`.
+        if m.string_controls != 0 && s.control == NONE {
+            s.control = wrapping_add(base, tz(m.string_controls));
+        }
+        if s.truncated == NONE {
+            let mut bits = m.structurals;
+            let mut esc = m.escape_starts;
+            let count = wrapping_add(ones(bits), ones(esc));
+            if count != 0 {
+                let used = wrapping_add(s.structurals.len(), s.escapes.len());
+                if wrapping_add(used, count) > max_entries {
+                    // Keep the entries before the first one over the limit.
+                    let mut rest = bits | esc;
+                    for _ in 0..wrapping_sub(max_entries, used) {
+                        rest = rest & wrapping_sub(rest, 1);
+                    }
+                    let cut = tz(rest);
+                    s.truncated = wrapping_add(base, cut);
+                    let keep = wrapping_sub(bit_shl(1, cut), 1);
+                    bits = bits & keep;
+                    esc = esc & keep;
+                }
+                push_positions(inout s.structurals, bits, base);
+                push_positions(inout s.escapes, esc, base);
+            }
+        }
+        base = wrapping_add(base, BLOCK_BYTES);
+    }
+    let valid = utf8_valid_up_to(in input, 0, n);
+    if valid != n {
+        raise(ErrorKind::Utf8, valid);
+    }
+    s.unclosed = carry.in_string != 0;
+    s
+}
+
+// `IndexedJson::parse_with_isa`: admission, stage 1, then stage 2 over the
+// index. The tape, work and errors are those of the scalar parser.
+pub fn parse_two_stage(inout doc: Doc, in input: Slice[u8], lim: Limits) -> Unit eff [Fail[Error]] {
+    let entries = stage2_admit(input.len(), lim);
+    let s = stage1_build(in input, entries);
+    stage2_build(
+        inout doc,
+        in input,
+        in s.structurals.as_slice(),
+        in s.escapes.as_slice(),
+        s.control,
+        s.truncated,
+        s.unclosed,
+        lim
+    );
+}

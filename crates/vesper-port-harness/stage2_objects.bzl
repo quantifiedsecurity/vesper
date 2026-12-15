@@ -47,7 +47,6 @@ STAGE2_OBJECTS = [
     "warp",
     "wheel",
     "target",
-    "serde",
     "chorus",
     "tcp",
     "quarry",

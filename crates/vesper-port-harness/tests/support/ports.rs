@@ -160,13 +160,6 @@ pub const PORTS: &[Port] = &[
     ),
     ("vesper-quarry", "quarry", VESPER, None, B),
     ("vesper-resonance", "resonance", VESPER, None, B),
-    (
-        "vesper-serde",
-        "serde",
-        VESPER,
-        Some("crate::port_types"),
-        B,
-    ),
     ("vesper-silicon", "silicon", VESPER, None, B),
     ("vesper-simpulse", "simpulse", VESPER, None, B),
     ("vesper-span", "span", VESPER, CRATE_PORT, B),

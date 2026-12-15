@@ -2,7 +2,7 @@
 -- Formalizes `TelemetryPoint` NDJSON/JSON schema roundtrip soundness
 -- (`JsonSpec.decodeTelemetryPoint (JsonSpec.encodeTelemetryPoint pt) = .ok pt`),
 -- unknown-field tolerance, and fail-closed rejection on missing or out-of-range
--- fields matching `crates/vesper-serde/src/tiles.rs`.
+-- fields matching `packages/vesper-serde/src/records.ves`.
 --
 -- No `sorry`, no `admit`, and no custom axioms are used.
 
@@ -10,7 +10,7 @@ namespace Vesper.SimdJsonRoundtrip
 
 /-- Inline string bounded by UTF-8 encoded byte length (`≤ 32` bytes),
     matching `InlineStr32::new` and the 32-byte decoder scratch buffer in
-    `crates/vesper-serde/src/tiles.rs`. -/
+    `packages/vesper-serde/src/records.ves`. -/
 structure InlineStr32 where
   text    : String
   byte_le : text.utf8ByteSize ≤ 32

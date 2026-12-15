@@ -1,0 +1,664 @@
+// Tests of stage 1 (`stage1.ves`) against the Rust crate's answers, recorded
+// at tag `rust-compiler-final` (data/stage1_*.golden; the recorder also asserted
+// every ISA path of the Rust crate equal to the scalar one, so these are the
+// answers of all of them). Lines are tab-separated; `-` is an empty field;
+// inputs are hex. Replaces tests/simd_stage1.rs, tests/simd_stage2.rs,
+// tests/json_test_suite.rs (verdicts) and the
+// stage 1 parts of tests/lean_models.rs's differentials.
+//
+// - stage1_masks.golden: input, UTF-8 verdict, the 11 mask words per block (hex).
+// - stage1_utf8.golden: input, offset of the first invalid byte or `-`.
+// - stage1_index.golden: input, `max_entries`, then `E Kind offset` or
+//   `O structurals escapes control truncated unclosed`.
+// - stage1_suite.golden: the 316 JSONTestSuite files (hex, name, answer as in stage1_parse).
+// - stage1_parse.golden: input, `max_index_bytes`, then `E Kind offset` or
+//   `O tokens work` of `IndexedJson::parse_with_isa`; the tape must also be
+//   the scalar parser's.
+test {
+    use self::{Doc, Error, ErrorKind, Limits, Token};
+    use self::index::{parse_document, tok, utf8_valid_up_to};
+    use self::stage1::{BLOCK_BYTES, BLOCK_WORDS, parse_two_stage, stage1_blocks, stage1_build};
+
+    const TAB: u8 = 9;
+    const NEWLINE: u8 = 10;
+    const SPACE: u8 = 32;
+    const COMMA: u8 = 44;
+    const DASH: u8 = 45;
+    const ASCII_ZERO: u8 = 48;
+    const ASCII_NINE: u8 = 57;
+    const ASCII_LOWER_A: u8 = 97;
+    const ASCII_UPPER_A: u8 = 65;
+    // First byte of a recorded failure (`E Kind offset`), `E` in ASCII.
+    const FAILED_TAG: u8 = 69;
+    const DECIMAL: u64 = 10;
+    const HEX: u64 = 16;
+    const HEX_LETTER_BASE: u64 = 10;
+    const NONE: u64 = 0xffffffffffffffff;
+    // The recorded Rust `Limits::default()` apart from `max_index_bytes`.
+    const MAX_INPUT_BYTES: u64 = 1048576;
+    const MAX_DEPTH: u64 = 64;
+    const MAX_TOKENS: u64 = 65536;
+    const MAX_STRING_BYTES: u64 = 262144;
+    const MAX_TOTAL_STRING_BYTES: u64 = 1048576;
+    const MAX_WORK: u64 = 16777216;
+    const MAX_INDEX_BYTES: u64 = 4194304;
+    // The JSONTestSuite run raises the depth limit; its two generated cases.
+    const SUITE_MAX_DEPTH: u64 = 128;
+    const SUITE_ARRAY_OPENERS: u64 = 100000;
+    const SUITE_OBJECT_OPENERS: u64 = 50000;
+    const SUITE_ARRAY_OFFSET: u64 = 128;
+    const SUITE_OBJECT_OFFSET: u64 = 320;
+    // `ErrorKind::DepthLimit` in `kind_code`.
+    const DEPTH_LIMIT_KIND: u64 = 6;
+    const OPEN_BRACKET: u8 = 91;
+    const OPEN_BRACE: u8 = 123;
+    const QUOTE: u8 = 34;
+    const COLON: u8 = 58;
+
+    fn masks_data() -> Str {
+        include_str("data/stage1_masks.golden")
+    }
+
+    fn utf8_data() -> Str {
+        include_str("data/stage1_utf8.golden")
+    }
+
+    fn index_data() -> Str {
+        include_str("data/stage1_index.golden")
+    }
+
+    fn suite_data() -> Str {
+        include_str("data/stage1_suite.golden")
+    }
+
+    fn parse_data() -> Str {
+        include_str("data/stage1_parse.golden")
+    }
+
+    fn byte(in b: Slice[u8], i: u64) -> u8 {
+        match b.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => 0
+        }
+    }
+
+    // The first position in `from..end` holding `stop`, or `end`.
+    fn stop_at(in b: Slice[u8], from: u64, end: u64, stop: u8) -> u64 {
+        let mut i = from;
+        loop {
+            if i >= end || byte(in b, i) == stop {
+                return i;
+            }
+            i = wrapping_add(i, 1);
+        }
+        end
+    }
+
+    fn hex_digit(c: u8) -> u64 {
+        if c >= ASCII_LOWER_A {
+            wrapping_add(widen_u64(wrapping_sub(c, ASCII_LOWER_A)), HEX_LETTER_BASE)
+        } else if c >= ASCII_UPPER_A {
+            wrapping_add(widen_u64(wrapping_sub(c, ASCII_UPPER_A)), HEX_LETTER_BASE)
+        } else {
+            widen_u64(wrapping_sub(c, ASCII_ZERO))
+        }
+    }
+
+    fn hex_u64(in b: Slice[u8], a: u64, e: u64) -> u64 {
+        let mut v: u64 = 0;
+        for i in a..e {
+            v = wrapping_add(wrapping_mul(v, HEX), hex_digit(byte(in b, i)));
+        }
+        v
+    }
+
+    fn dec_u64(in b: Slice[u8], a: u64, e: u64) -> u64 {
+        let mut v: u64 = 0;
+        for i in a..e {
+            v = wrapping_add(
+                wrapping_mul(v, DECIMAL),
+                widen_u64(wrapping_sub(byte(in b, i), ASCII_ZERO))
+            );
+        }
+        v
+    }
+
+    // A decimal field that may be `-` (absent).
+    fn dec_or_none(in b: Slice[u8], a: u64, e: u64) -> u64 {
+        if wrapping_sub(e, a) == 1 && byte(in b, a) == DASH {
+            NONE
+        } else {
+            dec_u64(in b, a, e)
+        }
+    }
+
+    // The bytes of a hex field (`-` is empty).
+    fn hex_bytes(in b: Slice[u8], a: u64, e: u64) -> ChunkSeq[u8] {
+        let mut res: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if wrapping_sub(e, a) == 1 && byte(in b, a) == DASH {
+            return res;
+        }
+        let mut i = a;
+        loop {
+            if i >= e {
+                break;
+            }
+            let hi = hex_digit(byte(in b, i));
+            let lo = hex_digit(byte(in b, wrapping_add(i, 1)));
+            res.push(wrapping_u8(wrapping_add(wrapping_mul(hi, HEX), lo)));
+            i = wrapping_add(i, 2);
+        }
+        res
+    }
+
+    // A comma-separated list in `a..e`, hex or decimal (`-` is empty).
+    fn list(in b: Slice[u8], a: u64, e: u64, hex: bool) -> ChunkSeq[u64] {
+        let mut res: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if wrapping_sub(e, a) == 1 && byte(in b, a) == DASH {
+            return res;
+        }
+        let mut from = a;
+        loop {
+            let to = stop_at(in b, from, e, COMMA);
+            if hex {
+                res.push(hex_u64(in b, from, to));
+            } else {
+                res.push(dec_u64(in b, from, to));
+            }
+            if to >= e {
+                break;
+            }
+            from = wrapping_add(to, 1);
+        }
+        res
+    }
+
+    fn same_words(in x: ChunkSeq[u64], in y: ChunkSeq[u64]) -> bool {
+        if x.len() != y.len() {
+            return false;
+        }
+        for i in 0..x.len() {
+            if x.try_get(i) != y.try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn same_positions(in x: ChunkSeq[u32], in y: ChunkSeq[u64]) -> bool {
+        if x.len() != y.len() {
+            return false;
+        }
+        for i in 0..x.len() {
+            let want = match y.try_get(i) {
+                Option::Some(v) => v,
+                Option::None => NONE
+            };
+            let got = match x.try_get(i) {
+                Option::Some(v) => widen_u64(v),
+                Option::None => NONE
+            };
+            if want != got {
+                return false;
+            }
+        }
+        true
+    }
+
+    // The ordinal of an error kind (its declaration order).
+    fn kind_code(k: ErrorKind) -> u64 {
+        match k {
+            ErrorKind::Syntax => 0,
+            ErrorKind::Utf8 => 1,
+            ErrorKind::Escape => 2,
+            ErrorKind::Number => 3,
+            ErrorKind::DuplicateKey => 4,
+            ErrorKind::InputLimit => 5,
+            ErrorKind::DepthLimit => 6,
+            ErrorKind::TokenLimit => 7,
+            ErrorKind::StringLimit => 8,
+            ErrorKind::WorkLimit => 9,
+            ErrorKind::AllocationLimit => 10,
+            ErrorKind::AllocationFailed => 11,
+            ErrorKind::ScratchTooSmall => 12,
+            ErrorKind::OutputTooSmall => 13,
+            ErrorKind::OutputLimit => 14,
+            ErrorKind::Overflow => 15,
+            ErrorKind::Type => 16,
+            ErrorKind::End => 17,
+            ErrorKind::IsaUnavailable => 18
+        }
+    }
+
+    // The name of the error kind with ordinal `code`.
+    fn kind_name(code: u64) -> Str {
+        if code == 0 {
+            "Syntax"
+        } else if code == 1 {
+            "Utf8"
+        } else if code == 2 {
+            "Escape"
+        } else if code == 3 {
+            "Number"
+        } else if code == 4 {
+            "DuplicateKey"
+        } else if code == 5 {
+            "InputLimit"
+        } else if code == 6 {
+            "DepthLimit"
+        } else if code == 7 {
+            "TokenLimit"
+        } else if code == 8 {
+            "StringLimit"
+        } else if code == 9 {
+            "WorkLimit"
+        } else if code == 10 {
+            "AllocationLimit"
+        } else if code == 11 {
+            "AllocationFailed"
+        } else if code == 12 {
+            "ScratchTooSmall"
+        } else if code == 13 {
+            "OutputTooSmall"
+        } else if code == 14 {
+            "OutputLimit"
+        } else if code == 15 {
+            "Overflow"
+        } else if code == 16 {
+            "Type"
+        } else if code == 17 {
+            "End"
+        } else {
+            "IsaUnavailable"
+        }
+    }
+
+    // The error kinds, and no kind matches `NO_KIND`.
+    const KINDS: u64 = 19;
+    const NO_KIND: u64 = 0xffffffffffffffff;
+
+    // Is `a..e` the text `s`?
+    fn is_text(in b: Slice[u8], a: u64, e: u64, in s: Str) -> bool {
+        let t = s.as_bytes();
+        if wrapping_sub(e, a) != t.len() {
+            return false;
+        }
+        for i in 0..t.len() {
+            if byte(in b, wrapping_add(a, i)) != byte(in t, i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // The ordinal of the recorded error kind `Kind offset` in `a..e`.
+    fn recorded_kind(in b: Slice[u8], a: u64, e: u64) -> u64 {
+        let kind_end = stop_at(in b, a, e, SPACE);
+        for code in 0..KINDS {
+            if is_text(in b, a, kind_end, kind_name(code)) {
+                return code;
+            }
+        }
+        NO_KIND
+    }
+
+    // The offset of the recorded error `Kind offset` in `a..e`.
+    fn recorded_offset(in b: Slice[u8], a: u64, e: u64) -> u64 {
+        let kind_end = stop_at(in b, a, e, SPACE);
+        dec_u64(in b, wrapping_add(kind_end, 1), e)
+    }
+
+    // The limits of the JSONTestSuite run: the defaults with depth 128.
+    fn suite_limits() -> Limits {
+        let mut lim = limits(MAX_INDEX_BYTES);
+        lim.max_depth = SUITE_MAX_DEPTH;
+        lim
+    }
+
+    // `input` fails with the depth limit at `offset`.
+    fn depth_limit_at(in input: Slice[u8], offset: u64) -> bool {
+        let mut doc = Doc { tokens: ChunkSeq::new[Token](), capacity: 0, work: 0, entries: 0 };
+        handle Fail[Error] in {
+            parse_two_stage(inout doc, in input, suite_limits());
+            false
+        } with {
+            return result => result,
+            raise(error, _continuation) =>
+                kind_code(error.kind) == DEPTH_LIMIT_KIND && error.offset == offset
+        }
+    }
+
+    fn limits(max_index_bytes: u64) -> Limits {
+        Limits {
+            max_input_bytes: MAX_INPUT_BYTES,
+            max_depth: MAX_DEPTH,
+            max_tokens: MAX_TOKENS,
+            max_string_bytes: MAX_STRING_BYTES,
+            max_total_string_bytes: MAX_TOTAL_STRING_BYTES,
+            max_work: MAX_WORK,
+            max_index_bytes: max_index_bytes
+        }
+    }
+
+    // ------------------------------------------------------------ masks
+
+    fn masks(first: u64, end: u64) -> bool {
+        let d = masks_data();
+        let b = d.as_bytes();
+        let n = b.len();
+        let mut line: u64 = 0;
+        let mut case: u64 = 0;
+        loop {
+            if line >= n || case >= end {
+                break;
+            }
+            let eol = stop_at(in b, line, n, NEWLINE);
+            if case >= first {
+                let t1 = stop_at(in b, line, eol, TAB);
+                let t2 = stop_at(in b, wrapping_add(t1, 1), eol, TAB);
+                let input = hex_bytes(in b, line, t1);
+                let utf8_ok = byte(in b, wrapping_add(t1, 1)) == ASCII_ZERO + 1;
+                let want = list(in b, wrapping_add(t2, 1), eol, true);
+                let got = stage1_blocks(in input.as_slice());
+                if !same_words(in got, in want) {
+                    return false;
+                }
+                if wrapping_mul(wrapping_div_blocks(input.len()), BLOCK_WORDS) != got.len() {
+                    return false;
+                }
+                let valid = utf8_valid_up_to(in input.as_slice(), 0, input.len()) == input.len();
+                if valid != utf8_ok {
+                    return false;
+                }
+            }
+            case = wrapping_add(case, 1);
+            line = wrapping_add(eol, 1);
+        }
+        case == end
+    }
+
+    // The 64-byte blocks of `len` bytes, the last one partial.
+    fn wrapping_div_blocks(len: u64) -> u64 {
+        wrapping_add(len, wrapping_sub(BLOCK_BYTES, 1)) / BLOCK_BYTES
+    }
+
+    fn test_stage1_masks_1() -> bool {
+        masks(0, 100)
+    }
+
+    fn test_stage1_masks_2() -> bool {
+        masks(100, 360)
+    }
+
+    fn test_stage1_masks_3() -> bool {
+        masks(360, 480)
+    }
+
+    fn test_stage1_masks_4() -> bool {
+        masks(480, 594)
+    }
+
+    // ------------------------------------------------------------ UTF-8
+
+    fn test_stage1_utf8_offsets() -> bool {
+        let d = utf8_data();
+        let b = d.as_bytes();
+        let n = b.len();
+        let mut line: u64 = 0;
+        let mut cases: u64 = 0;
+        loop {
+            if line >= n {
+                break;
+            }
+            let eol = stop_at(in b, line, n, NEWLINE);
+            let t1 = stop_at(in b, line, eol, TAB);
+            let input = hex_bytes(in b, line, t1);
+            let want = dec_or_none(in b, wrapping_add(t1, 1), eol);
+            let valid = utf8_valid_up_to(in input.as_slice(), 0, input.len());
+            let got = if valid == input.len() { NONE } else { valid };
+            if got != want {
+                return false;
+            }
+            cases = wrapping_add(cases, 1);
+            line = wrapping_add(eol, 1);
+        }
+        cases > 0
+    }
+
+    // ------------------------------------------------------------ index
+
+    // Stage 1 over `input` answers the recorded outcome: an error of kind
+    // `want_kind` at `want_offset` when `failed`, else the recorded index.
+    fn index_case(
+        in input: Slice[u8],
+        max_entries: u64,
+        failed: bool,
+        want_kind: u64,
+        want_offset: u64,
+        in want_structurals: ChunkSeq[u64],
+        in want_escapes: ChunkSeq[u64],
+        want_control: u64,
+        want_truncated: u64,
+        want_unclosed: bool
+    ) -> bool {
+        handle Fail[Error] in {
+            let s = stage1_build(in input, max_entries);
+            !failed
+                && same_positions(in s.structurals, in want_structurals)
+                && same_positions(in s.escapes, in want_escapes)
+                && s.control == want_control
+                && s.truncated == want_truncated
+                && s.unclosed == want_unclosed
+        } with {
+            return result => result,
+            raise(error, _continuation) =>
+                failed && kind_code(error.kind) == want_kind && error.offset == want_offset
+        }
+    }
+
+    fn index(first: u64, end: u64) -> bool {
+        let d = index_data();
+        let b = d.as_bytes();
+        let n = b.len();
+        let mut line: u64 = 0;
+        let mut case: u64 = 0;
+        loop {
+            if line >= n || case >= end {
+                break;
+            }
+            let eol = stop_at(in b, line, n, NEWLINE);
+            if case >= first {
+                let t1 = stop_at(in b, line, eol, TAB);
+                let t2 = stop_at(in b, wrapping_add(t1, 1), eol, TAB);
+                let input = hex_bytes(in b, line, t1);
+                let max_entries = dec_u64(in b, wrapping_add(t1, 1), t2);
+                let res = wrapping_add(t2, 1);
+                let failed = byte(in b, res) == FAILED_TAG;
+                let want_kind = recorded_kind(in b, wrapping_add(res, 2), eol);
+                let want_offset = recorded_offset(in b, wrapping_add(res, 2), eol);
+                // The five recorded answers' fields.
+                let f1 = stop_at(in b, wrapping_add(res, 2), eol, SPACE);
+                let f2 = stop_at(in b, wrapping_add(f1, 1), eol, SPACE);
+                let f3 = stop_at(in b, wrapping_add(f2, 1), eol, SPACE);
+                let f4 = stop_at(in b, wrapping_add(f3, 1), eol, SPACE);
+                let want_structurals = list(in b, wrapping_add(res, 2), f1, false);
+                let want_escapes = list(in b, wrapping_add(f1, 1), f2, false);
+                let want_control = dec_or_none(in b, wrapping_add(f2, 1), f3);
+                let want_truncated = dec_or_none(in b, wrapping_add(f3, 1), f4);
+                let want_unclosed = byte(in b, wrapping_add(f4, 1)) == ASCII_ZERO + 1;
+                let ok = index_case(
+                    in input.as_slice(),
+                    max_entries,
+                    failed,
+                    want_kind,
+                    want_offset,
+                    in want_structurals,
+                    in want_escapes,
+                    want_control,
+                    want_truncated,
+                    want_unclosed
+                );
+                if !ok {
+                    return false;
+                }
+            }
+            case = wrapping_add(case, 1);
+            line = wrapping_add(eol, 1);
+        }
+        case == end
+    }
+
+    fn test_stage1_index_1() -> bool {
+        index(0, 160)
+    }
+
+    fn test_stage1_index_2() -> bool {
+        index(160, 305)
+    }
+
+    // ------------------------------------------------------------ parse
+
+    fn same_tapes(in x: Doc, in y: Doc) -> bool {
+        if x.tokens.len() != y.tokens.len() || x.work != y.work || x.entries != y.entries {
+            return false;
+        }
+        for i in 0..x.tokens.len() {
+            let p = tok(in x.tokens, i);
+            let q = tok(in y.tokens, i);
+            if p != q {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Both parsers over `input` give the recorded outcome and the same tape.
+    fn parse_case(
+        in input: Slice[u8],
+        lim: Limits,
+        failed: bool,
+        want_kind: u64,
+        want_offset: u64,
+        want_tokens: u64,
+        want_work: u64
+    ) -> bool {
+        let mut two = Doc { tokens: ChunkSeq::new[Token](), capacity: 0, work: 0, entries: 0 };
+        let mut one = Doc { tokens: ChunkSeq::new[Token](), capacity: 0, work: 0, entries: 0 };
+        let two_ok = handle Fail[Error] in {
+            parse_two_stage(inout two, in input, lim);
+            !failed && two.tokens.len() == want_tokens && two.work == want_work
+        } with {
+            return result => result,
+            raise(error, _continuation) =>
+                failed && kind_code(error.kind) == want_kind && error.offset == want_offset
+        };
+        if !two_ok {
+            return false;
+        }
+        // The scalar parser builds the same tape or fails alike.
+        handle Fail[Error] in {
+            parse_document(inout one, in input, lim);
+            !failed && same_tapes(in one, in two)
+        } with {
+            return result => result,
+            raise(error, _continuation) => failed
+        }
+    }
+
+    // `end - first` rows of a recorded parse file: `hex`, then the index
+    // budget (or, in the suite file, the name of the JSONTestSuite case, which
+    // runs with the suite's depth limit), then the answer.
+    fn replay_parse(in d: Str, first: u64, end: u64, suite: bool) -> bool {
+        let b = d.as_bytes();
+        let n = b.len();
+        let mut line: u64 = 0;
+        let mut case: u64 = 0;
+        loop {
+            if line >= n || case >= end {
+                break;
+            }
+            let eol = stop_at(in b, line, n, NEWLINE);
+            if case >= first {
+                let t1 = stop_at(in b, line, eol, TAB);
+                let t2 = stop_at(in b, wrapping_add(t1, 1), eol, TAB);
+                let input = hex_bytes(in b, line, t1);
+                let mut lim = suite_limits();
+                if !suite {
+                    lim = limits(dec_u64(in b, wrapping_add(t1, 1), t2));
+                }
+                let res = wrapping_add(t2, 1);
+                let failed = byte(in b, res) == FAILED_TAG;
+                let want_kind = recorded_kind(in b, wrapping_add(res, 2), eol);
+                let want_offset = recorded_offset(in b, wrapping_add(res, 2), eol);
+                let f1 = stop_at(in b, wrapping_add(res, 2), eol, SPACE);
+                let want_tokens = dec_u64(in b, wrapping_add(res, 2), f1);
+                let want_work = dec_u64(in b, wrapping_add(f1, 1), eol);
+                let ok = parse_case(
+                    in input.as_slice(),
+                    lim,
+                    failed,
+                    want_kind,
+                    want_offset,
+                    want_tokens,
+                    want_work
+                );
+                let agree = ok;
+                if !agree {
+                    return false;
+                }
+            }
+            case = wrapping_add(case, 1);
+            line = wrapping_add(eol, 1);
+        }
+        case == end
+    }
+
+    fn test_stage1_parse_1() -> bool {
+        replay_parse(parse_data(), 0, 130, false)
+    }
+
+    fn test_stage1_parse_2() -> bool {
+        replay_parse(parse_data(), 130, 260, false)
+    }
+
+    fn test_stage1_parse_3() -> bool {
+        replay_parse(parse_data(), 260, 370, false)
+    }
+
+    // The 316 JSONTestSuite files (tests/json_test_suite.rs): every y_ file
+    // parses (but the two duplicate-key ones, rejected by policy), every n_
+    // file fails, the i_ files as the Rust crate answered; each answer is the
+    // one all of the Rust crate's stage 1 paths gave.
+    fn test_json_test_suite_1() -> bool {
+        replay_parse(suite_data(), 0, 110, true)
+    }
+
+    fn test_json_test_suite_2() -> bool {
+        replay_parse(suite_data(), 110, 220, true)
+    }
+
+    fn test_json_test_suite_3() -> bool {
+        replay_parse(suite_data(), 220, 316, true)
+    }
+
+    // The two generated JSONTestSuite cases of the Rust test: 100,000 opening
+    // brackets and 50,000 `[{"":` repeats end in the depth limit at the
+    // recorded offsets.
+    fn test_json_test_suite_deep_openers() -> bool {
+        let mut arrays: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut objects: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for _ in 0..SUITE_ARRAY_OPENERS {
+            arrays.push(OPEN_BRACKET);
+        }
+        for _ in 0..SUITE_OBJECT_OPENERS {
+            objects.push(OPEN_BRACKET);
+            objects.push(OPEN_BRACE);
+            objects.push(QUOTE);
+            objects.push(QUOTE);
+            objects.push(COLON);
+        }
+        objects.push(NEWLINE);
+        depth_limit_at(in arrays.as_slice(), SUITE_ARRAY_OFFSET)
+            && depth_limit_at(in objects.as_slice(), SUITE_OBJECT_OFFSET)
+    }
+}
