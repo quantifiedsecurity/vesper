@@ -128,6 +128,55 @@ fn bridge_slice_probe_preserves_conformances() {
     }
 }
 
+#[test]
+fn bridge_retained_callback_checks_helpers_and_signature() {
+    const WORKERS: &str = r#"sys library Bridge (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "dynamic", name = "c",
+    artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    callback Worker(ctx: u64) -> ForeignVal[u64];
+    fn start(retain entry: Worker) -> ForeignVal[i32];
+    fn visit(nocapture entry: Worker) -> ForeignVal[i32];
+    fn read_word(nocapture inout value: u64, addr: u64) -> ForeignVal[u64];
+}"#;
+    const REGISTER: &str = "pub fn register() -> i32 eff [Ffi[Bridge]] { Bridge::start(worker) }";
+    const SCALAR: &str = r#"
+fn read(ctx: u64) -> u64 eff [Ffi[Bridge]] {
+    let mut value: u64 = 0;
+    let _ = Bridge::read_word(inout value, ctx);
+    value
+}
+fn worker(ctx: u64) -> u64 eff [Ffi[Bridge]] { read(ctx) }
+"#;
+    const AFFINE: &str = "fn helper(ctx: u64) -> u64 { let b = Box::new(ctx); ctx } fn worker(ctx: u64) -> u64 { helper(ctx) }";
+    let check_worker = |functions: &str, register: &str| {
+        let source = format!("{functions}\n{register}");
+        ffi::check_copy(&package(), &[("sys/bridge.vsys", WORKERS), (LIB, &source)])
+    };
+    let accepted = check_worker(SCALAR, REGISTER);
+    assert!(accepted.ok, "{}", accepted.text);
+    let borrowed = check_worker(AFFINE, &REGISTER.replace("::start", "::visit"));
+    assert!(borrowed.ok, "{}", borrowed.text);
+    for functions in [
+        AFFINE,
+        "fn worker(ctx: u64) -> u64 { let b = Box::new(ctx); ctx }",
+        "fn worker(ctx: u64) -> u64 eff [Fail[u64]] { ctx }",
+        "fn worker(ctx: u64, other: u64) -> u64 { ctx }",
+        "fn worker(ctx: u64) -> i64 { 1 }",
+        "fn worker[T](ctx: u64) -> u64 { ctx }",
+        "fn worker(ctx: u64) -> u64 { false }",
+    ] {
+        let rejected = check_worker(functions, REGISTER);
+        assert!(!rejected.ok, "accepted {functions}");
+    }
+    let shadow = REGISTER.replace("Bridge::start", "let worker = |ctx| ctx; Bridge::start");
+    assert!(
+        !check_worker(SCALAR, &shadow).ok,
+        "accepted a local callback"
+    );
+}
+
 /// `source` is refused and the diagnostic contains `needle`.
 fn refused(source: &str, needle: &str) {
     let outcome = check(source);

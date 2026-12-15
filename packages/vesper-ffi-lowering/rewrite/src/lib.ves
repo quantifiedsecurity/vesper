@@ -21,6 +21,7 @@
 // both rewrites depend only on the row and the imports, so a row the
 // parser shares between owners gets the rewrite every Rust copy gets.
 
+use self::callbacks::{callbacks_supported, scalar_call};
 use self::drops::{append_drops};
 use self::generated::{append_generated, append_open_type};
 use @vesper/check-lower-input::{TYPE_ROW_NAMED, TYPE_ROW_TUPLE, TypeRows, expression_type_rows_why};
@@ -38,8 +39,9 @@ use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper/ffi-lowering::{
     S, Err, Sh, Sp, ConstRow, Reader, Inst, Item, s_new, read_library, generate, slice_count,
-    put_op_name, check_collisions, unported_check, UNPORTED_NONE, UNPORTED_PINNED,
-    UNPORTED_CALLBACK, UNPORTED_DROP, has_slice_parameters, slice_length, H_DIRECT, P_FUNCTION
+    put_op_name, check_collisions, unported_check, unsupported_storage, UNPORTED_NONE,
+    UNPORTED_PINNED, UNPORTED_CALLBACK, UNPORTED_DROP, has_slice_parameters, slice_length, H_DIRECT,
+    P_FUNCTION
 };
 
 const NONE: u32 = 4294967295;
@@ -132,6 +134,10 @@ pub struct R {
     // a later local binder disqualifies a trampoline (Rust expr_binders).
     locals: ChunkSeq[u32],
     callbacks: ChunkSeq[CallbackUse],
+    // AST symbols of the callback roots and rewritten direct call sites.
+    prove_callbacks: bool,
+    callback_roots: ChunkSeq[u32],
+    direct_calls: ChunkSeq[u32],
     // Pass 1 slice sites: (call start, end, n), then n x (arg start, end,
     // element type, nullable, in place).
     sites: ChunkSeq[u64],
@@ -196,6 +202,9 @@ fn r_new(
         err: no_err(),
         locals: ChunkSeq::new[u32](),
         callbacks: ChunkSeq::new[CallbackUse](),
+        prove_callbacks: false,
+        callback_roots: ChunkSeq::new[u32](),
+        direct_calls: ChunkSeq::new[u32](),
         sites: ChunkSeq::new[u64](),
         insts: ChunkSeq::new[u64](),
         inst_lens: ChunkSeq::new[u64](),
@@ -471,6 +480,9 @@ fn function(inout r: R, fi: u32) {
         };
         let arg = expr_at(in r.ast, use_site.arg);
         if arg.kind == E_NAME && plain_function(in r, arg.a) {
+            if r.prove_callbacks && r.state.par(use_site.param).retained {
+                r.callback_roots.push(arg.a);
+            }
             continue;
         }
         let p = r.state.par(use_site.param);
@@ -688,7 +700,7 @@ fn expr(inout r: R, expr_id: u32) {
             }
         }
         if lib != NONE64 {
-            let name = call(inout r, lib, callee.a, at, node.c, node.start, node.end);
+            let name = call(inout r, lib, callee.a, at, node.c, node.start, node.end, expr_id);
             if name != NONE {
                 let ok = r.ast.exprs.set(
                     idx_from_raw[ExprNode](node.a),
@@ -953,7 +965,16 @@ fn use_vector(inout r: R, lib: u64, fi: u64, a: u64, n: u64) {
 
 // `Rewriter::call`: the AST symbol of the operation `Lib::f` (name `sym`,
 // symbol at byte `at`) resolves to, or NONE after raising its error.
-fn call(inout r: R, lib: u64, sym: u32, at: u64, args: u32, start: u32, end: u32) -> u32 {
+fn call(
+    inout r: R,
+    lib: u64,
+    sym: u32,
+    at: u64,
+    args: u32,
+    start: u32,
+    end: u32,
+    expr_id: u32
+) -> u32 {
     load_bytes(inout r, sym);
     let fi = function_row(inout r, lib, at);
     let lib_row = r.state.lib(lib);
@@ -982,6 +1003,9 @@ fn call(inout r: R, lib: u64, sym: u32, at: u64, args: u32, start: u32, end: u32
         let msg = message(inout r, mark);
         raise(inout r, K_UNSUPPORTED, msg, start, end);
         return NONE;
+    }
+    if r.prove_callbacks && scalar_call(in r.state, fi) {
+        r.direct_calls.push(expr_id);
     }
     for j in 0..func.param_count {
         let p = wrapping_add(func.param_start, j);
@@ -1602,6 +1626,194 @@ test {
     }
 }
 
+test {
+    const WORKER_ABI: Str = "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn run(nocapture entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; }";
+
+    fn worker_reason(in source: Str, in descriptor: Str) -> u64 {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in descriptor.as_bytes());
+        let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
+        texts.push(sink text);
+        let lowered = lower_source(in source);
+        match bridge_lower(in texts, in source, sink lowered.ast) {
+            BridgeLowered::BridgeModule(_) => DECLINE_NONE,
+            BridgeLowered::BridgeDeclined(code) => code,
+        }
+    }
+
+    // Keep each full descriptor parse and rewrite within the evaluator's
+    // per-test fuel allowance. A failure identifies the exact source.
+    fn test_bridge_worker_wire_loop() -> bool {
+        worker_reason(
+            in "enum Field: _ { Offset = 8 } fn poll(n: u64) -> i32 eff [Ffi[Host]] { let mut fd = PollFd { fd: 1, events: 1, revents: 0 }; loop { let (ready, err) = Host::poll(inout fd, n, 0); if err == 4 { continue; } return ready; } } fn worker(ctx: u64) -> u64 eff [Ffi[Host]] { let mut at: u64 = 0; for _ in 0..ctx { if poll(ctx +% Field::Offset) != 0 { at = at +% 1; } } at } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_NONE
+    }
+
+    fn test_bridge_worker_unit_result() -> bool {
+        worker_reason(
+            in "fn worker(sig: i32) { } pub fn main() -> i32 eff [Ffi[Host]] { Host::on_signal(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_NONE
+    }
+
+    fn test_bridge_worker_recursion() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { if ctx == 0 { return 0; } helper(ctx -% 1) } fn helper(ctx: u64) -> u64 { worker(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_NONE
+    }
+
+    fn test_bridge_worker_restricts_only_retained_bodies() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { let b = Box::new(ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::run(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_NONE
+            && worker_reason(
+                in "pub fn main() -> i32 eff [Ffi[Host]] { Host::run(|ctx| ctx) }",
+                in WORKER_ABI
+            )
+                == DECLINE_REWRITE
+    }
+
+    fn test_bridge_worker_rejects_box() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { let b = Box::new(ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_rejects_box_in_helper() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { helper(ctx) } fn helper(ctx: u64) -> u64 { let b = Box::new(ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_rejects_generic_entry() -> bool {
+        worker_reason(
+            in "fn worker[T](ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_REWRITE
+    }
+
+    fn test_bridge_worker_rejects_shadowed_entry() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { let worker = |ctx| ctx; Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_REWRITE
+    }
+
+    fn test_bridge_worker_rejects_closure_entry() -> bool {
+        worker_reason(
+            in "pub fn main() -> i32 eff [Ffi[Host]] { Host::start(|ctx| ctx) }",
+            in WORKER_ABI
+        )
+            == DECLINE_REWRITE
+    }
+
+    fn test_bridge_worker_rejects_shadowed_helper() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { let helper = bad; helper(ctx) } fn bad(ctx: u64) -> u64 { let b = Box::new(ctx); ctx } fn helper(ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_rejects_closure_in_body() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { let f = |x| x; f(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_rejects_copied_string() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 eff [Ffi[Host]] { let _ = Host::copy(); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_rejects_unresolved_call() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { unknown(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_ignores_unreachable_box() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { ctx } fn unused(ctx: u64) -> u64 { let b = Box::new(ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_NONE
+    }
+
+    fn test_bridge_worker_checks_else_branch() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { if ctx == 0 { return 0; } else { let _ = Box::new(ctx); } ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_checks_discarded_tuple() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { let _ = (ctx, Box::new(ctx)); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_rejects_unproven_generic_call() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { let b = ChunkSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_rejects_non_scalar_annotation() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { let b: Box[u64] = unknown; ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_checks_tuple_bindings() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { let (a,b) = (Box::new(ctx), ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_preserves_storage_declines() -> bool {
+        worker_reason(
+            in "fn main() {}",
+            in "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; fn touch_pin(in p: Pinned[u32]) -> ForeignVal[u32]; }"
+        )
+            == DECLINE_PINNED
+            && worker_reason(
+                in "fn main() {}",
+                in "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; affine extern type Probe drop release; fn release(sink p: Probe) -> ForeignVal[Unit]; }"
+            )
+                == DECLINE_DROP
+    }
+}
+
 // The words a decline reason is printed as.
 pub fn decline_name(decline: u64) -> Str {
     let reason = decline_kind(decline);
@@ -1669,7 +1881,7 @@ fn bridge_state(in texts: ChunkSeq[ChunkSeq[u8]]) -> (S, u64) {
     if generate(inout state).msg != NONE {
         return (state, DECLINE_GENERATE);
     }
-    let unported = unported_check(in state);
+    let unported = unsupported_storage(in state);
     if unported != UNPORTED_NONE {
         return (state, unported_reason(unported));
     }
@@ -1853,9 +2065,10 @@ fn slice_lengths(
 // The module the checker gets for a package that imports the libraries of
 // `texts` (each a `.vsys` source with its target filled in), or the reason
 // the Vesper port cannot give it: a library that does not parse, a
-// collision, a rewrite error, a slice the lengths reject, or an import whose
-// checks are not ported (`unported_check`). `source` is the text the
-// module's spans index. The libraries are `Direct`, as `check` loads them.
+// collision, a rewrite error, a slice the lengths reject, a callback outside
+// the supported subset, or a storage feature with unported checks.
+// `source` is the text the module's spans index. The libraries are `Direct`,
+// as `check` loads them.
 // With a slice parameter the first pass records the slice sites and the
 // checker types the module it gives, as `slice_arities` does.
 pub fn bridge_lower(
@@ -1883,9 +2096,13 @@ pub fn bridge_lower(
         state
     };
     let mut r = r_new(sink ready, sink ast, true, in len_rows, in lens);
+    r.prove_callbacks = unported_check(in r.state) == UNPORTED_CALLBACK;
     module(inout r);
     if r.has_err {
         return BridgeLowered::BridgeDeclined(DECLINE_REWRITE);
+    }
+    if !callbacks_supported(in r.ast, in r.state, in r.callback_roots, in r.direct_calls) {
+        return BridgeLowered::BridgeDeclined(DECLINE_CALLBACK);
     }
     let insts = used_instances(in r);
     let inst_lens = r.inst_lens;

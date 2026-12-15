@@ -239,6 +239,8 @@ pub copy struct Par {
     value_ty: Vt,
     access: u8,
     nullable: bool,
+    // Only a retained function may run after returning to the caller.
+    retained: bool,
     elem_is_struct: bool,
     elem_scalar: u8,
     type_name: u32,
@@ -637,6 +639,7 @@ impl S {
                 value_ty: vt_unit(),
                 access: 0,
                 nullable: false,
+                retained: false,
                 elem_is_struct: false,
                 elem_scalar: 0,
                 type_name: NONE
@@ -1077,6 +1080,7 @@ fn read_param(inout reader: Reader, in bytes: Slice[u8], inout state: S) -> Par 
         value_ty: vt_unit(),
         access: A_IN,
         nullable: false,
+        retained: false,
         elem_is_struct: false,
         elem_scalar: 0,
         type_name: NONE
@@ -1110,9 +1114,9 @@ fn read_param(inout reader: Reader, in bytes: Slice[u8], inout state: S) -> Par 
         param.access = access_code(in bytes, access_start, access_end);
         param.type_name = field_sym(inout reader, in bytes, inout state);
     } else if field_is(in bytes, tag_start, tag_end, in "callback-function") {
-        // `retain` or `nocapture`: the plans do not depend on which.
         param.tag = P_FUNCTION;
-        let keep = reader.field(in bytes);
+        let (keep_start, keep_end) = reader.field(in bytes);
+        param.retained = !field_is(in bytes, keep_start, keep_end, in "nocapture");
         param.type_name = field_sym(inout reader, in bytes, inout state);
     } else if field_is(in bytes, tag_start, tag_end, in "nocapture-cstr-list") {
         // Only a `CStr` can refuse a call, so a list keeps its own tag.
@@ -2504,6 +2508,16 @@ pub fn unported_check(in state: S) -> u64 {
         if state.par(i).tag == P_FUNCTION {
             return UNPORTED_CALLBACK;
         }
+    }
+    unsupported_storage(in state)
+}
+
+// The ordinary two-pass Bridge rewrite can inspect the complete callback
+// call graph. Its storage checks are still required even when a callback
+// parameter precedes an extern handle with a drop function.
+pub fn unsupported_storage(in state: S) -> u64 {
+    if state.pinned {
+        return UNPORTED_PINNED;
     }
     for i in 0.. state.extern_types.len() {
         if state.xt(i).drop != NONE {

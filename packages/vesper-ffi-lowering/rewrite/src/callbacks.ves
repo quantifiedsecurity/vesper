@@ -1,0 +1,285 @@
+// E0832. A retained C callback may enter on a fresh thread. Prove a
+// closed subset of bodies free of thread-local runtime values. Unknown
+// expressions and callees decline. Normal type and effect checks still
+// apply to every admitted body and to nocapture calls.
+use @vesper/ast::{
+    Ast, ArgNode, FnNode, ItemNode, ParamNode, StmtNode, none, list_at, list_len, type_at, expr_at,
+    TYPE_NAMED, TYPE_TUPLE, lit_at, LIT_INT, LIT_BOOL, LIT_WIDE_INT, EX_LITERAL, EX_NAME, EX_TUPLE,
+    EX_BLOCK, EX_CALL, EX_FIELD, EX_UNARY, EX_BINARY, EX_IF
+};
+use @vesper/ast::generators::{
+    FN_ITEM, EX_STRUCT, EX_ASSIGN, EX_LOOP, EX_FOR, EX_RANGE, EX_BREAK, EX_RETURN, EX_CONTINUE,
+    STMT_LET, STMT_EXPR, INFERRED_TYPE
+};
+use @vesper/ast::lower::LIT_FLOAT;
+use @vesper/ffi-lowering::{S, VT_UNIT, VT_SCALAR, VT_BOOL, VT_FLOAT, P_VALUE, P_POINTER};
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::symbol_from_id;
+
+fn named(in ast: Ast, sym: u32, in name: Str) -> bool {
+    ast.names.symbol_eq(symbol_from_id(sym), in name)
+}
+
+fn scalar(in ast: Ast, ty: u32) -> bool {
+    if ty == none() {
+        return true;
+    }
+    let t = type_at(in ast, ty);
+    if t.kind == TYPE_TUPLE {
+        return list_len(in ast, t.a) == 0;
+    }
+    if t.kind != TYPE_NAMED || list_len(in ast, t.b) != 0 {
+        return false;
+    }
+    named(in ast, t.a, in "Unit")
+        || named(in ast, t.a, in "bool")
+        || named(in ast, t.a, in "i8")
+        || named(in ast, t.a, in "u8")
+        || named(in ast, t.a, in "i16")
+        || named(in ast, t.a, in "u16")
+        || named(in ast, t.a, in "i32")
+        || named(in ast, t.a, in "u32")
+        || named(in ast, t.a, in "i64")
+        || named(in ast, t.a, in "u64")
+        || named(in ast, t.a, in "f32")
+        || named(in ast, t.a, in "f64")
+}
+
+// An untyped numeric enum lowers each constant to a zero-argument
+// function whose result is inferred at its use. Only such constants
+// may omit the scalar result annotation.
+fn numeric_constant(in ast: Ast, id: u32, ty: u32) -> bool {
+    if type_at(in ast, ty).kind != INFERRED_TYPE {
+        return false;
+    }
+    for decl in ast.constants.as_slice() {
+        if decl.function == id && decl.untyped {
+            return true;
+        }
+    }
+    false
+}
+
+// Direct scalar and wire-pointer operations need no runtime carrier.
+// Do not, for example, follow a CStr result copied into a ChunkSeq.
+pub fn scalar_call(in state: S, fi: u64) -> bool {
+    let f = state.fun(fi);
+    if f.indirect || f.mapped || f.has_variadic {
+        return false;
+    }
+    for i in 0..f.param_count {
+        let p = state.par(f.param_start +% i);
+        if p.tag != P_POINTER && p.tag != P_VALUE {
+            return false;
+        }
+    }
+    let tag = f.result.tag;
+    tag == VT_UNIT || tag == VT_SCALAR || tag == VT_FLOAT || tag == VT_BOOL
+}
+
+fn cast(in ast: Ast, sym: u32) -> bool {
+    named(in ast, sym, in "wrapping_i8")
+        || named(in ast, sym, in "wrapping_u8")
+        || named(in ast, sym, in "wrapping_i16")
+        || named(in ast, sym, in "wrapping_u16")
+        || named(in ast, sym, in "wrapping_i32")
+        || named(in ast, sym, in "wrapping_u32")
+        || named(in ast, sym, in "wrapping_i64")
+        || named(in ast, sym, in "wrapping_u64")
+        || named(in ast, sym, in "widen_i32")
+        || named(in ast, sym, in "widen_u32")
+        || named(in ast, sym, in "widen_i64")
+        || named(in ast, sym, in "widen_u64")
+}
+
+fn wire(in ast: Ast, in state: S, name: u32) -> bool {
+    let (lo, hi) = ast.names.span(symbol_from_id(name));
+    let mut text = ChunkSeq::new[u8]();
+    for i in lo..hi {
+        match ast.names.text_byte(i) {
+            Option::Some(byte) => text.push(byte),
+            Option::None => return false,
+        }
+    }
+    for i in 0.. state.wire_structs.len() {
+        if state.spells(state.ws(i).name, in text.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
+// Record a function before processing its body. A recursive edge then
+// needs no more work, including in a mutually recursive component.
+struct Walk {
+    definitions: ChunkSeq[u32],
+    visited: ChunkSeq[bool],
+    direct: ChunkSeq[bool],
+    bodies: ChunkSeq[u32]
+}
+
+fn enqueue(in ast: Ast, inout walk: Walk, name: u32) -> bool {
+    let index = widen_u64(name);
+    let id = walk.definitions.try_get(index).unwrap_or(none());
+    if id == none() {
+        return cast(in ast, name);
+    }
+    if walk.visited.try_get(index) == Option::Some(true) {
+        return true;
+    }
+    let f = match ast.fns.get(idx_from_raw[FnNode](id)) {
+        Option::Some(f) => f,
+        Option::None => return false,
+    };
+    if f.body == none()
+        || list_len(in ast, f.generics) != 0
+        || (!scalar(in ast, f.result) && !numeric_constant(in ast, id, f.result))
+    {
+        return false;
+    }
+    for i in 0..list_len(in ast, f.params) {
+        let p = match ast.params.get(idx_from_raw[ParamNode](list_at(in ast, f.params, i))) {
+            Option::Some(p) => p,
+            Option::None => return false,
+        };
+        if !scalar(in ast, p.ty) {
+            return false;
+        }
+    }
+    walk.visited.try_set(index, true);
+    walk.bodies.push(f.body);
+    true
+}
+
+fn visit(in ast: Ast, in state: S, inout walk: Walk, id: u32) -> bool {
+    let x = expr_at(in ast, id);
+    if x.kind == EX_LITERAL {
+        let kind = lit_at(in ast, x.a).kind;
+        return kind == LIT_INT || kind == LIT_BOOL || kind == LIT_WIDE_INT || kind == LIT_FLOAT;
+    }
+    if x.kind == EX_CONTINUE {
+        return true;
+    }
+    if x.kind == EX_NAME {
+        // Never follow a function through a local variable. Callees are
+        // checked separately and never appear as ordinary values here.
+        return walk.definitions.try_get(widen_u64(x.a)).unwrap_or(none()) == none();
+    }
+    if x.kind == EX_CALL {
+        if walk.direct.try_get(widen_u64(id)) != Option::Some(true) {
+            let callee = expr_at(in ast, x.a);
+            if callee.kind != EX_NAME
+                || list_len(in ast, x.b) != 0
+                || !enqueue(in ast, inout walk, callee.a)
+            {
+                return false;
+            }
+        }
+        for i in 0..list_len(in ast, x.c) {
+            let arg = match ast.args.get(idx_from_raw[ArgNode](list_at(in ast, x.c, i))) {
+                Option::Some(arg) => arg,
+                Option::None => return false,
+            };
+            walk.bodies.push(arg.expr);
+        }
+    } else if x.kind == EX_STRUCT {
+        if !wire(in ast, in state, x.a) {
+            return false;
+        }
+        for i in 0..list_len(in ast, x.b) >> 1 {
+            walk.bodies.push(list_at(in ast, x.b, (i << 1) +% 1));
+        }
+    } else if x.kind == EX_BLOCK {
+        for i in 0..list_len(in ast, x.a) {
+            let stmt = match ast.stmts.get(idx_from_raw[StmtNode](list_at(in ast, x.a, i))) {
+                Option::Some(stmt) => stmt,
+                Option::None => return false,
+            };
+            if stmt.kind == STMT_LET {
+                // Infer an unannotated binding from its initializer, which
+                // is visited below even if the pattern discards the value.
+                if !scalar(in ast, stmt.ty) && type_at(in ast, stmt.ty).kind != INFERRED_TYPE {
+                    return false;
+                }
+            } else if stmt.kind != STMT_EXPR {
+                return false;
+            }
+            walk.bodies.push(stmt.value);
+        }
+        walk.bodies.push(x.b);
+    } else if x.kind == EX_TUPLE {
+        for i in 0..list_len(in ast, x.a) {
+            walk.bodies.push(list_at(in ast, x.a, i));
+        }
+    } else if x.kind == EX_IF {
+        walk.bodies.push(x.a);
+        walk.bodies.push(x.b);
+        walk.bodies.push(x.c);
+    } else if x.kind == EX_FIELD || x.kind == EX_LOOP || x.kind == EX_BREAK || x.kind == EX_RETURN {
+        walk.bodies.push(x.a);
+    } else if x.kind == EX_UNARY {
+        walk.bodies.push(x.b);
+    } else if x.kind == EX_BINARY || x.kind == EX_ASSIGN || x.kind == EX_FOR {
+        if x.kind == EX_FOR && expr_at(in ast, x.b).kind != EX_RANGE {
+            return false;
+        }
+        walk.bodies.push(x.b);
+        walk.bodies.push(x.c);
+    } else if x.kind == EX_RANGE {
+        walk.bodies.push(x.a);
+        walk.bodies.push(x.b);
+    } else {
+        return false;
+    }
+    true
+}
+
+pub fn callbacks_supported(
+    in ast: Ast,
+    in state: S,
+    in roots: ChunkSeq[u32],
+    in direct_calls: ChunkSeq[u32]
+) -> bool {
+    if roots.try_get(0) == Option::None {
+        return true;
+    }
+    let mut walk = Walk {
+        definitions: ChunkSeq::new[u32](),
+        visited: ChunkSeq::new[bool](),
+        direct: ChunkSeq::new[bool](),
+        bodies: ChunkSeq::new[u32]()
+    };
+    walk.definitions.resize(ast.names.len(), none());
+    walk.visited.resize(ast.names.len(), false);
+    walk.direct.resize(ast.exprs.len(), false);
+    for id in direct_calls.as_slice() {
+        walk.direct.try_set(widen_u64(id), true);
+    }
+    for id in ast.m_items.as_slice() {
+        let item = match ast.items.get(idx_from_raw[ItemNode](id)) {
+            Option::Some(item) => item,
+            Option::None => return false,
+        };
+        if item.kind == FN_ITEM {
+            let f = match ast.fns.get(idx_from_raw[FnNode](item.node)) {
+                Option::Some(f) => f,
+                Option::None => return false,
+            };
+            walk.definitions.try_set(widen_u64(f.name), item.node);
+        }
+    }
+    for name in roots.as_slice() {
+        if !enqueue(in ast, inout walk, name) {
+            return false;
+        }
+    }
+    let mut index: u64 = 0;
+    while index < walk.bodies.len() {
+        let id = walk.bodies.try_get(index).unwrap_or(none());
+        if id != none() && !visit(in ast, in state, inout walk, id) {
+            return false;
+        }
+        index = index +% 1;
+    }
+    true
+}
