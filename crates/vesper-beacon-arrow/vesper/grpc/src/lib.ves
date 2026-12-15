@@ -98,6 +98,7 @@ pub const UNEXPECTED_STATUS: u64 = 12;
 pub const STREAM_CLOSED: u64 = 13;
 pub const STATUS_TIMEOUT: u64 = 14;
 pub const WAIT_ADMISSION: u64 = 15;
+pub const RPC_FAILED: u64 = 16;
 pub const RESERVED: u64 = 0;
 pub const CLOSED: u64 = 1;
 pub const FULL: u64 = 2;
@@ -321,13 +322,13 @@ pub fn call_reopen(
         || c.offset != c.unsent.len()
         || c.status == UNSET
         || !c.reader.ended
-        || !c.body.is_empty()
+        || c.body.try_get(0) != Option::None
     {
         return BAD_STATE;
     }
     // Trailers alone do not acknowledge a batch. Preserve outstanding
     // IDs for the caller's retry decision after a premature close.
-    if !c.pending.is_empty() {
+    if c.pending.try_get(0) != Option::None {
         return STREAM_CLOSED;
     }
     if c.last_stream != UNSET || c.reader.stream_id > HTTP2_STREAM_ID_MASK -% STREAM_STEP {
@@ -548,7 +549,7 @@ pub fn call_admission(
     if !c.server || !c.reply_started || c.half_closed || c.error != OK {
         return BAD_STATE;
     }
-    if !decode_error.is_empty() {
+    if decode_error.try_get(0) != Option::None {
         return send_status(inout c, id, INVALID_ARGUMENT, in decode_error);
     }
     if queue_state == RESERVED {
@@ -705,6 +706,76 @@ pub fn call_service(in c: Call) -> Service {
     Service::UnknownService
 }
 
+// Prepare the entire request before committing headers. Compression can
+// exceed the wire limit even when the source fits.
+pub fn call_export_request(
+    inout c: Call,
+    service: Service,
+    in authority: Slice[u8],
+    in bytes: Slice[u8]
+) -> u64 {
+    if c.server || c.started || c.error != OK {
+        return BAD_STATE;
+    }
+    if bytes.len() > c.max_message {
+        return OVER_LIMIT;
+    }
+    let mut packet = ChunkSeq::new[u8]();
+    let encoded = envelope(inout packet, in bytes, c.outbound, c.max_message);
+    if encoded != OK {
+        return encoded;
+    }
+    let result = match service {
+        Service::ExportTraces => call_start(inout c, in authority, in OTLP_TRACES_PATH.as_bytes()),
+        Service::ExportMetrics =>
+            call_start(inout c, in authority, in OTLP_METRICS_PATH.as_bytes()),
+        Service::ExportLogs => call_start(inout c, in authority, in OTLP_LOGS_PATH.as_bytes()),
+        _ => return BAD_STATE,
+    };
+    if result == OK {
+        c.unsent = packet;
+        c.offset = 0;
+        c.half_closed = true;
+    }
+    result
+}
+
+// A unary response is provisional until trailers arrive. Preserve the
+// first message and drain further frames as tonic does for trailers.
+pub fn call_export_response(inout c: Call) -> u64 {
+    if c.server || !c.started || !c.half_closed || c.delivered != 0 {
+        return BAD_STATE;
+    }
+    if c.error != OK {
+        return c.error;
+    }
+    if c.status == UNSET {
+        return WAIT_STATUS;
+    }
+    if c.status != OK {
+        // A failed RPC supersedes provisional DATA. Release it so the
+        // connection can be reused while status and reason remain visible.
+        c.body.clear();
+        c.cursor = 0;
+        c.checked = 0;
+        return RPC_FAILED;
+    }
+    if !call_next(inout c) {
+        return BAD_MESSAGE;
+    }
+    if c.body.try_get(0) != Option::None {
+        let mut first = ChunkSeq::new[u8]();
+        first.extend(in c.message.as_slice());
+        while c.body.try_get(0) != Option::None {
+            if !call_next(inout c) {
+                return BAD_MESSAGE;
+            }
+        }
+        c.message = first;
+    }
+    OK
+}
+
 // A sequential OTAP BatchTransport. The owner pumps authenticated HTTP/2
 // bytes and supplies elapsed time. A failed exchange never retries bytes
 // implicitly. The exporter decides whether and how to rebuild the batch.
@@ -773,7 +844,7 @@ pub fn exchange_feed(inout x.{call, retired, waiting}: Exchange, in bytes: Slice
     if result != OK {
         x.retired = true;
     }
-    if result == OK && !x.waiting && !x.call.body.is_empty() {
+    if result == OK && !x.waiting && x.call.body.try_get(0) != Option::None {
         x.retired = true;
         return UNEXPECTED_STATUS;
     }
@@ -815,7 +886,7 @@ pub fn exchange_submit(
     if x.waiting {
         return WAIT_STATUS;
     }
-    if x.authority.is_empty() {
+    if x.authority.try_get(0) == Option::None {
         return BAD_STATE;
     }
     if x.call.status != UNSET {
@@ -887,7 +958,9 @@ pub fn exchange_poll(
     }
     x.status_code = widen_u64(wrapping_u32(code));
     x.status_message.extend(in x.call.message[start..end]);
-    x.retired = x.status_code != OK || x.call.status != UNSET || !x.call.body.is_empty();
+    x.retired = x.status_code != OK
+        || x.call.status != UNSET
+        || x.call.body.try_get(0) != Option::None;
     OK
 }
 
@@ -927,7 +1000,7 @@ pub fn exchange_flush(inout x: Exchange, connected: bool) -> ChunkSeq[u8] {
     if connected {
         loop {
             let frame = exchange_drain(inout x);
-            if frame.is_empty() {
+            if frame.try_get(0) == Option::None {
                 break;
             }
             wire.extend(in frame.as_slice());
@@ -969,7 +1042,7 @@ pub fn call_unary(inout c: Call, queue_state: u64, elapsed_ns: u64, timeout_ns: 
     {
         return BAD_STATE;
     }
-    if c.delivered != 1 || !c.body.is_empty() {
+    if c.delivered != 1 || c.body.try_get(0) != Option::None {
         return BAD_MESSAGE;
     }
     if queue_state == FULL && elapsed_ns < timeout_ns {
@@ -1034,7 +1107,7 @@ fn finish(
         block.push(ZERO +% wrapping_u8(status / BASE));
     }
     block.push(ZERO +% wrapping_u8(status % BASE));
-    if !reason.is_empty() {
+    if reason.try_get(0) != Option::None {
         let limit = reason_limit(digits);
         if reason.len() > limit {
             return OVER_LIMIT;

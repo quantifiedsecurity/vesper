@@ -50,6 +50,7 @@ const DICTIONARY_CAP: u64 = 256;
 const LOG_TIMESTAMP: u64 = 5;
 const ABSENT: i64 = -1;
 const WAIT_CREDIT: u64 = 8;
+const RPC_FAILED: u64 = 16;
 const SETTINGS_ACK: &[u8] = &[0, 0, 0, 4, 1, 0, 0, 0, 0];
 const EMPTY_SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
 
@@ -206,6 +207,86 @@ fn exchange_distinguishes_terminal_status_from_batch_ack() {
         assert_eq!(client.reconnect(), OK);
         assert!(client.as_ref().call().pending().to_vec().is_empty());
     }
+}
+
+#[test]
+fn export_response_waits_for_trailers_and_preserves_partial_success() {
+    use beacon_grpc::Service;
+    const PARTIAL_SUCCESS: u64 = 1;
+    const REJECTED: u64 = 1;
+    const WARNING: u64 = 2;
+    const BAD_STATE: u64 = 1;
+    const UNAVAILABLE: u64 = 14;
+    let mut client = Call::new(MAX_MESSAGE);
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(
+        client.export_request(Service::ExportLogs, HOST.as_bytes(), &[]),
+        WAIT_CREDIT
+    );
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(
+        client.export_request(Service::ArrowLogs, HOST.as_bytes(), &[]),
+        BAD_STATE
+    );
+    for (service, rejected, warning, status) in [
+        (Service::ExportTraces, 0i64, "", OK),
+        (Service::ExportMetrics, 0, "low precision", OK),
+        (Service::ExportLogs, 7, "invalid Δ", OK),
+        (Service::ExportLogs, -1, "collector", OK),
+        (Service::ExportLogs, 1, "discard", UNAVAILABLE),
+    ] {
+        assert_eq!(client.export_request(service, HOST.as_bytes(), &[]), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(server.service(), service);
+        assert!(server.next());
+        assert_eq!(server.reply(), OK);
+        let mut response = Otlp::new(Signal::Response, MAX_MESSAGE, FIELD_LIMIT);
+        let partial = response.child(0, PARTIAL_SUCCESS).unwrap();
+        response.number(partial, REJECTED, rejected as u64).unwrap();
+        response
+            .bytes(partial, WARNING, warning.as_bytes())
+            .unwrap();
+        assert_eq!(server.send(&response.write().unwrap(), false), OK);
+        for byte in server.drain() {
+            assert_eq!(client.feed(&[byte]), OK);
+            assert_eq!(client.export_response(), WAIT_STATUS);
+        }
+        assert_eq!(server.finish(status), OK);
+        assert_eq!(client.feed(&server.drain()), OK);
+        if status != OK {
+            assert_eq!(client.export_response(), RPC_FAILED);
+            assert_eq!(client.as_ref().status(), status);
+            assert_eq!(client.reopen(), OK);
+            assert_eq!(server.reopen(), OK);
+            continue;
+        }
+        assert_eq!(client.export_response(), OK);
+        let parsed = Otlp::read(
+            Signal::Response,
+            client.as_ref().message().as_slice(),
+            MAX_MESSAGE,
+            FIELD_LIMIT,
+        )
+        .unwrap();
+        let result = parsed.export_result().unwrap();
+        assert!(result.as_ref().partial());
+        assert_eq!(result.as_ref().rejected(), rejected);
+        assert_eq!(result.as_ref().warning().as_slice(), warning.as_bytes());
+        assert_eq!(client.export_response(), BAD_STATE);
+        assert_eq!(client.reopen(), OK);
+        assert_eq!(server.reopen(), OK);
+    }
+    assert_eq!(
+        client.export_request(Service::ExportLogs, HOST.as_bytes(), &[]),
+        OK
+    );
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert!(server.next());
+    assert_eq!(server.reply(), OK);
+    assert_eq!(server.finish(OK), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(client.export_response(), BAD_MESSAGE);
 }
 
 #[test]
@@ -996,12 +1077,19 @@ fn exercise_streams(
                     _ => "identity",
                 };
                 assert_eq!(call.compression(coding.as_bytes()), OK);
-                assert_eq!(call.start(HOST.as_bytes(), path.as_bytes()), OK);
                 if path == ARROW_LOGS_PATH {
+                    assert_eq!(call.start(HOST.as_bytes(), path.as_bytes()), OK);
                     assert_eq!(call.batch(request, 1), OK);
                     assert_eq!(call.half_close(), OK);
                 } else {
-                    assert_eq!(call.send(request, true), OK);
+                    use beacon_grpc::Service;
+                    let service = match path {
+                        OTLP_TRACES_PATH => Service::ExportTraces,
+                        OTLP_METRICS_PATH => Service::ExportMetrics,
+                        OTLP_LOGS_PATH => Service::ExportLogs,
+                        _ => panic!("unknown export path {path}"),
+                    };
+                    assert_eq!(call.export_request(service, HOST.as_bytes(), request), OK);
                 }
             }
             while tls::tls_connected(&tls) {
@@ -1031,8 +1119,13 @@ fn exercise_streams(
                         }
                         error => panic!("OTAP status error {error}"),
                     }
-                } else if !call.next() {
-                    break;
+                } else {
+                    match call.export_response() {
+                        WAIT_STATUS => break,
+                        RPC_FAILED if expected_error.is_some() => break,
+                        OK => (),
+                        other => panic!("unexpected export result {other}"),
+                    }
                 }
                 if path != ARROW_LOGS_PATH {
                     let response = Otlp::read(
@@ -1042,6 +1135,7 @@ fn exercise_streams(
                         FIELD_LIMIT,
                     )
                     .unwrap();
+                    assert_eq!(response.export_result().unwrap().as_ref().rejected(), 0);
                     // Any nonzero numeric value is a rejected item count.
                     assert!(
                         response
@@ -1052,7 +1146,7 @@ fn exercise_streams(
                             .all(|n| n.value == 0)
                     );
                     replies += 1;
-                    continue;
+                    break;
                 }
                 let expected = BatchStatus::ok(BATCH_ID);
                 assert_eq!(call.as_ref().message().as_slice(), expected.encode_to_vec());

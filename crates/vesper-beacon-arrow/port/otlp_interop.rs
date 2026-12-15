@@ -21,6 +21,19 @@ fn compare<M: Message + Default>(signal: Signal, bytes: &[u8]) {
     let port = Otlp::read(signal, bytes, MAX_BYTES, MAX_FIELDS);
     assert_eq!(reference.is_ok(), port.is_ok(), "input {bytes:?}");
     if let (Ok(expected), Ok(parsed)) = (reference, port) {
+        if matches!(signal, Signal::Response) {
+            let reference = ExportLogsServiceResponse::decode(bytes)
+                .unwrap()
+                .partial_success;
+            let result = parsed.export_result().unwrap();
+            let view = result.as_ref();
+            assert_eq!(view.partial(), reference.is_some());
+            let partial = reference.unwrap_or_default();
+            assert_eq!(view.rejected(), partial.rejected_log_records);
+            assert_eq!(view.warning().as_slice(), partial.error_message.as_bytes());
+        } else {
+            assert_eq!(parsed.export_result().err(), Some(Error::WrongField));
+        }
         let wire = parsed.write().unwrap();
         assert_eq!(expected.encode_to_vec(), wire, "input {bytes:?}");
         assert!(M::decode(wire.as_slice()).is_ok());
@@ -158,10 +171,6 @@ fn nested_log_values_and_all_truncations_match_prost() {
 #[ignore = "run with optimized Rust and standalone Vesper objects for ABBA timing"]
 fn abba_otlp_nested_log() {
     use std::hint::black_box;
-    use std::time::Instant;
-    const WARMUP: usize = 2;
-    const EPOCHS: usize = 30;
-    const OPS_PER_WINDOW: usize = 256;
 
     let bytes = nested_log().encode_to_vec();
     let rust = || {
@@ -182,8 +191,55 @@ fn abba_otlp_nested_log() {
     };
     assert_eq!(rust(), bytes);
     assert_eq!(vesper(), bytes);
+    measure("otlp_nested_log", rust, vesper);
+}
 
-    fn window(run: impl Fn() -> Vec<u8>) -> u128 {
+#[test]
+#[ignore = "run with optimized Rust and standalone Vesper objects for ABBA timing"]
+fn abba_otlp_export_result() {
+    use std::hint::black_box;
+    let bytes = ExportLogsServiceResponse {
+        partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: 7,
+            error_message: "dropped malformed records".into(),
+        }),
+    }
+    .encode_to_vec();
+    let rust = || {
+        ExportLogsServiceResponse::decode(black_box(bytes.as_slice()))
+            .unwrap()
+            .partial_success
+            .unwrap()
+    };
+    let vesper = || {
+        Otlp::read(
+            Signal::Response,
+            black_box(bytes.as_slice()),
+            MAX_BYTES,
+            MAX_FIELDS,
+        )
+        .unwrap()
+        .export_result()
+        .unwrap()
+    };
+    let expected = rust();
+    let result = vesper();
+    assert_eq!(result.as_ref().rejected(), expected.rejected_log_records);
+    assert_eq!(
+        result.as_ref().warning().as_slice(),
+        expected.error_message.as_bytes()
+    );
+    measure("otlp_export_result", rust, vesper);
+}
+
+fn measure<A, B>(name: &str, rust: impl Fn() -> A + Copy, vesper: impl Fn() -> B + Copy) {
+    use std::hint::black_box;
+    use std::time::Instant;
+    const WARMUP: usize = 2;
+    const EPOCHS: usize = 30;
+    const OPS_PER_WINDOW: usize = 256;
+
+    fn window<T>(run: impl Fn() -> T) -> u128 {
         let start = Instant::now();
         for _ in 0..OPS_PER_WINDOW {
             black_box(run());
@@ -201,7 +257,7 @@ fn abba_otlp_nested_log() {
             pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
         }
     }
-    println!("flip-gate pairs otlp_nested_log {}", pairs.join(" "));
+    println!("flip-gate pairs {name} {}", pairs.join(" "));
 }
 
 #[test]
