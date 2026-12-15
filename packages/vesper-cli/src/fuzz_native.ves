@@ -1,29 +1,559 @@
-// The published compiler lacks SH7 object emission. The SH7 staging
-// task supplies the native implementation of this interface.
-use @vesper/check-collect::{Collected};
-use @vesper/json-doc::json::{Doc};
+// The SH7 implementation of fuzz-serve's native requests. Keep one
+// executable per target and execution mode, and start every draw with a
+// private zero-filled buffer. No native result is derived from evaluation.
+use @vesper/ast::{none};
+use @vesper/backend-checks::coverage::{
+    ARGS, BUFFER_WORDS, FUEL, MAX_ARGS, NO_RESULT, PARAM_BOOL, PARAM_I64, PARAM_U32, PARAM_U64,
+    PARAM_U8, SITE_WORDS, STACK_LIMIT, CoverageRun, check_args, coverage_reply, last_result,
+    read_run
+};
+use @vesper/check-collect::{Collected, name_text};
+use @vesper/check-data::util::{push_signed};
+use @vesper/driver::{eq};
+use @vesper/exe-builder::coverage_input::{BatchFormat, Wrapper, wrap_target};
+use @vesper/run::machine::{display_float};
+use self::fuzz_batch::{batch_error};
+use @vesper/json-doc::json::{
+    Doc, NUMBER, field, is_true, item, items, kind, put, put_string, put_u64, root, u64_value
+};
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fs::{IoError, create_dir_mode, process_id, remove_dir_all, write_path};
+use @vesper-std/process::{
+    ProcCommand, arg, arg_bytes, capture, command, command_path, kill_tree, release, spawn,
+    stderr_stream, stdin_stream, stdout, stdout_stream, stdio, success, truncated, wait_timeout,
+    null
+};
+use self::single::{package_new_lib, package_remove, scratch_directory};
+use self::fuzz_emit::{Object, emit};
 
-pub copy struct Native {}
+const WORD: u64 = 8;
+const PRIVATE: u32 = 448; // 0700
+const LINK_MS: u64 = 30000;
+const DRAW_MS: u64 = 5000;
+const LINKER: Str = "cc";
+const WINDOWS_LINKER: Str = "clang";
+const DRIVER: Str = "/draw.c";
+const INPUT: Str = "/draw.o";
+const EXTENSION: Str = ".exe";
+const DIRECTORY: Str = "/vesper-fuzz-";
+const LINK_ERROR: Str = "could not link the native target";
+const DRAW_ERROR: Str = "native target did not return a complete draw";
+const I64_NAME: Str = "i64";
+const U64_NAME: Str = "u64";
+const U32_NAME: Str = "u32";
+const U8_NAME: Str = "u8";
+const BOOL_NAME: Str = "bool";
+const ARGUMENTS: Str = "args";
+const KEY_ID: Str = "id";
+const KEY_SHADOW: Str = "shadow";
+const KEY_VALUE: Str = "value";
+const MESSAGE: Str = "error";
+const COMPILE_ERROR: Str = "compile_error";
+const RUN_ERROR: Str = "run_error";
+const CALL_ERROR: Str = "err";
+
+copy struct Image {
+    key: u32,
+    format: u8,
+    coverage: bool,
+    functions: u64,
+    edges: u64,
+    comparisons: u64,
+    begin: u64,
+    end: u64
+}
+
+pub struct Native {
+    directory: ChunkSeq[u8],
+    images: ChunkSeq[Image],
+    coverage: ChunkSeq[u64],
+    descriptors: ChunkSeq[u8]
+}
 
 pub fn new_native() -> Native {
-    Native {}
+    Native {
+        directory: ChunkSeq::new[u8](),
+        images: ChunkSeq::new[Image](),
+        coverage: ChunkSeq::new[u64](),
+        descriptors: ChunkSeq::new[u8]()
+    }
 }
 
-pub fn image_count(in _state: Native) -> u64 {
-    0
+pub fn image_count(in state: Native) -> u64 {
+    wrapping_add(state.directory.len(), wrapping_add(state.images.len(), state.coverage.len()))
 }
 
-pub fn finish_native(in _state: Native) eff [Ffi[StdFs]] {}
+pub fn finish_native(in state: Native) eff [Ffi[StdFs]] {
+    if state.directory.len() == 0 {
+        return;
+    }
+    match String::from_utf8(in state.directory.as_slice()) {
+        Option::Some(path) => {
+            handle Fail[IoError] in {
+                remove_dir_all(in path.as_str());
+            } with {
+                return v => v,
+                raise(_e, _k) => (),
+            }
+        },
+        Option::None => (),
+    }
+}
+
+fn path(in state: Native, in suffix: Str) -> ChunkSeq[u8] {
+    let mut p = ChunkSeq::new[u8]();
+    p.extend(in state.directory.as_slice());
+    put(inout p, in suffix);
+    p
+}
+
+fn executable(in state: Native, index: u64) -> ChunkSeq[u8] {
+    let mut file = path(in state, in "/target-");
+    put_u64(inout file, index);
+    put(inout file, in EXTENSION);
+    file
+}
+
+fn prepare(inout state: Native) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
+    if state.directory.len() != 0 {
+        return true;
+    }
+    let mut p = scratch_directory();
+    put(inout p, in DIRECTORY);
+    put_u64(inout p, widen_u64(process_id()));
+    let name = match String::from_utf8(in p.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let created = handle Fail[IoError] in {
+        create_dir_mode(in name.as_str(), PRIVATE);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    if created {
+        state.directory = p;
+    }
+    created
+}
+
+fn execute(sink cmd: ProcCommand, timeout: u64) -> Option[ChunkSeq[u8]] eff [Ffi[StdProcess]] {
+    let mut c = cmd;
+    stdio(inout c, stdin_stream(), null());
+    stdio(inout c, stdout_stream(), capture());
+    stdio(inout c, stderr_stream(), capture());
+    let mut child = match spawn(sink c) {
+        Result::Ok(ch) => ch,
+        Result::Err(_) => return Option::None,
+    };
+    let ok = match wait_timeout(inout child, timeout) {
+        Result::Ok(Option::Some(status)) => success(status) && !truncated(in child),
+        _ => {
+            let _ = kill_tree(inout child);
+            false
+        },
+    };
+    let bytes = stdout(in child);
+    release(sink child);
+    if ok {
+        Option::Some(bytes)
+    } else {
+        Option::None
+    }
+}
+
+fn define(inout cmd: ProcCommand, in name: Str, value: u64) eff [Ffi[StdProcess]] {
+    let mut flag = ChunkSeq::new[u8]();
+    put(inout flag, in "-D");
+    put(inout flag, in name);
+    put(inout flag, in "=");
+    put_u64(inout flag, value);
+    arg_bytes(inout cmd, in flag.as_slice());
+}
+
+fn link(
+    in state: Native,
+    in bytes: Slice[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let src = path(in state, in DRIVER);
+    let obj = path(in state, in INPUT);
+    let exe = executable(in state, state.images.len());
+    let written = handle Fail[IoError] in {
+        write_path(in src.as_slice(), in include_str("data/draw.c").as_bytes());
+        write_path(in obj.as_slice(), in bytes);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    if !written {
+        return false;
+    }
+    let driver = if os() == os_windows() {
+        WINDOWS_LINKER
+    } else {
+        LINKER
+    };
+    let mut cmd = command(in driver);
+    define(inout cmd, in "BUFFER_WORDS", BUFFER_WORDS);
+    define(inout cmd, in "MAX_ARGS", MAX_ARGS);
+    define(inout cmd, in "ARGS", ARGS);
+    define(inout cmd, in "FUEL", FUEL);
+    define(inout cmd, in "STACK_LIMIT", STACK_LIMIT);
+    arg_bytes(inout cmd, in src.as_slice());
+    arg_bytes(inout cmd, in obj.as_slice());
+    arg(inout cmd, in "-o");
+    arg_bytes(inout cmd, in exe.as_slice());
+    match execute(sink cmd, LINK_MS) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn carrier(in name: Str) -> Option[u64] {
+    if eq(in name.as_bytes(), in I64_NAME) {
+        Option::Some(PARAM_I64)
+    } else if eq(in name.as_bytes(), in U64_NAME) {
+        Option::Some(PARAM_U64)
+    } else if eq(in name.as_bytes(), in U32_NAME) {
+        Option::Some(PARAM_U32)
+    } else if eq(in name.as_bytes(), in U8_NAME) {
+        Option::Some(PARAM_U8)
+    } else if eq(in name.as_bytes(), in BOOL_NAME) {
+        Option::Some(PARAM_BOOL)
+    } else {
+        Option::None
+    }
+}
+
+fn word(inout buf: ChunkSeq[u8], v: u64) {
+    let at = buf.len();
+    buf.resize(wrapping_add(at, WORD), 0);
+    let _ = buf.try_write_u64_le(at, v);
+}
+
+// Persist only immutable metadata in the same format as backend-checks.
+// Argument words, status and the sparse buffer arrive with the draw.
+fn descriptor(in world: Collected, in w: Wrapper, in obj: Object) -> Option[ChunkSeq[u8]] {
+    let mut data = ChunkSeq::new[u8]();
+    let count = wrapping_sub(w.fail_at.len(), 1);
+    // Names reserves symbol zero for the empty spelling.
+    word(inout data, wrapping_add(count, 1));
+    word(inout data, 0);
+    for i in 0..count {
+        let start = w.fail_at.try_get(i)?;
+        let end = w.fail_at.try_get(wrapping_add(i, 1))?;
+        word(inout data, wrapping_sub(end, start));
+        data.extend(in w.failures[start..end]);
+        loop {
+            if data.len() % WORD == 0 {
+                break;
+            }
+            data.push(0);
+        }
+    }
+    let length = data.len();
+    word(inout data, 0);
+    let start = data.len();
+    word(inout data, w.params.len());
+    for i in 0..w.params.len() {
+        let name = name_text(in world.s.module, w.params.try_get(i)?);
+        let kind = carrier(in name.as_str())?;
+        word(inout data, kind);
+    }
+    let result = if w.result == none() {
+        NO_RESULT
+    } else if w.format != BatchFormat::Direct {
+        wrapping_add(PARAM_U64, 1)
+    } else {
+        let name = name_text(in world.s.module, w.result);
+        wrapping_add(carrier(in name.as_str())?, 1)
+    };
+    word(inout data, result);
+    word(inout data, count);
+    for i in 0..count {
+        word(inout data, wrapping_add(i, 1));
+    }
+    word(inout data, 0); // no arguments yet
+    word(inout data, 0); // no status yet
+    word(inout data, obj.sites.len() / SITE_WORDS);
+    for i in 0..obj.sites.len() {
+        let value = obj.sites.try_get(i)?;
+        word(inout data, value);
+    }
+    word(inout data, 0); // no buffer yet
+    let n = wrapping_sub(data.len(), start) / WORD;
+    let _ = data.try_write_u64_le(length, n);
+    Option::Some(data)
+}
+
+fn message(in text: Str) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    put(inout buf, in text);
+    buf
+}
+
+fn problem(in key: Str, in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut reply = message(in "{");
+    put_string(inout reply, in key.as_bytes());
+    put(inout reply, in ":");
+    put_string(inout reply, in text);
+    put(inout reply, in "}");
+    reply
+}
+
+fn build_image(
+    inout state: Native,
+    in world: Collected,
+    in source: Str,
+    in name: Str,
+    coverage: bool
+) -> Result[u64, ChunkSeq[u8]] eff [
+    Ffi[StdFs],
+    Ffi[StdEnv],
+    Ffi[StdProcess],
+    Ffi[CodegenProgress]
+] {
+    let key = match world.c.functions.keys.lookup(in name) {
+        Option::Some(s) => s.id(),
+        Option::None => none(),
+    };
+    for i in 0.. state.images.len() {
+        match state.images.try_get(i) {
+            Option::Some(image) => {
+                if image.key == key && image.coverage == coverage {
+                    return Result::Ok(i);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    let w = match wrap_target(in world, in source, in name, !coverage) {
+        Result::Ok(w) => w,
+        Result::Err(reason) => return Result::Err(reason),
+    };
+    if !coverage && w.fail_at.len() > 1 {
+        return Result::Err(message(
+            in "native batch requires pure ordinary monomorphic function __vesper_fuzz_case"
+        ));
+    }
+    if !coverage {
+        let error = batch_error(in source, in name);
+        if error.len() != 0 {
+            return Result::Err(message(in error));
+        }
+    }
+    if !prepare(inout state) {
+        return Result::Err(message(in "could not create the native scratch directory"));
+    }
+    let dir = match package_new_lib(in state.directory.as_slice(), in w.source.as_slice()) {
+        Option::Some(dir) => dir,
+        Option::None => return Result::Err(message(in "could not write the native wrapper")),
+    };
+    let compiled = emit(in dir.as_slice(), w.params.len(), w.result != none(), coverage);
+    package_remove(in dir.as_slice());
+    let obj = match compiled {
+        Result::Ok(obj) => obj,
+        Result::Err(reason) => return Result::Err(reason),
+    };
+    let data = match descriptor(in world, in w, in obj) {
+        Option::Some(data) => data,
+        Option::None => return Result::Err(message(in "invalid native target metadata")),
+    };
+    if !link(in state, in obj.bytes.as_slice()) {
+        return Result::Err(message(in LINK_ERROR));
+    }
+    let index = state.images.len();
+    let begin = state.descriptors.len();
+    state.descriptors.extend(in data.as_slice());
+    state.images.push(Image {
+        key: key,
+        format: w.format,
+        coverage: coverage,
+        functions: obj.functions,
+        edges: obj.edges,
+        comparisons: obj.sites.len() / SITE_WORDS,
+        begin: begin,
+        end: state.descriptors.len()
+    });
+    Result::Ok(index)
+}
+
+fn number_arg(inout cmd: ProcCommand, value: u64) eff [Ffi[StdProcess]] {
+    let mut text = ChunkSeq::new[u8]();
+    put_u64(inout text, value);
+    arg_bytes(inout cmd, in text.as_slice());
+}
+
+fn draw(inout run: CoverageRun, in exe: Slice[u8], fuel: u64) -> bool eff [Ffi[StdProcess]] {
+    let mut cmd = command_path(in exe);
+    number_arg(inout cmd, fuel);
+    for i in 0..run.args.len() {
+        number_arg(inout cmd, run.args.try_get(i).unwrap_or(0));
+    }
+    let bytes = match execute(sink cmd, DRAW_MS) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    if bytes.len() < WORD || wrapping_sub(bytes.len(), WORD) % (WORD + WORD) != 0 {
+        return false;
+    }
+    run.status = bytes.try_read_u64_le(0).unwrap_or(0);
+    run.buffer.resize(BUFFER_WORDS, 0);
+    let mut at = WORD;
+    let mut next = 0;
+    loop {
+        if at == bytes.len() {
+            break;
+        }
+        let slot = bytes.try_read_u64_le(at).unwrap_or(BUFFER_WORDS);
+        at = wrapping_add(at, WORD);
+        let value = bytes.try_read_u64_le(at).unwrap_or(0);
+        at = wrapping_add(at, WORD);
+        if slot < next || slot >= BUFFER_WORDS || value == 0 {
+            return false;
+        }
+        let _ = run.buffer.try_set(slot, value);
+        next = wrapping_add(slot, 1);
+    }
+    true
+}
+
+fn batch_reply(in run: CoverageRun, format: u8) -> ChunkSeq[u8] {
+    if run.status != 0 {
+        return problem(in CALL_ERROR, in "unhandled effect Fail::raise".as_bytes());
+    }
+    if run.result == NO_RESULT {
+        return message(in "{\"ok\":\"()\"}");
+    }
+    let value = last_result(in run);
+    let code = wrapping_sub(run.result, 1);
+    let mut reply = message(in "{\"ok\":\"");
+    let flag = if value == 0 { "false" } else { "true" };
+    if format == BatchFormat::NarrowSigned
+        || format == BatchFormat::Float32
+        || format == BatchFormat::Float64
+    {
+        if format == BatchFormat::NarrowSigned {
+            push_signed(inout reply, wrapping_i64(value));
+        } else {
+            display_float(inout reply, value, format == BatchFormat::Float64);
+        }
+        put(inout reply, in "\"}");
+        return reply;
+    }
+    if code == PARAM_BOOL {
+        put(inout reply, in flag);
+    } else if code == PARAM_I64 {
+        push_signed(inout reply, wrapping_i64(value));
+    } else {
+        put_u64(inout reply, value);
+    }
+    put(inout reply, in "\",\"machine\":");
+    put_u64(inout reply, value);
+    if code == PARAM_BOOL {
+        put(inout reply, in ",\"bool\":");
+        put(inout reply, in flag);
+    }
+    put(inout reply, in "}");
+    reply
+}
+
+fn stats(inout state: Native, index: u64, image: Image) -> ChunkSeq[u8] {
+    let mut reply = message(in "{\"comparisons\":");
+    put_u64(inout reply, image.comparisons);
+    put(inout reply, in ",\"edges\":");
+    put_u64(inout reply, image.edges);
+    put(inout reply, in ",\"functions\":");
+    put_u64(inout reply, image.functions);
+    put(inout reply, in ",\"id\":");
+    put_u64(inout reply, state.coverage.len());
+    put(inout reply, in "}");
+    state.coverage.push(index);
+    reply
+}
 
 pub fn native_request(
-    inout _state: Native,
-    in _world: Collected,
-    in _source: Str,
-    in _doc: Doc,
-    in _name: Str,
-    _fuel: u64,
-    _batch: bool,
-    _run_only: bool
+    inout state: Native,
+    in world: Collected,
+    in source: Str,
+    in doc: Doc,
+    in name: Str,
+    fuel: u64,
+    batch: bool,
+    run_only: bool
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[CodegenProgress]] {
-    Option::None
+    let request = root(in doc);
+    let args = field(in doc, request, ARGUMENTS);
+    for i in 0..items(in doc, args) {
+        let argument = item(in doc, args, i);
+        if run_only && kind(in doc, argument) != NUMBER {
+            return Option::Some(problem(
+                in MESSAGE,
+                in "fuzz-serve: coverage arguments are machine values".as_bytes()
+            ));
+        }
+    }
+    let index = if run_only {
+        let id = match u64_value(in doc, field(in doc, request, KEY_ID)) {
+            Option::Some(id) => id,
+            Option::None =>
+                return Option::Some(problem(
+                    in MESSAGE,
+                    in "fuzz-serve request without 'id'".as_bytes()
+                )),
+        };
+        match state.coverage.try_get(id) {
+            Option::Some(index) => index,
+            Option::None => {
+                let mut error = message(in "fuzz-serve: no coverage target ");
+                put_u64(inout error, id);
+                return Option::Some(problem(in MESSAGE, in error.as_slice()));
+            },
+        }
+    } else {
+        match build_image(inout state, in world, in source, in name, !batch) {
+            Result::Ok(index) => index,
+            Result::Err(reason) => {
+                let key = if batch { COMPILE_ERROR } else { MESSAGE };
+                return Option::Some(problem(in key, in reason.as_slice()));
+            },
+        }
+    };
+    let image = state.images.try_get(index)?;
+    if !batch && !run_only {
+        return Option::Some(stats(inout state, index, image));
+    }
+    let mut run = read_run(in state.descriptors[image.begin..image.end]);
+    for i in 0..items(in doc, args) {
+        let arg = item(in doc, args, i);
+        let number = if batch {
+            field(in doc, arg, KEY_VALUE)
+        } else {
+            arg
+        };
+        let value = u64_value(in doc, number)?;
+        run.args.push(
+            if batch && run.params.try_get(i) == Option::Some(PARAM_BOOL) && value != 0 {
+                1
+            } else {
+                value
+            }
+        );
+    }
+    let mut error = ChunkSeq::new[u8]();
+    if !check_args(in run, inout error, true) {
+        return Option::Some(error);
+    }
+    let exe = executable(in state, index);
+    if !draw(inout run, in exe.as_slice(), fuel) {
+        let key = if batch { CALL_ERROR } else { RUN_ERROR };
+        return Option::Some(problem(in key, in DRAW_ERROR.as_bytes()));
+    }
+    if batch {
+        return Option::Some(batch_reply(in run, image.format));
+    }
+    let shadow = is_true(in doc, field(in doc, request, KEY_SHADOW));
+    Option::Some(coverage_reply(in run, shadow))
 }

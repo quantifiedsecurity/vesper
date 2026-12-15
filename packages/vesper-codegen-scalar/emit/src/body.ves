@@ -1,3 +1,68 @@
+use @vesper/cranelift-native::codes::{Bin, Cv, FloatCc, Overflow, TyCode, Un};
+use @vesper/codegen-seq::{
+    RUNTIME_DROP_RANGE, SEQ_CHUNK_LAST, SEQ_CLEAR_DROP, SEQ_FINISH_EMPTY, SEQ_LAST_MEMORY,
+    SEQ_REPLACE_PRODUCT, SEQ_TRUNCATE_DROP, SEQ_TRY_SET_DROP, SHAPE_TEXT
+};
+use @vesper/cranelift-native::api::{
+    Block, FuncId, Ty, Value, Var, append_block_param, cc_eq, cc_ne, cc_sge, cc_sgt, cc_sle, cc_slt,
+    cc_uge, cc_ugt, cc_ule, cc_ult, create_block, current_block, declare_var, def_var,
+    import_function, ins_band, ins_band_imm, ins_binary, ins_bitcast, ins_bnot, ins_bor, ins_brif,
+    ins_brif0, ins_bxor, ins_call, ins_clz, ins_convert, ins_ctz, ins_f32const, ins_f64const,
+    ins_fadd, ins_fcmp, ins_fdiv, ins_fma, ins_fmul, ins_fneg, ins_fsub, ins_iadd, ins_icmp,
+    ins_icmp_imm, ins_iconcat, ins_iconst, ins_imul, ins_ineg, ins_ireduce, ins_ishl, ins_isub,
+    ins_jump, ins_jump0, ins_overflow, ins_popcnt, ins_return, ins_sdiv, ins_select, ins_sextend,
+    ins_srem, ins_sshr, ins_trap, ins_udiv, ins_uextend, ins_unary, ins_urem, ins_ushr, inst_result,
+    invalid, is_invalid, seal_block, set_srcloc, switch_to_block, trap_user, ty_f32, ty_f64,
+    ty_i128, ty_i32, ty_i64, ty_i8, use_var, vals1, value_type, create_stack_slot, ins_iadd_imm,
+    ins_load, ins_stack_addr, ins_stack_load, ins_stack_store, ins_store, module_pointer_type,
+    ins_imul_imm, ins_umulhi, ins_uload8, ins_uload16, ins_uload32, mem_can_move, mem_readonly,
+    mem_trusted, intern_readonly_data, import_data, ins_symbol_value, ins_func_addr, Slot,
+    ins_istore8, ins_istore16, ins_istore32, module_get_function, isa_profile_enabled, module_jit,
+    module_kind, set_cold_block, module_get_data, arch_aarch64, arch_x86_64, call_conv_default,
+    call_conv_system_v, isa_triple_arch, declare_function, define_function_bytes, ext_none,
+    ext_sext, ext_uext, linkage_import, linkage_local, module_freestanding, sig_new, sig_param,
+    sig_return, sig_param_ext, sig_return_ext, ty_i16, import_signature, ins_call_indirect, SigRef,
+    FuncRef, ins_jump0, ins_atomic_load, ins_atomic_store, ins_trapz, ins_isub, ins_bswap, ins_rotl,
+    ins_rotr, data_align, data_define, data_func_addr, data_new, declare_data, define_data,
+    append_block_params_for_function_params, block_param, builder_new, define_function,
+    define_trampoline, linkage_preemptible, seal_all_blocks, Module, Builder, Data
+};
+use @vesper/codegen-control-emit::{
+    emit_session_data_offset, emit_session_exit, emit_session_park_emit, emit_session_park_prep
+};
+use @vesper/codegen-numeric::boxes::{define_box_runtime};
+use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
+use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
+use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
+use @vesper/ffi-emit::{
+    CWSTR_UNIT_BYTES, foreign_cstr_list, foreign_cwstr, foreign_cwstr_copy, pack_u32_wire,
+    restore_u32_wire
+};
+use @vesper/codegen-seq-emit::seq_ops::{seq_copy_reversed, sub_slice};
+use @vesper/codegen-seq-emit::hoist::{bounds_guard};
+use @vesper/codegen-seq-emit::strings::{emit_str_order, str_append, str_push_char, str_sub_str};
+use @vesper/codegen-seq-emit::bytes::{
+    byte_scans_vectorized, compare_bytes, find_bytes, find_not_in_bytes, lowercase_copy,
+    seq_fill_elems, seq_move_overlapping, sum_be16
+};
+use @vesper/codegen-seq-emit::common::{
+    ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if,
+    seq_set_word, zero
+};
+use @vesper/codegen-seq-emit::drops::{
+    NODE_BOX, emit_drop_elements_tree_words, emit_drop_tree_words, skip_drop_tree_words
+};
+use super::wide::{
+    emit_wide_binary, emit_wide_shift_by, emit_wide_surface_recorded, emit_wide_unary,
+    integer_range_cast, narrow_result_kind, wide_checked_test, wide_negation_overflow, wide_result,
+    wide_shift_by
+};
+use super::{
+    BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
+    kind_unsigned, narrow_type, negation_overflow, operand, planned, temp
+};
+use super::homes::{FIELD_HOME_WORDS};
+use super::ranges::{range_register, range_unregister};
 // The `body` hook's emission (#2094, parts 6a-6c of #1509): a whole scalar
 // function's body on the lent builder, from @vesper/codegen-scalar's body
 // plan (`codegen_scalar_body_plan`), in the order `Codegen::ir_graph_at`
@@ -36,73 +101,6 @@
 // kind (`def_local`, then `store`). A graph of at most
 // `FULL_REFRESH_VALUES` values reads every value from its register before
 // each instruction and each terminator, not just the operands.
-
-use @vesper/cranelift::codes::{Bin, BinImm, Cv, FloatCc, Overflow, TyCode, Un};
-use @vesper/codegen-seq::{
-    RUNTIME_DROP_RANGE, SEQ_CHUNK_LAST, SEQ_CLEAR_DROP, SEQ_FINISH_EMPTY, SEQ_LAST_MEMORY,
-    SEQ_REPLACE_PRODUCT, SEQ_TRUNCATE_DROP, SEQ_TRY_SET_DROP, SHAPE_TEXT
-};
-use @vesper/cranelift::{
-    Block, FuncId, Ty, Value, Var, append_block_param, call_args, call_result, cc_eq, cc_ne, cc_sge,
-    cc_sgt, cc_sle, cc_slt, cc_uge, cc_ugt, cc_ule, cc_ult, create_block, current_block,
-    declare_var, def_var, import_function, ins_band, ins_band_imm, ins_binary, ins_bitcast,
-    ins_bnot, ins_bor, ins_brif, ins_brif0, ins_bxor, ins_call, ins_clz, ins_convert, ins_ctz,
-    ins_f32const, ins_f64const, ins_fadd, ins_fcmp, ins_fdiv, ins_fma, ins_fmul, ins_fneg, ins_fsub,
-    ins_iadd, ins_icmp, ins_icmp_imm, ins_iconcat, ins_iconst, ins_imul, ins_ineg, ins_ireduce,
-    ins_ishl, ins_isub, ins_jump, ins_jump0, ins_overflow, ins_popcnt, ins_return, ins_sdiv,
-    ins_select, ins_sextend, ins_srem, ins_sshr, ins_trap, ins_udiv, ins_uextend, ins_unary,
-    ins_urem, ins_ushr, inst_result, invalid, is_invalid, seal_block, set_srcloc, switch_to_block,
-    trap_user, ty_f32, ty_f64, ty_i128, ty_i32, ty_i64, ty_i8, use_var, vals1, value_type,
-    create_stack_slot, ins_iadd_imm, ins_load, ins_stack_addr, ins_stack_load, ins_stack_store,
-    ins_store, module_pointer_type, ins_imul_imm, ins_umulhi, ins_uload8, ins_uload16, ins_uload32,
-    mem_can_move, mem_readonly, mem_trusted, intern_readonly_data, import_data, ins_symbol_value,
-    ins_func_addr, Slot, ins_istore8, ins_istore16, ins_istore32, module_get_function,
-    isa_profile_enabled, module_jit, module_kind, set_cold_block, module_get_data, arch_aarch64,
-    arch_x86_64, call_conv_default, call_conv_system_v, isa_triple_arch, declare_function,
-    define_function_bytes, ext_none, ext_sext, ext_uext, linkage_import, linkage_local,
-    module_freestanding, sig_new, sig_param, sig_return, sig_param_ext, sig_return_ext, ty_i16,
-    SigId, import_signature, ins_call_indirect, SigRef, FuncRef, ins_jump0, ins_atomic_load,
-    ins_atomic_store, ins_trapz, ins_isub, ins_binary_imm, ins_isplit, ins_ishl_imm, ins_ushr_imm,
-    ins_sshr_imm, vals2, ins_bswap, ins_rotl, ins_rotr, data_align, data_define, data_func_addr,
-    data_new, declare_data, define_data, append_block_params_for_function_params, block_param,
-    builder_new, define_function, define_trampoline, linkage_preemptible, seal_all_blocks
-};
-use @vesper/codegen-control-emit::{
-    emit_session_data_offset, emit_session_exit, emit_session_park_emit, emit_session_park_prep
-};
-use @vesper/codegen-numeric::boxes::{define_box_runtime};
-use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
-use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
-use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
-use @vesper/ffi-emit::{
-    CWSTR_UNIT_BYTES, foreign_cstr_list, foreign_cwstr, foreign_cwstr_copy, pack_u32_wire,
-    restore_u32_wire
-};
-use @vesper/codegen-seq-emit::seq_ops::{seq_copy_reversed, sub_slice};
-use @vesper/codegen-seq-emit::hoist::{bounds_guard};
-use @vesper/codegen-seq-emit::strings::{emit_str_order, str_append, str_push_char, str_sub_str};
-use @vesper/codegen-seq-emit::bytes::{
-    byte_scans_vectorized, compare_bytes, find_bytes, find_not_in_bytes, lowercase_copy,
-    seq_fill_elems, seq_move_overlapping, sum_be16
-};
-use @vesper/codegen-seq-emit::common::{
-    ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if,
-    seq_set_word, zero
-};
-use @vesper/codegen-seq-emit::drops::{
-    NODE_BOX, emit_drop_elements_tree_words, emit_drop_tree_words, skip_drop_tree_words
-};
-use super::wide::{
-    emit_wide_binary, emit_wide_shift_by, emit_wide_surface_recorded, emit_wide_unary,
-    integer_range_cast, narrow_result_kind, wide_checked_test, wide_negation_overflow, wide_result,
-    wide_shift_by
-};
-use super::{
-    BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
-    kind_unsigned, narrow_type, negation_overflow, operand, planned, temp
-};
-use super::homes::{FIELD_HOME_WORDS};
-use super::ranges::{range_register, range_unregister};
 
 // The plan's lane codes (@vesper/codegen-scalar's `body.ves`).
 // An entry view's parameter word (`codegen_swap::body::VIEW_STEPS_SHIFT`,
@@ -1230,7 +1228,7 @@ fn wire_write(
     native_ptr: Value,
     buffer: Value,
     base: u64
-) -> u64 eff [Ffi[Cranelift]] {
+) -> u64 {
     let count = at64(in wires, wrapping_add(at, 1));
     let mut i = wrapping_add(at, WIRE_HEAD_WORDS);
     for _ in 0..count {
@@ -1290,7 +1288,7 @@ fn wire_read(
     buffer: Value,
     base: u64,
     native_ptr: Value
-) -> u64 eff [Ffi[Cranelift]] {
+) -> u64 {
     let count = at64(in wires, wrapping_add(at, 1));
     let mut i = wrapping_add(at, WIRE_HEAD_WORDS);
     for _ in 0..count {
@@ -1490,7 +1488,7 @@ fn lane_type(lane: u64) -> Ty {
     }
 }
 
-pub fn wide_const(inout b: Builder, lo: u64, hi: u64) -> Value eff [Ffi[Cranelift]] {
+pub fn wide_const(inout b: Builder, lo: u64, hi: u64) -> Value {
     let low = ins_iconst(inout b, ty_i64(), wrapping_i64(lo));
     let high = ins_iconst(inout b, ty_i64(), wrapping_i64(hi));
     ins_iconcat(inout b, low, high)
@@ -1501,7 +1499,7 @@ pub fn is_wide_kind(kind: u64) -> bool {
 }
 
 // `seq_load_elem` of a register element at `addr`, `stride` bytes wide.
-fn load_elem(inout b: Builder, addr: Value, stride: u64, lane: u64) -> Value eff [Ffi[Cranelift]] {
+fn load_elem(inout b: Builder, addr: Value, stride: u64, lane: u64) -> Value {
     if stride == STRIDE_BYTE {
         ins_uload8(inout b, ty_i64(), PLAIN, addr, 0)
     } else if stride == STRIDE_HALF {
@@ -1528,12 +1526,7 @@ struct OptionEdges {
 }
 
 // Full `Codegen::coerce` including `I64 <-> I128` widening/narrowing.
-fn body_coerce(
-    inout b: Builder,
-    v: Value,
-    kind: u64,
-    optimize: bool
-) -> Value eff [Ffi[Cranelift]] {
+fn body_coerce(inout b: Builder, v: Value, kind: u64, optimize: bool) -> Value {
     if kind == 0 {
         return v;
     }
@@ -1555,12 +1548,7 @@ fn body_coerce(
     coerce(inout b, v, kind, optimize)
 }
 
-fn body_operand(
-    inout b: Builder,
-    var: Var,
-    kind: u64,
-    optimize: bool
-) -> Value eff [Ffi[Cranelift]] {
+fn body_operand(inout b: Builder, var: Var, kind: u64, optimize: bool) -> Value {
     let v = use_var(inout b, var);
     body_coerce(inout b, v, kind, optimize)
 }
@@ -1591,7 +1579,7 @@ fn word_kind_bits(kind: u64) -> u64 {
 }
 
 // `scalar_zero` (and `default_value`) of a lane.
-fn zero_of(inout b: Builder, lane: u64) -> Value eff [Ffi[Cranelift]] {
+fn zero_of(inout b: Builder, lane: u64) -> Value {
     if lane == LANE_F32 {
         ins_f32const(inout b, 0)
     } else if lane == LANE_F64 {
@@ -1604,7 +1592,7 @@ fn zero_of(inout b: Builder, lane: u64) -> Value eff [Ffi[Cranelift]] {
 }
 
 // A fresh variable of `lane`, defined as its zero.
-fn zeroed(inout b: Builder, lane: u64) -> u32 eff [Ffi[Cranelift]] {
+fn zeroed(inout b: Builder, lane: u64) -> u32 {
     let var = declare_var(inout b, lane_type(lane));
     let zero = zero_of(inout b, lane);
     def_var(inout b, var, zero);
@@ -1621,7 +1609,7 @@ fn has_call(in list: ChunkSeq[u64], idx: u64) -> bool {
 }
 
 // `Codegen::binary`'s guarded signed 64-bit division (`i64::MIN / -1` wraps).
-fn emit_sdiv_guarded(inout b: Builder, lhs: Value, rhs: Value) -> Value eff [Ffi[Cranelift]] {
+fn emit_sdiv_guarded(inout b: Builder, lhs: Value, rhs: Value) -> Value {
     let is_min = ins_icmp_imm(inout b, cc_eq(), lhs, I64_MIN_IMM);
     let minus_one = ins_icmp_imm(inout b, cc_eq(), rhs, -1);
     let overflow = ins_band(inout b, is_min, minus_one);
@@ -1642,13 +1630,7 @@ fn emit_sdiv_guarded(inout b: Builder, lhs: Value, rhs: Value) -> Value eff [Ffi
 }
 
 // `Codegen::bit_builtin` on one-word integer kind `kind`.
-fn emit_bit_builtin(
-    inout b: Builder,
-    bop: u64,
-    kind: u64,
-    lhs: Value,
-    rhs: Value
-) -> Value eff [Ffi[Cranelift]] {
+fn emit_bit_builtin(inout b: Builder, bop: u64, kind: u64, lhs: Value, rhs: Value) -> Value {
     let bits = word_kind_bits(kind);
     let narrowed = if bits == WORD_BITS {
         lhs
@@ -1685,13 +1667,7 @@ fn emit_bit_builtin(
 }
 
 // `Codegen::bitwise` on one-word integer kind `kind`.
-fn emit_bitwise(
-    inout b: Builder,
-    intr: u64,
-    kind: u64,
-    lhs: Value,
-    rhs: Value
-) -> Value eff [Ffi[Cranelift]] {
+fn emit_bitwise(inout b: Builder, intr: u64, kind: u64, lhs: Value, rhs: Value) -> Value {
     if intr == BIT_INTR_AND {
         return ins_band(inout b, lhs, rhs);
     }
@@ -1713,12 +1689,7 @@ fn emit_bitwise(
 }
 
 // `Codegen::float_unary` and float unary `-` (`denorm` is empty on plain bodies).
-fn emit_float_unary(
-    inout b: Builder,
-    fun: u64,
-    meta: u64,
-    src: Value
-) -> Value eff [Ffi[Cranelift]] {
+fn emit_float_unary(inout b: Builder, fun: u64, meta: u64, src: Value) -> Value {
     if fun == FUN_FNEG {
         return ins_fneg(inout b, src);
     }
@@ -1812,7 +1783,7 @@ const U64_FLOAT_LIMIT: f64 = 18446744073709551616.0;
 
 // Check the truncated float against [min, max + 1). A NaN fails both
 // ordered comparisons. The exclusive endpoint is an exact power of two.
-fn float_cast_overflow(inout b: Builder, src: Value, to: u64) -> Value eff [Ffi[Cranelift]] {
+fn float_cast_overflow(inout b: Builder, src: Value, to: u64) -> Value {
     let single = value_type(inout b, src).code == TyCode::F32;
     let width = word_kind_bits(to);
     let exponent = if kind_unsigned(to) {
@@ -1849,7 +1820,7 @@ fn emit_float_binary(
     fb: u64,
     lhs0: Value,
     rhs0: Value
-) -> Value eff [Ffi[Cranelift]] {
+) -> Value {
     let lhs_var = temp(inout b, lhs0);
     let rhs_var = temp(inout b, rhs0);
     let lhs = use_var(inout b, lhs_var);
@@ -1910,7 +1881,7 @@ fn emit_float_binary(
     ins_uextend(inout b, ty_i64(), cmp)
 }
 
-fn emit_write_op(inout b: Builder, wop: u64, old: Value, rhs: Value) -> Value eff [Ffi[Cranelift]] {
+fn emit_write_op(inout b: Builder, wop: u64, old: Value, rhs: Value) -> Value {
     if wop == WOP_IADD {
         ins_iadd(inout b, old, rhs)
     } else if wop == WOP_ISUB {
@@ -2210,7 +2181,7 @@ impl Body {
     // `seq_drop_free` of sequence slot `local`: unless it is empty (0),
     // `emit_drop_glue` of its handle, which tests it again and calls
     // `vesper_seq_free`.
-    fn drop_free(inout self, inout b: Builder, inout m: Module, local: u64) eff [Ffi[Cranelift]] {
+    fn drop_free(inout self, inout b: Builder, inout m: Module, local: u64) {
         self.ensure_runtime(inout b, inout m);
         let at = self.field_slot(local);
         // A string slot frees its own storage and never reads the slot's
@@ -2273,12 +2244,7 @@ impl Body {
     // `emit_fip_box_free` (#3987): a call of `vesper_box_free` on `ptr`,
     // imported in a JIT and defined in a hosted object on its first use.
     // False when the module has no such function.
-    fn box_free(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        ptr: Value
-    ) -> bool eff [Ffi[Cranelift]] {
+    fn box_free(inout self, inout b: Builder, inout m: Module, ptr: Value) -> bool {
         let reference = if module_kind(in m) == module_jit() {
             self.libc(inout b, inout m, in BOX_FREE, 1, false)
         } else {
@@ -2303,12 +2269,7 @@ impl Body {
     // looked up in a hosted object, which the walk defined first (the body
     // is declined upfront otherwise). Its result, or the
     // invalid value when the module has no such function.
-    fn box_alloc(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        size: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn box_alloc(inout self, inout b: Builder, inout m: Module, size: u64) -> Value {
         let reference = if module_kind(in m) == module_jit() {
             self.libc(inout b, inout m, in BOX_ALLOC, 1, true)
         } else {
@@ -2374,7 +2335,7 @@ impl Body {
         self_size: u64,
         drop_hash: u64,
         in tree: Slice[u64]
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let slots = self.vtable_site(site);
         let mut sym: ChunkSeq[u8] = ChunkSeq::new[u8]();
         sym.extend(in VTABLE_PREFIX.as_bytes());
@@ -2452,7 +2413,7 @@ impl Body {
         in temps: ChunkSeq[u32],
         n: u64,
         word: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         for k in 0..n {
             let read = w.next();
@@ -2506,12 +2467,7 @@ impl Body {
     // the walk's `encode_drop_tree_world`), defined with the sequence
     // runtime it calls at its first use. The invalid id when the module
     // cannot build it.
-    fn dyn_drop_helper(
-        inout self,
-        inout m: Module,
-        hash: u64,
-        in tree: Slice[u64]
-    ) -> FuncId eff [Ffi[Cranelift]] {
+    fn dyn_drop_helper(inout self, inout m: Module, hash: u64, in tree: Slice[u64]) -> FuncId {
         let mut sym: ChunkSeq[u8] = ChunkSeq::new[u8]();
         sym.extend(in DROP_HELPER_PREFIX.as_bytes());
         hex16(inout sym, hash);
@@ -2549,7 +2505,7 @@ impl Body {
 
     // `seq_ensure_runtime_if_hosted`: the object's runtime, defined where
     // the walk defines it, before its first free.
-    fn ensure_runtime(inout self, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
+    fn ensure_runtime(inout self, inout b: Builder, inout m: Module) {
         if module_kind(in m) != module_jit() && !has_runtime(inout m) {
             let _ = define_seq_runtime(inout m, in self.runtime.as_slice());
         }
@@ -2558,7 +2514,7 @@ impl Body {
     // The value of the function's drop slot `local`, read in its own graph
     // or in a nested one (a handled body or clause), whose `locals` are its
     // own.
-    fn slot_value(inout self, inout b: Builder, local: u64) -> Value eff [Ffi[Cranelift]] {
+    fn slot_value(inout self, inout b: Builder, local: u64) -> Value {
         if self.join == invalid() {
             return self.use_local(inout b, local);
         }
@@ -2574,7 +2530,7 @@ impl Body {
 
     // `seq_drop_exit(0)`: a failure or `return` leaving the function frees
     // its drop slots from the function's own graph or a nested one.
-    fn drop_all(inout self, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
+    fn drop_all(inout self, inout b: Builder, inout m: Module) {
         for k in 0..self.drops.len() {
             self.drop_free(inout b, inout m, at64(in self.drops, k));
         }
@@ -2582,7 +2538,7 @@ impl Body {
 
     // `seq_drop_exit` of the function's own graph: every drop slot freed,
     // in name order.
-    fn drop_exit(inout self, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
+    fn drop_exit(inout self, inout b: Builder, inout m: Module) {
         if self.join != invalid() {
             // A nested graph's `return` frees the slots it declared.
             for k in self.drop_base..self.drops.len() {
@@ -2623,12 +2579,7 @@ impl Body {
     // `seq_word`: a header word a loop's preheader read, or one loaded as
     // read-only memory (`invariant_word`) from an invariant view or
     // handle.
-    fn seq_word(
-        inout self,
-        inout b: Builder,
-        ptr: Value,
-        offset: i32
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn seq_word(inout self, inout b: Builder, ptr: Value, offset: i32) -> Value {
         let word = wrapping_u64(widen_i64(offset));
         let mut k: u64 = 0;
         loop {
@@ -2672,12 +2623,7 @@ impl Body {
 
     // A field of product pattern node words (#2654): `Codegen::offset`,
     // then `load`, which leaves a product field at its address.
-    fn pattern_field(
-        inout self,
-        inout b: Builder,
-        inout w: Words,
-        base: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn pattern_field(inout self, inout b: Builder, inout w: Words, base: Value) -> Value {
         let off = w.next();
         let lane = w.next();
         let ptr = ins_iadd_imm(inout b, base, wrapping_i64(off));
@@ -2690,13 +2636,7 @@ impl Body {
 
     // `Codegen::bind_ir` of a product pattern's node over `v`: each field
     // loaded in order and bound.
-    fn bind_node(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        inout w: Words,
-        v: Value
-    ) -> bool eff [Ffi[Cranelift]] {
+    fn bind_node(inout self, inout b: Builder, inout m: Module, inout w: Words, v: Value) -> bool {
         let node = w.next();
         if node == PNODE_NONE {
             return true;
@@ -2774,12 +2714,7 @@ impl Body {
     // `Codegen::pattern_condition` of a product pattern's node over `v`:
     // `pattern_true`, a literal's comparison, or the conjunction of the
     // fields' conditions; an invalid value for words that do not read.
-    fn match_node(
-        inout self,
-        inout b: Builder,
-        inout w: Words,
-        v: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn match_node(inout self, inout b: Builder, inout w: Words, v: Value) -> Value {
         let node = w.next();
         if node == PNODE_NONE {
             return ins_iconst(inout b, ty_i8(), 1);
@@ -2840,13 +2775,7 @@ impl Body {
 
     // The conjunction of `n` fields' conditions over `v`, from
     // `pattern_true`.
-    fn match_fields(
-        inout self,
-        inout b: Builder,
-        inout w: Words,
-        v: Value,
-        n: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn match_fields(inout self, inout b: Builder, inout w: Words, v: Value, n: u64) -> Value {
         let mut result = ins_iconst(inout b, ty_i8(), 1);
         for k in 0..n {
             let field = self.pattern_field(inout b, inout w, v);
@@ -2860,7 +2789,7 @@ impl Body {
     }
 
     // The walk's read of value `i` from its register.
-    fn read(inout self, inout b: Builder, i: u64) eff [Ffi[Cranelift]] {
+    fn read(inout self, inout b: Builder, i: u64) {
         let v = use_var(inout b, var_at(in self.registers, i));
         // A value read again is the closure it was (the register's variable
         // holds the value defined before).
@@ -2874,7 +2803,7 @@ impl Body {
 
     // The reads before an instruction or terminator: every value's when
     // the graph refreshes all of them, else only its operands' (`ops`).
-    fn read_operands(inout self, inout b: Builder, in ops: ChunkSeq[u64]) eff [Ffi[Cranelift]] {
+    fn read_operands(inout self, inout b: Builder, in ops: ChunkSeq[u64]) {
         if self.refresh_all {
             for i in 0..self.registers.len() {
                 self.read(inout b, i);
@@ -2895,7 +2824,7 @@ impl Body {
 
     // `split_write`'s loads: each live word the plan lists next (leaf,
     // offset, lane) loaded from `from` into its variable.
-    fn load_leaves(inout self, inout b: Builder, inout w: Words, from: Value) eff [Ffi[Cranelift]] {
+    fn load_leaves(inout self, inout b: Builder, inout w: Words, from: Value) {
         for _ in 0..w.next() {
             let leaf = self.leaf(w.next());
             let off = wrapping_i32(w.next());
@@ -2918,7 +2847,7 @@ impl Body {
         (invalid(), 0)
     }
 
-    fn use_local(inout self, inout b: Builder, l: u64) -> Value eff [Ffi[Cranelift]] {
+    fn use_local(inout self, inout b: Builder, l: u64) -> Value {
         // A narrow element view reads its element at its width
         // (`use_var` of a `narrow_homes` variable).
         let (home, stride) = self.narrow_home(l);
@@ -2948,7 +2877,7 @@ impl Body {
 
     // `Codegen::def_var` of local `l`: its variable, then a store through
     // its slot's address when it has one.
-    fn def_local(inout self, inout b: Builder, l: u64, v: Value) eff [Ffi[Cranelift]] {
+    fn def_local(inout self, inout b: Builder, l: u64, v: Value) {
         def_var(inout b, var_at(in self.locals, l), v);
         self.tag_note_def(var_at(in self.locals, l).id, v);
         // Codegen::def_homes writes through a mutable element borrow even
@@ -2968,7 +2897,7 @@ impl Body {
 
     // `Codegen::store` of `v` into local `l`'s slot after an assignment:
     // the value coerced to the local's kind, stored again.
-    fn store_local(inout self, inout b: Builder, l: u64, v: Value) eff [Ffi[Cranelift]] {
+    fn store_local(inout self, inout b: Builder, l: u64, v: Value) {
         let address = at32(in self.addresses, l);
         if address != invalid() {
             let pointer = use_var(inout b, Var { id: address });
@@ -2980,7 +2909,7 @@ impl Body {
     // `ir_graph_at`'s home of a local with no register on the unoptimized
     // path: its value stored to a fresh zeroed slot (`Codegen::alloc`,
     // `store`) whose address `set_pointer` keeps in a variable.
-    fn spill(inout self, inout b: Builder, in m: Module, l: u64) eff [Ffi[Cranelift]] {
+    fn spill(inout self, inout b: Builder, in m: Module, l: u64) {
         let value = use_var(inout b, var_at(in self.locals, l));
         let wide = value_type(inout b, value).code == TyCode::I128;
         let bytes = if wide { WIDE_BYTES } else { WORD_BYTES };
@@ -3005,12 +2934,7 @@ impl Body {
 
     // `Codegen::alloc_uninit`: a word-aligned slot of at least a word,
     // never zeroed.
-    fn uninit_storage(
-        inout self,
-        inout b: Builder,
-        in m: Module,
-        size: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn uninit_storage(inout self, inout b: Builder, in m: Module, size: u64) -> Value {
         let bytes = if size < widen_u64(WORD_BYTES) {
             WORD_BYTES
         } else {
@@ -3037,7 +2961,7 @@ impl Body {
         inout w: Words,
         call_idx: u64,
         key: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let params = w.next();
         let c_sig = sig_new(inout m, call_conv_default());
         for _ in 0..params {
@@ -3090,7 +3014,7 @@ impl Body {
         inout m: Module,
         inout w: Words,
         in ops: ChunkSeq[u64]
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let len = w.next();
         let mut word: u64 = 0;
@@ -4095,7 +4019,7 @@ impl Body {
         address: Value,
         length: Value,
         stride: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let len = if value_type(inout b, length).code == ty_i64().code {
             length
         } else {
@@ -4146,7 +4070,7 @@ impl Body {
         scalar: u64,
         in refusal: ChunkSeq[u64],
         in variants: ChunkSeq[u64]
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let mut word = raw;
         let mut valid = Value { id: invalid() };
         let mut ok = raw;
@@ -4194,12 +4118,7 @@ impl Body {
 
     // `foreign_os_error`: the calling thread's OS error code as a word,
     // through the C function `errno` names.
-    fn os_error(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        errno: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn os_error(inout self, inout b: Builder, inout m: Module, errno: u64) -> Value {
         let location = errno == FOREIGN_ERRNO_LOCATION || errno == FOREIGN_ERRNO_ERROR;
         let sig = sig_new(inout m, call_conv_default());
         sig_return_ext(inout m, sig, if location { ty_i64() } else { ty_i32() }, ext_none());
@@ -4232,7 +4151,7 @@ impl Body {
         in name: Str,
         params: u64,
         returns: bool
-    ) -> FuncRef eff [Ffi[Cranelift]] {
+    ) -> FuncRef {
         let sig = sig_new(inout m, call_conv_default());
         for _ in 0..params {
             sig_param_ext(inout m, sig, ty_i64(), ext_none());
@@ -4249,12 +4168,7 @@ impl Body {
     // `strlen`, defines the sequence runtime and declares `memcpy` first,
     // in that order, as the walk's `RESULT` step does; a freestanding image
     // has no allocator, so it is the walk's (an invalid value).
-    fn cstr_copy(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        address: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn cstr_copy(inout self, inout b: Builder, inout m: Module, address: Value) -> Value {
         let jit = module_kind(in m) == module_jit();
         if !jit {
             if module_kind(in m) == module_freestanding() {
@@ -4330,7 +4244,7 @@ impl Body {
         len: Value,
         inout buffers: ChunkSeq[u32],
         inout nuls: ChunkSeq[u32]
-    ) eff [Ffi[Cranelift]] {
+    ) {
         let malloc = self.libc(inout b, inout m, in MALLOC_SYMBOL, 1, true);
         let memcpy = self.libc(inout b, inout m, in MEMCPY_SYMBOL, 3, true);
         let memchr = self.libc(inout b, inout m, in MEMCHR_SYMBOL, 3, true);
@@ -4364,19 +4278,14 @@ impl Body {
     }
 
     // A zeroed word's address (`Codegen::alloc` of a word, on either path).
-    fn zeroed_word(inout self, inout b: Builder, in m: Module) -> Value eff [Ffi[Cranelift]] {
+    fn zeroed_word(inout self, inout b: Builder, in m: Module) -> Value {
         self.zeroed(inout b, in m, widen_u64(WORD_BYTES))
     }
 
     // A struct's own storage, of at least a word: `Codegen::alloc_uninit`
     // on the optimize path, `Codegen::alloc` (zeroed a word at a time)
     // otherwise.
-    fn storage(
-        inout self,
-        inout b: Builder,
-        in m: Module,
-        size: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn storage(inout self, inout b: Builder, in m: Module, size: u64) -> Value {
         if !self.optimize {
             return self.zeroed(inout b, in m, size);
         }
@@ -4392,13 +4301,7 @@ impl Body {
     // The fresh storage a call with callee `word` writes its `size`-byte
     // result to (`call_function_into`): zeroed when the result is not plain
     // data (`ZEROED_CALL`, #2962), else as `storage` makes it.
-    fn call_storage(
-        inout self,
-        inout b: Builder,
-        in m: Module,
-        size: u64,
-        word: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn call_storage(inout self, inout b: Builder, in m: Module, size: u64, word: u64) -> Value {
         if (word & ZEROED_CALL) != 0 {
             self.zeroed(inout b, in m, size)
         } else {
@@ -4408,13 +4311,7 @@ impl Body {
 
     // `Codegen::copy_bytes` of `size` bytes (whole words) from `from` to
     // `to`: a load and a store per word.
-    fn copy_words(
-        inout self,
-        inout b: Builder,
-        from: Value,
-        to: Value,
-        size: u64
-    ) eff [Ffi[Cranelift]] {
+    fn copy_words(inout self, inout b: Builder, from: Value, to: Value, size: u64) {
         let mut off: u64 = 0;
         loop {
             if off >= size {
@@ -4428,7 +4325,7 @@ impl Body {
 
     // Storage of at least a word, zeroed a word at a time on either path
     // (`Codegen::alloc`).
-    fn zeroed(inout self, inout b: Builder, in m: Module, size: u64) -> Value eff [Ffi[Cranelift]] {
+    fn zeroed(inout self, inout b: Builder, in m: Module, size: u64) -> Value {
         let bytes = if size < widen_u64(WORD_BYTES) {
             WORD_BYTES
         } else {
@@ -4448,7 +4345,7 @@ impl Body {
         ptr
     }
 
-    fn emit_return_value(inout self, inout b: Builder, v: Value) eff [Ffi[Cranelift]] {
+    fn emit_return_value(inout self, inout b: Builder, v: Value) {
         let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
         r#out.push(v.id);
         if self.status {
@@ -4472,7 +4369,7 @@ impl Body {
         index: u64,
         error: Value,
         size: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         if self.session.active {
             let ptr = module_pointer_type(in m);
             let dest = emit_session_data_offset(
@@ -4538,7 +4435,7 @@ impl Body {
         index: u64,
         error: Value,
         kind: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         if self.session.active {
             let ptr = module_pointer_type(in m);
             let dest = emit_session_data_offset(
@@ -4573,13 +4470,7 @@ impl Body {
         self.fail_return(inout b, tag)
     }
 
-    fn copy_buf_bytes(
-        in self,
-        inout b: Builder,
-        src: Value,
-        dst: Value,
-        len: u64
-    ) eff [Ffi[Cranelift]] {
+    fn copy_buf_bytes(in self, inout b: Builder, src: Value, dst: Value, len: u64) {
         let mut off: u64 = 0;
         let step = widen_u64(WORD_BYTES);
         loop {
@@ -4606,7 +4497,7 @@ impl Body {
         in m: Module,
         inout w: Words,
         in ops: ChunkSeq[u64]
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let depth = w.next();
         let op_tag = w.next();
         let has_buffer = w.next() != 0;
@@ -4733,7 +4624,7 @@ impl Body {
 
     // `Codegen::box_drop_abort`: the `Box[dyn]` the raising instruction
     // reads, dropped through its vtable and freed (`emit_drop_boxed`).
-    fn abort_drops(inout self, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
+    fn abort_drops(inout self, inout b: Builder, inout m: Module) {
         for k in 0..self.abort_boxes.len() {
             let ptr = Value { id: at32(in self.abort_boxes, k) };
             if !self.box_free(inout b, inout m, ptr) {
@@ -4752,7 +4643,7 @@ impl Body {
 
     // The tag of instance `index`, stored in the record unless the status
     // goes back in a register.
-    fn fail_tag(inout self, inout b: Builder, index: u64) -> Value eff [Ffi[Cranelift]] {
+    fn fail_tag(inout self, inout b: Builder, index: u64) -> Value {
         let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(wrapping_add(index, 1)));
         if !self.status {
             ins_store(inout b, PLAIN, tag, self.record, 0);
@@ -4763,7 +4654,7 @@ impl Body {
     // A failure exit's return of a zero result (beside the tag), then the
     // unreachable block emission goes on in and the walk's zero, which
     // stands for the raise's `Never` result.
-    fn fail_return(inout self, inout b: Builder, tag: Value) -> Value eff [Ffi[Cranelift]] {
+    fn fail_return(inout self, inout b: Builder, tag: Value) -> Value {
         let placeholder = zero_of(inout b, self.fail_lane);
         let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
         r#out.push(placeholder.id);
@@ -4789,7 +4680,7 @@ impl Body {
         index: u64,
         size: u64,
         tag: u64
-    ) -> bool eff [Ffi[Cranelift]] {
+    ) -> bool {
         let bytes = if size < widen_u64(WORD_BYTES) {
             WORD_BYTES
         } else {
@@ -4830,7 +4721,7 @@ impl Body {
         in m: Module,
         size: u64,
         status_call: bool
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let bytes = if size < widen_u64(WORD_BYTES) {
             WORD_BYTES
         } else {
@@ -4864,7 +4755,7 @@ impl Body {
         inout w: Words,
         record: Value,
         tag: Value
-    ) -> bool eff [Ffi[Cranelift]] {
+    ) -> bool {
         let n = w.next();
         let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut outer = Block { id: invalid() };
@@ -4927,7 +4818,7 @@ impl Body {
         index: u64,
         size: u64,
         tag: u64
-    ) -> bool eff [Ffi[Cranelift]] {
+    ) -> bool {
         let good = create_block(inout b);
         let bad = create_block(inout b);
         if raise_when {
@@ -4954,7 +4845,7 @@ impl Body {
         from: u64,
         to: u64,
         checked: bool
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         // A checked cast tests the range first and converts once the test has
         // passed, as `float_math::native` and `wide_convert` do.
         let mut result = Value { id: invalid() };
@@ -5010,7 +4901,7 @@ impl Body {
         inout w: Words,
         ik: u64,
         amount: Value
-    ) -> bool eff [Ffi[Cranelift]] {
+    ) -> bool {
         let index = w.next();
         let size = w.next();
         let tag = w.next();
@@ -5024,13 +4915,7 @@ impl Body {
     // use only reads it, else a fresh copy (`alloc_uninit`, `copy_bytes`).
     // Invalid for a table that is the result's home, or data the module
     // refuses.
-    fn table(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        inout w: Words,
-        dest: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn table(inout self, inout b: Builder, inout m: Module, inout w: Words, dest: u64) -> Value {
         let read_only = w.next() == TABLE_READ_ONLY;
         let size = w.next();
         let mut bytes = ChunkSeq::with_capacity[u8](size);
@@ -5071,7 +4956,7 @@ impl Body {
         inout w: Words,
         x: Value,
         y: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let len = w.next();
         let lane = w.next();
         let stride = w.next();
@@ -5097,12 +4982,7 @@ impl Body {
     // array field of one (arrays.ves): the bounds-checked element address, then the store.
     // The index and the value are as the pair read them. Invalid when the
     // module refuses the raise.
-    fn array_write(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        inout w: Words
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn array_write(inout self, inout b: Builder, inout m: Module, inout w: Words) -> Value {
         let index = self.value(w.next());
         let value = self.value(w.next());
         let local = w.next();
@@ -5154,7 +5034,7 @@ impl Body {
 
     // `Codegen::address` of a field path of local `k`: its pointer, then
     // one `offset` for each of the path's fields (their offsets follow).
-    fn place(inout self, inout b: Builder, inout w: Words, k: u64) -> Value eff [Ffi[Cranelift]] {
+    fn place(inout self, inout b: Builder, inout w: Words, k: u64) -> Value {
         let mut ptr = self.use_local(inout b, k);
         let steps = w.next();
         for _ in 0..steps {
@@ -5176,7 +5056,7 @@ impl Body {
         len: u64,
         stride: u64,
         mode: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let narrow = mode == INDEX_NARROW_TRAPS || mode == INDEX_NARROW_RAISES;
         if narrow && !self.optimize {
             // The unoptimized walk masks a narrow index, which `index_below`
@@ -5209,22 +5089,12 @@ impl Body {
     // `Codegen::string_literal`: `{n, 0, &static_bytes}` in fresh zeroed
     // storage, `{0, 0, null}` when empty. Invalid when the module refuses
     // the data.
-    fn literal(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        inout w: Words
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn literal(inout self, inout b: Builder, inout m: Module, inout w: Words) -> Value {
         let (ptr, _) = self.literal_len(inout b, inout m, inout w);
         ptr
     }
 
-    fn literal_len(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        inout w: Words
-    ) -> (Value, u64) eff [Ffi[Cranelift]] {
+    fn literal_len(inout self, inout b: Builder, inout m: Module, inout w: Words) -> (Value, u64) {
         let n = w.next();
         let len = ins_iconst(inout b, ty_i64(), wrapping_i64(n));
         let zero = ins_iconst(inout b, ty_i64(), 0);
@@ -5281,7 +5151,7 @@ impl Body {
         y: Value,
         z: Value,
         dest: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let planned = w.next();
         // A read `bounds_hoist` proved in bounds: the access with no check.
         let hoisted = planned >= SEQ_HOISTED;
@@ -5904,7 +5774,7 @@ impl Body {
         y: Value,
         dest: u64,
         hoisted: bool
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let chunk = w.next() != 0;
         let bytes = w.next();
         let big = w.next() != 0;
@@ -5959,7 +5829,7 @@ impl Body {
         y: Value,
         value: Value,
         hoisted: bool
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let chunk = w.next() != 0;
         let bytes = w.next();
         let big = w.next() != 0;
@@ -6017,7 +5887,7 @@ impl Body {
         chunk: bool,
         width: u64,
         bits: u64
-    ) -> (Value, Value, u64) eff [Ffi[Cranelift]] {
+    ) -> (Value, Value, u64) {
         let (handle, start, len) = if chunk {
             self.chunk_view(inout b, x)
         } else {
@@ -6059,7 +5929,7 @@ impl Body {
         x: Value,
         y: Value,
         dest: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let chunk = w.next() != 0;
         let width = w.next();
         let bits = w.next();
@@ -6090,7 +5960,7 @@ impl Body {
         x: Value,
         y: Value,
         value: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let chunk = w.next() != 0;
         let width = w.next();
         let bits = w.next();
@@ -6123,7 +5993,7 @@ impl Body {
         y: Value,
         z: Value,
         dest: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let chunk = w.next() != 0;
         let mode = w.next();
         let either = mode == FIND_MODE_EITHER;
@@ -6159,7 +6029,7 @@ impl Body {
         inout w: Words,
         dest: u64,
         present: Value
-    ) -> OptionEdges eff [Ffi[Cranelift]] {
+    ) -> OptionEdges {
         let size = w.next();
         let some_tag = w.next();
         let none_tag = w.next();
@@ -6231,7 +6101,7 @@ impl Body {
         inout w: Words,
         in o: OptionEdges,
         value: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         if o.words != 0 {
             let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(o.some_tag));
             let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -6282,11 +6152,7 @@ impl Body {
 
     // `seq_view`: a slice view's handle, start and length, the handle
     // invariant when the view is.
-    fn seq_view(
-        inout self,
-        inout b: Builder,
-        x: Value
-    ) -> (Value, Value, Value) eff [Ffi[Cranelift]] {
+    fn seq_view(inout self, inout b: Builder, x: Value) -> (Value, Value, Value) {
         let handle = self.seq_word(inout b, x, VIEW_HANDLE);
         if self.is_invariant(x) {
             self.invariant.push(handle.id);
@@ -6298,14 +6164,7 @@ impl Body {
 
     // `seq_store_elem` of a one-word element: the value coerced to the
     // element's kind, stored at its stride.
-    fn store_elem(
-        inout self,
-        inout b: Builder,
-        addr: Value,
-        v: Value,
-        stride: u64,
-        kind: u64
-    ) eff [Ffi[Cranelift]] {
+    fn store_elem(inout self, inout b: Builder, addr: Value, v: Value, stride: u64, kind: u64) {
         if kind == PUSH_KIND_PRODUCT {
             // A struct element: its words copied (`seq_store_elem`).
             self.copy_words(inout b, v, addr, stride);
@@ -6338,7 +6197,7 @@ impl Body {
         z: Value,
         slice: bool,
         has_tree: bool
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let stride = w.next();
         let kind = w.next();
         let tree = w.at;
@@ -6404,7 +6263,7 @@ impl Body {
         inout w: Words,
         x: Value,
         y: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let stride = w.next();
         let kind = w.next();
         let local = w.next();
@@ -6434,12 +6293,7 @@ impl Body {
     // handles (#4621): the places' addresses, each handle loaded, then
     // stored into the other place, a local kept in a register restored from
     // its place afterwards. Invalid for a local with no home.
-    fn seq_swap(
-        inout self,
-        inout b: Builder,
-        in m: Module,
-        inout w: Words
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn seq_swap(inout self, inout b: Builder, in m: Module, inout w: Words) -> Value {
         let mut ptrs: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut locals: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for _ in 0..SWAP_OPERANDS {
@@ -6494,7 +6348,7 @@ impl Body {
         inout w: Words,
         value: Value,
         size: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let tag = w.next();
         let l = w.next();
         if tag == SWAP_VIEW {
@@ -6548,7 +6402,7 @@ impl Body {
         l: u64,
         stride: u64,
         value: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let (address, width) = self.narrow_home(l);
         if address == invalid() || width != stride {
             return Value { id: invalid() };
@@ -6582,7 +6436,7 @@ impl Body {
         inout w: Words,
         x: Value,
         y: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let local = w.next();
         let from_seq = w.next() != 0;
         let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -6644,7 +6498,7 @@ impl Body {
         x: Value,
         y: Value,
         z: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let chunk = w.next() != 0;
         let inclusive = w.next() != 0;
         let negated = w.next() != 0;
@@ -6720,7 +6574,7 @@ impl Body {
         x: Value,
         n: Value,
         v: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let stride = w.next();
         let flags = w.next();
         let ty = w.next();
@@ -6769,7 +6623,7 @@ impl Body {
         x: Value,
         at: Value,
         y: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let chunk = w.next() != 0;
         let from_seq = w.next() != 0;
         let stride = w.next();
@@ -6821,7 +6675,7 @@ impl Body {
         lo: Value,
         hi: Value,
         at: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let chunk = w.next() != 0;
         let stride = w.next();
         let total = w.next() != 0;
@@ -6871,7 +6725,7 @@ impl Body {
         at: Value,
         n: Value,
         stride: u64
-    ) eff [Ffi[Cranelift]] {
+    ) {
         let dst = self.seq_elem_addr(inout b, h, start, at, stride);
         let src = self.seq_elem_addr(inout b, h, start, lo, stride);
         let bytes = ins_imul_imm(inout b, n, wrapping_i64(stride));
@@ -6891,7 +6745,7 @@ impl Body {
         sstart: Value,
         n: Value,
         stride: u64
-    ) eff [Ffi[Cranelift]] {
+    ) {
         let dst = self.seq_elem_addr(inout b, h, start, at, stride);
         let z = ins_iconst(inout b, ty_i64(), 0);
         let src = self.seq_elem_addr(inout b, sh, sstart, z, stride);
@@ -6908,7 +6762,7 @@ impl Body {
         inout w: Words,
         x: Value,
         y: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let stride = w.next();
         let local = w.next();
         let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -6942,7 +6796,7 @@ impl Body {
         x: Value,
         y: Value,
         reversed: bool
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let stride = w.next();
         let desc = if reversed {
             let flags = w.next();
@@ -6996,7 +6850,7 @@ impl Body {
         local: u64,
         in steps: ChunkSeq[u64],
         t: Tail
-    ) eff [Ffi[Cranelift]] {
+    ) {
         let cap = self.seq_word(inout b, x, HEADER_CAP);
         let fits = ins_icmp(inout b, cc_ule(), needed, cap);
         let fast = create_block(inout b);
@@ -7025,7 +6879,7 @@ impl Body {
     }
 
     // The store `seq_reserve_then` makes through handle `h`.
-    fn tail(inout self, inout b: Builder, in m: Module, h: Value, t: Tail) eff [Ffi[Cranelift]] {
+    fn tail(inout self, inout b: Builder, in m: Module, h: Value, t: Tail) {
         if t.form == TAIL_PUSH {
             self.push_tail(inout b, h, t.len, t.to, t.value, t.stride, t.kind);
         } else if t.form == TAIL_RESIZE {
@@ -7074,7 +6928,7 @@ impl Body {
         v: Value,
         stride: u64,
         kind: u64
-    ) eff [Ffi[Cranelift]] {
+    ) {
         let zero = ins_iconst(inout b, ty_i64(), 0);
         let addr = self.seq_elem_addr(inout b, h, zero, len, stride);
         if kind == PUSH_KIND_PRODUCT {
@@ -7088,7 +6942,7 @@ impl Body {
     // `seq_write_back` of grown handle `v` to local `l`: the walk's
     // assignment of the name (`def_local`, then the second store), whose
     // value is a zero.
-    fn write_back(inout self, inout b: Builder, l: u64, v: Value) eff [Ffi[Cranelift]] {
+    fn write_back(inout self, inout b: Builder, l: u64, v: Value) {
         self.def_local(inout b, l, v);
         self.store_local(inout b, l, v);
         let z = ins_iconst(inout b, ty_i64(), 0);
@@ -7097,13 +6951,7 @@ impl Body {
     // `seq_write_back` to a field place (`Codegen::expr`'s `Assign` of
     // the place from the grown handle's variable): the variable read, the
     // field's address from its root local, the store, the unit result.
-    fn write_back_field(
-        inout self,
-        inout b: Builder,
-        l: u64,
-        in steps: ChunkSeq[u64],
-        v: Value
-    ) eff [Ffi[Cranelift]] {
+    fn write_back_field(inout self, inout b: Builder, l: u64, in steps: ChunkSeq[u64], v: Value) {
         let var = declare_var(inout b, ty_i64());
         def_var(inout b, var, v);
         let read = use_var(inout b, var);
@@ -7124,7 +6972,7 @@ impl Body {
         handle: Value,
         from: Value,
         count: Value
-    ) -> bool eff [Ffi[Cranelift]] {
+    ) -> bool {
         // The element descriptor starts with a nonzero needs-drop flag.
         // Older plans stored its positive length in this word.
         if w.next() == 0 {
@@ -7159,11 +7007,7 @@ impl Body {
     }
 
     // `seq_view` of a sequence: its handle, a zero start and its length.
-    fn chunk_view(
-        inout self,
-        inout b: Builder,
-        x: Value
-    ) -> (Value, Value, Value) eff [Ffi[Cranelift]] {
+    fn chunk_view(inout self, inout b: Builder, x: Value) -> (Value, Value, Value) {
         let len = self.seq_word(inout b, x, HEADER_LEN);
         let start = ins_iconst(inout b, ty_i64(), 0);
         (x, start, len)
@@ -7178,7 +7022,7 @@ impl Body {
         addr: Value,
         stride: u64,
         lane: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         if lane != LANE_PRODUCT {
             return load_elem(inout b, addr, stride, lane);
         }
@@ -7197,7 +7041,7 @@ impl Body {
         start: Value,
         i: Value,
         stride: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let data = self.seq_word(inout b, handle, HEADER_DATA);
         if self.is_invariant(handle) {
             let first = ins_imul_imm(inout b, start, wrapping_i64(stride));
@@ -7223,7 +7067,7 @@ impl Body {
         y: Value,
         form: u64,
         hoisted: bool
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let stride = w.next();
         let none_tag = w.next();
         let some_tag = w.next();
@@ -7306,12 +7150,7 @@ impl Body {
     // One instruction (`ir_graph_at`'s instruction loop): its operands
     // read from their registers, its arm, the `coerce` to its type and the
     // definition of its register. False on a word the plan never writes.
-    fn inst(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        inout w: Words
-    ) -> bool eff [Ffi[Cranelift]] {
+    fn inst(inout self, inout b: Builder, inout m: Module, inout w: Words) -> bool {
         let kind_word = w.next();
         let never_call = (kind_word & NEVER_CALL) != 0;
         let replayed = (kind_word & REPLAYED) != 0;
@@ -9594,13 +9433,7 @@ impl Body {
     // The rest of a graph after its locals (`ir_graph_at`): each value's
     // register, the blocks' parameters, then each block in the lowering
     // order, sealed on the way, with its instructions and terminator.
-    fn graph_rest(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        inout w: Words,
-        nb: u64
-    ) -> bool eff [Ffi[Cranelift]] {
+    fn graph_rest(inout self, inout b: Builder, inout m: Module, inout w: Words, nb: u64) -> bool {
         let nv = w.next();
         let mut lanes: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for k in 0..nv {
@@ -9760,7 +9593,7 @@ impl Body {
     // loop whose preheader it is reads once, through a copy only the
     // loop's reads take, its header words kept for `seq_word`. False when
     // a view names no local.
-    fn preheader_views(inout self, inout b: Builder, bi: u64) -> bool eff [Ffi[Cranelift]] {
+    fn preheader_views(inout self, inout b: Builder, bi: u64) -> bool {
         let mut v: u64 = 0;
         loop {
             if v >= self.pre_views.len() {
@@ -9869,7 +9702,7 @@ impl Body {
         latest: u64,
         k: u64,
         exact: bool
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let var = Var {
             id: wrapping_u32(at64(
                 in self.closures,
@@ -9978,7 +9811,7 @@ impl Body {
 
     // `Codegen::use_var` of a slot's variable: a load through its address
     // when it has one.
-    fn use_slot(inout self, inout b: Builder, slot: u64) -> Value eff [Ffi[Cranelift]] {
+    fn use_slot(inout self, inout b: Builder, slot: u64) -> Value {
         let raw = use_var(inout b, Var { id: at32(in self.svar, slot) });
         let address = at32(in self.saddr, slot);
         if address == invalid() {
@@ -9999,7 +9832,7 @@ impl Body {
         in slots: ChunkSeq[u64],
         inout out_names: ChunkSeq[u64],
         inout out_slots: ChunkSeq[u64]
-    ) eff [Ffi[Cranelift]] {
+    ) {
         for k in 0..names.len() {
             let slot = at64(in slots, k);
             let src = self.use_slot(inout b, slot);
@@ -10020,7 +9853,7 @@ impl Body {
     }
 
     // `bind_local` of `v` under `name` (NO_LOCAL binds nothing).
-    fn bind_name(inout self, inout b: Builder, name: u64, v: Value) eff [Ffi[Cranelift]] {
+    fn bind_name(inout self, inout b: Builder, name: u64, v: Value) {
         if name == NO_LOCAL {
             return;
         }
@@ -10047,7 +9880,7 @@ impl Body {
         n: u64,
         inout ti: u64,
         inout args: ChunkSeq[u32]
-    ) -> bool eff [Ffi[Cranelift]] {
+    ) -> bool {
         if tag == ARG_IN {
             let read = w.next();
             if ti >= n {
@@ -10094,7 +9927,7 @@ impl Body {
 
     // `call_function_into`'s binding of an inlined callee's parameter (#5717):
     // `bind_name` of `v` under `name`, the slot marked as a bound parameter.
-    fn bind_param(inout self, inout b: Builder, name: u64, v: Value) eff [Ffi[Cranelift]] {
+    fn bind_param(inout self, inout b: Builder, name: u64, v: Value) {
         let ty = value_type(inout b, v);
         let var = declare_var(inout b, ty);
         def_var(inout b, var, v);
@@ -10106,7 +9939,7 @@ impl Body {
     }
 
     // Both a nested graph's tail and a local early return reach this join.
-    fn return_to_join(inout self, inout b: Builder, v: Value) eff [Ffi[Cranelift]] {
+    fn return_to_join(inout self, inout b: Builder, v: Value) {
         let mut args = ChunkSeq::new[u32]();
         args.push(v.id);
         let returned = self.tag_record(v.id);
@@ -10119,12 +9952,7 @@ impl Body {
     // A nested graph (`shared_control`, #2657) whose words start at `w`:
     // its join block of the result's lane, the graph (`ir_graph_at` with a
     // join), then the join's parameter.
-    fn nested(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        inout w: Words
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn nested(inout self, inout b: Builder, inout m: Module, inout w: Words) -> Value {
         let len = w.next();
         let end = wrapping_add(w.at, len);
         let lane = w.next();
@@ -10151,13 +9979,7 @@ impl Body {
     // register local or has one); then the rest as for the function's own
     // graph, with `return` jumping to `join`. The source location is
     // restored when it is done.
-    fn graph(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        inout w: Words,
-        join: Block
-    ) -> bool eff [Ffi[Cranelift]] {
+    fn graph(inout self, inout b: Builder, inout m: Module, inout w: Words, join: Block) -> bool {
         let saved_loc = self.cur_loc;
         // The nested graph's own preheader views stand for the function's
         // while it is emitted.
@@ -10360,7 +10182,7 @@ impl Body {
         inout w: Words,
         effect: bool,
         state: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let bad = Value { id: invalid() };
         let lane = w.next();
         let kind = w.next();
@@ -10519,7 +10341,7 @@ impl Body {
         inout w: Words,
         depth: u64,
         error: Value
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         // `raise` never resumes: the slots the handled body owns are freed
         // here and left out of the clause, which is emitted without them.
         let base = at64(in self.hbase, depth);
@@ -10665,7 +10487,7 @@ impl Body {
         kind: u64,
         in captured_names: ChunkSeq[u64],
         in captured_slots: ChunkSeq[u64]
-    ) -> bool eff [Ffi[Cranelift]] {
+    ) -> bool {
         let has_state = w.next() != 0;
         let value_name = w.next();
         let state_name = w.next();
@@ -10819,7 +10641,7 @@ impl Body {
         index: u64,
         lane: u64,
         in ops: ChunkSeq[u64]
-    ) -> Value eff [Ffi[Cranelift]] {
+    ) -> Value {
         let bad = Value { id: invalid() };
         let mut p = at64(in self.hops_at, depth);
         p = wrapping_add(p, 1);
@@ -10913,12 +10735,7 @@ impl Body {
     // nothing reaches; any other saves the handler's return selector, selects
     // a new return point, jumps to the entry and goes on in that return point
     // with the selector restored. The result is the block's parameter.
-    fn resume(
-        inout self,
-        inout b: Builder,
-        inout w: Words,
-        in ops: ChunkSeq[u64]
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn resume(inout self, inout b: Builder, inout w: Words, in ops: ChunkSeq[u64]) -> Value {
         let bad = Value { id: invalid() };
         let name = w.next();
         let tail = w.next() != 0;
@@ -10990,7 +10807,7 @@ impl Body {
         i: u64,
         size: u64,
         never: bool
-    ) -> bool eff [Ffi[Cranelift]] {
+    ) -> bool {
         if self.sret == invalid() {
             if self.result_words == 0 {
                 return false;
@@ -11056,7 +10873,7 @@ impl Body {
         from: Value,
         shape_words: u64,
         in offsets: ChunkSeq[u64]
-    ) eff [Ffi[Cranelift]] {
+    ) {
         if self.optimize && shape_words == self.result_words {
             self.return_shape_words(inout b, from, in offsets);
             return;
@@ -11072,12 +10889,7 @@ impl Body {
     // A small enum's words read from its storage `from` by its shape
     // (`Codegen::enum_words`: the tag, then each field word at its
     // offset), returned.
-    fn return_shape_words(
-        inout self,
-        inout b: Builder,
-        from: Value,
-        in offsets: ChunkSeq[u64]
-    ) eff [Ffi[Cranelift]] {
+    fn return_shape_words(inout self, inout b: Builder, from: Value, in offsets: ChunkSeq[u64]) {
         let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
         r#out.push(ins_load(inout b, ty_i64(), mem_trusted(), from, 0).id);
         for k in 0..offsets.len() {
@@ -11088,7 +10900,7 @@ impl Body {
     }
 
     // `return_words`: the `nw` registers the plan names next, returned.
-    fn return_words(inout self, inout b: Builder, inout w: Words, nw: u64) eff [Ffi[Cranelift]] {
+    fn return_words(inout self, inout b: Builder, inout w: Words, nw: u64) {
         let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
         for k in 0..nw {
             let index = w.next();
@@ -11097,12 +10909,7 @@ impl Body {
         ins_return(inout b, in r#out.as_slice());
     }
 
-    fn terminator(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        inout w: Words
-    ) -> bool eff [Ffi[Cranelift]] {
+    fn terminator(inout self, inout b: Builder, inout m: Module, inout w: Words) -> bool {
         let code = w.next();
         let mut ops: ChunkSeq[u64] = ChunkSeq::new[u64]();
         if code == TERM_RETURN {
@@ -11320,7 +11127,7 @@ impl Body {
 }
 
 // `seq::aot_runtime::defined`.
-fn has_runtime(inout m: Module) -> bool eff [Ffi[Cranelift]] {
+fn has_runtime(inout m: Module) -> bool {
     match module_get_function(inout m, in SEQ_FAULT.as_bytes()) {
         Option::Some(_) => true,
         Option::None => false,
@@ -11345,33 +11152,12 @@ pub const DECLINE_INLINE_CALL: u64 = 12;
 // current block is the function's entry: HANDLED, DECLINED when a non-builtin
 // call is not one the walk makes directly, or BODY_ERROR when the words are
 // not a body plan (nothing is declined once emission starts).
-pub fn emit_body(call: u64, inout b: Builder, inout m: Module) -> u64 eff [Ffi[Cranelift]] {
-    let mut why: u64 = 0;
-    let mut wide_divs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let answer = emit_body_words_why_divs(
-        call_args(call),
-        inout b,
-        inout m,
-        inout why,
-        inout wide_divs
-    );
-    if answer == HANDLED {
-        for k in 0..wide_divs.len() {
-            call_result(call, at64(in wide_divs, k));
-        }
-    }
-    answer
-}
 
 // `emit_body` over the request's words themselves: `[optimize, status,
 // source locations, n, n parameter variables, m, m callees]` then the
 // function's body plan. A driver that builds the function itself
 // (@vesper/native-lib) calls this with the entry block current.
-pub fn emit_body_words(
-    sink args: ChunkSeq[u64],
-    inout b: Builder,
-    inout m: Module
-) -> u64 eff [Ffi[Cranelift]] {
+pub fn emit_body_words(sink args: ChunkSeq[u64], inout b: Builder, inout m: Module) -> u64 {
     let mut why: u64 = 0;
     emit_body_words_why(sink args, inout b, inout m, inout why)
 }
@@ -11383,7 +11169,7 @@ pub fn emit_body_words_why(
     inout b: Builder,
     inout m: Module,
     inout why: u64
-) -> u64 eff [Ffi[Cranelift]] {
+) -> u64 {
     let mut wide_divs: ChunkSeq[u64] = ChunkSeq::new[u64]();
     emit_body_words_why_divs_session(
         sink args,
@@ -11401,7 +11187,7 @@ pub fn emit_session_body_words_why(
     inout m: Module,
     inout why: u64,
     session: SessionEmit
-) -> u64 eff [Ffi[Cranelift]] {
+) -> u64 {
     let mut wide_divs: ChunkSeq[u64] = ChunkSeq::new[u64]();
     emit_body_words_why_divs_session(
         sink args,
@@ -11419,7 +11205,7 @@ fn emit_body_words_why_divs(
     inout m: Module,
     inout why: u64,
     inout wide_divs: ChunkSeq[u64]
-) -> u64 eff [Ffi[Cranelift]] {
+) -> u64 {
     emit_body_words_why_divs_session(
         sink args,
         inout b,
@@ -11437,7 +11223,7 @@ fn emit_body_words_why_divs_session(
     inout why: u64,
     inout wide_divs: ChunkSeq[u64],
     session: SessionEmit
-) -> u64 eff [Ffi[Cranelift]] {
+) -> u64 {
     let count = args.len();
     let mut w = Words { args: args, at: 0 };
     let np = w.arg(ARG_PARAMS);
@@ -11951,12 +11737,7 @@ fn name_pre_views(inout pre_views: ChunkSeq[u64], in names: ChunkSeq[u64]) {
 // `str_op`'s `Reserve` of string storage `s`: the length it needs,
 // saturated past the address space, grown through the sequence runtime
 // when past the capacity.
-fn str_reserve(
-    inout b: Builder,
-    inout m: Module,
-    s: Value,
-    n: Value
-) -> Value eff [Ffi[Cranelift]] {
+fn str_reserve(inout b: Builder, inout m: Module, s: Value, n: Value) -> Value {
     let len = ins_load(inout b, ty_i64(), PLAIN, s, STR_LEN);
     let sum = ins_overflow(inout b, Overflow::UaddOverflow, len, n);
     let over = inst_result(inout b, 1);
@@ -11980,7 +11761,7 @@ fn str_reserve(
     ins_iconst(inout b, ty_i64(), 0)
 }
 
-fn seq_free(inout b: Builder, inout m: Module, value: Value) eff [Ffi[Cranelift]] {
+fn seq_free(inout b: Builder, inout m: Module, value: Value) {
     let held = ins_icmp_imm(inout b, cc_ne(), value, 0);
     let drop = create_block(inout b);
     let dropped = create_block(inout b);
@@ -11995,12 +11776,7 @@ fn seq_free(inout b: Builder, inout m: Module, value: Value) eff [Ffi[Cranelift]
 // `glue_runtime_call` of the sequence runtime's `name` on one word: an
 // import on the JIT, else the module's own runtime (defined beside the
 // function), taking and returning `i64` words.
-fn seq_runtime_call(
-    inout b: Builder,
-    inout m: Module,
-    in name: Str,
-    arg: Value
-) eff [Ffi[Cranelift]] {
+fn seq_runtime_call(inout b: Builder, inout m: Module, in name: Str, arg: Value) {
     let jit = module_kind(in m) == module_jit();
     let sig = sig_new(inout m, call_conv_default());
     sig_param(inout m, sig, ty_i64());
@@ -12019,12 +11795,7 @@ fn seq_runtime_call(
 
 // `Codegen::alloc_uninit` of `size` bytes (at least a word), then
 // `copy_bytes` of the `size` bytes at `from` into it: the copy's address.
-fn fresh_copy(
-    inout b: Builder,
-    in m: Module,
-    from: Value,
-    size: u64
-) -> Value eff [Ffi[Cranelift]] {
+fn fresh_copy(inout b: Builder, in m: Module, from: Value, size: u64) -> Value {
     let bytes_size = if size < widen_u64(WORD_BYTES) {
         WORD_BYTES
     } else {
@@ -12038,7 +11809,7 @@ fn fresh_copy(
 
 // `Codegen::copy_bytes` of `size` bytes from `from` to `to`, a word at a
 // time.
-fn copy_words(inout b: Builder, from: Value, to: Value, size: u64) eff [Ffi[Cranelift]] {
+fn copy_words(inout b: Builder, from: Value, to: Value, size: u64) {
     let mut at: u64 = 0;
     loop {
         if at >= size {
@@ -12052,13 +11823,7 @@ fn copy_words(inout b: Builder, from: Value, to: Value, size: u64) eff [Ffi[Cran
 
 // A fixed-width write's store: `value` narrowed to `bytes` bytes,
 // byte-swapped when big-endian, stored at `addr`.
-fn wide_store(
-    inout b: Builder,
-    addr: Value,
-    value: Value,
-    bytes: u64,
-    big: bool
-) eff [Ffi[Cranelift]] {
+fn wide_store(inout b: Builder, addr: Value, value: Value, bytes: u64, big: bool) {
     let mut v = value;
     if bytes == WIDE_HALF {
         v = ins_ireduce(inout b, ty_i16(), v);
@@ -12073,7 +11838,7 @@ fn wide_store(
 
 // A fixed-width read's load: `bytes` bytes at `addr`, byte-swapped when
 // big-endian, then zero-extended to a word.
-fn wide_load(inout b: Builder, addr: Value, bytes: u64, big: bool) -> Value eff [Ffi[Cranelift]] {
+fn wide_load(inout b: Builder, addr: Value, bytes: u64, big: bool) -> Value {
     let ty = if bytes == WIDE_HALF {
         ty_i16()
     } else if bytes == WIDE_QUARTER {
@@ -12095,13 +11860,7 @@ fn wide_load(inout b: Builder, addr: Value, bytes: u64, big: bool) -> Value eff 
 // scalar's `icmp` (`fcmp` for a float); a product's fields
 // (`emit_equal_fields`); an enum's tags compared, then the fields of the
 // variant both hold, each variant tested in turn.
-fn emit_equal(
-    inout b: Builder,
-    inout w: Words,
-    shape: u64,
-    a: Value,
-    bv: Value
-) -> Value eff [Ffi[Cranelift]] {
+fn emit_equal(inout b: Builder, inout w: Words, shape: u64, a: Value, bv: Value) -> Value {
     if shape == SHAPE_PRODUCT {
         let n = w.next();
         return emit_equal_fields(inout b, inout w, n, a, bv);
@@ -12158,13 +11917,7 @@ fn emit_equal(
 // `emit_equal_fields` of `n` fields of `a` and `bv`: each field's address,
 // its value loaded (`helper_load`; an aggregate field is its address) and
 // compared, and the results and-ed.
-fn emit_equal_fields(
-    inout b: Builder,
-    inout w: Words,
-    n: u64,
-    a: Value,
-    bv: Value
-) -> Value eff [Ffi[Cranelift]] {
+fn emit_equal_fields(inout b: Builder, inout w: Words, n: u64, a: Value, bv: Value) -> Value {
     let mut result = ins_iconst(inout b, ty_i8(), 1);
     for _ in 0..n {
         let offset = wrapping_i64(w.next());

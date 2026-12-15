@@ -1,17 +1,12 @@
+use @vesper/cranelift-native::api::{
+    Value, append_block_param, block_param, cc_eq, cc_ne, cc_uge, cc_ugt, cc_ule, cc_ult,
+    create_block, ins_band, ins_band_imm, ins_bor, ins_bor_imm, ins_brif, ins_brif0, ins_bxor_imm,
+    ins_iadd, ins_iadd_imm, ins_icmp, ins_icmp_imm, ins_iconst, ins_ishl_imm, ins_isub, ins_jump,
+    ins_jump0, ins_load, ins_select, ins_store, ins_uextend, ins_uload8, ins_ushr_imm,
+    switch_to_block, ty_i64, ty_i8, vals1, Module, Builder
+};
+use self::common::{CAP, DATA, LEN, PLAIN, alloc, runtime_call, seq_copy_run, zero};
 // String literal, String/Str primitive, and comparison emission.
-
-use @vesper/cranelift::{
-    Value, append_block_param, block_param, call_arg, call_result_value, cc_eq, cc_ne, cc_uge,
-    cc_ugt, cc_ule, cc_ult, create_block, import_data, intern_readonly_data, ins_band, ins_band_imm,
-    ins_bor, ins_bor_imm, ins_brif, ins_brif0, ins_bxor_imm, ins_iadd, ins_iadd_imm, ins_icmp,
-    ins_icmp_imm, ins_iconst, ins_ishl_imm, ins_isub, ins_jump, ins_jump0, ins_load, ins_overflow,
-    ins_select, ins_store, ins_symbol_value, ins_uextend, ins_uload8, ins_ushr_imm, inst_result,
-    invalid, module_pointer_type, switch_to_block, ty_i64, ty_i8, vals1, value_of_word
-};
-use self::common::{
-    CAP, DATA, ElemDesc, LEN, PLAIN, alloc, runtime_call, seq_copy_run, seq_option_answer,
-    seq_option_begin, seq_option_finish, zero
-};
 
 // Only the string header contains words.
 const STRING_ALIGNMENT: u64 = 1;
@@ -33,17 +28,11 @@ pub const STR_RESERVE: u64 = 10;
 const BOUNDARY_FAULT: i64 = 2;
 const UADD_OVERFLOW: u32 = 1;
 
-fn str_word(inout b: Builder, ptr: Value, offset: i32) -> Value eff [Ffi[Cranelift]] {
+fn str_word(inout b: Builder, ptr: Value, offset: i32) -> Value {
     ins_load(inout b, ty_i64(), PLAIN, ptr, offset)
 }
 
-fn str_value(
-    inout b: Builder,
-    in m: Module,
-    len: Value,
-    cap: Value,
-    data: Value
-) -> Value eff [Ffi[Cranelift]] {
+fn str_value(inout b: Builder, in m: Module, len: Value, cap: Value, data: Value) -> Value {
     let ptr = alloc(inout b, in m, 24);
     ins_store(inout b, PLAIN, len, ptr, LEN);
     ins_store(inout b, PLAIN, cap, ptr, CAP);
@@ -51,19 +40,13 @@ fn str_value(
     ptr
 }
 
-fn str_byte(inout b: Builder, value: Value, i: Value) -> Value eff [Ffi[Cranelift]] {
+fn str_byte(inout b: Builder, value: Value, i: Value) -> Value {
     let data = str_word(inout b, value, DATA);
     let at = ins_iadd(inout b, data, i);
     ins_uload8(inout b, ty_i64(), PLAIN, at, 0)
 }
 
-fn str_boundary(
-    inout b: Builder,
-    in m: Module,
-    value: Value,
-    i: Value,
-    len: Value
-) -> Value eff [Ffi[Cranelift]] {
+fn str_boundary(inout b: Builder, in m: Module, value: Value, i: Value, len: Value) -> Value {
     let at_end = ins_icmp(inout b, cc_eq(), i, len);
     let scratch = alloc(inout b, in m, 8);
     let data = str_word(inout b, value, DATA);
@@ -75,7 +58,7 @@ fn str_boundary(
     ins_bor(inout b, at_end, lead)
 }
 
-fn str_reserve(inout b: Builder, inout m: Module, h: Value, needed: Value) eff [Ffi[Cranelift]] {
+fn str_reserve(inout b: Builder, inout m: Module, h: Value, needed: Value) {
     let cap = str_word(inout b, h, CAP);
     let fits = ins_icmp(inout b, cc_ule(), needed, cap);
     let grow = create_block(inout b);
@@ -95,13 +78,7 @@ fn str_reserve(inout b: Builder, inout m: Module, h: Value, needed: Value) eff [
 
 // `str_append`: `n` bytes from `src` appended to the string at `h`, grown
 // first when past its capacity (the body hook's `push_str` too).
-pub fn str_append(
-    inout b: Builder,
-    inout m: Module,
-    h: Value,
-    src: Value,
-    n: Value
-) eff [Ffi[Cranelift]] {
+pub fn str_append(inout b: Builder, inout m: Module, h: Value, src: Value, n: Value) {
     let len = str_word(inout b, h, LEN);
     let needed = ins_iadd(inout b, len, n);
     str_reserve(inout b, inout m, h, needed);
@@ -111,49 +88,18 @@ pub fn str_append(
     ins_store(inout b, PLAIN, needed, h, LEN);
 }
 
-pub fn emit_string_literal(call: u64, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
-    let byte_len = call_arg(call, 0);
-    let len = ins_iconst(inout b, ty_i64(), wrapping_i64(byte_len));
-    let z = zero(inout b);
-    if byte_len == 0 {
-        call_result_value(call, str_value(inout b, in m, len, z, z));
-        return;
-    }
-    let mut bytes = ChunkSeq::with_capacity[u8](byte_len);
-    let mut word: u64 = 0;
-    for k in 0..byte_len {
-        if k % LITERAL_WORD_BYTES == 0 {
-            word = call_arg(call, wrapping_add(1, k / LITERAL_WORD_BYTES));
-        }
-        bytes.push(wrapping_u8(word & BYTE_MASK));
-        word = word >> BYTE_BITS;
-    }
-    let id = intern_readonly_data(inout m, in bytes.as_slice(), STRING_ALIGNMENT);
-    if id.id == invalid() {
-        return;
-    }
-    let gv = import_data(inout b, in m, id);
-    let addr = ins_symbol_value(inout b, module_pointer_type(in m), gv);
-    call_result_value(call, str_value(inout b, in m, len, z, addr));
-}
-
-fn cont_byte(inout b: Builder, c: Value, shift: i64) -> Value eff [Ffi[Cranelift]] {
+fn cont_byte(inout b: Builder, c: Value, shift: i64) -> Value {
     let v = ins_ushr_imm(inout b, c, shift);
     let v = ins_band_imm(inout b, v, 63);
     ins_bor_imm(inout b, v, 128)
 }
 
-fn lead_byte(inout b: Builder, c: Value, shift: i64, tag: i64) -> Value eff [Ffi[Cranelift]] {
+fn lead_byte(inout b: Builder, c: Value, shift: i64, tag: i64) -> Value {
     let v = ins_ushr_imm(inout b, c, shift);
     ins_bor_imm(inout b, v, tag)
 }
 
-pub fn str_push_char(
-    inout b: Builder,
-    inout m: Module,
-    s: Value,
-    c: Value
-) -> Value eff [Ffi[Cranelift]] {
+pub fn str_push_char(inout b: Builder, inout m: Module, s: Value, c: Value) -> Value {
     let scratch = alloc(inout b, in m, 8);
     let one = ins_icmp_imm(inout b, cc_ult(), c, 128);
     let two = ins_icmp_imm(inout b, cc_ult(), c, 2048);
@@ -215,13 +161,7 @@ pub fn str_push_char(
 // `StrOp::SubStr` of the string `s` from `lo` to `hi`: an interval or
 // char-boundary fault reports (`vesper_seq_fault`) and gives an empty view.
 // Also the scalar body emitter's.
-pub fn str_sub_str(
-    inout b: Builder,
-    inout m: Module,
-    s: Value,
-    lo: Value,
-    hi: Value
-) -> Value eff [Ffi[Cranelift]] {
+pub fn str_sub_str(inout b: Builder, inout m: Module, s: Value, lo: Value, hi: Value) -> Value {
     let len = str_word(inout b, s, LEN);
     let ordered = ins_icmp(inout b, cc_ule(), lo, hi);
     let inside = ins_icmp(inout b, cc_ule(), hi, len);
@@ -267,88 +207,7 @@ pub fn str_sub_str(
     str_value(inout b, in m, n, z, at)
 }
 
-pub fn emit_str_op(call: u64, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
-    let kind = call_arg(call, 0);
-    let s = value_of_word(call_arg(call, 1));
-    if kind == STR_LEN {
-        call_result_value(call, str_word(inout b, s, LEN));
-    } else if kind == STR_BYTE_VALID {
-        let len = str_word(inout b, s, LEN);
-        let i = value_of_word(call_arg(call, 2));
-        call_result_value(call, ins_icmp(inout b, cc_ult(), i, len));
-    } else if kind == STR_BYTE {
-        let i = value_of_word(call_arg(call, 2));
-        call_result_value(call, str_byte(inout b, s, i));
-    } else if kind == STR_TRY_BYTE_AT {
-        let i = value_of_word(call_arg(call, 2));
-        let opt_meta = call_arg(call, 3);
-        let some_tag = wrapping_i64(call_arg(call, 4));
-        let none_tag = wrapping_i64(call_arg(call, 5));
-        let payload_off = wrapping_u32(call_arg(call, 6));
-        let optimize = call_arg(call, 7) != 0;
-        let len = str_word(inout b, s, LEN);
-        let valid = ins_icmp(inout b, cc_ult(), i, len);
-        let (r#out, _some, done) = seq_option_begin(
-            inout b,
-            in m,
-            valid,
-            opt_meta,
-            some_tag,
-            none_tag,
-            optimize
-        );
-        let byte = str_byte(inout b, s, i);
-        let e = ElemDesc {
-            flags: 8 << 8,
-            size_or_ty: 4,
-            stride: 1,
-        };
-        let res = seq_option_finish(
-            inout b,
-            r#out,
-            done,
-            byte,
-            e,
-            opt_meta,
-            some_tag,
-            payload_off,
-            optimize
-        );
-        seq_option_answer(call, inout b, res, done, opt_meta);
-    } else if kind == STR_AS_BYTES {
-        let len = str_word(inout b, s, LEN);
-        let z = zero(inout b);
-        call_result_value(call, str_value(inout b, in m, s, z, len));
-    } else if kind == STR_SUB_STR {
-        let lo = value_of_word(call_arg(call, 2));
-        let hi = value_of_word(call_arg(call, 3));
-        call_result_value(call, str_sub_str(inout b, inout m, s, lo, hi));
-    } else if kind == STR_PUSH_STR {
-        let src = value_of_word(call_arg(call, 2));
-        let n = str_word(inout b, src, LEN);
-        let data = str_word(inout b, src, DATA);
-        str_append(inout b, inout m, s, data, n);
-        call_result_value(call, zero(inout b));
-    } else if kind == STR_PUSH_CHAR {
-        let c = value_of_word(call_arg(call, 2));
-        call_result_value(call, str_push_char(inout b, inout m, s, c));
-    } else if kind == STR_CLEAR {
-        let z = zero(inout b);
-        ins_store(inout b, PLAIN, z, s, LEN);
-        call_result_value(call, z);
-    } else if kind == STR_RESERVE {
-        let n = value_of_word(call_arg(call, 2));
-        let len = str_word(inout b, s, LEN);
-        let needed = ins_overflow(inout b, UADD_OVERFLOW, len, n);
-        let over = inst_result(inout b, 1);
-        let max = ins_iconst(inout b, ty_i64(), -1);
-        let needed = ins_select(inout b, over, max, needed);
-        str_reserve(inout b, inout m, s, needed);
-        call_result_value(call, zero(inout b));
-    }
-}
-
-pub fn emit_str_order(inout b: Builder, x: Value, y: Value) -> Value eff [Ffi[Cranelift]] {
+pub fn emit_str_order(inout b: Builder, x: Value, y: Value) -> Value {
     let xl = ins_load(inout b, ty_i64(), PLAIN, x, LEN);
     let yl = ins_load(inout b, ty_i64(), PLAIN, y, LEN);
     let xd = ins_load(inout b, ty_i64(), PLAIN, x, DATA);
@@ -396,13 +255,4 @@ pub fn emit_str_order(inout b: Builder, x: Value, y: Value) -> Value eff [Ffi[Cr
     ins_jump(inout b, done, in rargs.as_slice());
     switch_to_block(inout b, done);
     block_param(inout b, done, 0)
-}
-
-pub fn emit_str_compare(call: u64, inout b: Builder) eff [Ffi[Cranelift]] {
-    let cc = wrapping_u32(call_arg(call, 0));
-    let a = value_of_word(call_arg(call, 1));
-    let b_val = value_of_word(call_arg(call, 2));
-    let order = emit_str_order(inout b, a, b_val);
-    let r = ins_icmp_imm(inout b, cc, order, 0);
-    call_result_value(call, ins_uextend(inout b, ty_i64(), r));
 }

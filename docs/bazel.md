@@ -24,28 +24,27 @@ bazel run @rules_rust//:rustfmt                   # reformat every Rust target
 ```
 
 `//:vesper_shipped` is the Rust-free `@vesper/cli` that Stage 2 builds
-(`//:vesper_shipped_stage2`, about an hour and 15 GiB). With Aspect on PATH,
-the native compiler selects the Vesper provider for its own Stage 2 bootstrap,
-executable builder and CLI sources. The explicit configuration below also
-selects it for the standalone builders, WASI command and port actions.
+(`//:vesper_shipped_stage2`, about an hour and 15 GiB). Every compiler stage
+(the Stage 2 bootstrap, the port and executable builders, the WASI command
+and the CLI) is built from the packages in the working tree with the Vesper
+backend, `@vesper/cranelift-native` (#2216). No stage composes a Cranelift
+component or links a Cranelift archive, and the Cranelift shim crates are
+not inputs of any of them.
 
 ```sh
 bazel build //:vesper_shipped_compiler
-bazel build --config=sh7-compiler //:port_builder //:exe_builder //:cli_wasm
-bazel test --config=sh7-compiler //crates/vesper-cli-tests/...
+bazel build //:port_builder //:exe_builder //:cli_wasm
 aspect ci check-sh7-compiler
 ```
 
-The build stages the compiler sources from the working tree in
-`@vesper_sh7` and resolves the transformed Loom manifests and Stage 2 overrides.
 Each action receives its package inputs. The raw builders run under the pinned
 Wasmtime CLI. Only the WASI command needs the receipt checker composed into it.
 The native executable has no Cranelift archive on its link line. Port actions
-fail if the raw builder declines. The graph check verifies both the default
-native build and the explicit configuration. The executable differential
-uses a separate test-only target, `//:vesper_reference_compiler`, to build
-the reference with the original sources, component and static archive.
-Workspace dependency audits and the behavioral flip gate run separately.
+fail if the raw builder declines under `VESPER_STAGE2_BACKEND=sh7`, which the
+Stage 2 builder and executable tests set. The graph check
+(`aspect ci check-sh7-compiler`) verifies that no stage reaches a Cranelift
+package. Workspace dependency audits and the behavioral flip gate run
+separately.
 
 The checklist of what the default switch changes is
 [e5-flip-checklist.md](maintenance/e5-flip-checklist.md).

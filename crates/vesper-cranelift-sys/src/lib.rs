@@ -1,10 +1,8 @@
 //! A C-ABI shim over Cranelift 0.125 (self-hosting wave SH0, lane 4, #1126).
 //!
-//! Stage 2 keeps Cranelift as a vetted external library (owner decision,
-//! 2026-11-19) and moves only the compiler's lowering to Vesper. This crate
-//! is the boundary: Vesper imports these functions through the `.vsys`
-//! library in `packages/vesper-cranelift`, and C callers use
-//! `include/vesper_cranelift.h`.
+//! Stage 2 no longer calls this crate: its native path is SH7
+//! (`packages/vesper-cranelift-native`). It stays only as the Rust Cranelift
+//! reference the manually invoked oracle crates compare SH7 against (#3607).
 //!
 //! Design:
 //! - Four opaque handles, each a `linear extern type` on the Vesper side:

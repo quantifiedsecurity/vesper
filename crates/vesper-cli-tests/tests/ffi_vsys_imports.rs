@@ -231,38 +231,129 @@ fn an_imported_type_collides_with_a_declared_one() {
     );
 }
 
-/// The real `@vesper/cranelift` source as a dependency: `use
-/// @vesper/cranelift::{Builder, Module, ..}` (SH4 lane 1, gap 1).
+/// The wrappers of an imported library's handle drop it on every path the
+/// checker accepts: an importer's function may take a `sink` handle and
+/// finalize it through the dependency (SH4 lane 1, gap 1).
 #[test]
-fn a_package_imports_cranelift_handles() {
-    let t = Temp::new("cranelift");
-    let cranelift = support::repo_root().join("packages/vesper-cranelift");
-    t.write(
-        "user/Loom.toml",
-        &format!(
-            "[package]\nname = \"@t/user\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\
-             capability_ceiling = [\"Fail\", \"Ffi\"]\n\n[dependencies]\n\
-             \"@vesper/cranelift\" = {{ version = \"^0.1\", path = \"{}\" }}\n",
-            cranelift.to_string_lossy().replace('\\', "/")
-        ),
+fn a_package_drops_an_imported_handle() {
+    let t = Temp::new("drop");
+    let app = graph(
+        &t,
+        true,
+        "use @t/counter::{Counter, open, close};\n\n\
+         pub fn drop_counter(sink c: Counter) -> u64 eff [Ffi[Probe]] {\n    close(sink c)\n}\n\n\
+         pub fn open_and_drop(start: u64) -> u64 eff [Ffi[Probe]] {\n    \
+         match open(start) {\n        Option::Some(c) => drop_counter(sink c),\n        Option::None => 0,\n    }\n}\n\n\
+         pub fn main() -> u64 eff [Ffi[Probe]] {\n    open_and_drop(3)\n}\n",
     );
-    t.write(
-        "user/src/lib.ves",
-        "use @vesper/cranelift::{Builder, Data, Module, Object};\n\n\
-         pub fn pointer_type(in m: Module) -> u32 eff [Ffi[Cranelift]] {\n    \
-         Cranelift::vcl_module_pointer_type(in m)\n}\n\n\
-         pub fn drop_builder(sink b: Builder) eff [Ffi[Cranelift]] {\n    Cranelift::vcl_builder_free(sink b);\n}\n\n\
-         pub fn drop_data(sink d: Data) eff [Ffi[Cranelift]] {\n    Cranelift::vcl_data_free(sink d);\n}\n\n\
-         pub fn drop_object(sink o: Object) eff [Ffi[Cranelift]] {\n    Cranelift::vcl_object_free(sink o);\n}\n",
-    );
-    let outcome = ffi::check_dir(&t.0.join("user"));
+    let outcome = ffi::check_dir(&app);
     assert!(outcome.ok, "{}", outcome.text);
 }
 
-/// An SH4 package over `@vesper/cranelift` checks as a real dependency,
+/// Programs over the imported linear `Counter` handle, each the body of
+/// `main` in `@t/app`, and the code the checker refuses it with, or `None`
+/// when it checks (#2701: the linear rules the `@vesper/cranelift` handles
+/// used to be tested with).
+const LINEAR_HANDLE_CASES: &[(&str, &str, Option<&str>)] = &[
+    (
+        "leaked handle",
+        "match open(1) {
+        Option::Some(c) => 0,
+        Option::None => 1,
+    }",
+        Some("E0302"),
+    ),
+    (
+        "handle closed twice",
+        "match open(1) {
+        Option::Some(c) => {
+            close(sink c);
+            close(sink c)
+        },
+        Option::None => 1,
+    }",
+        Some("E0303"),
+    ),
+    (
+        "handle closed on one branch",
+        "match open(1) {
+        Option::Some(c) => {
+            let mut c = c;
+            if bump(inout c, Step::One) == 7 {
+                close(sink c);
+            }
+            0
+        },
+        Option::None => 1,
+    }",
+        Some("E0309"),
+    ),
+    (
+        "handle closed in a loop",
+        "match open(1) {
+        Option::Some(c) => {
+            for i in 0..3 {
+                close(sink c);
+            }
+            0
+        },
+        Option::None => 1,
+    }",
+        Some("E0303"),
+    ),
+    (
+        "handle closed once",
+        "match open(1) {
+        Option::Some(c) => close(sink c),
+        Option::None => 1,
+    }",
+        None,
+    ),
+    (
+        "handle consumed on every path",
+        "match open(1) {
+        Option::Some(c) => {
+            let mut c = c;
+            if bump(inout c, Step::One) == 7 {
+                close(sink c);
+                return 3;
+            }
+            close(sink c)
+        },
+        Option::None => 1,
+    }",
+        None,
+    ),
+];
+
+#[test]
+fn linear_rules_hold_for_an_imported_handle() {
+    for (label, body, code) in LINEAR_HANDLE_CASES {
+        let t = Temp::new("linear");
+        let main = format!(
+            "use @t/counter::{{Counter, Step, open, bump, close}};\n\n\
+             pub fn main() -> u64 eff [Ffi[Probe]] {{\n    {body}\n}}\n"
+        );
+        let app = graph(&t, true, &main);
+        let outcome = ffi::check_dir(&app);
+        match code {
+            None => assert!(outcome.ok, "{label}: {}", outcome.text),
+            Some(code) => {
+                assert!(!outcome.ok, "{label}: accepted");
+                assert!(
+                    outcome.codes.iter().any(|c| c == code),
+                    "{label}: want {code}, got {:?}",
+                    outcome.codes
+                );
+            }
+        }
+    }
+}
+
+/// An SH4 package over the SH7 backend checks as a real dependency,
 /// unedited: `@vesper/codegen-base`.
 #[test]
-fn codegen_base_checks_over_its_cranelift_dependency() {
+fn codegen_base_checks_over_its_backend_dependency() {
     let dir = support::repo_root().join("packages/vesper-codegen-base");
     if !dir.join("Loom.toml").is_file() {
         return;

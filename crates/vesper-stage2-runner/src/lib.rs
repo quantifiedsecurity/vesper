@@ -11,8 +11,8 @@
 //! memory per thread, `wasi:thread-spawn`, bulk decommit, and a trap protocol
 //! that never leaves thread 0 parked on a dead worker.
 //!
-//! The default `vcl-host` feature links Vesper's Cranelift shim for legacy
-//! builders. Without it, the runner still uses Wasmtime to execute Wasm.
+//! The runner links no Vesper code generator: Stage 2 builders use the SH7
+//! backend inside the guest, and Wasmtime only executes the Wasm.
 
 pub mod component;
 pub mod ctl;
@@ -20,8 +20,6 @@ mod engine;
 pub mod shared;
 pub mod sources;
 pub mod threads;
-#[cfg(feature = "vcl-host")]
-pub mod vcl;
 pub mod wasi;
 
 pub use threads::{RunOptions, RunReport, run};

@@ -385,13 +385,6 @@ pub const COMPILER_PACKAGES: &[(&str, &str, &str, &str, CompilerExecCheck)] = &[
         CompilerExecCheck::Exact(2),
     ),
     (
-        "cranelift",
-        "@vesper/cranelift",
-        "packages/vesper-cranelift",
-        "{ let _ = ty_i8(); 0 }",
-        CompilerExecCheck::Exact(0),
-    ),
-    (
         "crypto",
         "@vesper/crypto",
         "packages/vesper-crypto",
@@ -470,37 +463,42 @@ pub const COMPILER_PACKAGES: &[(&str, &str, &str, &str, CompilerExecCheck)] = &[
     ),
 ];
 
-/// Compiler packages over `Ffi[Cranelift]` (native Cranelift glue over
-/// vesper-cranelift-sys): (stem, package, path, probe `src/lib.ves`). Stage 2
-/// declares the `Ffi$Cranelift` operations from cranelift.vsys
-/// (packages/vesper-stage2/src/vcl_decls.ves), and the Wasm backend lowers
-/// them to imports of `vesper:cranelift/vcl@0.1.0` (#2210). The fixed point
-/// only builds them: running one needs the Cranelift component composed in
-/// (crates/vesper-cranelift-sys/tests/support/stage2.rs).
+/// Compiler packages: (stem, package, path, probe `src/lib.ves`).
 pub const STAGE2_CRANELIFT_PACKAGES: &[(&str, &str, &str, &str)] = &[
     (
         "codegen-base",
         "@vesper/codegen-base",
         "packages/vesper-codegen-base",
-        "use @vesper/codegen-base::word_of;\nuse @vesper/codegen-base::arg_value;\npub fn main() -> u64 eff [Ffi[Cranelift]] { word_of(arg_value(0, 0)) }\n",
+        "use @vesper/codegen-base::word_of;\nuse @vesper/cranelift-native::api::Value;\npub fn main() -> u64 { word_of(Value { id: 7 }) }\n",
     ),
     (
         "codegen-control-emit",
         "@vesper/codegen-control-emit",
         "packages/vesper-codegen-control-emit",
-        "use @vesper/codegen-control-emit::control_hook;\npub fn main() -> u64 eff [Ffi[Cranelift]] { control_hook(0) }\n",
+        r#"use @vesper/codegen-control-emit::emit_session_data_offset;
+use @vesper/cranelift-native::api::{builder_new, call_conv_default, create_block, ins_iconst, module_new, sig_new, switch_to_block, ty_i64, value_word};
+pub fn main() -> u64 {
+    let mut m = match module_new(in "x86_64-unknown-linux-gnu".as_bytes(), in "".as_bytes(), in "probe".as_bytes()) {
+        Option::Some(module) => module,
+        Option::None => return 0,
+    };
+    let sig = sig_new(inout m, call_conv_default());
+    let mut b = match builder_new(in m, sig) {
+        Option::Some(builder) => builder,
+        Option::None => return 0,
+    };
+    let entry = create_block(inout b);
+    switch_to_block(inout b, entry);
+    let ctx = ins_iconst(inout b, ty_i64(), 0);
+    value_word(emit_session_data_offset(inout b, ty_i64(), ctx, 0, 8))
+}
+"#,
     ),
     (
         "codegen-numeric",
         "@vesper/codegen-numeric",
         "packages/vesper-codegen-numeric",
-        "use @vesper/codegen-numeric::numeric_hook;\npub fn main() -> u64 eff [Ffi[Cranelift]] { numeric_hook(0) }\n",
-    ),
-    (
-        "native-lib",
-        "@vesper/native-lib",
-        "packages/vesper-native-lib",
-        "use @vesper/native-lib::{executable_object, library_object};\npub fn main() -> u64 eff [Ffi[Cranelift]] { let req: ChunkSeq[u8] = ChunkSeq::new[u8](); wrapping_add(library_object(in req.as_slice()).len(), executable_object(in req.as_slice()).len()) }\n",
+        "use @vesper/codegen-numeric::rt::rt_text;\npub fn main() -> u64 { rt_text(in \"rt\", in \"probe\").len() }\n",
     ),
 ];
 
@@ -518,7 +516,7 @@ pub const STAGE2_HOST_PACKAGES: &[(&str, &str, &str, &str, u64)] = &[
         "driver-commands",
         "@vesper/driver-commands",
         "packages/vesper-driver-commands",
-        "use @vesper/driver-commands::run;\nuse @vesper/driver::{args_new, args_push};\npub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Ffi[HybridCommands], Ffi[Cranelift], Ffi[EbpfSys]] { let mut a = args_new(); args_push(inout a, in \"lsp\".as_bytes()); wrapping_u64(run(in a)) }\n",
+        "use @vesper/driver-commands::run;\nuse @vesper/driver::{args_new, args_push};\npub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Ffi[HybridCommands], Ffi[CodegenProgress], Ffi[EbpfSys]] { let mut a = args_new(); args_push(inout a, in \"lsp\".as_bytes()); wrapping_u64(run(in a)) }\n",
         DRIVER_REFUSAL_EXIT,
     ),
     (
@@ -548,6 +546,68 @@ pub const STAGE2_PACKAGE_GAPS: &[(&str, &str, &str, &str, &str)] = &[];
 /// [`STAGE2_CRANELIFT_PACKAGES`] and [`STAGE2_PACKAGE_GAPS`], with where they
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
+    (
+        "vesper-native-lib",
+        "both object entry points run in WASI_PROBES with CodegenProgress",
+    ),
+    (
+        "vesper-bench-facts",
+        "benchmark facts built into @vesper/cli",
+    ),
+    (
+        "vesper-bench-kernel",
+        "benchmark kernel exercised by crates/vesper-cli-tests/tests/bench_kernel_cli.rs",
+    ),
+    (
+        "vesper-cert-writer",
+        "certificate writer built by the @vesper/coma dependency of the driver probe",
+    ),
+    (
+        "vesper-diagnostics",
+        "diagnostic rendering built by the @vesper/lsp-publish probe",
+    ),
+    (
+        "vesper-disasm",
+        "disassembly built into @vesper/cli through @vesper/bench-facts",
+    ),
+    (
+        "vesper-git-baseline",
+        "Git baseline archive tests in archive/src/golden.ves",
+    ),
+    (
+        "vesper-layout-runner",
+        "layout runner replay tests in src/golden.ves",
+    ),
+    (
+        "vesper-lint",
+        "lint policy built into the CLI via @vesper/lint-engine",
+    ),
+    ("vesper-loom-btree", "B-tree tests in src/lib.ves"),
+    ("vesper-loom-quorum", "quorum tests in src/lib.ves"),
+    (
+        "vesper-prologue",
+        "prologue analysis built by the @vesper/backend-checks probe",
+    ),
+    (
+        "vesper-stage1-runner",
+        "the stage 1 bootstrap runner built by .aspect/bootstrap.axl",
+    ),
+    (
+        "vesper-test-cli",
+        "CLI golden replay driver exercised by aspect acceptance test-goldens",
+    ),
+    (
+        "vesper-test-golden",
+        "golden reader exercised by aspect acceptance test-goldens",
+    ),
+    (
+        "vesper-tool-bench",
+        "benchmark runner exercised by crates/vesper-cli-tests/tests/bench_kernel_cli.rs",
+    ),
+    (
+        "vesper-tool-proof",
+        "proof erasure tool for the bootstrap compiler",
+    ),
     (
         "vesper-anvil",
         "the integration test planner and runner (#3133), built and exercised by `aspect ci tests anvil` in .github/workflows/anvil.yml",
@@ -1088,9 +1148,40 @@ const HASH_PROBE_SOURCE: &str = "use @vesper-std/hash-sys::{hash, derive_key_has
 /// BLAKE3("")[0] (0xaf), what the hash probe answers.
 const HASH_PROBE_ANSWER: u64 = 175;
 
-/// Probes of the standard library's WASI sources that run as well as build:
+// The WASI implementation of CodegenProgress is inert. Check both
+// serialized failure replies for an empty request, independent of wording.
+const NATIVE_PROBE_MANIFEST: &str = r#"[package]
+name = "@vesper-test/probe-native-lib"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+"@vesper/native-lib" = { version = "^0.1", path = "/repo/packages/vesper-native-lib" }
+"#;
+const NATIVE_PROBE_SOURCE: &str = r#"use @vesper/native-lib::{executable_object, library_object};
+const FAILED: u64 = 1;
+pub fn main() -> u64 eff [Ffi[CodegenProgress]] {
+    let req = ChunkSeq::new[u8]();
+    let lib = library_object(in req.as_slice());
+    let exe = executable_object(in req.as_slice());
+    if lib.try_read_u64_le(0) == Option::Some(FAILED)
+        && exe.try_read_u64_le(0) == Option::Some(FAILED) {
+        0
+    } else {
+        1
+    }
+}
+"#;
+
+/// Probes of WASI sources that run as well as build:
 /// (label, manifest, `src/lib.ves`, answer).
 pub const WASI_PROBES: &[(&str, &str, &str, u64)] = &[
+    (
+        "@vesper/native-lib",
+        NATIVE_PROBE_MANIFEST,
+        NATIVE_PROBE_SOURCE,
+        0,
+    ),
     (
         "@vesper-std/process (WASI probe)",
         PROCESS_PROBE_MANIFEST,

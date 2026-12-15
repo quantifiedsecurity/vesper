@@ -1,10 +1,8 @@
-// Compile a standalone entry with the native backend. Only its emitted
-// code, frames and call graph contribute to the reported WCSD.
 use @vesper/ast::Ast;
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/export-build::native_request::object_flags;
 use @vesper/check-lower-input::lowered_entry_with_calls;
-use @vesper/cranelift::{
+use @vesper/cranelift-native::api::{
     module_new, module_free, isa_triple_arch, arch_x86_64, arch_aarch64, arch_riscv64
 };
 use @vesper/export-build::target_os;
@@ -19,6 +17,8 @@ use @vesper/wasm-backend::ir::{CallRow, Pair};
 use @vesper/prologue::{measure_x86_64, measure_aarch64, pack};
 use @vesper-std/bytes::ascii::HYPHEN;
 use self::emit::{JSON_COMMA, bytes_equal, put, put_json_string, put_number};
+// Compile a standalone entry with the native backend. Only its emitted
+// code, frames and call graph contribute to the reported WCSD.
 
 const MODULE: Str = "vesper-doc";
 const OPTIMIZE: bool = true;
@@ -34,7 +34,7 @@ const GENERIC: Str = "generic function requires concrete type arguments";
 const CODEGEN: Str = "cannot compile standalone function for stack measurement";
 const UNBOUNDED: Str = "worst-case stack depth is unbounded";
 
-pub fn supported(in target: Slice[u8]) -> bool eff [Ffi[Cranelift]] {
+pub fn supported(in target: Slice[u8]) -> bool eff [Ffi[CodegenProgress]] {
     let flags = object_flags(in target, OPTIMIZE, false);
     let m = match module_new(in target, in flags.as_slice(), in MODULE.as_bytes()) {
         Option::Some(v) => v,
@@ -97,7 +97,7 @@ fn longest(in g: StackGraph, root: u64) -> ChunkSeq[Path] {
             }
             if path.complete {
                 let frame = g.frames.try_get(i).unwrap_or(0);
-                path.bytes = wrapping_add(frame, path.bytes);
+                path.bytes = (frame +% path.bytes);
                 let _ = paths.try_set(i, path);
             }
         }
@@ -112,7 +112,7 @@ fn longest(in g: StackGraph, root: u64) -> ChunkSeq[Path] {
 // into the exact input used by the executable backend.
 fn take(in words: ChunkSeq[u64], inout pos: u64) -> Option[u64] {
     let v = words.try_get(pos)?;
-    pos = wrapping_add(pos, 1);
+    pos = (pos +% 1);
     Option::Some(v)
 }
 
@@ -199,23 +199,23 @@ fn build_graph(
         } else {
             measure_aarch64(in words.as_slice(), 0, code.len())
         };
-        let bytes = wrapping_add(prologue.clobber, prologue.sp_sub);
-        let total = wrapping_add(bytes, wrapping_add(prologue.call_push, prologue.frame_record));
-        if code.len() == 0 || total > MAX_FRAME || bytes < body.frame {
+        let bytes = (prologue.clobber +% prologue.sp_sub);
+        let total = (bytes +% (prologue.call_push +% prologue.frame_record));
+        if code.is_empty() || total > MAX_FRAME || bytes < body.frame {
             return Option::None;
         }
         g.frames.push(total);
         let mut site_words = 0u64;
         let mut r = body.first;
         while r < body.last {
-            if emitted.relocations.try_get(wrapping_add(r, TARGET_KIND))? != FUNCTION {
+            if emitted.relocations.try_get((r +% TARGET_KIND))? != FUNCTION {
                 return Option::None;
             }
-            let id = emitted.relocations.try_get(wrapping_add(r, TARGET_ID))?;
+            let id = emitted.relocations.try_get((r +% TARGET_ID))?;
             let callee = callee_index(in emitted, id)?;
             g.calls.push(Edge { caller: i, callee: callee });
-            r = wrapping_add(r, RELOCATION_WORDS);
-            site_words = wrapping_add(site_words, CALL_WORDS);
+            r = (r +% RELOCATION_WORDS);
+            site_words = (site_words +% CALL_WORDS);
         }
         if r != body.last || body.call_words != site_words {
             return Option::None;
@@ -249,7 +249,7 @@ fn bound(
     in entry: Slice[u8],
     generic: bool,
     in target: Slice[u8]
-) eff [Ffi[Cranelift]] {
+) eff [Ffi[CodegenProgress]] {
     if generic {
         unavailable(inout evidence, inout stack, in target, in GENERIC.as_bytes());
         return;
@@ -291,7 +291,7 @@ fn bound(
     let emitted = match result {
         Option::Some(v) => v,
         Option::None => {
-            if failure.len() == 0 {
+            if failure.is_empty() {
                 put(inout failure, in CODEGEN);
             }
             unavailable(inout evidence, inout stack, in target, in failure.as_slice());
@@ -354,7 +354,7 @@ fn bound_text(
     in entry: Slice[u8],
     generic: bool,
     in target: Slice[u8]
-) -> (ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+) -> (ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
     let start = stage2_heap_mark();
     let mut text = ChunkSeq::new[u8]();
     let mut stack = ChunkSeq::new[u8]();
@@ -367,8 +367,8 @@ fn bound_text(
     let mut saved_stack = ChunkSeq::new[u8]();
     saved_text.extend(in text.as_slice());
     saved_stack.extend(in stack.as_slice());
-    let need = wrapping_sub(stage2_heap_mark(), top);
-    if top < start || need > wrapping_sub(top, start) {
+    let need = (stage2_heap_mark() -% top);
+    if top < start || need > ((top -% start)) {
         return (saved_text, saved_stack);
     }
     stage2_heap_reset(start);
@@ -387,10 +387,10 @@ pub fn measure(
     in entry: Slice[u8],
     generic: bool,
     in target: Slice[u8]
-) eff [Ffi[Cranelift]] {
+) eff [Ffi[CodegenProgress]] {
     let mut evidence = ChunkSeq::new[u8]();
     put(inout evidence, in PREFIX);
-    if target.len() == 0 {
+    if target.is_empty() {
         put(inout evidence, in "no WCSD stack byte bound is computed");
     } else {
         put(inout stack, in ",\"wcsd_stack\":{\"target\":");

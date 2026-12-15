@@ -33,9 +33,10 @@ const SCRATCH: u32 = 2;
 const THREAD_SPAWN: u32 = 0;
 const DECOMMIT: u32 = 1;
 
-/// A builder must fail to link even an unused VCL import in a shim-free run.
+/// The runner serves no `vesper:cranelift/vcl` import: a module that still
+/// imports one fails to link, even if it never calls it.
 #[test]
-fn only_the_reference_host_resolves_vcl_imports() {
+fn a_module_importing_vcl_does_not_link() {
     const VCL: &str = "vesper:cranelift/vcl@0.1.0";
     const NEW_DATA: &str = "vcl-data-new";
     let mut types = TypeSection::new();
@@ -55,12 +56,8 @@ fn only_the_reference_host_resolves_vcl_imports() {
     module.section(&types).section(&imports).section(&funcs);
     module.section(&exports).section(&code);
     let result = run_with_timeout(module.finish(), options());
-    if cfg!(feature = "vcl-host") {
-        assert_eq!(result.unwrap().exit, 0);
-    } else {
-        let err = result.unwrap_err();
-        assert!(err.contains(VCL) && err.contains(NEW_DATA), "{err}");
-    }
+    let err = result.unwrap_err();
+    assert!(err.contains(VCL) && err.contains(NEW_DATA), "{err}");
 }
 
 fn mem(memory_index: u32) -> MemArg {

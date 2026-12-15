@@ -77,7 +77,6 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-coma",
     "packages/vesper-coma/receipt-replay-fixture",
     "packages/vesper-compiler",
-    "packages/vesper-cranelift",
     "packages/vesper-cranelift-native",
     "packages/vesper-crypto",
     "packages/vesper-diagnostics",

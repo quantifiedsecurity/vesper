@@ -1,3 +1,4 @@
+use @vesper/native-lib::verification::{VERIFY_SOURCE};
 // @vesper/exe-builder::object: `vesper build`'s object for a package's
 // `main`, as the two steps @vesper/exe-builder's `main` and the Rust-free
 // `vesper build` (packages/vesper-cli, hybrid deletion lane E3) both run.
@@ -27,8 +28,10 @@ use @vesper/native-lib::{
     executable_object_batched, executable_plans_probe
 };
 use @vesper/stage2::{Lowered, profile_heap};
-use @vesper/native-lib::jit::{execute};
-use @vesper-std/fs::{IoError, append_path, read_path, remove_staged, rename_path, write_path};
+
+use @vesper-std/fs::{
+    write_stderr, IoError, append_path, read_path, remove_staged, rename_path, write_path
+};
 
 // The object was written.
 pub const OBJECT_BUILT: u64 = 0;
@@ -102,43 +105,9 @@ pub struct Built {
 
 // Prepare the same checked entry task used by the executable builder.
 // JIT code is defined and invoked in the current process, without a file.
-pub fn jit_package(
-    in root: Slice[u8],
-    in triple: Slice[u8],
-    in entry: Slice[u8],
-    ast_optimize: bool,
-    optimize: bool
-) -> (bool, ChunkSeq[u8]) eff [Ffi[StdFs], Ffi[Cranelift]] {
-    let os = target_os(in triple);
-    let calls = stage2_entry_calls_input_with_optimizers(
-        in root,
-        in os.as_slice(),
-        in entry,
-        ast_optimize,
-        optimize,
-        false
-    );
-    if calls.declined != CALLS_OK || calls_wire_len(in calls) == 0 {
-        let mut error = calls.err;
-        if error.len() == 0 {
-            error.extend(in "Stage 2 could not lower this package for JIT compilation".as_bytes());
-        }
-        return (false, error);
-    }
-    if calls.verified {
-        let mut error = ChunkSeq::new[u8]();
-        error.extend(
-            in "Stage 2 JIT does not support this package's verified capabilities".as_bytes()
-        );
-        return (false, error);
-    }
-    let wire = calls_wire_bytes(in calls);
-    execute(in wire.as_slice(), in triple, in entry, optimize)
-}
-
 fn put_word(inout r#out: ChunkSeq[u8], v: u64) {
     let at = r#out.len();
-    r#out.resize(wrapping_add(at, WORD_BYTES), 0);
+    r#out.resize((at +% WORD_BYTES), 0);
     let ok = r#out.try_write_u64_le(at, v);
 }
 
@@ -178,11 +147,19 @@ pub fn request_of(
             KEEP_CLIF_OFF
         }
     );
-    put_word(inout q, SOURCE_LOCATIONS);
+    let options = if calls.verified {
+        SOURCE_LOCATIONS | VERIFY_SOURCE
+    } else {
+        SOURCE_LOCATIONS
+    };
+    put_word(inout q, options);
     put_word(inout q, ONE_EXPORT);
     put_bytes(inout q, in entry);
     put_bytes(inout q, in entry);
     put_calls_wire(inout q, in calls);
+    if calls.verified {
+        put_bytes(inout q, in calls.verifier_source.as_slice());
+    }
     q
 }
 
@@ -228,14 +205,14 @@ pub fn park_calls(
     if calls.declined != CALLS_OK || calls_wire_len(in calls) == 0 {
         return park(in object, in calls.err.as_slice(), OBJECT_NO_CALLS);
     }
-    // The Rust CLI verifies the capabilities the program names: that does
-    // not happen here yet.
-    if calls.verified {
+    // A verified executable must carry the checked source metadata. The
+    // backend refuses the object unless it verifies every emitted instance.
+    if calls.verified && calls.verifier_source.is_empty() {
         return park(in object, in NEEDS_VERIFIERS.as_bytes(), OBJECT_VERIFIERS);
     }
     // The plan covers the manifests' descriptors for the target the program
     // was lowered for.
-    if calls.libraries.len() != 0 {
+    if !calls.libraries.is_empty() {
         if !link_target_known(in triple) {
             return park(in object, in NEEDS_VSYS_TARGET.as_bytes(), OBJECT_FOREIGN);
         }
@@ -414,7 +391,7 @@ fn lowered_request_step(
         optimized
     );
     // The already-lowered path has no package graph to plan a link from.
-    if calls.libraries.len() != 0 {
+    if !calls.libraries.is_empty() {
         return park(in object, in NEEDS_FOREIGN_SCHEMA.as_bytes(), OBJECT_FOREIGN);
     }
     park_calls(in calls, in triple, in ENTRY.as_bytes(), in object, false, optimized)
@@ -438,7 +415,7 @@ pub fn park_front_error(in object: Slice[u8], in diagnostic: Slice[u8]) -> u64 e
 // The object for the request `park_request` parked at `object`, written
 // over it: `OBJECT_BUILT`, or `OBJECT_FAILED` with native-lib's error and
 // an empty file, or `STEP_IO`.
-pub fn object_from_request(in object: Slice[u8]) -> Built eff [Ffi[StdFs], Ffi[Cranelift]] {
+pub fn object_from_request(in object: Slice[u8]) -> Built eff [Ffi[StdFs], Ffi[CodegenProgress]] {
     let mut stats = build_stats();
     object_from_request_with_stats(in object, inout stats)
 }
@@ -446,7 +423,7 @@ pub fn object_from_request(in object: Slice[u8]) -> Built eff [Ffi[StdFs], Ffi[C
 pub fn object_from_request_with_stats(
     in object: Slice[u8],
     inout stats: BuildStats
-) -> Built eff [Ffi[StdFs], Ffi[Cranelift]] {
+) -> Built eff [Ffi[StdFs], Ffi[CodegenProgress]] {
     let (built, _) = object_from_request_with_origin(in object, inout stats);
     built
 }
@@ -454,12 +431,15 @@ pub fn object_from_request_with_stats(
 pub fn object_from_request_with_origin(
     in object: Slice[u8],
     inout stats: BuildStats
-) -> (Built, ChunkSeq[u8]) eff [Ffi[StdFs], Ffi[Cranelift]] {
+) -> (Built, ChunkSeq[u8]) eff [Ffi[StdFs], Ffi[CodegenProgress]] {
     handle Fail[IoError] in {
         let req = read_path(in object);
         let (built, bytes, origin) = object_bytes_with_origin(in req.as_slice(), true, inout stats);
         if built {
             write_path(in object, in bytes.as_slice());
+            if !stats.verdict.is_empty() {
+                write_stderr(in stats.verdict.as_slice());
+            }
             (
                 Built {
                     reason: OBJECT_BUILT,
@@ -472,7 +452,11 @@ pub fn object_from_request_with_origin(
             write_path(in object, in empty.as_slice());
             (
                 Built {
-                    reason: OBJECT_FAILED,
+                    reason: if stats.finding_count != 0 {
+                        OBJECT_FINDINGS
+                    } else {
+                        OBJECT_FAILED
+                    },
                     error: bytes,
                 },
                 origin
@@ -493,12 +477,16 @@ pub fn object_from_request_with_origin(
 // The CLIF text for the request `park_request` parked at `object`:
 // `OBJECT_BUILT` with the CLIF bytes in `Built.error`, `OBJECT_FAILED`
 // when native-lib declines, or `STEP_IO`.
-pub fn clif_from_request(in object: Slice[u8]) -> Built eff [Ffi[StdFs], Ffi[Cranelift]] {
+pub fn clif_from_request(in object: Slice[u8]) -> Built eff [Ffi[StdFs], Ffi[CodegenProgress]] {
     handle Fail[IoError] in {
         let req = read_path(in object);
         // A refusal answers its text (the CLIF of a bare-metal triple Cranelift
         // has no object format for fails in Rust's words).
-        let (made, text) = executable_clif_text_or_error(in req.as_slice(), false);
+        let mut stats = build_stats();
+        let (made, text) = executable_clif_text_or_error(in req.as_slice(), false, inout stats);
+        if made && !stats.verdict.is_empty() {
+            write_stderr(in stats.verdict.as_slice());
+        }
         if made {
             Built {
                 reason: OBJECT_BUILT,
@@ -506,7 +494,11 @@ pub fn clif_from_request(in object: Slice[u8]) -> Built eff [Ffi[StdFs], Ffi[Cra
             }
         } else {
             Built {
-                reason: OBJECT_FAILED,
+                reason: if stats.finding_count != 0 {
+                    OBJECT_FINDINGS
+                } else {
+                    OBJECT_FAILED
+                },
                 error: text,
             }
         }
@@ -590,8 +582,8 @@ pub fn beside(in object: Slice[u8], in suffix: Str) -> ChunkSeq[u8] {
 fn answer_span(in answer: ChunkSeq[u8]) -> (bool, u64, u64) {
     let status = answer.as_slice().try_read_u64_le(0).unwrap_or(ANSWER_FAILED);
     let len = answer.as_slice().try_read_u64_le(WORD_BYTES).unwrap_or(0);
-    let start = wrapping_add(WORD_BYTES, WORD_BYTES);
-    let end = wrapping_add(start, len);
+    let start = (WORD_BYTES +% WORD_BYTES);
+    let end = (start +% len);
     if end < start || end > answer.len() {
         return (false, start, start);
     }
@@ -633,24 +625,21 @@ fn append_checkpoint_words(
     } else {
         CHECKPOINT_CHUNK_WORDS
     };
-    let mut bytes = ChunkSeq::with_capacity[u8](wrapping_mul(chunk_words, WORD_BYTES));
+    let mut bytes = ChunkSeq::with_capacity[u8]((chunk_words *% WORD_BYTES));
     let mut first: u64 = 0;
     while first < words.len() {
-        let left = wrapping_sub(words.len(), first);
+        let left = (words.len() -% first);
         let count = if left < chunk_words {
             left
         } else {
             chunk_words
         };
-        bytes.resize(wrapping_mul(count, WORD_BYTES), 0);
+        bytes.resize((count *% WORD_BYTES), 0);
         for i in 0..count {
-            let _ok = bytes.try_write_u64_le(
-                wrapping_mul(i, WORD_BYTES),
-                u64_at(in words, wrapping_add(first, i))
-            );
+            let _ok = bytes.try_write_u64_le((i *% WORD_BYTES), u64_at(in words, (first +% i)));
         }
         append_path(in path, in bytes.as_slice());
-        first = wrapping_add(first, count);
+        first = (first +% count);
     }
 }
 
@@ -667,7 +656,7 @@ fn inline_apply_phase(in walk_path: Slice[u8], in words_path: Slice[u8]) -> Buil
             return Built { reason: OBJECT_FAILED, error: header };
         }
         write_path(in pending.as_slice(), in header.as_slice());
-        if payload.len() == 0 {
+        if payload.is_empty() {
             append_path(in pending.as_slice(), in walk[header.len()..walk.len()]);
         } else {
             append_checkpoint_words(in pending.as_slice(), in payload);
@@ -688,7 +677,10 @@ fn inline_apply_phase(in walk_path: Slice[u8], in words_path: Slice[u8]) -> Buil
 // `OBJECT_BUILT` when the `object` phase wrote the object, `OBJECT_FAILED`
 // with native-lib's error (only the `object` phase then empties the
 // object; the others leave the parked request), or `STEP_IO`.
-pub fn object_phase(in object: Slice[u8], phase: u64) -> Built eff [Ffi[StdFs], Ffi[Cranelift]] {
+pub fn object_phase(
+    in object: Slice[u8],
+    phase: u64
+) -> Built eff [Ffi[StdFs], Ffi[CodegenProgress]] {
     let walk_path = beside(in object, in WALK_SUFFIX);
     if phase == PHASE_HOIST {
         return hoist_phase(in walk_path.as_slice());

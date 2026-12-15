@@ -3090,19 +3090,19 @@ pub const START: i8 = 0 - 4;",
         );
 
         let imported = r#"
-use @vesper/cranelift::{Ty};
-use @vesper/cranelift::codes::{TyCode};
+use @vesper-test/vsys-handles::{Ty};
+use @vesper-test/vsys-handles::codes::{TyCode};
 fn main() -> u64 {
     let ty = Ty { code: 5 };
-    if ty.code == TyCode::I128 && ty.code == @vesper/cranelift::codes::TyCode::I128 {
+    if ty.code == TyCode::I128 && ty.code == @vesper-test/vsys-handles::codes::TyCode::I128 {
         42
     } else { 0 }
 }"#;
-        let manifest = support::packages::source_probe_manifest(
+        let (manifest, _) = support::packages::compiler_package_probe(
             "imported-value-enum",
-            "@vesper/cranelift",
-            "packages/vesper-cranelift",
-            imported,
+            "@vesper-test/vsys-handles",
+            "tests/fixtures/vsys_handles",
+            "",
         );
         write_probe(&package, &manifest, imported);
         let component = build_compiler_package_probe(&compiler, &dir).unwrap();

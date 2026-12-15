@@ -4,7 +4,6 @@ load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/process.axl", "capture", "root_path")
 
 _SHIM = "vesper-cranelift-sys"
-_COMPONENT = "vesper-cranelift-component"
 _RUNNER = "vesper-stage2-runner"
 _SERIAL = "vesper-stage2-serial"
 _NEXUS = "vesper-nexus"
@@ -63,13 +62,11 @@ _REMAINING_PACKAGES = {
     "cranelift-srcgen": _BOTH,
     _WASMTIME_BACKEND: ["51.0.1"],
     _SHIM: ["0.1.0"],
-    _COMPONENT: ["0.1.0"],
 }
 _REMAINING = {
     "vesper-aegis": ["vesper-vault"],
     "vesper-chrono": ["dev:vesper-fiber-codegen"],
-    _COMPONENT: [_SHIM],
-    _SHIM: _NATIVE + _WASM_TEST,
+    _SHIM: _NATIVE,
     "vesper-fiber-abi": ["dev:vesper-fiber-codegen"],
     "vesper-fiber-codegen": _NATIVE + [_SHIM],
     "vesper-forge": ["vesper-loom-sandbox"],
@@ -87,12 +84,11 @@ _REMAINING = {
     _NEXUS: ["wasmtime"],
     "vesper-silicon": _VERIFIER,
     "vesper-stage2-gate": _WASM_TEST,
-    _RUNNER: ["dev:wasmtime-wasi", _SHIM, "wasmtime"],
+    _RUNNER: ["dev:wasmtime-wasi", "wasmtime"],
     "vesper-vault": _VERIFIER,
 }
 
-# Cargo cannot see the prebuilt Wasmtime CLI, the component composition,
-# or the static archive in the Stage 2 build. Track the workspace targets
+# Cargo cannot see the prebuilt Wasmtime CLI in the Stage 2 build. Track the workspace targets
 # that use them in the shipped Linux configuration. The pure Vesper API
 # does not count as a host dependency, but its .vsys file still does.
 _SHIPPED_HOSTS = (
@@ -109,7 +105,6 @@ _REMAINING_HOSTS = [
     "//:shipped_stage2_receipt_unix",
     "//:stage2_compiler",
     "//:vesper_shipped_stage2",
-    "//packages/vesper-cranelift:package",
     "//tools/bazel:stage2_port_tools",
 ]
 
@@ -245,23 +240,20 @@ def _cquery(ctx: TaskContext, query: str, startup = [], config = []):
     return capture(ctx, bazel, startup + ["cquery"] + flags + config + ["--output=label", query], ctx.std.env.aspect_root_dir())
 
 # Wasmtime is a build tool here. Inspect the compiler's own provider,
-# the composition inputs, the archive and an actual port action's tools.
-_SH7_PROVIDER = "vesper_sh7//:tree/packages/vesper-cranelift-native/"
+# the builders and an actual port action's tools.
+_SH7_PROVIDER = "//packages/vesper-cranelift-native"
 _SH7_PORT = "//crates/vesper-semver:semver_vesper"
 _SH7_ROOTS = [_SHIPPED_COMPILER, "//:port_builder", "//:cli_wasm", _SH7_PORT]
-_NATIVE_REQUIRED = [
+_SH7_REQUIRED = [
     _SHIPPED_COMPILER,
     "//:stage2_compiler",
     "//:exe_builder",
     "//:vesper_shipped_stage2",
-    _SH7_PROVIDER + "src/api.ves",
-] + ["//:sh7_vesper-" + name for name in ["stage2", "exe-builder", "cli"]]
-_SH7_REQUIRED = _NATIVE_REQUIRED + _SH7_ROOTS[1:] + [
-    "//:vesper-port-builder.wasm",
-    "//tools/bazel:sh7_port_tools",
-    "//:sh7_vesper-port-builder",
+    "//:port_builder",
+    "//:cli_wasm",
+    "//:vesper-port-builder.cwasm",
+    "//packages/vesper-cranelift-native:src/api.ves",
 ]
-_NATIVE_QUERY = 'filter("cranelift|/vcl[._]|^@*//:", deps(%s))' % _SHIPPED_COMPILER
 _SH7_QUERY = (
     'filter("cranelift|/vcl[._]|^@*//:|//tools/bazel:.*port_tools|%s", ' % _SH7_PORT +
     "deps(set(%s)))" % " ".join(_SH7_ROOTS)
@@ -273,19 +265,12 @@ def _compiler_errors(output, required = _SH7_REQUIRED):
     for label in labels:
         if label.startswith(_SH7_PROVIDER):
             continue
-        if ("cranelift" in label or "/vcl." in label or "/vcl_" in label or
-            label in ["//tools/bazel:stage2_port_tools", "//tools/bazel:no_stage2_ports"]):
+        if "cranelift" in label or "/vcl." in label or "/vcl_" in label:
             errors.append("unexpected " + label)
     return errors
 
 def _check_sh7(ctx: TaskContext) -> int:
-    # The shipping action selects the provider itself. A command-line
-    # override would conceal a regression in the ordinary build.
-    native = _cquery(ctx, _NATIVE_QUERY, ctx.args.tool_args)
-    errors = _compiler_errors(native, _NATIVE_REQUIRED)
-    if errors:
-        ctx.std.process.exit(1, "Default native compiler graph failed\n" + "\n".join(errors))
-    output = _cquery(ctx, _SH7_QUERY, ctx.args.tool_args, ["--config=sh7-compiler"])
+    output = _cquery(ctx, _SH7_QUERY, ctx.args.tool_args)
     errors = _compiler_errors(output)
     if errors:
         ctx.std.process.exit(1, "SH7 compiler graph failed\n" + "\n".join(errors))
@@ -370,14 +355,13 @@ def _check(ctx: TaskContext) -> int:
         if errors:
             ctx.std.process.exit(1, "Cargo (%s features)\n%s" % (mode, "\n".join(errors)))
         print("Cargo (%s features): %d workspace packages still reach Cranelift" % (mode, len(edges)))
-    # Workspace feature unification above intentionally includes the reference
-    # host. Check the actual no-default runner graph in isolation as well.
+    # The runner never links Vesper's own shim. Check its graph in isolation.
     tree = capture(ctx, "cargo", [
-        "tree", "--locked", "-p", _RUNNER, "--no-default-features",
+        "tree", "--locked", "-p", _RUNNER,
         "--target", "all", "--edges", "normal,build,dev", "--prefix", "none",
     ], root)
     crates = [line.split()[0] for line in tree.splitlines() if line.strip()]
-    if _RUNNER not in crates or _SHIM in crates or _COMPONENT in crates:
+    if _RUNNER not in crates or _SHIM in crates:
         ctx.std.process.exit(1, "Expected the Stage 2 runner without Vesper's Cranelift shim")
     for package, features in [
         (_SERIAL, ["--all-features"]),
@@ -455,7 +439,7 @@ def _test(ctx: TaskContext) -> int:
         fail("Unexpected Cranelift paths: %r" % found)
     if not _difference(found, {}) or not _difference({}, found) or _difference(found, found):
         fail("Both new dependencies and stale exceptions must fail")
-    if not all([is_cranelift(name) for name in [_COMPONENT, _SHIM, _WASMTIME_BACKEND, "cranelift-isle"]]):
+    if not all([is_cranelift(name) for name in [_SHIM, _WASMTIME_BACKEND, "cranelift-isle"]]):
         fail("Missing Cranelift dependency")
     guest = {"name": "guest", "version": "0.1.0"}
     backend = {"name": _WASMTIME_BACKEND, "version": "51.0.1"}
@@ -476,18 +460,15 @@ def _test(ctx: TaskContext) -> int:
         if not _bazel_paths(graph_root + output):
             fail("Accepted unqualified Bazel closure: " + output)
     clean = "\n".join(_SH7_REQUIRED) + "\n"
-    native = "\n".join(_NATIVE_REQUIRED) + "\n"
-    if _compiler_errors(native, _NATIVE_REQUIRED) or not _compiler_errors(native):
-        fail("The full SH7 graph must also include the port tools and WASI command")
+    if _compiler_errors(clean) or not _compiler_errors(""):
+        fail("The SH7 graph must include the compiler, builders and provider")
     if _compiler_errors(clean + "@wasmtime//:wasmtime") or not _compiler_errors(""):
         fail("SH7 needs its complete compiler graph and permits the external Wasm host")
     for banned in [
         "//crates/vesper-cranelift-sys:vesper-cranelift-sys-static",
-        "//crates/vesper-cranelift-component:component",
-        "//tools/bazel:stage2_port_tools",
-        "@vesper_sh7//:tree/packages/vesper-stage2/src/vcl_decls.ves",
+        "//packages/vesper-stage2:src/vcl_decls.ves",
     ]:
-        if not _compiler_errors(clean + banned) or not _compiler_errors(native + banned, _NATIVE_REQUIRED):
+        if not _compiler_errors(clean + banned):
             fail("Accepted reference input " + banned)
     for output in ["", "main", "_start\nvcl_module_new", "_start\n_ZN17cranelift_codegen5buildE", "_start\ncranelift_bitset"]:
         if not _symbol_errors(output):

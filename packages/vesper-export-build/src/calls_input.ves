@@ -1,3 +1,4 @@
+use self::verifier_source::{verifier_source};
 // Bootstrap switch slice 3d (#2659): @vesper/native-lib's calls input from
 // Stage 2's own front end, for a package whose library roots are given.
 //
@@ -134,6 +135,7 @@ pub struct CallsInput {
     // the Rust CLI runs on every native build (`capability_verifiers`:
     // `ConstTime`, `Realtime`, `DetFloat`)
     verified: bool,
+    verifier_source: ChunkSeq[u8],
     // whether the program performs a foreign (`.vsys`) operation, which a
     // native executable links against its host library or package objects
     foreign: bool,
@@ -212,21 +214,21 @@ fn children(in a: Ast, e: Ex) -> ChunkSeq[u64] {
     let k = e.kind;
     if k == X_TUPLE {
         for i in 0..e.n {
-            kids.push(xs_at(in a, wrapping_add(e.a, i)));
+            kids.push(xs_at(in a, (e.a +% i)));
         }
     } else if k == X_STRUCT {
         for i in 0..e.n {
-            kids.push(xs_at(in a, wrapping_add(wrapping_add(e.b, wrapping_mul(i, 2)), 1)));
+            kids.push(xs_at(in a, ((e.b +% (i *% 2)) +% 1)));
         }
     } else if k == X_BLOCK {
         for i in 0..e.n {
-            kids.push(xs_at(in a, wrapping_add(wrapping_add(e.a, wrapping_mul(i, 3)), 2)));
+            kids.push(xs_at(in a, ((e.a +% (i *% 3)) +% 2)));
         }
         push_if(inout kids, e.b);
     } else if k == X_CALL {
         kids.push(e.a);
         for i in 0..e.n {
-            kids.push(xs_at(in a, wrapping_add(wrapping_add(e.b, wrapping_mul(i, 2)), 1)));
+            kids.push(xs_at(in a, ((e.b +% (i *% 2)) +% 1)));
         }
     } else if k == X_FIELD || k == X_TRY || k == X_LOOP {
         kids.push(e.a);
@@ -245,7 +247,7 @@ fn children(in a: Ast, e: Ex) -> ChunkSeq[u64] {
     } else if k == X_MATCH {
         kids.push(e.a);
         for i in 0..e.n {
-            kids.push(xs_at(in a, wrapping_add(wrapping_add(e.b, wrapping_mul(i, 2)), 1)));
+            kids.push(xs_at(in a, ((e.b +% (i *% 2)) +% 1)));
         }
     } else if k == X_FOR {
         kids.push(e.b);
@@ -261,8 +263,8 @@ fn children(in a: Ast, e: Ex) -> ChunkSeq[u64] {
                     kids.push(h.state_expr);
                 }
                 kids.push(h.body);
-                for i in 0..wrapping_add(h.op_count, 1) {
-                    match a.cls.try_get(wrapping_add(h.return_clause, i)) {
+                for i in 0..((h.op_count +% 1)) {
+                    match a.cls.try_get((h.return_clause +% i)) {
                         Option::Some(c) => kids.push(c.body),
                         Option::None => {},
                     }
@@ -283,9 +285,9 @@ fn put_expr(in a: Ast, id: u64, inout rows: ChunkSeq[u64]) -> bool {
     }
     let at = rows.len();
     let sym = if e.kind == X_NAME {
-        wrapping_add(e.a, 1)
+        (e.a +% 1)
     } else if e.kind == X_FIELD {
-        wrapping_add(e.b, 1)
+        (e.b +% 1)
     } else {
         0
     };
@@ -301,8 +303,8 @@ fn put_expr(in a: Ast, id: u64, inout rows: ChunkSeq[u64]) -> bool {
             return false;
         }
     }
-    let size = wrapping_sub(rows.len(), at) / ROW_WORDS;
-    let ok = rows.try_set(wrapping_add(at, ROW_SIZE), size);
+    let size = ((rows.len() -% at)) / ROW_WORDS;
+    let ok = rows.try_set((at +% ROW_SIZE), size);
     true
 }
 
@@ -319,6 +321,9 @@ pub fn stage2_calls_input(
     // build (`stage2_calls_input_discovered`) keeps the native emitter's.
     let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
     calls_input_of(
+        in root_dir,
+        0,
+        in "".as_bytes(),
         in root_dir,
         in os,
         in no_triple.as_slice(),
@@ -377,6 +382,9 @@ pub fn stage2_calls_input_discovered(
     let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
     calls_input_of(
         in root_dir,
+        0,
+        in "".as_bytes(),
+        in root_dir,
         in os,
         in no_triple.as_slice(),
         in vsys_triple,
@@ -409,6 +417,9 @@ pub fn stage2_calls_input_tensor(
     let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
     calls_input_of(
         in root_dir,
+        0,
+        in "".as_bytes(),
+        in root_dir,
         in os,
         in no_triple.as_slice(),
         in vsys_triple,
@@ -439,11 +450,38 @@ pub fn stage2_entry_calls_input(
     optimize: bool,
     profile: bool
 ) -> CallsInput eff [Ffi[StdFs]] {
+    stage2_verified_entry_calls_input(
+        in root_dir,
+        in os,
+        in triple,
+        in entry,
+        optimize,
+        profile,
+        in root_dir,
+        0,
+        in "".as_bytes()
+    )
+}
+
+pub fn stage2_verified_entry_calls_input(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8],
+    optimize: bool,
+    profile: bool,
+    in verifier_path: Slice[u8],
+    requested: u64,
+    in policy: Slice[u8]
+) -> CallsInput eff [Ffi[StdFs]] {
     // An object build: unoptimized, Rust emits a stateful handler through
     // its AST walk (#6391), which the body hook does not follow. The handler
     // is lowered flat instead, as in an optimized build, so the object is
     // correct but not byte-equal to Rust's (decided 2026-12-08).
     calls_input_of(
+        in verifier_path,
+        requested,
+        in policy,
         in root_dir,
         in os,
         in triple,
@@ -495,11 +533,11 @@ pub fn stage2_lower_jit_entry(
         ast_optimize,
         inout err
     )?;
-    if jit_needs_verification(in lw) {
+    if names_effect(in lw, in CONST_TIME) || names_effect(in lw, in DET_FLOAT) {
         err.extend(in VERIFIED_JIT_UNSUPPORTED.as_bytes());
         return Option::None;
     }
-    if sources.len() != 0 {
+    if !sources.is_empty() {
         let called = called_libraries(in lw.low.program, in lw.low.ctx.names);
         let mut selected = ChunkSeq::new[ChunkSeq[u8]]();
         if !jit_calls_checked(
@@ -523,7 +561,7 @@ pub fn stage2_lower_jit_entry(
             return Option::None;
         }
         let refusal = foreign_target_refusal(inout lw.foreign, in called, in triple);
-        if refusal.len() != 0 {
+        if !refusal.is_empty() {
             err.extend(in refusal.as_slice());
             return Option::None;
         }
@@ -538,7 +576,7 @@ pub fn stage2_lower_jit_entry(
             err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
             return Option::None;
         }
-        if selected.len() == 0 {
+        if selected.is_empty() {
             libraries.clear();
         }
     }
@@ -558,6 +596,9 @@ pub fn stage2_entry_calls_input_with_optimizers(
     let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
     calls_input_of(
         in root_dir,
+        0,
+        in "".as_bytes(),
+        in root_dir,
         in os,
         in no_triple.as_slice(),
         in no_triple.as_slice(),
@@ -575,6 +616,9 @@ pub fn stage2_entry_calls_input_with_optimizers(
 }
 
 fn calls_input_of(
+    in verifier_path: Slice[u8],
+    requested: u64,
+    in policy: Slice[u8],
     in root_dir: Slice[u8],
     in os: Slice[u8],
     in triple: Slice[u8],
@@ -613,6 +657,7 @@ fn calls_input_of(
                 tail: ChunkSeq::new[u64](),
                 det_float: false,
                 verified: false,
+                verifier_source: ChunkSeq::new[u8](),
                 foreign: false,
                 libraries: ChunkSeq::new[ChunkSeq[u8]](),
                 links: ChunkSeq::new[u8](),
@@ -642,6 +687,7 @@ fn calls_input_of(
                 tail: ChunkSeq::new[u64](),
                 det_float: false,
                 verified: false,
+                verifier_source: ChunkSeq::new[u8](),
                 foreign: false,
                 libraries: ChunkSeq::new[ChunkSeq[u8]](),
                 links: ChunkSeq::new[u8](),
@@ -651,6 +697,9 @@ fn calls_input_of(
     };
     profile_heap(profile, in "encode_calls_input");
     let mut input = calls_input_from_lowered(
+        in verifier_path,
+        requested,
+        in policy,
         inout lw,
         in os,
         in roots,
@@ -663,9 +712,9 @@ fn calls_input_of(
     // Rust refuses a call into a library declared for another target than
     // the object's (`TargetMismatch`) instead of lowering it with the
     // library's ABI. No `--target` lowers for the OS's host triple.
-    if input.declined == CALLS_OK && input.libraries.len() != 0 && triple.len() != 0 {
+    if input.declined == CALLS_OK && !input.libraries.is_empty() && !triple.is_empty() {
         let refusal = foreign_target_refusal(inout lw.foreign, in input.libraries, in triple);
-        if refusal.len() != 0 {
+        if !refusal.is_empty() {
             // The request is not made: the front end's error stands in for it.
             input.declined = CALLS_FRONT_END;
             input.err = refusal;
@@ -674,7 +723,7 @@ fn calls_input_of(
     profile_heap(profile, in "plan_link_inputs");
     // A program that calls foreign operations links its host libraries and
     // the objects of the packages that provide them.
-    if input.libraries.len() != 0 {
+    if !input.libraries.is_empty() {
         match graph {
             Option::Some(g) =>
                 input.links = link_plan_for(in g, in os, in triple, in input.libraries),
@@ -716,7 +765,18 @@ pub fn stage2_entry_calls_input_lowered(
     optimize: bool
 ) -> CallsInput {
     let err = ChunkSeq::new[u8]();
-    calls_input_from_lowered(inout program, in os, in entry, optimize, false, false, sink err)
+    calls_input_from_lowered(
+        in "".as_bytes(),
+        0,
+        in "".as_bytes(),
+        inout program,
+        in os,
+        in entry,
+        optimize,
+        false,
+        false,
+        sink err
+    )
 }
 
 pub fn stage2_library_calls_input_lowered(
@@ -728,12 +788,23 @@ pub fn stage2_library_calls_input_lowered(
     let err = ChunkSeq::new[u8]();
     // An object build: only the comparison with Rust's calls input declines
     // an unoptimized handler (`rust_shape`), and this is not it (#6391).
-    calls_input_from_lowered(inout program, in os, in roots, optimize, true, false, sink err)
+    calls_input_from_lowered(
+        in "".as_bytes(),
+        0,
+        in "".as_bytes(),
+        inout program,
+        in os,
+        in roots,
+        optimize,
+        true,
+        false,
+        sink err
+    )
 }
 
 // The wire's length in bytes.
 pub fn calls_wire_len(in c: CallsInput) -> u64 {
-    wrapping_mul(wrapping_add(c.head.len(), c.tail.len()), WORD_BYTES)
+    ((c.head.len() +% c.tail.len()) *% WORD_BYTES)
 }
 
 // The wire as a length-prefixed byte string appended to `q` (what
@@ -742,21 +813,15 @@ pub fn calls_wire_len(in c: CallsInput) -> u64 {
 pub fn put_calls_wire(inout q: ChunkSeq[u8], in c: CallsInput) {
     let total = calls_wire_len(in c);
     let base = q.len();
-    q.resize(wrapping_add(wrapping_add(base, WORD_BYTES), total), 0);
+    q.resize(((base +% WORD_BYTES) +% total), 0);
     let ok_len = q.try_write_u64_le(base, total);
-    let first = wrapping_add(base, WORD_BYTES);
+    let first = (base +% WORD_BYTES);
     for i in 0..c.head.len() {
-        let ok = q.try_write_u64_le(
-            wrapping_add(first, wrapping_mul(i, WORD_BYTES)),
-            u64_at(in c.head, i)
-        );
+        let ok = q.try_write_u64_le((first +% (i *% WORD_BYTES)), u64_at(in c.head, i));
     }
-    let second = wrapping_add(first, wrapping_mul(c.head.len(), WORD_BYTES));
+    let second = (first +% (c.head.len() *% WORD_BYTES));
     for i in 0..c.tail.len() {
-        let ok = q.try_write_u64_le(
-            wrapping_add(second, wrapping_mul(i, WORD_BYTES)),
-            u64_at(in c.tail, i)
-        );
+        let ok = q.try_write_u64_le((second +% (i *% WORD_BYTES)), u64_at(in c.tail, i));
     }
 }
 
@@ -774,19 +839,19 @@ pub fn calls_wire_bytes(in c: CallsInput) -> ChunkSeq[u8] {
     let mut wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
     wire.resize(calls_wire_len(in c), 0);
     for i in 0..c.head.len() {
-        let ok = wire.try_write_u64_le(wrapping_mul(i, WORD_BYTES), u64_at(in c.head, i));
+        let ok = wire.try_write_u64_le((i *% WORD_BYTES), u64_at(in c.head, i));
     }
-    let skip = wrapping_mul(c.head.len(), WORD_BYTES);
+    let skip = (c.head.len() *% WORD_BYTES);
     for i in 0..c.tail.len() {
-        let ok = wire.try_write_u64_le(
-            wrapping_add(skip, wrapping_mul(i, WORD_BYTES)),
-            u64_at(in c.tail, i)
-        );
+        let ok = wire.try_write_u64_le((skip +% (i *% WORD_BYTES)), u64_at(in c.tail, i));
     }
     wire
 }
 
 fn calls_input_from_lowered(
+    in verifier_path: Slice[u8],
+    requested: u64,
+    in policy: Slice[u8],
     inout lw: Lowered,
     in os: Slice[u8],
     in roots: Slice[u8],
@@ -799,16 +864,16 @@ fn calls_input_from_lowered(
     // The roots, interned before the names are written.
     let mut root_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut start: u64 = 0;
-    for i in 0..wrapping_add(roots.len(), 1) {
+    for i in 0..((roots.len() +% 1)) {
         let end_here = i == roots.len() || roots.try_get(i).unwrap_or(0) == NEWLINE;
         if end_here {
             if i > start {
                 root_syms.push(lw.low.ctx.names.intern(in roots[start..i]));
             }
-            start = wrapping_add(i, 1);
+            start = (i +% 1);
         }
     }
-    if root_syms.len() == 0 {
+    if root_syms.is_empty() {
         return CallsInput {
             declined: CALLS_NO_ROOT,
             err: err,
@@ -816,13 +881,14 @@ fn calls_input_from_lowered(
             tail: ChunkSeq::new[u64](),
             det_float: false,
             verified: false,
+            verifier_source: ChunkSeq::new[u8](),
             foreign: false,
             libraries: ChunkSeq::new[ChunkSeq[u8]](),
             links: ChunkSeq::new[u8](),
             entry_flags_at: 0
         };
     }
-    if object_walk && !optimize && lw.low.ast.hds.len() != 0 {
+    if object_walk && !optimize && !lw.low.ast.hds.is_empty() {
         return CallsInput {
             declined: CALLS_UNOPT_HANDLER,
             err: err,
@@ -830,6 +896,7 @@ fn calls_input_from_lowered(
             tail: ChunkSeq::new[u64](),
             det_float: false,
             verified: false,
+            verifier_source: ChunkSeq::new[u8](),
             foreign: false,
             libraries: ChunkSeq::new[ChunkSeq[u8]](),
             links: ChunkSeq::new[u8](),
@@ -838,8 +905,13 @@ fn calls_input_from_lowered(
     }
     let views = element_view_spans(inout lw);
     let det_float = names_effect(in lw, in DET_FLOAT);
-    let verified = needs_verifiers(in lw, det_float);
-    let foreign = lw.foreign.order.len() != 0;
+    let verified = requested != 0 || !policy.is_empty() || needs_verifiers(in lw, det_float);
+    let source_section = if verified && !library {
+        verifier_source(inout lw, det_float, in verifier_path, requested, in policy)
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    let foreign = !lw.foreign.order.is_empty();
     let libraries = called_libraries(in lw.low.program, in lw.low.ctx.names);
     let native_entry = !library && !object_walk && !verified && lw.low.native_scalar_handlers;
     let effect_types = effect_types(inout lw, native_entry);
@@ -869,6 +941,7 @@ fn calls_input_from_lowered(
             tail: ChunkSeq::new[u64](),
             det_float: false,
             verified: false,
+            verifier_source: ChunkSeq::new[u8](),
             foreign: false,
             libraries: ChunkSeq::new[ChunkSeq[u8]](),
             links: ChunkSeq::new[u8](),
@@ -877,10 +950,7 @@ fn calls_input_from_lowered(
     }
     // The task list ends the calls section: the first root's flags word is
     // the second of its pair.
-    let entry_flags_at = wrapping_sub(
-        tail.len(),
-        wrapping_sub(wrapping_mul(root_syms.len(), TASK_WORDS), 1)
-    );
+    let entry_flags_at = (tail.len() -% (root_syms.len() *% TASK_WORDS) -% 1);
     // The foreign-call facts after the calls section, which
     // @vesper/native-lib hands its body plans (#2751).
     put_foreign_facts(in lw.low.program, in lw.low.ctx.names, inout lw.foreign, in os, inout tail);
@@ -893,6 +963,7 @@ fn calls_input_from_lowered(
         tail: tail,
         det_float: det_float,
         verified: verified,
+        verifier_source: source_section,
         foreign: foreign,
         libraries: libraries,
         links: ChunkSeq::new[u8](),
@@ -925,7 +996,7 @@ fn put_effect_decls(in lw: Lowered, inout o: ChunkSeq[u64]) -> bool {
         o.push(ef.generic_count);
         o.push(ef.op_count);
         for oi in 0..ef.op_count {
-            let op = match lw.low.ast.eops.try_get(wrapping_add(ef.op_start, oi)) {
+            let op = match lw.low.ast.eops.try_get((ef.op_start +% oi)) {
                 Option::Some(op) => op,
                 Option::None => return false,
             };
@@ -934,7 +1005,7 @@ fn put_effect_decls(in lw: Lowered, inout o: ChunkSeq[u64]) -> bool {
             o.push(0);
             o.push(op.param_count);
             for pi in 0..op.param_count {
-                let pm = match lw.low.ast.pms.try_get(wrapping_add(op.param_start, pi)) {
+                let pm = match lw.low.ast.pms.try_get((op.param_start +% pi)) {
                     Option::Some(pm) => pm,
                     Option::None => return false,
                 };
@@ -960,23 +1031,21 @@ fn put_section(
     // world flags: no trace effects or denormal constants; element views
     // as `element_view_spans` finds them, then their spans, then optional
     // effect declarations for native session planning.
-    let emit_effs = !library && lw.low.ast.effs.len() != 0;
+    let emit_effs = !library && !lw.low.ast.effs.is_empty();
     let mut world_flags: u64 = 0;
-    if views.len() != 0 {
+    if !views.is_empty() {
         world_flags = world_flags | WORLD_ELEMENT_VIEWS | WORLD_VIEW_SPANS;
     }
     if emit_effs {
         world_flags = world_flags | WORLD_EFFECT_DECLS;
     }
     o.push(world_flags);
-    if views.len() != 0 {
+    if !views.is_empty() {
         o.push(views.len() / VIEW_SPAN_WORDS);
         o.extend(in views.as_slice());
     }
-    if emit_effs {
-        if !put_effect_decls(in lw, inout o) {
-            return false;
-        }
+    if emit_effs && !put_effect_decls(in lw, inout o) {
+        return false;
     }
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     o.push(lw.low.ast.fns.len());
@@ -1003,14 +1072,14 @@ fn put_section(
         }
         o.push(f.generic_count);
         for gi in 0..f.generic_count {
-            match lw.low.ast.gens.try_get(wrapping_add(f.generic_start, gi)) {
+            match lw.low.ast.gens.try_get((f.generic_start +% gi)) {
                 Option::Some(g) => o.push(widen_u64(g.name)),
                 Option::None => return false,
             }
         }
         o.push(f.param_count);
         for pi in 0..f.param_count {
-            match lw.low.ast.pms.try_get(wrapping_add(f.param_start, pi)) {
+            match lw.low.ast.pms.try_get((f.param_start +% pi)) {
                 Option::Some(p) => {
                     o.push(widen_u64(p.name));
                     o.push(widen_u64(p.pass));
@@ -1022,7 +1091,7 @@ fn put_section(
         o.push(widen_u64(f.result));
         o.push(widen_u64(u32_at(in effect_types, fi)));
         if f.has_body {
-            o.push(wrapping_add(rows.len() / ROW_WORDS, 1));
+            o.push((rows.len() / ROW_WORDS +% 1));
             if !put_expr(in lw.low.ast, f.body, inout rows) {
                 return false;
             }
@@ -1047,7 +1116,7 @@ fn put_section(
                 o.push(row.s1);
                 o.push(row.vn);
                 for j in 0..row.vn {
-                    match lw.call_pairs.try_get(wrapping_add(row.v0, j)) {
+                    match lw.call_pairs.try_get((row.v0 +% j)) {
                         Option::Some(p) => {
                             o.push(widen_u64(p.name));
                             o.push(widen_u64(p.ty));
@@ -1088,7 +1157,7 @@ fn put_section(
                 o.push(widen_u64(v.self_ty));
                 o.push(v.tn);
                 for k in 0..v.tn {
-                    o.push(widen_u64(u32_at(in lw.dyn_out.slots, wrapping_add(v.t0, k))));
+                    o.push(widen_u64(u32_at(in lw.dyn_out.slots, (v.t0 +% k))));
                     o.push(0);
                 }
             },
@@ -1131,7 +1200,7 @@ fn names_effect(in lw: Lowered, in effect: Str) -> bool {
         };
         let row = lw.low.ctx.types.row(effects);
         for i in 0..widen_u64(row.n) {
-            if lw.low.ctx.types.effect_at(wrapping_add(widen_u64(row.a), i)).name == wanted {
+            if lw.low.ctx.types.effect_at((widen_u64(row.a) +% i)).name == wanted {
                 return true;
             }
         }
@@ -1181,7 +1250,7 @@ fn entry_has_pulse_session(in lw: Lowered, in roots: Slice[u8]) -> bool {
         }
         let row = lw.low.ctx.types.row(f.effects);
         for i in 0..widen_u64(row.n) {
-            let eff_name = lw.low.ctx.types.effect_at(wrapping_add(widen_u64(row.a), i)).name;
+            let eff_name = lw.low.ctx.types.effect_at((widen_u64(row.a) +% i)).name;
             if (pulse != NO_NAME && eff_name == pulse)
                 || (source != NO_NAME && eff_name == source)
             {
@@ -1267,7 +1336,7 @@ fn effect_types(inout lw: Lowered, native_entry: bool) -> ChunkSeq[u32] {
         };
         let ty = lw.low.ctx.types.row_type(abi);
         r#out.push(ty);
-        set_by_symbol(inout by_name, name, wrapping_add(ty, 1));
+        set_by_symbol(inout by_name, name, (ty +% 1));
     }
     for pi in 0..lw.low.program.fn_count() {
         let f = lw.low.program.function(pi);
@@ -1279,13 +1348,13 @@ fn effect_types(inout lw: Lowered, native_entry: bool) -> ChunkSeq[u32] {
         // end), then the result and the effects.
         let mut at = f.ha;
         let np = u64_at(in lw.low.program.ops, at);
-        at = wrapping_add(at, 1);
+        at = (at +% 1);
         for _ in 0..np {
-            at = wrapping_add(at, PARAM_NAME_PASS);
+            at = (at +% PARAM_NAME_PASS);
             let k = u64_at(in lw.low.program.ops, at);
-            at = wrapping_add(wrapping_add(at, 1), wrapping_add(k, PARAM_TYPE_SPAN));
+            at = ((at +% 1) +% (k +% PARAM_TYPE_SPAN));
         }
-        let ok = lw.low.program.ops.try_set(wrapping_add(at, 1), widen_u64(wrapping_sub(ty1, 1)));
+        let ok = lw.low.program.ops.try_set((at +% 1), widen_u64((ty1 -% 1)));
     }
     r#out
 }
@@ -1304,14 +1373,14 @@ pub fn lint_replay_program(sink checked: Lowered, in os: Slice[u8]) -> ChunkSeq[
         return ChunkSeq::new[u8]();
     }
     let mut proof = replay_program(in lw.low.program, in lw.low.ctx.types, in lw.low.ctx.names);
-    if proof.len() == 0
+    if proof.is_empty()
         || !replay_signatures(in lw, in rows, inout proof)
         || !replay_substitutions(in lw, inout proof)
         || !replay_dispatch(in lw, inout proof)
     {
         return ChunkSeq::new[u8]();
     }
-    if views.len() != 0 {
+    if !views.is_empty() {
         if !replay_view_modes(in views, inout proof) {
             return ChunkSeq::new[u8]();
         }
@@ -1322,7 +1391,7 @@ pub fn lint_replay_program(sink checked: Lowered, in os: Slice[u8]) -> ChunkSeq[
     }
     // Pool references alone do not contain handler patterns, operation
     // bindings or the target-dependent body of a foreign operation.
-    if facts.len() != 0 {
+    if !facts.is_empty() {
         proof.extend(in "facts".as_bytes());
         proof_number(inout proof, facts.len());
         let start = proof.len();
@@ -1447,7 +1516,7 @@ fn replay_substitutions(in lw: Lowered, inout proof: ChunkSeq[u8]) -> bool {
             }
         }
     }
-    if spans.len() != 0 {
+    if !spans.is_empty() {
         proof.extend(in "sites".as_bytes());
         for i in 0..lw.low.program.insts.len() {
             let inst = lw.low.program.inst(i);
@@ -1719,7 +1788,7 @@ fn element_view_sites(inout lw: Lowered) -> ChunkSeq[SpanRow] {
             candidates.push(SpanRow { start: sc.s0, end: sc.s1, ty: mode });
         }
     }
-    if candidates.len() == 0 {
+    if candidates.is_empty() {
         return candidates;
     }
     let sites = view_index(sink candidates);
@@ -1790,7 +1859,7 @@ fn function_bounds(in program: Program, ha: u64) -> Bounds {
     }
     let bounds = add(at, BOUNDS_AFTER_PARAMS);
     for k in 0..program.op(bounds) {
-        let pair = add(inc(bounds), wrapping_mul(k, BOUND_WORDS));
+        let pair = add(inc(bounds), (k *% BOUND_WORDS));
         r#out.set(n32(program.op(pair)), wrapping_u8(program.op(inc(pair))));
     }
     r#out
@@ -1829,7 +1898,7 @@ fn drop_callee_types(inout lw: Lowered) {
                     any = true;
                 }
                 let ok = drop.try_set(at, 1);
-                at = wrapping_add(at, 1);
+                at = (at +% 1);
             }
         }
     }
@@ -1861,12 +1930,12 @@ fn sort_by_name(in lw: Lowered, inout syms: ChunkSeq[u32]) {
             if j == 0 {
                 break;
             }
-            let y = u32_at(in syms, wrapping_sub(j, 1));
+            let y = u32_at(in syms, (j -% 1));
             if !name_lt(in lw, x, y) {
                 break;
             }
             let _ = syms.try_set(j, y);
-            j = wrapping_sub(j, 1);
+            j = (j -% 1);
         }
         let _ = syms.try_set(j, x);
     }
@@ -1898,7 +1967,7 @@ fn name_lt(in lw: Lowered, x: u32, y: u32) -> bool {
     a.len() < b.len()
 }
 
-fn sort_calls(in lw: Lowered, inout order: ChunkSeq[u64]) {
+pub fn sort_calls(in lw: Lowered, inout order: ChunkSeq[u64]) {
     for i in 1..order.len() {
         let mut j = i;
         loop {
@@ -1906,13 +1975,13 @@ fn sort_calls(in lw: Lowered, inout order: ChunkSeq[u64]) {
                 break;
             }
             let x = u64_at(in order, j);
-            let y = u64_at(in order, wrapping_sub(j, 1));
+            let y = u64_at(in order, (j -% 1));
             if !span_before(in lw, x, y) {
                 break;
             }
             let ok1 = order.try_set(j, y);
-            let ok2 = order.try_set(wrapping_sub(j, 1), x);
-            j = wrapping_sub(j, 1);
+            let ok2 = order.try_set((j -% 1), x);
+            j = (j -% 1);
         }
     }
 }

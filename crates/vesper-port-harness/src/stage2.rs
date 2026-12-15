@@ -9,9 +9,9 @@
 //!
 //! [`BUILDER_ENV`] turns it on for [`crate::Port::build`];
 //! `vesper-port-build` (src/bin) does the same for
-//! tools/bazel/vesper_port.bzl under `--config=stage2-ports`. SH7
-//! qualification (`--config=sh7-ports`) requires a raw builder without
-//! the component and rejects declines instead of falling back.
+//! tools/bazel/vesper_port.bzl under `--config=stage2-ports`. The Vesper
+//! backend gate (`VESPER_STAGE2_BACKEND=sh7`) rejects declines instead of
+//! falling back.
 use backend::Backend;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -770,10 +770,9 @@ fn wait_for_profiled_exe(
 }
 
 /// The native Stage 2 runner (crates/vesper-stage2-runner) for an exe
-/// builder built as a threaded core module (`//:exe_builder_threaded`,
-/// #7626). When set, every exe builder run goes to it instead of the
-/// wasmtime CLI: the object phase's `parallel_for` then runs on worker
-/// threads, and the runner serves `vesper:cranelift/vcl` natively.
+/// builder built as a threaded core module (#7626). When set, every exe
+/// builder run goes to it instead of the wasmtime CLI: the object phase's
+/// `parallel_for` then runs on worker threads.
 pub const EXE_RUNNER_ENV: &str = "VESPER_STAGE2_RUNNER";
 /// The most worker threads the runner may start for the exe builder: the
 /// builder's own pool size (`VESPER_STAGE2_THREADS` when Stage 2 built it).

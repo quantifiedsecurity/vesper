@@ -1,14 +1,4 @@
-// The foreign range registry of pinned buffers (#5959), defined into the
-// module where the walk defines it (`ffi_lowering::native::Codegen::
-// foreign_range_helpers`): a lock, the head of a linked list of
-// `(start, end, next)` nodes, and the two functions that keep the list,
-// `__vesper_foreign_register(addr, bytes, align)` and
-// `__vesper_foreign_unregister(addr, bytes)`. A `Pinned[T]` registers its
-// buffer's range when it is built and unregisters it when it is taken
-// apart (`data_into`, `bind_ir`), so a range that overlaps a live one
-// traps.
-
-use @vesper/cranelift::{
+use @vesper/cranelift-native::api::{
     DataId, FuncId, FuncRef, SigId, Value, append_block_param,
     append_block_params_for_function_params, block_param, builder_new, call_conv_default, cc_eq,
     cc_ult, create_block, data_align, data_define, data_new, declare_data, declare_function,
@@ -18,8 +8,18 @@ use @vesper/cranelift::{
     ins_jump, ins_jump0, ins_load, ins_return, ins_store, ins_trap, ins_trapnz, ins_trapz,
     ins_uadd_overflow, inst_result, linkage_import, linkage_local, linkage_preemptible, mem_trusted,
     module_get_function, module_jit, module_kind, module_pointer_type, seal_all_blocks, sig_new,
-    sig_param, sig_return, switch_to_block, trap_user, ty_i64, unsigned_product, vals1, vals2
+    sig_param, sig_return, switch_to_block, trap_user, ty_i64, unsigned_product, vals1, vals2,
+    Module, Builder
 };
+// The foreign range registry of pinned buffers (#5959), defined into the
+// module where the walk defines it (`ffi_lowering::native::Codegen::
+// foreign_range_helpers`): a lock, the head of a linked list of
+// `(start, end, next)` nodes, and the two functions that keep the list,
+// `__vesper_foreign_register(addr, bytes, align)` and
+// `__vesper_foreign_unregister(addr, bytes)`. A `Pinned[T]` registers its
+// buffer's range when it is built and unregisters it when it is taken
+// apart (`data_into`, `bind_ir`), so a range that overlaps a live one
+// traps.
 
 const LOCK_SYMBOL: Str = "__vesper_foreign_lock";
 const HEAD_SYMBOL: Str = "__vesper_foreign_head";
@@ -62,7 +62,7 @@ fn range_none() -> RangeAnswer {
     RangeAnswer { ok: false, helpers: RangeHelpers { register: 0, unregister: 0 } }
 }
 
-fn range_sig(inout m: Module, params: u32) -> SigId eff [Ffi[Cranelift]] {
+fn range_sig(inout m: Module, params: u32) -> SigId {
     let sig = sig_new(inout m, call_conv_default());
     for _ in 0..params {
         sig_param(inout m, sig, ty_i64());
@@ -70,7 +70,7 @@ fn range_sig(inout m: Module, params: u32) -> SigId eff [Ffi[Cranelift]] {
     sig
 }
 
-fn range_libc(inout m: Module, in name: Slice[u8], returns: bool) -> FuncId eff [Ffi[Cranelift]] {
+fn range_libc(inout m: Module, in name: Slice[u8], returns: bool) -> FuncId {
     let sig = sig_new(inout m, call_conv_default());
     sig_param(inout m, sig, ty_i64());
     if returns {
@@ -80,11 +80,7 @@ fn range_libc(inout m: Module, in name: Slice[u8], returns: bool) -> FuncId eff 
 }
 
 // A data object of one zeroed word.
-fn range_word(
-    inout m: Module,
-    in name: Slice[u8],
-    linkage: u32
-) -> Option[DataId] eff [Ffi[Cranelift]] {
+fn range_word(inout m: Module, in name: Slice[u8], linkage: u32) -> Option[DataId] {
     let id = declare_data(inout m, in name, linkage, true);
     let mut d = match data_new() {
         Some(d) => d,
@@ -101,7 +97,7 @@ fn range_word(
 }
 
 // The data object `id` in `b`: colocated unless the module is a JIT's.
-fn range_data(inout b: Builder, in m: Module, id: DataId, jit: bool) -> Value eff [Ffi[Cranelift]] {
+fn range_data(inout b: Builder, in m: Module, id: DataId, jit: bool) -> Value {
     let gv = if jit {
         import_data_colocated(inout b, in m, id, false)
     } else {
@@ -110,12 +106,7 @@ fn range_data(inout b: Builder, in m: Module, id: DataId, jit: bool) -> Value ef
     ins_global_value(inout b, module_pointer_type(in m), gv)
 }
 
-fn range_import(
-    inout b: Builder,
-    inout m: Module,
-    id: FuncId,
-    jit: bool
-) -> FuncRef eff [Ffi[Cranelift]] {
+fn range_import(inout b: Builder, inout m: Module, id: FuncId, jit: bool) -> FuncRef {
     if jit {
         import_function_colocated(inout b, inout m, id, false)
     } else {
@@ -125,7 +116,7 @@ fn range_import(
 
 // Spin on the lock: `atomic_cas(lock, 0, 1)` until it reads 0. Leaves the
 // builder in the `locked` block.
-fn range_lock(inout b: Builder, lock: Value) eff [Ffi[Cranelift]] {
+fn range_lock(inout b: Builder, lock: Value) {
     let spin = create_block(inout b);
     let locked = create_block(inout b);
     ins_jump0(inout b, spin);
@@ -137,7 +128,7 @@ fn range_lock(inout b: Builder, lock: Value) eff [Ffi[Cranelift]] {
     switch_to_block(inout b, locked);
 }
 
-fn range_unlock(inout b: Builder, lock: Value) eff [Ffi[Cranelift]] {
+fn range_unlock(inout b: Builder, lock: Value) {
     let zero = ins_iconst(inout b, ty_i64(), LOCK_FREE);
     ins_atomic_store(inout b, mem_trusted(), zero, lock);
 }
@@ -145,7 +136,7 @@ fn range_unlock(inout b: Builder, lock: Value) eff [Ffi[Cranelift]] {
 // `foreign_range_helpers`: the two helpers declared in the module, defined
 // at the first use. `register` and `unregister` are found when both are
 // declared already.
-pub fn foreign_range_helpers(inout m: Module) -> RangeAnswer eff [Ffi[Cranelift]] {
+pub fn foreign_range_helpers(inout m: Module) -> RangeAnswer {
     let found_register = module_get_function(inout m, in REGISTER_SYMBOL.as_bytes());
     let found_unregister = module_get_function(inout m, in UNREGISTER_SYMBOL.as_bytes());
     match found_register {
@@ -217,7 +208,7 @@ fn define_register(
     lock_id: DataId,
     head_id: DataId,
     jit: bool
-) -> bool eff [Ffi[Cranelift]] {
+) -> bool {
     let mut b = match builder_new(in m, sig) {
         Some(b) => b,
         None => return false,
@@ -307,7 +298,7 @@ fn define_unregister(
     lock_id: DataId,
     head_id: DataId,
     jit: bool
-) -> bool eff [Ffi[Cranelift]] {
+) -> bool {
     let mut b = match builder_new(in m, sig) {
         Some(b) => b,
         None => return false,
@@ -378,7 +369,7 @@ pub fn range_register(
     addr: Value,
     len: Value,
     stride: u64
-) -> bool eff [Ffi[Cranelift]] {
+) -> bool {
     let bytes = if stride > 1 {
         let factor = ins_iconst(inout b, ty_i64(), wrapping_i64(stride));
         let (product, overflow) = unsigned_product(inout b, in m, len, factor);
@@ -409,7 +400,7 @@ pub fn range_unregister(
     addr: Value,
     len: Value,
     stride: u64
-) -> bool eff [Ffi[Cranelift]] {
+) -> bool {
     let bytes = if stride > 1 {
         ins_imul_imm(inout b, len, wrapping_i64(stride))
     } else {

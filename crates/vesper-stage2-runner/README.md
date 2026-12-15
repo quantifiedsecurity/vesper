@@ -21,12 +21,10 @@ core module (`VESPER_STAGE2_CORE=1`) and runs it itself.
 With `VESPER_STAGE2_RUNNER_FULL=1` it builds `@vesper/stage2` itself both
 ways: identical.
 
-The seed can run without Vesper's native code generator. Build the runner
-with `cargo build --locked -p vesper-stage2-runner --no-default-features`
-to omit the `vesper-cranelift-sys` dependency and reject any builder that
-still imports `vesper:cranelift/vcl`. The default `vcl-host` feature serves
-these imports for the reference port and executable builders. Both builds
-still use Wasmtime's own Cranelift backend to execute Wasm. The separate
+The runner links no Vesper native code generator: Stage 2 builders generate
+code with the SH7 backend inside the guest, and a module that still imports
+`vesper:cranelift/vcl` fails to link. Wasmtime's own Cranelift backend
+executes the Wasm. The separate
 [`vesper-stage2-serial`](../vesper-stage2-serial/) interpreter runs the seed
 and serial builders without either Cranelift dependency.
 
@@ -67,23 +65,7 @@ vesper-stage2-runner --report --dir "$PWD=." --dir /tmp/out=/out \
   bootstrap/stage2-seed/stage2.wasm packages/vesper-stage2 /out/stage2.wasm main
 ```
 
-## Builders on the runner: the `vcl` imports (#6969)
-
-A port builder, exe builder or `vesper` itself imports the Cranelift
-interface `vesper:cranelift/vcl@0.1.0` (143 functions). Under `wasmtime run`
-it is composed with the Cranelift wasm component (`wac plug`); on the runner
-the imports are served by the native shim (`vesper-cranelift-sys`), so
-Cranelift runs as native code outside the guest's memory.
-
-`build.rs` generates the host functions from
-`packages/vesper-cranelift/cranelift.vsys`, the file the Vesper side is
-generated from, so a new function cannot be forgotten
-(`every_vcl_function_has_an_import` checks the list against the WIT). The
-mapping is the component's: a handle is a 64-bit address (0 is none); a `u8`
-slice is a pointer and length into guest memory, passed to the shim without a
-copy; any other slice is a list of 64-bit words; a mutable slice comes back
-through the return area (the scalar first, then a pointer/length pair per
-slice); `vcl_object_publish` returns an id that `take_published` redeems.
+## Running a builder
 
 Run a builder:
 

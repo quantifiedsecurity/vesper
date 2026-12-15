@@ -1,16 +1,16 @@
-// Native projection adapters for checked workers. The final worker
-// argument points into the calling shard's admitted slab. A null argument
-// selects the lexical cleanup for an ordinary, non-Pulse call.
 use @vesper/codegen-calls::abi::{LayoutFacts};
-use @vesper/cranelift::{
+use @vesper/cranelift-native::api::{
     DataId, FuncId, SigId, Value, append_block_params_for_function_params, block_param, builder_new,
     call_conv_default, create_block, data_align, data_func_addr, data_new, data_define,
     declare_data, declare_function, define_data, define_function, import_data, import_function,
     import_signature, ins_brif0, ins_call, ins_call_indirect, ins_func_addr, ins_global_value,
     ins_iadd_imm, ins_iconst, ins_load, ins_return, ins_return1, ins_store, inst_result,
     linkage_local, mem_trusted, module_get_data, seal_all_blocks, sig_new, sig_param, sig_return,
-    switch_to_block, ty_i64, vals1, vals3
+    switch_to_block, ty_i64, vals1, vals3, Module, Builder
 };
+// Native projection adapters for checked workers. The final worker
+// argument points into the calling shard's admitted slab. A null argument
+// selects the lexical cleanup for an ordinary, non-Pulse call.
 
 const PADS: Str = "vesper.fission.pads";
 const RESUME: Str = "vesper.fission.resume";
@@ -29,7 +29,7 @@ const POST_ARITY: u64 = 3;
 const POST_PACKET: u32 = 1;
 const POST_STEP: u32 = 2;
 
-fn signature(inout m: Module, args: u64, result: bool) -> SigId eff [Ffi[Cranelift]] {
+fn signature(inout m: Module, args: u64, result: bool) -> SigId {
     let sig = sig_new(inout m, call_conv_default());
     for _ in 0..args {
         sig_param(inout m, sig, ty_i64());
@@ -40,7 +40,7 @@ fn signature(inout m: Module, args: u64, result: bool) -> SigId eff [Ffi[Craneli
     sig
 }
 
-fn target(inout m: Module, post: bool, sig: SigId) -> Option[FuncId] eff [Ffi[Cranelift]] {
+fn target(inout m: Module, post: bool, sig: SigId) -> Option[FuncId] {
     let name = if post { REAP } else { RESUME };
     let id = declare_function(inout m, in name.as_bytes(), linkage_local(), sig);
     let mut b = match builder_new(in m, sig) {
@@ -71,11 +71,7 @@ fn target(inout m: Module, post: bool, sig: SigId) -> Option[FuncId] eff [Ffi[Cr
 
 // All scalar suspensions have identical targets. The per-cut step in
 // the packet supplies the type-specific capture layout and LIFO code.
-fn descriptor(
-    inout m: Module,
-    resume_sig: SigId,
-    post_sig: SigId
-) -> Option[DataId] eff [Ffi[Cranelift]] {
+fn descriptor(inout m: Module, resume_sig: SigId, post_sig: SigId) -> Option[DataId] {
     if let Option::Some(id) = module_get_data(inout m, in PADS.as_bytes()) {
         return Option::Some(id);
     }
@@ -107,12 +103,7 @@ fn descriptor(
     }
 }
 
-fn local(
-    inout m: Module,
-    in symbol: Slice[u8],
-    in suffix: Str,
-    sig: SigId
-) -> FuncId eff [Ffi[Cranelift]] {
+fn local(inout m: Module, in symbol: Slice[u8], in suffix: Str, sig: SigId) -> FuncId {
     let mut name = ChunkSeq::new[u8]();
     name.extend(in symbol);
     name.extend(in suffix.as_bytes());
@@ -127,7 +118,7 @@ fn step(
     in symbol: Slice[u8],
     body: FuncId,
     in captures: ChunkSeq[LayoutFacts]
-) -> Option[FuncId] eff [Ffi[Cranelift]] {
+) -> Option[FuncId] {
     let sig = signature(inout m, 1, false);
     let id = local(inout m, in symbol, in STEP, sig);
     let mut b = match builder_new(in m, sig) {
@@ -149,7 +140,7 @@ fn step(
                 ins_load(inout b, ty_i64(), mem_trusted(), packet, wrapping_i32(offset))
             };
             args.push(v.id);
-            offset = wrapping_add(offset, widen_u64(capture.size));
+            offset = (offset +% widen_u64(capture.size));
         }
     }
     let callee = import_function(inout b, inout m, body);
@@ -171,7 +162,7 @@ fn indirect(
     offset: i32,
     sig: SigId,
     in args: Slice[u32]
-) eff [Ffi[Cranelift]] {
+) {
     let gv = import_data(inout b, in m, pair);
     let base = ins_global_value(inout b, ty_i64(), gv);
     let ip = ins_load(inout b, ty_i64(), mem_trusted(), base, offset);
@@ -190,8 +181,8 @@ pub fn projection(
     arity: u64,
     in captures: ChunkSeq[LayoutFacts],
     tickets: u64
-) -> Option[FuncId] eff [Ffi[Cranelift]] {
-    if arity != wrapping_add(captures.len(), 1) || (post && tickets == 0) {
+) -> Option[FuncId] {
+    if arity != ((captures.len() +% 1)) || (post && tickets == 0) {
         return Option::None;
     }
     for i in 0..captures.len() {
@@ -244,22 +235,16 @@ pub fn projection(
         ins_store(inout b, mem_trusted(), count, packet, COUNT);
         let mut offset = WORD;
         for i in 0..captures.len() {
-            let base = Value { id: args.try_get(wrapping_add(i, 1)).unwrap_or(0) };
+            let base = Value { id: args.try_get((i +% 1)).unwrap_or(0) };
             if let Option::Some(c) = captures.try_get(i) {
                 for j in 0..(widen_u64(c.size) / WORD) {
                     let v = if c.aggregate {
-                        ins_load(
-                            inout b,
-                            ty_i64(),
-                            mem_trusted(),
-                            base,
-                            wrapping_i32(wrapping_mul(j, WORD))
-                        )
+                        ins_load(inout b, ty_i64(), mem_trusted(), base, wrapping_i32((j *% WORD)))
                     } else {
                         base
                     };
                     ins_store(inout b, mem_trusted(), v, packet, wrapping_i32(offset));
-                    offset = wrapping_add(offset, WORD);
+                    offset = (offset +% WORD);
                 }
             }
         }

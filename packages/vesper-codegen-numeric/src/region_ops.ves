@@ -1,3 +1,10 @@
+use @vesper/cranelift-native::codes::{Cv, TyCode};
+use @vesper/cranelift-native::api::{
+    Ty, Value, call_conv_default, create_stack_slot, declare_function, import_function, ins_call,
+    ins_convert, ins_iconcat, ins_iconst, ins_isplit, ins_load, ins_stack_addr, ins_store,
+    inst_result, linkage_import, linkage_local, module_pointer_type, sig_new, sig_param, sig_return,
+    value_type, Module, Builder
+};
 // The `numeric` hook's region blocks: `region_enter`, `region_exit` and
 // `region_perform` of src/regions/native.rs, emitted through the lent
 // Cranelift builder and module (self-hosting SH4 lane 11, #1285, part 3).
@@ -7,38 +14,6 @@
 // an object module (the words are documented there). Every emission makes
 // the Cranelift calls of the Rust function in the same order. A 128-bit
 // payload (`isplit`/`iconcat`, which the shim lacks) is never requested.
-
-use @vesper/cranelift::codes::{
-    Cv,
-    TyCode,
-};
-use @vesper/cranelift::{
-    Ty,
-    Value,
-    call_arg,
-    call_arg_count,
-    call_conv_default,
-    create_stack_slot,
-    declare_function,
-    import_function,
-    ins_call,
-    ins_convert,
-    ins_iconcat,
-    ins_iconst,
-    ins_isplit,
-    ins_load,
-    ins_stack_addr,
-    ins_store,
-    inst_result,
-    linkage_import,
-    linkage_local,
-    module_pointer_type,
-    sig_new,
-    sig_param,
-    sig_return,
-    value_of_word,
-    value_type,
-};
 
 pub const NUM_REGION: u32 = 10;
 
@@ -67,7 +42,7 @@ fn rty(code: u32) -> Ty {
     Ty { code: code }
 }
 
-fn r_iconst(inout builder: Builder, value: u64) -> Value eff [Ffi[Cranelift]] {
+fn r_iconst(inout builder: Builder, value: u64) -> Value {
     ins_iconst(inout builder, rty(TyCode::I64), wrapping_i64(value))
 }
 
@@ -84,34 +59,7 @@ fn r_operands(kind: u64) -> u64 {
     }
 }
 
-fn r_word(call: u64, i: u64) -> u64 eff [Ffi[Cranelift]] {
-    call_arg(call, wrapping_add(RW_FIRST, i))
-}
-
-fn r_value(call: u64, i: u64) -> Value eff [Ffi[Cranelift]] {
-    value_of_word(r_word(call, i))
-}
-
 // Whether `call` is a `REGION` request this file emits.
-pub fn region_known(call: u64) -> bool eff [Ffi[Cranelift]] {
-    let kind = call_arg(call, RW_KIND);
-    if call_arg_count(call) < RW_FIRST || kind < RK_OPEN || kind > RK_USED {
-        return false;
-    }
-    let operand_count = r_operands(kind);
-    if call_arg_count(call) != wrapping_add(RW_FIRST, operand_count) {
-        return false;
-    }
-    if operand_count >= 5 {
-        // The payload's type: an aggregate (0) or a one-word scalar.
-        let payload_ty = r_word(call, wrapping_sub(operand_count, 1));
-        let aggregate = r_word(call, wrapping_sub(operand_count, 2));
-        if aggregate > 1 || (aggregate == 0 && payload_ty == 0) {
-            return false;
-        }
-    }
-    true
-}
 
 // `region_call`: declare `name` with one `i64` per argument and an `i64`
 // result (imported in a JIT module, local otherwise), and call it.
@@ -121,7 +69,7 @@ fn r_call(
     jit: bool,
     in name: Str,
     in args: Slice[u32]
-) -> Value eff [Ffi[Cranelift]] {
+) -> Value {
     let sig = sig_new(inout module, call_conv_default());
     for _ in 0..args.len() {
         sig_param(inout module, sig, rty(TyCode::I64));
@@ -154,19 +102,19 @@ fn r_args(first: Value, second: Value, third: Value, fourth: Value, count: u32) 
 }
 
 // `alloc`: a zeroed stack slot of `max(size, 8)` bytes.
-fn r_alloc(inout builder: Builder, inout module: Module, size: u32) -> Value eff [Ffi[Cranelift]] {
+fn r_alloc(inout builder: Builder, inout module: Module, size: u32) -> Value {
     let bytes = if size < 8 { 8 } else { size };
     let slot = create_stack_slot(inout builder, bytes, 3);
     let ptr = ins_stack_addr(inout builder, module_pointer_type(in module), slot, 0);
     for i in 0..(widen_u64(bytes) >> 3) {
         let zero = ins_iconst(inout builder, rty(TyCode::I64), 0);
-        ins_store(inout builder, RF_PLAIN, zero, ptr, wrapping_i32(wrapping_mul(i, 8)));
+        ins_store(inout builder, RF_PLAIN, zero, ptr, wrapping_i32((i *% 8)));
     }
     ptr
 }
 
 fn r_words_of(size: u64) -> u64 {
-    wrapping_add(size, 7) >> 3
+    ((size +% 7)) >> 3
 }
 
 // `region_store_payload`: `value` (a scalar, or the address of an
@@ -180,7 +128,7 @@ fn r_store_payload(
     value: Value,
     size: u64,
     aggregate: bool,
-) eff [Ffi[Cranelift]] {
+) {
     let mut words = ChunkSeq::with_capacity[u32](4);
     if aggregate {
         for i in 0..r_words_of(size) {
@@ -189,7 +137,7 @@ fn r_store_payload(
                 rty(TyCode::I64),
                 RF_PLAIN,
                 value,
-                wrapping_i32(wrapping_mul(i, 8))
+                wrapping_i32((i *% 8))
             );
             words.push(word.id);
         }
@@ -242,7 +190,7 @@ fn r_load_payload(
     size: u64,
     aggregate: bool,
     ty_code: u32,
-) -> Value eff [Ffi[Cranelift]] {
+) -> Value {
     if aggregate {
         let ptr = r_alloc(inout builder, inout module, wrapping_u32(size));
         for i in 0..r_words_of(size) {
@@ -255,7 +203,7 @@ fn r_load_payload(
                 in "vesper_region_load",
                 in args.as_slice()
             );
-            ins_store(inout builder, RF_PLAIN, word, ptr, wrapping_i32(wrapping_mul(i, 8)));
+            ins_store(inout builder, RF_PLAIN, word, ptr, wrapping_i32((i *% 8)));
         }
         return ptr;
     }
@@ -293,97 +241,3 @@ fn r_load_payload(
 }
 
 // One `REGION` request; the result value.
-pub fn region_request(
-    call: u64,
-    inout builder: Builder,
-    inout module: Module
-) -> Value eff [Ffi[Cranelift]] {
-    let kind = call_arg(call, RW_KIND);
-    let jit = call_arg(call, RW_JIT) != 0;
-    if kind == RK_OPEN {
-        let capacity = r_iconst(inout builder, r_word(call, 0));
-        let args = r_args(capacity, capacity, capacity, capacity, 1);
-        return r_call(
-            inout builder,
-            inout module,
-            jit,
-            in "vesper_region_open",
-            in args.as_slice()
-        );
-    }
-    let id = r_value(call, 0);
-    if kind == RK_CLOSE || kind == RK_CHECKPOINT || kind == RK_USED {
-        let args = r_args(id, id, id, id, 1);
-        let name = if kind == RK_CLOSE {
-            "vesper_region_close"
-        } else if kind == RK_CHECKPOINT {
-            "vesper_region_checkpoint"
-        } else {
-            "vesper_region_used"
-        };
-        return r_call(inout builder, inout module, jit, in name, in args.as_slice());
-    }
-    if kind == RK_REWIND || kind == RK_COMMIT {
-        let args = r_args(id, r_value(call, 1), id, id, 2);
-        let name = if kind == RK_REWIND {
-            "vesper_region_rewind"
-        } else {
-            "vesper_region_commit"
-        };
-        return r_call(inout builder, inout module, jit, in name, in args.as_slice());
-    }
-    // The payload words follow the operands.
-    let first = if kind == RK_SET { 3 } else { 2 };
-    let size = r_word(call, first);
-    let aggregate = r_word(call, wrapping_add(first, 1)) != 0;
-    let ty_code = wrapping_u32(r_word(call, wrapping_add(first, 2)));
-    if kind == RK_BOX {
-        let value = r_value(call, 1);
-        let size_value = r_iconst(inout builder, size);
-        let args = r_args(id, size_value, size_value, size_value, 2);
-        let handle = r_call(
-            inout builder,
-            inout module,
-            jit,
-            in "vesper_region_alloc",
-            in args.as_slice()
-        );
-        r_store_payload(inout builder, inout module, jit, id, handle, value, size, aggregate);
-        return handle;
-    }
-    let handle = r_value(call, 1);
-    if kind == RK_SET {
-        r_store_payload(
-            inout builder,
-            inout module,
-            jit,
-            id,
-            handle,
-            r_value(call, 2),
-            size,
-            aggregate
-        );
-        return r_iconst(inout builder, 0);
-    }
-    let value = r_load_payload(
-        inout builder,
-        inout module,
-        jit,
-        id,
-        handle,
-        size,
-        aggregate,
-        ty_code
-    );
-    if kind == RK_TAKE {
-        let args = r_args(id, handle, id, id, 2);
-        let _r = r_call(
-            inout builder,
-            inout module,
-            jit,
-            in "vesper_region_release",
-            in args.as_slice()
-        );
-    }
-    value
-}

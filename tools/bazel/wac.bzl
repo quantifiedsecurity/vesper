@@ -1,9 +1,7 @@
 """Hermetic prebuilt `wac` CLI repository extension (#2210).
 
-Stage 2 lowers `Ffi[Cranelift]` to imports of `vesper:cranelift/vcl@0.1.0`,
-which crates/vesper-cranelift-component exports. `wac plug` composes the
-two components into one the pinned wasmtime CLI (tools/bazel/wasmtime.bzl)
-runs on its own. This pins the official `bytecodealliance/wac` v0.8.1
+`wac plug` composes a Stage 2 component with the receipt checker into one
+the pinned wasmtime CLI (tools/bazel/wasmtime.bzl) runs on its own. This pins the official `bytecodealliance/wac` v0.8.1
 release binaries by SHA-256 and exposes `@wac//:wac` via `select`.
 There is no Windows AArch64 release; that platform has no `@wac`.
 """

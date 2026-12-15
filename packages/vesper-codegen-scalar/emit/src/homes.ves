@@ -1,3 +1,8 @@
+use @vesper/cranelift-native::api::{
+    Slot, Value, create_stack_slot, ins_iadd_imm, ins_stack_addr, invalid, is_invalid,
+    module_pointer_type, Module, Builder
+};
+use super::body::{Body};
 // The storage a value is built in (`Codegen::home_pointer`,
 // src/native_aggregates.rs) on the optimize path (#2924): the result
 // pointer for a value whose home is the result, and for one built in a
@@ -7,12 +12,6 @@
 // each later pointer to it is a new `stack_addr` of that slot. A value
 // built in its home is placed: its consumer skips the copy
 // (`aggregates::placed`), unless it is itself a parent with a slot.
-
-use @vesper/cranelift::{
-    Slot, Value, create_stack_slot, ins_iadd_imm, ins_stack_addr, invalid, is_invalid,
-    module_pointer_type
-};
-use super::body::{Body};
 
 const NONE64: u64 = 18446744073709551615;
 // A field home's words in the plan's header: value, parent, offset and
@@ -38,7 +37,7 @@ fn word_at(in s: ChunkSeq[u64], i: u64) -> u64 {
 }
 
 fn add3(a: u64, b: u64, c: u64) -> u64 {
-    wrapping_add(wrapping_add(a, b), c)
+    ((a +% b) +% c)
 }
 
 fn listed(in s: ChunkSeq[u64], x: u64) -> bool {
@@ -61,7 +60,7 @@ impl Body {
             if word_at(in self.phomes, at) == id {
                 return at;
             }
-            let steps = word_at(in self.phomes, wrapping_add(at, PLACE_HOME_STEPS));
+            let steps = word_at(in self.phomes, (at +% PLACE_HOME_STEPS));
             at = add3(at, PLACE_HOME_OFFSETS, steps);
         }
     }
@@ -76,18 +75,13 @@ impl Body {
             if word_at(in self.fhomes, at) == id {
                 return at;
             }
-            at = wrapping_add(at, FIELD_HOME_WORDS);
+            at = (at +% FIELD_HOME_WORDS);
         }
     }
 
     // `home_pointer`: the storage value `id` is built in, or an invalid
     // value when it has none here.
-    fn home_pointer(
-        inout self,
-        inout b: Builder,
-        in m: Module,
-        id: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn home_pointer(inout self, inout b: Builder, in m: Module, id: u64) -> Value {
         let slot = listed(in self.hslot_values, id);
         let ptr = self.resolve_home(inout b, in m, id);
         if !is_invalid(ptr) && !slot && listed(in self.homes, id) {
@@ -96,12 +90,7 @@ impl Body {
         ptr
     }
 
-    fn resolve_home(
-        inout self,
-        inout b: Builder,
-        in m: Module,
-        id: u64
-    ) -> Value eff [Ffi[Cranelift]] {
+    fn resolve_home(inout self, inout b: Builder, in m: Module, id: u64) -> Value {
         for k in 0..self.hslot_values.len() {
             if word_at(in self.hslot_values, k) == id {
                 let slot = Slot { id: wrapping_u32(word_at(in self.hslots, k)) };
@@ -115,8 +104,8 @@ impl Body {
         // field offsets (`Home::Place`).
         let pat = self.place_home(id);
         if pat != NONE64 {
-            let local = word_at(in self.phomes, wrapping_add(pat, PLACE_HOME_LOCAL));
-            let nsteps = word_at(in self.phomes, wrapping_add(pat, PLACE_HOME_STEPS));
+            let local = word_at(in self.phomes, (pat +% PLACE_HOME_LOCAL));
+            let nsteps = word_at(in self.phomes, (pat +% PLACE_HOME_STEPS));
             let mut address = self.use_local(inout b, local);
             for step in 0..nsteps {
                 let offset = word_at(in self.phomes, add3(pat, PLACE_HOME_OFFSETS, step));
@@ -128,10 +117,10 @@ impl Body {
         if at == NONE64 {
             return Value { id: self.sret };
         }
-        let parent = word_at(in self.fhomes, wrapping_add(at, FIELD_HOME_PARENT));
+        let parent = word_at(in self.fhomes, (at +% FIELD_HOME_PARENT));
         let mut base = self.resolve_home(inout b, in m, parent);
         if is_invalid(base) {
-            let mut size = word_at(in self.fhomes, wrapping_add(at, FIELD_HOME_SIZE));
+            let mut size = word_at(in self.fhomes, (at +% FIELD_HOME_SIZE));
             if size < MIN_SLOT_BYTES {
                 size = MIN_SLOT_BYTES;
             }
@@ -140,7 +129,7 @@ impl Body {
             self.hslots.push(widen_u64(slot.id));
             base = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
         }
-        let offset = word_at(in self.fhomes, wrapping_add(at, FIELD_HOME_OFFSET));
+        let offset = word_at(in self.fhomes, (at +% FIELD_HOME_OFFSET));
         ins_iadd_imm(inout b, base, wrapping_i64(offset))
     }
 

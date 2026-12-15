@@ -196,8 +196,6 @@ fn build_linker(
 ) -> wasmtime::Result<Linker<HostState>> {
     let mut linker = Linker::<HostState>::new(engine);
     crate::wasi::add_to_linker(&mut linker)?;
-    #[cfg(feature = "vcl-host")]
-    crate::vcl::add_to_linker(&mut linker)?;
     let mut scratch = Store::new(
         engine,
         HostState {
@@ -318,10 +316,6 @@ fn spawn_worker(rt: &Arc<Runtime>, start_arg: i32) -> i32 {
     let spawned = std::thread::Builder::new()
         .stack_size(THREAD_STACK_BYTES)
         .spawn(move || {
-            // The builders a worker edits are parked by thread 0's next
-            // `vcl_builder_new`, not by a list of this thread's.
-            #[cfg(feature = "vcl-host")]
-            vesper_cranelift_sys::mark_worker_thread();
             let _ = run_thread(&rt2, tid, Entry::Worker { start_arg });
         });
     match spawned {

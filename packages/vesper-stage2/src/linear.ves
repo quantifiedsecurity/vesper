@@ -1,5 +1,5 @@
 // Linear ownership in Stage 2 (#2701): every owned binding of a linear type
-// that names a source linear type, Cranelift handle, region handle, or generated linear
+// that names a source linear type, region handle, or generated linear
 // frame or yielded linear item (including through an aggregate), or lives in
 // a function with Option propagation, is
 // consumed exactly once on every returning path, as src/check.rs requires:
@@ -50,7 +50,6 @@ use self::region_flow::{builtin_region};
 use self::region_signatures::{has_region};
 use self::traits::{split_last_colon};
 use self::typecheck::{effect_with_label, find_eop};
-use self::vcl_decls::{vcl_decl, vcl_decl_count};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -105,18 +104,8 @@ const HALF_WORD_MASK: u64 = 4294967295;
 const PASS_UNRESOLVED: u8 = 255;
 // Deeper types are not searched for handles.
 const MAX_TYPE_DEPTH: u64 = 64;
-// The vcl rows: words split at spaces, `Option[..]` results, `Unit`.
-const SPACE: u8 = 32;
-const OPEN_BRACKET: u8 = 91;
-const UPPER_A: u8 = 65;
-const UPPER_Z: u8 = 90;
 const OPTION: Str = "Option";
-const OPTION_OPEN: Str = "Option[";
 const POLL_FAILURE_OPERATION: Str = "raise";
-const UNIT_TYPE: Str = "Unit";
-// The effect collect.ves declares for a program that names Cranelift.
-const CRANELIFT_EFFECT: Str = "Ffi$Cranelift";
-
 // A binding's ownership state.
 enum Own: _ {
     Live = 0,
@@ -267,7 +256,6 @@ struct Lc {
     func: u32,
     bounds: Bounds,
     never_ty: u32,
-    // The `.vsys` handle types (`cranelift_handles`).
     handles: ChunkSeq[u32],
     stream_types: ChunkSeq[u32],
     affine_spills: ChunkSeq[u32],
@@ -389,73 +377,6 @@ fn mentions_handle(in types: Types, in handles: ChunkSeq[u32], ty: u32, depth: u
         }
     }
     false
-}
-
-// The `linear extern type`s of `cranelift.vsys` (`Module`, `Builder`, ...):
-// the names its operations (vcl_decls.ves rows) take or return that are
-// not scalars, once a program names the library (collect.ves declares its
-// operations then). Stage 2 types no other `.vsys` handle.
-fn cranelift_handles(in names: Names) -> ChunkSeq[u32] {
-    let mut handles = ChunkSeq::new[u32]();
-    if names.lookup(in CRANELIFT_EFFECT.as_bytes()) == NONE32 {
-        return handles;
-    }
-    for i in 0..vcl_decl_count() {
-        let text = vcl_decl(i);
-        let row = text.as_bytes();
-        let mut start: u64 = 0;
-        let mut word: u64 = 0;
-        for j in 0..inc(row.len()) {
-            if j < row.len() && row.try_get(j) != Option::Some(SPACE) {
-                continue;
-            }
-            if word > 0 && j > start {
-                // A parameter starts with its pass letter; the result has none.
-                let last = j == row.len();
-                let from = if last { start } else { inc(start) };
-                let name = handle_name(in names, in row[from..j]);
-                if name != NONE32 && !has_name(in handles, name) {
-                    handles.push(name);
-                }
-            }
-            word = inc(word);
-            start = inc(j);
-        }
-    }
-    handles
-}
-
-// The handle a vcl row type names, through `Option[..]`, or NONE32.
-fn handle_name(in names: Names, in t: Slice[u8]) -> u32 {
-    let open = OPTION_OPEN.as_bytes();
-    if t.len() > open.len() && same_bytes(in t[0..open.len()], in open) {
-        return handle_name(in names, in t[open.len()..wrapping_sub(t.len(), 1)]);
-    }
-    if t.len() == 0 {
-        return NONE32;
-    }
-    let first = t.try_get(0).unwrap_or(0);
-    if first < UPPER_A || first > UPPER_Z || same_bytes(in t, in UNIT_TYPE.as_bytes()) {
-        return NONE32;
-    }
-    for i in 0..t.len() {
-        if t.try_get(i) == Option::Some(OPEN_BRACKET) {
-            return NONE32;
-        }
-    }
-    names.lookup(in t)
-}
-
-fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if a.try_get(i) != b.try_get(i) {
-            return false;
-        }
-    }
-    true
 }
 
 fn has_name(in syms: ChunkSeq[u32], name: u32) -> bool {
@@ -4374,7 +4295,7 @@ fn check_linear_handlers(
 
 // The first linear-ownership fault of the program's function bodies.
 pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
-    let mut handles = cranelift_handles(in c.names);
+    let mut handles = ChunkSeq::new[u32]();
     // Source-declared linear types have the same exactly-once obligation
     // as imported handles, even in a function without an optional exit.
     // Track each new binding independently after a protocol transition.
@@ -4442,8 +4363,6 @@ pub fn check_owned_records(in a: Ast, inout c: Ctx, in names: ChunkSeq[u32]) -> 
     check_functions(in a, inout c, in names, false)
 }
 
-// The library path needs the region ownership rules, independently of the
-// Cranelift handles checked by the Wasm entry point.
 pub fn check_region_linear(in a: Ast, inout c: Ctx) -> LinearFault {
     let region_active = builtin_region(in a, in c.names, c.world.k.region);
     check_functions(in a, inout c, in ChunkSeq::new[u32](), region_active)

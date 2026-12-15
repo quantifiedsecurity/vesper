@@ -1,9 +1,9 @@
 //! A port builder on the native runner. The builder is either the component
-//! `port-builder.wasm` is before `wac plug` adds the Cranelift component, or
-//! the threaded core module (`//:port_builder_threaded`, #6984); both import
-//! `vesper:cranelift/vcl`, which the runner serves over the linked shim. The
-//! object must be deterministic, and when a composed builder is named it
-//! must equal the one the component path builds under the Wasmtime CLI.
+//! `port-builder.wasm` or the threaded core module
+//! (`//:port_builder_threaded`, #6984); both generate code with the SH7
+//! backend inside the guest. The object must be deterministic, and when the
+//! component is named it must equal the one the component path builds under
+//! the Wasmtime CLI.
 //!
 //! The builders are inputs the Bazel graph builds (the port-builder Stage 2
 //! output), so the test names them by environment variable and does nothing
@@ -14,9 +14,9 @@ use std::process::Command;
 use vesper_stage2_runner::component::first_core_module;
 use vesper_stage2_runner::{RunOptions, run};
 
-/// The uncomposed port builder component.
+/// The threaded port builder core module.
 const BUILDER_ENV: &str = "VESPER_PORT_BUILDER";
-/// The same builder composed with the Cranelift component.
+/// The port builder component, run under the Wasmtime CLI.
 const COMPOSED_ENV: &str = "VESPER_PORT_BUILDER_COMPOSED";
 /// A `wasmtime` CLI that runs the composed builder; `wasmtime` on the PATH
 /// when it is not set (Bazel puts the pinned one there).

@@ -1,3 +1,18 @@
+use @vesper/cranelift-native::api::{
+    Block, DataId, FuncId, Value, append_block_params_for_function_params, block_param, builder_new,
+    call_conv_default, cc_eq, create_block, declare_function, define_function, import_data,
+    import_function, ins_brif0, ins_call, ins_iadd_imm, ins_atomic_rmw, ins_iconst, ins_icmp_imm,
+    ins_jump0, ins_load, ins_return, ins_symbol_value, linkage_import, linkage_local,
+    linkage_preemptible, mem_trusted, module_freestanding, module_get_data, module_get_function,
+    module_jit, module_pointer_type, seal_all_blocks, sig_new, sig_param, switch_to_block, ty_i64,
+    vals1, Module, Builder
+};
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::types::{default_type, TyKind};
+use @vesper/check-data::util::{add, u32_at, w};
+use @vesper/check-layout::{Layouts, layout_of};
+use @vesper/codegen-aggregates::{contains_box, is_box, type_is_recursive};
+use self::common::{helper_symbol};
 // @vesper/codegen-aggregates-emit: native emission of aggregates, patterns,
 // equality, drops and fip (self-hosting SH4 lane 8, #1282, part 2).
 //
@@ -25,27 +40,7 @@
 //
 // The second request ported is `codegen_swap::aggregate::EQUAL`,
 // `Codegen::equal`: structural equality and the recursive types' equality
-// helpers (module `equal`). It comes through the `aggregate` hook, so
-// `aggregates_hook` answers it and passes lane 1's pilot requests on to
-// @vesper/codegen-base.
-
-use @vesper/cranelift::{
-    Block, DataId, FuncId, SigId, Ty, Value, append_block_params_for_function_params, block_param,
-    builder_new, call_arg, call_arg_count, call_builder, call_conv_default, call_module, call_op,
-    call_return_builder, call_return_module, cc_eq, create_block, declare_function, define_function,
-    import_data, import_function, ins_brif0, ins_call, ins_iadd_imm, ins_atomic_rmw, ins_iconst,
-    ins_icmp_imm, ins_jump0, ins_load, ins_return, ins_symbol_value, linkage_import, linkage_local,
-    linkage_preemptible, mem_trusted, module_freestanding, module_get_data, module_get_function,
-    module_jit, module_kind, module_pointer_type, seal_all_blocks, sig_new, sig_param,
-    switch_to_block, ty_i64, vals1, value_of_word
-};
-use @vesper/check-data::input::{Ctx, Reader, read_ctx};
-use @vesper/check-data::types::{default_type, TyKind};
-use @vesper/check-data::util::{add, u32_at, w};
-use @vesper/check-layout::{Layouts, layout_of, layouts_new};
-use @vesper/codegen-aggregates::{contains_box, is_box, type_is_recursive};
-use self::common::{helper_symbol, request_bytes_at};
-pub use self::equal::{aggregates_hook};
+// helpers (module `equal`).
 
 // The request protocol (src/codegen_swap.rs): the answer of a hook.
 pub const HANDLED: u64 = 1;
@@ -96,7 +91,7 @@ fn mentions_dyn(in c: Ctx, ty: u32, depth: u64) -> bool {
     }
     if n.kind == TyKind::Named || n.kind == TyKind::Tuple || n.kind == TyKind::Fn {
         for i in 0..w(n.n) {
-            if mentions_dyn(in c, c.types.arg(ty, i), wrapping_add(depth, 1)) {
+            if mentions_dyn(in c, c.types.arg(ty, i), (depth +% 1)) {
                 return true;
             }
         }
@@ -121,7 +116,7 @@ fn value_ok(
     inout m: Module,
     ty0: u32,
     inout seen: ChunkSeq[u32]
-) -> bool eff [Ffi[Cranelift]] {
+) -> bool {
     let ty = default_type(inout c.types, ty0);
     if mentions_dyn(in c, ty, 0) {
         return false;
@@ -149,7 +144,7 @@ fn value_ok(
     inline_ok(inout st, inout c, inout m, ty, inout seen)
 }
 
-fn free_ok(inout st: St, inout m: Module) -> bool eff [Ffi[Cranelift]] {
+fn free_ok(in st: St) -> bool {
     if st.kind == module_jit() {
         return true;
     }
@@ -172,7 +167,7 @@ fn inline_ok(
     inout m: Module,
     ty: u32,
     inout seen: ChunkSeq[u32]
-) -> bool eff [Ffi[Cranelift]] {
+) -> bool {
     if !contains_box(inout c, ty) {
         return true;
     }
@@ -184,7 +179,7 @@ fn inline_ok(
         {
             return false;
         }
-        return free_ok(inout st, inout m);
+        return free_ok(in st);
     }
     let l = lay(inout st, inout c, ty);
     if l == NONE32 {
@@ -225,13 +220,7 @@ fn inline_ok(
 // The emission (src/native.rs).
 
 // `helper_load`: an aggregate is its address; a box is loaded.
-fn helper_load(
-    inout st: St,
-    inout c: Ctx,
-    inout b: Builder,
-    ptr: Value,
-    ty: u32
-) -> Value eff [Ffi[Cranelift]] {
+fn helper_load(inout st: St, inout c: Ctx, inout b: Builder, ptr: Value, ty: u32) -> Value {
     let l = lay(inout st, inout c, ty);
     if st.ls.aggregate(l) {
         ptr
@@ -241,7 +230,7 @@ fn helper_load(
 }
 
 // `emit_fip_box_free`.
-fn box_free(inout st: St, inout b: Builder, inout m: Module, ptr: Value) eff [Ffi[Cranelift]] {
+fn box_free(in st: St, inout b: Builder, inout m: Module, ptr: Value) {
     let id = if st.kind == module_jit() {
         let sig = sig_new(inout m, call_conv_default());
         sig_param(inout m, sig, ty_i64());
@@ -257,14 +246,14 @@ fn box_free(inout st: St, inout b: Builder, inout m: Module, ptr: Value) eff [Ff
 // `fip::aot_runtime::live_counter`: the `vesper_box_live` counter, when
 // the module enabled it (`enable_live_counter`, export ABI v2 libraries).
 // Without it `vesper_box_free` does not count.
-fn live_counter(inout m: Module) -> Option[DataId] eff [Ffi[Cranelift]] {
+fn live_counter(inout m: Module) -> Option[DataId] {
     module_get_data(inout m, in "vesper_box_live".as_bytes())
 }
 
 // `fip::aot_runtime::declare_or_define_free`: the object's
 // `vesper_box_free`, a null test, libc `free` and the live count's
 // decrement.
-fn declare_or_define_free(inout m: Module) -> FuncId eff [Ffi[Cranelift]] {
+fn declare_or_define_free(inout m: Module) -> FuncId {
     match module_get_function(inout m, in "vesper_box_free".as_bytes()) {
         Option::Some(id) => return id,
         Option::None => {}
@@ -318,14 +307,7 @@ fn declare_or_define_free(inout m: Module) -> FuncId eff [Ffi[Cranelift]] {
 }
 
 // `emit_drop_box_value`.
-fn drop_value(
-    inout st: St,
-    inout c: Ctx,
-    inout b: Builder,
-    inout m: Module,
-    val: Value,
-    ty0: u32
-) eff [Ffi[Cranelift]] {
+fn drop_value(inout st: St, inout c: Ctx, inout b: Builder, inout m: Module, val: Value, ty0: u32) {
     let ty = default_type(inout c.types, ty0);
     if !contains_box(inout c, ty) {
         return;
@@ -341,12 +323,7 @@ fn drop_value(
 }
 
 // `declare_or_define_drop_helper`.
-fn drop_helper(
-    inout st: St,
-    inout c: Ctx,
-    inout m: Module,
-    ty: u32
-) -> FuncId eff [Ffi[Cranelift]] {
+fn drop_helper(inout st: St, inout c: Ctx, inout m: Module, ty: u32) -> FuncId {
     let name = helper_name(in c, ty);
     match module_get_function(inout m, in name.as_slice()) {
         Option::Some(id) => return id,
@@ -387,7 +364,7 @@ fn drop_helper(
 // The null test of `emit_drop_box_inline`: `done` and `non_null` blocks,
 // a branch to `done` on a null `val`, and emission continues in
 // `non_null`. Returns `done`.
-fn open_null_test(inout b: Builder, val: Value) -> Block eff [Ffi[Cranelift]] {
+fn open_null_test(inout b: Builder, val: Value) -> Block {
     let non_null = create_block(inout b);
     let done = create_block(inout b);
     let is_null = ins_icmp_imm(inout b, cc_eq(), val, 0);
@@ -405,7 +382,7 @@ fn drop_fields(
     val: Value,
     fa: u64,
     fc: u64
-) eff [Ffi[Cranelift]] {
+) {
     for i in 0..fc {
         let f = st.ls.lfield(add(fa, i));
         if contains_box(inout c, f.ty) {
@@ -416,7 +393,7 @@ fn drop_fields(
     }
 }
 
-fn has_box_field(inout st: St, inout c: Ctx, fa: u64, fc: u64) -> bool {
+fn has_box_field(in st: St, inout c: Ctx, fa: u64, fc: u64) -> bool {
     for i in 0..fc {
         let f = st.ls.lfield(add(fa, i));
         if contains_box(inout c, f.ty) {
@@ -427,14 +404,7 @@ fn has_box_field(inout st: St, inout c: Ctx, fa: u64, fc: u64) -> bool {
 }
 
 // `emit_drop_box_inline`.
-fn drop_inline(
-    inout st: St,
-    inout c: Ctx,
-    inout b: Builder,
-    inout m: Module,
-    val: Value,
-    ty: u32
-) eff [Ffi[Cranelift]] {
+fn drop_inline(inout st: St, inout c: Ctx, inout b: Builder, inout m: Module, val: Value, ty: u32) {
     if !contains_box(inout c, ty) {
         return;
     }
@@ -444,12 +414,12 @@ fn drop_inline(
             let done = open_null_test(inout b, val);
             let inner_val = helper_load(inout st, inout c, inout b, val, inner);
             drop_value(inout st, inout c, inout b, inout m, inner_val, inner);
-            box_free(inout st, inout b, inout m, val);
+            box_free(in st, inout b, inout m, val);
             ins_jump0(inout b, done);
             switch_to_block(inout b, done);
             return;
         }
-        box_free(inout st, inout b, inout m, val);
+        box_free(in st, inout b, inout m, val);
         return;
     }
     let l = lay(inout st, inout c, ty);
@@ -458,7 +428,7 @@ fn drop_inline(
         return;
     }
     if node.kind == L_PRODUCT {
-        if !has_box_field(inout st, inout c, w(node.a), w(node.n)) {
+        if !has_box_field(in st, inout c, w(node.a), w(node.n)) {
             return;
         }
         let done = open_null_test(inout b, val);
@@ -471,11 +441,11 @@ fn drop_inline(
     let mut boxed: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for v in 0..w(node.n) {
         let var = st.ls.lvariant(add(w(node.a), v));
-        if has_box_field(inout st, inout c, w(var.fa), w(var.fc)) {
+        if has_box_field(in st, inout c, w(var.fa), w(var.fc)) {
             boxed.push(v);
         }
     }
-    if boxed.len() == 0 {
+    if boxed.is_empty() {
         return;
     }
     let done = open_null_test(inout b, val);
@@ -487,7 +457,7 @@ fn drop_inline(
         switch_to_block(inout b, check);
         let is_var = ins_icmp_imm(inout b, cc_eq(), tag, wrapping_i64(v));
         let this_var = create_block(inout b);
-        let next = if wrapping_add(k, 1) < boxed.len() {
+        let next = if ((k +% 1)) < boxed.len() {
             create_block(inout b)
         } else {
             done
@@ -505,46 +475,4 @@ fn drop_inline(
 // ---------------------------------------------------------------------------
 // The hook.
 
-fn drops(call: u64, inout b: Builder, inout m: Module) -> u64 eff [Ffi[Cranelift]] {
-    if call_op(call) != DROP_BOX || call_arg_count(call) <= DROP_TYPE_ARG {
-        return DECLINED;
-    }
-    let bytes = request_bytes_at(call, DROP_TYPE_ARG);
-    let mut r = Reader { pos: 0 };
-    let mut c = read_ctx(inout r, in bytes.as_slice());
-    let ty = u32_at(in c.tmap, r.word(in bytes.as_slice()));
-    let mut st = St {
-        ls: layouts_new(),
-        kind: module_kind(in m),
-    };
-    // The AOT box runtime needs a 64-bit target.
-    if st.kind != module_jit() && module_pointer_type(in m).code != ty_i64().code {
-        return DECLINED;
-    }
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    if !value_ok(inout st, inout c, inout m, ty, inout seen) {
-        return DECLINED;
-    }
-    let val = value_of_word(call_arg(call, 0));
-    drop_value(inout st, inout c, inout b, inout m, val, ty);
-    HANDLED
-}
-
 // The `drops` hook over the lent handles.
-pub fn drops_hook(call: u64) -> u64 eff [Ffi[Cranelift]] {
-    let mut b = match call_builder(call) {
-        Some(b) => b,
-        None => return DECLINED,
-    };
-    let mut m = match call_module(call) {
-        Some(m) => m,
-        None => {
-            call_return_builder(call, sink b);
-            return DECLINED;
-        }
-    };
-    let handled = drops(call, inout b, inout m);
-    call_return_module(call, sink m);
-    call_return_builder(call, sink b);
-    handled
-}

@@ -1,7 +1,5 @@
 //! The integer codes of the C ABI: types, opcodes, condition codes, flags.
-//! `include/vesper_cranelift.h` and `packages/vesper-cranelift/src/lib.ves`
-//! spell the same numbers; `tests/header.rs` checks the header against
-//! these tables.
+//! The reference oracles read these tables.
 
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::{

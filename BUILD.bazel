@@ -3,8 +3,7 @@ load("//tools/bazel:defs.bzl", "vesper_workspace_root")
 load("//tools/bazel:loom_legacy_aliases.bzl", "loom_legacy_aliases")
 load("//tools/bazel:loom_package.bzl", "loom_files")
 load("//tools/bazel:stage2_port_builder.bzl", "stage2_bootstrap", "stage2_port_builder")
-load("//tools/bazel:stage2_shipped.bzl", "STAGE2_SHIPPED_WORKERS", "stage2_shipped")
-load("//tools/bazel:stage2_sources.bzl", "reference_only", "stage2_package")
+load("//tools/bazel:stage2_shipped.bzl", "stage2_shipped")
 load("//tools/bazel:vesper_tool.bzl", "vesper_tool")
 load("//tools/receipt-component:shipping.bzl", "receipt_checker_files")
 
@@ -172,7 +171,6 @@ filegroup(
 # Existing test corpora opt into these previously separate Bazel packages.
 _SEPARATE_CORPUS_PACKAGES = [
     "packages/vesper-codegen-numeric",
-    "packages/vesper-cranelift",
     "packages/vesper-crypto",
 ]
 
@@ -383,14 +381,12 @@ test_suite(
 # 64-bit heap as the exe builder (STAGE2_WIDE_HEAP_PAGES, #3008).
 STAGE2_WIDE_HEAP_PAGES = 262144
 
-# Native shipping selects SH7 for its whole bootstrap. --config=sh7-compiler
-# extends that selection to the standalone builders, CLI component and ports.
-_STAGE2_PACKAGE = stage2_package("vesper-stage2")
-_PORT_PACKAGE = stage2_package("vesper-port-builder")
-_EXE_PACKAGE = stage2_package("vesper-exe-builder")
-_CLI_PACKAGE = stage2_package("vesper-cli")
-_REFERENCE_COMPONENT = reference_only("//crates/vesper-cranelift-component:component")
-_REFERENCE_LINUX = "//tools/bazel:reference_compiler_linux"
+# Every builder and the CLI are compiled with the Vesper backend
+# (@vesper/cranelift-native, #2216), so none composes a host component.
+_STAGE2_PACKAGE = "//packages/vesper-stage2:package"
+_PORT_PACKAGE = "//packages/vesper-port-builder:package"
+_EXE_PACKAGE = "//packages/vesper-exe-builder:package"
+_CLI_PACKAGE = "//packages/vesper-cli:package"
 
 stage2_bootstrap(
     name = "stage2_compiler",
@@ -399,7 +395,7 @@ stage2_bootstrap(
     seed = "//bootstrap/stage2-seed:seed",
 )
 
-# The Stage 2 port builder (#2666), composed with the Cranelift component.
+# The Stage 2 port builder (#2666).
 # `--config=stage2-ports` uses it for vesper_port_object builds and falls back
 # to the Rust compiler where it declines.
 # Compiling the hybrid's driver module outgrows its 4 GiB heap since 1f7c6e7b
@@ -418,7 +414,6 @@ stage2_port_builder(
     name = "port_builder",
     out = "vesper-port-builder.wasm",
     compiler = ":stage2_compiler",
-    cranelift = _REFERENCE_COMPONENT,
     heap_pages = STAGE2_PORT_BUILDER_HEAP_PAGES,
     package = _PORT_PACKAGE,
     precompiled = "vesper-port-builder.cwasm",
@@ -427,8 +422,7 @@ stage2_port_builder(
 
 # The same builder as a threaded core module (#6984, slice 4d of #6872): Stage 2
 # writes the module that imports its shared memory (`VESPER_STAGE2_THREADS`)
-# instead of a component, and crates/vesper-stage2-runner runs it and serves
-# `vesper:cranelift/vcl` itself, so no Cranelift component is composed in. Its
+# instead of a component, and crates/vesper-stage2-runner runs it. Its
 # memory is shared and, with the same 8 GiB heap as `port_builder`, 64-bit
 # (#6991), so it builds the `hybrid_driver` and cli objects too.
 # Three workers beside the main thread fill the 4 CPUs of a cloud container; the
@@ -456,25 +450,8 @@ stage2_port_builder(
     name = "exe_builder",
     out = "vesper-exe-builder.wasm",
     compiler = ":stage2_compiler",
-    cranelift = _REFERENCE_COMPONENT,
     heap_pages = STAGE2_WIDE_HEAP_PAGES,
     package = _EXE_PACKAGE,
-    visibility = ["//visibility:public"],
-)
-
-# The same exe builder as a threaded core module (#7626, part of #6872), for
-# crates/vesper-stage2-runner: //:vesper_reference_compiler runs it there on
-# Linux, so the object phase's per-function optimization
-# (`parallel_for` in @vesper/native-lib, #7195) runs on worker threads. Its
-# 16 GiB heap is shared and 64-bit (#6991).
-stage2_port_builder(
-    name = "exe_builder_threaded",
-    out = "vesper-exe-builder-threaded.wasm",
-    compiler = ":stage2_compiler",
-    heap_pages = STAGE2_WIDE_HEAP_PAGES,
-    package = _EXE_PACKAGE,
-    tags = ["manual"],
-    threads = STAGE2_SHIPPED_WORKERS,
     visibility = ["//visibility:public"],
 )
 
@@ -489,16 +466,13 @@ stage2_port_builder(
     name = "cli_wasm",
     out = "vesper-cli.wasm",
     compiler = ":stage2_compiler",
-    cranelift = _REFERENCE_COMPONENT,
     heap_pages = STAGE2_WIDE_HEAP_PAGES,
     package = _CLI_PACKAGE,
     receipt_checker = "//tools/receipt-component:receipt_checker_component",
     visibility = ["//visibility:public"],
 )
 
-# Native shipping uses the SH7 bootstrap and raw executable builder (#7356).
-# The transition is scoped to this compiler so ordinary port actions keep
-# their existing tools. The shipped CLI has no reference archive input.
+# Native shipping uses the raw executable builder (#7356).
 stage2_shipped(
     name = "vesper_shipped_stage2",
     receipt_checker = _STAGE2_CHECKER,
@@ -509,31 +483,3 @@ stage2_shipped(
     visibility = ["//visibility:public"],
 )
 
-# The byte-for-byte executable differential builds the original CLI sources.
-# Its native compiler and both Wasm inputs must stay on that provider even
-# when the enclosing test invocation also requests SH7 builds.
-stage2_shipped(
-    name = "vesper_reference_compiler",
-    testonly = True,
-    out = "reference-stage2/vesper",
-    cranelift_archive = "//crates/vesper-cranelift-sys:vesper-cranelift-sys-static",
-    data = [
-        ":cli_wasm",
-        ":exe_builder",
-    ],
-    # On Linux the reference runs the threaded exe builder on the Stage 2
-    # runner, so the CLIF passes of each batch run on worker threads (#7626).
-    exe_builder = select({
-        _REFERENCE_LINUX: ":exe_builder_threaded",
-        "//conditions:default": ":exe_builder",
-    }),
-    package = _CLI_PACKAGE,
-    receipt_checker = [],
-    reference = True,
-    runner = select({
-        _REFERENCE_LINUX: "//crates/vesper-stage2-runner:bin/vesper-stage2-runner",
-        "//conditions:default": None,
-    }),
-    tags = ["manual"],
-    visibility = ["//crates/vesper-port-harness:__pkg__"],
-)
