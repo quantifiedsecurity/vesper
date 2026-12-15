@@ -2,9 +2,12 @@
 // Both images stay live across the warmups and all measured epochs.
 use @vesper/bench::{PortError, Sample, fold_epoch};
 use @vesper/bench-pmu::{
-    EV_OK, EventEdge, EventGroup, GroupRead, PerfGroup, WINDOW_OK, event_begin_edge, event_disable,
-    event_end_edge, perf_begin_edge, perf_end_edge
+    EV_OK, EventEdge, EventGroup, GroupRead, PerfGroup, RdpmcPages, WINDOW_OK, event_begin_edge,
+    event_disable, event_end_edge, perf_begin_edge, perf_end_edge, rdpmc_begin_edge, rdpmc_end_edge,
+    rdpmc_pages_close, rdpmc_pages_none
 };
+use @vesper/bench-kpc::{Session, kpc_close, kpc_fault, kpc_none, kpc_window_begin, kpc_window_end};
+use @vesper/bench-pmu-port::{WindowToken, WINDOW_OK as KPC_WINDOW_OK};
 use @vesper/bench-kernel::{
     AllocRead, Kernel, KernelError, Scalar, alloc_read, alloc_ready, invoke, run_count, unload
 };
@@ -93,6 +96,14 @@ linear struct Images {
     error: Option[KernelError],
     observing: bool,
     group: PerfGroup,
+    // The RDPMC provider reads the mapped pages in user space instead.
+    rdpmc: bool,
+    aarch64: bool,
+    pages: RdpmcPages,
+    // The macOS kpc provider's session, and the window's start token.
+    kpc: bool,
+    session: Session,
+    token: WindowToken,
     start: GroupRead,
     cycles: ChunkSeq[u64],
     instructions: ChunkSeq[u64],
@@ -138,7 +149,7 @@ fn alloc_end(inout images: Images, arm: Arm) eff [Ffi[BenchImage]] {
 
 // Before a window, each event group's read and enable. A group that fails
 // keeps its failure for the window's report; the window itself goes on.
-fn events_begin(inout images: Images) eff [Ffi[PerfSys]] {
+fn events_begin(inout images: Images) eff [Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys]] {
     images.starts.clear();
     for i in 0..images.groups.len() {
         match images.groups.try_get(i) {
@@ -152,7 +163,7 @@ fn events_begin(inout images: Images) eff [Ffi[PerfSys]] {
 }
 
 // After a window, each group's counts since its start, or why not.
-fn events_end(inout images: Images) eff [Ffi[PerfSys]] {
+fn events_end(inout images: Images) eff [Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys]] {
     for i in 0..images.groups.len() {
         let group = match images.groups.try_get(i) {
             Option::Some(g) => g,
@@ -224,13 +235,31 @@ impl WindowHost for Images {
         inout self,
         invocation: Invocation,
         count: u64
-    ) -> Option[u64] eff [Ffi[PerfSys], Ffi[BenchImage]] {
+    ) -> Option[u64] eff [Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys], Ffi[BenchImage]] {
         events_begin(inout self);
         if !self.observing {
             alloc_begin(inout self, invocation.arm);
             return Option::None;
         }
-        let edge = perf_begin_edge(in self.group);
+        if self.kpc {
+            let token = kpc_window_begin(inout self.session);
+            if token.status != KPC_WINDOW_OK {
+                self.fault = Fault {
+                    phase: PHASE_BEFORE,
+                    status: kpc_fault(token.status),
+                    errno: 0
+                };
+                return Option::Some(OBSERVER_ERROR);
+            }
+            self.token = token;
+            alloc_begin(inout self, invocation.arm);
+            return Option::None;
+        }
+        let edge = if self.rdpmc {
+            rdpmc_begin_edge(inout self.pages, self.aarch64)
+        } else {
+            perf_begin_edge(in self.group)
+        };
         if edge.status != WINDOW_OK {
             self.fault = Fault { phase: PHASE_BEFORE, status: edge.status, errno: edge.errno };
             return Option::Some(OBSERVER_ERROR);
@@ -247,13 +276,34 @@ impl WindowHost for Images {
     fn after_window(
         inout self,
         completion: Completion
-    ) -> Option[u64] eff [Ffi[PerfSys], Ffi[BenchImage]] {
+    ) -> Option[u64] eff [Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys], Ffi[BenchImage]] {
         alloc_end(inout self, completion.invocation.arm);
         if !self.observing {
             events_end(inout self);
             return Option::None;
         }
-        let edge = perf_end_edge(in self.group, self.start);
+        if self.kpc {
+            let delta = kpc_window_end(inout self.session, self.token);
+            events_end(inout self);
+            if delta.status != KPC_WINDOW_OK {
+                self.fault = Fault {
+                    phase: PHASE_AFTER,
+                    status: kpc_fault(delta.status),
+                    errno: 0
+                };
+                return Option::Some(OBSERVER_ERROR);
+            }
+            self.cycles.push(delta.cycles);
+            self.instructions.push(delta.instructions);
+            self.enabled.push(delta.nanos);
+            self.running.push(delta.nanos);
+            return Option::None;
+        }
+        let edge = if self.rdpmc {
+            rdpmc_end_edge(inout self.pages, self.aarch64, self.start)
+        } else {
+            perf_end_edge(in self.group, self.start)
+        };
         events_end(inout self);
         if edge.status != WINDOW_OK {
             self.fault = Fault { phase: PHASE_AFTER, status: edge.status, errno: edge.errno };
@@ -270,7 +320,7 @@ impl WindowHost for Images {
 fn guarded(
     inout images: Images,
     config: Config
-) -> Measurement eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
+) -> Measurement eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys]] {
     handle Fail[PortError] in {
         match run_abba(inout images, config) {
             Result::Ok(report) => Measurement::Timed(report),
@@ -345,6 +395,17 @@ fn no_alloc() -> AllocRead {
     AllocRead { allocations: 0, reallocations: 0, frees: 0, bytes: 0 }
 }
 
+fn no_token() -> WindowToken {
+    WindowToken {
+        status: KPC_WINDOW_OK,
+        origin: 0,
+        generation: 0,
+        cycles: 0,
+        instructions: 0,
+        start: 0
+    }
+}
+
 fn zero_read() -> GroupRead {
     GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 }
 }
@@ -355,8 +416,10 @@ pub fn allocation_counters(in left: Kernel, in right: Kernel) -> bool {
     alloc_ready(in left) && alloc_ready(in right)
 }
 
-// Time, and with `observing` the group counters of `group` around every
-// window. With `count_allocations` (see `allocation_counters`) the arm's
+// Time, and with `observing` the counters of `group` around every window:
+// read through the kernel, or with `rdpmc` in user space through `pages` (the
+// mapped pages of `group`'s events, unmapped here; `aarch64` picks the
+// instruction). With `count_allocations` (see `allocation_counters`) the arm's
 // allocation counters too. The caller owns the group (and closes it), and
 // must also check both close results before publishing a successful report.
 // No SIMD evidence is inferred here.
@@ -367,8 +430,13 @@ pub fn measure_observed(
     observing: bool,
     count_allocations: bool,
     group: PerfGroup,
+    rdpmc: bool,
+    aarch64: bool,
+    sink pages: RdpmcPages,
+    kpc: bool,
+    sink session: Session,
     in event_groups: Slice[EventGroup]
-) -> Evidence eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
+) -> Evidence eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys]] {
     let left_prior = run_count(in left);
     let right_prior = run_count(in right);
     let mut images = Images {
@@ -379,6 +447,12 @@ pub fn measure_observed(
         error: Option::None,
         observing: observing,
         group: group,
+        rdpmc: rdpmc,
+        aarch64: aarch64,
+        pages: pages,
+        kpc: kpc,
+        session: session,
+        token: no_token(),
         start: zero_read(),
         cycles: ChunkSeq::new[u64](),
         instructions: ChunkSeq::new[u64](),
@@ -404,6 +478,12 @@ pub fn measure_observed(
         error,
         observing: _,
         group: _,
+        rdpmc: _,
+        aarch64: _,
+        pages,
+        kpc: _,
+        session,
+        token: _,
         start: _,
         cycles,
         instructions,
@@ -419,6 +499,8 @@ pub fn measure_observed(
         alloc_start: _,
         alloc_values
     } = images;
+    rdpmc_pages_close(sink pages);
+    let _ = kpc_close(sink session);
     let a = finish(sink left, baseline, left_prior);
     let b = finish(sink right, candidate, right_prior);
     let mut observed = observed_new();
@@ -472,7 +554,7 @@ pub fn measure(
     sink left: Kernel,
     sink right: Kernel,
     config: Config
-) -> Evidence eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
+) -> Evidence eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys]] {
     let no_events: ChunkSeq[EventGroup] = ChunkSeq::new[EventGroup]();
     measure_observed(
         sink left,
@@ -481,6 +563,11 @@ pub fn measure(
         false,
         false,
         unmeasured_group(),
+        false,
+        false,
+        rdpmc_pages_none(),
+        false,
+        kpc_none(),
         in no_events.as_slice()
     )
 }

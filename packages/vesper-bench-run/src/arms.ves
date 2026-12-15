@@ -1,23 +1,31 @@
 // The two arms of a timed run as the exe's driver has them after the
 // compiler answered: each kernel library loaded (native_kernel.rs
 // `load_image`) and each arm named as the report names it.
+use @vesper-std/fs::{arch, arch_aarch64};
+use @vesper/bench-kpc::{KPC_OPENED, kpc_close, kpc_none, open_detail};
 use @vesper/bench-compile::{Compiled, image_of};
 use @vesper/bench-kernel::{Kernel, KernelError, load_linked, unload};
 use @vesper/bench-time::{allocation_counters};
-use @vesper/bench-pmu::{PerfGroup, perf_group_close, perf_linux};
+use @vesper/bench-pmu::{
+    PerfGroup, RdpmcPages, perf_group_close, perf_linux, rdpmc_pages_close, rdpmc_pages_none
+};
 use @vesper/tool-bench-kit::options::Provider;
 use @vesper/tool-bench-kit::options::Options;
 use @vesper/tool-answer::{Span, as_u64, member};
 use self::asm::asm_extras;
 use self::errors::kernel_error_text;
 use self::events::{close_events, open_events, plan_new};
+use self::observed::open_rdpmc_pages;
 use self::pmu::{
-    Reason, Unavailable, open_group, open_rdpmc, unavailable, write_unavailable_outcome
+    Reason, Unavailable, kpc_unavailable, open_group, open_rdpmc, unavailable,
+    write_unavailable_outcome
 };
 use self::run::run_time;
 use self::timed::{ArmInfo, KernelStats, extras_new};
 use self::Outcome;
 
+// The origin of the process's only kpc session (`NEXT_ORIGIN` starts at 1).
+const KPC_ORIGIN: u64 = 1;
 const BATCH_FIELD: Str = "batch";
 const STATS_FIELD: Str = "stats";
 const STATS_MODULES: Str = "modules";
@@ -113,10 +121,7 @@ pub copy enum Timed {
     TimedDone,
     BaselineNotLoaded,
     CandidateNotLoaded,
-    TimedFailed,
-    // The counters opened but this provider's observed run is not ported yet
-    // (RDPMC reads and macOS kpc).
-    ObservedNotPorted
+    TimedFailed
 }
 
 // Load both kernels, measure them and render the report into `outcome`.
@@ -127,7 +132,14 @@ pub fn measure_arms(
     in baseline_label: Slice[u8],
     inout outcome: Outcome,
     inout error: ChunkSeq[u8]
-) -> Timed eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[StdFs], Ffi[PerfSys]] {
+) -> Timed eff [
+    Ffi[BenchImage],
+    Ffi[StdProcess],
+    Ffi[StdFs],
+    Ffi[PerfSys],
+    Ffi[PmcSys],
+    Ffi[KpcSys]
+] {
     let baseline = match load_arm(in base, o.expect_zero_alloc, inout error) {
         Option::Some(k) => k,
         Option::None => return Timed::BaselineNotLoaded,
@@ -149,20 +161,49 @@ pub fn measure_arms(
         }
     }
     let mut group = no_group();
-    if o.pmu {
-        let mut why = unavailable(Reason::UnsupportedPlatform, in "perf_event_open");
-        if !open_core(o.provider, inout group, inout why) {
-            let _ = unload(sink baseline);
-            let _ = unload(sink candidate);
-            write_unavailable_outcome(o.metric, o.provider, in why, in extras, inout outcome);
-            return Timed::TimedDone;
+    let mut why = unavailable(Reason::UnsupportedPlatform, in "perf_event_open");
+    let kpc = o.pmu && o.provider == Provider::ProviderKpc;
+    if o.pmu && !kpc && !open_core(o.provider, inout group, inout why) {
+        let _ = unload(sink baseline);
+        let _ = unload(sink candidate);
+        write_unavailable_outcome(o.metric, o.provider, in why, in extras, inout outcome);
+        return Timed::TimedDone;
+    }
+    // The RDPMC provider also maps and verifies its pages before measuring.
+    let rdpmc = o.pmu && o.provider == Provider::ProviderRdpmc;
+    let aarch64 = arch() == arch_aarch64();
+    let mut pages_ok = true;
+    let pages = if rdpmc {
+        open_rdpmc_pages(in group, aarch64, inout pages_ok, inout why)
+    } else {
+        rdpmc_pages_none()
+    };
+    if !pages_ok {
+        rdpmc_pages_close(sink pages);
+        perf_group_close(group);
+        let _ = unload(sink baseline);
+        let _ = unload(sink candidate);
+        write_unavailable_outcome(o.metric, o.provider, in why, in extras, inout outcome);
+        return Timed::TimedDone;
+    }
+    // The kpc provider opens its counting session (restored when it closes).
+    let mut kpc_status = KPC_OPENED;
+    let session = if kpc {
+        match open_detail(KPC_ORIGIN, inout kpc_status) {
+            Option::Some(s) => s,
+            Option::None => kpc_none(),
         }
-        if o.provider != Provider::ProviderGroup {
-            perf_group_close(group);
-            let _ = unload(sink baseline);
-            let _ = unload(sink candidate);
-            return Timed::ObservedNotPorted;
-        }
+    } else {
+        kpc_none()
+    };
+    if kpc_status != KPC_OPENED {
+        let _ = kpc_close(sink session);
+        rdpmc_pages_close(sink pages);
+        let _ = unload(sink baseline);
+        let _ = unload(sink candidate);
+        let why = kpc_unavailable(kpc_status);
+        write_unavailable_outcome(o.metric, o.provider, in why, in extras, inout outcome);
+        return Timed::TimedDone;
     }
     let mut plan = plan_new();
     if o.events.len() != 0 {
@@ -181,6 +222,11 @@ pub fn measure_arms(
         in cand_info,
         in baseline_label,
         group,
+        rdpmc,
+        aarch64,
+        sink pages,
+        kpc,
+        sink session,
         counting,
         in plan,
         in extras,
@@ -188,7 +234,7 @@ pub fn measure_arms(
         inout error
     );
     close_events(in plan);
-    if o.pmu {
+    if o.pmu && !kpc {
         perf_group_close(group);
     }
     if ran {
@@ -202,14 +248,13 @@ fn no_group() -> PerfGroup {
     PerfGroup { leader_fd: -1, member_fd: -1, id0: 0, id1: 0, last_errno: 0 }
 }
 
-// `open_core`: the counters of the requested provider, or why not. Only
-// the group provider opens here; RDPMC and kpc are unsupported on this host
-// or not ported yet.
+// `open_core`: the kernel-read or RDPMC counters of the requested provider, or
+// why not (the kpc session opens in `measure_arms`).
 fn open_core(
     provider: Provider,
     inout group: PerfGroup,
     inout why: Unavailable
-) -> bool eff [Ffi[PerfSys]] {
+) -> bool eff [Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys]] {
     if provider == Provider::ProviderGroup {
         return open_group(inout group, inout why);
     }

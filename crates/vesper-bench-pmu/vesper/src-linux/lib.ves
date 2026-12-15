@@ -1180,6 +1180,343 @@ pub fn perf_page_read_seqlock(in p: PerfPage, raw_pmc: u64, is_aarch64: bool) ->
     read_perf_page_once(in p.data[0..p.data.len()], raw_pmc, is_aarch64)
 }
 
+const NANOS_PER_SECOND: u64 = 1000000000;
+
+// ---- the RDPMC provider ------------------------------------------------
+//
+// Two events of a `perf_rdpmc_open_detail` group are read in user space: the
+// first page of each event's mmap holds the kernel's seqlock, the counter
+// index, the offset and the times, and the counter itself is one instruction
+// read between two reads of the lock (crates/vesper-bench-pmu/src/rdpmc.rs).
+
+// `struct perf_event_mmap_page` offsets and bits (include/uapi/linux/perf_event.h).
+const PAGE_LOCK: u64 = 8;
+const PAGE_INDEX: u64 = 12;
+const PAGE_OFFSET: u64 = 16;
+const PAGE_TIME_ENABLED: u64 = 24;
+const PAGE_TIME_RUNNING: u64 = 32;
+const PAGE_CAPABILITIES: u64 = 40;
+const PAGE_WIDTH: u64 = 48;
+const PAGE_HEAD_BYTES: u64 = 56;
+const CAP_USER_RDPMC: u64 = 4;
+const MAX_COUNTER_BITS: u16 = 64;
+// The read loop's attempts at a stable lock (`MAX_RETRIES`).
+const PAGE_RETRIES: u32 = 1024;
+// arm_pmuv3: the page's index of `PMCCNTR_EL0` (the counter number plus one).
+const ARMV8_CYCLE_INDEX: u32 = 32;
+// The smallest Linux page size: the fields above all lie inside it.
+const MIN_PAGE_BYTES: i32 = 4096;
+// `PageReading::status` of an unusable page.
+const PAGE_NOT_PERMITTED: u32 = 1;
+const PAGE_NOT_SCHEDULED: u32 = 2;
+const PAGE_INVALID: u32 = 3;
+const PAGE_CONTENDED: u32 = 4;
+
+fn page_failed(status: u32) -> PageReading {
+    PageReading { status, count: 0, time_enabled: 0, time_running: 0 }
+}
+
+// The counter instruction for the page's `index` (the hardware number plus
+// one): the cycle counter's index 32 on AArch64 is its own register.
+fn rdpmc_raw(index: u32, is_aarch64: bool) -> u64 eff [Ffi[PmcSys]] {
+    if is_aarch64 && index == ARMV8_CYCLE_INDEX {
+        PmcSys::pmc_cycle()
+    } else {
+        PmcSys::pmc_event(index -% 1)
+    }
+}
+
+// The page's unmapped address, and `mmap`'s failure value.
+const PAGE_UNMAPPED: u64 = 0;
+const MAP_FAILED: u64 = 0xffffffffffffffff;
+
+// Why the pages did not map: `PAGES_OK`, the page size (an OS error without
+// an errno) or the mmap (with the kernel's).
+pub const PAGES_OK: u32 = 0;
+pub const PAGES_SIZE: u32 = 1;
+pub const PAGES_MMAP: u32 = 2;
+
+// The mapped first pages of the group's two events, leader first, as
+// addresses (`length` bytes each; 0 is unmapped), and the two buffers the
+// page headers are copied into: before the counter read and after it.
+// `status` and `errno` say why a map failed.
+pub linear struct RdpmcPages {
+    leader: u64,
+    member: u64,
+    length: u64,
+    head: ChunkSeq[u8],
+    tail: ChunkSeq[u8],
+    status: u32,
+    errno: u32,
+}
+
+fn pages_new(status: u32, errno: u32) -> RdpmcPages {
+    let mut head: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    head.resize(PAGE_HEAD_BYTES, 0);
+    let mut tail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    tail.resize(PAGE_HEAD_BYTES, 0);
+    RdpmcPages {
+        leader: PAGE_UNMAPPED,
+        member: PAGE_UNMAPPED,
+        length: 0,
+        head,
+        tail,
+        status,
+        errno
+    }
+}
+
+pub fn rdpmc_pages_none() -> RdpmcPages {
+    pages_new(PAGES_OK, 0)
+}
+
+// Map both events' pages (`map` of the Rust crate).
+pub fn rdpmc_pages_map(in g: PerfGroup) -> RdpmcPages eff [Ffi[PerfSys]] {
+    let size = PerfSys::getpagesize();
+    if size < MIN_PAGE_BYTES {
+        return pages_new(PAGES_SIZE, 0);
+    }
+    let length = wrapping_u64(wrapping_i64(size));
+    let (first, e0) = PerfSys::mmap_address(
+        0,
+        length,
+        PerfSys::PROT_READ,
+        PerfSys::MAP_SHARED,
+        g.leader_fd,
+        0
+    );
+    if first == MAP_FAILED {
+        return pages_new(PAGES_MMAP, e0);
+    }
+    let (second, e1) = PerfSys::mmap_address(
+        0,
+        length,
+        PerfSys::PROT_READ,
+        PerfSys::MAP_SHARED,
+        g.member_fd,
+        0
+    );
+    if second == MAP_FAILED {
+        let _ = PerfSys::munmap_address(first, length);
+        return pages_new(PAGES_MMAP, e1);
+    }
+    let mut pages = pages_new(PAGES_OK, 0);
+    pages.leader = first;
+    pages.member = second;
+    pages.length = length;
+    pages
+}
+
+pub fn rdpmc_pages_status(in p: RdpmcPages) -> u32 {
+    p.status
+}
+
+pub fn rdpmc_pages_errno(in p: RdpmcPages) -> u32 {
+    p.errno
+}
+
+// Unmap both pages (before the caller closes the events' descriptors).
+pub fn rdpmc_pages_close(sink p: RdpmcPages) eff [Ffi[PerfSys]] {
+    let RdpmcPages { leader, member, length, head: _, tail: _, status: _, errno: _ } = p;
+    if member != PAGE_UNMAPPED {
+        let _ = PerfSys::munmap_address(member, length);
+    }
+    if leader != PAGE_UNMAPPED {
+        let _ = PerfSys::munmap_address(leader, length);
+    }
+}
+
+// `read_page` of the Rust crate: under the page's lock, check the
+// permission, the index and the width, execute the counter instruction and
+// add the kernel's offset to the sign-extended value. The page is copied out
+// before and after the counter read (the second copy is for its lock); the
+// fields come from the first copy.
+fn page_rdpmc(
+    address: u64,
+    inout head: ChunkSeq[u8],
+    inout tail: ChunkSeq[u8],
+    is_aarch64: bool
+) -> PageReading eff [Ffi[PerfSys], Ffi[PmcSys]] {
+    for attempt in 0..PAGE_RETRIES {
+        PerfSys::copy_header(address, inout head.as_slice_mut());
+        let before = head.as_slice();
+        let seq = read_u32_le(in before, PAGE_LOCK);
+        let caps = read_u64_le(in before, PAGE_CAPABILITIES);
+        let index = read_u32_le(in before, PAGE_INDEX);
+        let width = read_u16_le(in before, PAGE_WIDTH);
+        let offset = wrapping_i64(read_u64_le(in before, PAGE_OFFSET));
+        let enabled = read_u64_le(in before, PAGE_TIME_ENABLED);
+        let running = read_u64_le(in before, PAGE_TIME_RUNNING);
+        let mut status = 0;
+        let mut raw: u64 = 0;
+        if (caps & CAP_USER_RDPMC) == 0 {
+            status = PAGE_NOT_PERMITTED;
+        } else if index == 0 {
+            status = PAGE_NOT_SCHEDULED;
+        } else if is_aarch64 && index > ARMV8_CYCLE_INDEX {
+            status = PAGE_INVALID;
+        } else if width == 0 || width > MAX_COUNTER_BITS {
+            status = PAGE_INVALID;
+        } else {
+            raw = rdpmc_raw(index, is_aarch64);
+        }
+        PmcSys::pmc_fence();
+        PerfSys::copy_header(address, inout tail.as_slice_mut());
+        if read_u32_le(in tail.as_slice(), PAGE_LOCK) == seq {
+            if status != 0 {
+                return page_failed(status);
+            }
+            return PageReading {
+                status: 0,
+                count: wrapping_u64(offset) +% wrapping_u64(sign_extend_pmc(raw, width)),
+                time_enabled: enabled,
+                time_running: running
+            };
+        }
+    }
+    page_failed(PAGE_CONTENDED)
+}
+
+// Both events' readings, or the status of the first page that failed.
+pub copy struct RdpmcRead {
+    pub status: u32,
+    pub count0: u64,
+    pub count1: u64,
+    pub enabled0: u64,
+    pub running0: u64,
+    pub enabled1: u64,
+    pub running1: u64,
+}
+
+fn pair_failed(status: u32) -> RdpmcRead {
+    RdpmcRead { status, count0: 0, count1: 0, enabled0: 0, running0: 0, enabled1: 0, running1: 0 }
+}
+
+// `RdpmcCounters::read`: cycles, then instructions.
+pub fn rdpmc_pages_read(
+    inout p: RdpmcPages,
+    is_aarch64: bool
+) -> RdpmcRead eff [Ffi[PerfSys], Ffi[PmcSys]] {
+    let first = page_rdpmc(p.leader, inout p.head, inout p.tail, is_aarch64);
+    if first.status != 0 {
+        return pair_failed(first.status);
+    }
+    let second = page_rdpmc(p.member, inout p.head, inout p.tail, is_aarch64);
+    if second.status != 0 {
+        return pair_failed(second.status);
+    }
+    RdpmcRead {
+        status: 0,
+        count0: first.count,
+        count1: second.count,
+        enabled0: first.time_enabled,
+        running0: first.time_running,
+        enabled1: second.time_enabled,
+        running1: second.time_running
+    }
+}
+
+// The monotonic clock, in nanoseconds; 0 when it cannot be read.
+pub fn perf_now() -> u64 eff [Ffi[PerfSys]] {
+    let mut ts = PerfTime { sec: 0, nsec: 0 };
+    if PerfSys::clock_gettime(PerfSys::CLOCK_MONOTONIC, inout ts) != 0 {
+        return 0;
+    }
+    ts.sec *% NANOS_PER_SECOND +% ts.nsec
+}
+
+// Why an RDPMC window was not usable, beyond the group provider's codes
+// (the Rust crate's `Unavailable` for it, crates/vesper-bench-pmu/src/rdpmc.rs).
+// The page denies user-space reads: RdpmcNotPermitted, "rdpmc page".
+pub const WINDOW_PAGE_NOT_PERMITTED: u32 = 10;
+// The event is not on a counter: NotScheduled, "rdpmc page".
+pub const WINDOW_PAGE_NOT_SCHEDULED: u32 = 11;
+// InvalidMetadata, "rdpmc page".
+pub const WINDOW_PAGE_INVALID: u32 = 12;
+// The lock never settled: Contended, "rdpmc seqlock".
+pub const WINDOW_PAGE_CONTENDED: u32 = 13;
+// An event was descheduled: NotFullyScheduled, "rdpmc enabled/running".
+pub const WINDOW_PAIR_UNSCHEDULED: u32 = 14;
+// The window took no time: NotFullyScheduled, "window interval".
+pub const WINDOW_INTERVAL: u32 = 15;
+
+fn window_of_page(status: u32) -> u32 {
+    if status == PAGE_NOT_PERMITTED {
+        WINDOW_PAGE_NOT_PERMITTED
+    } else if status == PAGE_NOT_SCHEDULED {
+        WINDOW_PAGE_NOT_SCHEDULED
+    } else if status == PAGE_CONTENDED {
+        WINDOW_PAGE_CONTENDED
+    } else {
+        WINDOW_PAGE_INVALID
+    }
+}
+
+// The edges of an RDPMC window. The begin edge's `time_enabled` and
+// `time_running` carry the monotonic start (taken before the read, as the
+// Rust crate takes its `Instant`); the end edge's carry the nanoseconds
+// between that start and the end read.
+pub fn rdpmc_begin_edge(
+    inout p: RdpmcPages,
+    is_aarch64: bool
+) -> GroupEdge eff [Ffi[PerfSys], Ffi[PmcSys]] {
+    let start = perf_now();
+    let r = rdpmc_pages_read(inout p, is_aarch64);
+    if r.status != 0 {
+        return edge_failed(window_of_page(r.status), 0);
+    }
+    GroupEdge {
+        read: GroupRead {
+            ok: true,
+            count0: r.count0,
+            count1: r.count1,
+            time_enabled: start,
+            time_running: start
+        },
+        status: WINDOW_OK,
+        errno: 0
+    }
+}
+
+// The counts since `before` (`after_window` of the Rust crate, in its order:
+// the read, the scheduling of both events, then `checked_delta`).
+pub fn rdpmc_end_edge(
+    inout p: RdpmcPages,
+    is_aarch64: bool,
+    before: GroupRead
+) -> GroupEdge eff [Ffi[PerfSys], Ffi[PmcSys]] {
+    let r = rdpmc_pages_read(inout p, is_aarch64);
+    if r.status != 0 {
+        return edge_failed(window_of_page(r.status), 0);
+    }
+    let nanos = perf_now() -% before.time_enabled;
+    if r.enabled0 != r.running0 || r.enabled1 != r.running1 {
+        return edge_failed(WINDOW_PAIR_UNSCHEDULED, 0);
+    }
+    if r.count0 < before.count0 || r.count1 < before.count1 {
+        return edge_failed(WINDOW_REGRESSION, 0);
+    }
+    if nanos == 0 {
+        return edge_failed(WINDOW_INTERVAL, 0);
+    }
+    let cycles = r.count0 -% before.count0;
+    let instructions = r.count1 -% before.count1;
+    if cycles == 0 || instructions == 0 {
+        return edge_failed(WINDOW_NO_EVENTS, 0);
+    }
+    GroupEdge {
+        read: GroupRead {
+            ok: true,
+            count0: cycles,
+            count1: instructions,
+            time_enabled: nanos,
+            time_running: nanos
+        },
+        status: WINDOW_OK,
+        errno: 0
+    }
+}
+
 // Whether this build of the library reaches the Linux perf interface.
 pub fn perf_linux() -> bool {
     true

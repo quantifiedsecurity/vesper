@@ -231,6 +231,9 @@ LOOM_CRATES = {
                 "perf-linux.vsys",
                 "perf-macos.vsys",
                 "perf-windows.vsys",
+                "pmc-linux.vsys",
+                "pmc-macos.vsys",
+                "pmc-windows.vsys",
             ],
         ),
         struct(
@@ -249,7 +252,11 @@ LOOM_CRATES = {
             name = "provider_package",
             directory = "vesper/kpc/provider",
             deps = ["//crates/vesper-bench-pmu:events_port_package"],
-            vsys = ["kpc.vsys"],
+            vsys = [
+                "kpc-linux.vsys",
+                "kpc-macos.vsys",
+                "kpc-windows.vsys",
+            ],
         ),
         struct(
             name = "rdpmc_package",

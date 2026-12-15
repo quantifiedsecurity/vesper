@@ -3,9 +3,16 @@
 // `observed_error_outcome` and `completion_json`/`invocation_json`.
 use @vesper/bench::{PortError};
 use @vesper/bench-kernel::KernelError;
+use @vesper/bench-kpc::{
+    KPC_FAULT_ACTIVE, KPC_FAULT_EXHAUSTED, KPC_FAULT_INTERVAL, KPC_FAULT_READ, KPC_FAULT_REGRESSION,
+    KPC_FAULT_STALE, KPC_FAULT_WRONG_THREAD
+};
 use @vesper/bench-pmu::{
-    WINDOW_DISABLE, WINDOW_ENABLE, WINDOW_NOT_SCHEDULED, WINDOW_READ_IDS, WINDOW_READ_LENGTH,
-    WINDOW_READ_METADATA, WINDOW_READ_OS, WINDOW_REGRESSION
+    PAGES_MMAP, PAGES_SIZE, PerfGroup, RdpmcPages, WINDOW_DISABLE, WINDOW_ENABLE, WINDOW_INTERVAL,
+    WINDOW_NOT_SCHEDULED, WINDOW_PAGE_CONTENDED, WINDOW_PAGE_INVALID, WINDOW_PAGE_NOT_PERMITTED,
+    WINDOW_PAGE_NOT_SCHEDULED, WINDOW_PAIR_UNSCHEDULED, WINDOW_READ_IDS, WINDOW_READ_LENGTH,
+    WINDOW_READ_METADATA, WINDOW_OK, WINDOW_READ_OS, WINDOW_REGRESSION, rdpmc_begin_edge,
+    rdpmc_pages_errno, rdpmc_pages_map, rdpmc_pages_status
 };
 use @vesper/bench-time::{Fault, Observed};
 use @vesper/tool-bench-kit::{Arm, Completion, Failure, Invocation, Report};
@@ -69,9 +76,62 @@ pub fn fault_unavailable(f: Fault) -> Unavailable {
         unavailable(Reason::CounterRegression, in "counter delta")
     } else if s == WINDOW_NOT_SCHEDULED {
         unavailable(Reason::NotFullyScheduled, in "window enabled/running")
+    } else if s == WINDOW_PAGE_NOT_PERMITTED {
+        unavailable(Reason::RdpmcNotPermitted, in "rdpmc page")
+    } else if s == WINDOW_PAGE_NOT_SCHEDULED {
+        unavailable(Reason::NotScheduled, in "rdpmc page")
+    } else if s == WINDOW_PAGE_INVALID {
+        unavailable(Reason::InvalidMetadata, in "rdpmc page")
+    } else if s == WINDOW_PAGE_CONTENDED {
+        unavailable(Reason::Contended, in "rdpmc seqlock")
+    } else if s == WINDOW_PAIR_UNSCHEDULED {
+        unavailable(Reason::NotFullyScheduled, in "rdpmc enabled/running")
+    } else if s == WINDOW_INTERVAL || s == KPC_FAULT_INTERVAL {
+        unavailable(Reason::NotFullyScheduled, in "window interval")
+    } else if s == KPC_FAULT_WRONG_THREAD {
+        unavailable(Reason::WrongProcessOrThread, in "owning thread")
+    } else if s == KPC_FAULT_ACTIVE {
+        unavailable(Reason::InvalidState, in "before_window")
+    } else if s == KPC_FAULT_EXHAUSTED {
+        unavailable(Reason::Exhausted, in "window generation")
+    } else if s == KPC_FAULT_STALE {
+        unavailable(Reason::ForeignOrStaleToken, in "after_window")
+    } else if s == KPC_FAULT_READ {
+        unavailable(Reason::OsError, in "kpc_get_thread_counters")
+    } else if s == KPC_FAULT_REGRESSION {
+        unavailable(Reason::CounterRegression, in "counter delta")
     } else {
         unavailable(Reason::NoEvents, in "window hardware events")
     }
+}
+
+// `RdpmcCounters::open` after the events opened: map the two pages and
+// verify one real read of each. `ok` says whether they are usable; the
+// pages are the caller's to close either way.
+pub fn open_rdpmc_pages(
+    in group: PerfGroup,
+    aarch64: bool,
+    inout ok: bool,
+    inout why: Unavailable
+) -> RdpmcPages eff [Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys]] {
+    let mut mapped = rdpmc_pages_map(in group);
+    ok = false;
+    let status = rdpmc_pages_status(in mapped);
+    if status == PAGES_SIZE {
+        why = unavailable(Reason::OsError, in "page size");
+        return mapped;
+    }
+    if status == PAGES_MMAP {
+        why = os_unavailable(in "perf mmap", widen_u64(rdpmc_pages_errno(in mapped)));
+        return mapped;
+    }
+    let first = rdpmc_begin_edge(inout mapped, aarch64);
+    if first.status != WINDOW_OK {
+        why = fault_unavailable(Fault { phase: 0, status: first.status, errno: first.errno });
+        return mapped;
+    }
+    ok = true;
+    mapped
 }
 
 fn arm_word(arm: Arm) -> Str {
