@@ -11,6 +11,52 @@ use tls::{TlsClient, TlsError};
 const H2: &[u8] = b"h2";
 const RECORD_BYTES: usize = 16384;
 
+#[test]
+fn broker_chain_requires_matching_identity_time_and_anchor() {
+    use peer::VALID_TIME;
+    const BEFORE_VALIDITY: u64 = 1_500_000_000;
+    const AFTER_VALIDITY: u64 = 2_000_000_000;
+    for algorithm in [&PKCS_ED25519, &PKCS_ECDSA_P256_SHA256] {
+        let (_, other) = peer::chain(algorithm);
+        for (name, time, wrong_root, valid) in [
+            (HOST, VALID_TIME, false, true),
+            ("127.0.0.1", VALID_TIME, false, true),
+            ("127.0.0.2", VALID_TIME, false, false),
+            ("wrong.example", VALID_TIME, false, false),
+            (HOST, VALID_TIME, true, false),
+            (HOST, BEFORE_VALIDITY, false, false),
+            (HOST, AFTER_VALIDITY, false, false),
+        ] {
+            let (mut server, anchor) = peer::chain(algorithm);
+            let ca = if wrong_root { &other } else { &anchor };
+            let mut trust = tls::trust_store_new(false);
+            assert!(tls::trust_store_anchor(&mut trust, ca.der()));
+            let mut client =
+                tls::tls_client_trusted(name.as_bytes(), &[], &mut trust, time).unwrap();
+            deliver(&mut server, &mut client);
+            let reply = flight(&mut server);
+            let result = reply.chunks(17).try_for_each(|chunk| {
+                tls::tls_feed(&mut client, chunk).map(|data| assert!(data.is_empty()))
+            });
+            if valid {
+                result.unwrap();
+                assert!(tls::tls_connected(&client));
+                deliver(&mut server, &mut client);
+                assert!(!server.is_handshaking());
+                assert_eq!(server.server_name(), (name == HOST).then_some(HOST));
+            } else {
+                assert_eq!(
+                    result,
+                    Err(TlsError::CertificateMismatch),
+                    "{name} at {time}"
+                );
+                assert!(tls::tls_closed(&client));
+                assert!(tls::tls_drain(&mut client).is_empty());
+            }
+        }
+    }
+}
+
 fn deliver(server: &mut ServerConnection, client: &mut TlsClient) -> bool {
     let bytes = tls::tls_drain(client);
     let mut remaining = bytes.as_slice();

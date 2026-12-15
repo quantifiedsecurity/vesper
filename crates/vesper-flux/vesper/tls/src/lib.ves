@@ -1,13 +1,16 @@
 // @export abi 4
-// TLS 1.3 for stream transports. Trust is scoped to a preconfigured
-// DER leaf and its public key. No ambient trust store or name lookup.
+// TLS 1.3 with either a pinned leaf/key or explicit broker trust roots.
+pub use @vesper/warp-tls::authenticate::{
+    TrustStore, trust_store_new, trust_store_anchor, trust_store_crl
+};
+use @vesper/warp-tls::authenticate::{verified_key};
 use @vesper/crypto::{CryptoError, ct_eq, random, wipe, zeros};
 use @vesper/warp-tls::schedule::{
     HandshakeKeys, application, discard_handshake, discard_traffic, finished, handshake,
     public_share, verify_certificate, verify_finished
 };
 use @vesper/warp-tls::wire::{
-    WireError, parse_server_hello, parse_certificate, parse_certificate_verify, parse_finished,
+    WireError, parse_server_hello, parse_chain, parse_certificate_verify, parse_finished,
     finished as finished_message, stream_client_hello, RANDOM_LEN, SHARE_LEN, SERVER_HELLO,
     ENCRYPTED_EXTENSIONS, CERTIFICATE, CERTIFICATE_VERIFY, FINISHED
 };
@@ -51,6 +54,11 @@ const ED_BYTES: u64 = 32;
 
 pub struct TlsClient {
     phase: u64,
+    trust: TrustStore,
+    reference_name: ChunkSeq[u8],
+    now_secs: u64,
+    chain: ChunkSeq[u8],
+    spans: ChunkSeq[u64],
     host_cert: ChunkSeq[u8],
     public_key: ChunkSeq[u8],
     alpn: ChunkSeq[u8],
@@ -89,6 +97,11 @@ fn start(
     );
     TlsClient {
         phase: SERVER_HELLO,
+        trust: trust_store_new(false),
+        reference_name: ChunkSeq::new[u8](),
+        now_secs: 0,
+        chain: ChunkSeq::new[u8](),
+        spans: ChunkSeq::new[u64](),
         host_cert: copy_bytes(in cert),
         public_key: copy_bytes(in key),
         alpn: copy_bytes(in alpn),
@@ -144,6 +157,31 @@ pub fn tls_client(
     client
 }
 
+// Authenticate against externally provisioned roots at Unix time now_secs.
+// Retain the original reference separately because IP addresses omit SNI.
+pub fn tls_client_trusted(
+    in host: Slice[u8],
+    in alpn: Slice[u8],
+    inout trust: TrustStore,
+    now_secs: u64
+) -> TlsClient eff [Ffi[Crypto], Fail[TlsError]] {
+    if host.try_get(0) == Option::None {
+        Fail::raise(TlsError::BadConfiguration);
+    }
+    let mut client = handle Fail[WireError] in {
+        start_checked(in host, in alpn, in "".as_bytes(), in "".as_bytes())
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(TlsError::BadConfiguration),
+    };
+    // Transfer the configured store only once ClientHello construction succeeds.
+    client.trust = replace(inout trust, trust_store_new(false));
+    client.reference_name.extend(in host);
+    client.now_secs = now_secs;
+    hello_record(inout client.outgoing, in client.transcript.as_slice());
+    client
+}
+
 pub fn tls_connected(in client: TlsClient) -> bool {
     client.phase == ACTIVE
 }
@@ -152,11 +190,13 @@ pub fn tls_closed(in client: TlsClient) -> bool {
     client.phase == CLOSED
 }
 
-pub fn tls_drain(inout client: TlsClient) -> ChunkSeq[u8] {
+pub fn tls_drain(inout client.{outgoing}: TlsClient) -> ChunkSeq[u8] {
     replace(inout client.outgoing, ChunkSeq::new[u8]())
 }
 
-fn retire(inout client: TlsClient) eff [Ffi[Crypto]] {
+fn retire(
+    inout client.{phase, private, hs, send, recv, pending, incoming, transcript}: TlsClient
+) eff [Ffi[Crypto]] {
     client.phase = CLOSED;
     wipe(inout client.private.as_slice_mut());
     client.private.clear();
@@ -270,13 +310,30 @@ fn process_message(
         extensions(in msg, in client.alpn.as_slice());
         client.phase = CERTIFICATE;
     } else if kind == CERTIFICATE {
-        let leaf = parse_certificate(in msg);
-        if !ct_eq(in leaf.as_slice(), in client.host_cert.as_slice()) {
+        let leaf = parse_chain(in msg, inout client.spans);
+        if client.reference_name.len() > 0 {
+            client.chain.extend(in msg);
+        } else if !ct_eq(in leaf.as_slice(), in client.host_cert.as_slice()) {
             Fail::raise(TlsError::CertificateMismatch);
         }
         client.phase = CERTIFICATE_VERIFY;
     } else if kind == CERTIFICATE_VERIFY {
         let cv = parse_certificate_verify(in msg);
+        if client.reference_name.len() > 0 {
+            client
+                .public_key = verified_key(
+                    in client.chain.as_slice(),
+                    in client.spans.as_slice(),
+                    in client.trust,
+                    in client.reference_name.as_slice(),
+                    client.now_secs,
+                    cv.scheme
+                );
+            client.chain.clear();
+            if client.public_key.try_get(0) == Option::None {
+                Fail::raise(TlsError::CertificateMismatch);
+            }
+        }
         let valid = verify_certificate(
             cv.scheme,
             true,

@@ -64,6 +64,7 @@ struct Broker {
     controller: u16,
     port: u16,
     cert: Vec<u8>,
+    anchor: Vec<u8>,
     public_key: Vec<u8>,
     launch: Command,
     _dir: tempfile::TempDir,
@@ -105,9 +106,16 @@ fn start(existing_controller: Option<u16>) -> Broker {
         .expect("set VESPER_KAFKA_HOME to the Apache Kafka distribution");
     let dir = tempfile::tempdir().unwrap();
     let key = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::default();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca.distinguished_name
+        .push(rcgen::DnType::CommonName, "Kafka test CA");
+    let ca_key = KeyPair::generate().unwrap();
+    let anchor = ca.self_signed(&ca_key).unwrap().der().to_vec();
+    let issuer = rcgen::Issuer::new(ca, ca_key);
     let cert = CertificateParams::new(vec![HOST.into()])
         .unwrap()
-        .self_signed(&key)
+        .signed_by(&key, &issuer)
         .unwrap();
     let pem = dir.path().join("server.pem");
     std::fs::write(&pem, format!("{}{}", key.serialize_pem(), cert.pem())).unwrap();
@@ -183,6 +191,7 @@ auto.create.topics.enable=false
         controller,
         launch,
         port,
+        anchor,
         cert: cert.der().to_vec(),
         public_key: key.public_key_raw().to_vec(),
         _dir: dir,
@@ -272,12 +281,17 @@ impl Connection {
             .add(&std::net::Ipv6Addr::LOCALHOST.octets(), 0, 0)
             .unwrap();
         endpoints.add(&ip.octets(), broker.port, 0).unwrap();
-        let channel = channel::channel_connect(
+        let mut trust = channel::trust_store_new(false);
+        assert!(channel::trust_store_anchor(&mut trust, &broker.anchor));
+        let channel = channel::channel_connect_trusted(
             &endpoints,
             TIMEOUT_MS,
             HOST.as_bytes(),
-            &broker.cert,
-            &broker.public_key,
+            &mut trust,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
             CLIENT_ID,
             Some(mode),
             USER.as_bytes(),

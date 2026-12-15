@@ -412,6 +412,41 @@ fn session_negotiates_before_replaying_requests_without_sasl() {
         broker(rustls::StreamOwned::new(peer.server, server));
     });
     let mut session = connect(&endpoints, &peer.der, &peer.public).unwrap();
+    replay_session(&mut session);
+    worker.join().unwrap();
+}
+
+#[test]
+fn trusted_session_negotiates_and_replays_kafka() {
+    let mut endpoints = channel::endpoints_new();
+    let listener = local_endpoint(&mut endpoints);
+    let (server, anchor) = peer::chain(&PKCS_ECDSA_P256_SHA256);
+    let worker = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(TIMEOUT)).unwrap();
+        broker(rustls::StreamOwned::new(server, tcp));
+    });
+    let mut trust = channel::trust_store_new(false);
+    assert!(channel::trust_store_anchor(&mut trust, anchor.der()));
+    let mut session = channel::channel_connect_trusted(
+        &endpoints,
+        TIMEOUT_MS,
+        HOST.as_bytes(),
+        &mut trust,
+        peer::VALID_TIME,
+        REPLAY_CLIENT,
+        None,
+        &[],
+        &[],
+        0,
+        MAX_REPLY,
+    )
+    .unwrap();
+    replay_session(&mut session);
+    worker.join().unwrap();
+}
+
+fn replay_session(session: &mut channel::Channel) {
     let mut trace = TRACE;
     // Discovery has already exchanged the first pair.
     frame(&mut trace);
@@ -423,7 +458,6 @@ fn session_negotiates_before_replaying_requests_without_sasl() {
     }
     assert!(trace.is_empty());
     session.close();
-    worker.join().unwrap();
 }
 
 #[test]

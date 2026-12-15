@@ -9,9 +9,19 @@ Flux already routes Kafka request framing, response parsing, consumer protocol a
 | `@vesper/flux-compression` | Pure Vesper Snappy raw decoding and Xerial framing, LZ4 frames, gzip and DEFLATE, and Zstandard frames with optional raw or trained dictionaries. All decoders take a decompressed byte limit. |
 | `@vesper/flux-sasl` | Kafka PLAIN and non-channel-bound SCRAM-SHA-256/512. The caller sets the PBKDF2 work limit. |
 | `@vesper/flux-auth` | Kafka SASL handshake, correlation checks, PLAIN and SCRAM exchanges, and verification of the server response. The state machine owns the nonce. Pass the complete response without the length prefix to `auth_next`. An empty next request signals success. Discard the exchange on error. |
-| `@vesper/flux-tls` | Stream TLS 1.3 with X25519 and AES-128-GCM, optional ALPN, record fragmentation and key updates. Callers supply an authenticated leaf DER and its P-256 or Ed25519 public key for the requested host. This profile has no CA chain or hostname validator. |
+| `@vesper/flux-tls` | Stream TLS 1.3 with X25519 and AES-128-GCM, optional ALPN, record fragmentation and key updates. Callers can pin a leaf and key or authenticate a chain against explicit trust anchors, a DNS name or IP address, and Unix time. |
 | `@vesper/flux-pulse` | Linux epoll I/O through Pulse on a host-connected TCP descriptor. The caller retains the descriptor and closes the Pulse handle before releasing it. |
 | `@vesper/flux-channel` | TLS over Pulse for one outstanding Kafka request at a time. Vesper performs the handshake and record I/O, bounds the response and checks correlation IDs. Call `channel_negotiate` to cache broker API ranges before `channel_authenticate` drives PLAIN or SCRAM. Unsupported API versions fail before transmission. Transport errors retire the stream. |
+
+For chain authentication, create a fresh store with `trust_store_new`, add
+externally trusted DER roots with `trust_store_anchor`, and supply CRLs
+with `trust_store_crl` if required. Check each insertion result. Pass the
+store, original broker name and current Unix time in seconds to
+`tls_client_trusted` or `channel_connect_trusted`. ClientHello construction
+moves the store into the connection on success. Rebuild it for each attempt.
+Warp and Aegis validate the path and broker identity before Flux verifies
+the handshake signature. No system trust store is loaded. The pinned
+constructors retain their original behavior.
 
 `channel_connect` tries the resolved addresses in order under one TCP timeout, sets TCP_NODELAY, negotiates broker API versions and optionally performs SASL. TLS or Kafka setup failure closes the connection and returns the error without trying another peer.
 

@@ -5,9 +5,10 @@ use @vesper/flux-pulse::{
     Socket, SocketError, LENGTH_SIZE, kafka_request_id, kafka_response_size, socket_attach,
     socket_close, socket_read, socket_write
 };
+pub use @vesper/flux-tls::{TrustStore, trust_store_new, trust_store_anchor, trust_store_crl};
 use @vesper/flux-tls::{
-    TlsClient, TlsError, tls_client, tls_close, tls_closed, tls_connected, tls_drain, tls_feed,
-    tls_send
+    tls_client_trusted, TlsClient, TlsError, tls_client, tls_close, tls_closed, tls_connected,
+    tls_drain, tls_feed, tls_send
 };
 
 use @vesper/flux-wire::KwErr;
@@ -384,6 +385,27 @@ fn secure_socket(
     in pinned_der: Slice[u8],
     in pinned_public: Slice[u8]
 ) -> Channel eff [Ffi[FluxTcp], Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+    let mut unused = trust_store_new(false);
+    secure_socket_policy(
+        in endpoints,
+        timeout_ms,
+        in host,
+        in pinned_der,
+        in pinned_public,
+        inout unused,
+        Option::None
+    )
+}
+
+fn secure_socket_policy(
+    in endpoints: Endpoints,
+    timeout_ms: i32,
+    in host: Slice[u8],
+    in pinned_der: Slice[u8],
+    in pinned_public: Slice[u8],
+    inout trust: TrustStore,
+    now: Option[u64]
+) -> Channel eff [Ffi[FluxTcp], Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
     let fd = connect_any(in endpoints, timeout_ms);
     let enabled = ENABLED;
     let (rc, code) = FluxTcp::setsockopt(
@@ -398,7 +420,18 @@ fn secure_socket(
         Fail::raise(transport(code));
     }
     let mut channel = handle Fail[ChannelError] in {
-        channel_open(fd, timeout_ms, in host, in pinned_der, in pinned_public)
+        let mut attached = attach_policy(
+            fd,
+            timeout_ms,
+            in host,
+            in host[0..0],
+            in pinned_der,
+            in pinned_public,
+            inout trust,
+            now
+        );
+        let _ = drive(inout attached, Operation::ChannelHandshake, in host[0..0], 0);
+        attached
     } with {
         return value => value,
         raise(error, _) => {
@@ -423,13 +456,46 @@ pub fn channel_connect(
     max_rounds: u64,
     max_response: u64
 ) -> Channel eff [Ffi[FluxTcp], Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
-    let mut channel = secure_socket(
+    let channel = secure_socket(in endpoints, timeout_ms, in host, in pinned_der, in pinned_public);
+    kafka_start(sink channel, in client, mechanism, in user, in password, max_rounds, max_response)
+}
+
+// The caller supplies an independent trust store and verification time per connection.
+pub fn channel_connect_trusted(
+    in endpoints: Endpoints,
+    timeout_ms: i32,
+    in host: Slice[u8],
+    inout trust: TrustStore,
+    now_secs: u64,
+    in client: Slice[u8],
+    mechanism: Option[Mechanism],
+    in user: Slice[u8],
+    in password: Slice[u8],
+    max_rounds: u64,
+    max_response: u64
+) -> Channel eff [Ffi[FluxTcp], Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+    let channel = secure_socket_policy(
         in endpoints,
         timeout_ms,
         in host,
-        in pinned_der,
-        in pinned_public
+        in host[0..0],
+        in host[0..0],
+        inout trust,
+        Option::Some(now_secs)
     );
+    kafka_start(sink channel, in client, mechanism, in user, in password, max_rounds, max_response)
+}
+
+fn kafka_start(
+    sink attached: Channel,
+    in client: Slice[u8],
+    mechanism: Option[Mechanism],
+    in user: Slice[u8],
+    in password: Slice[u8],
+    max_rounds: u64,
+    max_response: u64
+) -> Channel eff [Ffi[FluxTcp], Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+    let mut channel = attached;
     let startup: Result[(), ChannelError] = handle Fail[ChannelError] in {
         let _ = channel_negotiate(inout channel, FIRST_CORRELATION, in client, max_response);
         match mechanism {
@@ -492,6 +558,29 @@ pub fn stream_attach(
     in pinned_der: Slice[u8],
     in pinned_public: Slice[u8]
 ) -> Channel eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    let mut unused = trust_store_new(false);
+    attach_policy(
+        fd,
+        timeout_ms,
+        in host,
+        in alpn,
+        in pinned_der,
+        in pinned_public,
+        inout unused,
+        Option::None
+    )
+}
+
+fn attach_policy(
+    fd: i32,
+    timeout_ms: i32,
+    in host: Slice[u8],
+    in alpn: Slice[u8],
+    in pinned_der: Slice[u8],
+    in pinned_public: Slice[u8],
+    inout trust: TrustStore,
+    now: Option[u64]
+) -> Channel eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
     let mut socket = handle Fail[SocketError] in {
         socket_attach(fd, timeout_ms)
     } with {
@@ -499,7 +588,10 @@ pub fn stream_attach(
         raise(error, _) => Fail::raise(ChannelError::ChannelTransport { error }),
     };
     let startup: Result[TlsClient, TlsError] = handle Fail[TlsError] in {
-        tls_client(in host, in alpn, in pinned_der, in pinned_public)
+        match now {
+            Option::Some(time) => tls_client_trusted(in host, in alpn, inout trust, time),
+            Option::None => tls_client(in host, in alpn, in pinned_der, in pinned_public),
+        }
     } with {
         return value => Result::Ok(value),
         raise(error, _) => Result::Err(error),
