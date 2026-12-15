@@ -2,13 +2,13 @@
 // dispatches, yields and finishes. The simulator owns ordering and rounds.
 use @vesper/simpulse::{
     Ev, Kernel, kernel_new, kernel_replay, kernel_spawn, kernel_next_task, kernel_yield_task,
-    kernel_finish, kernel_unconsumed
+    kernel_finish, kernel_unconsumed, kernel_mismatch, kernel_is_complete
 };
 use @vesper/json-doc::json::{
     ARRAY, Doc, entries, entry_key, entry_value, failed, item, items, kind, parse, put, put_u64,
     root, str_is, u64_value, unique_field
 };
-use self::{PluginEvent, JournalRun};
+use self::{PluginEvent, JournalRun, JournalStep, JournalInspection};
 use self::binary::{MAX_BINARY, CONFIG, BOUNDS, INVALID, INVALID_JOURNAL, BAD_VERSION, PREEMPTED};
 use self::instances::{Runtime};
 use self::batch::{Queue, step, cancel};
@@ -24,6 +24,8 @@ const SPAWN: u64 = 0;
 const DISPATCH: u64 = 1;
 const YIELD: u64 = 2;
 const FINISH: u64 = 9;
+// Code::ReplayMismatch from the SimPulse kernel.
+const MISMATCH: u64 = 10;
 const VERSION_KEY: Str = "version";
 const SEED_KEY: Str = "seed";
 const EVENTS_KEY: Str = "events";
@@ -159,6 +161,62 @@ fn read(in source: Slice[u8]) -> Kernel eff [Fail[u64]] {
     kernel_replay(seed, in events.as_slice())
 }
 
+fn tenant(in q: Queue, job: u64) -> u64 {
+    match q.work.try_get(job) {
+        Option::Some(v) => v.guest.tenant,
+        Option::None => 0,
+    }
+}
+
+// The kernel cursor advances only on success. Capture rejected operations
+// immediately, before another transition can replace the mismatch.
+fn observe(
+    in k: Kernel,
+    inout steps: Slice[JournalStep],
+    at: u64,
+    kind: u64,
+    code: u64,
+    task: u64,
+    job: u64,
+    owner: u64
+) {
+    if at >= steps.len() {
+        return;
+    }
+    let index = if code == 0 { k.cursor -% 1 } else { k.cursor };
+    let mut step = JournalStep {
+        kind,
+        code,
+        job,
+        tenant: owner,
+        task,
+        round: 0,
+        index,
+        expected: false,
+        expected_kind: 0,
+        expected_task: 0,
+        expected_at_ns: 0,
+        expected_round: 0
+    };
+    if code == MISMATCH {
+        let actual = kernel_mismatch(in k);
+        step.task = actual.task;
+        step.round = actual.b;
+        if let Option::Some(event) = k.expected.try_get(index) {
+            step.expected = true;
+            step.expected_kind = event.kind;
+            step.expected_task = event.task;
+            step.expected_at_ns = event.a;
+            step.expected_round = event.b;
+        }
+    } else if code == 0 && kind == DISPATCH {
+        if let Option::Some(event) = k.expected.try_get(index) {
+            step.round = event.b;
+        }
+    }
+    steps.try_set(at, step);
+}
+
 // A failed transition leaves SimPulse's replay cursor unchanged. The
 // hosted scheduler still drains every guest, using its usual fallback
 // on each iteration where the simulator cannot dispatch a runnable task.
@@ -168,15 +226,19 @@ fn run(
     inout k: Kernel,
     recording: bool,
     inout dst: ChunkSeq[u8],
-    inout trace: Slice[PluginEvent]
-) -> JournalRun eff [Fail[u64]] {
+    inout trace: Slice[PluginEvent],
+    inout steps: Slice[JournalStep]
+) -> JournalInspection eff [Fail[u64]] {
     if q.progress.epoch != 0 || q.progress.remaining != q.progress.admitted {
         return Fail::raise(CONFIG);
     }
+    let mut n: u64 = 0;
     let mut faults: u64 = 0;
     let mut tasks = ChunkSeq::new[u64]();
     for i in 0..q.progress.admitted {
         let created = kernel_spawn(inout k);
+        observe(in k, inout steps, n, SPAWN, created.code, created.value, i, tenant(in q, i));
+        n = n +% 1;
         if created.code != 0 {
             faults = faults +% 1;
         } else {
@@ -190,6 +252,8 @@ fn run(
     loop {
         let next = kernel_next_task(inout k);
         if next.code != 0 {
+            observe(in k, inout steps, n, DISPATCH, next.code, next.task, MAX_JOBS, 0);
+            n = n +% 1;
             faults = faults +% 1;
         }
         if q.progress.remaining == 0 {
@@ -205,18 +269,27 @@ fn run(
         } else {
             MAX_JOBS
         };
-        if picked && recording {
-            write_event(in k, inout dst);
+        let owner = tenant(in q, index);
+        if picked {
+            observe(in k, inout steps, n, DISPATCH, next.code, next.task, index, owner);
+            n = n +% 1;
+            if recording {
+                write_event(in k, inout dst);
+            }
         }
         let event = step(inout h, inout q, index);
         trace.try_set(count, event);
         count = count +% 1;
         if picked {
-            let settled = if event.job == index && event.status == PREEMPTED {
+            let preempted = event.job == index && event.status == PREEMPTED;
+            let settled = if preempted {
                 kernel_yield_task(inout k, next.task, true)
             } else {
                 kernel_finish(inout k, next.task, true)
             };
+            let kind = if preempted { YIELD } else { FINISH };
+            observe(in k, inout steps, n, kind, settled.code, next.task, index, owner);
+            n = n +% 1;
             if settled.code != 0 {
                 faults = faults +% 1;
             } else if recording {
@@ -228,7 +301,13 @@ fn run(
             return Fail::raise(BOUNDS);
         }
     }
-    JournalRun { count, faults, unconsumed: kernel_unconsumed(in k) }
+    JournalInspection {
+        count,
+        faults,
+        unconsumed: kernel_unconsumed(in k),
+        steps: n,
+        complete: kernel_is_complete(in k)
+    }
 }
 
 pub fn record(
@@ -239,7 +318,16 @@ pub fn record(
 ) -> ChunkSeq[u8] eff [Fail[u64]] {
     let mut k = kernel_new(seed);
     let mut dst = header(seed);
-    let result = run(inout h, inout q, inout k, true, inout dst, inout trace);
+    let mut steps = ChunkSeq::new[JournalStep]();
+    let result = run(
+        inout h,
+        inout q,
+        inout k,
+        true,
+        inout dst,
+        inout trace,
+        inout steps.as_slice_mut()
+    );
     if result.faults != 0 {
         return Fail::raise(INVALID);
     }
@@ -256,7 +344,25 @@ pub fn playback(
     in source: Slice[u8],
     inout trace: Slice[PluginEvent]
 ) -> JournalRun eff [Fail[u64]] {
+    let mut steps = ChunkSeq::new[JournalStep]();
+    let result = inspect_replay(
+        inout h,
+        inout q,
+        in source,
+        inout trace,
+        inout steps.as_slice_mut()
+    );
+    JournalRun { count: result.count, faults: result.faults, unconsumed: result.unconsumed }
+}
+
+pub fn inspect_replay(
+    inout h: Runtime,
+    inout q: Queue,
+    in source: Slice[u8],
+    inout trace: Slice[PluginEvent],
+    inout steps: Slice[JournalStep]
+) -> JournalInspection eff [Fail[u64]] {
     let mut k = read(in source);
     let mut dst = ChunkSeq::new[u8]();
-    run(inout h, inout q, inout k, false, inout dst, inout trace)
+    run(inout h, inout q, inout k, false, inout dst, inout trace, inout steps)
 }

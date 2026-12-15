@@ -15,11 +15,15 @@ const BUDGET: u64 = 50_000_000;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_journal {
     use super::*;
+    use vesper_nexus::SimPulseFault;
     use vesper_nexus::interpreter::{
-        BAD_VERSION, BOUNDS, CONFIG, INVALID_JOURNAL, OK, PREEMPTED, PluginEvent, PluginHost,
-        PluginRequest, wasm_admit, wasm_cancel, wasm_destroy, wasm_host, wasm_instantiate,
-        wasm_play_journal, wasm_progress, wasm_record_journal,
+        BAD_VERSION, BOUNDS, CONFIG, INVALID_JOURNAL, JOURNAL_DISPATCH, JOURNAL_FINISH,
+        JOURNAL_MISMATCH, JOURNAL_SPAWN, JOURNAL_TASK_RUNNING, JOURNAL_YIELD, JournalStep, OK,
+        PREEMPTED, PluginEvent, PluginHost, PluginRequest, wasm_admit, wasm_cancel, wasm_destroy,
+        wasm_host, wasm_inspect_replay, wasm_instantiate, wasm_play_journal, wasm_progress,
+        wasm_record_journal,
     };
+    use vesper_simpulse::Error;
 
     const SLOTS: u64 = 4;
     const EMPTY: PluginEvent = PluginEvent {
@@ -62,6 +66,204 @@ mod native_journal {
                 _ => SliceEvent::Trapped { tenant, slice },
             };
             assert_eq!(observed, *original);
+        }
+    }
+
+    fn blank_step() -> JournalStep {
+        JournalStep {
+            kind: 0,
+            code: 0,
+            job: 0,
+            tenant: 0,
+            task: 0,
+            round: 0,
+            index: 0,
+            expected: Default::default(),
+            expected_kind: 0,
+            expected_task: 0,
+            expected_at_ns: 0,
+            expected_round: 0,
+        }
+    }
+
+    fn fields(event: &TraceEvent) -> (u64, u64, u64, u64) {
+        match event {
+            TraceEvent::Spawn { task, at_ns } => (JOURNAL_SPAWN, task.get(), *at_ns, 0),
+            TraceEvent::Dispatch { task, at_ns, round } => {
+                (JOURNAL_DISPATCH, task.get(), *at_ns, *round)
+            }
+            TraceEvent::Yield { task, at_ns } => (JOURNAL_YIELD, task.get(), *at_ns, 0),
+            TraceEvent::Finish { task, at_ns } => (JOURNAL_FINISH, task.get(), *at_ns, 0),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn compare_fault(step: &JournalStep, fault: &SimPulseFault) {
+        let error = match fault {
+            SimPulseFault::Spawn { job, error } => {
+                assert_eq!((step.kind, step.job), (JOURNAL_SPAWN, *job as u64));
+                error
+            }
+            SimPulseFault::Dispatch(error) => {
+                assert_eq!(step.kind, JOURNAL_DISPATCH);
+                error
+            }
+            SimPulseFault::Yield { task, error } => {
+                assert_eq!((step.kind, step.task), (JOURNAL_YIELD, task.get()));
+                error
+            }
+            SimPulseFault::Finish { task, error } => {
+                assert_eq!((step.kind, step.task), (JOURNAL_FINISH, task.get()));
+                error
+            }
+        };
+        match error {
+            Error::ReplayMismatch {
+                index,
+                expected,
+                actual,
+            } => {
+                assert_eq!((step.code, step.index), (JOURNAL_MISMATCH, *index as u64));
+                assert_eq!((step.kind, step.task, 0, step.round), fields(actual));
+                assert_eq!(step.expected.get(), expected.is_some());
+                if let Some(expected) = expected {
+                    assert_eq!(
+                        (
+                            step.expected_kind,
+                            step.expected_task,
+                            step.expected_at_ns,
+                            step.expected_round
+                        ),
+                        fields(expected)
+                    );
+                }
+            }
+            Error::TaskStillRunning(task) => {
+                assert_eq!((step.code, step.task), (JOURNAL_TASK_RUNNING, task.get()));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn inspect(jobs: &[Job], journal: &Journal) -> Vec<JournalStep> {
+        let mut reference = SimPulseScheduler::replay(journal.clone()).unwrap();
+        let expected = run_with(jobs, &mut reference);
+        let (mut host, requests) = prepare(jobs);
+        let mut trace = vec![EMPTY; expected.trace.len()];
+        // A slice has one dispatch and one settlement at most. The final
+        // poll can also fail if the last settlement was rejected.
+        const MAX_TRANSITIONS_PER_SLICE: usize = 2;
+        let mut steps =
+            vec![blank_step(); jobs.len() + trace.len() * MAX_TRANSITIONS_PER_SLICE + 1];
+        let json = journal.to_json().unwrap();
+        let result =
+            wasm_inspect_replay(&mut host, json.as_bytes(), &mut trace, &mut steps).unwrap();
+        assert_eq!(result.count as usize, trace.len());
+        compare_trace(&trace, &expected);
+        assert_eq!(result.complete.get(), reference.is_complete());
+        assert_eq!(result.faults as usize, reference.faults().len());
+        assert_eq!(
+            wasm_progress(&host).violations,
+            u64::from(expected.violations)
+        );
+        let remaining = match reference.finish_replay() {
+            Ok(()) => 0,
+            Err(Error::ReplayUnconsumed { remaining }) => remaining,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(result.unconsumed as usize, remaining);
+        assert!(result.steps as usize <= steps.len());
+        steps.truncate(result.steps as usize);
+        let mut faults = reference.faults().iter();
+        let mut dispatches = reference.dispatches().iter();
+        let mut cursor = 0;
+        for step in &steps {
+            if step.kind == JOURNAL_SPAWN {
+                let task = reference.task_of(step.job as usize).map(|id| id.get());
+                assert_eq!(task, (step.code == OK).then_some(step.task));
+                assert_eq!(step.tenant, jobs[step.job as usize].0);
+            }
+            if step.code != OK {
+                compare_fault(step, faults.next().unwrap());
+                continue;
+            }
+            assert_eq!(step.index as usize, cursor);
+            assert_eq!(
+                (step.kind, step.task, 0, step.round),
+                fields(&journal.events[cursor])
+            );
+            cursor += 1;
+            if step.kind == JOURNAL_DISPATCH {
+                let (task, tenant) = dispatches.next().unwrap();
+                assert_eq!((step.task, step.tenant), (task.get(), *tenant));
+            }
+        }
+        assert!(faults.next().is_none() && dispatches.next().is_none());
+        assert_eq!(cursor + remaining, journal.events.len());
+        for (r, usage) in requests.into_iter().zip(expected.usage) {
+            let state = wasm_destroy(&mut host, r.id).unwrap();
+            assert_eq!(state.consumed, usage.fuel_consumed);
+        }
+        steps
+    }
+
+    #[test]
+    fn inspection_reports_the_exact_rejected_transitions() {
+        let short = [(71, scenario::HAPPY, 0, BUDGET)];
+        let long = [(71, scenario::SPIN, 700, BUDGET)];
+        let mut recorder = SimPulseScheduler::new(5);
+        run_with(&long, &mut recorder);
+        let journal = recorder.journal();
+        inspect(&long, journal);
+        let rejected = inspect(&short, journal);
+        assert!(
+            rejected
+                .iter()
+                .any(|s| s.kind == JOURNAL_FINISH && s.code == JOURNAL_MISMATCH)
+        );
+        assert!(rejected.iter().any(|s| s.code == JOURNAL_TASK_RUNNING));
+        let mut brief = SimPulseScheduler::new(5);
+        run_with(&short, &mut brief);
+        let rejected = inspect(&long, brief.journal());
+        assert!(
+            rejected
+                .iter()
+                .any(|s| s.kind == JOURNAL_YIELD && s.code == JOURNAL_MISMATCH)
+        );
+        for prefix in [0, 1] {
+            let mut truncated = journal.clone();
+            truncated.events.truncate(prefix);
+            let rejected = inspect(&long, &truncated);
+            assert_eq!(rejected[prefix].code, JOURNAL_MISMATCH);
+            assert!(!rejected[prefix].expected.get());
+        }
+        let mut changed = journal.clone();
+        let TraceEvent::Dispatch { round, at_ns, .. } = &mut changed.events[1] else {
+            panic!()
+        };
+        *round += 1;
+        *at_ns += 1;
+        inspect(&long, &changed);
+    }
+
+    #[test]
+    fn short_inspection_buffers_keep_the_prefix_and_leave_dispatch_unchanged() {
+        let mut recorder = SimPulseScheduler::new(42);
+        let expected = run_with(&JOBS, &mut recorder);
+        let steps = inspect(&JOBS, recorder.journal());
+        let source = recorder.journal().to_json().unwrap();
+        for limit in [0, 1, steps.len() - 1] {
+            let (mut host, requests) = prepare(&JOBS);
+            let mut trace = vec![EMPTY; expected.trace.len()];
+            let mut prefix = vec![blank_step(); limit];
+            let result =
+                wasm_inspect_replay(&mut host, source.as_bytes(), &mut trace, &mut prefix).unwrap();
+            assert_eq!(result.steps as usize, steps.len());
+            assert_eq!(prefix, steps[..limit]);
+            compare_trace(&trace, &expected);
+            for r in requests {
+                wasm_destroy(&mut host, r.id).unwrap();
+            }
         }
     }
 

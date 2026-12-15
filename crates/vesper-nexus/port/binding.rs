@@ -91,6 +91,23 @@ impl Abi for HandleRun {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JournalInspection { pub count: u64, pub faults: u64, pub unconsumed: u64, pub steps: u64, pub complete: bool }
+
+impl Abi for JournalInspection {
+    const WORDS: usize = 5;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.count, &mut out[0..]);
+        Abi::put(&self.faults, &mut out[1..]);
+        Abi::put(&self.unconsumed, &mut out[2..]);
+        Abi::put(&self.steps, &mut out[3..]);
+        Abi::put(&self.complete, &mut out[4..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        JournalInspection { count: Abi::get(&words[0..]), faults: Abi::get(&words[1..]), unconsumed: Abi::get(&words[2..]), steps: Abi::get(&words[3..]), complete: Abi::get(&words[4..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JournalRun { pub count: u64, pub faults: u64, pub unconsumed: u64 }
 
 impl Abi for JournalRun {
@@ -102,6 +119,30 @@ impl Abi for JournalRun {
     }
     fn get(words: &[u64]) -> Self {
         JournalRun { count: Abi::get(&words[0..]), faults: Abi::get(&words[1..]), unconsumed: Abi::get(&words[2..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JournalStep { pub kind: u64, pub code: u64, pub job: u64, pub tenant: u64, pub task: u64, pub round: u64, pub index: u64, pub expected: bool, pub expected_kind: u64, pub expected_task: u64, pub expected_at_ns: u64, pub expected_round: u64 }
+
+impl Abi for JournalStep {
+    const WORDS: usize = 12;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.kind, &mut out[0..]);
+        Abi::put(&self.code, &mut out[1..]);
+        Abi::put(&self.job, &mut out[2..]);
+        Abi::put(&self.tenant, &mut out[3..]);
+        Abi::put(&self.task, &mut out[4..]);
+        Abi::put(&self.round, &mut out[5..]);
+        Abi::put(&self.index, &mut out[6..]);
+        Abi::put(&self.expected, &mut out[7..]);
+        Abi::put(&self.expected_kind, &mut out[8..]);
+        Abi::put(&self.expected_task, &mut out[9..]);
+        Abi::put(&self.expected_at_ns, &mut out[10..]);
+        Abi::put(&self.expected_round, &mut out[11..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        JournalStep { kind: Abi::get(&words[0..]), code: Abi::get(&words[1..]), job: Abi::get(&words[2..]), tenant: Abi::get(&words[3..]), task: Abi::get(&words[4..]), round: Abi::get(&words[5..]), index: Abi::get(&words[6..]), expected: Abi::get(&words[7..]), expected_kind: Abi::get(&words[8..]), expected_task: Abi::get(&words[9..]), expected_at_ns: Abi::get(&words[10..]), expected_round: Abi::get(&words[11..]) }
     }
 }
 
@@ -3264,6 +3305,17 @@ pub mod repr {
         pub live: u64,
     }
 
+    /// Mirror of the Vesper copy struct `JournalInspection` (5 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct JournalInspection {
+        pub count: u64,
+        pub faults: u64,
+        pub unconsumed: u64,
+        pub steps: u64,
+        pub complete: vesper_port_abi::Word<bool>,
+    }
+
     /// Mirror of the Vesper copy struct `JournalRun` (3 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3271,6 +3323,24 @@ pub mod repr {
         pub count: u64,
         pub faults: u64,
         pub unconsumed: u64,
+    }
+
+    /// Mirror of the Vesper copy struct `JournalStep` (12 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct JournalStep {
+        pub kind: u64,
+        pub code: u64,
+        pub job: u64,
+        pub tenant: u64,
+        pub task: u64,
+        pub round: u64,
+        pub index: u64,
+        pub expected: vesper_port_abi::Word<bool>,
+        pub expected_kind: u64,
+        pub expected_task: u64,
+        pub expected_at_ns: u64,
+        pub expected_round: u64,
     }
 
     /// Mirror of the Vesper copy struct `KvRun` (8 words).
@@ -3793,6 +3863,37 @@ impl repr::HandleRun {
     }
 }
 
+// The mirror of `JournalInspection` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::JournalInspection>() == 5 * 8);
+    assert!(core::mem::align_of::<repr::JournalInspection>() == 8);
+    assert!(core::mem::offset_of!(repr::JournalInspection, count) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::JournalInspection, faults) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::JournalInspection, unconsumed) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::JournalInspection, steps) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::JournalInspection, complete) == 4 * 8);
+};
+
+// SAFETY: `repr::JournalInspection` is `#[repr(C)]`, 5 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::JournalInspection {
+    const WORDS: usize = 5;
+}
+
+impl repr::JournalInspection {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &JournalInspection) -> Self {
+        let mut words = [0u64; 5];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> JournalInspection {
+        <JournalInspection as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 // The mirror of `JournalRun` has exactly the Vesper layout.
 const _: () = {
     assert!(core::mem::size_of::<repr::JournalRun>() == 3 * 8);
@@ -3819,6 +3920,44 @@ impl repr::JournalRun {
     /// The Rust value of the mirror.
     pub fn to_value(&self) -> JournalRun {
         <JournalRun as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `JournalStep` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::JournalStep>() == 12 * 8);
+    assert!(core::mem::align_of::<repr::JournalStep>() == 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, kind) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, code) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, job) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, tenant) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, task) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, round) == 5 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, index) == 6 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, expected) == 7 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, expected_kind) == 8 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, expected_task) == 9 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, expected_at_ns) == 10 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, expected_round) == 11 * 8);
+};
+
+// SAFETY: `repr::JournalStep` is `#[repr(C)]`, 12 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::JournalStep {
+    const WORDS: usize = 12;
+}
+
+impl repr::JournalStep {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &JournalStep) -> Self {
+        let mut words = [0u64; 12];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> JournalStep {
+        <JournalStep as Abi>::get(vesper_port_abi::mirror_words(self))
     }
 }
 
@@ -4891,7 +5030,9 @@ const _: () = assert!(<BlobSlot as Abi>::WORDS == 6);
 const _: () = assert!(<FilterMetrics as Abi>::WORDS == 5);
 const _: () = assert!(<FuelChargeResult as Abi>::WORDS == 4);
 const _: () = assert!(<HandleRun as Abi>::WORDS == 6);
+const _: () = assert!(<JournalInspection as Abi>::WORDS == 5);
 const _: () = assert!(<JournalRun as Abi>::WORDS == 3);
+const _: () = assert!(<JournalStep as Abi>::WORDS == 12);
 const _: () = assert!(<KvRun as Abi>::WORDS == 8);
 const _: () = assert!(<PluginCall as Abi>::WORDS == 6);
 const _: () = assert!(<PluginEvent as Abi>::WORDS == 6);
@@ -4994,6 +5135,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_filter_text(text: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_host(result: *mut u64, bytes: *mut u64, capacity: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_import_storage(result: *mut u64, owner: *mut u64, shared: *mut u64, name: *mut u64, bytes: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wasm_inspect_replay(result: *mut u64, h: *mut u64, source: *mut u64, trace: *mut u64, steps: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_install_elements(owner: *mut u64, name: *mut u64, bytes: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_instantiate(h: *mut u64, tenant: i64, budget: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_instantiate_component(h: *mut u64, component: i64, tenant: i64, budget: i64, fail: *mut u64) -> i64;
@@ -5389,6 +5531,21 @@ pub fn wasm_import_storage(owner: &CoreInstance, shared: &mut CoreStore, name: &
         0 => Ok(unsafe { CoreInstance::from_words(&result[0..]) }),
         1 => Err(<u64 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_nexus_wasm_import_storage"),
+    }
+}
+
+/// Calls `wasm_inspect_replay` of the Vesper library `nexus` (`vesper_nexus_wasm_inspect_replay`).
+pub fn wasm_inspect_replay(h: &mut PluginHost, source: &[u8], trace: &mut [repr::PluginEvent], steps: &mut [repr::JournalStep]) -> Result<repr::JournalInspection, u64> {
+    let mut result = [0u64; 5];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_inspect_replay` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(source, |view_source| vesper_port_abi::with_mirror_slice_mut(trace, |view_trace| vesper_port_abi::with_mirror_slice_mut(steps, |view_steps| unsafe { vesper_nexus_wasm_inspect_replay(result.as_mut_ptr(), h.words.as_mut_ptr(), view_source, view_trace, view_steps, fail.as_mut_ptr()) })));
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::JournalInspection>(&result[0..])),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_inspect_replay"),
     }
 }
 

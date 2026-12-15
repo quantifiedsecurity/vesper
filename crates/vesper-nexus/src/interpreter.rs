@@ -118,6 +118,12 @@
 //! replay faults and unconsumed events, and falls back to round robin
 //! if a diverged replay no longer dispatches a runnable task. Both fill
 //! the supplied trace. `wasm_progress().epoch` gives the length used.
+//! `wasm_inspect_replay` also writes the attempted transitions in order.
+//! Its `steps` count includes any suffix beyond the caller's buffer.
+//! `complete` reports SimPulse completion independently of host fallback.
+//! For replay mismatches, `index` is the zero-based journal position.
+//! The actual transition uses `task` and `round`, with scheduler time zero.
+//! The expected fields describe the entry there when `expected` is set.
 //!
 //! `wasm_job` links one plugin invocation for a caller-driven scheduler.
 //! Call `wasm_poll` with the same slot and ticket arrays until its status
@@ -205,6 +211,19 @@ impl BlobSlot {
         }
     }
 }
+
+pub use crate::binding::{
+    repr::{JournalInspection, JournalStep},
+    wasm_inspect_replay,
+};
+
+// Transition kinds and error codes from the SimPulse kernel.
+pub const JOURNAL_SPAWN: u64 = 0;
+pub const JOURNAL_DISPATCH: u64 = 1;
+pub const JOURNAL_YIELD: u64 = 2;
+pub const JOURNAL_FINISH: u64 = 9;
+pub const JOURNAL_TASK_RUNNING: u64 = 4;
+pub const JOURNAL_MISMATCH: u64 = 10;
 
 pub const OK: u64 = 0;
 pub const INVALID: u64 = 1;
