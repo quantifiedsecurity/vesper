@@ -97,9 +97,11 @@ session bytes, so subsequent polls leave the prior batch intact. Use
 `event_bytes` for a span and `next_field` on a copy of the headers or
 trailers cursor. Repeated names keep their wire order.
 
-Open a WebTransport stream with `warp_wt_open`. Drain its headers through
-the HTTP scheduler before writing opaque bytes with `packet_wt_write` or
-`warp_wt_write`. Read with `warp_wt_read` and end the sending half with
+Open a WebTransport stream with `warp_wt_open`. The first write flushes
+the queued stream header through the HTTP scheduler. Both `packet_wt_write` and
+`warp_wt_write` can consume zero application bytes under backpressure.
+For `warp_wt_write`, deliver all `wire` bytes even when `bytes` is zero.
+Retry only the unconsumed payload. Read with `warp_wt_read` and end the sending half with
 `warp_wt_finish`. To cancel, pass a 32-bit application code to
 `warp_wt_reset` for the sending half or `warp_wt_stop_sending` for the
 receiving half. Poll to send the resulting QUIC control frames.

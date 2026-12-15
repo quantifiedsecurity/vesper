@@ -484,7 +484,7 @@ test {
         false
     }
 
-    fn loopback(wt: bool) -> bool eff [Fail[WarpError]] {
+    fn loopback(wt: bool, immediate: bool) -> bool eff [Fail[WarpError]] {
         let cfg = config();
         let client = transport(false, params(), params(), 16);
         let server = transport(true, params(), params(), 16);
@@ -599,7 +599,40 @@ test {
             Result::Ok(v) => v,
             Result::Err(_) => return false,
         };
-        if !exchange(inout cd, inout c, inout sd, inout s) {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(64, 0);
+        if immediate {
+            match warp_wt_write(
+                inout sd,
+                inout s.conn,
+                stream,
+                in "wt".as_bytes(),
+                inout bytes[0..0]
+            ) {
+                Result::Ok(w) => {
+                    if w.bytes != 0 || w.wire != 0 {
+                        return false;
+                    }
+                },
+                Result::Err(_) => return false,
+            }
+        } else if !exchange(inout cd, inout c, inout sd, inout s) {
+            return false;
+        }
+        let w = match warp_wt_write(
+            inout sd,
+            inout s.conn,
+            stream,
+            in "wt".as_bytes(),
+            inout bytes.as_slice_mut()
+        ) {
+            Result::Ok(v) => v,
+            Result::Err(_) => return false,
+        };
+        if w.bytes != 2 || warp_receive(inout cd.io, in bytes[0..w.wire]) != Result::Ok(()) {
+            return false;
+        }
+        if immediate && !exchange(inout cd, inout c, inout sd, inout s) {
             return false;
         }
         let mut sessions = warp_events(inout c.conn);
@@ -611,21 +644,7 @@ test {
         {
             return false;
         }
-        let mut bytes = ChunkSeq::new[u8]();
-        bytes.resize(64, 0);
-        let w = match warp_wt_write(
-            inout sd,
-            inout s.conn,
-            stream,
-            in "wt".as_bytes(),
-            inout bytes.as_slice_mut()
-        ) {
-            Result::Ok(v) => v,
-            Result::Err(_) => return false,
-        };
-        if w.bytes != 2
-            || warp_receive(inout cd.io, in bytes[0..w.wire]) != Result::Ok(())
-            || warp_wt_finish(inout sd, inout s.conn, stream) != Result::Ok(())
+        if warp_wt_finish(inout sd, inout s.conn, stream) != Result::Ok(())
             || !exchange(inout cd, inout c, inout sd, inout s)
         {
             return false;
@@ -634,12 +653,30 @@ test {
             Result::Ok(r) => r,
             Result::Err(_) => return false,
         };
+        if !bytes[0..read.bytes].eq(in "wt".as_bytes()) {
+            return false;
+        }
+        // When payload arrived with the stream signal, the session
+        // reader returns its buffered bytes before the later FIN.
+        if immediate {
+            if read.fin {
+                return false;
+            }
+            match warp_wt_read(inout cd, inout c.conn, stream, inout bytes.as_slice_mut()) {
+                Result::Ok(end) => {
+                    if !end.fin || end.bytes != 0 {
+                        return false;
+                    }
+                },
+                Result::Err(_) => return false,
+            }
+        } else if !read.fin {
+            return false;
+        }
         // The server finished its half. The client's sending half is
         // still live and can end with an application reset.
         let code: u32 = 31;
-        if !read.fin
-            || !bytes[0..read.bytes].eq(in "wt".as_bytes())
-            || warp_wt_session_of(in c.conn, stream) != Option::Some(id)
+        if warp_wt_session_of(in c.conn, stream) != Option::Some(id)
             || warp_wt_stop_sending(inout cd, inout c.conn, stream, code) != Result::Ok(())
             || warp_wt_reset(inout cd, inout c.conn, stream, code) != Result::Ok(())
             || warp_wt_session_of(in c.conn, stream) != Option::None
@@ -657,7 +694,7 @@ test {
 
     fn test_fragmented_qpack_request_and_response() -> bool {
         handle Fail[WarpError] in {
-            loopback(false)
+            loopback(false, false)
         } with {
             return ok => ok,
             raise(_, _) => false,
@@ -666,7 +703,16 @@ test {
 
     fn test_webtransport_connect_server_stream_and_fin() -> bool {
         handle Fail[WarpError] in {
-            loopback(true)
+            loopback(true, false)
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_webtransport_write_before_poll_and_retry() -> bool {
+        handle Fail[WarpError] in {
+            loopback(true, true)
         } with {
             return ok => ok,
             raise(_, _) => false,

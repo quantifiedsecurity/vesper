@@ -385,15 +385,30 @@ pub fn warp_wt_write(
     in data: Slice[u8],
     inout dst: Slice[u8]
 ) -> Result[WtTransfer, SessionError] {
-    match wt_can_write(in c.sess, in c.r#out, in c.pool, id) {
+    let queued = match wt_can_write(in c.sess, in c.r#out, in c.pool, id) {
         Result::Err(e) => return Result::Err(e),
-        Result::Ok(queued) => {
-            if queued {
-                return Result::Err(SessionError::NotReady);
-            }
-        },
+        Result::Ok(value) => value,
+    };
+    let mut prefix: u64 = 0;
+    if queued {
+        prefix = flush(inout d, inout c, inout dst);
+        match wt_can_write(in c.sess, in c.r#out, in c.pool, id) {
+            Result::Ok(false) => {},
+            Result::Err(e) if prefix == 0 => return Result::Err(e),
+            _ => return Result::Ok(WtTransfer { bytes: 0, wire: prefix, fin: false }),
+        }
     }
-    let w = warp_write(inout d.io, id, in data, inout dst);
+    let end = dst.len();
+    let w = warp_write(inout d.io, id, in data, inout dst[prefix..end]);
+    // The scheduler may have committed other streams before reaching a
+    // stopped stream. Deliver those frames first. The error is sticky.
+    if prefix != 0
+        && (w.status == FLUSH_STATUS_RESET
+            || w.status == FLUSH_STATUS_CLOSED
+            || w.status == FLUSH_STATUS_UNKNOWN)
+    {
+        return Result::Ok(WtTransfer { bytes: 0, wire: prefix, fin: false });
+    }
     if w.status == FLUSH_STATUS_RESET {
         let _ = wt_on_write_reset(inout c.sess, in c.pool, id, w.code);
         return Result::Err(SessionError::StreamReset(w.code));
@@ -401,7 +416,7 @@ pub fn warp_wt_write(
     if w.status == FLUSH_STATUS_CLOSED || w.status == FLUSH_STATUS_UNKNOWN {
         return Result::Err(SessionError::Connection);
     }
-    Result::Ok(WtTransfer { bytes: w.len, wire: w.used, fin: false })
+    Result::Ok(WtTransfer { bytes: w.len, wire: prefix +% w.used, fin: false })
 }
 
 pub fn warp_wt_finish(inout d: Driver, inout c: ConnCore, id: u64) -> Result[Unit, SessionError] {
