@@ -7,7 +7,10 @@ use @vesper/cranelift-native::api::{
     seal_all_blocks, sig_new, sig_param, sig_return, switch_to_block, ty_i128, ty_i64, Module
 };
 use @vesper/codegen-export-glue::{F_BOX_COUNTER, F_BOX_FREE, F_SEQ_COUNTER, define_export_glue};
-use @vesper/codegen-numeric::alloc_stats::{ALLOC_STATS_SYMBOL, ALLOC_STATS_WORDS, STATS_WORD_BYTES};
+use @vesper/codegen-numeric::alloc_stats::{
+    ALLOC_STATS_SYMBOL, ALLOC_STATS_WORDS, STATS_WORD_BYTES, alloc_stats_getter_name,
+    alloc_stats_of, alloc_stats_read
+};
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use super::{MALFORMED, NO_CALLEE, Reader, SET, UNKNOWN_FUNCTION, at64};
@@ -28,7 +31,8 @@ use super::declare::{Declared, Exports};
 //         words of tests/self_host_codegen_export/words.rs, as a string;
 //     optionally one more word, 1 for `vesper build --lib --alloc-stats`:
 //         the library exports the cumulative allocation counters
-//         (`vesper_alloc_stats`, @vesper/codegen-numeric alloc_stats.ves).
+//         (`vesper_alloc_stats` and its four word getters, @vesper/codegen-numeric
+//         alloc_stats.ves).
 //         A request that ends after the v2 section asks for none.
 
 const WIDE_MISMATCH: Str = "': 128-bit export entry does not match the function's signature";
@@ -131,7 +135,8 @@ pub fn prime_counters(inout m: Module, in req: Slice[u8], in r: Reader) -> Chunk
         return module_failure(in m, in GLUE_FAILED);
     }
     // Before the walk, so the runtimes it defines find the counters.
-    if expects_alloc_stats(in req, in r)
+    let alloc_stats = expects_alloc_stats(in req, in r);
+    if alloc_stats
         && !define_zeroed_data(
             inout m,
             in ALLOC_STATS_SYMBOL,
@@ -141,7 +146,37 @@ pub fn prime_counters(inout m: Module, in req: Slice[u8], in r: Reader) -> Chunk
     {
         return module_failure(in m, in GLUE_FAILED);
     }
+    if alloc_stats {
+        for slot in 0..ALLOC_STATS_WORDS {
+            if !define_alloc_stats_getter(inout m, slot) {
+                return module_failure(in m, in GLUE_FAILED);
+            }
+        }
+    }
     ChunkSeq::new[u8]()
+}
+
+// The exported function `alloc_stats_getter_name(slot)`: no arguments, the
+// word `slot` of `vesper_alloc_stats` as an i64.
+fn define_alloc_stats_getter(inout m: Module, slot: u64) -> bool {
+    let data = match alloc_stats_of(inout m) {
+        Some(data) => data,
+        None => return false,
+    };
+    let sig = sig_new(inout m, call_conv_default());
+    sig_return(inout m, sig, ty_i64());
+    let name = alloc_stats_getter_name(slot);
+    let id = declare_function(inout m, in name.as_bytes(), linkage_export(), sig);
+    let mut b = match builder_new(in m, sig) {
+        Option::Some(b) => b,
+        Option::None => return false,
+    };
+    let block = create_block(inout b);
+    switch_to_block(inout b, block);
+    let word = alloc_stats_read(inout b, in m, data, slot);
+    ins_return1(inout b, word);
+    seal_all_blocks(inout b);
+    define_function(inout m, id, sink b)
 }
 
 // One parameter of a wide entry: whether the export symbol takes it as a

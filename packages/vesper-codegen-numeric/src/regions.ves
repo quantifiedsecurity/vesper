@@ -6,6 +6,10 @@ use @vesper/cranelift-native::api::{
     ins_trap, ins_umax, ins_ushr_imm, mem_trusted, module_get_function, switch_to_block, trap_user,
     ty_i64, use_var, vals1, vals2, vals3, Module, Builder
 };
+use self::alloc_stats::{
+    alloc_stats_allocated, alloc_stats_freed, alloc_stats_freed_if_set, alloc_stats_of,
+    alloc_stats_reallocated
+};
 use self::rt::{
     no_vals, rt_call, rt_call1, rt_entry, rt_finish, rt_import, rt_k, rt_local, rt_message,
     rt_numbered, rt_sig, rt_text
@@ -159,6 +163,8 @@ fn region_function_params(i: u32) -> u32 {
 }
 
 struct RegionImports {
+    // The cumulative counters of `build --lib --alloc-stats`, when declared.
+    stats: Option[DataId],
     malloc: FuncId,
     realloc: FuncId,
     free: FuncId,
@@ -195,6 +201,7 @@ pub fn define_region_runtime(inout module: Module) -> bool {
         }
     }
     let imports = RegionImports {
+        stats: alloc_stats_of(inout module),
         malloc: rt_import(inout module, in "malloc".as_bytes(), 1, true),
         realloc: rt_import(inout module, in "realloc".as_bytes(), 2, true),
         free: rt_import(inout module, in "free".as_bytes(), 1, false),
@@ -426,6 +433,7 @@ fn rg_reserve(
     let old_base = rg_ld(inout builder, record, ptr_off);
     let args = vals2(old_base, bytes);
     let new_base = rt_call1(inout builder, inout module, imports.realloc, in args.as_slice());
+    alloc_stats_reallocated(inout builder, in module, imports.stats, bytes);
     rg_fault_if_zero(inout builder, inout module, in imports, new_base, F_MEMORY);
     rg_st(inout builder, new_base, record, ptr_off);
     rg_st(inout builder, new_cap, record, cap_off);
@@ -443,6 +451,7 @@ fn rg_open(
     let size = rt_k(inout builder, R_RECORD);
     let args = vals1(size);
     let rec = rt_call1(inout builder, inout module, imports.malloc, in args.as_slice());
+    alloc_stats_allocated(inout builder, in module, imports.stats, size);
     rg_fault_if_zero(inout builder, inout module, in imports, rec, F_MEMORY);
     let zero = rt_k(inout builder, 0);
     // Every word of the record, offsets 0..R_RECORD step 8.
@@ -511,9 +520,11 @@ fn rg_close(
         let array = rg_ld(inout builder, record, off);
         let args = vals1(array);
         rt_call(inout builder, inout module, imports.free, in args.as_slice());
+        alloc_stats_freed_if_set(inout builder, in module, imports.stats, array);
     }
     let args = vals1(record);
     rt_call(inout builder, inout module, imports.free, in args.as_slice());
+    alloc_stats_freed(inout builder, in module, imports.stats);
     ins_jump0(inout builder, done);
     switch_to_block(inout builder, done);
     rg_ret0(inout builder);
@@ -553,6 +564,7 @@ fn rg_alloc(
     switch_to_block(inout builder, alloc_block);
     let args = vals1(cap);
     let chunk = rt_call1(inout builder, inout module, imports.malloc, in args.as_slice());
+    alloc_stats_allocated(inout builder, in module, imports.stats, cap);
     rg_fault_if_zero(inout builder, inout module, in imports, chunk, F_MEMORY);
     rg_st(inout builder, chunk, record, R_BASE);
     ins_jump0(inout builder, ready_block);

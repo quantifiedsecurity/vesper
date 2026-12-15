@@ -6,6 +6,9 @@ use @vesper/cranelift-native::api::{
     ins_store, ins_trap, ins_udiv, ins_uload32, ins_uload8, ins_urem, module_get_function,
     switch_to_block, trap_user, ty_i64, vals1, vals2, vals3, Module, Builder
 };
+use self::alloc_stats::{
+    alloc_stats_allocated, alloc_stats_freed, alloc_stats_of, alloc_stats_reallocated
+};
 use self::regions::{define_region_runtime};
 use self::rt::{
     no_vals, rt_call, rt_call1, rt_entry, rt_finish, rt_import, rt_k, rt_local, rt_message,
@@ -53,6 +56,8 @@ fn tiled_fault_text(i: u32) -> Str {
 }
 
 struct TiledImports {
+    // The cumulative counters of `build --lib --alloc-stats`, when declared.
+    stats: Option[DataId],
     malloc: FuncId,
     realloc: FuncId,
     free: FuncId,
@@ -93,6 +98,7 @@ pub fn define_tiled_runtime(inout module: Module) -> bool {
     }
     let region_alloc = rt_local(inout module, in "vesper_region_alloc".as_bytes(), 2, true);
     let imports = TiledImports {
+        stats: alloc_stats_of(inout module),
         malloc: rt_import(inout module, in "malloc".as_bytes(), 1, true),
         realloc: rt_import(inout module, in "realloc".as_bytes(), 2, true),
         free: rt_import(inout module, in "free".as_bytes(), 1, false),
@@ -477,6 +483,7 @@ fn tl_ensure_tiles(
     );
     let malloc_args = vals1(alloc_bytes);
     let new_raw = rt_call1(inout builder, inout module, imports.malloc, in malloc_args.as_slice());
+    alloc_stats_allocated(inout builder, in module, imports.stats, alloc_bytes);
     tl_check_non_null(inout builder, inout module, in imports, new_raw, TF_MEMORY);
     let zero = rt_k(inout builder, 0);
     let memset_args = vals3(new_raw, zero, alloc_bytes);
@@ -498,6 +505,7 @@ fn tl_ensure_tiles(
     rt_call(inout builder, inout module, imports.memmove, in memmove_args.as_slice());
     let free_args = vals1(old_raw);
     rt_call(inout builder, inout module, imports.free, in free_args.as_slice());
+    alloc_stats_freed(inout builder, in module, imports.stats);
     ins_jump0(inout builder, after_copy);
     switch_to_block(inout builder, after_copy);
 
@@ -546,6 +554,7 @@ fn tl_ensure_tiles(
         imports.realloc,
         in realloc_args.as_slice()
     );
+    alloc_stats_reallocated(inout builder, in module, imports.stats, new_cold_bytes);
     tl_check_non_null(inout builder, inout module, in imports, new_cold, TF_MEMORY);
     let tail = ins_iadd(inout builder, new_cold, old_cold_bytes);
     let delta_cold = ins_isub(inout builder, new_cold_bytes, old_cold_bytes);
@@ -582,6 +591,7 @@ fn tl_new(
     let record_size = rt_k(inout builder, T_RECORD_BYTES);
     let malloc_args = vals1(record_size);
     let seq = rt_call1(inout builder, inout module, imports.malloc, in malloc_args.as_slice());
+    alloc_stats_allocated(inout builder, in module, imports.stats, record_size);
     tl_check_non_null(inout builder, inout module, in imports, seq, TF_MEMORY);
     let zero = rt_k(inout builder, 0);
     let memset_args = vals3(seq, zero, record_size);

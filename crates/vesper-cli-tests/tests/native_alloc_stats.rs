@@ -90,6 +90,10 @@ fn library(
     let driver = format!(
         "#include <stdio.h>\n#include <stdint.h>\n\
          extern volatile uint64_t vesper_alloc_stats[4] __attribute__((weak));\n\
+         uint64_t vesper_alloc_stats_allocations(void);\n\
+         uint64_t vesper_alloc_stats_reallocations(void);\n\
+         uint64_t vesper_alloc_stats_frees(void);\n\
+         uint64_t vesper_alloc_stats_bytes(void);\n\
          static uint64_t before[4];\n\
          static void since(void) {{ for (int k = 0; k < 4; k++) before[k] = vesper_alloc_stats[k]; }}\n\
          static uint64_t delta(int k) {{ return vesper_alloc_stats[k] - before[k]; }}\n\
@@ -169,6 +173,11 @@ fn counters_see_an_allocation_that_is_freed_inside_the_window() {
   check(vesper_counters_fill(1000) == 499500);
   check(delta(ALLOCATIONS) == 2 && delta(REALLOCATIONS) == 7 && delta(FREES) == 2);
   check(delta(BYTES) == {inline} + {first_buffer} + {growth});
+  /* The word entries a host that only calls functions uses read the same words. */
+  check(vesper_alloc_stats_allocations() == vesper_alloc_stats[ALLOCATIONS]);
+  check(vesper_alloc_stats_reallocations() == vesper_alloc_stats[REALLOCATIONS]);
+  check(vesper_alloc_stats_frees() == vesper_alloc_stats[FREES]);
+  check(vesper_alloc_stats_bytes() == vesper_alloc_stats[BYTES]);
 "#
     );
     library("counters", KERNELS, true, KERNEL_DECLARATIONS, &body);

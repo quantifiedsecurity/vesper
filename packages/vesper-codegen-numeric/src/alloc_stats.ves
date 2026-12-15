@@ -11,11 +11,14 @@
 // module without the symbol gets no extra instruction.
 //
 // The symbol is exported, so a host finds it with `dlsym` and reads the
-// words before and after a window.
+// words before and after a window. A host that can only call a no-argument
+// word entry (`vesper-bench-kernel`'s `WordEntry`) calls the four exported
+// getters instead, one per word (`alloc_stats_getter_name`).
 
 use @vesper/cranelift-native::api::{
-    import_data, ins_atomic_rmw, ins_iadd_imm, ins_iconst, ins_symbol_value, mem_trusted,
-    module_get_data, ty_i64, Builder, DataId, Module, Value
+    cc_ne, import_data, ins_atomic_load, ins_atomic_rmw, ins_iadd_imm, ins_iconst, ins_icmp_imm,
+    ins_select, ins_symbol_value, mem_trusted, module_get_data, ty_i64, Builder, DataId, Module,
+    Value
 };
 
 // The data symbol a host reads.
@@ -28,8 +31,44 @@ pub const SLOT_BYTES: u64 = 3;
 pub const ALLOC_STATS_WORDS: u64 = 4;
 // One word's size in bytes.
 pub const STATS_WORD_BYTES: u64 = 8;
-// `AtomicRmwOp::Add` in the shim's codes.
+// Atomic add in the native backend.
 const ATOMIC_ADD: u32 = 1;
+
+// The exported no-argument function that returns the word `slot`, as a host
+// that only calls word entries reads it.
+pub fn alloc_stats_getter_name(slot: u64) -> Str {
+    if slot == SLOT_ALLOCATIONS {
+        "vesper_alloc_stats_allocations"
+    } else if slot == SLOT_REALLOCATIONS {
+        "vesper_alloc_stats_reallocations"
+    } else if slot == SLOT_FREES {
+        "vesper_alloc_stats_frees"
+    } else {
+        "vesper_alloc_stats_bytes"
+    }
+}
+
+fn alloc_stats_address(
+    inout builder: Builder,
+    in module: Module,
+    data: DataId,
+    slot: u64
+) -> Value {
+    let global = import_data(inout builder, in module, data);
+    let base = ins_symbol_value(inout builder, ty_i64(), global);
+    ins_iadd_imm(inout builder, base, wrapping_i64(slot *% STATS_WORD_BYTES))
+}
+
+// Read each word atomically, just like the live allocation counters.
+pub fn alloc_stats_read(
+    inout builder: Builder,
+    in module: Module,
+    data: DataId,
+    slot: u64
+) -> Value {
+    let address = alloc_stats_address(inout builder, in module, data, slot);
+    ins_atomic_load(inout builder, ty_i64(), mem_trusted(), address)
+}
 
 // The module's counters, when the request declared them.
 pub fn alloc_stats_of(inout module: Module) -> Option[DataId] {
@@ -48,9 +87,7 @@ pub fn alloc_stats_add(
         Some(data) => data,
         None => return,
     };
-    let global = import_data(inout builder, in module, data);
-    let base = ins_symbol_value(inout builder, ty_i64(), global);
-    let address = ins_iadd_imm(inout builder, base, wrapping_i64(slot *% STATS_WORD_BYTES));
+    let address = alloc_stats_address(inout builder, in module, data, slot);
     ins_atomic_rmw(inout builder, ATOMIC_ADD, ty_i64(), mem_trusted(), address, amount);
 }
 
@@ -91,6 +128,26 @@ pub fn alloc_stats_reallocated(
 ) {
     alloc_stats_add_const(inout builder, in module, stats, SLOT_REALLOCATIONS, 1);
     alloc_stats_add(inout builder, in module, stats, SLOT_BYTES, bytes);
+}
+
+// One free of `pointer`, counted only when it is not null: libc `free` of a
+// null pointer frees nothing, and the Rust allocator never saw one.
+pub fn alloc_stats_freed_if_set(
+    inout builder: Builder,
+    in module: Module,
+    stats: Option[DataId],
+    pointer: Value
+) {
+    match stats {
+        Some(_) => {
+            let set = ins_icmp_imm(inout builder, cc_ne(), pointer, 0);
+            let one = ins_iconst(inout builder, ty_i64(), 1);
+            let none = ins_iconst(inout builder, ty_i64(), 0);
+            let counted = ins_select(inout builder, set, one, none);
+            alloc_stats_add(inout builder, in module, stats, SLOT_FREES, counted);
+        },
+        None => {},
+    }
 }
 
 // One free.
