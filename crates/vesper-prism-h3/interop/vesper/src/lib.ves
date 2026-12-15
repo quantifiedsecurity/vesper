@@ -1,0 +1,392 @@
+// @export abi 4 options
+// Loopback peer for the independent h3 and Quinn client. Bind before
+// starting the client so the host can pass it the ephemeral port.
+use @vesper-std/process::monotonic_nanos;
+use @vesper/crypto::{CryptoError, random, zeros, Size};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::{Cipher, WcErr};
+use @vesper/warp-udp::{
+    DatagramError, BoundSocket, ReceivedDatagram, udp_descriptor, udp_local, udp_same_peer
+};
+use @vesper/warp-tls::{
+    QuicTls, BufferError, HandshakeError, ServerSignature, server_chain_new, server_chain_add,
+    quic_tls_close
+};
+use @vesper/warp-tls::channel::{
+    Channel, Progress, ChannelError, channel_admitted, channel_listen, channel_receive,
+    channel_deadline, channel_timeout, channel_dispose, channel_accept
+};
+use @vesper/warp-tls::address::AddressError;
+use @vesper/warp-tls::admission::admit_initial;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::params::TransportParameterError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-router::{
+    RouterCore, RouterLimits, RouteFault, router_core_new, router_core_insert
+};
+use @vesper/prism-target::{TargetLimits, Utf8Policy};
+use @vesper/prism-h3::{ServerCore, server_core_new};
+use @vesper/prism-h3-warp::{
+    prism_start, prism_next, prism_route, prism_respond, headers_new, headers_add
+};
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/prism-h3-endpoint::{EndpointConfig, ORIGINAL_PATH, scheduled_attach, endpoint_dispose};
+use @vesper/prism-h3-endpoint::service::{Service, service_new, service_begin, service_server_poll};
+use @vesper/prism-h3-linux::{Pending, pending_new, prepare_handshake, flush_udp, poll_udp};
+use @vesper/prism-h3-linux::turn::{Target, Targets, accept_udp, receive_udp, send_udp};
+use @vesper-test/prism-warp-peer::fixture::config;
+use @vesper-test/prism-warp-live::{
+    parameters, bind_loopback, close_loopback, MTU, SERVER_ID, HISTORY, INITIAL_RTT_NS,
+    STREAM_SLOTS, RETIRE_NS, ALPN, HTTP_OK
+};
+
+const LOOPBACK: Str = "\x7f\x00\x00\x01";
+const DRAIN_NS: u64 = 200000000;
+const MAX_ROUTES: u64 = 8;
+const MAX_DEPTH: u64 = 8;
+const MAX_MATCH_WORK: u64 = 128;
+const TARGET_LIMIT: u64 = 8192;
+const MAX_QUERY: u64 = 8;
+const GET: Str = "GET";
+const INDEX: Str = "/";
+const USER: Str = "/users/:id";
+const INDEX_BODY: Str = "prism index";
+const JSON_START: Str = "{\"user\":\"";
+const JSON_END: Str = "\"}";
+const CONTENT_TYPE: Str = "Content-Type";
+const JSON_TYPE: Str = "application/json";
+
+pub copy enum ProbeError {
+    ClockUnavailable,
+    ProbeTimeout,
+    BadIdentity,
+    BadRoute,
+    InvalidReply
+}
+
+pub fn bind() -> BoundSocket eff [Ffi[WarpUdp], Fail[DatagramError]] {
+    bind_loopback(in LOOPBACK.as_bytes())
+}
+
+pub fn port(in socket: BoundSocket) -> u16 eff [Ffi[WarpUdp], Fail[DatagramError]] {
+    let local = udp_local(udp_descriptor(in socket));
+    local.port
+}
+
+pub fn close(sink socket: BoundSocket) eff [Ffi[WarpUdp]] {
+    close_loopback(sink socket);
+}
+
+fn now() -> u64 eff [Ffi[StdProcess], Fail[ProbeError]] {
+    match monotonic_nanos() {
+        Option::Some(n) => n,
+        Option::None => Fail::raise(ProbeError::ClockUnavailable),
+    }
+}
+
+fn check(ok: bool, failure: ProbeError) eff [Fail[ProbeError]] {
+    if !ok {
+        Fail::raise(failure);
+    }
+}
+
+fn listen(
+    in socket: BoundSocket,
+    inout bytes: Slice[u8],
+    deadline: u64
+) -> ReceivedDatagram eff [Ffi[WarpUdp], Ffi[StdProcess], Fail[DatagramError], Fail[ProbeError]] {
+    loop {
+        check(now() < deadline, ProbeError::ProbeTimeout);
+        if let Option::Some(packet) = poll_udp(in socket, inout bytes) {
+            return packet;
+        }
+    }
+}
+
+fn route(inout router: RouterCore, in path: Str) -> u64 eff [Fail[RouteFault]] {
+    match router_core_insert(inout router, in GET.as_bytes(), in path.as_bytes()) {
+        Result::Ok(id) => id,
+        Result::Err(err) => Fail::raise(err),
+    }
+}
+
+fn respond(
+    inout service: Service,
+    inout core: ServerCore,
+    in router: RouterCore,
+    user: u64
+) -> u64 eff [Fail[ProbeError]] {
+    let limits = TargetLimits {
+        max_target_bytes: TARGET_LIMIT,
+        max_segments: MAX_DEPTH,
+        max_query_entries: MAX_QUERY,
+        utf8: Utf8Policy::Require
+    };
+    let mut batch = prism_start(inout core);
+    loop {
+        let request = match prism_next(inout batch, inout service.driver, inout core, limits) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        let resolved = match prism_route(
+            inout batch,
+            inout service.driver,
+            inout core,
+            in request,
+            in router
+        ) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let mut response = headers_new();
+        let mut body = ChunkSeq::new[u8]();
+        if resolved.route == user {
+            let index = resolved.captured.try_get(0).unwrap_or(0);
+            check(index > 0 && index < request.target.segments, ProbeError::BadRoute);
+            let start = request.target.ends.try_get(index -% 1).unwrap_or(0);
+            let end = request.target.ends.try_get(index).unwrap_or(0);
+            body.extend(in JSON_START.as_bytes());
+            body.extend(in request.target.bytes[start..end]);
+            body.extend(in JSON_END.as_bytes());
+            headers_add(inout response, in CONTENT_TYPE.as_bytes(), in JSON_TYPE.as_bytes(), false);
+        } else {
+            body.extend(in INDEX_BODY.as_bytes());
+        }
+        check(
+            prism_respond(
+                inout batch,
+                inout service.driver,
+                inout core,
+                request.id,
+                HTTP_OK,
+                in response,
+                in body.as_slice(),
+                false
+            ),
+            ProbeError::InvalidReply
+        );
+    }
+    check(batch.report.reset == 0 && batch.report.failed_requests == 0, ProbeError::InvalidReply);
+    batch.report.answered
+}
+
+fn application(
+    in socket: BoundSocket,
+    in targets: Targets,
+    inout channel: Channel,
+    inout tls: QuicTls,
+    inout pending: Pending,
+    inout service: Service,
+    inout bytes: Slice[u8],
+    deadline: u64,
+    expected: u64
+) -> u64 eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[StdProcess],
+    Fail[CryptoError],
+    Fail[DatagramError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[RouteFault],
+    Fail[ProbeError]
+] {
+    let mut router = router_core_new(RouterLimits {
+        max_routes: MAX_ROUTES,
+        max_route_segments: MAX_DEPTH,
+        max_match_work: MAX_MATCH_WORK
+    });
+    let _ = route(inout router, in INDEX);
+    let user = route(inout router, in USER);
+    let mut core = server_core_new(config());
+    let mut answered: u64 = 0;
+    let mut until = deadline;
+    loop {
+        let time = now();
+        if time >= until {
+            break;
+        }
+        let _ = receive_udp(
+            inout channel,
+            inout service.endpoint,
+            inout tls,
+            in socket,
+            in targets,
+            inout bytes,
+            time
+        );
+        if !service_begin(inout service, time) {
+            break;
+        }
+        let count = respond(inout service, inout core, in router, user);
+        if count > 0 {
+            answered = answered +% count;
+            if answered >= expected {
+                until = time +% DRAIN_NS;
+            }
+        }
+        check(service_server_poll(inout service, inout core), ProbeError::InvalidReply);
+        let _ = send_udp(
+            inout pending,
+            inout channel,
+            inout service.endpoint,
+            in tls,
+            in socket,
+            in targets,
+            time
+        );
+    }
+    answered
+}
+
+pub fn serve(
+    in socket: BoundSocket,
+    in certificate: Slice[u8],
+    in key: Slice[u8],
+    timeout_ns: u64,
+    expected: u64
+) -> u64 eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[StdProcess],
+    Fail[CryptoError],
+    Fail[DatagramError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[RouteFault],
+    Fail[AddressError],
+    Fail[TransportParameterError],
+    Fail[ProbeError]
+] {
+    let deadline = now() +% timeout_ns;
+    let mut bytes = zeros(MTU);
+    let first = listen(in socket, inout bytes.as_slice_mut(), deadline);
+    let mut secret = zeros(Size::SharedSecret);
+    random(inout secret.as_slice_mut());
+    let admitted = admit_initial(
+        in secret.as_slice(),
+        in LOOPBACK.as_bytes(),
+        first.peer.port,
+        in bytes[0..first.size],
+        now(),
+        timeout_ns,
+        timeout_ns
+    );
+    let local = parameters(true, in SERVER_ID.as_bytes(), in admitted.original.as_slice());
+    let targets = Targets {
+        first: Target { path: ORIGINAL_PATH, peer: first.peer },
+        second: Option::None
+    };
+    let mut tls = channel_listen(Cipher::Aes128Gcm);
+    let mut channel = channel_admitted(
+        in tls,
+        in admitted,
+        in SERVER_ID.as_bytes(),
+        MTU,
+        INITIAL_RTT_NS,
+        HISTORY
+    );
+    let mut chain = server_chain_new();
+    check(server_chain_add(inout chain, in certificate), ProbeError::BadIdentity);
+    let mut pending = pending_new(MTU);
+    let mut n = first.size;
+    let mut start: u64 = 0;
+    loop {
+        let time = now();
+        check(time < deadline, ProbeError::ProbeTimeout);
+        if n != 0 {
+            start = channel_receive(inout channel, inout tls, inout bytes[0..n], time);
+            if channel.progress == Progress::AcceptClient {
+                channel_accept(
+                    inout channel,
+                    inout tls,
+                    in ALPN.as_bytes(),
+                    in local.as_slice(),
+                    in chain,
+                    ServerSignature::EcdsaP256,
+                    in key
+                );
+            }
+            if channel.progress == Progress::ChannelDone {
+                break;
+            }
+        }
+        if channel_deadline(in channel) <= time {
+            let _ = channel_timeout(inout channel, time);
+        }
+        let p = prepare_handshake(inout pending, inout channel, in tls, time);
+        if p.len != 0 {
+            let _ = flush_udp(inout pending, p.path, in socket, first.peer);
+        }
+        n = 0;
+        if let Option::Some(packet) = poll_udp(in socket, inout bytes.as_slice_mut()) {
+            if udp_same_peer(packet.peer, first.peer) {
+                n = packet.size;
+            }
+        }
+    }
+    let cfg = EndpointConfig {
+        slots: STREAM_SLOTS,
+        history: HISTORY,
+        mtu: MTU,
+        initial_rtt_ns: INITIAL_RTT_NS,
+        retire_window_ns: RETIRE_NS,
+        key_id: 1
+    };
+    let mut endpoint = scheduled_attach(inout channel, inout tls, in local.as_slice(), cfg, now());
+    // Quinn can coalesce the first request after its Handshake Finished.
+    if start < n {
+        let _ = accept_udp(
+            inout channel,
+            inout endpoint,
+            inout tls,
+            in targets,
+            first.peer,
+            inout bytes[start..n],
+            now()
+        );
+    }
+    let mut service = service_new(sink endpoint, config());
+    let answered = application(
+        in socket,
+        in targets,
+        inout channel,
+        inout tls,
+        inout pending,
+        inout service,
+        inout bytes.as_slice_mut(),
+        deadline,
+        expected
+    );
+    endpoint_dispose(inout service.endpoint);
+    channel_dispose(inout channel);
+    quic_tls_close(inout tls);
+    answered
+}

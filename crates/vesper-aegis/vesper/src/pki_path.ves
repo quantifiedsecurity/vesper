@@ -71,6 +71,7 @@ const W_SIGNATURES: u64 = 0;
 const W_BUILD_CALLS: u64 = 1;
 const W_NAME_COMPARISONS: u64 = 2;
 const W_PURPOSE: u64 = 3;
+const W_TLS: u64 = 4;
 const W_STACK: u64 = 8;
 const F_PATH: u64 = 0;
 const F_ERR: u64 = 1;
@@ -119,7 +120,7 @@ const ALG_RSA_PKCS1_SHA512: u64 = 9;
 const ALG_RSA_PSS_SHA256: u64 = 10;
 const ALG_RSA_PSS_SHA512: u64 = 11;
 const ALG_ED25519: u64 = 12;
-const SERVER_ALG_LAST: u64 = ALG_ED25519;
+const TLS_ALG_LAST: u64 = ALG_ED25519;
 const RSA_SIGNATURE_OID: u64 = 10;
 const RSA_SHA256_OID: u64 = 11;
 const RSA_SHA384_OID: u64 = 12;
@@ -326,7 +327,7 @@ pub fn is_ed25519_key_id(in b: Slice[u8], s: u64, e: u64) -> bool {
 }
 
 fn id_matches(in b: Slice[u8], s: u64, e: u64, len: u64, alg: u64, key: bool) -> bool {
-    if wrapping_sub(e, s) != len {
+    if e -% s != len {
         return false;
     }
     let mut i: u64 = 0;
@@ -339,10 +340,10 @@ fn id_matches(in b: Slice[u8], s: u64, e: u64, len: u64, alg: u64, key: bool) ->
         } else {
             sig_id_byte(alg, i)
         };
-        if byte_at(in b, wrapping_add(s, i)) != want {
+        if byte_at(in b, s +% i) != want {
             return false;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     true
 }
@@ -418,7 +419,7 @@ fn verify_signed(
             }
             invalid_for_key = true;
         }
-        alg = wrapping_add(alg, 1);
+        alg = alg +% 1;
     }
     if invalid_for_key {
         return E_UNSUPPORTED_SIGNATURE_ALGORITHM_FOR_PUBLIC_KEY;
@@ -457,7 +458,7 @@ pub fn sig_verify(
             }
             return SIG_BAD;
         }
-        alg = wrapping_add(alg, 1);
+        alg = alg +% 1;
     }
     SIG_UNSUPPORTED
 }
@@ -479,9 +480,9 @@ fn budgeted_verify(
     if left == 0 {
         return E_MAXIMUM_SIGNATURE_CHECKS_EXCEEDED;
     }
-    wset(inout w, W_SIGNATURES, wrapping_sub(left, 1));
-    let last = if wget(in w, W_PURPOSE) == ID_KP_SERVER_AUTH {
-        SERVER_ALG_LAST
+    wset(inout w, W_SIGNATURES, left -% 1);
+    let last = if wget(in w, W_TLS) != 0 {
+        TLS_ALG_LAST
     } else {
         ALG_LAST
     };
@@ -502,7 +503,7 @@ fn crl_error(e: u64) -> u64 {
 
 // Whether `b[s..e]` is one of the distrusted SubjectPublicKeyInfo contents.
 fn spki_distrusted(in b: Slice[u8], s: u64, e: u64) -> bool {
-    if wrapping_sub(e, s) != DISTRUSTED_KEY_LEN {
+    if e -% s != DISTRUSTED_KEY_LEN {
         return false;
     }
     let mut k: u64 = 0;
@@ -516,20 +517,17 @@ fn spki_distrusted(in b: Slice[u8], s: u64, e: u64) -> bool {
             if i >= DISTRUSTED_KEY_LEN {
                 break;
             }
-            let want = widen_u64(distrusted_byte(wrapping_add(
-                wrapping_mul(k, DISTRUSTED_KEY_LEN),
-                i
-            )));
-            if byte_at(in b, wrapping_add(s, i)) != want {
+            let want = widen_u64(distrusted_byte(k *% DISTRUSTED_KEY_LEN +% i));
+            if byte_at(in b, s +% i) != want {
                 same = false;
                 break;
             }
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
         if same {
             return true;
         }
-        k = wrapping_add(k, 1);
+        k = k +% 1;
     }
     false
 }
@@ -616,20 +614,18 @@ fn check_properties(
             if e5 != E_OK {
                 return e5;
             }
-            if wrapping_sub(oe, os) == TLS_AUTH_ID_LEN {
+            if oe -% os == TLS_AUTH_ID_LEN {
                 let mut same = true;
                 let mut i: u64 = 0;
                 loop {
                     if i >= TLS_AUTH_ID_LEN {
                         break;
                     }
-                    if byte_at(in b, wrapping_add(os, i))
-                        != tls_auth_byte(i, wget(in w, W_PURPOSE))
-                    {
+                    if byte_at(in b, os +% i) != tls_auth_byte(i, wget(in w, W_PURPOSE)) {
                         same = false;
                         break;
                     }
-                    i = wrapping_add(i, 1);
+                    i = i +% 1;
                 }
                 if same {
                     return E_OK;
@@ -644,36 +640,30 @@ fn check_properties(
 
 // The offset of record `i` of the path (`F_PATH` of level `d`).
 fn stack_at(in w: Slice[u64], f: u64, d: u64) -> u64 {
-    wget(in w, wrapping_add(W_STACK, wrapping_add(wrapping_mul(f, MAX_DEPTH), d)))
+    wget(in w, W_STACK +% (f *% MAX_DEPTH +% d))
 }
 
 fn stack_set(inout w: Slice[u64], f: u64, d: u64, v: u64) {
-    wset(inout w, wrapping_add(W_STACK, wrapping_add(wrapping_mul(f, MAX_DEPTH), d)), v);
+    wset(inout w, W_STACK +% (f *% MAX_DEPTH +% d), v);
 }
 
 pub fn cert_base(i: u64) -> u64 {
-    wrapping_add(HEADER_WORDS, wrapping_mul(i, CERT_WORDS))
+    HEADER_WORDS +% i *% CERT_WORDS
 }
 
 // The words one `verify_path` call needs for `n_inter` intermediates and
 // `n_crl` lists.
 pub fn work_words(n_inter: u64, n_crl: u64) -> u64 {
-    let certs = wrapping_add(n_inter, 2);
-    wrapping_add(
-        wrapping_add(HEADER_WORDS, wrapping_mul(certs, CERT_WORDS)),
-        wrapping_add(certs, wrapping_mul(n_crl, CRL_WORDS))
-    )
+    let certs = n_inter +% 2;
+    HEADER_WORDS +% certs *% CERT_WORDS +% (certs +% n_crl *% CRL_WORDS)
 }
 
 fn errs_base(n_inter: u64) -> u64 {
-    wrapping_add(cert_base(wrapping_add(n_inter, 2)), 0)
+    cert_base(n_inter +% 2) +% 0
 }
 
 fn crl_base(n_inter: u64, j: u64) -> u64 {
-    wrapping_add(
-        wrapping_add(errs_base(n_inter), wrapping_add(n_inter, 2)),
-        wrapping_mul(j, CRL_WORDS)
-    )
+    errs_base(n_inter) +% (n_inter +% 2) +% j *% CRL_WORDS
 }
 
 // `RevocationOptions::check` of the certificate at `base` (role
@@ -699,17 +689,17 @@ fn revocation_check(
             break;
         }
         if crl_authoritative(in b, in w, crl_base(n_inter, j), base, is_issuer) {
-            // A server trust store must supply one current authoritative
+            // A TLS trust store must supply one current authoritative
             // list per certificate. Never choose by insertion order.
             if found != ABSENT {
                 return E_UNKNOWN_REVOCATION_STATUS;
             }
             found = j;
-            if wget(in w, W_PURPOSE) != ID_KP_SERVER_AUTH {
+            if wget(in w, W_TLS) == 0 {
                 break;
             }
         }
-        j = wrapping_add(j, 1);
+        j = j +% 1;
     }
     if found == ABSENT {
         if scope == SCOPE_ISSUED_BY_ROOT {
@@ -726,9 +716,10 @@ fn revocation_check(
     if sig_err != E_OK {
         return crl_error(sig_err);
     }
-    if now >= crl_next_update(in w, kb)
-        || (wget(in w, W_PURPOSE) == ID_KP_SERVER_AUTH && now < crl_this_update(in w, kb))
-    {
+    if now >= crl_next_update(in w, kb) {
+        return E_CRL_EXPIRED;
+    }
+    if wget(in w, W_TLS) != 0 && now < crl_this_update(in w, kb) {
         return E_CRL_EXPIRED;
     }
     let ku_err = key_usage_crl_sign(in b, iku_s, iku_e);
@@ -771,7 +762,7 @@ fn check_signed_chain(
         let (_tbs_s, tbs_e) = cert_field(in w, base, C_TBS);
         let (as_, ae) = cert_field(in w, base, C_ALG);
         let (gs, ge) = cert_field(in w, base, C_SIG);
-        let full_s = wget(in w, wrapping_add(base, C_TBS_FULL));
+        let full_s = wget(in w, base +% C_TBS_FULL);
         let e1 = budgeted_verify(in b, inout w, ks, ke, full_s, tbs_e, as_, ae, gs, ge);
         if e1 != E_OK {
             return e1;
@@ -804,7 +795,7 @@ fn check_signed_chain(
         if k == 0 {
             break;
         }
-        k = wrapping_sub(k, 1);
+        k = k -% 1;
     }
     E_OK
 }
@@ -822,7 +813,7 @@ fn check_path_names(in b: Slice[u8], inout w: Slice[u64], d: u64, abase: u64) ->
         if i > d {
             break;
         }
-        let top = wrapping_sub(d, i);
+        let top = d -% i;
         if cs != ABSENT {
             let (e1, ps, pe, xs, xe, rest) = constraint_lists(in b, cs, ce);
             if e1 != E_OK {
@@ -849,7 +840,7 @@ fn check_path_names(in b: Slice[u8], inout w: Slice[u64], d: u64, abase: u64) ->
                 if n == 0 {
                     break;
                 }
-                n = wrapping_sub(n, 1);
+                n = n -% 1;
             }
             if rest != ce {
                 return E_BAD_DER;
@@ -858,7 +849,7 @@ fn check_path_names(in b: Slice[u8], inout w: Slice[u64], d: u64, abase: u64) ->
         let (ns, ne) = cert_field(in w, cert_base(stack_at(in w, F_PATH, top)), C_NAME_CONSTRAINTS);
         cs = ns;
         ce = ne;
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     E_OK
 }
@@ -876,7 +867,7 @@ fn enter(
     now: u64,
     d: u64
 ) -> (u64, u64) eff [Ffi[Crypto]] {
-    let anchor = wrapping_add(n_inter, 1);
+    let anchor = n_inter +% 1;
     let idx = stack_at(in w, F_PATH, d);
     let base = cert_base(idx);
     let (ss, se) = cert_field(in w, base, C_SPKI);
@@ -945,9 +936,9 @@ fn search(
                 if d == 0 {
                     return e;
                 }
-                d = wrapping_sub(d, 1);
+                d = d -% 1;
                 stack_set(inout w, F_ERR, d, most_specific(stack_at(in w, F_ERR, d), e));
-                stack_set(inout w, F_CAND, d, wrapping_add(stack_at(in w, F_CAND, d), 1));
+                stack_set(inout w, F_CAND, d, stack_at(in w, F_CAND, d) +% 1);
                 continue;
             }
             stack_set(inout w, F_ERR, d, e);
@@ -963,13 +954,13 @@ fn search(
             if c >= n_inter {
                 break;
             }
-            let pe = wget(in w, wrapping_add(errs, wrapping_add(c, 1)));
+            let pe = wget(in w, errs +% (c +% 1));
             if pe != E_OK {
                 stack_set(inout w, F_ERR, d, most_specific(stack_at(in w, F_ERR, d), pe));
-                stack_set(inout w, F_CAND, d, wrapping_add(c, 1));
+                stack_set(inout w, F_CAND, d, c +% 1);
                 continue;
             }
-            let cb = cert_base(wrapping_add(c, 1));
+            let cb = cert_base(c +% 1);
             let (cs_s, cs_e) = cert_field(in w, cb, C_SUBJECT);
             if !span_eq(in b, cs_s, cs_e, hi_s, hi_e) {
                 stack_set(
@@ -978,7 +969,7 @@ fn search(
                     d,
                     most_specific(stack_at(in w, F_ERR, d), E_UNKNOWN_ISSUER)
                 );
-                stack_set(inout w, F_CAND, d, wrapping_add(c, 1));
+                stack_set(inout w, F_CAND, d, c +% 1);
                 continue;
             }
             // The same key and name already on the path: a loop.
@@ -996,7 +987,7 @@ fn search(
                     seen = true;
                     break;
                 }
-                k = wrapping_add(k, 1);
+                k = k +% 1;
             }
             if seen {
                 stack_set(
@@ -1005,19 +996,19 @@ fn search(
                     d,
                     most_specific(stack_at(in w, F_ERR, d), E_UNKNOWN_ISSUER)
                 );
-                stack_set(inout w, F_CAND, d, wrapping_add(c, 1));
+                stack_set(inout w, F_CAND, d, c +% 1);
                 continue;
             }
             let sub = if d == 0 {
                 stack_at(in w, F_SUB_CA, d)
             } else {
-                wrapping_add(stack_at(in w, F_SUB_CA, d), 1)
+                stack_at(in w, F_SUB_CA, d) +% 1
             };
             let calls = wget(in w, W_BUILD_CALLS);
             if calls == 0 {
                 return E_MAXIMUM_PATH_BUILD_CALLS_EXCEEDED;
             }
-            wset(inout w, W_BUILD_CALLS, wrapping_sub(calls, 1));
+            wset(inout w, W_BUILD_CALLS, calls -% 1);
             if d >= MAX_SUB_CA_COUNT {
                 stack_set(
                     inout w,
@@ -1025,11 +1016,11 @@ fn search(
                     d,
                     most_specific(stack_at(in w, F_ERR, d), E_MAXIMUM_PATH_DEPTH_EXCEEDED)
                 );
-                stack_set(inout w, F_CAND, d, wrapping_add(c, 1));
+                stack_set(inout w, F_CAND, d, c +% 1);
                 continue;
             }
-            d = wrapping_add(d, 1);
-            stack_set(inout w, F_PATH, d, wrapping_add(c, 1));
+            d = d +% 1;
+            stack_set(inout w, F_PATH, d, c +% 1);
             stack_set(inout w, F_SUB_CA, d, sub);
             stack_set(inout w, F_STAGE, d, 0);
             descended = true;
@@ -1043,9 +1034,9 @@ fn search(
         if d == 0 {
             return e;
         }
-        d = wrapping_sub(d, 1);
+        d = d -% 1;
         stack_set(inout w, F_ERR, d, most_specific(stack_at(in w, F_ERR, d), e));
-        stack_set(inout w, F_CAND, d, wrapping_add(stack_at(in w, F_CAND, d), 1));
+        stack_set(inout w, F_CAND, d, stack_at(in w, F_CAND, d) +% 1);
     }
     E_UNKNOWN_ISSUER
 }
@@ -1066,6 +1057,7 @@ pub fn verify_path(
     inout w: Slice[u64],
     inout r#out: Slice[u64]
 ) -> u64 eff [Ffi[Crypto]] {
+    wset(inout w, W_TLS, 0);
     wset(inout w, W_PURPOSE, ID_KP_CLIENT_AUTH);
     verify_usage(in blob, in meta, inout w, inout r#out)
 }
@@ -1078,7 +1070,21 @@ pub fn verify_server_path(
     inout w: Slice[u64],
     inout r#out: Slice[u64]
 ) -> u64 eff [Ffi[Crypto]] {
+    wset(inout w, W_TLS, 1);
     wset(inout w, W_PURPOSE, ID_KP_SERVER_AUTH);
+    verify_usage(in blob, in meta, inout w, inout r#out)
+}
+
+// Client certificates in TLS share the TLS issuer and revocation
+// profile. The attestation path above keeps its original policy.
+pub fn verify_client_path(
+    in blob: Slice[u8],
+    in meta: Slice[u64],
+    inout w: Slice[u64],
+    inout r#out: Slice[u64]
+) -> u64 eff [Ffi[Crypto]] {
+    wset(inout w, W_TLS, 1);
+    wset(inout w, W_PURPOSE, ID_KP_CLIENT_AUTH);
     verify_usage(in blob, in meta, inout w, inout r#out)
 }
 
@@ -1092,14 +1098,14 @@ fn verify_usage(
     let scope = wget(in meta, M_SCOPE);
     let n_inter = wget(in meta, M_INTERMEDIATES);
     let n_crl = wget(in meta, M_CRLS);
-    let anchor = wrapping_add(n_inter, 1);
+    let anchor = n_inter +% 1;
     wset(inout w, W_SIGNATURES, MAX_SIGNATURE_CHECKS);
     wset(inout w, W_BUILD_CALLS, MAX_BUILD_CHAIN_CALLS);
     wset(inout w, W_NAME_COMPARISONS, MAX_NAME_CONSTRAINT_COMPARISONS);
     let ea = parse_anchor(
         in blob,
-        wget(in meta, wrapping_add(M_ROOT, 0)),
-        wget(in meta, wrapping_add(M_ROOT, 1)),
+        wget(in meta, M_ROOT +% 0),
+        wget(in meta, M_ROOT +% 1),
         inout w,
         cert_base(anchor)
     );
@@ -1110,7 +1116,7 @@ fn verify_usage(
     let el = parse_cert(
         in blob,
         wget(in meta, M_LEAF),
-        wget(in meta, wrapping_add(M_LEAF, 1)),
+        wget(in meta, M_LEAF +% 1),
         false,
         inout w,
         cert_base(0)
@@ -1119,7 +1125,7 @@ fn verify_usage(
         wset(inout r#out, OUT_ERR, el);
         return KIND_LEAF;
     }
-    let spans = wrapping_add(M_SPANS, wrapping_mul(n_inter, 2));
+    let spans = M_SPANS +% n_inter *% 2;
     if scope != SCOPE_NONE {
         if n_crl == 0 {
             return KIND_MISSING_CRL;
@@ -1130,15 +1136,9 @@ fn verify_usage(
             if j >= n_crl {
                 break;
             }
-            let at = wrapping_add(spans, wrapping_mul(j, 2));
+            let at = spans +% j *% 2;
             let kb = crl_base(n_inter, j);
-            let ec = parse_crl(
-                in blob,
-                wget(in meta, at),
-                wget(in meta, wrapping_add(at, 1)),
-                inout w,
-                kb
-            );
+            let ec = parse_crl(in blob, wget(in meta, at), wget(in meta, at +% 1), inout w, kb);
             if ec != E_OK {
                 wset(inout r#out, OUT_ERR, ec);
                 wset(inout r#out, OUT_INDEX, j);
@@ -1149,7 +1149,7 @@ fn verify_usage(
             if span_eq(in blob, ci_s, ci_e, as_, ae) {
                 root_crl = true;
             }
-            j = wrapping_add(j, 1);
+            j = j +% 1;
         }
         if scope == SCOPE_ISSUED_BY_ROOT && !root_crl {
             return KIND_MISSING_ROOT_CRL;
@@ -1162,17 +1162,17 @@ fn verify_usage(
         if i >= n_inter {
             break;
         }
-        let at = wrapping_add(M_SPANS, wrapping_mul(i, 2));
+        let at = M_SPANS +% i *% 2;
         let e = parse_cert(
             in blob,
             wget(in meta, at),
-            wget(in meta, wrapping_add(at, 1)),
+            wget(in meta, at +% 1),
             false,
             inout w,
-            cert_base(wrapping_add(i, 1))
+            cert_base(i +% 1)
         );
-        wset(inout w, wrapping_add(errs, wrapping_add(i, 1)), e);
-        i = wrapping_add(i, 1);
+        wset(inout w, errs +% (i +% 1), e);
+        i = i +% 1;
     }
     let result = search(in blob, inout w, n_inter, n_crl, scope, now);
     if result != E_OK {
@@ -1191,7 +1191,7 @@ fn verify_usage(
 // the recorded range, and the header before it is two to four bytes.
 fn spki_tlv(in w: Slice[u64], i: u64) -> (u64, u64) {
     let (ks, ke) = cert_field(in w, cert_base(i), C_SPKI);
-    let len = wrapping_sub(ke, ks);
+    let len = ke -% ks;
     let header = if len < DER_SHORT_FORM_LIMIT {
         DER_HEADER_SHORT
     } else if len < DER_ONE_BYTE_LIMIT {
@@ -1199,7 +1199,7 @@ fn spki_tlv(in w: Slice[u64], i: u64) -> (u64, u64) {
     } else {
         DER_HEADER_TWO_BYTES
     };
-    (wrapping_sub(ks, header), ke)
+    (ks -% header, ke)
 }
 
 // Parses `der` as a certificate (strictly, as an end entity) and gives its

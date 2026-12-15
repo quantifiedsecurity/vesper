@@ -50,6 +50,7 @@ pub const SERVER_HELLO: u64 = 2;
 pub const NEW_SESSION_TICKET: u64 = 4;
 pub const ENCRYPTED_EXTENSIONS: u64 = 8;
 pub const CERTIFICATE: u64 = 11;
+pub const CERTIFICATE_REQUEST: u64 = 13;
 pub const CERTIFICATE_VERIFY: u64 = 15;
 pub const FINISHED: u64 = 20;
 
@@ -66,6 +67,9 @@ const EARLY_SIZE: u64 = 0xffffffff;
 const U32_BYTES: u64 = 4;
 pub const BINDER_PREFIX: u64 = U16_BYTES + 1;
 const SUPPORTED_VERSIONS: u64 = 43;
+const CERTIFICATE_AUTHORITIES: u64 = 47;
+const SIGNATURE_ALGORITHMS_CERT: u64 = 50;
+pub const NO_SIGNATURE: u64 = 0;
 const POST_HANDSHAKE_AUTH: u64 = 49;
 const KEY_SHARE: u64 = 51;
 const QUIC_PARAMS: u64 = 0x39;
@@ -486,22 +490,7 @@ pub fn build_offer(
     }
     end16(inout dst, groups);
     end16(inout dst, group_ext);
-    word(inout dst, SIGNATURE_ALGORITHMS);
-    let algorithms = begin16(inout dst);
-    let schemes = begin16(inout dst);
-    word(inout dst, ED25519);
-    word(inout dst, ECDSA_P256);
-    word(inout dst, ECDSA_P384);
-    word(inout dst, RSA_PSS_SHA512);
-    word(inout dst, RSA_PSS_SHA384);
-    word(inout dst, RSA_PSS_SHA256);
-    // TLS 1.3 permits PKCS #1 only on certificates. CertificateVerify
-    // remains restricted by signature_supported.
-    word(inout dst, RSA_PKCS1_SHA512);
-    word(inout dst, RSA_PKCS1_SHA384);
-    word(inout dst, RSA_PKCS1_SHA256);
-    end16(inout dst, schemes);
-    end16(inout dst, algorithms);
+    signature_algorithms(inout dst);
     word(inout dst, KEY_SHARE);
     let key = begin16(inout dst);
     let shares = begin16(inout dst);
@@ -705,7 +694,8 @@ pub fn encode_ticket(in ticket: TicketWire) -> ChunkSeq[u8] eff [Fail[WireError]
 
 pub const MAX_CERTIFICATES: u64 = 32;
 const ENTRY_OVERHEAD: u64 = U24_BYTES +% U16_BYTES;
-const CERTIFICATE_OVERHEAD: u64 = HEADER_LEN +% 1 +% U24_BYTES;
+pub const EMPTY_CERTIFICATE: u64 = 1 +% U24_BYTES;
+const CERTIFICATE_OVERHEAD: u64 = HEADER_LEN +% EMPTY_CERTIFICATE;
 
 // Entries are held in TLS order, starting at the leaf. The signing
 // material stays with the caller and never enters this buffer.
@@ -734,8 +724,87 @@ pub fn server_chain_add(inout chain: ServerChain, in der: Slice[u8]) -> bool eff
     true
 }
 
+fn signature_algorithms(inout dst: ChunkSeq[u8]) eff [Fail[WireError]] {
+    word(inout dst, SIGNATURE_ALGORITHMS);
+    let algorithms = begin16(inout dst);
+    let schemes = begin16(inout dst);
+    word(inout dst, ED25519);
+    word(inout dst, ECDSA_P256);
+    word(inout dst, ECDSA_P384);
+    word(inout dst, RSA_PSS_SHA512);
+    word(inout dst, RSA_PSS_SHA384);
+    word(inout dst, RSA_PSS_SHA256);
+    // TLS 1.3 permits PKCS #1 only on certificates. CertificateVerify
+    // remains restricted by signature_supported.
+    word(inout dst, RSA_PKCS1_SHA512);
+    word(inout dst, RSA_PKCS1_SHA384);
+    word(inout dst, RSA_PKCS1_SHA256);
+    end16(inout dst, schemes);
+    end16(inout dst, algorithms);
+}
+
+pub fn certificate_request() -> ChunkSeq[u8] eff [Fail[WireError]] {
+    let mut dst = start_message(CERTIFICATE_REQUEST);
+    dst.push(0);
+    let extensions = begin16(inout dst);
+    signature_algorithms(inout dst);
+    end16(inout dst, extensions);
+    end_message(inout dst);
+    dst
+}
+
+// RFC 8446 §4.3.2. QUIC only permits handshake-time authentication.
+// Root names are hints for selecting a credential, never trust anchors.
+pub fn parse_certificate_request(in msg: Slice[u8], scheme: u64) eff [Fail[WireError]] {
+    let mut c = payload(in msg, CERTIFICATE_REQUEST);
+    legal(read(in msg, inout c, 1) == 0);
+    let mut extensions = contents(in msg, c, U16_BYTES);
+    let mut seen = empty_bitmap();
+    let mut signatures = false;
+    while extensions.at < extensions.end {
+        let id = read(in msg, inout extensions, U16_BYTES);
+        mark(inout seen, id);
+        let data = vector(in msg, inout extensions, U16_BYTES);
+        if id == SIGNATURE_ALGORITHMS || id == SIGNATURE_ALGORITHMS_CERT {
+            let schemes = contents(in msg, data, U16_BYTES);
+            decoded(remaining(schemes) > 0 && remaining(schemes) % U16_BYTES == 0);
+            if id == SIGNATURE_ALGORITHMS {
+                signatures = true;
+                if scheme != NO_SIGNATURE {
+                    offered(in msg, schemes, scheme);
+                }
+            }
+        } else if id == CERTIFICATE_AUTHORITIES {
+            let mut names = contents(in msg, data, U16_BYTES);
+            decoded(remaining(names) > 0);
+            while names.at < names.end {
+                let name = vector(in msg, inout names, U16_BYTES);
+                decoded(remaining(name) > 0);
+            }
+        } else if id == ALPN
+            || id == KEY_SHARE
+            || id == PRE_SHARED_KEY
+            || id == EARLY_DATA
+            || id == QUIC_PARAMS
+            || id == SUPPORTED_VERSIONS
+            || id == POST_HANDSHAKE_AUTH
+            || id == SUPPORTED_GROUPS
+            || id == SERVER_NAME
+            || id == COOKIE
+            || id == PSK_MODES
+        {
+            Fail::raise(WireError::UnsupportedExtension);
+        }
+    }
+    require(signatures);
+}
+
 pub fn certificate_chain(in chain: ServerChain) -> ChunkSeq[u8] eff [Fail[WireError]] {
     legal(chain.count > 0);
+    client_certificate(in chain)
+}
+
+pub fn client_certificate(in chain: ServerChain) -> ChunkSeq[u8] eff [Fail[WireError]] {
     let mut dst = start_message(CERTIFICATE);
     dst.push(0);
     length24(inout dst, chain.entries.len());
@@ -1881,6 +1950,51 @@ test {
                 && first == cert.len()
                 && second == cv.len()
                 && third == fin.len()
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn rejects_request(in data: Str, expected: WireError) -> bool {
+        handle Fail[WireError] in {
+            parse_certificate_request(in data.as_bytes(), ECDSA_P256);
+            false
+        } with {
+            return value => value,
+            raise(error, _) => error == expected,
+        }
+    }
+
+    fn test_certificate_request_algorithms_and_limits() -> bool {
+        handle Fail[WireError] in {
+            let request = certificate_request();
+            parse_certificate_request(in request.as_slice(), ED25519);
+            parse_certificate_request(in request.as_slice(), ECDSA_P256);
+            parse_certificate_request(in request.as_slice(), ECDSA_P384);
+            parse_certificate_request(in request.as_slice(), RSA_PSS_SHA384);
+            rejects_request(in "\x0d\x00\x00\x03\x00\x00\x00", WireError::MissingExtension)
+                && rejects_request(in "\x0d\x00\x00\x04\x01A\x00\x00", WireError::IllegalParameter)
+                && rejects_request(
+                    in "\x0d\x00\x00\x0b\x00\x00\x08\x00\x0d\x00\x04\x00\x02\x08\x07",
+                    WireError::NoCommonAlgorithm
+                )
+                && rejects_request(
+                    in "\x0d\x00\x00\x0a\x00\x00\x07\x00\x0d\x00\x03\x00\x01\x04",
+                    WireError::Decode
+                )
+                && rejects_request(
+                    in "\x0d\x00\x00\x13\x00\x00\x10\x00\x0d\x00\x04\x00\x02\x04\x03\x00\x0d\x00\x04\x00\x02\x04\x03",
+                    WireError::IllegalParameter
+                )
+                && rejects_request(
+                    in "\x0d\x00\x00\x09\x00\x00\x06\x00\x2f\x00\x02\x00\x00",
+                    WireError::Decode
+                )
+                && rejects_request(
+                    in "\x0d\x00\x00\x07\x00\x00\x04\x00\x39\x00\x00",
+                    WireError::UnsupportedExtension
+                )
         } with {
             return value => value,
             raise(_, _) => false,

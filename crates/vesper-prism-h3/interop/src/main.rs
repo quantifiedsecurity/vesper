@@ -1,12 +1,18 @@
-//! Interop probe: the `h3` crate client over `quinn` on loopback UDP,
-//! against a Prism router served by vesper-prism-h3 on a Warp endpoint whose
-//! software NIC is bridged to a real UDP socket.
+//! Drive both Warp servers with the same independent h3 client on loopback UDP.
+#[cfg(target_os = "linux")]
+extern crate vesper_crypto_sys;
+// Cargo compares this generated module byte for byte with the Vesper ABI.
+#[cfg(target_os = "linux")]
+#[rustfmt::skip]
+mod port;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Buf;
+use http::{Method, StatusCode};
 use vesper_prism::connection::Response as PrismResponse;
 use vesper_prism::router::{RouteMatch, Router, RouterLimits};
 use vesper_prism::service::{ParsedRequest, Service};
@@ -44,7 +50,7 @@ fn handler(_req: &ParsedRequest, route: RouteMatch<'_, &'static str>) -> PrismRe
     }
 }
 
-fn server(sock: UdpSocket, deadline: Instant) {
+fn server(sock: UdpSocket, deadline: Instant, stop: &AtomicBool) {
     let mut router = Router::new(RouterLimits::default()).unwrap();
     router.insert("GET", "/", "index").unwrap();
     router.insert("GET", "/users/:id", "user").unwrap();
@@ -79,7 +85,7 @@ fn server(sock: UdpSocket, deadline: Instant) {
     let mut peers = PeerStreams::default();
     let mut h3 = ServerConnection::new(H3Config::default());
     let mut buf = [0u8; 2048];
-    while Instant::now() < deadline {
+    while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
         let now = start.elapsed().as_nanos() as u64;
         while let Ok((n, from)) = sock.recv_from(&mut buf) {
             peer = Some(from);
@@ -135,13 +141,22 @@ fn server(sock: UdpSocket, deadline: Instant) {
     eprintln!("server stats {:?}", ep.stats());
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let addr = sock.local_addr().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let th = std::thread::spawn(move || server(sock, deadline));
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(12);
+const SERVER_TIMEOUT: Duration = Duration::from_secs(15);
+// More requests than the Vesper server's initial bidirectional stream
+// credit. This also exercises retirement and MAX_STREAMS replenishment.
+const REQUESTS: &[(Method, &str, StatusCode)] = &[
+    (Method::GET, "/users/7", StatusCode::OK),
+    (Method::GET, "/", StatusCode::OK),
+    (Method::GET, "/users/ada%20lovelace", StatusCode::OK),
+    (Method::GET, "/users/8?q=one%20two", StatusCode::OK),
+    (Method::GET, "/missing", StatusCode::NOT_FOUND),
+    (Method::POST, "/users/9", StatusCode::METHOD_NOT_ALLOWED),
+    (Method::GET, "/users/%GG", StatusCode::BAD_REQUEST),
+];
+type Reply = (&'static str, http::StatusCode, http::HeaderMap, String);
 
+async fn client(addr: SocketAddr) -> Result<Vec<Reply>, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from(
@@ -163,7 +178,7 @@ async fn main() {
     cc.transport_config(Arc::new(tc));
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     endpoint.set_default_client_config(cc);
-    let result = tokio::time::timeout(Duration::from_secs(12), async {
+    tokio::time::timeout(CLIENT_TIMEOUT, async {
         let conn = endpoint
             .connect(addr, "warp.test")
             .unwrap()
@@ -178,8 +193,10 @@ async fn main() {
             eprintln!("client driver closed: {e}");
         });
         let mut out = Vec::new();
-        for path in ["/users/7", "/", "/users/ada%20lovelace"] {
-            let req = http::Request::get(format!("https://warp.test{path}"))
+        for (method, path, status) in REQUESTS {
+            let req = http::Request::builder()
+                .method(method.clone())
+                .uri(format!("https://warp.test{path}"))
                 .body(())
                 .unwrap();
             let mut stream = send
@@ -201,24 +218,57 @@ async fn main() {
                     body.extend(c);
                 }
             }
+            assert_eq!(resp.status(), *status, "{method} {path}");
             out.push((
-                path,
+                *path,
                 resp.status(),
                 resp.headers().clone(),
-                String::from_utf8_lossy(&body).to_string(),
+                String::from_utf8(body).map_err(|e| e.to_string())?,
             ));
         }
         Ok::<_, String>(out)
     })
-    .await;
-    match result {
-        Ok(Ok(out)) => {
-            for o in out {
-                println!("INTEROP OK {o:?}");
-            }
-        }
-        Ok(Err(e)) => println!("INTEROP FAILED: {e}"),
-        Err(_) => println!("INTEROP FAILED: timeout"),
+    .await
+    .map_err(|_| "client timed out".to_string())?
+}
+
+#[cfg(target_os = "linux")]
+async fn vesper_peer() -> Vec<Reply> {
+    use std::net::Ipv4Addr;
+
+    let socket = port::bind().unwrap();
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port::port(&socket).unwrap()));
+    let server = std::thread::spawn(move || {
+        let served = port::serve(
+            &socket,
+            include_bytes!("../../tests/fixtures/server.der"),
+            include_bytes!("../../tests/fixtures/server.key.der"),
+            SERVER_TIMEOUT.as_nanos().try_into().unwrap(),
+            REQUESTS.len() as u64,
+        );
+        port::close(socket);
+        served
+    });
+    let replies = client(addr).await;
+    assert_eq!(server.join().unwrap().unwrap(), REQUESTS.len() as u64);
+    replies.expect("Vesper UDP peer")
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    let deadline = Instant::now() + SERVER_TIMEOUT;
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let reference = std::thread::spawn(move || server(socket, deadline, &flag));
+    let replies = client(addr).await;
+    stop.store(true, Ordering::Relaxed);
+    reference.join().unwrap();
+    let replies = replies.expect("reference UDP peer");
+    #[cfg(target_os = "linux")]
+    assert_eq!(vesper_peer().await, replies);
+    for reply in replies {
+        println!("INTEROP OK {reply:?}");
     }
-    th.join().unwrap();
 }

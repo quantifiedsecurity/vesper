@@ -1,19 +1,34 @@
 # HTTP/3 interop probe
 
-The `h3` crate client (0.0.8) over `quinn` (0.11.9, rustls 0.23.46 with
-aws-lc-rs) on loopback UDP, against a Prism router served by
-`vesper-prism-h3` on a Warp endpoint. The Warp software NIC is bridged to a
-real UDP socket: received datagrams are delivered to the scripted `SoftNic`
-and transmitted ones are sent back to the client's address.
+The pinned `h3` 0.0.8 client uses Quinn 0.11.9 and rustls 0.23.46 on
+loopback UDP. It first calls the existing Warp software NIC through a
+UDP bridge. On Linux it repeats the requests against an independent
+Vesper Warp server and checks every status, header and response body
+against the first run. Other platforms run the reference peer only.
 
-This crate has its own lockfile so its network stack stays out of the
-main workspace and CI builds. The dependency audit reads that lockfile.
-Run the probe manually with the pinned versions.
+The Vesper server binds its own socket. It authenticates the handshake,
+retains a coalesced first application packet, drives the scheduled UDP
+transport and dispatches requests through the Prism router. The test
+exercises decoded path parameters, a query, a missing route, an invalid
+method and a malformed escape. Seven requests exceed the Vesper peer's
+initial four bidirectional stream credits.
+
+Run the probe from this directory with the Stage 2 Vesper compiler on
+`PATH` or set `VESPER_PORT_COMPILER` to its absolute path.
 
 ```sh
-cd crates/vesper-prism-h3/interop
-cargo run --locked
+cargo +1.100.0 run --locked
 ```
 
-It prints one `INTEROP OK (path, status, headers, body)` line per request
-or `INTEROP FAILED: ...`. Diagnostics from the Warp side go to stderr.
+A passing run prints one `INTEROP OK` line per request. A timeout,
+protocol error or differential mismatch exits unsuccessfully. The
+embedded certificates are the public Warp test fixtures. The loopback
+server handles the fixed probe routes and is not a general JSON service.
+
+The probe has its own lockfile to keep its independent client libraries
+out of the workspace and CI builds. Refreshing the existing path
+dependencies pulled in the `region` closure already used by the workspace
+crypto boundary and removed the obsolete Loom CAS seed closure. The
+test harness reuses the same locked versions of `vesper-crypto-sys`,
+`vesper-port-abi` and `vesper-port-harness`. The dependency audit reads
+this lockfile.

@@ -1,0 +1,340 @@
+// Shared socket and AF_XDP queue turns. Keep one Inbox per queue and
+// one Sender per registration. A kernel read and the corresponding
+// dispatch travel together until the application consumes or replaces it.
+use self::{Pending, pending_new, poll_udp, poll_xdp};
+use self::turn::{Tx, Rx, Targets, send_udp, send_xdp, accept_udp};
+use @vesper/prism-h3-endpoint::{
+    Endpoint, scheduled_deadline, scheduled_receive_from, endpoint_current
+};
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/warp-tls::{QuicTls, BufferError, HandshakeError};
+use @vesper/warp-tls::listener::{
+    Listener, ListenerSlot, ListenerError, Dispatch, DispatchAction, listener_dispatch,
+    listener_live, listener_arm, listener_advance
+};
+use @vesper/warp-tls::channel::{Channel, ChannelError};
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-udp::{BoundSocket, DatagramError, UdpPeer};
+use @vesper/warp-xdp::Socket;
+
+pub struct Inbox {
+    wire: ChunkSeq[u8],
+    size: u64,
+    link: ChunkSeq[u8],
+    source: Option[UdpPeer],
+    packet: Option[Dispatch]
+}
+
+pub struct Sender {
+    owner: ListenerSlot,
+    pending: Pending
+}
+
+// For UDP use zero link bytes. For AF_XDP use the encoded address length.
+pub fn inbox_new(mtu: u64, link_bytes: u64) -> Inbox {
+    Inbox {
+        wire: zeros(mtu),
+        size: 0,
+        link: zeros(link_bytes),
+        source: Option::None,
+        packet: Option::None
+    }
+}
+
+fn live(in t: Listener, slot: ListenerSlot) eff [Fail[ListenerError]] {
+    if !listener_live(in t, slot) {
+        Fail::raise(ListenerError::ExpiredSlot);
+    }
+}
+
+pub fn sender_new(
+    in t: Listener,
+    owner: ListenerSlot,
+    mtu: u64
+) -> Sender eff [Fail[ListenerError]] {
+    live(in t, owner);
+    Sender { owner, pending: pending_new(mtu) }
+}
+
+// Invalidate the previous dispatch before any fallible operation. Leave
+// the bytes accessible for admission, version negotiation and resets.
+fn clear(inout rx: Inbox) {
+    rx.size = 0;
+    rx.source = Option::None;
+    rx.packet = Option::None;
+}
+
+fn inspect(in t: Listener, inout rx: Inbox) -> Option[Dispatch] eff [Fail[HdrErr]] {
+    let packet = listener_dispatch(in t, in rx.wire[0..rx.size]);
+    rx.packet = Option::Some(packet);
+    rx.packet
+}
+
+pub fn read_udp(
+    in t: Listener,
+    inout rx: Inbox,
+    in socket: BoundSocket
+) -> Option[Dispatch] eff [Ffi[WarpUdp], Fail[DatagramError], Fail[HdrErr]] {
+    clear(inout rx);
+    match poll_udp(in socket, inout rx.wire.as_slice_mut()) {
+        Option::None => Option::None,
+        Option::Some(data) => {
+            rx.size = data.size;
+            rx.source = Option::Some(data.peer);
+            inspect(in t, inout rx)
+        },
+    }
+}
+
+pub fn read_xdp(
+    in t: Listener,
+    inout rx: Inbox,
+    inout socket: Socket,
+    in local: Slice[u8]
+) -> Option[Dispatch] eff [Ffi[XdpSys], Ffi[Atomic], Fail[HdrErr], Fail[DatagramError]] {
+    clear(inout rx);
+    if local.len() != rx.link.len() {
+        Fail::raise(DatagramError::BadAddress);
+    }
+    rx.size = poll_xdp(
+        inout socket,
+        in local,
+        inout rx.link.as_slice_mut(),
+        inout rx.wire.as_slice_mut()
+    );
+    if rx.size == 0 {
+        return Option::None;
+    }
+    inspect(in t, inout rx)
+}
+
+// Select by both slot and epoch. A queued packet can survive a release
+// and subsequent reuse of the same array index and CID.
+fn claim(
+    inout t: Listener,
+    inout rx: Inbox,
+    owner: ListenerSlot,
+    now_ns: u64
+) -> bool eff [Fail[ListenerError]] {
+    let p = match rx.packet {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if p.action != DispatchAction::DeliverPacket
+        || p.owner != owner
+        || !listener_live(in t, owner)
+    {
+        return false;
+    }
+    listener_advance(inout t, now_ns);
+    rx.packet = Option::None;
+    true
+}
+
+// Application writes can also use this to wake an idle endpoint. A sent
+// packet yields the connection's place to other already-ready slots.
+pub fn rearm(
+    inout t: Listener,
+    owner: ListenerSlot,
+    in c: Channel,
+    in e: Endpoint,
+    ready: bool
+) eff [Fail[ListenerError]] {
+    listener_arm(inout t, owner, scheduled_deadline(in c, in e), ready);
+}
+
+pub fn deliver_udp(
+    inout t: Listener,
+    inout rx: Inbox,
+    owner: ListenerSlot,
+    inout c: Channel,
+    inout e: Endpoint,
+    inout tls: QuicTls,
+    in targets: Targets,
+    now_ns: u64
+) -> Rx eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[ReceiveError],
+    Fail[FrameErr],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[HdrErr],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[ListenerError],
+    Fail[DatagramError]
+] {
+    let peer = match rx.source {
+        Option::Some(value) => value,
+        Option::None => return Rx::Ignored,
+    };
+    if !claim(inout t, inout rx, owner, now_ns) {
+        return Rx::Ignored;
+    }
+    let result = accept_udp(
+        inout c,
+        inout e,
+        inout tls,
+        in targets,
+        peer,
+        inout rx.wire[0..rx.size],
+        now_ns
+    );
+    if result != Rx::Ignored {
+        rearm(inout t, owner, in c, in e, true);
+    }
+    result
+}
+
+pub fn deliver_xdp(
+    inout t: Listener,
+    inout rx: Inbox,
+    owner: ListenerSlot,
+    inout c: Channel,
+    inout e: Endpoint,
+    inout tls: QuicTls,
+    path: u64,
+    in remote: Slice[u8],
+    now_ns: u64
+) -> Rx eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[ReceiveError],
+    Fail[FrameErr],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[HdrErr],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[ListenerError],
+    Fail[DatagramError]
+] {
+    if path != endpoint_current(in e) {
+        Fail::raise(DatagramError::BadAddress);
+    }
+    if rx.source != Option::None || !rx.link.as_slice().eq(in remote) {
+        return Rx::Ignored;
+    }
+    if !claim(inout t, inout rx, owner, now_ns) {
+        return Rx::Ignored;
+    }
+    scheduled_receive_from(
+        inout c,
+        inout e,
+        inout tls,
+        inout rx.wire[0..rx.size],
+        path,
+        false,
+        now_ns
+    );
+    rearm(inout t, owner, in c, in e, true);
+    Rx::Read(rx.size)
+}
+
+fn more(result: Tx) -> bool {
+    match result {
+        Tx::Sent(_) => true,
+        _ => false,
+    }
+}
+
+pub fn write_udp(
+    inout t: Listener,
+    inout tx: Sender,
+    inout c: Channel,
+    inout e: Endpoint,
+    in tls: QuicTls,
+    in socket: BoundSocket,
+    in targets: Targets,
+    now_ns: u64
+) -> Tx eff [
+    Ffi[WarpUdp],
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[DatagramError],
+    Fail[ListenerError]
+] {
+    live(in t, tx.owner);
+    listener_advance(inout t, now_ns);
+    let result = send_udp(
+        inout tx.pending,
+        inout c,
+        inout e,
+        in tls,
+        in socket,
+        in targets,
+        now_ns
+    );
+    rearm(inout t, tx.owner, in c, in e, more(result));
+    result
+}
+
+pub fn write_xdp(
+    inout t: Listener,
+    inout tx: Sender,
+    inout c: Channel,
+    inout e: Endpoint,
+    in tls: QuicTls,
+    inout socket: Socket,
+    path: u64,
+    in local: Slice[u8],
+    in remote: Slice[u8],
+    now_ns: u64
+) -> Tx eff [
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[DatagramError],
+    Fail[ListenerError]
+] {
+    live(in t, tx.owner);
+    listener_advance(inout t, now_ns);
+    let result = send_xdp(
+        inout tx.pending,
+        inout c,
+        inout e,
+        in tls,
+        inout socket,
+        path,
+        in local,
+        in remote,
+        now_ns
+    );
+    rearm(inout t, tx.owner, in c, in e, more(result));
+    result
+}

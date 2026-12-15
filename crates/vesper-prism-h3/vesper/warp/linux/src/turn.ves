@@ -1,0 +1,313 @@
+// One readiness turn for a scheduled connection. Use a dedicated socket
+// or queue. Shared listeners must dispatch by CID before delivering bytes.
+// Call only between application turns, when the endpoint owns the streams.
+use self::{Pending, prepare_packet, flush_udp, poll_udp, flush_xdp, poll_xdp};
+use @vesper/prism-h3-endpoint::{
+    Endpoint, endpoint_current, scheduled_deadline, scheduled_timeout, scheduled_receive_from
+};
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/warp-tls::{QuicTls, BufferError, HandshakeError};
+use @vesper/warp-tls::channel::{Channel, ChannelError};
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::route::Routed;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/warp-tls::mux::NO_DEADLINE;
+use @vesper/crypto::CryptoError;
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-udp::{BoundSocket, DatagramError, UdpPeer, udp_same_peer};
+use @vesper/warp-xdp::Socket;
+
+pub copy enum Tx {
+    Idle,
+    Blocked,
+    Sent(u64)
+}
+
+pub copy enum Rx {
+    Idle,
+    Ignored,
+    Read(u64)
+}
+
+// Keep both bindings until validation and any blocked send to the old
+// address have completed. Each path ID names one immutable address.
+pub copy struct Target {
+    path: u64,
+    peer: UdpPeer
+}
+
+pub copy struct Targets {
+    first: Target,
+    second: Option[Target]
+}
+
+fn check(in targets: Targets) eff [Fail[DatagramError]] {
+    match targets.second {
+        Option::None => {},
+        Option::Some(other) => {
+            if other.path == targets.first.path || udp_same_peer(other.peer, targets.first.peer) {
+                Fail::raise(DatagramError::BadAddress);
+            }
+        },
+    }
+}
+
+fn destination(in targets: Targets, path: u64) -> UdpPeer eff [Fail[DatagramError]] {
+    if path == targets.first.path {
+        return targets.first.peer;
+    }
+    match targets.second {
+        Option::None => {},
+        Option::Some(other) => {
+            if path == other.path {
+                return other.peer;
+            }
+        },
+    }
+    Fail::raise(DatagramError::BadAddress)
+}
+
+fn source(in targets: Targets, peer: UdpPeer) -> Option[u64] {
+    if udp_same_peer(targets.first.peer, peer) {
+        return Option::Some(targets.first.path);
+    }
+    match targets.second {
+        Option::None => {},
+        Option::Some(other) => {
+            if udp_same_peer(other.peer, peer) {
+                return Option::Some(other.path);
+            }
+        },
+    }
+    Option::None
+}
+
+// Poll this even when blocked, on reaching scheduled_deadline. A single
+// turn services at most one due timer and publishes at most one packet.
+fn next_packet(
+    inout pending: Pending,
+    inout c: Channel,
+    inout e: Endpoint,
+    in tls: QuicTls,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[RouteError]
+] {
+    let due = scheduled_deadline(in c, in e);
+    if due != NO_DEADLINE && due <= now_ns {
+        let _ = scheduled_timeout(inout c, inout e, now_ns);
+    }
+    prepare_packet(inout pending, inout c, inout e, in tls, now_ns)
+}
+
+pub fn send_udp(
+    inout pending: Pending,
+    inout c: Channel,
+    inout e: Endpoint,
+    in tls: QuicTls,
+    in socket: BoundSocket,
+    in targets: Targets,
+    now_ns: u64
+) -> Tx eff [
+    Ffi[WarpUdp],
+    Fail[DatagramError],
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[RouteError]
+] {
+    check(in targets);
+    let p = next_packet(inout pending, inout c, inout e, in tls, now_ns);
+    if p.len == 0 {
+        return Tx::Idle;
+    }
+    let remote = destination(in targets, p.path);
+    if !flush_udp(inout pending, p.path, in socket, remote) {
+        return Tx::Blocked;
+    }
+    Tx::Sent(p.len)
+}
+
+const LONG_HEADER: u8 = 0x80;
+
+pub fn receive_udp(
+    inout c: Channel,
+    inout e: Endpoint,
+    inout tls: QuicTls,
+    in socket: BoundSocket,
+    in targets: Targets,
+    inout dst: Slice[u8],
+    now_ns: u64
+) -> Rx eff [
+    Ffi[WarpUdp],
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[ReceiveError],
+    Fail[FrameErr],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[HdrErr],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[DatagramError]
+] {
+    check(in targets);
+    let data = match poll_udp(in socket, inout dst) {
+        Option::None => return Rx::Idle,
+        Option::Some(value) => value,
+    };
+    accept_udp(inout c, inout e, inout tls, in targets, data.peer, inout dst[0..data.size], now_ns)
+}
+
+// A listener may have already polled the socket to identify the DCID.
+// The buffer here is the complete UDP payload, including coalesced packets.
+pub fn accept_udp(
+    inout c: Channel,
+    inout e: Endpoint,
+    inout tls: QuicTls,
+    in targets: Targets,
+    peer: UdpPeer,
+    inout dst: Slice[u8],
+    now_ns: u64
+) -> Rx eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[ReceiveError],
+    Fail[FrameErr],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[HdrErr],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[DatagramError]
+] {
+    check(in targets);
+    let current = endpoint_current(in e);
+    let mut active = destination(in targets, current);
+    let path = match source(in targets, peer) {
+        Option::None => return Rx::Ignored,
+        Option::Some(value) => value,
+    };
+    // Never advance a TLS flight or process a coalesced Initial from
+    // a migration candidate. Only 1-RTT can validate a new address.
+    let size = dst.len();
+    if size == 0
+        || (path != current && (!e.confirmed || (dst.try_get(0).unwrap_or(0) & LONG_HEADER) != 0))
+    {
+        return Rx::Ignored;
+    }
+    active.port = peer.port;
+    let port_only = path != current && udp_same_peer(active, peer);
+    scheduled_receive_from(inout c, inout e, inout tls, inout dst, path, port_only, now_ns);
+    Rx::Read(size)
+}
+
+// A mapped queue binds one link-layer peer. Wake once after a TX batch,
+// including any frames published before a later turn reported Blocked.
+pub fn send_xdp(
+    inout pending: Pending,
+    inout c: Channel,
+    inout e: Endpoint,
+    in tls: QuicTls,
+    inout socket: Socket,
+    path: u64,
+    in local: Slice[u8],
+    in remote: Slice[u8],
+    now_ns: u64
+) -> Tx eff [
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[DatagramError],
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[RouteError]
+] {
+    let p = next_packet(inout pending, inout c, inout e, in tls, now_ns);
+    if p.len == 0 {
+        return Tx::Idle;
+    }
+    if !flush_xdp(inout pending, path, inout socket, in local, in remote) {
+        return Tx::Blocked;
+    }
+    Tx::Sent(p.len)
+}
+
+pub fn receive_xdp(
+    inout c: Channel,
+    inout e: Endpoint,
+    inout tls: QuicTls,
+    inout socket: Socket,
+    path: u64,
+    in local: Slice[u8],
+    in remote: Slice[u8],
+    inout peer: Slice[u8],
+    inout dst: Slice[u8],
+    now_ns: u64
+) -> Rx eff [
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[ReceiveError],
+    Fail[FrameErr],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[HdrErr],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[DatagramError]
+] {
+    if path != endpoint_current(in e) || remote.len() != local.len() {
+        Fail::raise(DatagramError::BadAddress);
+    }
+    let n = poll_xdp(inout socket, in local, inout peer, inout dst);
+    if n == 0 {
+        return Rx::Idle;
+    }
+    if !peer[0..local.len()].eq(in remote) {
+        return Rx::Ignored;
+    }
+    scheduled_receive_from(inout c, inout e, inout tls, inout dst[0..n], path, false, now_ns);
+    Rx::Read(n)
+}

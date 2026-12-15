@@ -568,6 +568,45 @@ fn application(
     let mut cfg = config();
     cfg.settings.h3_datagram = !capsule;
     let mut s = server_core_new(cfg);
+    exchange_messages(
+        inout pair,
+        capsule,
+        inout c,
+        inout s,
+        inout a,
+        inout b,
+        inout clock,
+        in body,
+        in datagram
+    )
+}
+
+fn exchange_messages(
+    inout pair: Links,
+    capsule: bool,
+    inout c: ClientCore,
+    inout s: ServerCore,
+    inout a: Endpoint,
+    inout b: Endpoint,
+    inout clock: u64,
+    in body: Slice[u8],
+    in datagram: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[LinkError],
+    Fail[RouteFault]
+] {
     flush(inout pair, inout a, inout c, inout b, inout s, inout clock);
     let headers = headers_new();
     let id = match warp_request(
@@ -710,6 +749,135 @@ fn application(
                 && reason.as_slice().eq(in SESSION_REASON.as_bytes());
         }
     }
+}
+
+fn confirm_after_loss(
+    in registration: Registration,
+    inout client: QuicTls,
+    inout io: PacketIo,
+    inout keys: OneRtt,
+    inout right: Endpoint,
+    in client_id: Str,
+    client_fd: i32,
+    server_fd: i32,
+    inout clock: u64,
+    inout wire: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[LinkError],
+    Fail[HandshakeError],
+    Fail[WarpError]
+] {
+    clock = clock +% STEP_NS;
+    let n = mux_send(
+        inout right.io.path,
+        inout right.keys,
+        in client_id.as_bytes(),
+        ACK_EXPONENT,
+        clock,
+        inout wire
+    );
+    if n == 0 {
+        return false;
+    }
+    // Lose the first HANDSHAKE_DONE on the receive side. The sender must
+    // retransmit it on PTO, then retain that path for HTTP and WebTransport.
+    transfer(server_fd, client_fd, in registration, inout wire[0..n]);
+    clock = right.io.path.recovery.state.timer_deadline_ns;
+    let timeout = packet_timeout(inout right.io, inout right.keys, clock);
+    if timeout.packets == 0 {
+        return false;
+    }
+    let retry = mux_send(
+        inout right.io.path,
+        inout right.keys,
+        in client_id.as_bytes(),
+        ACK_EXPONENT,
+        clock,
+        inout wire
+    );
+    if retry == 0 {
+        return false;
+    }
+    transfer(server_fd, client_fd, in registration, inout wire[0..retry]);
+    let _ = packet_confirm(inout io, inout keys, inout client, inout wire[0..retry], clock);
+    client.phase == Phase::Confirmed
+}
+
+fn obtain_ticket(
+    inout tickets: Cache,
+    inout left: Endpoint,
+    inout right: Endpoint,
+    in client: QuicTls,
+    in server: QuicTls,
+    in client_id: Str,
+    client_fd: i32,
+    server_fd: i32,
+    inout clock: u64,
+    inout wire: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[LinkError],
+    Fail[WireError],
+    Fail[TicketError]
+] {
+    tickets
+        .server = Option::Some(mux_issue_ticket(
+            inout right.io.path,
+            in server,
+            ISSUE_MS,
+            LIFETIME_SECS,
+            true
+        ));
+    for _attempt in 0..MAX_POLLS {
+        clock = clock +% STEP_NS;
+        let length = mux_send(
+            inout right.io.path,
+            inout right.keys,
+            in client_id.as_bytes(),
+            ACK_EXPONENT,
+            clock,
+            inout wire
+        );
+        if length == 0 {
+            break;
+        }
+        transfer(server_fd, client_fd, in left.registration, inout wire[0..length]);
+        if packet_receive(
+            inout left.io,
+            inout left.keys,
+            inout left.driver,
+            inout wire[0..length],
+            clock
+        )
+            != Result::Ok(())
+        {
+            return false;
+        }
+        if mux_ticket_ready(in left.io.path) {
+            break;
+        }
+    }
+    tickets.client = Option::Some(mux_take_ticket(inout left.io.path, in client, ISSUE_MS));
+    !mux_ticket_ready(in left.io.path)
 }
 
 fn roundtrip(
@@ -915,40 +1083,18 @@ fn roundtrip(
         return false;
     }
     let mut wire = zeros(MTU);
-    clock = clock +% STEP_NS;
-    let n = mux_send(
-        inout right.io.path,
-        inout right.keys,
-        in client_id.as_bytes(),
-        ACK_EXPONENT,
-        clock,
+    if !confirm_after_loss(
+        in a.registration,
+        inout client,
+        inout io,
+        inout keys,
+        inout right,
+        in client_id,
+        client_fd,
+        server_fd,
+        inout clock,
         inout wire.as_slice_mut()
-    );
-    if n == 0 {
-        return false;
-    }
-    // Lose the first HANDSHAKE_DONE on the receive side. The sender must
-    // retransmit it on PTO, then retain that path for HTTP and WebTransport.
-    transfer(server_fd, client_fd, in a.registration, inout wire[0..n]);
-    clock = right.io.path.recovery.state.timer_deadline_ns;
-    let timeout = packet_timeout(inout right.io, inout right.keys, clock);
-    if timeout.packets == 0 {
-        return false;
-    }
-    let retry = mux_send(
-        inout right.io.path,
-        inout right.keys,
-        in client_id.as_bytes(),
-        ACK_EXPONENT,
-        clock,
-        inout wire.as_slice_mut()
-    );
-    if retry == 0 {
-        return false;
-    }
-    transfer(server_fd, client_fd, in a.registration, inout wire[0..retry]);
-    let _ = packet_confirm(inout io, inout keys, inout client, inout wire[0..retry], clock);
-    if client.phase != Phase::Confirmed {
+    ) {
         return false;
     }
     let driver = driver_attach_params(inout client, in cparams.as_slice(), STREAM_SLOTS, config());
@@ -965,48 +1111,22 @@ fn roundtrip(
         in body,
         in datagram
     );
-    if !resumed && ok {
-        tickets
-            .server = Option::Some(mux_issue_ticket(
-                inout right.io.path,
-                in server,
-                ISSUE_MS,
-                LIFETIME_SECS,
-                true
-            ));
-        for _attempt in 0..MAX_POLLS {
-            clock = clock +% STEP_NS;
-            let length = mux_send(
-                inout right.io.path,
-                inout right.keys,
-                in client_id.as_bytes(),
-                ACK_EXPONENT,
-                clock,
-                inout wire.as_slice_mut()
-            );
-            if length == 0 {
-                break;
-            }
-            transfer(server_fd, client_fd, in left.registration, inout wire[0..length]);
-            if packet_receive(
-                inout left.io,
-                inout left.keys,
-                inout left.driver,
-                inout wire[0..length],
-                clock
-            )
-                != Result::Ok(())
-            {
-                return false;
-            }
-            if mux_ticket_ready(in left.io.path) {
-                break;
-            }
-        }
-        tickets.client = Option::Some(mux_take_ticket(inout left.io.path, in client, ISSUE_MS));
-        if mux_ticket_ready(in left.io.path) {
-            return false;
-        }
+    if !resumed
+        && ok
+        && !obtain_ticket(
+            inout tickets,
+            inout left,
+            inout right,
+            in client,
+            in server,
+            in client_id,
+            client_fd,
+            server_fd,
+            inout clock,
+            inout wire.as_slice_mut()
+        )
+    {
+        return false;
     }
     quic_tls_close(inout client);
     quic_tls_close(inout server);

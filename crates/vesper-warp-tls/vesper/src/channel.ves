@@ -10,7 +10,10 @@ use self::{
     initial_keys, quic_tls_server_hello, quic_tls_client_finished, receive_space_new,
     receive_space_with_cipher, receiver_new
 };
-pub use self::{channel_accept, channel_resume, channel_verify_with_store};
+pub use self::{
+    channel_accept, channel_accept_mutual, channel_verify_mutual, channel_verify_client,
+    channel_resume, channel_verify_with_store
+};
 use self::crypto_path::CryptoPath;
 use self::closing::HandshakeClose;
 use self::ConnectionPhase;
@@ -54,7 +57,8 @@ pub copy enum Progress {
     ChannelDone,
     RetryRequested,
     RetryReady,
-    ChannelFailed
+    ChannelFailed,
+    VerifyClient
 }
 
 struct Inbox {
@@ -632,21 +636,27 @@ fn packet(
             },
             Option::None => {},
         }
-        if c.progress == Progress::AttachApplication || c.progress == Progress::VerifyServer {
+        if c.progress == Progress::AttachApplication
+            || c.progress == Progress::VerifyServer
+            || c.progress == Progress::VerifyClient
+        {
             if c.handshake.frames.fragments.highest_end > prior {
                 late_crypto(inout c, now_ns);
             }
             return;
         }
-        if !complete(
+        if !self::flights::profile(
             in c.handshake.frames.crypto.as_slice(),
             !tls.server,
             false,
-            tls.session.resumed
+            tls.session.resumed,
+            tls.session.client_auth
         ) {
             return;
         }
-        if tls.server {
+        if tls.server && tls.session.client_auth {
+            c.progress = Progress::VerifyClient;
+        } else if tls.server {
             quic_tls_client_finished(inout tls, in c.handshake.frames.crypto.as_slice());
             channel_confirm(inout c, in tls, now_ns);
         } else {

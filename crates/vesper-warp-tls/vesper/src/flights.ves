@@ -1,11 +1,12 @@
 // TLS 1.3 over QUIC, RFC 9001 §4.1.3. The reassembler suppresses
 // duplicates by stream offset. Inspect its contiguous output without
-// allocating or consuming it. At most four headers need inspection,
+// allocating or consuming it. At most five headers need inspection,
 // regardless of fragmentation or the length of the Certificate chain.
 use self::MAX_FLIGHT;
 use self::wire::{
-    CERTIFICATE, CERTIFICATE_VERIFY, CLIENT_HELLO, ENCRYPTED_EXTENSIONS, FINISHED, HEADER_LEN,
-    MAC_LEN, SHA384_LEN, SERVER_HELLO, U24_MAX, WireError
+    CERTIFICATE, CERTIFICATE_REQUEST, EMPTY_CERTIFICATE, CERTIFICATE_VERIFY, CLIENT_HELLO,
+    ENCRYPTED_EXTENSIONS, FINISHED, HEADER_LEN, MAC_LEN, SHA384_LEN, SERVER_HELLO, U24_MAX,
+    WireError
 };
 
 // Reserve room for the remaining messages even before their headers
@@ -14,7 +15,9 @@ use self::wire::{
 fn minimum_tail(kind: u64) -> u64 {
     let last = HEADER_LEN +% MAC_LEN;
     let minimum = HEADER_LEN +% 1;
-    if kind == ENCRYPTED_EXTENSIONS {
+    if kind == CERTIFICATE_REQUEST {
+        minimum +% minimum +% last
+    } else if kind == ENCRYPTED_EXTENSIONS {
         minimum +% minimum +% last
     } else if kind == CERTIFICATE {
         minimum +% last
@@ -52,15 +55,34 @@ pub fn complete(
     initial: bool,
     resumed: bool
 ) -> bool eff [Fail[WireError]] {
+    profile(in bytes, server, initial, resumed, false)
+}
+
+pub fn profile(
+    in bytes: Slice[u8],
+    server: bool,
+    initial: bool,
+    resumed: bool,
+    client_auth: bool
+) -> bool eff [Fail[WireError]] {
     if bytes.len() > MAX_FLIGHT {
         Fail::raise(WireError::Decode);
     }
-    let mut kind = first_kind(server, initial);
+    let mut kind = if !server && !initial && client_auth {
+        CERTIFICATE
+    } else {
+        first_kind(server, initial)
+    };
+    let mut request_allowed = false;
     let mut at: u64 = 0;
     loop {
         if at == bytes.len() {
             return false;
         }
+        if request_allowed && bytes.try_get(at) == Option::Some(wrapping_u8(CERTIFICATE_REQUEST)) {
+            kind = CERTIFICATE_REQUEST;
+        }
+        request_allowed = false;
         if bytes.try_get(at) != Option::Some(wrapping_u8(kind)) {
             Fail::raise(WireError::UnexpectedMessage);
         }
@@ -69,7 +91,8 @@ pub fn complete(
             Option::None => return false,
         };
         let end = at +% HEADER_LEN +% body;
-        let tail = if kind == ENCRYPTED_EXTENSIONS && resumed {
+        let empty_client = !server && kind == CERTIFICATE && body == EMPTY_CERTIFICATE;
+        let tail = if (kind == ENCRYPTED_EXTENSIONS && resumed) || empty_client {
             HEADER_LEN +% MAC_LEN
         } else {
             minimum_tail(kind)
@@ -85,9 +108,16 @@ pub fn complete(
         }
         at = end;
         if kind == ENCRYPTED_EXTENSIONS {
+            request_allowed = !resumed;
             kind = if resumed { FINISHED } else { CERTIFICATE };
+        } else if kind == CERTIFICATE_REQUEST {
+            kind = CERTIFICATE;
         } else if kind == CERTIFICATE {
-            kind = CERTIFICATE_VERIFY;
+            kind = if empty_client {
+                FINISHED
+            } else {
+                CERTIFICATE_VERIFY
+            };
         } else if kind == CERTIFICATE_VERIFY {
             kind = FINISHED;
         } else {
@@ -175,6 +205,35 @@ test {
                 && every_prefix(in server, true, true)
                 && every_prefix(in last, false, false)
                 && every_prefix(in flight.as_slice(), true, false)
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_certificate_request_flight_prefixes() -> bool {
+        let last = "\x14\x00\x00\x2001234567890123456789012345678901".as_bytes();
+        let chain = "\x0b\x00\x00\x01B\x0f\x00\x00\x01C".as_bytes();
+        let mut server = ChunkSeq::new[u8]();
+        server.extend(in "\x08\x00\x00\x01E\x0d\x00\x00\x01R".as_bytes());
+        server.extend(in chain);
+        server.extend(in last);
+        let mut client = ChunkSeq::new[u8]();
+        client.extend(in chain);
+        client.extend(in last);
+        let mut empty = ChunkSeq::new[u8]();
+        empty.extend(in "\x0b\x00\x00\x04\x00\x00\x00\x00".as_bytes());
+        empty.extend(in last);
+        handle Fail[WireError] in {
+            let mut valid = every_prefix(in server.as_slice(), true, false);
+            for n in 0..client.len() {
+                if profile(in client[0..n], false, false, false, true) {
+                    valid = false;
+                }
+            }
+            valid
+                && profile(in client.as_slice(), false, false, false, true)
+                && profile(in empty.as_slice(), false, false, false, true)
         } with {
             return value => value,
             raise(_, _) => false,

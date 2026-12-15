@@ -71,7 +71,7 @@ use @vesper/warp-crypto::{
 pub use self::protection::{
     initial as initial_keys, peek as peek_packet, protect as seal_packet, unprotect as open_packet
 };
-use self::flights::complete;
+use self::flights::profile;
 use self::space::{ReceiveSpace, SpaceError, receive_early};
 pub use self::wire::{
     Preferences, preferences_new, preferences_cipher, preferences_protocol, ServerChain,
@@ -329,6 +329,7 @@ pub struct FlightReader {
     server: bool,
     initial: bool,
     resumed: bool,
+    client_auth: bool,
     complete: bool,
     failed: bool
 }
@@ -340,6 +341,7 @@ pub fn flight_reader_new(server: bool, initial: bool) -> FlightReader eff [Fail[
         server,
         initial,
         resumed: false,
+        client_auth: false,
         complete: false,
         failed: false
     }
@@ -350,6 +352,7 @@ pub fn flight_reader_new(server: bool, initial: bool) -> FlightReader eff [Fail[
 pub fn quic_tls_handshake_reader(in tls: QuicTls) -> FlightReader eff [Fail[BufferError]] {
     let mut reader = flight_reader_new(!tls.server, false);
     reader.resumed = tls.session.resumed;
+    reader.client_auth = tls.session.client_auth;
     reader
 }
 
@@ -372,7 +375,13 @@ pub fn flight_reader_receive(
     reassembler_insert(inout reader.stream, offset, in data);
     let n = reassembler_read_into(inout reader.stream, inout reader.prefix);
     if n == 0
-        || !complete(in reader.prefix.as_slice(), reader.server, reader.initial, reader.resumed)
+        || !profile(
+            in reader.prefix.as_slice(),
+            reader.server,
+            reader.initial,
+            reader.resumed,
+            reader.client_auth
+        )
     {
         reader.failed = false;
         return false;
@@ -405,7 +414,8 @@ pub copy enum HandshakeError {
     BadFinished,
     InvalidEarlyData,
     UnexpectedPsk,
-    TrailingMessage
+    TrailingMessage,
+    CertificateRequired
 }
 
 // A caller provides one reassembled Initial and one Handshake flight.
@@ -668,10 +678,14 @@ pub fn quic_tls_server_flight(
     Fail[HandshakeError]
 ] {
     let trust = trust_store_new(false);
+    let empty = server_chain_new();
     authenticate_server(
         inout tls,
         in flight,
         ServerAuthentication::PinnedLeaf,
+        in empty,
+        self::wire::NO_SIGNATURE,
+        in "".as_bytes(),
         in trust,
         in trusted_der,
         in trusted_key,
@@ -730,10 +744,51 @@ pub fn quic_tls_verified_with_store(
     Fail[TransportParameterError],
     Fail[HandshakeError]
 ] {
+    let empty = server_chain_new();
     authenticate_server(
         inout tls,
         in flight,
         ServerAuthentication::TrustedChain,
+        in empty,
+        self::wire::NO_SIGNATURE,
+        in "".as_bytes(),
+        in trust,
+        in "".as_bytes(),
+        in "".as_bytes(),
+        now_secs,
+        in initial_scid,
+        in original_dcid,
+        retried,
+        in retry_scid
+    )
+}
+
+pub fn quic_tls_mutual_server_flight(
+    inout tls.{session, cipher, phase, scalar, transcript, alpn, peer_params, hs, traffic}: QuicTls,
+    in flight: Slice[u8],
+    in trust: TrustStore,
+    now_secs: u64,
+    in chain: ServerChain,
+    signature: ServerSignature,
+    in key: Slice[u8],
+    in initial_scid: Slice[u8],
+    in original_dcid: Slice[u8],
+    retried: bool,
+    in retry_scid: Slice[u8]
+) -> ChunkSeq[u8] eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError]
+] {
+    authenticate_server(
+        inout tls,
+        in flight,
+        ServerAuthentication::TrustedChain,
+        in chain,
+        server_scheme(signature),
+        in key,
         in trust,
         in "".as_bytes(),
         in "".as_bytes(),
@@ -761,6 +816,63 @@ pub fn channel_verify_with_store(
     Fail[RecoveryError],
     Fail[ChannelError]
 ] {
+    let empty = server_chain_new();
+    verify_server_flight(
+        in empty,
+        self::wire::NO_SIGNATURE,
+        in "".as_bytes(),
+        inout c,
+        inout tls,
+        in trust,
+        now_secs
+    )
+}
+
+pub fn channel_verify_mutual(
+    inout c: Channel,
+    inout tls: QuicTls,
+    in trust: TrustStore,
+    now_secs: u64,
+    in chain: ServerChain,
+    signature: ServerSignature,
+    in key: Slice[u8]
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError],
+    Fail[RecoveryError],
+    Fail[ChannelError]
+] {
+    verify_server_flight(
+        in chain,
+        server_scheme(signature),
+        in key,
+        inout c,
+        inout tls,
+        in trust,
+        now_secs
+    )
+}
+
+fn verify_server_flight(
+    in client_chain: ServerChain,
+    client_scheme: u64,
+    in client_key: Slice[u8],
+    inout c: Channel,
+    inout tls: QuicTls,
+    in trust: TrustStore,
+    now_secs: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError],
+    Fail[RecoveryError],
+    Fail[ChannelError]
+] {
     let handshake_problem = handle Fail[HandshakeError] in {
         let params_problem = handle Fail[TransportParameterError] in {
             let wire_problem = handle Fail[WireError] in {
@@ -772,6 +884,9 @@ pub fn channel_verify_with_store(
                     inout tls,
                     in c.handshake.frames.crypto.as_slice(),
                     ServerAuthentication::ScheduledChain,
+                    in client_chain,
+                    client_scheme,
+                    in client_key,
                     in trust,
                     in "".as_bytes(),
                     in "".as_bytes(),
@@ -822,6 +937,9 @@ fn authenticate_server(
     inout tls.{session, cipher, phase, scalar, transcript, alpn, peer_params, hs, traffic}: QuicTls,
     in flight: Slice[u8],
     authentication: ServerAuthentication,
+    in client_chain: ServerChain,
+    client_scheme: u64,
+    in client_key: Slice[u8],
     in trust: TrustStore,
     in trusted_der: Slice[u8],
     in trusted_key: Slice[u8],
@@ -870,6 +988,15 @@ fn authenticate_server(
     );
     tls.transcript.extend(in ext.as_slice());
 
+    let requested = !tls.session.resumed
+        && flight.try_get(at) == Option::Some(wrapping_u8(self::wire::CERTIFICATE_REQUEST));
+    if requested {
+        let request = next_message(in flight, inout at);
+        self::wire::parse_certificate_request(in request.as_slice(), client_scheme);
+        tls.transcript.extend(in request.as_slice());
+    } else if client_scheme != self::wire::NO_SIGNATURE {
+        Fail::raise(HandshakeError::CertificateRequired);
+    }
     if !tls.session.resumed {
         let cert = next_message(in flight, inout at);
         let mut spans = ChunkSeq::new[u64]();
@@ -949,10 +1076,36 @@ fn authenticate_server(
         Fail::raise(HandshakeError::BadFinished);
     }
     tls.transcript.extend(in last.as_slice());
+    // The application key transcript ends at server Finished. The
+    // client's proof, Finished and resumption secret include later bytes.
+    let mut reply = ChunkSeq::new[u8]();
+    let server_end = tls.transcript.len();
+    if requested {
+        tls.session.client_auth = true;
+        let cert = self::wire::client_certificate(in client_chain);
+        append_message(inout tls.transcript, inout reply, in cert.as_slice());
+        if client_scheme != self::wire::NO_SIGNATURE {
+            if client_chain.count == 0 {
+                Fail::raise(HandshakeError::CertificateRequired);
+            }
+            let proof = self::schedule::sign_certificate_for(
+                tls.cipher,
+                client_scheme,
+                false,
+                in client_key,
+                in tls.transcript.as_slice()
+            );
+            let cv = certificate_verify(client_scheme, in proof.as_slice());
+            append_message(inout tls.transcript, inout reply, in cv.as_slice());
+        }
+    }
     let mac = finished_mac(in tls.hs.client.as_slice(), in tls.transcript.as_slice());
-    let reply = finished(in mac.as_slice());
-    tls.traffic = application(in tls.hs.master.as_slice(), in tls.transcript.as_slice());
-    tls.transcript.extend(in reply.as_slice());
+    let final_message = finished(in mac.as_slice());
+    append_message(inout tls.transcript, inout reply, in final_message.as_slice());
+    if reply.len() > MAX_FLIGHT {
+        Fail::raise(HandshakeError::OversizeFlight);
+    }
+    tls.traffic = application(in tls.hs.master.as_slice(), in tls.transcript[0..server_end]);
     tls.session
         .master = resumption_master(in tls.hs.master.as_slice(), in tls.transcript.as_slice());
     tls.session.server_params.clear();
@@ -1086,13 +1239,81 @@ pub fn quic_tls_server_with_chain(
     Fail[TransportParameterError],
     Fail[HandshakeError]
 ] {
+    server_with_identity(
+        false,
+        cipher,
+        in hello,
+        in alpn,
+        in params,
+        in client_scid,
+        in chain,
+        signature,
+        in key,
+        inout initial,
+        inout flight
+    )
+}
+
+pub fn quic_tls_mutual_server(
+    cipher: Cipher,
+    in hello: Slice[u8],
+    in alpn: Slice[u8],
+    in params: Slice[u8],
+    in client_scid: Slice[u8],
+    in chain: ServerChain,
+    signature: ServerSignature,
+    in key: Slice[u8],
+    inout initial: ChunkSeq[u8],
+    inout flight: ChunkSeq[u8]
+) -> QuicTls eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError]
+] {
+    server_with_identity(
+        true,
+        cipher,
+        in hello,
+        in alpn,
+        in params,
+        in client_scid,
+        in chain,
+        signature,
+        in key,
+        inout initial,
+        inout flight
+    )
+}
+
+fn server_with_identity(
+    client_auth: bool,
+    cipher: Cipher,
+    in hello: Slice[u8],
+    in alpn: Slice[u8],
+    in params: Slice[u8],
+    in client_scid: Slice[u8],
+    in chain: ServerChain,
+    signature: ServerSignature,
+    in key: Slice[u8],
+    inout initial: ChunkSeq[u8],
+    inout flight: ChunkSeq[u8]
+) -> QuicTls eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError]
+] {
     if hello.len() > MAX_FLIGHT {
         Fail::raise(HandshakeError::OversizeFlight);
     }
     let _ = params_decode(in params, true);
     let scheme = server_scheme(signature);
     let peer = parse_client_hello_for(cipher, in hello, in alpn, scheme);
-    let session = session_new();
+    let mut session = session_new();
+    session.client_auth = client_auth;
     answer_client(
         cipher,
         sink session,
@@ -1151,6 +1372,49 @@ pub fn channel_accept(
     Fail[SpaceError],
     Fail[ChannelError]
 ] {
+    accept_peer(false, inout c, inout tls, in alpn, in local, in chain, signature, in key)
+}
+
+pub fn channel_accept_mutual(
+    inout c: Channel,
+    inout tls: QuicTls,
+    in alpn: Slice[u8],
+    in local: Slice[u8],
+    in chain: ServerChain,
+    signature: ServerSignature,
+    in key: Slice[u8]
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[ChannelError]
+] {
+    accept_peer(true, inout c, inout tls, in alpn, in local, in chain, signature, in key)
+}
+
+fn accept_peer(
+    client_auth: bool,
+    inout c: Channel,
+    inout tls: QuicTls,
+    in alpn: Slice[u8],
+    in local: Slice[u8],
+    in chain: ServerChain,
+    signature: ServerSignature,
+    in key: Slice[u8]
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[ChannelError]
+] {
     let params_problem = handle Fail[TransportParameterError] in {
         let wire_problem = handle Fail[WireError] in {
             self::channel::require(
@@ -1166,7 +1430,8 @@ pub fn channel_accept(
             if peer.share.try_get(0) == Option::None {
                 self::channel::request_share(inout c, tls.cipher, peer.group);
             } else {
-                let session = session_new();
+                let mut session = session_new();
+                session.client_auth = client_auth;
                 tls = answer_client(
                     tls.cipher,
                     sink session,
@@ -1548,6 +1813,10 @@ fn answer_client(
     let ext = server_extensions(in alpn, in params, tls.session.accepted);
     append_message(inout tls.transcript, inout pending, in ext.as_slice());
     if !tls.session.resumed {
+        if tls.session.client_auth {
+            let request = self::wire::certificate_request();
+            append_message(inout tls.transcript, inout pending, in request.as_slice());
+        }
         let cert = certificate_chain(in chain);
         append_message(inout tls.transcript, inout pending, in cert.as_slice());
         let sig = sign_certificate(cipher, scheme, in key, in tls.transcript.as_slice());
@@ -1566,11 +1835,124 @@ fn answer_client(
     tls
 }
 
+// A client proof is accepted only against a caller-selected identity.
+// The certificate's own name is never used as the expected identity.
+pub fn quic_tls_verified_client_flight(
+    inout tls.{session, cipher, phase, scalar, transcript, alpn, peer_params, hs, traffic}: QuicTls,
+    in flight: Slice[u8],
+    in trust: TrustStore,
+    in host: Slice[u8],
+    now_secs: u64
+) eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[HandshakeError]] {
+    begin_flight(inout tls, Phase::AwaitClientFinished, flight.len());
+    if !tls.session.client_auth || tls.session.resumed {
+        Fail::raise(HandshakeError::WrongPhase);
+    }
+    let mut at: u64 = 0;
+    let cert = next_message(in flight, inout at);
+    let empty = server_chain_new();
+    let absent = self::wire::client_certificate(in empty);
+    if cert.as_slice().eq(in absent.as_slice()) {
+        Fail::raise(HandshakeError::CertificateRequired);
+    }
+    let mut spans = ChunkSeq::new[u64]();
+    let _ = parse_chain(in cert.as_slice(), inout spans);
+    let signed = next_message(in flight, inout at);
+    let cv = parse_certificate_verify(in signed.as_slice());
+    let last = next_message(in flight, inout at);
+    if at != flight.len() {
+        Fail::raise(HandshakeError::TrailingMessage);
+    }
+    let key = self::authenticate::verified_peer_key(
+        in cert.as_slice(),
+        in spans.as_slice(),
+        in trust,
+        in host,
+        now_secs,
+        cv.scheme,
+        false
+    );
+    if key.try_get(0) == Option::None {
+        Fail::raise(HandshakeError::UntrustedCertificate);
+    }
+    let server_end = tls.transcript.len();
+    tls.transcript.extend(in cert.as_slice());
+    if !verify_certificate_for(
+        tls.cipher,
+        cv.scheme,
+        false,
+        in key.as_slice(),
+        in tls.transcript.as_slice(),
+        in cv.signature.as_slice()
+    ) {
+        Fail::raise(HandshakeError::BadCertificateVerify);
+    }
+    tls.transcript.extend(in signed.as_slice());
+    finish_client(inout tls, in last.as_slice(), server_end);
+    tls.session.peer_chain = cert;
+    tls.session.peer_spans = spans;
+}
+
+pub fn channel_verify_client(
+    inout c: Channel,
+    inout tls: QuicTls,
+    in trust: TrustStore,
+    in host: Slice[u8],
+    now_secs: u64,
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[RecoveryError],
+    Fail[ChannelError]
+] {
+    self::channel::require(
+        c.progress == Progress::VerifyClient && tls.server && tls.session.client_auth,
+        ChannelError::ChannelPhase
+    );
+    let handshake_problem = handle Fail[HandshakeError] in {
+        let wire_problem = handle Fail[WireError] in {
+            quic_tls_verified_client_flight(
+                inout tls,
+                in c.handshake.frames.crypto.as_slice(),
+                in trust,
+                in host,
+                now_secs
+            );
+            Option::None[WireError]()
+        } with {
+            return v => v,
+            raise(e, _) => Option::Some(e),
+        };
+        self::closing::wire_failure(inout c, wire_problem);
+        Option::None[HandshakeError]()
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    self::closing::tls_failure(inout c, handshake_problem);
+    self::channel::channel_confirm(inout c, in tls, now_ns);
+}
+
 pub fn quic_tls_client_finished(
     inout tls.{session, cipher, phase, scalar, transcript, alpn, peer_params, hs, traffic}: QuicTls,
     in msg: Slice[u8]
 ) eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[HandshakeError]] {
     begin_flight(inout tls, Phase::AwaitClientFinished, msg.len());
+    if tls.session.client_auth {
+        Fail::raise(HandshakeError::CertificateRequired);
+    }
+    let server_end = tls.transcript.len();
+    finish_client(inout tls, in msg, server_end);
+}
+
+fn finish_client(
+    inout tls.{session, cipher, phase, scalar, transcript, alpn, peer_params, hs, traffic}: QuicTls,
+    in msg: Slice[u8],
+    server_end: u64
+) eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[HandshakeError]] {
     let received = parse_finished(in msg);
     if !verify_finished(
         in tls.hs.client.as_slice(),
@@ -1579,7 +1961,7 @@ pub fn quic_tls_client_finished(
     ) {
         Fail::raise(HandshakeError::BadFinished);
     }
-    tls.traffic = application(in tls.hs.master.as_slice(), in tls.transcript.as_slice());
+    tls.traffic = application(in tls.hs.master.as_slice(), in tls.transcript[0..server_end]);
     tls.transcript.extend(in msg);
     tls.session
         .master = resumption_master(in tls.hs.master.as_slice(), in tls.transcript.as_slice());
@@ -1704,7 +2086,7 @@ pub fn quic_tls_phase(in tls: QuicTls) -> Phase {
 // sequence for a missing DER entry, including an unauthenticated peer.
 // A resumed client carries forward the identity from the ticket.
 pub fn quic_tls_peer_certificate_count(in tls: QuicTls) -> u64 {
-    if tls.server || (tls.phase != Phase::TlsComplete && tls.phase != Phase::Confirmed) {
+    if tls.phase != Phase::TlsComplete && tls.phase != Phase::Confirmed {
         return 0;
     }
     tls.session.peer_spans.len() / self::authenticate::SPAN_WORDS

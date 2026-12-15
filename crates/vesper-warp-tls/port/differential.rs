@@ -3,6 +3,7 @@
 mod allocation;
 #[path = "../tests/common/mod.rs"]
 mod common;
+mod mutual;
 mod params;
 mod quinn;
 mod resumption;

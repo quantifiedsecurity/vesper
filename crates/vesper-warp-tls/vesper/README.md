@@ -29,7 +29,7 @@ Use `quic_tls_verified_server_flight` with a trusted DER root and current Unix t
 
 Pass an ASCII DNS name or an unbracketed IPv4 or IPv6 address to the client constructor. The client removes a terminal DNS root dot for SNI and matches DNS subject alternative names case-insensitively. For IP addresses it omits SNI and compares the address octets only with iPAddress entries. A numeric dNSName cannot authenticate an IP address. The `ip-san.der` fixture exercises both name types using the existing P-384 test key and synthetic RSA test root.
 
-After Finished, use `quic_tls_peer_certificate_count` and `quic_tls_peer_certificate` to read copies of the authenticated DER entries in wire order. Index zero is the leaf. Missing entries yield empty bytes. The client ticket cache retains this chain for a resumed handshake. A full handshake after a rejected PSK replaces the chain. The server does not request client certificates.
+After Finished, use `quic_tls_peer_certificate_count` and `quic_tls_peer_certificate` to read copies of the authenticated DER entries in wire order. Index zero is the leaf. Missing entries yield empty bytes. The client ticket cache retains this chain for a resumed handshake. A full handshake after a rejected PSK replaces the chain. The default server authenticates only itself.
 
 For multiple roots or revocation checking use `quic_tls_verified_with_store`. Create a store with `trust_store_new(require_crls)` and populate it from trusted local configuration using `trust_store_anchor` and `trust_store_crl`. Check each return value. The store allows 256 roots and 64 CRLs within a combined 4 MiB. With revocation enabled each non-root certificate needs exactly one current, signed, authoritative CRL. Replace the store when updating lists. Missing, ambiguous, expired and future lists fail verification. Without revocation the store rejects CRL additions.
 
@@ -38,6 +38,31 @@ The pinned `quic_tls_server_flight` API accepts a leaf DER certificate and match
 Keep one FlightReader per incoming encryption level. Pass the sender role and whether the level is Initial when constructing it. The reader appends exactly one complete flight to the output. Discard the connection on error and call `quic_tls_close` to erase retained secrets.
 
 Retain separate sealer and opener states for each packet number space. Use `quic_tls_one_rtt` once per connection and keep the returned state across key updates. Pass only acknowledgments of packets actually sent. Call `close_data_keys` on teardown. Client confirmation follows HANDSHAKE_DONE or acknowledgment of a 1-RTT packet. Confirmation discards the Handshake keys.
+
+## Mutual TLS
+
+For a required client certificate, use `quic_tls_mutual_server` to issue a
+CertificateRequest in the first handshake. On the client pass the server
+trust store, personal certificate chain, signature scheme and key to
+`quic_tls_mutual_server_flight`. This mode requires a request and signs the
+client proof only after authenticating the server's Finished. A client
+without credentials answers a request with an empty certificate list.
+The server requires a nonempty chain and verifies the client-auth EKU,
+reference name, validity, signing usage, CertificateVerify and Finished
+with `quic_tls_verified_client_flight`. Obtain the expected name from
+trusted application configuration, independently of the wire data.
+Use `quic_tls_handshake_reader` to reassemble the requested client flight.
+
+For protected packets, call `channel_accept_mutual` on the server and
+`channel_verify_mutual` on the client. The server pauses at
+`Progress::VerifyClient`. Pass the client's trust store, expected name,
+Unix time in seconds and local monotonic time in nanoseconds to
+`channel_verify_client`. Confirmation and peer certificate access follow
+successful verification. A missing certificate closes with the TLS
+certificate_required alert. These APIs require a fresh handshake because
+the ticket format carries no verified client identity. The test oracle
+in `port/mutual.rs` borrows Chorus's test credentials and exercises
+rustls independently in each peer role.
 
 ## Session tickets
 

@@ -349,6 +349,7 @@ pub enum Progress {
     RetryRequested,
     RetryReady,
     ChannelFailed,
+    VerifyClient,
 }
 
 impl Abi for Progress {
@@ -379,6 +380,9 @@ impl Abi for Progress {
             Progress::ChannelFailed => {
                 out[0] = 7;
             }
+            Progress::VerifyClient => {
+                out[0] = 8;
+            }
         }
     }
     fn get(words: &[u64]) -> Self {
@@ -391,6 +395,7 @@ impl Abi for Progress {
             5 => Progress::RetryRequested,
             6 => Progress::RetryReady,
             7 => Progress::ChannelFailed,
+            8 => Progress::VerifyClient,
             tag => panic!("invalid Progress tag {tag} from Vesper"),
         }
     }
@@ -1224,6 +1229,7 @@ pub enum vesper__warp_2tls__HandshakeError {
     InvalidEarlyData,
     UnexpectedPsk,
     TrailingMessage,
+    CertificateRequired,
 }
 
 impl Abi for vesper__warp_2tls__HandshakeError {
@@ -1257,6 +1263,9 @@ impl Abi for vesper__warp_2tls__HandshakeError {
             vesper__warp_2tls__HandshakeError::TrailingMessage => {
                 out[0] = 8;
             }
+            vesper__warp_2tls__HandshakeError::CertificateRequired => {
+                out[0] = 9;
+            }
         }
     }
     fn get(words: &[u64]) -> Self {
@@ -1270,6 +1279,7 @@ impl Abi for vesper__warp_2tls__HandshakeError {
             6 => vesper__warp_2tls__HandshakeError::InvalidEarlyData,
             7 => vesper__warp_2tls__HandshakeError::UnexpectedPsk,
             8 => vesper__warp_2tls__HandshakeError::TrailingMessage,
+            9 => vesper__warp_2tls__HandshakeError::CertificateRequired,
             tag => panic!("invalid vesper__warp_2tls__HandshakeError tag {tag} from Vesper"),
         }
     }
@@ -3538,15 +3548,15 @@ impl<'a> PreferencesRef<'a> {
 /// Owned handle of a Vesper `QuicTls` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_h3_endpoint_QuicTls_drop`.
 pub struct QuicTls {
-    words: [u64; 38],
+    words: [u64; 39],
 }
 
 impl QuicTls {
     /// # Safety
     /// `words` must hold a `QuicTls` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 38];
-        owned.copy_from_slice(&words[..38]);
+        let mut owned = [0u64; 39];
+        owned.copy_from_slice(&words[..39]);
         Self { words: owned }
     }
 
@@ -3584,47 +3594,47 @@ pub struct QuicTlsRef<'a> {
 impl<'a> QuicTlsRef<'a> {
     pub fn session(&self) -> vesper__warp_2tls__resumption__SessionRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__warp_2tls__resumption__SessionRef { words: &w[0..25] }
+        vesper__warp_2tls__resumption__SessionRef { words: &w[0..26] }
     }
     pub fn cipher(&self) -> vesper__warp_2crypto__Cipher {
         let w: &'a [u64] = self.words;
-        <vesper__warp_2crypto__Cipher as Abi>::get(&w[25..])
+        <vesper__warp_2crypto__Cipher as Abi>::get(&w[26..])
     }
     pub fn server(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[26..])
+        <bool as Abi>::get(&w[27..])
     }
     pub fn opened_stream(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[27..])
+        <bool as Abi>::get(&w[28..])
     }
     pub fn phase(&self) -> vesper__warp_2tls__Phase {
         let w: &'a [u64] = self.words;
-        <vesper__warp_2tls__Phase as Abi>::get(&w[28..])
+        <vesper__warp_2tls__Phase as Abi>::get(&w[29..])
     }
     pub fn alpn(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[29]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[30]) }
     }
     pub fn transcript(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[30]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[31]) }
     }
     pub fn scalar(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[31]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[32]) }
     }
     pub fn hs(&self) -> vesper__warp_2tls__schedule__HandshakeKeysRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__warp_2tls__schedule__HandshakeKeysRef { words: &w[32..35] }
+        vesper__warp_2tls__schedule__HandshakeKeysRef { words: &w[33..36] }
     }
     pub fn traffic(&self) -> vesper__warp_2tls__schedule__TrafficKeysRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__warp_2tls__schedule__TrafficKeysRef { words: &w[35..37] }
+        vesper__warp_2tls__schedule__TrafficKeysRef { words: &w[36..38] }
     }
     pub fn peer_params(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[37]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[38]) }
     }
 }
 
@@ -5051,15 +5061,15 @@ impl<'a> vesper__warp_2tls__recovery__RecoveryRef<'a> {
 /// Owned handle of a Vesper `vesper__warp_2tls__resumption__Session` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_h3_endpoint_vesper__warp_2tls__resumption__Session_drop`.
 pub struct vesper__warp_2tls__resumption__Session {
-    words: [u64; 25],
+    words: [u64; 26],
 }
 
 impl vesper__warp_2tls__resumption__Session {
     /// # Safety
     /// `words` must hold a `vesper__warp_2tls__resumption__Session` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 25];
-        owned.copy_from_slice(&words[..25]);
+        let mut owned = [0u64; 26];
+        owned.copy_from_slice(&words[..26]);
         Self { words: owned }
     }
 
@@ -5147,9 +5157,13 @@ impl<'a> vesper__warp_2tls__resumption__SessionRef<'a> {
         let w: &'a [u64] = self.words;
         <bool as Abi>::get(&w[23..])
     }
-    pub fn supports_tickets(&self) -> bool {
+    pub fn client_auth(&self) -> bool {
         let w: &'a [u64] = self.words;
         <bool as Abi>::get(&w[24..])
+    }
+    pub fn supports_tickets(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[25..])
     }
 }
 
@@ -6252,7 +6266,7 @@ impl QuicTls {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &QuicTlsTree) -> Self {
-        let mut words = [0u64; 38];
+        let mut words = [0u64; 39];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_quic_tls(tree, &mut words) };
@@ -6266,19 +6280,19 @@ impl QuicTls {
 }
 
 /// # Safety
-/// `w` holds 38 zeroed words; the value written there owns what it allocates.
+/// `w` holds 39 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_quic_tls(tree: &QuicTlsTree, w: &mut [u64]) {
-    unsafe { encode_vesper__warp_2tls__resumption___session(&tree.session, &mut w[0..25]) };
-    Abi::put(&tree.cipher, &mut w[25..]);
-    Abi::put(&tree.server, &mut w[26..]);
-    Abi::put(&tree.opened_stream, &mut w[27..]);
-    Abi::put(&tree.phase, &mut w[28..]);
-    w[29] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.alpn) };
-    w[30] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.transcript) };
-    w[31] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.scalar) };
-    unsafe { encode_vesper__warp_2tls__schedule___handshake_keys(&tree.hs, &mut w[32..35]) };
-    unsafe { encode_vesper__warp_2tls__schedule___traffic_keys(&tree.traffic, &mut w[35..37]) };
-    w[37] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.peer_params) };
+    unsafe { encode_vesper__warp_2tls__resumption___session(&tree.session, &mut w[0..26]) };
+    Abi::put(&tree.cipher, &mut w[26..]);
+    Abi::put(&tree.server, &mut w[27..]);
+    Abi::put(&tree.opened_stream, &mut w[28..]);
+    Abi::put(&tree.phase, &mut w[29..]);
+    w[30] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.alpn) };
+    w[31] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.transcript) };
+    w[32] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.scalar) };
+    unsafe { encode_vesper__warp_2tls__schedule___handshake_keys(&tree.hs, &mut w[33..36]) };
+    unsafe { encode_vesper__warp_2tls__schedule___traffic_keys(&tree.traffic, &mut w[36..38]) };
+    w[38] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.peer_params) };
 }
 
 /// An owned Rust tree of a Vesper `Ticket` value (export ABI v4): `Ticket::encode`
@@ -7357,6 +7371,7 @@ pub struct vesper__warp_2tls__resumption__SessionTree {
     pub resumed: bool,
     pub offered: bool,
     pub accepted: bool,
+    pub client_auth: bool,
     pub supports_tickets: bool,
 }
 
@@ -7377,6 +7392,7 @@ impl vesper__warp_2tls__resumption__SessionRef<'_> {
             resumed: self.resumed(),
             offered: self.offered(),
             accepted: self.accepted(),
+            client_auth: self.client_auth(),
             supports_tickets: self.supports_tickets(),
         }
     }
@@ -7386,7 +7402,7 @@ impl vesper__warp_2tls__resumption__Session {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &vesper__warp_2tls__resumption__SessionTree) -> Self {
-        let mut words = [0u64; 25];
+        let mut words = [0u64; 26];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_vesper__warp_2tls__resumption___session(tree, &mut words) };
@@ -7400,7 +7416,7 @@ impl vesper__warp_2tls__resumption__Session {
 }
 
 /// # Safety
-/// `w` holds 25 zeroed words; the value written there owns what it allocates.
+/// `w` holds 26 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_vesper__warp_2tls__resumption___session(tree: &vesper__warp_2tls__resumption__SessionTree, w: &mut [u64]) {
     Abi::put(&tree.second_hello, &mut w[0..]);
     w[1] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.name) };
@@ -7415,7 +7431,8 @@ unsafe fn encode_vesper__warp_2tls__resumption___session(tree: &vesper__warp_2tl
     Abi::put(&tree.resumed, &mut w[21..]);
     Abi::put(&tree.offered, &mut w[22..]);
     Abi::put(&tree.accepted, &mut w[23..]);
-    Abi::put(&tree.supports_tickets, &mut w[24..]);
+    Abi::put(&tree.client_auth, &mut w[24..]);
+    Abi::put(&tree.supports_tickets, &mut w[25..]);
 }
 
 /// An owned Rust tree of a Vesper `vesper__warp_2tls__route__Route` value (export ABI v4): `vesper__warp_2tls__route__Route::encode`
@@ -10365,6 +10382,7 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_admit_retry(a: *mut u64, key: *mut u64, ip: *mut u64, port: i64, source: *mut u64, now_ns: i64, dst: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_admit_version(datagram: *mut u64, dst: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_accept(c: *mut u64, tls: *mut u64, alpn: *mut u64, local: *mut u64, chain: *mut u64, signature: *mut u64, key: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_channel_accept_mutual(c: *mut u64, tls: *mut u64, alpn: *mut u64, local: *mut u64, chain: *mut u64, signature: *mut u64, key: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_admitted(result: *mut u64, tls: *mut u64, a: *mut u64, source: *mut u64, mtu: i64, initial_rtt_ns: i64, history: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_allow_early(c: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_bbr(c: *mut u64, max_lead_ns: i64, now_ns: i64, fail: *mut u64) -> i64;
@@ -10385,6 +10403,8 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_channel_timeout(result: *mut u64, c: *mut u64, now_ns: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_use_token(c: *mut u64, token: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_verify(c: *mut u64, tls: *mut u64, root: *mut u64, now_secs: i64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_channel_verify_client(c: *mut u64, tls: *mut u64, trust: *mut u64, host: *mut u64, now_secs: i64, now_ns: i64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_channel_verify_mutual(c: *mut u64, tls: *mut u64, trust: *mut u64, now_secs: i64, chain: *mut u64, signature: *mut u64, key: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_verify_with_store(c: *mut u64, tls: *mut u64, trust: *mut u64, now_secs: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_early_finish(early: *mut u64, id: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_early_open(early: *mut u64, uni: i64, fail: *mut u64) -> i64;
@@ -10619,6 +10639,40 @@ pub fn channel_accept(c: &mut Channel, tls: &mut QuicTls, alpn: &[u8], local: &[
     }
 }
 
+/// The errors `channel_accept_mutual` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ChannelAcceptMutualError {
+    vesper__crypto__CryptoError(vesper__crypto__CryptoError),
+    vesper__warp_2tls__wire__WireError(vesper__warp_2tls__wire__WireError),
+    vesper__warp_2tls__params__TransportParameterError(vesper__warp_2tls__params__TransportParameterError),
+    vesper__warp_2tls__HandshakeError(vesper__warp_2tls__HandshakeError),
+    vesper__warp_2tls__recovery__RecoveryError(vesper__warp_2tls__recovery__RecoveryError),
+    vesper__warp_2tls__space__SpaceError(vesper__warp_2tls__space__SpaceError),
+    vesper__warp_2tls__channel__ChannelError(vesper__warp_2tls__channel__ChannelError),
+}
+
+/// Calls `channel_accept_mutual` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_channel_accept_mutual`).
+pub fn channel_accept_mutual(c: &mut Channel, tls: &mut QuicTls, alpn: &[u8], local: &[u8], chain: &vesper__warp_2tls__wire__ServerChain, signature: ServerSignature, key: &[u8]) -> Result<(), ChannelAcceptMutualError> {
+    let mut arg_signature = [0u64; <ServerSignature as Abi>::WORDS];
+    Abi::put(&signature, &mut arg_signature);
+    let mut fail = [0u64; 6];
+    // SAFETY: `vesper_h3_endpoint_channel_accept_mutual` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(alpn, |view_alpn| vesper_port_abi::with_slice(local, |view_local| vesper_port_abi::with_slice(key, |view_key| unsafe { vesper_h3_endpoint_channel_accept_mutual(c.words.as_mut_ptr(), tls.words.as_mut_ptr(), view_alpn, view_local, chain.words.as_ptr().cast_mut(), arg_signature.as_mut_ptr(), view_key, fail.as_mut_ptr()) })));
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(ChannelAcceptMutualError::vesper__crypto__CryptoError(<vesper__crypto__CryptoError as Abi>::get(&fail[1..]))),
+        2 => Err(ChannelAcceptMutualError::vesper__warp_2tls__wire__WireError(<vesper__warp_2tls__wire__WireError as Abi>::get(&fail[1..]))),
+        3 => Err(ChannelAcceptMutualError::vesper__warp_2tls__params__TransportParameterError(<vesper__warp_2tls__params__TransportParameterError as Abi>::get(&fail[1..]))),
+        4 => Err(ChannelAcceptMutualError::vesper__warp_2tls__HandshakeError(<vesper__warp_2tls__HandshakeError as Abi>::get(&fail[1..]))),
+        5 => Err(ChannelAcceptMutualError::vesper__warp_2tls__recovery__RecoveryError(<vesper__warp_2tls__recovery__RecoveryError as Abi>::get(&fail[1..]))),
+        6 => Err(ChannelAcceptMutualError::vesper__warp_2tls__space__SpaceError(<vesper__warp_2tls__space__SpaceError as Abi>::get(&fail[1..]))),
+        7 => Err(ChannelAcceptMutualError::vesper__warp_2tls__channel__ChannelError(<vesper__warp_2tls__channel__ChannelError as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_channel_accept_mutual"),
+    }
+}
+
 /// The errors `channel_admitted` can raise, in status order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ChannelAdmittedError {
@@ -10777,7 +10831,7 @@ pub fn channel_identity(c: &Channel) -> Result<Vec<u8>, ChannelIdentityError> {
 
 /// Calls `channel_listen` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_channel_listen`).
 pub fn channel_listen(cipher: vesper__warp_2crypto__Cipher) -> QuicTls {
-    let mut result = [0u64; 38];
+    let mut result = [0u64; 39];
     let mut arg_cipher = [0u64; <vesper__warp_2crypto__Cipher as Abi>::WORDS];
     Abi::put(&cipher, &mut arg_cipher);
     // SAFETY: `vesper_h3_endpoint_channel_listen` has exactly this signature in the export ABI; every
@@ -11061,6 +11115,66 @@ pub fn channel_verify(c: &mut Channel, tls: &mut QuicTls, root: &[u8], now_secs:
         5 => Err(ChannelVerifyError::vesper__warp_2tls__recovery__RecoveryError(<vesper__warp_2tls__recovery__RecoveryError as Abi>::get(&fail[1..]))),
         6 => Err(ChannelVerifyError::vesper__warp_2tls__channel__ChannelError(<vesper__warp_2tls__channel__ChannelError as Abi>::get(&fail[1..]))),
         status => panic!("invalid failure status {status} from vesper_h3_endpoint_channel_verify"),
+    }
+}
+
+/// The errors `channel_verify_client` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ChannelVerifyClientError {
+    vesper__crypto__CryptoError(vesper__crypto__CryptoError),
+    vesper__warp_2tls__wire__WireError(vesper__warp_2tls__wire__WireError),
+    vesper__warp_2tls__HandshakeError(vesper__warp_2tls__HandshakeError),
+    vesper__warp_2tls__recovery__RecoveryError(vesper__warp_2tls__recovery__RecoveryError),
+    vesper__warp_2tls__channel__ChannelError(vesper__warp_2tls__channel__ChannelError),
+}
+
+/// Calls `channel_verify_client` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_channel_verify_client`).
+pub fn channel_verify_client(c: &mut Channel, tls: &mut QuicTls, trust: &TrustStore, host: &[u8], now_secs: u64, now_ns: u64) -> Result<(), ChannelVerifyClientError> {
+    let mut fail = [0u64; 5];
+    // SAFETY: `vesper_h3_endpoint_channel_verify_client` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(host, |view_host| unsafe { vesper_h3_endpoint_channel_verify_client(c.words.as_mut_ptr(), tls.words.as_mut_ptr(), trust.words.as_ptr().cast_mut(), view_host, now_secs as i64, now_ns as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(ChannelVerifyClientError::vesper__crypto__CryptoError(<vesper__crypto__CryptoError as Abi>::get(&fail[1..]))),
+        2 => Err(ChannelVerifyClientError::vesper__warp_2tls__wire__WireError(<vesper__warp_2tls__wire__WireError as Abi>::get(&fail[1..]))),
+        3 => Err(ChannelVerifyClientError::vesper__warp_2tls__HandshakeError(<vesper__warp_2tls__HandshakeError as Abi>::get(&fail[1..]))),
+        4 => Err(ChannelVerifyClientError::vesper__warp_2tls__recovery__RecoveryError(<vesper__warp_2tls__recovery__RecoveryError as Abi>::get(&fail[1..]))),
+        5 => Err(ChannelVerifyClientError::vesper__warp_2tls__channel__ChannelError(<vesper__warp_2tls__channel__ChannelError as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_channel_verify_client"),
+    }
+}
+
+/// The errors `channel_verify_mutual` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ChannelVerifyMutualError {
+    vesper__crypto__CryptoError(vesper__crypto__CryptoError),
+    vesper__warp_2tls__wire__WireError(vesper__warp_2tls__wire__WireError),
+    vesper__warp_2tls__params__TransportParameterError(vesper__warp_2tls__params__TransportParameterError),
+    vesper__warp_2tls__HandshakeError(vesper__warp_2tls__HandshakeError),
+    vesper__warp_2tls__recovery__RecoveryError(vesper__warp_2tls__recovery__RecoveryError),
+    vesper__warp_2tls__channel__ChannelError(vesper__warp_2tls__channel__ChannelError),
+}
+
+/// Calls `channel_verify_mutual` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_channel_verify_mutual`).
+pub fn channel_verify_mutual(c: &mut Channel, tls: &mut QuicTls, trust: &TrustStore, now_secs: u64, chain: &vesper__warp_2tls__wire__ServerChain, signature: ServerSignature, key: &[u8]) -> Result<(), ChannelVerifyMutualError> {
+    let mut arg_signature = [0u64; <ServerSignature as Abi>::WORDS];
+    Abi::put(&signature, &mut arg_signature);
+    let mut fail = [0u64; 5];
+    // SAFETY: `vesper_h3_endpoint_channel_verify_mutual` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(key, |view_key| unsafe { vesper_h3_endpoint_channel_verify_mutual(c.words.as_mut_ptr(), tls.words.as_mut_ptr(), trust.words.as_ptr().cast_mut(), now_secs as i64, chain.words.as_ptr().cast_mut(), arg_signature.as_mut_ptr(), view_key, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(ChannelVerifyMutualError::vesper__crypto__CryptoError(<vesper__crypto__CryptoError as Abi>::get(&fail[1..]))),
+        2 => Err(ChannelVerifyMutualError::vesper__warp_2tls__wire__WireError(<vesper__warp_2tls__wire__WireError as Abi>::get(&fail[1..]))),
+        3 => Err(ChannelVerifyMutualError::vesper__warp_2tls__params__TransportParameterError(<vesper__warp_2tls__params__TransportParameterError as Abi>::get(&fail[1..]))),
+        4 => Err(ChannelVerifyMutualError::vesper__warp_2tls__HandshakeError(<vesper__warp_2tls__HandshakeError as Abi>::get(&fail[1..]))),
+        5 => Err(ChannelVerifyMutualError::vesper__warp_2tls__recovery__RecoveryError(<vesper__warp_2tls__recovery__RecoveryError as Abi>::get(&fail[1..]))),
+        6 => Err(ChannelVerifyMutualError::vesper__warp_2tls__channel__ChannelError(<vesper__warp_2tls__channel__ChannelError as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_channel_verify_mutual"),
     }
 }
 
@@ -12132,7 +12246,7 @@ pub enum QuicTlsClientError {
 
 /// Calls `quic_tls_client` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_quic_tls_client`).
 pub fn quic_tls_client(name: &[u8], alpn: &[u8], params: &[u8], initial: &mut Vec<u8>) -> Result<QuicTls, QuicTlsClientError> {
-    let mut result = [0u64; 38];
+    let mut result = [0u64; 39];
     let mut fail = [0u64; 3];
     // SAFETY: `vesper_h3_endpoint_quic_tls_client` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -12181,7 +12295,7 @@ pub enum QuicTlsClientWithCipherError {
 
 /// Calls `quic_tls_client_with_cipher` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_quic_tls_client_with_cipher`).
 pub fn quic_tls_client_with_cipher(cipher: vesper__warp_2crypto__Cipher, name: &[u8], alpn: &[u8], params: &[u8], initial: &mut Vec<u8>) -> Result<QuicTls, QuicTlsClientWithCipherError> {
-    let mut result = [0u64; 38];
+    let mut result = [0u64; 39];
     let mut arg_cipher = [0u64; <vesper__warp_2crypto__Cipher as Abi>::WORDS];
     Abi::put(&cipher, &mut arg_cipher);
     let mut fail = [0u64; 3];
@@ -12217,7 +12331,7 @@ pub enum QuicTlsNegotiateClientError {
 
 /// Calls `quic_tls_negotiate_client` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_quic_tls_negotiate_client`).
 pub fn quic_tls_negotiate_client(prefs: &Preferences, name: &[u8], params: &[u8], initial: &mut Vec<u8>) -> Result<QuicTls, QuicTlsNegotiateClientError> {
-    let mut result = [0u64; 38];
+    let mut result = [0u64; 39];
     let mut fail = [0u64; 3];
     // SAFETY: `vesper_h3_endpoint_quic_tls_negotiate_client` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -12261,7 +12375,7 @@ pub enum QuicTlsResumeClientError {
 
 /// Calls `quic_tls_resume_client` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_quic_tls_resume_client`).
 pub fn quic_tls_resume_client(ticket: &mut Ticket, name: &[u8], alpn: &[u8], params: &[u8], now_ms: u64, early: bool, initial: &mut Vec<u8>) -> Result<QuicTls, QuicTlsResumeClientError> {
-    let mut result = [0u64; 38];
+    let mut result = [0u64; 39];
     let mut fail = [0u64; 3];
     // SAFETY: `vesper_h3_endpoint_quic_tls_resume_client` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -12288,7 +12402,7 @@ pub enum QuicTlsServerError {
 
 /// Calls `quic_tls_server` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_quic_tls_server`).
 pub fn quic_tls_server(hello: &[u8], alpn: &[u8], params: &[u8], client_scid: &[u8], der: &[u8], seed: &[u8], initial: &mut Vec<u8>, flight: &mut Vec<u8>) -> Result<QuicTls, QuicTlsServerError> {
-    let mut result = [0u64; 38];
+    let mut result = [0u64; 39];
     let mut fail = [0u64; 3];
     // SAFETY: `vesper_h3_endpoint_quic_tls_server` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -12339,7 +12453,7 @@ pub enum QuicTlsServerWithChainError {
 
 /// Calls `quic_tls_server_with_chain` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_quic_tls_server_with_chain`).
 pub fn quic_tls_server_with_chain(cipher: vesper__warp_2crypto__Cipher, hello: &[u8], alpn: &[u8], params: &[u8], client_scid: &[u8], chain: &vesper__warp_2tls__wire__ServerChain, signature: ServerSignature, key: &[u8], initial: &mut Vec<u8>, flight: &mut Vec<u8>) -> Result<QuicTls, QuicTlsServerWithChainError> {
-    let mut result = [0u64; 38];
+    let mut result = [0u64; 39];
     let mut arg_cipher = [0u64; <vesper__warp_2crypto__Cipher as Abi>::WORDS];
     Abi::put(&cipher, &mut arg_cipher);
     let mut arg_signature = [0u64; <ServerSignature as Abi>::WORDS];
@@ -12769,6 +12883,11 @@ impl Channel {
         channel_accept(self, tls, alpn, local, chain, signature, key)
     }
 
+    /// `channel_accept_mutual` (`vesper_h3_endpoint_channel_accept_mutual`).
+    pub fn accept_mutual(&mut self, tls: &mut QuicTls, alpn: &[u8], local: &[u8], chain: &vesper__warp_2tls__wire__ServerChain, signature: ServerSignature, key: &[u8]) -> Result<(), ChannelAcceptMutualError> {
+        channel_accept_mutual(self, tls, alpn, local, chain, signature, key)
+    }
+
     /// `channel_admitted` (`vesper_h3_endpoint_channel_admitted`).
     pub fn admitted(tls: &QuicTls, a: &Admission, source: &[u8], mtu: u64, initial_rtt_ns: u64, history: u64) -> Result<Channel, ChannelAdmittedError> {
         channel_admitted(tls, a, source, mtu, initial_rtt_ns, history)
@@ -12862,6 +12981,16 @@ impl Channel {
     /// `channel_verify` (`vesper_h3_endpoint_channel_verify`).
     pub fn verify(&mut self, tls: &mut QuicTls, root: &[u8], now_secs: u64) -> Result<(), ChannelVerifyError> {
         channel_verify(self, tls, root, now_secs)
+    }
+
+    /// `channel_verify_client` (`vesper_h3_endpoint_channel_verify_client`).
+    pub fn verify_client(&mut self, tls: &mut QuicTls, trust: &TrustStore, host: &[u8], now_secs: u64, now_ns: u64) -> Result<(), ChannelVerifyClientError> {
+        channel_verify_client(self, tls, trust, host, now_secs, now_ns)
+    }
+
+    /// `channel_verify_mutual` (`vesper_h3_endpoint_channel_verify_mutual`).
+    pub fn verify_mutual(&mut self, tls: &mut QuicTls, trust: &TrustStore, now_secs: u64, chain: &vesper__warp_2tls__wire__ServerChain, signature: ServerSignature, key: &[u8]) -> Result<(), ChannelVerifyMutualError> {
+        channel_verify_mutual(self, tls, trust, now_secs, chain, signature, key)
     }
 
     /// `channel_verify_with_store` (`vesper_h3_endpoint_channel_verify_with_store`).

@@ -906,6 +906,228 @@ pub fn lossy_lifecycle(
     b
 }
 
+fn run_handshake(
+    inout a: Node,
+    inout b: Node,
+    inout link: Link,
+    inout cycle: Cycle,
+    inout sp: ChunkSeq[u8],
+    turns: u64,
+    in certificate: Slice[u8],
+    in key: Slice[u8],
+    in root: Slice[u8]
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportParameterError],
+    Fail[TicketError],
+    Fail[AddressError],
+    Fail[LinkError]
+] {
+    let mut chain = server_chain_new();
+    if !server_chain_add(inout chain, in certificate) {
+        Fail::raise(LinkError::InvalidPacket);
+    }
+    for _ in 0..turns {
+        send_crypto(inout a, inout link);
+        if cycle.resume && !link.report.early_sent {
+            let mut sender = match replace(inout a.early, Option::None) {
+                Option::Some(v) => v,
+                Option::None => return Fail::raise(LinkError::MissingFlight),
+            };
+            let n = early_send(
+                inout sender,
+                in a.path,
+                inout a.tls,
+                link.now,
+                inout a.buffer.as_slice_mut()
+            );
+            if n == 0 {
+                Fail::raise(LinkError::ShortWrite);
+            }
+            queue(inout a, inout link, n);
+            a.early = Option::Some(sender);
+            link.report.early_sent = true;
+        }
+        send_crypto(inout b, inout link);
+        tick(
+            inout link,
+            in a,
+            in b,
+            min64(channel_deadline(in a.path), channel_deadline(in b.path))
+        );
+        receive_crypto(inout a, inout b, inout link, inout sp, inout cycle);
+        receive_crypto(inout b, inout a, inout link, inout sp, inout cycle);
+        if b.path.progress == Progress::AcceptClient {
+            channel_accept(
+                inout b.path,
+                inout b.tls,
+                in ALPN.as_bytes(),
+                in sp.as_slice(),
+                in chain,
+                ServerSignature::EcdsaP256,
+                in key
+            );
+        }
+        if a.path.progress == Progress::VerifyServer {
+            channel_verify(inout a.path, inout a.tls, in root, NOW_SECS);
+            if cycle.rule == Option::Some(Rule::LateInitial)
+                || cycle.rule == Option::Some(Rule::LateHandshake)
+            {
+                let space = if cycle.rule == Option::Some(Rule::LateInitial) {
+                    PktType::Initial
+                } else {
+                    PktType::Handshake
+                };
+                link.report.complete = superseded(inout a, inout b, space, link.now);
+                break;
+            }
+        }
+        if b.path.progress == Progress::ChannelDone {
+            break;
+        }
+    }
+}
+
+fn run_streams(
+    inout a: Node,
+    inout b: Node,
+    inout c: Endpoint,
+    inout s: Endpoint,
+    inout link: Link,
+    inout cycle: Cycle,
+    turns: u64,
+    in up: Slice[u8],
+    in down: Slice[u8],
+    inout id: u64,
+    inout sent: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[TicketError],
+    Fail[LinkError]
+] {
+    match cycle.rule {
+        Option::Some(Rule::ConfirmWithAck) => {
+            link.report.complete = confirmation(inout a, inout b, inout c, inout s, link.now);
+        },
+        Option::Some(rule) => {
+            link.report.complete = violation(inout a, inout b, inout c, inout s, rule, link.now);
+        },
+        Option::None => {},
+    }
+    let mut got = ChunkSeq::new[u8]();
+    let mut accepted = false;
+    let mut uploaded = false;
+    let exchanges = if cycle.rule == Option::None { turns } else { 0 };
+    for _ in 0..exchanges {
+        if !link.report.confirmed && endpoint_ready(in c) {
+            link.report.confirmed = true;
+            link.report.handshake_drops = link.report.dropped;
+            if !cycle.resume {
+                id = endpoint_open(inout c, false);
+                if cycle.lifecycle {
+                    let ticket = endpoint_issue_early_ticket(
+                        inout s,
+                        in b.tls,
+                        ISSUE_MS,
+                        LIFETIME_SECS
+                    );
+                    cycle.server = Option::Some(ticket);
+                }
+            }
+        }
+        if link.report.confirmed && (!endpoint_ready(in c) || !endpoint_ready(in s)) {
+            break;
+        }
+        if link.report.confirmed {
+            if !accepted {
+                accepted = endpoint_accept(inout s) == Option::Some(id);
+            }
+            if !uploaded {
+                uploaded = data(
+                    inout c,
+                    inout s,
+                    id,
+                    in up,
+                    inout sent,
+                    inout got,
+                    inout b.buffer,
+                    accepted
+                );
+                if uploaded {
+                    sent = 0;
+                    got.clear();
+                }
+            }
+            if uploaded
+                && data(inout s, inout c, id, in down, inout sent, inout got, inout a.buffer, true)
+            {
+                link.report.complete = true;
+                break;
+            }
+        }
+        send(inout a, inout c, inout link);
+        send(inout b, inout s, inout link);
+        tick(
+            inout link,
+            in a,
+            in b,
+            min64(scheduled_deadline(in a.path, in c), scheduled_deadline(in b.path, in s))
+        );
+        receive(inout a, inout b, inout s, link.now);
+        receive(inout b, inout a, inout c, link.now);
+    }
+    if cycle.lifecycle && !cycle.resume && link.report.complete {
+        for _ in 0..SERVER_TICKET_LIMIT {
+            if endpoint_ticket_ready(in c) {
+                break;
+            }
+            send(inout a, inout c, inout link);
+            send(inout b, inout s, inout link);
+            tick(
+                inout link,
+                in a,
+                in b,
+                min64(scheduled_deadline(in a.path, in c), scheduled_deadline(in b.path, in s))
+            );
+            receive(inout a, inout b, inout s, link.now);
+            receive(inout b, inout a, inout c, link.now);
+        }
+        let ticket = endpoint_take_ticket(inout c, in a.tls, ISSUE_MS);
+        cycle.client = Option::Some(ticket);
+    }
+}
+
 fn run(
     seed: u64,
     loss_ppm: u64,
@@ -999,69 +1221,17 @@ fn run(
         a.early = Option::Some(early);
     }
     let mut b = node(sink channel_listen(Cipher::Aes128Gcm), in SERVER_ID);
-    let mut chain = server_chain_new();
-    if !server_chain_add(inout chain, in certificate) {
-        Fail::raise(LinkError::InvalidPacket);
-    }
-    for _ in 0..turns {
-        send_crypto(inout a, inout link);
-        if cycle.resume && !link.report.early_sent {
-            let mut sender = match replace(inout a.early, Option::None) {
-                Option::Some(v) => v,
-                Option::None => return Fail::raise(LinkError::MissingFlight),
-            };
-            let n = early_send(
-                inout sender,
-                in a.path,
-                inout a.tls,
-                link.now,
-                inout a.buffer.as_slice_mut()
-            );
-            if n == 0 {
-                Fail::raise(LinkError::ShortWrite);
-            }
-            queue(inout a, inout link, n);
-            a.early = Option::Some(sender);
-            link.report.early_sent = true;
-        }
-        send_crypto(inout b, inout link);
-        tick(
-            inout link,
-            in a,
-            in b,
-            min64(channel_deadline(in a.path), channel_deadline(in b.path))
-        );
-        receive_crypto(inout a, inout b, inout link, inout sp, inout cycle);
-        receive_crypto(inout b, inout a, inout link, inout sp, inout cycle);
-        if b.path.progress == Progress::AcceptClient {
-            channel_accept(
-                inout b.path,
-                inout b.tls,
-                in ALPN.as_bytes(),
-                in sp.as_slice(),
-                in chain,
-                ServerSignature::EcdsaP256,
-                in key
-            );
-        }
-        if a.path.progress == Progress::VerifyServer {
-            channel_verify(inout a.path, inout a.tls, in root, NOW_SECS);
-            if cycle.rule == Option::Some(Rule::LateInitial)
-                || cycle.rule == Option::Some(Rule::LateHandshake)
-            {
-                let space = if cycle.rule == Option::Some(Rule::LateInitial) {
-                    PktType::Initial
-                } else {
-                    PktType::Handshake
-                };
-                link.report.complete = superseded(inout a, inout b, space, link.now);
-                break;
-            }
-        }
-        if b.path.progress == Progress::ChannelDone {
-            break;
-        }
-    }
+    run_handshake(
+        inout a,
+        inout b,
+        inout link,
+        inout cycle,
+        inout sp,
+        turns,
+        in certificate,
+        in key,
+        in root
+    );
     if b.path.progress == Progress::ChannelDone {
         let cfg = EndpointConfig {
             slots: STREAM_SLOTS,
@@ -1102,106 +1272,19 @@ fn run(
             Option::None =>
                 scheduled_attach(inout b.path, inout b.tls, in sp.as_slice(), cfg, link.now),
         };
-        match cycle.rule {
-            Option::Some(Rule::ConfirmWithAck) => {
-                link.report.complete = confirmation(inout a, inout b, inout c, inout s, link.now);
-            },
-            Option::Some(rule) => {
-                link.report
-                    .complete = violation(inout a, inout b, inout c, inout s, rule, link.now);
-            },
-            Option::None => {},
-        }
-        let mut got = ChunkSeq::new[u8]();
-        let mut accepted = false;
-        let mut uploaded = false;
-        let exchanges = if cycle.rule == Option::None { turns } else { 0 };
-        for _ in 0..exchanges {
-            if !link.report.confirmed && endpoint_ready(in c) {
-                link.report.confirmed = true;
-                link.report.handshake_drops = link.report.dropped;
-                if !cycle.resume {
-                    id = endpoint_open(inout c, false);
-                    if cycle.lifecycle {
-                        let ticket = endpoint_issue_early_ticket(
-                            inout s,
-                            in b.tls,
-                            ISSUE_MS,
-                            LIFETIME_SECS
-                        );
-                        cycle.server = Option::Some(ticket);
-                    }
-                }
-            }
-            if link.report.confirmed && (!endpoint_ready(in c) || !endpoint_ready(in s)) {
-                break;
-            }
-            if link.report.confirmed {
-                if !accepted {
-                    accepted = endpoint_accept(inout s) == Option::Some(id);
-                }
-                if !uploaded {
-                    uploaded = data(
-                        inout c,
-                        inout s,
-                        id,
-                        in up.as_slice(),
-                        inout sent,
-                        inout got,
-                        inout b.buffer,
-                        accepted
-                    );
-                    if uploaded {
-                        sent = 0;
-                        got.clear();
-                    }
-                }
-                if uploaded
-                    && data(
-                        inout s,
-                        inout c,
-                        id,
-                        in down.as_slice(),
-                        inout sent,
-                        inout got,
-                        inout a.buffer,
-                        true
-                    )
-                {
-                    link.report.complete = true;
-                    break;
-                }
-            }
-            send(inout a, inout c, inout link);
-            send(inout b, inout s, inout link);
-            tick(
-                inout link,
-                in a,
-                in b,
-                min64(scheduled_deadline(in a.path, in c), scheduled_deadline(in b.path, in s))
-            );
-            receive(inout a, inout b, inout s, link.now);
-            receive(inout b, inout a, inout c, link.now);
-        }
-        if cycle.lifecycle && !cycle.resume && link.report.complete {
-            for _ in 0..SERVER_TICKET_LIMIT {
-                if endpoint_ticket_ready(in c) {
-                    break;
-                }
-                send(inout a, inout c, inout link);
-                send(inout b, inout s, inout link);
-                tick(
-                    inout link,
-                    in a,
-                    in b,
-                    min64(scheduled_deadline(in a.path, in c), scheduled_deadline(in b.path, in s))
-                );
-                receive(inout a, inout b, inout s, link.now);
-                receive(inout b, inout a, inout c, link.now);
-            }
-            let ticket = endpoint_take_ticket(inout c, in a.tls, ISSUE_MS);
-            cycle.client = Option::Some(ticket);
-        }
+        run_streams(
+            inout a,
+            inout b,
+            inout c,
+            inout s,
+            inout link,
+            inout cycle,
+            turns,
+            in up.as_slice(),
+            in down.as_slice(),
+            inout id,
+            inout sent
+        );
         endpoint_dispose(inout c);
         endpoint_dispose(inout s);
     }
