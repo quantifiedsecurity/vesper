@@ -207,8 +207,6 @@ fn rejected(value: &Value, uri: &str, version: i32, source: &str) {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn preview_is_opt_in_and_does_not_promote_original_source_semantics() {
     let uri = "untitled:preview/🦀";
     let replies = run(vec![
@@ -242,8 +240,6 @@ fn preview_is_opt_in_and_does_not_promote_original_source_semantics() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn helper_body_changes_recheck_authority_and_failure_never_leaks_accepted_maps() {
     let uri = "opaque:authority";
     let replies = run(vec![
@@ -273,8 +269,6 @@ fn helper_body_changes_recheck_authority_and_failure_never_leaks_accepted_maps()
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn reset_noop_stale_close_and_reopen_never_return_a_previous_source() {
     let uri = "file:///not-read/macro-preview.ves";
     let foreign = "file:///not-read/foreign.ves";
@@ -312,8 +306,6 @@ fn reset_noop_stale_close_and_reopen_never_return_a_previous_source() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn client_context_unknown_fields_and_invalid_versions_are_not_authority() {
     let uri = "untitled:params";
     let invalid = [

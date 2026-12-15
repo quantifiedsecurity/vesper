@@ -486,8 +486,6 @@ fn error(replies: &[Value], id: i32, code: i32) {
     assert!(response(replies, id).get("result").is_none());
 }
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn actual_unsaved_parameter_preview_keeps_original_semantics_unavailable() {
     let uri = format!("untitled:params/{}", std::process::id());
     let fallible = PURE.replace("wrapping_add(value, 1)", "value + 1");

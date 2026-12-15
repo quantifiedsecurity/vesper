@@ -410,8 +410,6 @@ fn doc_resource_refusal_preserves_ordinary_lexical_definition_priority() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn macro_preview_never_authorizes_original_source_doc_navigation_or_semantic_errors() {
     let fixture = Fixture::new();
     let uri = &fixture.uri;

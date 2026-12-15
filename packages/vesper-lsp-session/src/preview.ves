@@ -1,0 +1,380 @@
+// `vesper/macroPreview` of the Rust-free session (#7991): `Session::macro_preview`
+// of src/lsp/session.rs over the pure Tier 1 expansion of the current text.
+//
+// The expansion is the Forge frontend's `check` run (@vesper/forge-engine):
+// its JSON line holds every field the preview shows (the package, the digests,
+// the counts, the expanded source, the source map, the audits, or the
+// rejection's stage, message and diagnostics), so the preview is that line
+// re-framed: the editor envelope (schema, scope, tier, uri, version, range
+// unit, the document's digest) replaces the command's, the rejection's
+// `diagnostic_source` is added, and every object's members are sorted by key
+// as the `serde_json::Value` Rust answers with.
+//
+// The editor profile's limits are tighter than the command's (an expanded
+// source of 128 KiB, 1,024 map entries), so a run that comes near them, and
+// any output past what the serializer's work budget provably covers, is
+// declined.
+use @vesper/lsp::NO_TOKEN;
+use @vesper/lsp::commands::{get, int32, kind_is, token};
+use @vesper/lsp::decoded;
+use @vesper/lsp-features::json::{put, put_i64, put_string};
+use @vesper/lsp-publish::{sorted};
+use @vesper/forge-engine::{ACTION_CHECK, forge_frontend};
+use @vesper/serde::{Doc, Kind};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+use self::answer::{
+    Answer, analysis_unavailable, document_uri, find_document, invalid_params, same_bytes
+};
+use self::navigation::{member_count};
+
+// `database::macro_preview::COMPILE_LIMITS` and `macro_preview::Limits`.
+const MAX_SOURCE_BYTES: u64 = 131072;
+const MAX_URI_BYTES: u64 = 4096;
+const MAX_EXPANDED_BYTES: u64 = 131072;
+const MAX_MAP_ENTRIES: u64 = 1024;
+// The quotes around a string value.
+const STRING_QUOTES: u64 = 2;
+// What the serializer's work budget provably covers: a write charges its
+// bytes and one, at most twice the output, against the several megabytes
+// left after the prepaid envelope.
+const MAX_ANSWER_BYTES: u64 = 262144;
+
+// The compiler's fixed editor configuration: no policy, this package.
+const PREVIEW_PACKAGE: Str = "@local/source";
+
+const SCHEMA: Str = "vesper.editor.macro-preview/1";
+const SCOPE: Str = "expanded_source_only";
+const RANGE_UNIT: Str = "utf8_bytes";
+const TIER: Str = "1";
+const STATUS_EXPANDED: Str = "\"expanded_checked\"";
+const STATUS_REJECTED: Str = "\"rejected\"";
+const STAGE_PARSE: Str = "\"parse\"";
+const NULL: Str = "null";
+const MESSAGE_NOT_OPEN: Str = "document URI is not open";
+const MESSAGE_PARAMS: Str = "macro preview takes only textDocument";
+const MESSAGE_UNKNOWN_FIELD: Str = "unknown macro preview document field";
+const MESSAGE_VERSION: Str = "version must be an i32";
+const MESSAGE_PARAMETERS: Str = "parameters must be an object";
+const MESSAGE_UNAVAILABLE: Str = "Macro preview is unavailable";
+const DATA_UNAVAILABLE: Str = "{\"status\":\"preview_unavailable\",\"scope\":\"expanded_source_only\"}";
+// `ServerError::new(CONTENT_MODIFIED, ..)`.
+const CONTENT_MODIFIED_ERROR: Str = "{\"code\":-32801,\"message\":\"Document version has changed\"}";
+
+enum Byte: _ {
+    Quote = 0x22,
+    Backslash = 0x5c,
+    Comma = 0x2c,
+    LBracket = 0x5b,
+    RBracket = 0x5d,
+    LBrace = 0x7b,
+    RBrace = 0x7d
+}
+
+fn byte_at(in a: Slice[u8], i: u64) -> u8 {
+    a.try_get(i).unwrap_or(0)
+}
+
+// The offset past the string that opens at `at`.
+fn string_end(in a: Slice[u8], at: u64) -> u64 {
+    let mut i = wrapping_add(at, 1);
+    while i < a.len() {
+        let c = byte_at(in a, i);
+        if c == Byte::Backslash {
+            i = wrapping_add(i, 2);
+        } else {
+            if c == Byte::Quote {
+                return wrapping_add(i, 1);
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    i
+}
+
+// The offset past the value that starts at `at`.
+fn value_end(in a: Slice[u8], at: u64) -> u64 {
+    let first = byte_at(in a, at);
+    if first == Byte::Quote {
+        return string_end(in a, at);
+    }
+    let mut i = at;
+    let mut depth: u64 = 0;
+    while i < a.len() {
+        let c = byte_at(in a, i);
+        if c == Byte::Comma && depth == 0 {
+            return i;
+        }
+        if c == Byte::Quote {
+            i = string_end(in a, i);
+        } else if c == Byte::LBrace || c == Byte::LBracket {
+            depth = wrapping_add(depth, 1);
+            i = wrapping_add(i, 1);
+        } else if c == Byte::RBrace || c == Byte::RBracket {
+            if depth == 0 {
+                return i;
+            }
+            depth = wrapping_sub(depth, 1);
+            i = wrapping_add(i, 1);
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i = wrapping_add(i, 1);
+        }
+    }
+    i
+}
+
+// A value's place in the command's line.
+copy struct Place {
+    ok: bool,
+    from: u64,
+    to: u64
+}
+
+// The value of top-level member `key` of the object in `a`.
+fn member(in a: Slice[u8], in key: Str) -> Place {
+    let want = key.as_bytes();
+    let mut at: u64 = 1;
+    while at < a.len() && byte_at(in a, at) == Byte::Quote {
+        let key_end = string_end(in a, at);
+        let name = a[wrapping_add(at, 1)..wrapping_sub(key_end, 1)];
+        let from = wrapping_add(key_end, 1);
+        let to = value_end(in a, from);
+        if same_bytes(in name, in want) {
+            return Place { ok: true, from: from, to: to };
+        }
+        at = to;
+        if byte_at(in a, at) == Byte::Comma {
+            at = wrapping_add(at, 1);
+        }
+    }
+    Place { ok: false, from: 0, to: 0 }
+}
+
+// The elements of the array that spans `from..to`.
+fn array_len(in a: Slice[u8], from: u64, to: u64) -> u64 {
+    let mut at = wrapping_add(from, 1);
+    let mut count: u64 = 0;
+    while at < wrapping_sub(to, 1) {
+        at = value_end(in a, at);
+        count = wrapping_add(count, 1);
+        if byte_at(in a, at) == Byte::Comma {
+            at = wrapping_add(at, 1);
+        }
+    }
+    count
+}
+
+fn put_member(inout row: ChunkSeq[u8], in a: Slice[u8], in key: Str, place: Place) {
+    put(inout row, in ",\"");
+    put(inout row, in key);
+    put(inout row, in "\":");
+    row.extend(in a[place.from..place.to]);
+}
+
+// Member `key` of the line, written when it is there.
+fn put_required(inout row: ChunkSeq[u8], in a: Slice[u8], in key: Str) -> bool {
+    let place = member(in a, in key);
+    if !place.ok {
+        return false;
+    }
+    put_member(inout row, in a, in key, place);
+    true
+}
+
+fn same_text(in a: Slice[u8], place: Place, in text: Str) -> bool {
+    same_bytes(in a[place.from..place.to], in text.as_bytes())
+}
+
+// The envelope's members, then the object's first member's key follows.
+fn put_envelope(inout row: ChunkSeq[u8], in uri: Slice[u8], version: i64, in digest: Slice[u8]) {
+    put(inout row, in "{\"schema\":\"");
+    put(inout row, in SCHEMA);
+    put(inout row, in "\",\"scope\":\"");
+    put(inout row, in SCOPE);
+    put(inout row, in "\",\"tier\":");
+    put(inout row, in TIER);
+    put(inout row, in ",\"uri\":");
+    put_string(inout row, in uri);
+    put(inout row, in ",\"version\":");
+    put_i64(inout row, version);
+    put(inout row, in ",\"source_blake3\":\"");
+    row.extend(in digest);
+    put(inout row, in "\",\"range_unit\":\"");
+    put(inout row, in RANGE_UNIT);
+    put(inout row, in "\"");
+}
+
+fn unavailable(inout result: ChunkSeq[u8]) -> u64 {
+    analysis_unavailable(
+        inout result,
+        in MESSAGE_UNAVAILABLE.as_bytes(),
+        in DATA_UNAVAILABLE.as_bytes()
+    )
+}
+
+// The preview of `text`, written to `result` unsorted, or false when the run
+// is outside what the port reproduces.
+fn preview_text(
+    in line: Slice[u8],
+    in uri: Slice[u8],
+    version: i64,
+    in digest: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> bool {
+    let status = member(in line, in "status");
+    if !status.ok {
+        return false;
+    }
+    put_envelope(inout result, in uri, version, in digest);
+    put(inout result, in ",\"status\":");
+    result.extend(in line[status.from..status.to]);
+    let source = member(in line, in "expanded_source");
+    if !source.ok {
+        return false;
+    }
+    if wrapping_sub(source.to, source.from) > wrapping_add(MAX_EXPANDED_BYTES, STRING_QUOTES) {
+        return false;
+    }
+    if same_text(in line, status, in STATUS_EXPANDED) {
+        let map = member(in line, in "source_map");
+        let audits = member(in line, in "audits");
+        if !map.ok || !audits.ok || array_len(in line, map.from, map.to) > MAX_MAP_ENTRIES {
+            return false;
+        }
+        if !put_required(inout result, in line, in "expanded_blake3")
+            || !put_required(inout result, in line, in "package")
+            || !put_required(inout result, in line, in "source_bytes")
+            || !put_required(inout result, in line, in "expanded_bytes")
+            || !put_required(inout result, in line, in "macro_definitions")
+            || !put_required(inout result, in line, in "invocations")
+        {
+            return false;
+        }
+        put_member(inout result, in line, in "expanded_source", source);
+        put_member(inout result, in line, in "source_map", map);
+        put_member(inout result, in line, in "audits", audits);
+        put(inout result, in "}");
+        return true;
+    }
+    if !same_text(in line, status, in STATUS_REJECTED) {
+        return false;
+    }
+    let stage = member(in line, in "stage");
+    let message = member(in line, in "message");
+    let diagnostics = member(in line, in "diagnostics");
+    if !stage.ok || !message.ok || !diagnostics.ok {
+        return false;
+    }
+    put_member(inout result, in line, in "stage", stage);
+    put_member(inout result, in line, in "message", message);
+    put_member(inout result, in line, in "expanded_source", source);
+    put_member(inout result, in line, in "diagnostics", diagnostics);
+    put(inout result, in ",\"diagnostic_source\":\"");
+    if same_text(in line, stage, in STAGE_PARSE) {
+        put(inout result, in "original");
+    } else if same_text(in line, source, in NULL) {
+        put(inout result, in "none");
+    } else {
+        put(inout result, in "expanded");
+    }
+    put(inout result, in "\",\"source_map\":[],\"audits\":[]}");
+    true
+}
+
+// The keys `textDocument` may hold.
+fn known_document_key(in key: Slice[u8]) -> bool {
+    same_bytes(in key, in "uri".as_bytes()) || same_bytes(in key, in "version".as_bytes())
+}
+
+// `Session::macro_preview` over the open documents `docs`.
+pub fn macro_preview_result(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let td = get(in doc, in body, params, in "textDocument");
+    if td == NO_TOKEN || member_count(in doc, params) != 1 {
+        return invalid_params(inout result, in MESSAGE_PARAMS.as_bytes());
+    }
+    if !kind_is(in doc, td, Kind::Object) {
+        return invalid_params(inout result, in MESSAGE_PARAMETERS.as_bytes());
+    }
+    let td_end = token(in doc, td).next;
+    let mut i = wrapping_add(td, 1);
+    while i < td_end {
+        let mut key = ChunkSeq::new[u8]();
+        decoded(in doc, in body, i, inout key);
+        if !known_document_key(in key.as_slice()) {
+            return invalid_params(inout result, in MESSAGE_UNKNOWN_FIELD.as_bytes());
+        }
+        i = token(in doc, wrapping_add(i, 1)).next;
+    }
+    let mut uri = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, params, inout uri, inout result) {
+        return Answer::AnsError;
+    }
+    let version_at = get(in doc, in body, td, in "version");
+    let mut expected: i64 = 0;
+    let has_version = version_at != NO_TOKEN;
+    if has_version {
+        match int32(in doc, in body, version_at) {
+            Option::Some(v) => {
+                expected = v;
+            }
+            Option::None => return invalid_params(inout result, in MESSAGE_VERSION.as_bytes()),
+        }
+    }
+    let found = find_document(in docs, in uri.as_slice());
+    if !found.ok {
+        return invalid_params(inout result, in MESSAGE_NOT_OPEN.as_bytes());
+    }
+    if has_version && expected != found.version {
+        result.truncate(0);
+        put(inout result, in CONTENT_MODIFIED_ERROR);
+        return Answer::AnsError;
+    }
+    if found.text_len > MAX_SOURCE_BYTES || uri.len() > MAX_URI_BYTES || uri.len() == 0 {
+        return unavailable(inout result);
+    }
+    let text_end = wrapping_add(found.text_at, found.text_len);
+    let text = docs[found.text_at..text_end];
+    let mut original = ChunkSeq::new[u8]();
+    original.extend(in text);
+    match String::from_utf8(in text) {
+        Option::Some(valid) => {}
+        Option::None => return Answer::AnsDeclined,
+    }
+    let run = forge_frontend(
+        ACTION_CHECK,
+        in original,
+        in PREVIEW_PACKAGE.as_bytes(),
+        false,
+        in "".as_bytes()
+    );
+    if run.declined {
+        return Answer::AnsDeclined;
+    }
+    let mut hex = String::new();
+    digest_hex(blake3(in text), inout hex);
+    let mut unsorted = ChunkSeq::new[u8]();
+    if !preview_text(
+        in run.stdout.as_slice(),
+        in uri.as_slice(),
+        found.version,
+        in hex.as_bytes(),
+        inout unsorted
+    ) {
+        return Answer::AnsDeclined;
+    }
+    result.truncate(0);
+    sorted(inout result, in unsorted.as_slice());
+    if result.len() > MAX_ANSWER_BYTES {
+        result.truncate(0);
+        return Answer::AnsDeclined;
+    }
+    Answer::AnsResult
+}
