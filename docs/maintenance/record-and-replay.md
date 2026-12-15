@@ -141,24 +141,42 @@ A crate's replay is not done until the Rust tests' own divergence edits fail it.
 
 ## Command-line tests (Anvil black box)
 
-`crates/vesper-cli-tests` has 146 files that spawn the shipped `vesper` and assert on
-status, stdout and stderr. The black box (`@vesper-test/blackbox`) is the same thing
-from Vesper: a scratch directory, a scrubbed environment, a captured process.
-`tests/cli/byte-string-run` is the first converted file (3 cases, 1 test file less):
+`crates/vesper-cli-tests` has 146 files that spawn `$VESPER` and assert on status, stdout
+and stderr. They are recorded and replayed with no per-test glue:
 
-1. Record. Every case is `(command, files, status, stdout, stderr)`. Run the Rust tests
-   against the compiler under test, once, with `$VESPER` pointing at a recording
-   launcher, and write a row per spawn: the command and arguments, the files of the
-   scratch directory they name (as `s<hex>` tokens), and the answer. The existing
-   answers goldens of `crates/vesper-stage2-gate/goldens` are the same idea in Rust.
-   `tests/cli/byte-string-run/data` was recorded by running each source with `vesper run`
-   at the tag; a recording launcher written as a Vesper executable (it is the black box
-   in reverse) is the part that is not built yet.
-2. Replay. `src/main.ves` of the package is a program (`main` exits 0 or 1), not a `test` block: a unit test in the Stage 2 test engine gets no environment, file or process host, so `aspect acceptance test-goldens` builds each package under `tests/cli/` with `vesper build` and runs it with `VESPER` set. It opens a scratch directory (`scratch::open`),
-   writes the recorded files, `prepare`s `$VESPER` there, `add_arg`s the arguments, `run`s,
-   and compares status and the captured streams with the row. `$SCRATCH` paths in the
-   output are normalised by `golden::match_output`. The task sets `VESPER`.
-3. Delete the Rust file and its entry in the Bazel `BUILD`, as `byte_string_run.rs` was.
+1. Record (at the tag, `tools/goldens/rust-cli-recorder.patch`). `vesper-cli-shim` stands
+   in for the compiler: it runs the real one with the same arguments, directory, stdin and
+   environment, passes everything through, and appends one row per run,
+   `vesper <argv> <files> <stdin> <cwd> -> ok n<status> s<stdout> s<stderr>`. The files are
+   the test's scratch directory (the first directory under the temp directory that an
+   argument names) as it was before the run; its path is written `$S` and the repository
+   `$R`, in the arguments and in the output. `vesper-cli-record` runs every test of every
+   test binary on its own with the shim, and keeps a test's rows only if the test passed.
+   ```sh
+   cargo test -p vesper-cli-tests --no-run          # prints the test binaries
+   vesper-cli-record <shim> <real vesper> <repo> out.calls <test binary>...
+   vesper-glue trim out.calls tests/cli/<name>/data/cli.calls 250   # vesper-glue: PR #7812
+   ```
+2. Replay. `@vesper-test/cli` (`packages/vesper-test-cli`) makes a fresh scratch directory,
+   writes the files, runs `$VESPER` there through the black box with the arguments (`$S`
+   and `$R` put back, and the working directory as recorded), and requires the same status,
+   stdout and stderr. A package is a golden and a `main` that calls
+   `replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), least)` and exits 0 or 1
+   (`tests/cli/recorded`). It is built into an executable, not run by `vesper test`: a unit
+   test gets no environment, file or process host in the Stage 2 test engine, and
+   `aspect acceptance test-goldens` builds and runs every package under `tests/cli/` with
+   `VESPER` and `VESPER_REPO` set. A row that differs is named on stderr (`cli row 7 differs`);
+   `vesper-glue drop in out 7` removes it.
+3. Delete the Rust files and their `BUILD` entries.
+
+Measured at the tag: 714 tests in 145 binaries, 433 pass on the tag's Rust compiler
+(2,065 rows), 281 fail or time out there because they were written against the Stage 2
+compiler. Record with `<real vesper>` set to the shipped Stage 2 compiler instead: a test
+that passes there has validated every row it recorded. `tests/cli/recorded` replays 250 of
+the 2,065 rows (check, run, emit, build, forge, jit, lint, verify, lsp, fmt, test, graph).
+Rows that cannot replay faithfully, about 2%, are dropped: output that depends on a
+build cache (`--ui=ansi` progress), or on the name of the scratch directory (the default
+library name comes from it).
 
 Tests that inspect more than output (files the command wrote, a long-running server, a
 signal) need the interactive half of the black box (`start_piped`, `poll`); they are a

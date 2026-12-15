@@ -1,0 +1,272 @@
+diff --git a/crates/vesper-port-harness/src/bin/vesper-cli-record.rs b/crates/vesper-port-harness/src/bin/vesper-cli-record.rs
+new file mode 100644
+index 00000000..98363935
+--- /dev/null
++++ b/crates/vesper-port-harness/src/bin/vesper-cli-record.rs
+@@ -0,0 +1,75 @@
++//! Records the cli tests (used only at the `rust-compiler-final` tag):
++//!
++//!   vesper-cli-record <shim> <real vesper> <repo> <out file> <test binary>...
++//!
++//! Each test binary (the paths `cargo test -p vesper-cli-tests --no-run` prints)
++//! is listed, and every test runs on its own with the shim (`vesper-cli-shim`)
++//! standing in for the compiler. The rows a test recorded are kept only if the
++//! test passed, so a test that disagrees with the compiler it ran on leaves
++//! nothing behind. A test that runs over `TEST_SECONDS` is killed and dropped.
++//! The out file gets the header and the rows of all passing tests.
++
++use std::fs::{self, OpenOptions};
++use std::io::Write;
++use std::path::{Path, PathBuf};
++use std::process::{Command, Stdio};
++use std::time::{Duration, Instant};
++
++const TEST_SECONDS: u64 = 120;
++const POLL_MILLIS: u64 = 50;
++
++fn main() {
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    if args.len() < 5 {
++        eprintln!("usage: vesper-cli-record <shim> <real vesper> <repo> <out file> <test binary>...");
++        std::process::exit(2);
++    }
++    let (shim, real, repo, out) = (&args[0], &args[1], &args[2], Path::new(&args[3]));
++    let provenance = std::env::var("VESPER_RECORD_PROVENANCE").unwrap_or_default();
++    fs::write(out, format!("#golden calls v1 cli\n#provenance {provenance}\n")).unwrap();
++    let crate_dir = PathBuf::from(repo).join("crates/vesper-cli-tests");
++    let (mut kept, mut dropped, mut rows) = (0usize, 0usize, 0usize);
++    for binary in &args[4..] {
++        let listed = Command::new(binary).args(["--list", "--format", "terse"]).current_dir(&crate_dir).output().unwrap();
++        for line in String::from_utf8_lossy(&listed.stdout).lines() {
++            let Some(name) = line.strip_suffix(": test") else { continue };
++            let scratch = out.with_extension(format!("part{}", std::process::id()));
++            let _ = fs::remove_file(&scratch);
++            let mut child = Command::new(binary)
++                .args([name, "--exact", "--test-threads=1"])
++                .current_dir(&crate_dir)
++                .env("VESPER", shim)
++                .env("VESPER_CLI_REAL", real)
++                .env("VESPER_CLI_REPO", repo)
++                .env("VESPER_CLI_RECORD_OUT", &scratch)
++                .stdout(Stdio::null())
++                .stderr(Stdio::null())
++                .spawn()
++                .unwrap();
++            let start = Instant::now();
++            let passed = loop {
++                if let Some(status) = child.try_wait().unwrap() {
++                    break status.success();
++                }
++                if start.elapsed() > Duration::from_secs(TEST_SECONDS) {
++                    let _ = child.kill();
++                    let _ = child.wait();
++                    break false;
++                }
++                std::thread::sleep(Duration::from_millis(POLL_MILLIS));
++            };
++            if passed {
++                if let Ok(text) = fs::read_to_string(&scratch) {
++                    rows += text.lines().count();
++                    kept += 1;
++                    let mut f = OpenOptions::new().append(true).open(out).unwrap();
++                    f.write_all(text.as_bytes()).unwrap();
++                }
++            } else {
++                dropped += 1;
++            }
++            let _ = fs::remove_file(&scratch);
++        }
++    }
++    eprintln!("vesper-cli-record: {kept} passing tests recorded {rows} rows, {dropped} tests failed or timed out");
++}
+diff --git a/crates/vesper-port-harness/src/bin/vesper-cli-shim.rs b/crates/vesper-port-harness/src/bin/vesper-cli-shim.rs
+new file mode 100644
+index 00000000..2f585548
+--- /dev/null
++++ b/crates/vesper-port-harness/src/bin/vesper-cli-shim.rs
+@@ -0,0 +1,185 @@
++//! Command-line recorder (used only at the `rust-compiler-final` tag): a
++//! stand-in for the `vesper` the cli tests run. It runs the real compiler
++//! with the same arguments, working directory, stdin and environment, passes
++//! its output and status through, and appends one "calls v1" row per run:
++//!
++//!   vesper <argv> <files> <stdin> <cwd> -> ok n<exit> s<stdout> s<stderr>
++//!
++//! where `cwd` is `$R` when the run started in the repository root and `$S`
++//! when it started in the scratch directory.
++//!
++//! Set `VESPER=<this binary>`, `VESPER_CLI_REAL=<the real compiler>`,
++//! `VESPER_CLI_REPO=<the repository root>` and `VESPER_CLI_RECORD_OUT=<file>`
++//! (which must already hold the header). The working directory is recorded as
++//! `$R` (the repository) or `$S`, so relative arguments stay as they are. The test's scratch directory is the
++//! first directory under the temp directory that an argument or the working
++//! directory names: its files (each up to `MAX_FILE`, all up to `MAX_TOTAL`)
++//! are snapshotted before the run, and its path is written as `$S`; the
++//! repository path is written as `$R`. A run that does not fit is not recorded and is noted in
++//! `<file>.skipped`.
++
++use std::fmt::Write as _;
++use std::fs::{self, OpenOptions};
++use std::io::{Read, Write};
++use std::os::unix::ffi::OsStrExt;
++use std::os::unix::process::ExitStatusExt;
++use std::path::{Path, PathBuf};
++use std::process::{Command, Stdio};
++
++const MAX_FILE: u64 = 256 * 1024;
++const MAX_TOTAL: usize = 1024 * 1024;
++const SIGNAL_BASE: i32 = 128;
++const SCRATCH_MARK: &[u8] = b"$S";
++const REPO_MARK: &[u8] = b"$R";
++
++fn hex(bytes: &[u8]) -> String {
++    let mut out = String::with_capacity(bytes.len() * 2 + 1);
++    out.push('s');
++    for b in bytes {
++        let _ = write!(out, "{b:02x}");
++    }
++    out
++}
++
++fn replace(data: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
++    if from.is_empty() {
++        return data.to_vec();
++    }
++    let mut out = Vec::with_capacity(data.len());
++    let mut i = 0;
++    while i < data.len() {
++        if data[i..].starts_with(from) {
++            out.extend_from_slice(to);
++            i += from.len();
++        } else {
++            out.push(data[i]);
++            i += 1;
++        }
++    }
++    out
++}
++
++/// The first directory under `tmp` that `path` is inside.
++fn scratch_of(path: &Path, tmp: &Path) -> Option<PathBuf> {
++    let rest = path.strip_prefix(tmp).ok()?;
++    let first = rest.components().next()?;
++    Some(tmp.join(first))
++}
++
++fn snapshot(root: &Path) -> Option<Vec<(String, Vec<u8>)>> {
++    fn walk(dir: &Path, root: &Path, total: &mut usize, out: &mut Vec<(String, Vec<u8>)>) -> bool {
++        let Ok(entries) = fs::read_dir(dir) else { return true };
++        let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
++        entries.sort_by_key(|e| e.file_name());
++        for e in entries {
++            let path = e.path();
++            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
++            if meta.is_dir() {
++                if !walk(&path, root, total, out) {
++                    return false;
++                }
++            } else if meta.is_file() {
++                if meta.len() > MAX_FILE {
++                    return false;
++                }
++                let Ok(data) = fs::read(&path) else { continue };
++                *total += data.len();
++                if *total > MAX_TOTAL {
++                    return false;
++                }
++                let rel = path.strip_prefix(root).unwrap().to_string_lossy().to_string();
++                out.push((rel, data));
++            }
++        }
++        true
++    }
++    let mut out = Vec::new();
++    let mut total = 0;
++    walk(root, root, &mut total, &mut out).then_some(out)
++}
++
++fn main() {
++    let real = std::env::var_os("VESPER_CLI_REAL").expect("VESPER_CLI_REAL");
++    let record = std::env::var_os("VESPER_CLI_RECORD_OUT");
++    let repo = fs::canonicalize(std::env::var_os("VESPER_CLI_REPO").expect("VESPER_CLI_REPO")).unwrap();
++    let tmp = fs::canonicalize(std::env::temp_dir()).unwrap();
++    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
++    let cwd = std::env::current_dir().unwrap();
++
++    // The scratch directory.
++    let mut roots: Vec<PathBuf> = Vec::new();
++    for candidate in args.iter().map(|a| PathBuf::from(a)).chain(std::iter::once(cwd.clone())) {
++        if let Some(root) = scratch_of(&candidate, &tmp) {
++            if !roots.contains(&root) {
++                roots.push(root);
++            }
++        }
++    }
++    let mut stdin = Vec::new();
++    let _ = std::io::stdin().read_to_end(&mut stdin);
++    let usable = roots.len() <= 1;
++    let files = roots.first().and_then(|r| snapshot(r));
++
++    let mut child = Command::new(&real)
++        .args(&args)
++        .current_dir(&cwd)
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
++        .spawn()
++        .expect("spawn the real compiler");
++    {
++        let mut input = child.stdin.take().unwrap();
++        let _ = input.write_all(&stdin);
++    }
++    let output = child.wait_with_output().expect("wait");
++    let exit = output.status.code().unwrap_or_else(|| SIGNAL_BASE + output.status.signal().unwrap_or(0));
++    std::io::stdout().write_all(&output.stdout).unwrap();
++    std::io::stderr().write_all(&output.stderr).unwrap();
++
++    if let Some(out_path) = record {
++        let skipped = |why: &str| {
++            let note = format!("{why}: {:?}\n", args);
++            let _ = OpenOptions::new()
++                .create(true)
++                .append(true)
++                .open(format!("{}.skipped", Path::new(&out_path).display()))
++                .and_then(|mut f| f.write_all(note.as_bytes()));
++        };
++        if !usable {
++            skipped("several scratch directories");
++        } else if roots.first().is_some() && files.is_none() {
++            skipped("scratch directory too large");
++        } else {
++            let root_bytes: Vec<u8> = roots.first().map(|r| r.as_os_str().as_bytes().to_vec()).unwrap_or_default();
++            let repo_bytes = repo.as_os_str().as_bytes().to_vec();
++            let norm = |data: &[u8]| replace(&replace(data, &root_bytes, SCRATCH_MARK), &repo_bytes, REPO_MARK);
++            let mut argv = Vec::new();
++            for a in &args {
++                let bytes = a.as_bytes();
++                argv.extend_from_slice(&norm(bytes));
++                argv.push(0);
++            }
++            let mut packed = Vec::new();
++            for (rel, data) in files.unwrap_or_default() {
++                packed.extend_from_slice(rel.as_bytes());
++                packed.push(0);
++                packed.extend_from_slice(data.len().to_string().as_bytes());
++                packed.push(0);
++                packed.extend_from_slice(&data);
++            }
++            let row = format!(
++                "vesper {} {} {} {} -> ok n{:x} {} {}\n",
++                hex(&argv),
++                hex(&packed),
++                hex(&stdin),
++                hex(if cwd == repo { REPO_MARK } else { SCRATCH_MARK }),
++                exit,
++                hex(&norm(&output.stdout)),
++                hex(&norm(&output.stderr))
++            );
++            let _ = OpenOptions::new().create(true).append(true).open(&out_path).and_then(|mut f| f.write_all(row.as_bytes()));
++        }
++    }
++    std::process::exit(exit);
++}
