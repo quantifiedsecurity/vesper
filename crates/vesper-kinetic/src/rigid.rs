@@ -41,8 +41,6 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 use crate::coloring::{Colorer, ColoringError, ConstraintBodies};
-#[cfg(not(vesper_port))]
-use crate::gjk;
 use crate::gjk::{GjkError, Shape};
 #[cfg(vesper_port)]
 use crate::gjk::{
@@ -56,8 +54,6 @@ use crate::world::det;
 use sha2::Digest;
 
 mod ccd;
-#[cfg(not(vesper_port))]
-mod gyro;
 mod joints;
 mod sleep;
 
@@ -305,9 +301,6 @@ const CONTACT_MERGE_FLOOR: f64 = 1e-3;
 /// (plus a relative tolerance) of the deepest point.
 const MANIFOLD_MARGIN_FRACTION: f64 = 0.25;
 const MANIFOLD_REL_TOL: f64 = 1e-6;
-/// Tangential (or rolling) motion below this length gets no friction direction.
-#[cfg(not(vesper_port))]
-const TANGENT_MIN: f32 = 1.0e-9;
 
 /// The shortest-arc unit quaternion rotating unit `from` onto unit `to`.
 fn arc(from: V3, to: V3) -> Q {
@@ -689,17 +682,6 @@ fn qmul(q: Q, p: Q) -> Q {
 }
 
 #[inline]
-#[cfg(not(vesper_port))]
-fn scale4(q: Q, s: f32) -> Q {
-    [
-        det::mul(q[0], s),
-        det::mul(q[1], s),
-        det::mul(q[2], s),
-        det::mul(q[3], s),
-    ]
-}
-
-#[inline]
 fn conj(q: Q) -> Q {
     [det::neg(q[0]), det::neg(q[1]), det::neg(q[2]), q[3]]
 }
@@ -749,20 +731,6 @@ fn inv_inertia_world(s: &State, x: V3) -> V3 {
         det::mul(l[2], s.inv_inertia[2]),
     ];
     rotate(q, l)
-}
-
-/// `xᵀ I⁻¹ x` (the rotational part of a generalized inverse mass).
-#[inline]
-#[cfg(not(vesper_port))]
-fn angular_weight(s: &State, x: V3) -> f32 {
-    let l = rotate_inv(s.principal(), x);
-    det::add(
-        det::add(
-            det::mul(det::mul(l[0], l[0]), s.inv_inertia[0]),
-            det::mul(det::mul(l[1], l[1]), s.inv_inertia[1]),
-        ),
-        det::mul(det::mul(l[2], l[2]), s.inv_inertia[2]),
-    )
 }
 
 fn finite3(v: V3) -> bool {
@@ -815,20 +783,6 @@ fn has_volume(v: &[V3]) -> bool {
         }
     }
     false
-}
-
-/// Rotate `s` by the angular impulse `l` (world): `q += ½ [I⁻¹ l, 0] q`.
-#[inline]
-#[cfg(not(vesper_port))]
-fn turn(s: &mut State, l: V3) {
-    let dq = inv_inertia_world(s, l);
-    let rot = qmul([dq[0], dq[1], dq[2], 0.0], s.q);
-    s.q = [
-        det::add(s.q[0], det::mul(0.5, rot[0])),
-        det::add(s.q[1], det::mul(0.5, rot[1])),
-        det::add(s.q[2], det::mul(0.5, rot[2])),
-        det::add(s.q[3], det::mul(0.5, rot[3])),
-    ];
 }
 
 // ----- narrowphase geometry (binary64) -----------------------------------------
@@ -1799,13 +1753,6 @@ impl RigidWorld {
         self.bodies[i as usize].inv_mass > 0.0 && !(self.sleep.is_some() && self.asleep[i as usize])
     }
 
-    /// Whether a constraint between `a` and `b` has anything to move.
-    #[inline]
-    #[cfg(not(vesper_port))]
-    fn live(&self, a: u32, b: Option<u32>) -> bool {
-        self.active(a) || b.is_some_and(|b| self.active(b))
-    }
-
     fn push_manifold(&mut self, m: ContactManifold) -> Result<(), RigidError> {
         if self.manifolds.len() == self.config.max_manifolds {
             return Err(RigidError::ManifoldOverflow {
@@ -2126,120 +2073,6 @@ impl RigidWorld {
         Ok(Some(m))
     }
 
-    /// World contact points (current state) of point `k` of manifold `m`.
-    #[inline]
-    #[cfg(not(vesper_port))]
-    fn points_of(&self, m: &ContactManifold, k: usize) -> (V3, V3, V3, V3) {
-        let p = &m.points[k];
-        let sa = &self.bodies[m.a as usize];
-        let ra = sub(rotate(sa.q, p.local_a), scale(m.normal, m.radius_a));
-        let pa = add(sa.x, ra);
-        match m.b {
-            Some(b) => {
-                let sb = &self.bodies[b as usize];
-                let rb = add(rotate(sb.q, p.local_b), scale(m.normal, m.radius_b));
-                (pa, ra, add(sb.x, rb), rb)
-            }
-            None => (pa, ra, p.local_b, [0.0; 3]),
-        }
-    }
-
-    /// Generalized inverse mass of a manifold's bodies in direction `d` at
-    /// arms `ra`, `rb`.
-    #[inline]
-    #[cfg(not(vesper_port))]
-    fn weight(&self, m: &ContactManifold, ra: V3, rb: V3, d: V3) -> f32 {
-        let sa = &self.bodies[m.a as usize];
-        let mut w = det::add(sa.inv_mass, angular_weight(sa, cross(ra, d)));
-        if let Some(b) = m.b {
-            let sb = &self.bodies[b as usize];
-            w = det::add(w, det::add(sb.inv_mass, angular_weight(sb, cross(rb, d))));
-        }
-        w
-    }
-
-    /// Apply the positional impulse `p` at arms `ra` (to `a`) and `rb`
-    /// (`-p` to `b`): position and orientation (Müller et al. eq. 6–9).
-    #[cfg(not(vesper_port))]
-    fn apply_positional(&mut self, m: &ContactManifold, ra: V3, rb: V3, p: V3) {
-        self.apply_positional_to(m.a, m.b, ra, rb, p);
-    }
-
-    /// [`RigidWorld::apply_positional`] for any body pair.
-    #[cfg(not(vesper_port))]
-    fn apply_positional_to(&mut self, a: u32, b: Option<u32>, ra: V3, rb: V3, p: V3) {
-        let a = &mut self.bodies[a as usize];
-        if a.inv_mass > 0.0 {
-            a.x = add(a.x, scale(p, a.inv_mass));
-            turn(a, cross(ra, p));
-        }
-        if let Some(b) = b {
-            let b = &mut self.bodies[b as usize];
-            if b.inv_mass > 0.0 {
-                let np = scale(p, -1.0);
-                b.x = add(b.x, scale(np, b.inv_mass));
-                turn(b, cross(rb, np));
-            }
-        }
-    }
-
-    /// Apply the angular positional impulse `p` (world) to `a` and `-p` to
-    /// `b`: orientation only (Müller et al. eq. 14–15).
-    #[cfg(not(vesper_port))]
-    fn apply_rotation_to(&mut self, a: u32, b: Option<u32>, p: V3) {
-        let a = &mut self.bodies[a as usize];
-        if a.inv_mass > 0.0 {
-            turn(a, p);
-        }
-        if let Some(b) = b {
-            let b = &mut self.bodies[b as usize];
-            if b.inv_mass > 0.0 {
-                turn(b, scale(p, -1.0));
-            }
-        }
-    }
-
-    /// Apply the velocity impulse `p` at arms `ra` (to `a`) and `rb` (`-p`
-    /// to `b`).
-    #[cfg(not(vesper_port))]
-    fn apply_impulse(&mut self, m: &ContactManifold, ra: V3, rb: V3, p: V3) {
-        let a = &mut self.bodies[m.a as usize];
-        if a.inv_mass > 0.0 {
-            a.v = add(a.v, scale(p, a.inv_mass));
-            a.w = add(a.w, inv_inertia_world(a, cross(ra, p)));
-        }
-        if let Some(b) = m.b {
-            let b = &mut self.bodies[b as usize];
-            if b.inv_mass > 0.0 {
-                let np = scale(p, -1.0);
-                b.v = add(b.v, scale(np, b.inv_mass));
-                b.w = add(b.w, inv_inertia_world(b, cross(rb, np)));
-            }
-        }
-    }
-
-    /// Relative velocity of the contact points (`a` minus `b`).
-    #[cfg(not(vesper_port))]
-    fn relative_velocity(&self, m: &ContactManifold, ra: V3, rb: V3, prev: bool) -> V3 {
-        let (va, wa) = if prev {
-            self.prev_vel[m.a as usize]
-        } else {
-            let s = &self.bodies[m.a as usize];
-            (s.v, s.w)
-        };
-        let mut rel = add(va, cross(wa, ra));
-        if let Some(b) = m.b {
-            let (vb, wb) = if prev {
-                self.prev_vel[b as usize]
-            } else {
-                let s = &self.bodies[b as usize];
-                (s.v, s.w)
-            };
-            rel = sub(rel, add(vb, cross(wb, rb)));
-        }
-        rel
-    }
-
     /// The substep solver in the port (vesper/src/solve.ves): the bodies,
     /// manifolds, joints and colour layers are packed once per tick.
     #[cfg(vesper_port)]
@@ -2348,306 +2181,6 @@ impl RigidWorld {
             .zip(p.jf.as_chunks::<{ joints::JOINT_F32 }>().0)
         {
             j.unpack(f);
-        }
-    }
-
-    #[cfg(not(vesper_port))]
-    fn solve(&mut self) {
-        let h = det::div(self.config.dt, self.config.substeps as f32);
-        let inv_h = det::div(1.0, h);
-        let g = self.config.gravity;
-        let g1 = det::add(det::add(g[0].abs(), g[1].abs()), g[2].abs());
-        let bounce_floor = det::mul(det::mul(2.0, g1), h);
-        let mut manifolds = std::mem::take(&mut self.manifolds);
-        let joint_friction = self.joints.iter().any(|j| j.has_friction());
-        for _ in 0..self.config.substeps {
-            if joint_friction {
-                self.record_joint_coordinates();
-            }
-            // Integrate.
-            let sleeping = self.sleep.is_some();
-            let gyroscopic = self.gyroscopic;
-            for (i, s) in self.bodies.iter_mut().enumerate() {
-                self.prev[i] = (s.x, s.q);
-                self.prev_vel[i] = (s.v, s.w);
-                if s.inv_mass == 0.0 || (sleeping && self.asleep[i]) {
-                    continue;
-                }
-                if gyroscopic {
-                    gyro::implicit_gyroscopic(s, h);
-                }
-                s.v = add(s.v, scale(g, h));
-                s.x = add(s.x, scale(s.v, h));
-                let spin = qmul([s.w[0], s.w[1], s.w[2], 0.0], s.q);
-                let half_h = det::mul(0.5, h);
-                s.q = normalize_q([
-                    det::add(s.q[0], det::mul(half_h, spin[0])),
-                    det::add(s.q[1], det::mul(half_h, spin[1])),
-                    det::add(s.q[2], det::mul(half_h, spin[2])),
-                    det::add(s.q[3], det::mul(half_h, spin[3])),
-                ]);
-                self.integrated[i] = (s.x, s.q);
-            }
-            // Pre-solve normal velocities for restitution.
-            for j in self.joints.iter_mut() {
-                j.reset();
-            }
-            for m in manifolds.iter_mut() {
-                for k in 0..m.count {
-                    let (_, ra, _, rb) = self.points_of(m, k);
-                    let rel = self.relative_velocity(m, ra, rb, true);
-                    m.points[k].vn_prev = dot(rel, m.normal);
-                    m.points[k].lambda_n = 0.0;
-                }
-            }
-            // Positions, colour by colour.
-            let nm = manifolds.len();
-            for color in 0..self.colorer.layer_count() {
-                for idx in 0..self.colorer.layer(color).len() {
-                    let mi = self.colorer.layer(color)[idx] as usize;
-                    if mi >= nm {
-                        self.project_joint(mi - nm, h);
-                        continue;
-                    }
-                    let mut m = manifolds[mi];
-                    if sleeping && !self.live(m.a, m.b) {
-                        continue;
-                    }
-                    self.project_manifold(&mut m);
-                    manifolds[mi] = m;
-                }
-            }
-            // Velocities from positions. Only the projection's correction
-            // `Δ = after − integrated` changes the velocities (`v += Δx/h`,
-            // `ω += 2·Δq.xyz/(h·Δq.w)` with `Δq = q·q̄_integrated`), so a body
-            // nothing touched keeps its velocities bit for bit.
-            for (i, s) in self.bodies.iter_mut().enumerate() {
-                if s.inv_mass == 0.0 || (sleeping && self.asleep[i]) {
-                    continue;
-                }
-                let (ix, iq) = self.integrated[i];
-                if s.x != ix {
-                    s.v = add(s.v, scale(sub(s.x, ix), inv_h));
-                }
-                if s.q != iq {
-                    s.q = normalize_q(s.q);
-                    let dq = qmul(s.q, conj(iq));
-                    let dq = if dq[3] >= 0.0 { dq } else { scale4(dq, -1.0) };
-                    let denom = if dq[3] > 0.5 { det::mul(h, dq[3]) } else { h };
-                    s.w = add(s.w, scale([dq[0], dq[1], dq[2]], det::div(2.0, denom)));
-                }
-            }
-            // Velocity pass, colour by colour.
-            for color in 0..self.colorer.layer_count() {
-                for idx in 0..self.colorer.layer(color).len() {
-                    let mi = self.colorer.layer(color)[idx] as usize;
-                    if mi >= nm {
-                        self.joint_velocity(mi - nm, h);
-                        continue;
-                    }
-                    let m = manifolds[mi];
-                    if sleeping && !self.live(m.a, m.b) {
-                        continue;
-                    }
-                    self.velocity_manifold(&m, h, bounce_floor);
-                }
-            }
-        }
-        self.manifolds = manifolds;
-    }
-
-    /// Centroid of the manifold's anchors: arms and world points of the
-    /// patch's centre now and at the start of the substep.
-    #[cfg(not(vesper_port))]
-    fn centroid(&self, m: &ContactManifold) -> (V3, V3, V3, V3) {
-        let inv = det::div(1.0, m.count as f32);
-        let mut la = [0.0f32; 3];
-        let mut lb = [0.0f32; 3];
-        for p in &m.points[..m.count] {
-            la = add(la, p.local_a);
-            lb = add(lb, p.local_b);
-        }
-        let (la, lb) = (scale(la, inv), scale(lb, inv));
-        let sa = &self.bodies[m.a as usize];
-        let (xa, qa) = self.prev[m.a as usize];
-        // Motion of the material point now at the contact (for a sphere,
-        // the bottom point, not the centre).
-        let ra = sub(rotate(sa.q, la), scale(m.normal, m.radius_a));
-        let moved_a = sub(add(sa.x, ra), add(xa, rotate(qa, rotate(conj(sa.q), ra))));
-        let (rb, moved_b) = match m.b {
-            Some(b) => {
-                let sb = &self.bodies[b as usize];
-                let (xb, qb) = self.prev[b as usize];
-                let rb = add(rotate(sb.q, lb), scale(m.normal, m.radius_b));
-                let moved = sub(add(sb.x, rb), add(xb, rotate(qb, rotate(conj(sb.q), rb))));
-                (rb, moved)
-            }
-            None => ([0.0; 3], [0.0; 3]),
-        };
-        (ra, rb, moved_a, moved_b)
-    }
-
-    /// Normal projection of every point of `m`, then positional static
-    /// friction on the whole patch at its centroid: the patch's tangential
-    /// motion this substep is undone while the needed tangential impulse is
-    /// below `μ_s ×` the patch's normal impulse.
-    #[cfg(not(vesper_port))]
-    fn project_manifold(&mut self, m: &mut ContactManifold) {
-        let n = m.normal;
-        let mut dl_sum = 0.0f32;
-        for k in 0..m.count {
-            let (pa, ra, pb, rb) = self.points_of(m, k);
-            let depth = dot(sub(pb, pa), n);
-            if !(depth > 0.0) {
-                continue;
-            }
-            let w = self.weight(m, ra, rb, n);
-            if !(w > 0.0) {
-                continue;
-            }
-            let dl = det::div(depth, w);
-            m.points[k].lambda_n = det::add(m.points[k].lambda_n, dl);
-            dl_sum = det::add(dl_sum, dl);
-            self.apply_positional(m, ra, rb, scale(n, dl));
-        }
-        if m.material.static_friction > 0.0 && dl_sum > 0.0 {
-            let (ra, rb, moved_a, moved_b) = self.centroid(m);
-            let dp = sub(moved_a, moved_b);
-            let dt_vec = sub(dp, scale(n, dot(dp, n)));
-            let lt = length(dt_vec);
-            if lt > TANGENT_MIN {
-                let t = scale(dt_vec, det::div(1.0, lt));
-                let wt = self.weight(m, ra, rb, t);
-                if wt > 0.0 {
-                    let dlt = det::div(lt, wt);
-                    if dlt < det::mul(m.material.static_friction, dl_sum) {
-                        self.apply_positional(m, ra, rb, scale(t, det::neg(dlt)));
-                    }
-                }
-            }
-        }
-    }
-
-    /// Velocity pass of `m`: per point, the normal velocity becomes the
-    /// restitution of the pre-substep approach speed (zero below
-    /// `2·|g|₁·h`); then dynamic friction and rolling friction act on the
-    /// patch, with impulses bounded by `μ_d` and `μ_r` times the patch's
-    /// normal impulse `Σλ_n / h`.
-    #[cfg(not(vesper_port))]
-    fn velocity_manifold(&mut self, m: &ContactManifold, h: f32, bounce_floor: f32) {
-        let n = m.normal;
-        let mut lambda_sum = 0.0f32;
-        for k in 0..m.count {
-            let lambda_n = m.points[k].lambda_n;
-            if !(lambda_n > 0.0) {
-                continue;
-            }
-            lambda_sum = det::add(lambda_sum, lambda_n);
-            let (_, ra, _, rb) = self.points_of(m, k);
-            let vn = dot(self.relative_velocity(m, ra, rb, false), n);
-            let vn_prev = m.points[k].vn_prev;
-            let e = if vn_prev.abs() <= bounce_floor {
-                0.0
-            } else {
-                m.material.restitution
-            };
-            let wanted = det::max(det::neg(det::mul(e, vn_prev)), 0.0);
-            let dvn = det::sub(wanted, vn);
-            if dvn == 0.0 {
-                continue;
-            }
-            let w = self.weight(m, ra, rb, n);
-            if w > 0.0 {
-                self.apply_impulse(m, ra, rb, scale(n, det::div(dvn, w)));
-            }
-        }
-        if !(lambda_sum > 0.0) {
-            return;
-        }
-        let normal_impulse = det::div(lambda_sum, h);
-        if m.material.dynamic_friction > 0.0 {
-            let (ra, rb, _, _) = self.centroid(m);
-            let rel = self.relative_velocity(m, ra, rb, false);
-            let vt = sub(rel, scale(n, dot(rel, n)));
-            let lvt = length(vt);
-            if lvt > TANGENT_MIN {
-                let t = scale(vt, det::div(1.0, lvt));
-                let wt = self.weight(m, ra, rb, t);
-                if wt > 0.0 {
-                    let stop = det::div(lvt, wt);
-                    let limit = det::mul(m.material.dynamic_friction, normal_impulse);
-                    let j = if limit < stop { limit } else { stop };
-                    self.apply_impulse(m, ra, rb, scale(t, det::neg(j)));
-                }
-            }
-        }
-        // Torsional friction: the patch's spin about the normal is opposed
-        // by dynamic friction acting at the patch's mean radius, so the
-        // angular impulse is at most `μ_d · Σλ_n / h · r_patch`. A
-        // one-point patch (a sphere) has no torsional friction.
-        if m.material.dynamic_friction > 0.0 && m.count > 1 {
-            let mut c = [0.0f32; 3];
-            for k in 0..m.count {
-                c = add(c, self.points_of(m, k).0);
-            }
-            let c = scale(c, det::div(1.0, m.count as f32));
-            let mut radius = 0.0f32;
-            for k in 0..m.count {
-                let d = sub(self.points_of(m, k).0, c);
-                radius = det::add(radius, length(sub(d, scale(n, dot(d, n)))));
-            }
-            let radius = det::div(radius, m.count as f32);
-            let bound = det::mul(
-                det::mul(m.material.dynamic_friction, normal_impulse),
-                radius,
-            );
-            self.angular_friction(m, n, bound);
-        }
-        // Rolling friction: oppose the relative angular velocity
-        // perpendicular to the normal, with angular impulse at most
-        // `μ_r · Σλ_n / h`.
-        if m.material.rolling_friction > 0.0 {
-            let bound = det::mul(m.material.rolling_friction, normal_impulse);
-            let wa = self.bodies[m.a as usize].w;
-            let wb = m.b.map_or([0.0; 3], |b| self.bodies[b as usize].w);
-            let rel = sub(wa, wb);
-            let roll = sub(rel, scale(n, dot(rel, n)));
-            let lr = length(roll);
-            if lr > TANGENT_MIN {
-                self.angular_friction(m, scale(roll, det::div(1.0, lr)), bound);
-            }
-        }
-    }
-
-    /// Opposes the relative angular velocity of `m`'s bodies about the unit
-    /// `axis` with an angular impulse of at most `bound`.
-    #[cfg(not(vesper_port))]
-    fn angular_friction(&mut self, m: &ContactManifold, axis: V3, bound: f32) {
-        let wa = self.bodies[m.a as usize].w;
-        let wb = m.b.map_or([0.0; 3], |b| self.bodies[b as usize].w);
-        let rel = dot(sub(wa, wb), axis);
-        if rel == 0.0 || !(bound > 0.0) {
-            return;
-        }
-        let mut wsum = angular_weight(&self.bodies[m.a as usize], axis);
-        if let Some(b) = m.b {
-            wsum = det::add(wsum, angular_weight(&self.bodies[b as usize], axis));
-        }
-        if !(wsum > 0.0) {
-            return;
-        }
-        let stop = det::div(rel.abs(), wsum);
-        let j = if stop < bound { stop } else { bound };
-        let ang = scale(axis, if rel > 0.0 { det::neg(j) } else { j });
-        let a = &mut self.bodies[m.a as usize];
-        if a.inv_mass > 0.0 {
-            a.w = add(a.w, inv_inertia_world(a, ang));
-        }
-        if let Some(b) = m.b {
-            let b = &mut self.bodies[b as usize];
-            if b.inv_mass > 0.0 {
-                b.w = sub(b.w, inv_inertia_world(b, ang));
-            }
         }
     }
 }
@@ -2770,62 +2303,6 @@ impl RigidWorld {
         }
     }
 
-    /// Signed distance from a sphere of `radius` at `p` to body `i`'s
-    /// collider, the unit normal from the body towards the sphere, and the
-    /// arm from the body's centre to the witness point on its surface.
-    #[cfg(not(vesper_port))]
-    pub(crate) fn sphere_query(
-        &mut self,
-        i: usize,
-        p: [f64; 3],
-        radius: f64,
-    ) -> Result<(f64, V3, V3), RigidError> {
-        let s = self.bodies[i];
-        let shape = &self.colliders[s.collider as usize].shape;
-        let r = world_core(shape, &s, &mut self.verts_a);
-        let body = gjk_shape(&self.verts_a, r);
-        let probe = Shape::Sphere { center: p, radius };
-        let sep = gjk::separation(&probe, &body).map_err(|error| RigidError::Narrowphase {
-            a: i,
-            b: i,
-            error,
-        })?;
-        let n = [-sep.normal[0], -sep.normal[1], -sep.normal[2]];
-        let arm = sub64(sep.point_b, to64(s.x));
-        Ok((sep.distance, n.map(|v| v as f32), arm.map(|v| v as f32)))
-    }
-
-    /// Centre and bounding radius of body `i`'s collider.
-    #[cfg(not(vesper_port))]
-    pub(crate) fn bounding_sphere(&self, i: usize) -> (V3, f32) {
-        let s = &self.bodies[i];
-        (s.x, self.bound_radius(s.collider))
-    }
-
-    /// Generalized inverse mass of body `i` in direction `d` at `arm` (zero
-    /// for a static body).
-    #[cfg(not(vesper_port))]
-    pub(crate) fn point_weight(&self, i: usize, arm: V3, d: V3) -> f32 {
-        let s = &self.bodies[i];
-        if s.inv_mass == 0.0 {
-            return 0.0;
-        }
-        det::add(s.inv_mass, angular_weight(s, cross(arm, d)))
-    }
-
-    /// Positional impulse `p` at `arm` on body `i`: position and
-    /// orientation, like a contact projection.
-    #[cfg(not(vesper_port))]
-    pub(crate) fn push_at(&mut self, i: usize, arm: V3, p: V3) {
-        let s = &mut self.bodies[i];
-        if s.inv_mass == 0.0 {
-            return;
-        }
-        s.x = add(s.x, scale(p, s.inv_mass));
-        turn(s, cross(arm, p));
-        s.q = normalize_q(s.q);
-    }
-
     /// Linear impulse `p` and angular impulse `l` (world) on body `i`.
     pub(crate) fn impulse_sum(&mut self, i: usize, p: V3, l: V3) {
         if self.bodies[i].inv_mass == 0.0 {
@@ -2835,17 +2312,6 @@ impl RigidWorld {
         let s = &mut self.bodies[i];
         s.v = add(s.v, scale(p, s.inv_mass));
         s.w = add(s.w, inv_inertia_world(s, l));
-    }
-
-    /// The velocity of body `i`'s material point at `arm` (zero for a
-    /// static body).
-    #[cfg(not(vesper_port))]
-    pub(crate) fn point_velocity(&self, i: usize, arm: V3) -> V3 {
-        let s = &self.bodies[i];
-        if s.inv_mass == 0.0 {
-            return [0.0; 3];
-        }
-        add(s.v, cross(s.w, arm))
     }
 
     /// Whether every body is finite.

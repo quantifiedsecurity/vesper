@@ -164,30 +164,6 @@ impl Tape {
         crate::port::diff_tape_backward(&self.p0, &self.p1, &self.d0, &self.d1, &mut adj);
         adj
     }
-
-    /// Adjoints of every tape entry for the seeds.
-    #[cfg(not(vesper_port))]
-    fn backward(&self, seeds: &[(Var, f64)]) -> Vec<f64> {
-        let mut adj = vec![0.0; self.val.len()];
-        for (v, s) in seeds {
-            adj[v.0 as usize] += *s;
-        }
-        for i in (0..self.val.len()).rev() {
-            let a = adj[i];
-            if a == 0.0 {
-                continue;
-            }
-            let p0 = self.p0[i];
-            if p0 != NONE {
-                adj[p0 as usize] += a * self.d0[i];
-            }
-            let p1 = self.p1[i];
-            if p1 != NONE {
-                adj[p1 as usize] += a * self.d1[i];
-            }
-        }
-        adj
-    }
 }
 
 /// A direction whose squared length is at most this is degenerate.
@@ -364,51 +340,6 @@ fn detect(
             out.push(Item::Ground(a));
         } else {
             out.push(Item::Pair(a, b as usize));
-        }
-    }
-}
-
-#[cfg(not(vesper_port))]
-fn detect(
-    scene: &DiffScene,
-    c: &DiffContacts,
-    pos: &[[f64; 3]],
-    vel: &[[f64; 3]],
-    out: &mut Vec<Item>,
-) {
-    let n = pos.len();
-    let dt = scene.dt;
-    let g1 = scene.gravity.iter().map(|g| g.abs()).sum::<f64>();
-    let sweep: Vec<f64> = (0..n)
-        .map(|i| {
-            if scene.particles[i].inv_mass == 0.0 {
-                0.0
-            } else {
-                vel[i].iter().map(|v| v.abs()).sum::<f64>() * dt + g1 * dt * dt
-            }
-        })
-        .collect();
-    for i in 0..n {
-        let wi = scene.particles[i].inv_mass;
-        if let Some(ground) = c.ground_y
-            && wi > 0.0
-            && pos[i][1] - c.radii[i] - ground < c.margin + sweep[i]
-        {
-            out.push(Item::Ground(i));
-        }
-        for j in i + 1..n {
-            if wi == 0.0 && scene.particles[j].inv_mass == 0.0 {
-                continue;
-            }
-            let d = [
-                pos[i][0] - pos[j][0],
-                pos[i][1] - pos[j][1],
-                pos[i][2] - pos[j][2],
-            ];
-            let reach = c.radii[i] + c.radii[j] + c.margin + sweep[i] + sweep[j];
-            if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < reach * reach {
-                out.push(Item::Pair(i, j));
-            }
         }
     }
 }

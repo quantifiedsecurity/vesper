@@ -765,11 +765,6 @@ fn core_value_fits_i32(v: u64) -> bool {
     crate::port::ffi::program_core_value_fits_i32(v)
 }
 
-#[cfg(not(vesper_port))]
-fn core_value_fits_i32(v: u64) -> bool {
-    core_value_fits_i32_reference(v)
-}
-
 #[cfg(any(test, not(vesper_port)))]
 fn core_value_fits_i32_reference(v: u64) -> bool {
     i32::try_from(v).is_ok()
@@ -778,11 +773,6 @@ fn core_value_fits_i32_reference(v: u64) -> bool {
 #[cfg(vesper_port)]
 fn core_offset_fits_i16(v: u64) -> bool {
     crate::port::ffi::program_core_offset_fits_i16(v)
-}
-
-#[cfg(not(vesper_port))]
-fn core_offset_fits_i16(v: u64) -> bool {
-    core_offset_fits_i16_reference(v)
 }
 
 #[cfg(any(test, not(vesper_port)))]

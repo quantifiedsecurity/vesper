@@ -1,8 +1,6 @@
 // The seed build (the compiler's copy) stays no_std and safe. The
 // port-backed build links the Vesper port through the generated binding,
 // which allocates its failure record and calls the C ABI.
-#![cfg_attr(not(vesper_port), no_std)]
-#![cfg_attr(not(vesper_port), forbid(unsafe_code))]
 #![cfg_attr(vesper_port, deny(unsafe_code))]
 //! Bounded host-library foundations for Beacon, independent of compiler/runtime effects.
 //!

@@ -389,51 +389,6 @@ impl From<crate::port::PdcFault> for PdcError {
     }
 }
 
-#[cfg(not(vesper_port))]
-impl DelayLine {
-    /// A silent line of `delay` samples for blocks of `block` samples.
-    pub fn new(delay: u32, block: usize) -> Result<Self, PdcError> {
-        if delay > MAX_DELAY_SAMPLES {
-            return Err(PdcError::DelayTooLong(delay));
-        }
-        if block > MAX_DELAY_SAMPLES as usize {
-            return Err(PdcError::BadBlockLength(block));
-        }
-        let delay = delay as usize;
-        let len = delay
-            .checked_add(block)
-            .filter(|_| block > 0)
-            .ok_or(PdcError::BadBlockLength(block))?;
-        Ok(DelayLine {
-            buf: vec![0.0; len],
-            delay,
-            head: 0,
-        })
-    }
-
-    /// Write this block's input samples.
-    pub fn write(&mut self, input: &[f32]) {
-        let len = self.buf.len();
-        for (k, &x) in input.iter().enumerate() {
-            self.buf[(self.head + k) % len] = x;
-        }
-    }
-
-    /// Read this block's delayed samples.
-    pub fn read(&self, out: &mut [f32]) {
-        let len = self.buf.len();
-        let start = self.head + len - self.delay;
-        for (k, y) in out.iter_mut().enumerate() {
-            *y = self.buf[(start + k) % len];
-        }
-    }
-
-    /// Advance by one block.
-    pub fn advance(&mut self, block: usize) {
-        self.head = (self.head + block) % self.buf.len();
-    }
-}
-
 /// A node's processing function. Implementations used on the realtime
 /// thread must not allocate, lock or block.
 pub trait DspProcessor: Send {
@@ -635,21 +590,6 @@ impl DspProcessor for MixGain {
     }
 }
 
-#[cfg(not(vesper_port))]
-impl DspProcessor for MixGain {
-    fn process(&mut self, inputs: &Inputs<'_>, output: &mut [f32]) {
-        output.fill(0.0);
-        for k in 0..inputs.len() {
-            for (y, &x) in output.iter_mut().zip(inputs.get(k)) {
-                *y += x;
-            }
-        }
-        for y in output.iter_mut() {
-            *y *= self.0;
-        }
-    }
-}
-
 /// A node with intrinsic latency: sums its inputs and delays them by its
 /// latency (a stand-in for a lookahead limiter or linear-phase filter).
 #[derive(Clone, Debug)]
@@ -687,28 +627,6 @@ impl DspProcessor for LatentMix {
                 bits_mut(&mut output[..n]),
                 bits(sum),
             )),
-            Some(line) => {
-                line.write(sum);
-                line.read(&mut output[..n]);
-                line.advance(n);
-            }
-        }
-    }
-}
-
-#[cfg(not(vesper_port))]
-impl DspProcessor for LatentMix {
-    fn process(&mut self, inputs: &Inputs<'_>, output: &mut [f32]) {
-        let n = output.len().min(self.scratch.len());
-        let sum = &mut self.scratch[..n];
-        sum.fill(0.0);
-        for k in 0..inputs.len() {
-            for (y, &x) in sum.iter_mut().zip(inputs.get(k)) {
-                *y += x;
-            }
-        }
-        match &mut self.line {
-            None => output[..n].copy_from_slice(sum),
             Some(line) => {
                 line.write(sum);
                 line.read(&mut output[..n]);

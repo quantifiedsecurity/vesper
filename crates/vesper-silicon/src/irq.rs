@@ -97,11 +97,6 @@ pub fn irq_enable_bit(arch: Arch) -> (u64, bool) {
     (r.bit, r.set_enables.get())
 }
 
-#[cfg(not(vesper_port))]
-pub fn irq_enable_bit(arch: Arch) -> (u64, bool) {
-    irq_enable_bit_rust(arch)
-}
-
 #[cfg(any(not(vesper_port), test))]
 pub fn irq_enable_bit_rust(arch: Arch) -> (u64, bool) {
     match arch {
@@ -213,25 +208,9 @@ impl Cpu {
         crate::binding::irq_interrupts_enabled(arch_code(self.arch), self.psr)
     }
 
-    #[cfg(not(vesper_port))]
-    pub fn interrupts_enabled(&self) -> bool {
-        let (bit, set_enables) = irq_enable_bit(self.arch);
-        (self.psr & bit != 0) == set_enables
-    }
-
     #[cfg(vesper_port)]
     fn set_enabled(&mut self, on: bool) {
         self.psr = crate::binding::irq_set_enabled(arch_code(self.arch), self.psr, on);
-    }
-
-    #[cfg(not(vesper_port))]
-    fn set_enabled(&mut self, on: bool) {
-        let (bit, set_enables) = irq_enable_bit(self.arch);
-        if on == set_enables {
-            self.psr |= bit;
-        } else {
-            self.psr &= !bit;
-        }
     }
 
     /// Installs the handler for `irq`.
@@ -323,34 +302,6 @@ impl Cpu {
             }
             other => unreachable!("unknown irq_restore_check status {other}"),
         }
-    }
-
-    #[cfg(not(vesper_port))]
-    pub fn restore_local(&mut self, guard: IrqGuard) -> Result<(), (IrqGuard, IrqError)> {
-        if guard.cpu != self.id {
-            let e = IrqError::WrongCpu {
-                guard_cpu: guard.cpu,
-                cpu: self.id,
-            };
-            return Err((guard, e));
-        }
-        if guard.depth != self.depth {
-            let e = IrqError::OutOfOrder {
-                guard_depth: guard.depth,
-                current_depth: self.depth,
-            };
-            return Err((guard, e));
-        }
-        let IrqGuard {
-            saved_psr, token, ..
-        } = guard;
-        token.discharge();
-        self.depth -= 1;
-        self.psr = saved_psr;
-        if self.interrupts_enabled() {
-            self.deliver_pending();
-        }
-        Ok(())
     }
 }
 

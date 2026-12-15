@@ -11,16 +11,8 @@
 //! [`RegionSlice<T>`]. Copies of a slice handle name the same buffer and can
 //! only produce shared views.
 use super::RegionId;
-#[cfg(not(vesper_port))]
-use super::{Elems, Region, SlotKind, SlotState};
-#[cfg(not(vesper_port))]
-use crate::backing::ChunkBacking;
-#[cfg(not(vesper_port))]
-use crate::error::{AllocError, HandleError, InsertError, OwnerError, RegionError};
 use std::fmt;
 use std::marker::PhantomData;
-#[cfg(not(vesper_port))]
-use std::mem;
 use std::ptr;
 
 // The port-backed build's vector methods (cfg(vesper_port)).

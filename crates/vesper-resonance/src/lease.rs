@@ -152,12 +152,6 @@ impl RtBufferLease {
             Err(e) => panic!("the Vesper port of vesper-resonance failed: {e:?}"),
         }
     }
-
-    /// Write frame `frame` (must be the next one), one sample per channel.
-    #[cfg(not(vesper_port))]
-    pub fn write_frame(&mut self, frame: usize, samples: &[f32]) -> Result<(), LeaseError> {
-        crate::engine::lease::write_frame(self, frame, samples)
-    }
 }
 
 impl fmt::Debug for RtBufferLease {
@@ -308,11 +302,6 @@ fn rendered(written: usize, frames: usize) -> bool {
     crate::port::lease_complete(written as u64, frames as u64)
 }
 
-#[cfg(not(vesper_port))]
-fn rendered(written: usize, frames: usize) -> bool {
-    crate::engine::lease::rendered(written, frames)
-}
-
 /// Whether the driver may take a committed period into `out`.
 #[cfg(vesper_port)]
 fn takes(committed: usize, out_len: usize, channels: usize, frames: usize) -> bool {
@@ -322,9 +311,4 @@ fn takes(committed: usize, out_len: usize, channels: usize, frames: usize) -> bo
         channels as u64,
         frames as u64,
     )
-}
-
-#[cfg(not(vesper_port))]
-fn takes(committed: usize, out_len: usize, channels: usize, frames: usize) -> bool {
-    crate::engine::lease::takes(committed, out_len, channels, frames)
 }

@@ -18,12 +18,8 @@
 //! The tile is the §32.3 AoSoA layout: one 64-byte line per hot field
 //! across 16 lanes.
 
-#[cfg(not(vesper_port))]
-use crate::events::RampTile;
 use crate::events::{EventError, ParamTable, RtParamEvent, decode_events, process_with_events};
 use crate::lease::{RtBufferLease, RtOutputPort};
-#[cfg(not(vesper_port))]
-use crate::simd::LaneOut;
 use crate::simd::{PanLanes, SimdUnavailable, SvfLanes};
 use crate::spsc::{MailboxReceiver, RtRetirementSink, SwapOutcome};
 
@@ -171,12 +167,6 @@ impl SvfBank {
             self.tile.k_damping[v] = p.k;
             self.tile.patch_id[v] = p.patch_id;
         }
-    }
-
-    /// `RampTile::set_lane` on ramp tile `param`.
-    #[cfg(not(vesper_port))]
-    fn set_ramp_lane(&mut self, param: usize, lane: usize, target: f32, ramp_samples: u32) {
-        self.ramps[param].set_lane(lane, target, ramp_samples);
     }
 
     #[cfg(vesper_port)]

@@ -54,7 +54,6 @@
 
 // The seed build (the compiler's copy) is safe Rust. The port-backed build
 // links the Vesper port through the generated binding, which calls the C ABI.
-#![cfg_attr(not(vesper_port), forbid(unsafe_code))]
 #![cfg_attr(vesper_port, deny(unsafe_code))]
 
 pub mod aia;

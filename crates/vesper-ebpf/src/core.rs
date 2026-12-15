@@ -928,12 +928,6 @@ fn types_match(local: &LocalType, target: &Btf, id: u32, behind_ptr: bool, depth
     )
 }
 
-#[cfg(not(vesper_port))]
-#[allow(dead_code)]
-fn types_match(local: &LocalType, target: &Btf, id: u32, behind_ptr: bool, depth: u32) -> bool {
-    types_match_reference(local, target, id, behind_ptr, depth)
-}
-
 #[cfg(any(test, not(vesper_port)))]
 #[allow(dead_code)]
 fn types_match_reference(
@@ -1132,11 +1126,6 @@ fn find_member(btf: &Btf, id: u32, name: &str, depth: u32) -> Option<(u32, u32, 
     } else {
         None
     }
-}
-
-#[cfg(not(vesper_port))]
-fn find_member(btf: &Btf, id: u32, name: &str, depth: u32) -> Option<(u32, u32, u32)> {
-    find_member_reference(btf, id, name, depth)
 }
 
 #[cfg(any(test, not(vesper_port)))]

@@ -100,11 +100,6 @@ fn ident(raw: &str, upper: bool) -> Result<String, PacError> {
     Ok(String::from_utf8(bytes).expect("pac_ident produces ASCII"))
 }
 
-#[cfg(not(vesper_port))]
-fn ident(raw: &str, upper: bool) -> Result<String, PacError> {
-    ident_rust(raw, upper)
-}
-
 #[cfg(any(not(vesper_port), test))]
 fn ident_rust(raw: &str, upper: bool) -> Result<String, PacError> {
     let mut s: String = raw
@@ -140,11 +135,6 @@ fn type_name(raw: &str) -> Result<String, PacError> {
         return Err(PacError::EmptyIdentifier(raw.to_string()));
     }
     Ok(String::from_utf8(bytes).expect("pac_type_name produces ASCII"))
-}
-
-#[cfg(not(vesper_port))]
-fn type_name(raw: &str) -> Result<String, PacError> {
-    type_name_rust(raw)
 }
 
 #[cfg(any(not(vesper_port), test))]
@@ -286,11 +276,6 @@ pub fn generate_rust(model: &DeviceModel, options: &PacOptions) -> Result<String
         }
         other => unreachable!("unknown pac_generate_rust status {other}"),
     }
-}
-
-#[cfg(not(vesper_port))]
-pub fn generate_rust(model: &DeviceModel, options: &PacOptions) -> Result<String, PacError> {
-    generate_rust_rust(model, options)
 }
 
 #[cfg(any(not(vesper_port), test))]

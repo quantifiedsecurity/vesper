@@ -229,12 +229,6 @@ impl Config {
             self.rms_epsilon.to_bits(),
         )))
     }
-    /// Checks every dimension is positive and within the hard ceilings,
-    /// `dim % heads == 0`, `heads % kv_heads == 0` and an even head width.
-    #[cfg(not(vesper_port))]
-    pub fn validate(&self) -> Result<(), Error> {
-        crate::engine::llama::validate(self)
-    }
     /// The llama2.c configuration defaults (interleaved RoPE, base 10000,
     /// epsilon 1e-5).
     #[allow(clippy::too_many_arguments)]
@@ -442,14 +436,6 @@ impl Model {
             rms_final,
             classifier,
         })
-    }
-    /// Parses a llama2.c (`run.c` "version 0") checkpoint. Every dimension is
-    /// checked (positive, bounded, `dim % heads == 0`, `heads % kv_heads == 0`,
-    /// even head width), the byte length must match the header exactly, and
-    /// every weight must be finite.
-    #[cfg(not(vesper_port))]
-    pub fn from_llama2c(bytes: &[u8]) -> Result<Self, Error> {
-        crate::engine::llama::model(bytes)
     }
     pub fn config(&self) -> Config {
         self.config
@@ -1213,12 +1199,6 @@ impl Tokenizer {
                 .collect(),
             max_token_length: out[0] as usize,
         })
-    }
-    /// Parses `tokenizer.bin`: `i32` max token length, then `vocab` entries
-    /// of `f32` score, `i32` length and that many bytes.
-    #[cfg(not(vesper_port))]
-    pub fn from_llama2c(bytes: &[u8], vocab: usize) -> Result<Self, Error> {
-        crate::engine::llama::tokenizer(bytes, vocab)
     }
     pub fn vocab(&self) -> usize {
         self.pieces.len()

@@ -258,11 +258,6 @@ fn tlbi_operand(vaddr: u64, asid: u16) -> u64 {
     crate::binding::frames_tlbi_operand(vaddr, u64::from(asid))
 }
 
-#[cfg(not(vesper_port))]
-fn tlbi_operand(vaddr: u64, asid: u16) -> u64 {
-    tlbi_operand_rust(vaddr, asid)
-}
-
 #[cfg(any(not(vesper_port), test))]
 fn tlbi_operand_rust(vaddr: u64, asid: u16) -> u64 {
     (u64::from(asid) << TLBI_ASID_SHIFT) | ((vaddr >> PAGE_SHIFT) & ((1u64 << TLBI_VA_BITS) - 1))
@@ -421,15 +416,6 @@ impl FrameAuditor {
             AUDIT_DUPLICATE_MAPPING => Err(AuditError::DuplicateMapping { pfn: res.w0 }),
             other => unreachable!("unknown frames_audit status {other}"),
         }
-    }
-
-    #[cfg(not(vesper_port))]
-    pub fn audit(
-        allocator: &FrameAllocator,
-        tables: &[&PageTable],
-        in_dma_frames: u64,
-    ) -> Result<FrameAudit, AuditError> {
-        Self::audit_rust(allocator, tables, in_dma_frames)
     }
 
     #[cfg(any(not(vesper_port), test))]

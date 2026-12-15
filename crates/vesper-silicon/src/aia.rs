@@ -43,8 +43,6 @@
 //! `vsireg` and `vstopei` over them.
 
 // An MSI target address is a page number shifted by the 4 KiB page size.
-#[cfg(not(vesper_port))]
-use crate::frames::PAGE_SHIFT;
 
 /// IMSIC interrupt-file page size.
 pub const IMSIC_PAGE: u64 = 0x1000;
@@ -296,9 +294,6 @@ pub struct Msi {
 
 // The register models: the Rust build, or the forwarding twins of the
 // port-backed package (port wave P3a lane 7, #1042).
-#[cfg(not(vesper_port))]
-#[path = "aia/rust.rs"]
-mod imp;
 #[cfg(vesper_port)]
 #[path = "aia/port.rs"]
 mod imp;

@@ -14,22 +14,12 @@
 //! decision above, is the Vesper port in `vesper/src/lib.ves`, reached
 //! through `port.rs`. Only the compiler seed includes the Rust implementation.
 use crate::backing::{ChunkBacking, SystemBacking};
-#[cfg(not(vesper_port))]
-use crate::error::AllocError;
 use crate::error::{ConfigError, HandleError, RegionError};
-#[cfg(not(vesper_port))]
-use crate::error::{RewindError, ValueAllocError};
 use std::alloc::Layout;
 use std::fmt;
 use std::marker::PhantomData;
-#[cfg(not(vesper_port))]
-use std::mem;
 use std::ptr;
-#[cfg(not(vesper_port))]
-use std::ptr::NonNull;
 use std::sync::atomic::AtomicU64;
-#[cfg(not(vesper_port))]
-use std::sync::atomic::Ordering;
 
 mod arena;
 mod flat;

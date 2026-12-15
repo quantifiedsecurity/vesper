@@ -60,25 +60,11 @@ pub fn spread(v: u32) -> u32 {
     crate::port::morton_spread(v)
 }
 
-/// Rust build of [`spread`].
-#[cfg(not(vesper_port))]
-#[inline]
-pub const fn spread(v: u32) -> u32 {
-    crate::engine::morton::spread(v)
-}
-
 /// Inverse of [`spread`]: gather bits `0, 3, 6, ...` into the low 10 bits.
 #[cfg(vesper_port)]
 #[inline]
 pub fn compact(v: u32) -> u32 {
     crate::port::morton_compact(v)
-}
-
-/// Rust build of [`compact`].
-#[cfg(not(vesper_port))]
-#[inline]
-pub const fn compact(v: u32) -> u32 {
-    crate::engine::morton::compact(v)
 }
 
 /// Branchless encode of three coordinates that are already known to be in
@@ -87,13 +73,6 @@ pub const fn compact(v: u32) -> u32 {
 #[inline]
 pub fn encode_masked(x: u16, y: u16, z: u16) -> u32 {
     crate::port::morton_encode_masked(x, y, z)
-}
-
-/// Rust build of [`encode_masked`].
-#[cfg(not(vesper_port))]
-#[inline]
-pub const fn encode_masked(x: u16, y: u16, z: u16) -> u32 {
-    crate::engine::morton::encode_masked(x, y, z)
 }
 
 /// Encode with range checking.
@@ -130,13 +109,6 @@ fn unpack(word: u64) -> (u16, u16, u16) {
 #[inline]
 pub fn decode_masked(code: u32) -> (u16, u16, u16) {
     unpack(u64::from(crate::port::morton_decode_masked_packed(code)))
-}
-
-/// Rust build of [`decode_masked`].
-#[cfg(not(vesper_port))]
-#[inline]
-pub const fn decode_masked(code: u32) -> (u16, u16, u16) {
-    crate::engine::morton::decode_masked(code)
 }
 
 /// Decode with range checking.

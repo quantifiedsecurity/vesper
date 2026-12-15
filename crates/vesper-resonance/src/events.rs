@@ -74,18 +74,6 @@ impl RtParamEvent {
             Err(e) => panic!("the Vesper port of vesper-resonance failed: {e:?}"),
         }
     }
-
-    /// Encode as the 16-byte little-endian wire frame.
-    #[cfg(not(vesper_port))]
-    pub fn encode(&self) -> [u8; EVENT_WIRE_BYTES] {
-        crate::engine::events::encode(self)
-    }
-
-    /// Decode one wire frame. Non-finite targets are rejected.
-    #[cfg(not(vesper_port))]
-    pub fn decode(b: &[u8; EVENT_WIRE_BYTES]) -> Result<Self, EventError> {
-        crate::engine::events::decode(b)
-    }
 }
 
 /// Event decoding and validation errors.
@@ -178,16 +166,6 @@ pub fn decode_events<'a>(
     Ok(&out[..n])
 }
 
-/// Decode `bytes` into the caller's preallocated `out`, returning the filled
-/// prefix. Fails without partial results on any malformed frame.
-#[cfg(not(vesper_port))]
-pub fn decode_events<'a>(
-    bytes: &[u8],
-    out: &'a mut [RtParamEvent],
-) -> Result<&'a [RtParamEvent], EventError> {
-    crate::engine::events::decode_events(bytes, out)
-}
-
 /// A linearly ramped parameter. The ramp lands exactly on its target after
 /// `ramp_samples` samples.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -243,18 +221,6 @@ impl ParamRamp {
         crate::port::ok(crate::port::ramp_next(&mut r));
         self.load(&r);
         self.current
-    }
-
-    /// Start a ramp to `target` over `ramp_samples` (0 jumps immediately).
-    #[cfg(not(vesper_port))]
-    pub fn set(&mut self, target: f32, ramp_samples: u32) {
-        crate::engine::events::ramp_set(self, target, ramp_samples);
-    }
-
-    /// Value for the next sample.
-    #[cfg(not(vesper_port))]
-    pub fn next_value(&mut self) -> f32 {
-        crate::engine::events::ramp_next(self)
     }
 
     /// Current value without advancing.
@@ -340,13 +306,6 @@ impl RampTile {
         ));
     }
 
-    /// Configure `lane` to ramp from its current value to `target` over
-    /// `ramp_samples` (`0` jumps immediately), matching [`ParamRamp::set`].
-    #[cfg(not(vesper_port))]
-    pub fn set_lane(&mut self, lane: usize, target: f32, ramp_samples: u32) {
-        crate::engine::events::tile_set_lane(self, lane, target, ramp_samples);
-    }
-
     /// Snapshot `lane` as a scalar [`ParamRamp`].
     pub fn lane(&self, lane: usize) -> ParamRamp {
         ParamRamp {
@@ -363,20 +322,6 @@ impl RampTile {
         self.target[lane] = ramp.target;
         self.step[lane] = ramp.step;
         self.remaining[lane] = ramp.remaining;
-    }
-
-    /// Advance one `lane` by one sample in scalar form, matching
-    /// [`ParamRamp::next_value`].
-    #[cfg(not(vesper_port))]
-    #[inline]
-    pub fn advance_lane_scalar(&mut self, lane: usize) -> f32 {
-        crate::engine::events::tile_advance_lane(self, lane)
-    }
-
-    /// Advance all 16 lanes by one sample in scalar form.
-    #[cfg(not(vesper_port))]
-    pub fn scalar_next(&mut self) {
-        crate::engine::events::tile_next(self);
     }
 }
 

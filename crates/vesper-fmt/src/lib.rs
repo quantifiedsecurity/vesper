@@ -5,7 +5,6 @@
 //! callers keep their original source, including all opaque payload trivia.
 // The seed build (the compiler's copy) stays safe. The port-backed build
 // links the Vesper port through the generated binding, which calls the C ABI.
-#![cfg_attr(not(vesper_port), forbid(unsafe_code))]
 #![cfg_attr(vesper_port, deny(unsafe_code))]
 mod doc;
 mod macro_source;

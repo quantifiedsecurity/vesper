@@ -562,11 +562,6 @@ fn pack_line(line: u32, col: u32) -> Option<u32> {
     }
 }
 
-#[cfg(not(vesper_port))]
-fn pack_line(line: u32, col: u32) -> Option<u32> {
-    pack_line_reference(line, col)
-}
-
 #[cfg(any(test, not(vesper_port)))]
 fn pack_line_reference(line: u32, col: u32) -> Option<u32> {
     if col > LINE_COL_MASK || line >= 1 << (u32::BITS - LINE_COL_SHIFT) {

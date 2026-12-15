@@ -85,14 +85,6 @@ mod json_code {
     pub const KEYS_FULL: u64 = 12;
 }
 
-/// Parses one header document. The package `vesper-tensor` reads it with
-/// the Vesper port (`vesper/src/text.ves`); the seed copy the compiler links
-/// runs the frozen Rust reader in `seed/src/engine/json.rs`.
-#[cfg(not(vesper_port))]
-pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
-    crate::engine::json::parse(bytes)
-}
-
 /// The port-backed reader: `vesper/src/text.ves` checks the document and
 /// writes it as a tape, which this turns into a [`Value`]. The tape and the
 /// duplicate-key table grow when the port asks for more room.

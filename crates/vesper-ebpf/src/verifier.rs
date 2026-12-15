@@ -3455,12 +3455,6 @@ fn byte_mask(first: usize, n: usize) -> u8 {
     crate::port::ffi::verifier_byte_mask(first as u64, n as u64) as u8
 }
 
-#[cfg(not(vesper_port))]
-#[allow(dead_code)]
-fn byte_mask(first: usize, n: usize) -> u8 {
-    byte_mask_reference(first, n)
-}
-
 #[cfg(any(test, not(vesper_port)))]
 #[allow(dead_code)]
 fn byte_mask_reference(first: usize, n: usize) -> u8 {
@@ -3473,11 +3467,6 @@ fn byte_mask_reference(first: usize, n: usize) -> u8 {
 #[cfg(vesper_port)]
 pub(crate) fn round_stack(d: u32) -> u32 {
     crate::port::ffi::verifier_round_stack(d as u64) as u32
-}
-
-#[cfg(not(vesper_port))]
-pub(crate) fn round_stack(d: u32) -> u32 {
-    round_stack_reference(d)
 }
 
 #[cfg(any(test, not(vesper_port)))]
@@ -3510,12 +3499,6 @@ fn is_or_null(p: &RegType) -> bool {
     crate::port::ffi::verifier_reg_is_or_null(tag)
 }
 
-#[cfg(not(vesper_port))]
-#[allow(dead_code)]
-fn is_or_null(p: &RegType) -> bool {
-    is_or_null_reference(p)
-}
-
 #[cfg(any(test, not(vesper_port)))]
 #[allow(dead_code)]
 fn is_or_null_reference(p: &RegType) -> bool {
@@ -3530,12 +3513,6 @@ fn is_or_null_reference(p: &RegType) -> bool {
 fn null_id(p: &RegType) -> u32 {
     let (tag, id) = reg_or_null_tag_and_id(p);
     crate::port::ffi::verifier_reg_null_id(tag, id) as u32
-}
-
-#[cfg(not(vesper_port))]
-#[allow(dead_code)]
-fn null_id(p: &RegType) -> u32 {
-    null_id_reference(p)
 }
 
 #[cfg(any(test, not(vesper_port)))]

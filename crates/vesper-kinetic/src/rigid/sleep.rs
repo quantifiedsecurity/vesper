@@ -104,56 +104,6 @@ impl RigidWorld {
         }
     }
 
-    #[cfg(not(vesper_port))]
-    fn find(&mut self, mut i: u32) -> u32 {
-        while self.island[i as usize] != i {
-            let p = self.island[i as usize];
-            self.island[i as usize] = self.island[p as usize];
-            i = p;
-        }
-        i
-    }
-
-    #[cfg(not(vesper_port))]
-    fn union(&mut self, a: u32, b: u32) {
-        let (ra, rb) = (self.find(a), self.find(b));
-        // The smaller root wins: the forest does not depend on visit order.
-        match ra.cmp(&rb) {
-            std::cmp::Ordering::Less => self.island[rb as usize] = ra,
-            std::cmp::Ordering::Greater => self.island[ra as usize] = rb,
-            std::cmp::Ordering::Equal => {}
-        }
-    }
-
-    /// Union-find over this tick's manifolds and joints between dynamic
-    /// bodies; afterwards `find(i)` is `i`'s island root.
-    #[cfg(not(vesper_port))]
-    fn build_islands(&mut self) {
-        for i in 0..self.island.len() {
-            self.island[i] = i as u32;
-        }
-        for k in 0..self.manifolds.len() {
-            let m = &self.manifolds[k];
-            if let Some(b) = m.b {
-                let a = m.a;
-                if self.bodies[a as usize].inv_mass > 0.0 && self.bodies[b as usize].inv_mass > 0.0
-                {
-                    self.union(a, b);
-                }
-            }
-        }
-        for k in 0..self.joints.len() {
-            let j = &self.joints[k].joint;
-            if let Some(b) = j.b {
-                let a = j.a;
-                if self.bodies[a as usize].inv_mass > 0.0 && self.bodies[b as usize].inv_mass > 0.0
-                {
-                    self.union(a, b);
-                }
-            }
-        }
-    }
-
     #[cfg(vesper_port)]
     fn fill_sleep_inputs(&mut self, check_quiet: Option<(f32, f32)>) {
         let n = self.bodies.len();
@@ -238,51 +188,6 @@ impl RigidWorld {
         }
     }
 
-    /// Wake every island that holds an awake body, colliding the deferred
-    /// pairs that woken bodies reach, until nothing more wakes.
-    #[cfg(not(vesper_port))]
-    pub(super) fn wake_islands(&mut self) -> Result<(), RigidError> {
-        let n = self.bodies.len();
-        loop {
-            self.build_islands();
-            self.island_awake.fill(false);
-            for i in 0..n {
-                if self.bodies[i].inv_mass > 0.0 && !self.asleep[i] {
-                    let r = self.find(i as u32) as usize;
-                    self.island_awake[r] = true;
-                }
-            }
-            let mut woke = false;
-            for i in 0..n {
-                if self.bodies[i].inv_mass > 0.0 && self.asleep[i] {
-                    let r = self.find(i as u32) as usize;
-                    if self.island_awake[r] {
-                        self.asleep[i] = false;
-                        self.sleep_ticks[i] = 0;
-                        woke = true;
-                    }
-                }
-            }
-            if !woke {
-                return Ok(());
-            }
-            // Collide deferred pairs that now involve an awake body, in
-            // broadphase order.
-            let mut kept = 0;
-            for k in 0..self.deferred.len() {
-                let pair = self.deferred[k];
-                let (a, b) = self.pairs[pair as usize];
-                if self.active(a) || self.active(b) {
-                    self.pair_manifold(a as usize, b as usize)?;
-                } else {
-                    self.deferred[kept] = pair;
-                    kept += 1;
-                }
-            }
-            self.deferred.truncate(kept);
-        }
-    }
-
     /// After a successful step: count quiet ticks and put quiet islands to
     /// sleep.
     #[cfg(vesper_port)]
@@ -309,48 +214,6 @@ impl RigidWorld {
                 self.asleep[i] = true;
                 self.bodies[i].v = [0.0; 3];
                 self.bodies[i].w = [0.0; 3];
-            }
-        }
-    }
-
-    /// After a successful step: count quiet ticks and put quiet islands to
-    /// sleep.
-    #[cfg(not(vesper_port))]
-    pub(super) fn update_sleep(&mut self) {
-        let Some(cfg) = self.sleep else {
-            return;
-        };
-        let lin2 = cfg.linear_threshold * cfg.linear_threshold;
-        let ang2 = cfg.angular_threshold * cfg.angular_threshold;
-        let n = self.bodies.len();
-        for i in 0..n {
-            let s = &self.bodies[i];
-            if s.inv_mass == 0.0 || self.asleep[i] {
-                continue;
-            }
-            if dot(s.v, s.v) < lin2 && dot(s.w, s.w) < ang2 {
-                self.sleep_ticks[i] = self.sleep_ticks[i].saturating_add(1);
-            } else {
-                self.sleep_ticks[i] = 0;
-            }
-        }
-        self.build_islands();
-        // `island_awake[root]`: some dynamic awake member is not ready.
-        self.island_awake.fill(false);
-        for i in 0..n {
-            if self.bodies[i].inv_mass > 0.0 && !self.asleep[i] && self.sleep_ticks[i] < cfg.ticks {
-                let r = self.find(i as u32) as usize;
-                self.island_awake[r] = true;
-            }
-        }
-        for i in 0..n {
-            if self.bodies[i].inv_mass > 0.0 && !self.asleep[i] {
-                let r = self.find(i as u32) as usize;
-                if !self.island_awake[r] {
-                    self.asleep[i] = true;
-                    self.bodies[i].v = [0.0; 3];
-                    self.bodies[i].w = [0.0; 3];
-                }
             }
         }
     }

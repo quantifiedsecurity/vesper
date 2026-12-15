@@ -21,9 +21,6 @@
 // `!(x > y)` is deliberate: it is also true when `x` is NaN.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
-#[cfg(not(vesper_port))]
-use crate::world::det;
-
 /// Lanes in one constraint batch (one AoSoA tile).
 pub const LANES: usize = crate::tile::TILE_WIDTH;
 

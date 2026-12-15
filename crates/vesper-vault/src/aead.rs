@@ -34,8 +34,6 @@ use zeroize::Zeroize;
 use crate::obligation::{ObligationKind, record_leak};
 #[cfg(vesper_port)]
 use crate::port;
-#[cfg(not(vesper_port))]
-use crate::reference::aead as ref_aead;
 use crate::slot::{SecretSlot, ShredReceipt};
 
 /// Size of [`FrameHeader`] on the wire: 4 + 8 + 16 bytes, no padding.
@@ -355,14 +353,6 @@ impl<A: AeadAlgorithm> AeadSealer<A> {
             armed: true,
             _alg: PhantomData,
         })
-    }
-
-    #[cfg(not(vesper_port))]
-    fn key(&self) -> &SecretSlot<KEY_LEN> {
-        match &self.key {
-            Some(k) => k,
-            None => unreachable!("sealer used after retire"),
-        }
     }
 
     /// Seal `frame[28..]` in place under `ticket`, writing the header into

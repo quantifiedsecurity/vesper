@@ -24,8 +24,6 @@ use zeroize::Zeroize;
 use crate::obligation::{ObligationKind, record_leak};
 #[cfg(vesper_port)]
 use crate::port;
-#[cfg(not(vesper_port))]
-use crate::reference::kem as ref_kem;
 use crate::slot::{LockPolicy, SecretSlot, ShredReceipt, SlotError};
 
 /// ML-KEM-768 encapsulation key length.

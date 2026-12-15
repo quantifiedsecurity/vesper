@@ -244,11 +244,6 @@ impl Dimensions {
         self.insert(Expr::Mul(a, b), da.max(db) + 1)
     }
 
-    #[cfg(not(vesper_port))]
-    pub fn normalize(&self, id: DimId, env: &Environment) -> Result<CanonicalDim, Error> {
-        crate::engine::shape::normalize(self, id, env)
-    }
-
     /// The port-backed build: `vesper/src/shape.ves` counts each node's
     /// factors instead of listing them, and returns the factors as ranks in
     /// name order, which one ordered pass over the names and `env` gives.

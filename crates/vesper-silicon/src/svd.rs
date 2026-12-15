@@ -261,11 +261,6 @@ impl DeviceModel {
         port::from_svd(xml)
     }
 
-    #[cfg(not(vesper_port))]
-    pub fn from_svd(xml: &str) -> Result<Self, SvdError> {
-        Self::from_svd_rust(xml)
-    }
-
     #[cfg(any(not(vesper_port), test))]
     pub fn from_svd_rust(xml: &str) -> Result<Self, SvdError> {
         let config = svd_parser::Config::default()

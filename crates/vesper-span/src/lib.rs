@@ -2,7 +2,6 @@
 //! No I/O, compiler execution, or clamping is performed.
 // The seed build (the compiler's copy) stays safe. The port-backed build
 // links the Vesper port through the generated binding, which calls the C ABI.
-#![cfg_attr(not(vesper_port), forbid(unsafe_code))]
 #![cfg_attr(vesper_port, deny(unsafe_code))]
 
 use std::{fmt, mem::size_of, sync::Arc};
@@ -229,170 +228,6 @@ impl LineIndex {
         port::span(&self.text, &self.lines, self.limits.max_work, range)
     }
 }
-#[cfg(not(vesper_port))]
-impl LineIndex {
-    pub fn new(text: Arc<str>, limits: Limits) -> Result<Self, Error> {
-        limits.validate()?;
-        bound(text.len(), limits.max_source_bytes, Resource::Source)?;
-        bound(
-            mul(text.len(), 2, Resource::Work)?,
-            limits.max_work,
-            Resource::Work,
-        )?;
-        let mut work = Work {
-            used: 0,
-            cap: limits.max_work,
-        };
-        // Count and validate all storage before allocating the line table.
-        let mut count = 1usize;
-        scan_lines(&text, &mut work, |_, _| {
-            count = add(count, 1, Resource::Lines)?;
-            Ok(())
-        })?;
-        bound(count, limits.max_lines, Resource::Lines)?;
-        bound(
-            mul(count, size_of::<Line>(), Resource::Metadata)?,
-            limits.max_metadata_bytes,
-            Resource::Metadata,
-        )?;
-        let mut lines = Vec::new();
-        lines
-            .try_reserve_exact(count)
-            .map_err(|_| Error::Allocation)?;
-        let mut start = 0;
-        scan_lines(&text, &mut work, |end, next| {
-            lines.push(Line { start, end });
-            start = next;
-            Ok(())
-        })?;
-        lines.push(Line {
-            start,
-            end: text.len(),
-        });
-        Ok(Self {
-            text,
-            lines,
-            limits,
-        })
-    }
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-    pub fn offset(&self, p: Position) -> Result<usize, Error> {
-        let line = self
-            .lines
-            .get(usize::try_from(p.line).map_err(|_| Error::LineOutOfBounds)?)
-            .ok_or(Error::LineOutOfBounds)?;
-        let mut utf16 = 0u32;
-        let mut work = Work {
-            used: 0,
-            cap: self.limits.max_work,
-        };
-        for (offset, c) in self
-            .text
-            .get(line.start..line.end)
-            .ok_or(Error::Utf8Boundary)?
-            .char_indices()
-        {
-            work.charge(c.len_utf8())?;
-            if utf16 == p.character {
-                return Ok(line.start + offset);
-            }
-            let next = utf16
-                .checked_add(u32::try_from(c.len_utf16()).map_err(|_| Error::CharacterOutOfBounds)?)
-                .ok_or(Error::CharacterOutOfBounds)?;
-            if p.character < next {
-                return Err(Error::SurrogateInterior);
-            }
-            utf16 = next;
-        }
-        if utf16 == p.character {
-            Ok(line.end)
-        } else {
-            Err(Error::CharacterOutOfBounds)
-        }
-    }
-    pub fn position(&self, offset: usize) -> Result<Position, Error> {
-        if offset > self.text.len() {
-            return Err(Error::ByteOutOfBounds);
-        }
-        if !self.text.is_char_boundary(offset) {
-            return Err(Error::Utf8Boundary);
-        }
-        let i = self
-            .lines
-            .partition_point(|l| l.start <= offset)
-            .checked_sub(1)
-            .ok_or(Error::ByteOutOfBounds)?;
-        let line = &self.lines[i];
-        if offset > line.end {
-            return Err(Error::LineEndingInterior);
-        }
-        let prefix = self
-            .text
-            .get(line.start..offset)
-            .ok_or(Error::Utf8Boundary)?;
-        bound(prefix.len(), self.limits.max_work, Resource::Work)?;
-        let mut character = 0u32;
-        for c in prefix.chars() {
-            character = character
-                .checked_add(u32::try_from(c.len_utf16()).map_err(|_| Error::CharacterOutOfBounds)?)
-                .ok_or(Error::CharacterOutOfBounds)?;
-        }
-        Ok(Position {
-            line: u32::try_from(i).map_err(|_| Error::LineOutOfBounds)?,
-            character,
-        })
-    }
-    pub fn range(&self, span: ByteSpan) -> Result<Range, Error> {
-        if span.start > span.end {
-            return Err(Error::ReversedRange);
-        }
-        Ok(Range {
-            start: self.position(span.start)?,
-            end: self.position(span.end)?,
-        })
-    }
-    pub fn span(&self, range: Range) -> Result<ByteSpan, Error> {
-        if (range.start.line, range.start.character) > (range.end.line, range.end.character) {
-            return Err(Error::ReversedRange);
-        }
-        Ok(ByteSpan {
-            start: self.offset(range.start)?,
-            end: self.offset(range.end)?,
-        })
-    }
-}
-#[cfg(not(vesper_port))]
-fn scan_lines(
-    text: &str,
-    work: &mut Work,
-    mut f: impl FnMut(usize, usize) -> Result<(), Error>,
-) -> Result<(), Error> {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        work.charge(1)?;
-        match bytes[i] {
-            b'\r' => {
-                let end = i;
-                i += 1;
-                if bytes.get(i) == Some(&b'\n') {
-                    work.charge(1)?;
-                    i += 1;
-                }
-                f(end, i)?
-            }
-            b'\n' => {
-                let end = i;
-                i += 1;
-                f(end, i)?
-            }
-            _ => i += 1,
-        }
-    }
-    Ok(())
-}
 
 /// Expected bytes must match the replaced span. An empty insertion has no old
 /// bytes to compare; the validated batch always retains its constructor snapshot.
@@ -414,21 +249,6 @@ pub struct SourceEdits {
     replace: (Vec<u64>, String),
 }
 impl SourceEdits {
-    #[cfg(not(vesper_port))]
-    pub fn new(index: &LineIndex, edits: &[SourceEdit], limits: Limits) -> Result<Self, Error> {
-        limits.validate()?;
-        let mut work = Work {
-            used: 0,
-            cap: limits.max_work,
-        };
-        let (output_bytes, _) = validate_edits(index, edits, limits, &mut work)?;
-        let owned = copy_edits(edits)?;
-        Ok(Self {
-            source: Arc::clone(&index.text),
-            edits: owned,
-            output_bytes,
-        })
-    }
     #[cfg(vesper_port)]
     pub fn new(index: &LineIndex, edits: &[SourceEdit], limits: Limits) -> Result<Self, Error> {
         // The checks that come before any edit is read, so that a rejected
@@ -471,24 +291,6 @@ impl SourceEdits {
             self.output_bytes,
         ))
     }
-    #[cfg(not(vesper_port))]
-    pub fn apply(&self) -> Result<String, Error> {
-        let mut out = String::new();
-        out.try_reserve_exact(self.output_bytes)
-            .map_err(|_| Error::Allocation)?;
-        let mut cursor = 0;
-        for edit in &self.edits {
-            out.push_str(
-                self.source
-                    .get(cursor..edit.span.start)
-                    .ok_or(Error::Utf8Boundary)?,
-            );
-            out.push_str(&edit.replacement);
-            cursor = edit.span.end;
-        }
-        out.push_str(self.source.get(cursor..).ok_or(Error::Utf8Boundary)?);
-        Ok(out)
-    }
 }
 fn copy_string(s: &str) -> Result<String, Error> {
     let mut out = String::new();
@@ -511,69 +313,6 @@ fn copy_edits(edits: &[SourceEdit]) -> Result<Vec<SourceEdit>, Error> {
     }
     owned.sort_unstable_by_key(|e| (e.span.start, e.span.end));
     Ok(owned)
-}
-#[cfg(not(vesper_port))]
-fn validate_edits(
-    index: &LineIndex,
-    edits: &[SourceEdit],
-    limits: Limits,
-    work: &mut Work,
-) -> Result<(usize, usize), Error> {
-    bound(index.text.len(), limits.max_source_bytes, Resource::Source)?;
-    bound(edits.len(), limits.max_edits, Resource::Edits)?;
-    let mut text = 0;
-    let mut removed = 0;
-    let mut inserted = 0;
-    for (i, e) in edits.iter().enumerate() {
-        work.charge(add(e.expected.len(), e.replacement.len(), Resource::Work)?)?;
-        work.charge(mul(index.text.len(), 2, Resource::Work)?)?; // both endpoint scans
-        index.range(e.span)?;
-        if index.text.get(e.span.start..e.span.end) != Some(e.expected.as_str()) {
-            return Err(Error::SourceMismatch);
-        }
-        text = add(
-            text,
-            add(e.expected.len(), e.replacement.len(), Resource::Text)?,
-            Resource::Text,
-        )?;
-        removed = add(removed, e.span.end - e.span.start, Resource::Output)?;
-        inserted = add(inserted, e.replacement.len(), Resource::Output)?;
-        for other in &edits[..i] {
-            work.charge(1)?;
-            // Adjacent nonempty edits are allowed. Insertions at any shared
-            // boundary are rejected, avoiding caller-order-dependent results.
-            let a = e.span;
-            let b = other.span;
-            if a.start == b.start
-                || (a.start < b.end && b.start < a.end)
-                || (a.start == a.end && a.start == b.end)
-                || (b.start == b.end && b.start == a.end)
-            {
-                return Err(Error::OverlappingEdits);
-            }
-        }
-    }
-    bound(text, limits.max_text_bytes, Resource::Text)?;
-    let metadata = add(
-        mul(edits.len(), size_of::<SourceEdit>(), Resource::Metadata)?,
-        text,
-        Resource::Metadata,
-    )?;
-    bound(metadata, limits.max_metadata_bytes, Resource::Metadata)?;
-    let output = add(
-        index
-            .text
-            .len()
-            .checked_sub(removed)
-            .ok_or(Error::OverlappingEdits)?,
-        inserted,
-        Resource::Output,
-    )?;
-    bound(output, limits.max_output_bytes, Resource::Output)?;
-    work.charge(add(index.text.len(), output, Resource::Work)?)?;
-    work.charge(text)?;
-    work.charge(mul(edits.len(), edits.len(), Resource::Work)?)?;
-    Ok((output, metadata))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -677,82 +416,6 @@ impl Diagnostics {
                 fix: size_of::<Fix>(),
                 diagnostic: size_of::<DiagnosticData>(),
             },
-        )
-    }
-    #[cfg(not(vesper_port))]
-    fn check(index: &LineIndex, data: &[DiagnosticData], limits: Limits) -> Result<(), Error> {
-        limits.validate()?;
-        bound(index.text.len(), limits.max_source_bytes, Resource::Source)?;
-        bound(data.len(), limits.max_diagnostics, Resource::Diagnostics)?;
-        let mut labels = 0;
-        let mut fixes = 0;
-        let mut edit_count = 0;
-        let mut text = 0;
-        let mut metadata = mul(data.len(), size_of::<DiagnosticData>(), Resource::Metadata)?;
-        let mut work = Work {
-            used: 0,
-            cap: limits.max_work,
-        };
-        for d in data {
-            if d.code.is_empty() || d.message.is_empty() || d.labels.is_empty() {
-                return Err(Error::InvalidDiagnostic);
-            }
-            labels = add(labels, d.labels.len(), Resource::Labels)?;
-            bound(labels, limits.max_labels, Resource::Labels)?;
-            if !d.labels.iter().any(|l| l.primary) {
-                return Err(Error::InvalidDiagnostic);
-            }
-            fixes = add(fixes, d.fixes.len(), Resource::Fixes)?;
-            bound(fixes, limits.max_fixes, Resource::Fixes)?;
-            text = add(
-                text,
-                add(d.code.len(), d.message.len(), Resource::Text)?,
-                Resource::Text,
-            )?;
-            text = add(text, d.help.as_ref().map_or(0, String::len), Resource::Text)?;
-            metadata = add(
-                metadata,
-                mul(d.labels.len(), size_of::<Label>(), Resource::Metadata)?,
-                Resource::Metadata,
-            )?;
-            metadata = add(
-                metadata,
-                mul(d.fixes.len(), size_of::<Fix>(), Resource::Metadata)?,
-                Resource::Metadata,
-            )?;
-            for label in &d.labels {
-                work.charge(mul(index.text.len(), 2, Resource::Work)?)?;
-                index.range(label.span)?;
-                text = add(text, label.message.len(), Resource::Text)?;
-            }
-            for fix in &d.fixes {
-                if fix.id.is_empty() || fix.title.is_empty() || fix.edits.is_empty() {
-                    return Err(Error::InvalidDiagnostic);
-                }
-                edit_count = add(edit_count, fix.edits.len(), Resource::Edits)?;
-                bound(edit_count, limits.max_edits, Resource::Edits)?;
-                let (_, m) = validate_edits(index, &fix.edits, limits, &mut work)?;
-                metadata = add(metadata, m, Resource::Metadata)?;
-                text = add(
-                    text,
-                    add(fix.id.len(), fix.title.len(), Resource::Text)?,
-                    Resource::Text,
-                )?;
-                for e in &fix.edits {
-                    text = add(
-                        text,
-                        add(e.expected.len(), e.replacement.len(), Resource::Text)?,
-                        Resource::Text,
-                    )?;
-                }
-            }
-        }
-        bound(text, limits.max_text_bytes, Resource::Text)?;
-        work.charge(text)?;
-        bound(
-            add(metadata, text, Resource::Metadata)?,
-            limits.max_metadata_bytes,
-            Resource::Metadata,
         )
     }
     pub fn source(&self) -> &str {

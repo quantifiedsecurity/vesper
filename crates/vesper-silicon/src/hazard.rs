@@ -151,45 +151,6 @@ pub fn check_ops(model: &DeviceModel, function: &str, ops: &[MmioOp]) -> Vec<Ver
     }
 }
 
-#[cfg(not(vesper_port))]
-fn check_ops_rust(model: &DeviceModel, function: &str, ops: &[MmioOp]) -> Vec<VerifierFinding> {
-    let mut findings = Vec::new();
-    for (i, op) in ops.iter().enumerate() {
-        let reg = match op {
-            MmioOp::Read { reg }
-            | MmioOp::Consume { reg }
-            | MmioOp::Write { reg, .. }
-            | MmioOp::Modify { reg, .. } => reg,
-        };
-        let mut out = Vec::new();
-        match model.register(reg) {
-            None => out.push((RULE_UNKNOWN, format!("no register {reg} in {}", model.name))),
-            Some(r) => match op {
-                MmioOp::Read { .. } => read_findings(r, false, &mut out),
-                MmioOp::Consume { .. } => read_findings(r, true, &mut out),
-                MmioOp::Write { value, .. } => write_findings(r, *value, &mut out),
-                MmioOp::Modify { clear, set, .. } => {
-                    read_findings(r, false, &mut out);
-                    out.extend(rmw_finding(r));
-                    if (clear | set) & !r.width_mask() != 0 {
-                        out.push((RULE_RANGE, msg_mask_range(r)));
-                    }
-                    if set & ro_mask(r) != 0 {
-                        out.push((RULE_WRITE_RO, msg_modify_bits(r)));
-                    }
-                }
-            },
-        }
-        findings.extend(out.into_iter().map(|(rule, message)| VerifierFinding {
-            function: function.to_string(),
-            inst: u32::try_from(i).ok(),
-            rule,
-            message,
-        }));
-    }
-    findings
-}
-
 /// Which functions may perform consuming reads of which registers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MmioPolicy {

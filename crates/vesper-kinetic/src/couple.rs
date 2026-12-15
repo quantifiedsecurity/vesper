@@ -47,16 +47,8 @@ use crate::gjk::{GjkError, PORT_SEPARATION_WORDS, PORT_SPHERE_WORDS};
 use crate::rigid::PORT_SHAPE_MAX_WORDS;
 use crate::rigid::{RigidError, RigidWorld};
 use crate::soft::{SoftError, SoftWorld};
-#[cfg(not(vesper_port))]
-use crate::world::det;
 use sha2::Digest;
 
-/// Tangential motion below this length gets no friction direction.
-#[cfg(not(vesper_port))]
-const TANGENT_MIN: f32 = 1.0e-12;
-
-#[cfg(not(vesper_port))]
-type V3 = [f32; 3];
 #[cfg(vesper_port)]
 const VEC3_LANES: usize = 3;
 #[cfg(vesper_port)]
@@ -133,51 +125,6 @@ impl std::fmt::Display for CoupledError {
 }
 
 impl std::error::Error for CoupledError {}
-
-#[cfg(not(vesper_port))]
-#[inline]
-fn add(a: V3, b: V3) -> V3 {
-    [
-        det::add(a[0], b[0]),
-        det::add(a[1], b[1]),
-        det::add(a[2], b[2]),
-    ]
-}
-
-#[cfg(not(vesper_port))]
-#[inline]
-fn sub(a: V3, b: V3) -> V3 {
-    [
-        det::sub(a[0], b[0]),
-        det::sub(a[1], b[1]),
-        det::sub(a[2], b[2]),
-    ]
-}
-
-#[cfg(not(vesper_port))]
-#[inline]
-fn scale(a: V3, s: f32) -> V3 {
-    [det::mul(a[0], s), det::mul(a[1], s), det::mul(a[2], s)]
-}
-
-#[cfg(not(vesper_port))]
-#[inline]
-fn cross(a: V3, b: V3) -> V3 {
-    [
-        det::sub(det::mul(a[1], b[2]), det::mul(a[2], b[1])),
-        det::sub(det::mul(a[2], b[0]), det::mul(a[0], b[2])),
-        det::sub(det::mul(a[0], b[1]), det::mul(a[1], b[0])),
-    ]
-}
-
-#[cfg(not(vesper_port))]
-#[inline]
-fn dot(a: V3, b: V3) -> f32 {
-    det::add(
-        det::add(det::mul(a[0], b[0]), det::mul(a[1], b[1])),
-        det::mul(a[2], b[2]),
-    )
-}
 
 #[cfg(vesper_port)]
 #[derive(Debug, Default)]

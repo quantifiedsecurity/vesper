@@ -73,14 +73,6 @@ impl FuelAccountant {
         }
     }
 
-    /// Charge `cost`. An over-budget charge drains the meter and fails, so a
-    /// guest cannot retry with smaller charges to squeeze in extra work.
-    #[cfg(not(vesper_port))]
-    #[inline]
-    pub fn charge(&mut self, cost: u64) -> Result<(), FuelError> {
-        self.charge_rust(cost)
-    }
-
     #[cfg(any(not(vesper_port), test))]
     #[inline]
     fn charge_rust(&mut self, cost: u64) -> Result<(), FuelError> {

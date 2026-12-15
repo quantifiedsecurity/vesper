@@ -160,11 +160,6 @@ impl SimBus {
         res.read_val
     }
 
-    #[cfg(not(vesper_port))]
-    fn cpu_read(&mut self, addr: u64) -> u64 {
-        self.cpu_read_rust(addr)
-    }
-
     #[cfg(any(not(vesper_port), test))]
     fn cpu_read_rust(&mut self, addr: u64) -> u64 {
         let c = self.cells.get_mut(&addr).expect("bound register exists");
@@ -180,11 +175,6 @@ impl SimBus {
         let fields = pack_fields(&c.model);
         c.value = crate::binding::mmio_cpu_write(c.value, w, &fields);
         self.log.push((addr, w, true));
-    }
-
-    #[cfg(not(vesper_port))]
-    fn cpu_write(&mut self, addr: u64, w: u64) {
-        self.cpu_write_rust(addr, w);
     }
 
     #[cfg(any(not(vesper_port), test))]

@@ -1,4 +1,3 @@
-#![cfg_attr(not(vesper_port), forbid(unsafe_code))]
 #![cfg_attr(vesper_port, deny(unsafe_code))]
 //! Vesper Crucible (design §29, excluding §29.3 `vesper migrate`).
 //!

@@ -314,17 +314,6 @@ pub fn deformat(
     })
 }
 
-/// Remove the formatter framing from `bytes` (the Rust build: the seed
-/// copy, and the differential tests' reference).
-#[cfg(not(vesper_port))]
-pub fn deformat(
-    bytes: &[u8],
-    mode: FormatterMode,
-    limits: &FormatterLimits,
-) -> Result<Deformatted, FormatterError> {
-    deformat_reference(bytes, mode, limits)
-}
-
 /// The Rust deformatter.
 #[cfg_attr(vesper_port, allow(dead_code))]
 pub(crate) fn deformat_reference(

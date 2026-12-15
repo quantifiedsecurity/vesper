@@ -58,8 +58,6 @@
 
 #[cfg(vesper_port)]
 use crate::explore::Footprint;
-#[cfg(not(vesper_port))]
-use crate::explore::Proc;
 use crate::explore::{ExploreConfig, ExploreError, MachineKey, SimFiber};
 #[cfg(vesper_port)]
 use crate::explore::{Machine, Next, Proc, StepError, failure_of};
@@ -191,25 +189,6 @@ where
         Search::Dpor => Mode::Dpor,
     };
     explore(mode, config, setup, observe, Some(key))
-}
-
-#[cfg(not(vesper_port))]
-fn explore<W, F, S, V, O, K, KF>(
-    mode: Mode,
-    config: &ExploreConfig,
-    setup: S,
-    observe: V,
-    key: Option<KF>,
-) -> Result<Exploration<O>, ExploreError>
-where
-    F: SimFiber<W>,
-    S: FnMut() -> (W, Vec<F>),
-    V: FnMut(&W) -> Result<O, PropError>,
-    O: Ord,
-    K: Ord,
-    KF: FnMut(&W, &[F]) -> K,
-{
-    crate::engine::dpor::explore(mode, config, setup, observe, key)
 }
 
 /// The `none` word of the Vesper search machine (no running fiber, no key).

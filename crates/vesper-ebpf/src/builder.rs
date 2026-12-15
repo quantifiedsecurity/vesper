@@ -239,11 +239,6 @@ fn writable(ptr: Reg) -> Result<(), BuildError> {
     }
 }
 
-#[cfg(not(vesper_port))]
-fn writable(ptr: Reg) -> Result<(), BuildError> {
-    writable_reference(ptr)
-}
-
 #[cfg(any(test, not(vesper_port)))]
 fn writable_reference(ptr: Reg) -> Result<(), BuildError> {
     if ptr == Reg::R10 {

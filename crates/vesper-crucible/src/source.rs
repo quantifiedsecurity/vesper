@@ -455,18 +455,6 @@ impl Source {
         }
     }
 
-    #[cfg(not(vesper_port))]
-    fn next_value(&mut self, max: u64, generation: Gen) -> Result<u64, Invalid> {
-        crate::engine::source::next_value(
-            &self.prefix,
-            &mut self.extend,
-            self.realized.len(),
-            self.max_draws,
-            max,
-            generation,
-        )
-    }
-
     /// FuzzSource::draw_u64_bounded: an integer in `0..=max_inclusive`.
     /// Shrinks toward 0.
     pub fn draw_u64_bounded(&mut self, max_inclusive: u64) -> Result<u64, Invalid> {

@@ -1783,11 +1783,6 @@ fn classify_reloc(r_type: u32, has_symbol: bool, sym_undefined: bool, sym_in_map
     crate::port::ffi::elf_classify_reloc(u64::from(r_type), has_symbol, sym_undefined, sym_in_maps)
 }
 
-#[cfg(not(vesper_port))]
-fn classify_reloc(r_type: u32, has_symbol: bool, sym_undefined: bool, sym_in_maps: bool) -> u64 {
-    classify_reloc_reference(r_type, has_symbol, sym_undefined, sym_in_maps)
-}
-
 #[cfg(any(test, not(vesper_port)))]
 fn classify_reloc_reference(
     r_type: u32,
@@ -1892,11 +1887,6 @@ fn slot_byte_offset(slot: usize) -> u64 {
     crate::port::ffi::elf_slot_byte_offset(slot as u64)
 }
 
-#[cfg(not(vesper_port))]
-fn slot_byte_offset(slot: usize) -> u64 {
-    slot_byte_offset_reference(slot)
-}
-
 #[cfg(any(test, not(vesper_port)))]
 fn slot_byte_offset_reference(slot: usize) -> u64 {
     (slot as u64).wrapping_mul(BPF_INSN_BYTES)
@@ -1905,11 +1895,6 @@ fn slot_byte_offset_reference(slot: usize) -> u64 {
 #[cfg(vesper_port)]
 fn byte_offset_to_slot(addr: u64) -> usize {
     crate::port::ffi::elf_byte_offset_to_slot(addr) as usize
-}
-
-#[cfg(not(vesper_port))]
-fn byte_offset_to_slot(addr: u64) -> usize {
-    byte_offset_to_slot_reference(addr)
 }
 
 #[cfg(any(test, not(vesper_port)))]
@@ -1989,11 +1974,6 @@ fn subprog_is_global(index_or_addr: u64) -> bool {
     crate::port::ffi::elf_subprog_is_global(index_or_addr)
 }
 
-#[cfg(not(vesper_port))]
-fn subprog_is_global(index_or_addr: u64) -> bool {
-    subprog_is_global_reference(index_or_addr)
-}
-
 #[cfg(any(test, not(vesper_port)))]
 fn subprog_is_global_reference(index_or_addr: u64) -> bool {
     index_or_addr == 0
@@ -2002,11 +1982,6 @@ fn subprog_is_global_reference(index_or_addr: u64) -> bool {
 #[cfg(vesper_port)]
 fn map_struct_size(field_count: usize) -> u64 {
     crate::port::ffi::elf_map_struct_size(field_count as u64)
-}
-
-#[cfg(not(vesper_port))]
-fn map_struct_size(field_count: usize) -> u64 {
-    map_struct_size_reference(field_count)
 }
 
 #[cfg(any(test, not(vesper_port)))]

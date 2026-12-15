@@ -181,12 +181,6 @@ impl SharedPluginRing {
         }
     }
 
-    #[cfg(not(vesper_port))]
-    #[inline]
-    fn ring_geometry_pages(slots: u32, slot_bytes: u32) -> Result<u32, RingError> {
-        Self::ring_geometry_pages_rust(slots, slot_bytes)
-    }
-
     #[cfg(any(not(vesper_port), test))]
     #[inline]
     fn ring_geometry_pages_rust(slots: u32, slot_bytes: u32) -> Result<u32, RingError> {

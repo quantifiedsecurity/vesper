@@ -202,25 +202,6 @@ impl TrackedArena {
         }
     }
 
-    #[cfg(not(vesper_port))]
-    fn check_delta(
-        arena_len: usize,
-        arena_shard_len: usize,
-        arena_shard_count: usize,
-        arena_epoch: u64,
-        delta: &ArenaDelta,
-        require_keyframe: bool,
-    ) -> Result<(), ArenaError> {
-        Self::check_delta_rust(
-            arena_len,
-            arena_shard_len,
-            arena_shard_count,
-            arena_epoch,
-            delta,
-            require_keyframe,
-        )
-    }
-
     #[cfg(any(not(vesper_port), test))]
     fn check_delta_rust(
         arena_len: usize,
@@ -277,15 +258,6 @@ impl TrackedArena {
         } else {
             Ok(count as usize)
         }
-    }
-
-    #[cfg(not(vesper_port))]
-    pub(crate) fn shard_count_for(
-        len: usize,
-        shard_len: usize,
-        page: usize,
-    ) -> Result<usize, ArenaError> {
-        Self::shard_count_for_rust(len, shard_len, page)
     }
 
     #[cfg(any(not(vesper_port), test))]

@@ -503,18 +503,6 @@ pub fn dma_barriers(
     decode_barriers(&words, phys, len, line, 0)
 }
 
-/// The barrier sequence for `[phys, phys + len)` with `line`-byte cache lines.
-#[cfg(not(vesper_port))]
-pub fn dma_barriers(
-    arch: Arch,
-    phase: DmaPhase,
-    phys: u64,
-    len: u32,
-    line: u32,
-) -> Result<Vec<BarrierInst>, DmaError> {
-    dma_barriers_rust(arch, phase, phys, len, line)
-}
-
 #[cfg(any(not(vesper_port), test))]
 pub fn dma_barriers_rust(
     arch: Arch,
@@ -594,16 +582,6 @@ pub fn zicbom_barriers(
     decode_barriers(&words, phys, len, block, 0)
 }
 
-#[cfg(not(vesper_port))]
-pub fn zicbom_barriers(
-    phase: DmaPhase,
-    phys: u64,
-    len: u32,
-    block: u32,
-) -> Result<Vec<BarrierInst>, DmaError> {
-    zicbom_barriers_rust(phase, phys, len, block)
-}
-
 #[cfg(any(not(vesper_port), test))]
 pub fn zicbom_barriers_rust(
     phase: DmaPhase,
@@ -649,17 +627,6 @@ pub fn ccache_barriers(
         u64::from(line),
     );
     decode_barriers(&words, phys, len, line, flush64)
-}
-
-#[cfg(not(vesper_port))]
-pub fn ccache_barriers(
-    phase: DmaPhase,
-    phys: u64,
-    len: u32,
-    flush64: u64,
-    line: u32,
-) -> Result<Vec<BarrierInst>, DmaError> {
-    ccache_barriers_rust(phase, phys, len, flush64, line)
 }
 
 #[cfg(any(not(vesper_port), test))]

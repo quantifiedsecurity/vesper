@@ -309,23 +309,6 @@ impl Gguf {
             crate::engine::gguf::parse(mapping)
         }
     }
-    /// The parts of a checked file, for the seed's Rust reader.
-    #[cfg(not(vesper_port))]
-    pub(crate) fn from_parts(
-        mapping: Arc<Mapping>,
-        version: u32,
-        alignment: usize,
-        metadata: Vec<(String, Value)>,
-        tensors: Vec<TensorInfo>,
-    ) -> Self {
-        Self {
-            mapping,
-            version,
-            alignment,
-            metadata,
-            tensors,
-        }
-    }
     /// The port-backed reader: `vesper/src/store.ves` checks the header and
     /// writes it as a tape, which this turns into metadata and tensor infos.
     /// The tape and the name table grow when the port asks for more room.

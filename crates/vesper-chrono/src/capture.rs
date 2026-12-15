@@ -103,11 +103,6 @@ pub fn parse_format(text: &str) -> Option<u64> {
     if mask == 0 { None } else { Some(mask) }
 }
 
-#[cfg(not(vesper_port))]
-pub fn parse_format(text: &str) -> Option<u64> {
-    parse_format_rust(text)
-}
-
 #[cfg(any(not(vesper_port), test))]
 fn parse_format_rust(text: &str) -> Option<u64> {
     let text = text.trim();

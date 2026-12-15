@@ -118,12 +118,6 @@ impl TiledSlab {
         })
     }
 
-    /// A zeroed slab. Allocates once.
-    #[cfg(not(vesper_port))]
-    pub fn new(buffers: usize, block: usize) -> Result<Self, SlabError> {
-        crate::engine::slab::tiled_new(buffers, block)
-    }
-
     /// Number of buffers.
     pub fn buffers(&self) -> usize {
         self.buffers
@@ -348,13 +342,6 @@ impl DelaySlab {
         ));
     }
 
-    /// Allocate one zeroed slab holding a delay line for each delay length in
-    /// `delays`, each sized for blocks of `block` samples. Allocates once.
-    #[cfg(not(vesper_port))]
-    pub fn new(delays: &[u32], block: usize) -> Result<Self, SlabError> {
-        crate::engine::slab::delay_new(delays, block)
-    }
-
     /// Number of packed delay lines.
     pub fn lines(&self) -> usize {
         self.slots.len()
@@ -373,42 +360,6 @@ impl DelaySlab {
     /// Whether the packed delay working set fits in `bytes`.
     pub fn fits(&self, bytes: usize) -> bool {
         self.working_set_bytes() <= bytes
-    }
-
-    /// Delay length (in samples) of `line`.
-    #[cfg(not(vesper_port))]
-    pub fn line_delay(&self, line: usize) -> Option<usize> {
-        crate::engine::slab::line_delay(self, line)
-    }
-
-    /// Padded sample stride of `line` (always a multiple of [`TILE_SAMPLES`]).
-    #[cfg(not(vesper_port))]
-    pub fn line_stride(&self, line: usize) -> Option<usize> {
-        crate::engine::slab::line_stride(self, line)
-    }
-
-    /// Byte addresses of every delay line start, for layout verification.
-    #[cfg(not(vesper_port))]
-    pub fn line_addresses(&self) -> impl Iterator<Item = usize> + '_ {
-        crate::engine::slab::line_addresses(self)
-    }
-
-    /// Write `input` samples into `line` at its current head.
-    #[cfg(not(vesper_port))]
-    pub fn write(&mut self, line: usize, input: &[f32]) {
-        crate::engine::slab::write(self, line, input);
-    }
-
-    /// Read delayed samples from `line` into `out`.
-    #[cfg(not(vesper_port))]
-    pub fn read(&self, line: usize, out: &mut [f32]) {
-        crate::engine::slab::read(self, line, out);
-    }
-
-    /// Advance every delay line's ring head by `block` samples.
-    #[cfg(not(vesper_port))]
-    pub fn advance_all(&mut self, block: usize) {
-        crate::engine::slab::advance_all(self, block);
     }
 }
 

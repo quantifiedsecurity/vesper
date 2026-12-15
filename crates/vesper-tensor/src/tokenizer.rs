@@ -31,9 +31,6 @@ use crate::llama::Tokenizer;
 #[cfg(vesper_port)]
 use crate::Error;
 
-#[cfg(not(vesper_port))]
-pub use crate::engine::tokenizer::Encoder;
-
 pub const BOS: u32 = 1;
 pub const EOS: u32 = 2;
 /// Largest prompt accepted by [`Encoder::encode`].

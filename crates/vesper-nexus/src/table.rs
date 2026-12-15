@@ -418,16 +418,6 @@ impl<T> WitResourceTable<T> {
         }
     }
 
-    /// Raw lend for guest-boundary bookkeeping that tracks lends itself.
-    #[cfg(not(vesper_port))]
-    pub fn begin_borrow_raw(
-        &mut self,
-        tenant: TenantId,
-        h: WitHandle,
-    ) -> Result<(), WitTableError> {
-        self.begin_borrow_raw_rust(tenant, h)
-    }
-
     #[cfg(any(not(vesper_port), test))]
     fn begin_borrow_raw_rust(
         &mut self,
@@ -493,11 +483,6 @@ impl<T> WitResourceTable<T> {
             TABLE_STATUS_NO_ACTIVE_BORROW => Err(WitTableError::NoActiveBorrow(h)),
             _ => Err(WitTableError::InvalidOrStaleHandle(h)),
         }
-    }
-
-    #[cfg(not(vesper_port))]
-    pub fn end_borrow_raw(&mut self, tenant: TenantId, h: WitHandle) -> Result<(), WitTableError> {
-        self.end_borrow_raw_rust(tenant, h)
     }
 
     #[cfg(any(not(vesper_port), test))]
@@ -566,12 +551,6 @@ impl<T> WitResourceTable<T> {
             }),
             _ => Err(WitTableError::InvalidOrStaleHandle(h)),
         }
-    }
-
-    /// Guest-initiated `resource.drop` on an integer handle.
-    #[cfg(not(vesper_port))]
-    pub fn drop_own_raw(&mut self, tenant: TenantId, h: WitHandle) -> Result<T, WitTableError> {
-        self.drop_own_raw_rust(tenant, h)
     }
 
     #[cfg(any(not(vesper_port), test))]
@@ -667,16 +646,6 @@ impl<T> WitResourceTable<T> {
             TABLE_STATUS_GENERATION_EXHAUSTED => Err(WitTableError::GenerationExhausted(h)),
             _ => Err(WitTableError::InvalidOrStaleHandle(h)),
         }
-    }
-
-    #[cfg(not(vesper_port))]
-    pub fn transfer_raw(
-        &mut self,
-        from: TenantId,
-        h: WitHandle,
-        to: TenantId,
-    ) -> Result<WitHandle, WitTableError> {
-        self.transfer_raw_rust(from, h, to)
     }
 
     #[cfg(any(not(vesper_port), test))]

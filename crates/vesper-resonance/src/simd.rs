@@ -221,14 +221,6 @@ impl LaneOut {
 /// Advance all 16 voices of `t` by one sample of input `v0`, using `path`.
 /// A path that is not available here falls back to the scalar loop (callers
 /// that must know use [`SvfLanes::checked`] first).
-#[cfg(not(vesper_port))]
-pub fn svf_tick(path: SvfLanes, t: &mut SvfVoiceTile, pan: &PanLanes, v0: f32, out: &mut LaneOut) {
-    crate::engine::simd::svf_tick(path, t, pan, v0, out);
-}
-
-/// Advance all 16 voices of `t` by one sample of input `v0`, using `path`.
-/// A path that is not available here falls back to the scalar loop (callers
-/// that must know use [`SvfLanes::checked`] first).
 #[cfg(vesper_port)]
 pub fn svf_tick(path: SvfLanes, t: &mut SvfVoiceTile, pan: &PanLanes, v0: f32, out: &mut LaneOut) {
     let lanes = match path {
@@ -245,12 +237,6 @@ pub fn tick_scalar(t: &mut SvfVoiceTile, pan: &PanLanes, v0: f32, out: &mut Lane
     port_words::tick(1, t, pan, v0, out);
 }
 
-/// The scalar reference.
-#[cfg(not(vesper_port))]
-pub fn tick_scalar(t: &mut SvfVoiceTile, pan: &PanLanes, v0: f32, out: &mut LaneOut) {
-    crate::engine::simd::tick_scalar(t, pan, v0, out);
-}
-
 /// Advance all 16 parameter ramps in `t` by one sample using `path`, bit-identical
 /// to [`crate::events::ParamRamp::next_value`] on every lane.
 #[cfg(vesper_port)]
@@ -261,13 +247,6 @@ pub fn ramp_tick(path: SvfLanes, t: &mut RampTile) {
         _ => 1,
     };
     port_words::ramp(lanes, t);
-}
-
-/// Advance all 16 parameter ramps in `t` by one sample using `path`, bit-identical
-/// to [`crate::events::ParamRamp::next_value`] on every lane.
-#[cfg(not(vesper_port))]
-pub fn ramp_tick(path: SvfLanes, t: &mut RampTile) {
-    crate::engine::simd::ramp_tick(path, t);
 }
 
 /// Scalar reference for advancing a 16-lane [`RampTile`].

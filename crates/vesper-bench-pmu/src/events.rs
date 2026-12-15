@@ -107,12 +107,6 @@ impl HardwareEvent {
         }
     }
 
-    /// The Linux generic encoding `(type, config)`, if one exists.
-    #[cfg(not(vesper_port))]
-    pub const fn generic(self) -> Option<(u32, u64)> {
-        self.generic_rust()
-    }
-
     #[cfg(any(not(vesper_port), test))]
     const fn generic_rust(self) -> Option<(u32, u64)> {
         // include/uapi/linux/perf_event.h
@@ -212,11 +206,6 @@ pub fn parse_format(text: &str) -> Result<FormatSpec, Unavailable> {
     })
 }
 
-#[cfg(not(vesper_port))]
-pub fn parse_format(text: &str) -> Result<FormatSpec, Unavailable> {
-    parse_format_rust(text)
-}
-
 #[cfg(any(not(vesper_port), test))]
 fn parse_format_rust(text: &str) -> Result<FormatSpec, Unavailable> {
     let (word, bits) = text
@@ -263,12 +252,6 @@ fn place(spec: &FormatSpec, value: u64) -> Result<u64, Unavailable> {
     } else {
         Err(bad("sysfs event value exceeds format"))
     }
-}
-
-/// Scatters `value` into the format's bit ranges, low bits first.
-#[cfg(not(vesper_port))]
-fn place(spec: &FormatSpec, value: u64) -> Result<u64, Unavailable> {
-    place_rust(spec, value)
 }
 
 #[cfg(any(not(vesper_port), test))]

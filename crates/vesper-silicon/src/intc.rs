@@ -686,9 +686,6 @@ fn mtime_addr_of(info: &ClintInfo) -> Option<u64> {
     }
 }
 
-#[cfg(not(vesper_port))]
-#[path = "intc/rust.rs"]
-mod imp;
 #[cfg(vesper_port)]
 #[path = "intc/port.rs"]
 mod imp;

@@ -339,12 +339,6 @@ impl TransportLimits {
         Ok(())
     }
 
-    /// Checks a token stream: sizes and balanced, correctly nested delimiters.
-    #[cfg(not(vesper_port))]
-    pub fn check_tokens(&self, tokens: &[Token]) -> Result<(), TransportViolation> {
-        self.check_tokens_ref(tokens)
-    }
-
     pub fn check_invocation(&self, inv: &Invocation) -> Result<(), TransportViolation> {
         self.check_tokens(&inv.tokens)?;
         #[cfg(vesper_port)]

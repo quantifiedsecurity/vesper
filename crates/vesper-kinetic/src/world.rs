@@ -17,8 +17,6 @@
 
 use crate::coloring::{Colorer, ColoringError, ConstraintBodies};
 use crate::lbvh::{Aabb, Lbvh, LbvhError};
-#[cfg(not(vesper_port))]
-use crate::morton;
 use crate::sap::{SapError, SweepAndPrune};
 use crate::simd::{self, GroundLanes, PairLanes, SimdBackend, SimdUnavailable};
 use crate::snapshot::{KineticSnapshotWireHdr, hash_world};
@@ -601,11 +599,6 @@ struct LbvhScratch {
     max_pairs: usize,
 }
 
-#[cfg(not(vesper_port))]
-fn finite(v: f32) -> bool {
-    v.is_finite()
-}
-
 /// Bytes of per-step scratch for `bodies` bodies and `contacts` contacts.
 fn scratch_bytes(bodies: usize, contacts: usize) -> Option<usize> {
     #[cfg(vesper_port)]
@@ -1179,21 +1172,6 @@ impl World {
         self.colliders[self.bodies.collider(body) as usize].radius
     }
 
-    #[cfg(not(vesper_port))]
-    fn cell_of(&self, p: [f32; 3]) -> [u16; 3] {
-        let mut out = [0u16; 3];
-        for axis in 0..3 {
-            let q = det::div(
-                det::sub(p[axis], self.config.grid_origin[axis]),
-                self.config.cell_size,
-            )
-            .floor();
-            // Saturating float-to-int conversion is defined for every input.
-            out[axis] = (q as i32).clamp(0, i32::from(morton::AXIS_MAX)) as u16;
-        }
-        out
-    }
-
     /// Conservative bound on how far body `i` can travel this tick:
     /// `(|vx| + |vy| + |vz|)·dt + (|gx| + |gy| + |gz|)·dt²` (an L1 bound on the
     /// L2 distance covered by the substeps' ballistic motion; constraint
@@ -1420,77 +1398,6 @@ impl World {
             max_sweep = det::max(s, max_sweep);
         }
         Ok(max_sweep)
-    }
-
-    /// The Morton-cell broadphase and the exact narrowphase
-    /// ([`BroadphaseMode::MortonCells`]).
-    #[cfg(not(vesper_port))]
-    fn detect_cells(
-        &mut self,
-        cells: &mut [[u32; 2]],
-        contacts: &mut [[u32; 2]],
-    ) -> Result<usize, StepError> {
-        let n = self.bodies.len();
-        let max_sweep = self.update_sweeps()?;
-        let mut count = 0usize;
-        for (i, cell) in cells.iter_mut().enumerate().take(n) {
-            let [x, y, z] = self.cell_of(self.bodies.pos(i));
-            *cell = [morton::encode_masked(x, y, z), i as u32];
-        }
-        let cells = &mut cells[..n];
-        cells.sort_unstable();
-        let cell_size = self.config.cell_size;
-        for i in 0..n {
-            let pi = self.bodies.pos(i);
-            let si = self.sweep[i];
-            if self.ground_in_reach(i) {
-                push_contact(contacts, &mut count, [i as u32, GROUND])?;
-            }
-            // Cells are at least one largest diameter plus margin wide, so a
-            // partner within reach lies within `1 + ceil((si + max_sweep) /
-            // cell_size)` cells.
-            let extra = det::div(det::add(si, max_sweep), cell_size).ceil();
-            if extra >= MAX_SEARCH_RADIUS as f32 {
-                return Err(StepError::SweepTooLarge { body: i });
-            }
-            let r = 1 + extra as i32;
-            let cell = self.cell_of(pi);
-            for dz in -r..=r {
-                for dy in -r..=r {
-                    for dx in -r..=r {
-                        let neighbour = [
-                            i32::from(cell[0]) + dx,
-                            i32::from(cell[1]) + dy,
-                            i32::from(cell[2]) + dz,
-                        ];
-                        if neighbour
-                            .iter()
-                            .any(|c| *c < 0 || *c > i32::from(morton::AXIS_MAX))
-                        {
-                            continue;
-                        }
-                        let code = morton::encode_masked(
-                            neighbour[0] as u16,
-                            neighbour[1] as u16,
-                            neighbour[2] as u16,
-                        );
-                        let start = cells.partition_point(|e| e[0] < code);
-                        let mut k = start;
-                        while k < cells.len() && cells[k][0] == code {
-                            let j = cells[k][1] as usize;
-                            k += 1;
-                            if j <= i {
-                                continue;
-                            }
-                            if self.pair_in_reach(i, j) {
-                                push_contact(contacts, &mut count, [i as u32, j as u32])?;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(count)
     }
 
     /// The Morton-cell broadphase and narrowphase in the port

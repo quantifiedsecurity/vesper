@@ -504,11 +504,6 @@ impl Btf {
         }
     }
 
-    #[cfg(not(vesper_port))]
-    pub fn func_id(&self, name: &str) -> Option<u32> {
-        self.func_id_reference(name)
-    }
-
     #[cfg(any(test, not(vesper_port)))]
     pub fn func_id_reference(&self, name: &str) -> Option<u32> {
         self.by_name(name)
@@ -1181,11 +1176,6 @@ fn resolve_kfunc_slot(in_bounds: bool, code: u8, src: u8, id: u32) -> u64 {
     )
 }
 
-#[cfg(not(vesper_port))]
-fn resolve_kfunc_slot(in_bounds: bool, code: u8, src: u8, id: u32) -> u64 {
-    resolve_kfunc_slot_reference(in_bounds, code, src, id)
-}
-
 #[cfg(any(test, not(vesper_port)))]
 fn resolve_kfunc_slot_reference(in_bounds: bool, code: u8, src: u8, id: u32) -> u64 {
     const KFUNC_OK: u64 = 0;
@@ -1665,11 +1655,6 @@ mod func_id_kfunc_slot_differential {
 #[cfg(vesper_port)]
 fn func_linkage(start: usize) -> u32 {
     crate::port::ffi::btf_func_linkage(start as u64) as u32
-}
-
-#[cfg(not(vesper_port))]
-fn func_linkage(start: usize) -> u32 {
-    func_linkage_reference(start)
 }
 
 #[cfg(any(test, not(vesper_port)))]

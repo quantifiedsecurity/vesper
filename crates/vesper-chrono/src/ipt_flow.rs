@@ -72,11 +72,6 @@ impl<'a> CodeImage<'a> {
         crate::port::vesper::chrono_code_image_can_add(&pairs, base, len) != 0
     }
 
-    #[cfg(not(vesper_port))]
-    fn can_add_segment(segments: &[CodeSegment<'_>], base: u64, len: u64) -> bool {
-        Self::can_add_segment_rust(segments, base, len)
-    }
-
     #[cfg(any(not(vesper_port), test))]
     fn can_add_segment_rust(segments: &[CodeSegment<'_>], base: u64, len: u64) -> bool {
         let Some(end) = base.checked_add(len) else {
@@ -122,11 +117,6 @@ impl<'a> CodeImage<'a> {
         } else {
             Some((pos - 1) as usize)
         }
-    }
-
-    #[cfg(not(vesper_port))]
-    fn locate_segment(segments: &[CodeSegment<'_>], ip: u64) -> Option<usize> {
-        Self::locate_segment_rust(segments, ip)
     }
 
     #[cfg(any(not(vesper_port), test))]
