@@ -199,11 +199,14 @@ pub fn listing(arch: u64, in code: Slice[u8]) -> ChunkSeq[u8] {
     // leaves out.
     let mut constants = ChunkSeq::new[u64]();
     let mut tables = ChunkSeq::new[u64]();
+    // Tables whose entries are Arm64 short ones (see `skip_table`).
+    let mut short_tables = ChunkSeq::new[u64]();
     while at < size {
         if contains(in tables.as_slice(), at) {
             // An address taken by `lea` or `adr` that holds no table is
             // decoded as code.
-            let after = skip_table(in code, at, inout targets);
+            let short = contains(in short_tables.as_slice(), at);
+            let after = skip_table(in code, at, short, inout targets);
             if after > at {
                 at = after;
                 continue;
@@ -216,10 +219,16 @@ pub fn listing(arch: u64, in code: Slice[u8]) -> ChunkSeq[u8] {
         starts.push(at);
         let d = decode_at(arch, in code, at);
         let next = wrapping_add(at, d.length);
-        if d.data_kind == DATA_CONSTANT && d.data >= next && d.data < size {
+        // A zero displacement points at the next instruction; in an
+        // unlinked object that is an operand still waiting for its
+        // relocation, not a constant in the function.
+        if d.data_kind == DATA_CONSTANT && d.data > next && d.data < size {
             constants.push(d.data);
         } else if d.data_kind == DATA_TABLE && d.data >= next && d.data < size {
             tables.push(d.data);
+            if arch == ARCH_AARCH64 && loads_short_entries(in code, next) {
+                short_tables.push(d.data);
+            }
         }
         if d.kind == KIND_JUMP && d.target < size {
             targets.push(d.target);
@@ -373,20 +382,46 @@ fn next_after(in targets: Slice[u64], at: u64, size: u64) -> u64 {
     best
 }
 
-// A jump table's entries are 32-bit offsets from its start, one for each
-// target. Reads entries while they land inside the function, adds their
-// targets as labels and returns the address after the table.
+// A jump table's entries are 32-bit byte offsets from its start, one for
+// each target. The Arm64 backend's short tables instead hold 16-bit offsets
+// counted in instructions, read by an `ldrsh` right after the `adr` that
+// takes the table, and pad an odd count to a whole instruction. Reads
+// entries while they land inside the function, adds their targets as labels
+// and returns the address after the table.
 const TABLE_ENTRY_BYTES: u64 = 4;
 const TABLE_ENTRY_BITS: u64 = 32;
+const SHORT_ENTRY_BYTES: u64 = 2;
+const SHORT_ENTRY_BITS: u64 = 16;
+const SHORT_ENTRY_MASK: u64 = 0xffff;
+const INSTRUCTION_SHIFT: u32 = 2;
+// `ldrsh xt, [xn, wm, ...]`: signed halfword load with a register offset.
+const LDRSH_REGISTER_MASK: u64 = 0xffe00c00;
+const LDRSH_REGISTER: u64 = 0x78a00800;
 
-fn skip_table(in code: Slice[u8], start: u64, inout targets: ChunkSeq[u64]) -> u64 {
+fn loads_short_entries(in code: Slice[u8], at: u64) -> bool {
+    wrapping_add(at, WORD_BYTES) <= code.len()
+        && (little_endian_word(in code, at) & LDRSH_REGISTER_MASK) == LDRSH_REGISTER
+}
+
+fn skip_table(in code: Slice[u8], start: u64, short: bool, inout targets: ChunkSeq[u64]) -> u64 {
     let size = code.len();
+    let entry_bytes = if short {
+        SHORT_ENTRY_BYTES
+    } else {
+        TABLE_ENTRY_BYTES
+    };
     let mut at = start;
-    while wrapping_add(at, TABLE_ENTRY_BYTES) <= size {
-        let target = wrapping_add(
-            start,
+    while wrapping_add(at, entry_bytes) <= size {
+        let offset = if short {
+            let entry = sign_extend(
+                little_endian_word(in code, at) & SHORT_ENTRY_MASK,
+                SHORT_ENTRY_BITS
+            );
+            wrapping_shl_u64(entry, INSTRUCTION_SHIFT)
+        } else {
             sign_extend(little_endian_word(in code, at), TABLE_ENTRY_BITS)
-        );
+        };
+        let target = wrapping_add(start, offset);
         if target >= size
             || target == start
             || (at != start && contains(in targets.as_slice(), at))
@@ -394,7 +429,12 @@ fn skip_table(in code: Slice[u8], start: u64, inout targets: ChunkSeq[u64]) -> u
             break;
         }
         targets.push(target);
-        at = wrapping_add(at, TABLE_ENTRY_BYTES);
+        at = wrapping_add(at, entry_bytes);
+    }
+    if short && at > start {
+        // The padding entry, when there is one, brings the table to a whole
+        // instruction.
+        at = wrapping_mul(wrapping_add(at, wrapping_sub(WORD_BYTES, 1)) / WORD_BYTES, WORD_BYTES);
     }
     at
 }
@@ -454,6 +494,7 @@ test {
     // @case trap_branch(in "85c07401c30f0b", in "block0:\n  testl %eax, %eax\n  jz #trap\n  retq\n")
     // An address that `lea` takes but that holds no table.
     // @case lea_not_table(in "488d0500000000c3", in "block0:\n  leaq (%rip), %rax\n  retq\n")
+    // @case unrelocated_load(in "488b05000000004883c001c3", in "block0:\n  movq (%rip), %rax\n  addq $0x1, %rax\n  retq\n")
     // @case constant_tail(in "f20f100508000000c3000000000000000000000000002440", in "block0:\n  movsd (%rip), %xmm0\n  retq\n")
     fn test_x86_64_listing(in hex: Str, in expected: Str) -> bool {
         let bytes = bytes_from_hex(in hex);
@@ -464,6 +505,7 @@ test {
     // @case branch_pair(in "1f0001eb4300005402000014c0035fd6c0035fd6", in "block0:\n  subs xzr, x0, x1\n  b.lo label1 ; b label2\nblock1:\n  ret\nblock2:\n  ret\n")
     // @case compare_branch(in "40000034c0035fd6c0035fd6", in "block0:\n  cbz w0, label2 ; b label1\nblock1:\n  ret\nblock2:\n  ret\n")
     // @case bad_word(in "ffffffffc0035fd6", in "block0:\n  .word 0xffffffff\n  ret\n")
+    // @case short_table(in "90000010115ab178110a118b20021fd6020003000200000020008052c0035fd6", in "block0:\n  adr x16, pc+16\n  ldrsh x17, [x16, w17, UXTW #1]\n  add x17, x16, x17, LSL 2\n  br x17\nblock1:\n  movz w0, #1\nblock2:\n  ret\n")
     // @case trap_branch(in "40000034c0035fd61fc10000", in "block0:\n  cbz w0, #trap\n  ret\n")
     fn test_aarch64_listing(in hex: Str, in expected: Str) -> bool {
         let bytes = bytes_from_hex(in hex);
