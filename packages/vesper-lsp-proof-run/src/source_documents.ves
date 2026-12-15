@@ -7,6 +7,8 @@ use @vesper/lsp-documents::document::{
     store_len, doc_version, doc_text, doc_uri
 };
 use @vesper/span::{Position, Range};
+use @vesper/span::Error as SpanError;
+use @vesper/span::Resource as SpanResource;
 use self::source::{source_lenses, Lens};
 
 const MAX_POSITION: u64 = 4294967295;
@@ -55,27 +57,34 @@ pub fn forget(inout d: Documents, in doc: Doc, in body: Slice[u8], params: u64) 
     }
 }
 
-pub fn observe(
+// Applies an open or change notification to the store: the store's refusal,
+// or none when it took the change (or the notification had nothing to apply).
+struct Refusal {
+    failed: bool,
+    error: StoreError
+}
+
+fn accepted() -> Refusal {
+    Refusal { failed: false, error: StoreError::SVersion }
+}
+
+fn apply(
     inout d: Documents,
     in method: Slice[u8],
     in doc: Doc,
     in body: Slice[u8],
     params: u64
-) {
-    if method_is(in method, in "textDocument/didClose") {
-        forget(inout d, in doc, in body, params);
-        return;
-    }
+) -> Refusal {
     let td = get(in doc, in body, params, in "textDocument");
     let uri = match string(in doc, in body, get(in doc, in body, td, in "uri")) {
         Option::Some(v) => v,
-        Option::None => return,
+        Option::None => return accepted(),
     };
     let version = match int32(in doc, in body, get(in doc, in body, td, in "version")) {
         Option::Some(v) => v,
-        Option::None => return,
+        Option::None => return accepted(),
     };
-    let valid = handle Fail[StoreError] in {
+    let refused = handle Fail[StoreError] in {
         if method_is(in method, in "textDocument/didOpen") {
             match string(in doc, in body, get(in doc, in body, td, in "text")) {
                 Option::Some(v) => {
@@ -91,7 +100,7 @@ pub fn observe(
             while c < end {
                 let text = match string(in doc, in body, get(in doc, in body, c, in "text")) {
                     Option::Some(v) => v,
-                    Option::None => return,
+                    Option::None => return accepted(),
                 };
                 let r = get(in doc, in body, c, in "range");
                 let len = bounded_u64(
@@ -114,16 +123,121 @@ pub fn observe(
             }
             let at = store_change(inout d.store, in uri.as_str(), version, in items);
         }
-        true
+        accepted()
     } with {
         return v => v,
-        raise(e, _) => match e {
+        raise(e, _) => Refusal { failed: true, error: e },
+    };
+    refused
+}
+
+pub fn observe(
+    inout d: Documents,
+    in method: Slice[u8],
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64
+) {
+    if method_is(in method, in "textDocument/didClose") {
+        forget(inout d, in doc, in body, params);
+        return;
+    }
+    let refused = apply(inout d, in method, in doc, in body, params);
+    let valid = if refused.failed {
+        match refused.error {
             StoreError::SVersion => true,
             _ => false,
-        },
+        }
+    } else {
+        true
     };
     if !valid {
         forget(inout d, in doc, in body, params);
+    }
+}
+
+// `observe` for the session that answers as Rust does: a refused open or
+// change leaves the store as it was (the store is transactional) and its
+// `Display` is appended to `log` (what the Rust session logs for it).
+pub fn observe_logged(
+    inout d: Documents,
+    in method: Slice[u8],
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    inout log: ChunkSeq[u8]
+) -> bool {
+    let refused = apply(inout d, in method, in doc, in body, params);
+    if refused.failed {
+        put_store_error(inout log, refused.error);
+        return false;
+    }
+    true
+}
+
+fn put_resource(inout r#out: ChunkSeq[u8], r: SpanResource) {
+    match r {
+        SpanResource::Source => push_str(inout r#out, in "Source"),
+        SpanResource::Lines => push_str(inout r#out, in "Lines"),
+        SpanResource::Metadata => push_str(inout r#out, in "Metadata"),
+        SpanResource::Work => push_str(inout r#out, in "Work"),
+        SpanResource::Edits => push_str(inout r#out, in "Edits"),
+        SpanResource::Output => push_str(inout r#out, in "Output"),
+        SpanResource::Diagnostics => push_str(inout r#out, in "Diagnostics"),
+        SpanResource::Labels => push_str(inout r#out, in "Labels"),
+        SpanResource::Fixes => push_str(inout r#out, in "Fixes"),
+        SpanResource::Text => push_str(inout r#out, in "Text"),
+    }
+}
+
+fn put_span_error(inout r#out: ChunkSeq[u8], e: SpanError) {
+    match e {
+        SpanError::InvalidLimits => push_str(inout r#out, in "InvalidLimits"),
+        SpanError::Budget(r) => {
+            push_str(inout r#out, in "Budget(");
+            put_resource(inout r#out, r);
+            push_str(inout r#out, in ")");
+        },
+        SpanError::LineOutOfBounds => push_str(inout r#out, in "LineOutOfBounds"),
+        SpanError::CharacterOutOfBounds => push_str(inout r#out, in "CharacterOutOfBounds"),
+        SpanError::ByteOutOfBounds => push_str(inout r#out, in "ByteOutOfBounds"),
+        SpanError::Utf8Boundary => push_str(inout r#out, in "Utf8Boundary"),
+        SpanError::SurrogateInterior => push_str(inout r#out, in "SurrogateInterior"),
+        SpanError::LineEndingInterior => push_str(inout r#out, in "LineEndingInterior"),
+        SpanError::ReversedRange => push_str(inout r#out, in "ReversedRange"),
+        SpanError::OverlappingEdits => push_str(inout r#out, in "OverlappingEdits"),
+        SpanError::SourceMismatch => push_str(inout r#out, in "SourceMismatch"),
+        SpanError::InvalidDiagnostic => push_str(inout r#out, in "InvalidDiagnostic"),
+        SpanError::Allocation => push_str(inout r#out, in "Allocation"),
+    }
+}
+
+// The text of closing a document that is not open.
+pub fn put_not_open(inout r#out: ChunkSeq[u8]) {
+    put_store_error(inout r#out, StoreError::SNotOpen);
+}
+
+// `StoreError`'s `Display`: "document store " and its `Debug`.
+fn put_store_error(inout r#out: ChunkSeq[u8], e: StoreError) {
+    push_str(inout r#out, in "document store ");
+    match e {
+        StoreError::SInvalidLimits => push_str(inout r#out, in "InvalidLimits"),
+        StoreError::SInvalidUri => push_str(inout r#out, in "InvalidUri"),
+        StoreError::SAlreadyOpen => push_str(inout r#out, in "AlreadyOpen"),
+        StoreError::SNotOpen => push_str(inout r#out, in "NotOpen"),
+        StoreError::SVersion => push_str(inout r#out, in "Version"),
+        StoreError::SDocumentLimit => push_str(inout r#out, in "DocumentLimit"),
+        StoreError::STotalLimit => push_str(inout r#out, in "TotalLimit"),
+        StoreError::SChangeLimit => push_str(inout r#out, in "ChangeLimit"),
+        StoreError::SWorkLimit => push_str(inout r#out, in "WorkLimit"),
+        StoreError::SRevisionOverflow => push_str(inout r#out, in "RevisionOverflow"),
+        StoreError::SRangeLength => push_str(inout r#out, in "RangeLength"),
+        StoreError::SAllocation => push_str(inout r#out, in "Allocation"),
+        StoreError::SIndex(x) => {
+            push_str(inout r#out, in "Index(");
+            put_span_error(inout r#out, x);
+            push_str(inout r#out, in ")");
+        },
     }
 }
 
@@ -226,4 +340,20 @@ pub fn doc_at(in d: Documents, at: u64, inout uri_out: ChunkSeq[u8], inout text_
 // The version of the document at index `at`.
 pub fn doc_version_at(in d: Documents, at: u64) -> i64 {
     doc_version(in d.store, at)
+}
+
+// The text the store holds for the document `uri`, appended to `text_out`,
+// when it is open.
+pub fn text_by_uri(in d: Documents, in uri: Slice[u8], inout text_out: ChunkSeq[u8]) -> bool {
+    let name = match String::from_utf8(in uri) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    match store_get(in d.store, in name.as_str()) {
+        Option::Some(at) => {
+            doc_text(in d.store, at, inout text_out);
+            true
+        },
+        Option::None => false,
+    }
 }

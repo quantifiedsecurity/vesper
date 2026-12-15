@@ -4,60 +4,87 @@
 // `parse_editor_tables`.
 //
 // The status names an `update_kind` that depends on the edits that led to the
-// current text. The session sees only the current text, and a document at
-// version 1 can only have been opened (versions rise with every accepted
-// change), so only those documents are answered; any other declines.
+// current text. The loop keeps a record per document (recovery_mirror.ves) and
+// appends the records after the packed documents (`mirror_record`); a table
+// without them can only answer a document at version 1, which can only have
+// been opened (versions rise with every accepted change), and declines the rest.
 use @vesper/front::{parse_editor_tables};
 use @vesper/lsp-features::json::{put, put_string, put_u64};
 use @vesper/serde::{Doc};
 use self::answer::{Answer, document_uri, find_document, invalid_params};
 use self::publish::{source_digest_hex};
+use self::answer::{analysis_unavailable, same_bytes};
 
-const NONE64: u64 = 18446744073709551615;
-const NO_LIMIT_OVERRIDE: u64 = 0;
+pub const NONE64: u64 = 18446744073709551615;
+pub const NO_LIMIT_OVERRIDE: u64 = 0;
 const OPENED_VERSION: i64 = 1;
+const WORD_BYTES: u64 = 8;
+
+// What a mirror record's first byte says (recovery_mirror.ves): the document
+// was opened, or how its last change updated the syntax, or why the syntax
+// is unavailable (the record's other bytes).
+pub const MIRROR_OPENED: u8 = 1;
+pub const MIRROR_UNCHANGED: u8 = 2;
+pub const MIRROR_BODY_REPARSE: u8 = 3;
+pub const MIRROR_FULL_REPARSE: u8 = 4;
+pub const MIRROR_UNAVAILABLE: u8 = 5;
+
+// `update_kind`'s label for a record's first byte.
+fn mirror_label(tag: u8) -> Str {
+    if tag == MIRROR_UNCHANGED {
+        "unchanged"
+    } else if tag == MIRROR_BODY_REPARSE {
+        "body_reparse"
+    } else if tag == MIRROR_FULL_REPARSE {
+        "full_reparse"
+    } else {
+        "opened"
+    }
+}
+
+const MESSAGE_UNAVAILABLE: Str = "Recovery syntax is unavailable";
 const UPDATE_OPENED: Str = "opened";
 const SCOPE_SYNTAX_ONLY: Str = "syntax_only";
 
 // The tables' header and the rows before the declarations.
-const TABLES_OK: u64 = 0;
-const HEADER_STATUS: u64 = 0;
-const HEADER_DECLARATIONS: u64 = 1;
-const HEADER_SITES: u64 = 2;
-const HEADER_LEAVES: u64 = 3;
-const HEADER_NODES: u64 = 4;
-const HEADER_DIAGNOSTICS: u64 = 5;
-const HEADER_WORDS: u64 = 6;
-const LEAF_WORDS: u64 = 4;
-const NODE_WORDS: u64 = 4;
-const DIAGNOSTIC_HEAD_WORDS: u64 = 4;
-const DIAGNOSTIC_TEXT_LEN: u64 = 3;
+pub const TABLES_OK: u64 = 0;
+pub const HEADER_STATUS: u64 = 0;
+pub const HEADER_DECLARATIONS: u64 = 1;
+pub const HEADER_SITES: u64 = 2;
+pub const HEADER_LEAVES: u64 = 3;
+pub const HEADER_NODES: u64 = 4;
+pub const HEADER_DIAGNOSTICS: u64 = 5;
+pub const HEADER_WORDS: u64 = 6;
+pub const LEAF_WORDS: u64 = 4;
+pub const NODE_WORDS: u64 = 4;
+pub const DIAGNOSTIC_HEAD_WORDS: u64 = 4;
+pub const DIAGNOSTIC_TEXT_LEN: u64 = 3;
 
 // A declaration's columns: kind, name span, span, header, body, body green
 // span, then the status.
-const DECLARATION_WORDS: u64 = 12;
-const DECL_KIND: u64 = 0;
-const DECL_NAME: u64 = 1;
-const DECL_SPAN: u64 = 3;
-const DECL_HEADER: u64 = 5;
-const DECL_BODY: u64 = 7;
-const DECL_STATUS: u64 = 11;
+pub const DECLARATION_WORDS: u64 = 12;
+pub const DECL_KIND: u64 = 0;
+pub const DECL_NAME: u64 = 1;
+pub const DECL_SPAN: u64 = 3;
+pub const DECL_HEADER: u64 = 5;
+pub const DECL_BODY: u64 = 7;
+pub const DECL_STATUS: u64 = 11;
 
 // A site's columns: start, end, kind, owner, then the receiver's projection
 // count (NONE64 for no receiver) and its root and projection spans.
-const SITE_START: u64 = 0;
-const SITE_END: u64 = 1;
-const SITE_KIND: u64 = 2;
-const SITE_OWNER: u64 = 3;
-const SITE_RECEIVER: u64 = 4;
-const SITE_ABSENT_WORDS: u64 = 5;
-const SITE_ROOT: u64 = 5;
-const SITE_PROJECTIONS: u64 = 7;
-const SPAN_WORDS: u64 = 2;
+pub const SITE_START: u64 = 0;
+pub const SITE_END: u64 = 1;
+pub const SITE_KIND: u64 = 2;
+pub const SITE_OWNER: u64 = 3;
+pub const SITE_RECEIVER: u64 = 4;
+pub const SITE_ABSENT_WORDS: u64 = 5;
+pub const SITE_ROOT: u64 = 5;
+pub const SITE_PROJECTIONS: u64 = 7;
+pub const SPAN_WORDS: u64 = 2;
 
 // The front end's declaration kinds (`DeclarationKind` order), statuses and
 // site kinds (`SiteKind` order), as the tables number them.
-const KIND_FUNCTION: u64 = 0;
+pub const KIND_FUNCTION: u64 = 0;
 const KIND_STRUCT: u64 = 1;
 const KIND_ENUM: u64 = 2;
 const KIND_EFFECT: u64 = 3;
@@ -65,14 +92,14 @@ const KIND_TRAIT: u64 = 4;
 const KIND_IMPL: u64 = 5;
 const KIND_MODEL: u64 = 6;
 const KIND_USE: u64 = 7;
-const STATUS_COMPLETE: u64 = 0;
+pub const STATUS_COMPLETE: u64 = 0;
 const STATUS_RECOVERED: u64 = 1;
 const SITE_MISSING_MEMBER: u64 = 0;
 const SITE_MISSING_DELIMITER: u64 = 1;
 const SITE_UNEXPECTED: u64 = 2;
 const SITE_OPAQUE_LEXICAL: u64 = 3;
 
-fn word_at(in rows: ChunkSeq[u64], i: u64) -> u64 {
+pub fn word_at(in rows: ChunkSeq[u64], i: u64) -> u64 {
     rows.try_get(i).unwrap_or(0)
 }
 
@@ -211,6 +238,74 @@ fn put_site(inout o: ChunkSeq[u8], in rows: ChunkSeq[u64], at: u64) -> u64 {
     width
 }
 
+// Where the record the loop holds for the document `uri` is in `docs`:
+// after the `count` documents, one length-prefixed record each in the same
+// order. `len` is 0 when the table has none.
+copy struct Record {
+    at: u64,
+    len: u64
+}
+
+fn mirror_record(in docs: Slice[u8], in uri: Slice[u8]) -> Record {
+    let none = Record { at: 0, len: 0 };
+    let count = docs.try_read_u64_le(0).unwrap_or(0);
+    let mut at = WORD_BYTES;
+    let mut index = NONE64;
+    for i in 0..count {
+        let uri_len = docs.try_read_u64_le(at).unwrap_or(0);
+        let uri_at = wrapping_add(at, WORD_BYTES);
+        let version_at = wrapping_add(uri_at, uri_len);
+        let text_len_at = wrapping_add(version_at, WORD_BYTES);
+        let text_len = docs.try_read_u64_le(text_len_at).unwrap_or(0);
+        let text_at = wrapping_add(text_len_at, WORD_BYTES);
+        if same_bytes(in docs[uri_at..version_at], in uri) {
+            index = i;
+        }
+        at = wrapping_add(text_at, text_len);
+    }
+    if index == NONE64 {
+        return none;
+    }
+    for i in 0..count {
+        let len = match docs.try_read_u64_le(at) {
+            Option::Some(v) => v,
+            Option::None => return none,
+        };
+        let start = wrapping_add(at, WORD_BYTES);
+        let end = wrapping_add(start, len);
+        if end > docs.len() {
+            return none;
+        }
+        if i == index {
+            return Record { at: start, len: len };
+        }
+        at = end;
+    }
+    none
+}
+
+// `recovery_snapshot`'s error for a mirror that could not follow the text:
+// the reason is the record after its tag.
+fn mirror_unavailable(
+    inout result: ChunkSeq[u8],
+    in uri: Slice[u8],
+    version: i64,
+    in text: Slice[u8],
+    in reason: Slice[u8]
+) -> u64 {
+    let mut data = ChunkSeq::new[u8]();
+    put(inout data, in "{\"kind\":\"recovery\",\"reason\":");
+    put_string(inout data, in reason);
+    put(inout data, in ",\"source_blake3\":\"");
+    data.extend(in source_digest_hex(in text).as_bytes());
+    put(inout data, in "\",\"status\":\"analysis_unavailable\",\"uri\":");
+    put_string(inout data, in uri);
+    put(inout data, in ",\"version\":");
+    put_u64(inout data, wrapping_u64(version));
+    data.push(125);
+    analysis_unavailable(inout result, in MESSAGE_UNAVAILABLE.as_bytes(), in data.as_slice())
+}
+
 // The result of `vesper/recoveryStatus` over the open documents `docs`.
 pub fn recovery_status_result(
     in doc: Doc,
@@ -227,11 +322,27 @@ pub fn recovery_status_result(
     if !found.ok {
         return invalid_params(inout result, in "document URI is not open".as_bytes());
     }
-    if found.version != OPENED_VERSION {
-        return Answer::AnsDeclined;
-    }
     let text_end = wrapping_add(found.text_at, found.text_len);
     let source_bytes = docs[found.text_at..text_end];
+    let record = mirror_record(in docs, in uri_bytes.as_slice());
+    let mut label = UPDATE_OPENED;
+    if record.len == 0 {
+        if found.version != OPENED_VERSION {
+            return Answer::AnsDeclined;
+        }
+    } else {
+        let tag = docs.try_get(record.at).unwrap_or(0);
+        if tag == MIRROR_UNAVAILABLE {
+            return mirror_unavailable(
+                inout result,
+                in uri_bytes.as_slice(),
+                found.version,
+                in source_bytes,
+                in docs[wrapping_add(record.at, 1)..wrapping_add(record.at, record.len)]
+            );
+        }
+        label = mirror_label(tag);
+    }
     let source = match String::from_utf8(in source_bytes) {
         Option::Some(v) => v,
         Option::None => return Answer::AnsDeclined,
@@ -287,7 +398,7 @@ pub fn recovery_status_result(
     put(inout result, in "],\"source_blake3\":\"");
     put(inout result, in digest.as_str());
     put(inout result, in "\",\"update_kind\":\"");
-    put(inout result, in UPDATE_OPENED);
+    put(inout result, in label);
     put(inout result, in "\",\"uri\":");
     put_string(inout result, in uri_bytes.as_slice());
     put(inout result, in ",\"version\":");

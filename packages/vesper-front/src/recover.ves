@@ -624,8 +624,17 @@ pub struct Recovered {
     pub ev: ChunkSeq[u32],
     pub tree: Tree,
     pub decls: ChunkSeq[u64],
-    pub sites: ChunkSeq[u64]
+    pub sites: ChunkSeq[u64],
+    // The bytes of the body context names kept by the declarations, each
+    // costing its length and `NAME_HANDLE_BYTES` (the size an incremental
+    // update charges for the retained metadata).
+    pub names: u64,
+    // The work `assemble` spent.
+    pub assembled: u64
 }
+
+// The bytes one retained name costs beyond its spelling.
+const NAME_HANDLE_BYTES: u64 = 24;
 
 fn failed(code: u64) -> Recovered {
     Recovered {
@@ -635,7 +644,9 @@ fn failed(code: u64) -> Recovered {
         ev: ChunkSeq::new[u32](),
         tree: tree_new(),
         decls: ChunkSeq::new[u64](),
-        sites: ChunkSeq::new[u64]()
+        sites: ChunkSeq::new[u64](),
+        names: 0,
+        assembled: 0
     }
 }
 
@@ -692,6 +703,7 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
     let mut decls = ChunkSeq::new[u64]();
     let mut info = ChunkSeq::new[u64]();
     let mut sites = ChunkSeq::new[u64]();
+    let mut names_bytes: u64 = 0;
     let mut macros = ChunkSeq::new[u64]();
     let mut ev = ChunkSeq::with_capacity[u32](add(ntok, ntok >> 1));
     ev.push(wrapping_add(Event::NodeStartBase, NodeKind::Module));
@@ -822,6 +834,13 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
                             names_work(in t, in p.hdr_syms, 0, rows),
                             names_work(in t, in p.hdr_syms, rows, p.hdr_syms.len())
                         );
+                        names_bytes = add(
+                            names_bytes,
+                            add(
+                                context,
+                                wrapping_mul(p.hdr_syms.len(), wrapping_sub(NAME_HANDLE_BYTES, 1))
+                            )
+                        );
                     }
                     green_start = ext.body_start;
                     green_end = ext.body_end;
@@ -908,6 +927,7 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
     }
     let mut tree = tree_new();
     build_events(inout tree, in t, in ev);
+    let mut assembled: u64 = 0;
     let checked = assemble(
         in b,
         in t,
@@ -918,12 +938,23 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
         in d,
         in decls,
         in info,
-        in sites
+        in sites,
+        inout assembled
     );
     if checked != 0 {
         return failed(checked);
     }
-    Recovered { code: 0, t: t, d: d, ev: ev, tree: tree, decls: decls, sites: sites }
+    Recovered {
+        code: 0,
+        t: t,
+        d: d,
+        ev: ev,
+        tree: tree,
+        decls: decls,
+        sites: sites,
+        names: names_bytes,
+        assembled: assembled
+    }
 }
 
 // `parse_recovery(source, limits)` as rows (lib.ves `parse_editor_tables`).
@@ -964,6 +995,58 @@ pub fn parse_recovery_tables(in source: Str, in lim: ChunkSeq[u64]) -> ChunkSeq[
         }
     }
     r#out
+}
+
+// The work `assemble` spends on the recovery syntax of `b` under `lim`, or
+// `none()` when parsing fails.
+pub fn recovery_assembly(in b: Slice[u8], in lim: ChunkSeq[u64]) -> u64 {
+    let r = recover(in b, in lim);
+    if r.code != 0 {
+        return none();
+    }
+    r.assembled
+}
+
+// The sizes `Session` update charges for the metadata it retains
+// (crates/vesper-syntax/src/incremental.rs `charge_inventory`).
+const DECLARATION_BYTES: u64 = 168;
+const DIAGNOSTIC_BYTES: u64 = 112;
+const DIAGNOSTIC_CODE_BYTES: u64 = 5;
+const LABEL_BYTES: u64 = 40;
+const SITE_BYTES: u64 = 80;
+const RECEIVER_BYTES: u64 = 40;
+const SPAN_BYTES: u64 = 16;
+
+// The work `charge_inventory` charges for the recovery syntax of `b`
+// under `lim`, or `none()` when parsing fails.
+pub fn recovery_inventory(in b: Slice[u8], in lim: ChunkSeq[u64]) -> u64 {
+    let r = recover(in b, in lim);
+    if r.code != 0 {
+        return none();
+    }
+    let mut total = add(wrapping_mul(r.decls.len() / 12, DECLARATION_BYTES), r.names);
+    let diagnostics = r.d.code.len();
+    total = add(total, wrapping_mul(diagnostics, add(DIAGNOSTIC_BYTES, DIAGNOSTIC_CODE_BYTES)));
+    total = add(total, r.d.text.len());
+    total = add(total, wrapping_mul(r.d.labels.len(), LABEL_BYTES));
+    total = add(total, r.d.label_text.len());
+    let count = r.sites.len() / 5;
+    total = add(total, wrapping_mul(count, SITE_BYTES));
+    for j in 0..count {
+        let at = wrapping_mul(j, 5);
+        let root = u64_at(in r.sites, add(at, 4));
+        if root != 0 {
+            let mut scratch = ChunkSeq::new[u64]();
+            let projections = receiver_projections(
+                inout scratch,
+                in r.t,
+                wrapping_sub(root, 1),
+                u64_at(in r.sites, at)
+            );
+            total = add(total, add(RECEIVER_BYTES, wrapping_mul(projections, SPAN_BYTES)));
+        }
+    }
+    total
 }
 
 // The member tokens read from the receiver root `r` before `limit` (the
@@ -1071,7 +1154,8 @@ fn assemble(
     in d: Diags,
     in decls: ChunkSeq[u64],
     in info: ChunkSeq[u64],
-    in sites: ChunkSeq[u64]
+    in sites: ChunkSeq[u64],
+    inout cost: u64
 ) -> u64 {
     let n = b.len();
     let pre = preflight(in lim, n, max);
@@ -1281,5 +1365,6 @@ fn assemble(
             }
         }
     }
+    cost = used;
     0
 }

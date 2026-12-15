@@ -33,11 +33,13 @@ use @vesper/lsp-features::{
 use @vesper/lsp-proof-run::source::{Lens, title, premise_title};
 use @vesper/lsp-proof-run::source_documents::{
     Documents, doc_at, doc_count, doc_version_at, documents, forget, lookup_lenses, lookup_text,
-    observe, stored_version
+    observe, observe_logged, put_not_open, stored_version, text_by_uri
 };
+use self::mirrors::{mirror_pack, mirror_ready, mirror_set};
 use @vesper/driver-engines::{
     lsp_engine_deadline, lsp_engine_error_text, lsp_engine_exit, lsp_engine_frame, lsp_engine_start,
-    lsp_engine_take, lsp_engine_tick, lsp_live_request, lsp_publish_diagnostics, lsp_session_request
+    lsp_engine_take, lsp_engine_tick, lsp_live_request, lsp_publish_diagnostics,
+    lsp_recovery_mirror, lsp_session_request
 };
 use @vesper-std/fs::{IoError, error_text, unsupported};
 use @vesper-std/process::{read_wait, stdin_handle, stdout_handle, write_all};
@@ -49,6 +51,9 @@ const STREAM_AT: u64 = LimitWord::Count * Le::WordBytes;
 // The most records the proof ledger keeps: a session that runs more
 // `vesper.proofAudit` commands ends with its decline.
 const MAX_PROOF_RECORDS: u64 = 4096;
+// The accepted opens and changes after which the Rust session resets its
+// database and every open document reopens (`RESET_REVISIONS`).
+const RESET_REVISIONS: u64 = 64;
 // `lsp_session_request`'s answers: the session declines the request, answers
 // it with a result, or answers it with an error object.
 const SESSION_RESULT: u64 = 1;
@@ -168,6 +173,10 @@ struct Server {
     gate: Gate,
     snapshots: Documents,
     checked_docs: Documents,
+    // The recovery mirror's record of each open document (mirrors.ves) and
+    // the opens and changes accepted since the last reset.
+    mirrors: ChunkSeq[u8],
+    revisions: u64,
     // Set once the engine rejected a document notification: it may still hold
     // a document the mirrors forgot, so the mirrors no longer list its documents.
     mirrors_lost: bool,
@@ -311,12 +320,18 @@ fn refuse_request(
 // never receives a response). Gate messages are short ASCII, well inside
 // the 4,096 characters Rust keeps.
 fn refuse_note(inout s: Server, r: Refusal, limits: Plimits) -> Next {
+    let message = refusal_message(r);
+    log_note(inout s, in message.as_bytes(), limits)
+}
+
+// `window/logMessage` of type warning with `message`, as the Rust server
+// writes for a notification its session refused.
+fn log_note(inout s: Server, in message: Slice[u8], limits: Plimits) -> Next {
     let mut pool: ChunkSeq[u8] = ChunkSeq::new();
     let mut words: ChunkSeq[u64] = ChunkSeq::new();
     let method = "window/logMessage";
     let key_message = "message";
     let key_type = "type";
-    let message = refusal_message(r);
     words.push(Envelope::Notification);
     words.push(0);
     words.push(method.len());
@@ -332,7 +347,7 @@ fn refuse_note(inout s: Server, r: Refusal, limits: Plimits) -> Next {
     words.push(TAG_STRING);
     words.push(pool.len());
     words.push(message.len());
-    pool.extend(in message.as_bytes());
+    pool.extend(in message);
     words.push(TAG_STRING);
     words.push(pool.len());
     words.push(key_type.len());
@@ -573,7 +588,7 @@ fn session_answer(
             s.pending_action = Option::Some(env);
             return Next::NextGo;
         }
-        let docs = pack_documents(in s.snapshots);
+        let docs = pack_documents(in s.snapshots, in s.mirrors.as_slice());
         let mut result = ChunkSeq::new[u8]();
         let mut record = ChunkSeq::new[u8]();
         let outcome = lsp_session_request(
@@ -613,7 +628,7 @@ fn session_answer(
 // The open documents as the request seam reads them: the count, then per
 // document the byte lengths and bytes of its URI, its version and the length
 // and bytes of its text, each number a little-endian word.
-fn pack_documents(in d: Documents) -> ChunkSeq[u8] {
+fn pack_documents(in d: Documents, in book: Slice[u8]) -> ChunkSeq[u8] {
     let mut packed = ChunkSeq::new[u8]();
     let count = doc_count(in d);
     put_word(inout packed, count);
@@ -626,6 +641,13 @@ fn pack_documents(in d: Documents) -> ChunkSeq[u8] {
         put_word(inout packed, wrapping_u64(doc_version_at(in d, i)));
         put_word(inout packed, text.len());
         packed.extend(in text.as_slice());
+    }
+    // After the documents, each one's recovery record in the same order.
+    for i in 0..count {
+        let mut uri = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        doc_at(in d, i, inout uri, inout text);
+        mirror_pack(in book, in uri.as_slice(), inout packed);
     }
     packed
 }
@@ -782,6 +804,50 @@ fn is_manifest(in uri: Slice[u8]) -> bool {
     method_is(in uri[wrapping_add(slash, 1)..uri.len()], in MANIFEST_NAME)
 }
 
+// Reopens the recovery mirror of every open document, as the Rust session
+// does when it resets its database (after `RESET_REVISIONS` accepted opens
+// and changes, and with every close); false when the session cannot tell
+// what Rust records.
+fn reset_mirrors(inout s: Server) -> bool {
+    s.mirrors.truncate(0);
+    s.revisions = 0;
+    let none = ChunkSeq::new[u8]();
+    let count = doc_count(in s.snapshots);
+    for i in 0..count {
+        let mut uri = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        doc_at(in s.snapshots, i, inout uri, inout text);
+        let mut next = ChunkSeq::new[u8]();
+        if !lsp_recovery_mirror(false, in none.as_slice(), in text.as_slice(), inout next) {
+            return false;
+        }
+        mirror_set(inout s.mirrors, in uri.as_slice(), in next.as_slice());
+    }
+    true
+}
+
+// `Session::accepted`: the mirror of the document `uri` follows its change
+// from `old` to `text` (an open has no old text), or every document
+// reopens once enough revisions were accepted.
+fn accept_mirror(
+    inout s: Server,
+    in uri: Slice[u8],
+    in old: Slice[u8],
+    in text: Slice[u8]
+) -> bool {
+    s.revisions = wrapping_add(s.revisions, 1);
+    if s.revisions >= RESET_REVISIONS {
+        return reset_mirrors(inout s);
+    }
+    let ready = mirror_ready(in s.mirrors.as_slice(), in uri);
+    let mut next = ChunkSeq::new[u8]();
+    if !lsp_recovery_mirror(ready, in old, in text, inout next) {
+        return false;
+    }
+    mirror_set(inout s.mirrors, in uri, in next.as_slice());
+    true
+}
+
 // The Vesper session's answer to a document notification that passed the
 // gates (#6625, slice 2b): the mirror takes the change as the store accepts
 // it, and the notification publishes what the Rust session would. A
@@ -803,17 +869,40 @@ fn native_document(
     let before = stored_version(in s.snapshots, in doc, in body, env.params);
     if method_is(in s.method.as_slice(), in "textDocument/didClose") {
         if before == Option::None {
-            return fail(inout s, in DECLINED);
+            // The store refuses the close as Rust's does.
+            let mut refused = ChunkSeq::new[u8]();
+            put_not_open(inout refused);
+            return log_note(inout s, in refused.as_slice(), limits);
         }
         observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
         forget(inout s.checked_docs, in doc, in body, env.params);
+        // Closing resets the Rust session's database, which reopens the
+        // documents that remain.
+        if !reset_mirrors(inout s) {
+            return fail(inout s, in DECLINED);
+        }
         let mut params = ChunkSeq::new[u8]();
         params.extend(in CLOSED_PARAMS_HEAD.as_bytes());
         put_json_string(inout params, in uri_bytes.as_slice());
         params.push(125);
         return publish(inout s, limits, in params.as_slice());
     }
-    observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
+    // The text the recovery mirror followed until this change.
+    let mut old_text = ChunkSeq::new[u8]();
+    let _had = text_by_uri(in s.snapshots, in uri_bytes.as_slice(), inout old_text);
+    let mut refused = ChunkSeq::new[u8]();
+    if !observe_logged(
+        inout s.snapshots,
+        in s.method.as_slice(),
+        in doc,
+        in body,
+        env.params,
+        inout refused
+    ) {
+        // Rust's session refuses the open or change, keeps the document as it
+        // was and logs the store's error.
+        return log_note(inout s, in refused.as_slice(), limits);
+    }
     let opened = method_is(in s.method.as_slice(), in "textDocument/didOpen");
     let after = stored_version(in s.snapshots, in doc, in body, env.params);
     let sent = int32(in doc, in body, get(in doc, in body, td, in "version"));
@@ -837,6 +926,15 @@ fn native_document(
         Option::None => return fail(inout s, in DECLINED),
     };
     if !found || !moved || sent != Option::Some(version) {
+        return fail(inout s, in DECLINED);
+    }
+    if !accept_mirror(
+        inout s,
+        in uri_bytes.as_slice(),
+        in old_text.as_slice(),
+        in text_bytes.as_slice()
+    ) {
+        forget(inout s.snapshots, in doc, in body, env.params);
         return fail(inout s, in DECLINED);
     }
     let uri = match String::from_utf8(in uri_bytes.as_slice()) {
@@ -1137,6 +1235,8 @@ fn serve_stream(
         gate: gate_new(),
         snapshots: documents(),
         checked_docs: documents(),
+        mirrors: ChunkSeq::new[u8](),
+        revisions: 0,
         mirrors_lost: false,
         hierarchical: false,
         publication: 0,
@@ -1273,6 +1373,8 @@ pub fn serve_live(
         gate: gate_new(),
         snapshots: documents(),
         checked_docs: documents(),
+        mirrors: ChunkSeq::new[u8](),
+        revisions: 0,
         mirrors_lost: false,
         hierarchical: false,
         publication: 0,
@@ -1345,7 +1447,7 @@ pub fn serve_live(
         if s.pending_publish.len() != 0 {
             let mut original = ChunkSeq::new[u8]();
             swap(inout original, inout s.pending_publish);
-            let docs = pack_documents(in s.snapshots);
+            let docs = pack_documents(in s.snapshots, in s.mirrors.as_slice());
             let mut params = ChunkSeq::new[u8]();
             let outcome = lsp_live_request(
                 in pending[from..end],
@@ -1363,7 +1465,7 @@ pub fn serve_live(
         }
         if let Option::Some(env) = s.pending_action {
             s.pending_action = Option::None;
-            let docs = pack_documents(in s.snapshots);
+            let docs = pack_documents(in s.snapshots, in s.mirrors.as_slice());
             let mut result = ChunkSeq::new[u8]();
             let outcome = lsp_live_request(
                 in pending[from..end],

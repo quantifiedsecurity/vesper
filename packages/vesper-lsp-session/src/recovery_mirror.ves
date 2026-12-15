@@ -1,0 +1,825 @@
+use @vesper/front::{parse_editor_assembly, parse_editor_inventory, parse_editor_tables};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::lex::{lex_with_limits};
+use self::answer::{same_bytes};
+use self::recovery_rows::{
+    Attempt, Change, DECL_GREEN, Layout, VERDICT_DECLINE, VERDICT_FALLBACK, VERDICT_REUSE,
+    ancestor_children, body_block, byte, fresh_agrees, layout, new_body_clean, shift, touches_body,
+    add, sub, mul
+};
+use self::recovery_status::{
+    DECL_BODY, DECL_KIND, DECL_NAME, DECL_STATUS, DECLARATION_WORDS, HEADER_LEAVES, HEADER_NODES,
+    HEADER_STATUS, MIRROR_BODY_REPARSE, MIRROR_FULL_REPARSE, MIRROR_OPENED, MIRROR_UNAVAILABLE,
+    KIND_FUNCTION, MIRROR_UNCHANGED, NONE64, NO_LIMIT_OVERRIDE, STATUS_COMPLETE, TABLES_OK, word_at
+};
+
+// `recovery::Limits::default()` as the editor lexer takes them.
+const MAX_SOURCE_BYTES: u64 = 131072;
+
+const MAX_TOKENS: u64 = 16384;
+
+const MAX_DIAGNOSTICS: u64 = 64;
+
+// `recovery::Limits::default().max_work`, the work one update may spend, and
+// how `SyntaxDocument::update` divides what is left: a fraction for capturing
+// the body context, one for parsing the fragment and one for assembling.
+const WORK_LIMIT: u64 = 16777216;
+
+const CAPTURE_SHARE: u64 = 4;
+
+const FRAGMENT_SHARE: u64 = 3;
+
+const ASSEMBLE_SHARE: u64 = 2;
+
+// `Work::parse` charges `tokens * (tokens + 1) + 4 * bytes`.
+const FRAGMENT_BYTE_WORK: u64 = 4;
+
+// What `assemble` may spend per node or token of the document, as an upper
+// bound the session uses to be sure the assembly finishes.
+const ASSEMBLE_ITEM_WORK: u64 = 16;
+
+// The status of a work budget failure (recover.ves).
+const ERROR_BUDGET: u64 = 17;
+
+// The name of a region parameter's type.
+const REGION_TYPE: Str = "Region";
+
+// The keyword that opens a generator expression.
+const GENERATOR_WORD: Str = "gen";
+
+// `Limits::HARD.max_work`: the most the session spends to look at a document.
+const HARD_WORK: u64 = 134217728;
+
+// The shortest body: `{}`.
+const MIN_BODY_BYTES: u64 = 2;
+
+// `recovery::Error`'s codes (recover.ves) and `Display` text.
+const ERROR_INVALID_LIMITS: u64 = 1;
+
+const ERROR_INVALID_SPAN: u64 = 2;
+
+const ERROR_CST_MISMATCH: u64 = 3;
+
+const ERROR_INVALID_INVENTORY: u64 = 4;
+
+const TEXT_INVALID_LIMITS: Str = "invalid recovery limits";
+
+const TEXT_INVALID_SPAN: Str = "invalid recovery source range";
+
+const TEXT_CST_MISMATCH: Str = "recovery CST does not match source";
+
+const TEXT_INVALID_INVENTORY: Str = "invalid recovery syntax inventory";
+
+const TEXT_BUDGET: Str = "recovery resource budget exceeded";
+
+const BYTE_CR: u8 = 13;
+
+const BYTE_LF: u8 = 10;
+
+const BYTE_SLASH: u8 = 47;
+
+const BYTE_STAR: u8 = 42;
+
+const BYTE_OPEN_BRACE: u8 = 123;
+
+const BYTE_CLOSE_BRACE: u8 = 125;
+
+const BYTE_OPEN_BRACKET: u8 = 91;
+
+const BYTE_CLOSE_BRACKET: u8 = 93;
+
+const BYTE_OPEN_PAREN: u8 = 40;
+
+const BYTE_CLOSE_PAREN: u8 = 41;
+
+const BYTE_SPACE: u8 = 32;
+
+const BYTE_COLON: u8 = 58;
+
+const BYTE_COMMA: u8 = 44;
+
+const BYTE_UNDERSCORE: u8 = 95;
+
+const BYTE_ZERO: u8 = 48;
+
+const BYTE_NINE: u8 = 57;
+
+const BYTE_LOWER_A: u8 = 97;
+
+const BYTE_LOWER_Z: u8 = 122;
+
+const BYTE_UPPER_A: u8 = 65;
+
+const BYTE_UPPER_Z: u8 = 90;
+
+const BYTE_TAB: u8 = 9;
+
+// A UTF-8 continuation byte is `10xxxxxx`.
+const CONTINUATION_MASK: u8 = 0xC0;
+
+const CONTINUATION_TAG: u8 = 0x80;
+
+fn reason_text(code: u64) -> Str {
+    if code == ERROR_INVALID_LIMITS {
+        TEXT_INVALID_LIMITS
+    } else if code == ERROR_INVALID_SPAN {
+        TEXT_INVALID_SPAN
+    } else if code == ERROR_CST_MISMATCH {
+        TEXT_CST_MISMATCH
+    } else if code == ERROR_INVALID_INVENTORY {
+        TEXT_INVALID_INVENTORY
+    } else {
+        TEXT_BUDGET
+    }
+}
+
+fn refuse(inout next: ChunkSeq[u8], code: u64) {
+    next.push(MIRROR_UNAVAILABLE);
+    next.extend(in reason_text(code).as_bytes());
+}
+
+// ------------------------------------------------------------------ edits
+
+// Whether `at` splits a character.
+fn char_boundary(in b: Slice[u8], at: u64) -> bool {
+    at >= b.len() || (byte(in b, at) & CONTINUATION_MASK) != CONTINUATION_TAG
+}
+
+// Whether `at` is between the `\r` and the `\n` of a line break.
+fn crlf_interior(in b: Slice[u8], at: u64) -> bool {
+    at > 0 && byte(in b, sub(at, 1)) == BYTE_CR && byte(in b, at) == BYTE_LF
+}
+
+fn boundary(in b: Slice[u8], at: u64) -> bool {
+    char_boundary(in b, at) && !crlf_interior(in b, at)
+}
+
+// The edit between `old` and `new` after trimming the common prefix and
+// suffix at character and line-break boundaries, and the work `difference`
+// charged; `ok` is false when the two texts are equal or the trim cannot
+// settle.
+copy struct Edit {
+    ok: bool,
+    change: Change,
+    work: u64
+}
+
+fn no_edit(work: u64) -> Edit {
+    Edit { ok: false, change: Change { old_start: 0, old_end: 0, new_end: 0 }, work: work }
+}
+
+fn difference(in old: Slice[u8], in current: Slice[u8]) -> Edit {
+    let limit = if old.len() < current.len() {
+        old.len()
+    } else {
+        current.len()
+    };
+    let mut work: u64 = 0;
+    let mut start: u64 = 0;
+    while start < limit {
+        work = add(work, 1);
+        if byte(in old, start) != byte(in current, start) {
+            break;
+        }
+        start = add(start, 1);
+    }
+    if start == old.len() && start == current.len() {
+        return no_edit(work);
+    }
+    while start > 0 && (!boundary(in old, start) || !boundary(in current, start)) {
+        start = sub(start, 1);
+        work = add(work, 1);
+    }
+    let mut a = old.len();
+    let mut b = current.len();
+    while a > start && b > start {
+        work = add(work, 1);
+        if byte(in old, sub(a, 1)) != byte(in current, sub(b, 1)) {
+            break;
+        }
+        a = sub(a, 1);
+        b = sub(b, 1);
+    }
+    loop {
+        if boundary(in old, a) && boundary(in current, b) {
+            break;
+        }
+        a = add(a, 1);
+        b = add(b, 1);
+        work = add(work, 1);
+        if a > old.len() || b > current.len() {
+            return no_edit(work);
+        }
+    }
+    Edit { ok: true, change: Change { old_start: start, old_end: a, new_end: b }, work: work }
+}
+
+fn blank(c: u8) -> bool {
+    c == BYTE_SPACE || c == BYTE_TAB || c == BYTE_CR || c == BYTE_LF
+}
+
+fn name_byte(c: u8) -> bool {
+    (c >= BYTE_LOWER_A && c <= BYTE_LOWER_Z)
+        || (c >= BYTE_UPPER_A && c <= BYTE_UPPER_Z)
+        || (c >= BYTE_ZERO && c <= BYTE_NINE)
+        || c == BYTE_UNDERSCORE
+}
+
+fn skip_blanks(in b: Slice[u8], from: u64, to: u64) -> u64 {
+    let mut at = from;
+    while at < to && blank(byte(in b, at)) {
+        at = add(at, 1);
+    }
+    at
+}
+
+// Whether `b[from..to]` is empty, or one region parameter `name: Region`
+// (which the function's header keeps apart from its generics).
+fn region_item(in b: Slice[u8], from: u64, to: u64) -> bool {
+    let mut at = skip_blanks(in b, from, to);
+    if at >= to {
+        return true;
+    }
+    let name = at;
+    while at < to && name_byte(byte(in b, at)) {
+        at = add(at, 1);
+    }
+    if at == name {
+        return false;
+    }
+    at = skip_blanks(in b, at, to);
+    if at >= to || byte(in b, at) != BYTE_COLON {
+        return false;
+    }
+    at = skip_blanks(in b, add(at, 1), to);
+    let word = REGION_TYPE.as_bytes();
+    for k in 0..word.len() {
+        if byte(in b, add(at, k)) != byte(in word, k) {
+            return false;
+        }
+    }
+    at = skip_blanks(in b, add(at, word.len()), to);
+    at >= to
+}
+
+// Whether the bracketed list opening at `open` holds anything but region
+// parameters.
+fn generic_list(in b: Slice[u8], open: u64) -> bool {
+    let mut depth: u64 = 0;
+    let mut item = add(open, 1);
+    let mut at = item;
+    while at < b.len() {
+        let c = byte(in b, at);
+        if c == BYTE_OPEN_BRACKET {
+            depth = add(depth, 1);
+        } else if c == BYTE_CLOSE_BRACKET {
+            if depth == 0 {
+                let plain = region_item(in b, item, at);
+                return !plain;
+            }
+            depth = sub(depth, 1);
+        } else if c == BYTE_COMMA && depth == 0 {
+            if !region_item(in b, item, at) {
+                return true;
+            }
+            item = add(at, 1);
+        }
+        at = add(at, 1);
+    }
+    true
+}
+
+// Whether the text after `from`, past blanks and comments, opens a generic
+// parameter list.
+fn generic_after(in b: Slice[u8], from: u64) -> bool {
+    let mut at = from;
+    loop {
+        let c = byte(in b, at);
+        if blank(c) {
+            at = add(at, 1);
+        } else if c == BYTE_SLASH && byte(in b, add(at, 1)) == BYTE_SLASH {
+            while at < b.len() && byte(in b, at) != BYTE_LF {
+                at = add(at, 1);
+            }
+        } else if c == BYTE_SLASH && byte(in b, add(at, 1)) == BYTE_STAR {
+            let mut depth: u64 = 1;
+            at = add(at, 2);
+            while at < b.len() && depth > 0 {
+                if byte(in b, at) == BYTE_SLASH && byte(in b, add(at, 1)) == BYTE_STAR {
+                    depth = add(depth, 1);
+                    at = add(at, 2);
+                } else if byte(in b, at) == BYTE_STAR && byte(in b, add(at, 1)) == BYTE_SLASH {
+                    depth = sub(depth, 1);
+                    at = add(at, 2);
+                } else {
+                    at = add(at, 1);
+                }
+            }
+        } else {
+            return c == BYTE_OPEN_BRACKET && generic_list(in b, at);
+        }
+    }
+}
+
+fn delimiter(c: u8) -> bool {
+    c == BYTE_OPEN_BRACE
+        || c == BYTE_CLOSE_BRACE
+        || c == BYTE_OPEN_PAREN
+        || c == BYTE_CLOSE_PAREN
+        || c == BYTE_OPEN_BRACKET
+        || c == BYTE_CLOSE_BRACKET
+}
+
+fn has_delimiter(in b: Slice[u8], from: u64, to: u64) -> bool {
+    for i in from..to {
+        if delimiter(byte(in b, i)) {
+            return true;
+        }
+    }
+    false
+}
+
+// What lexing the new text shows the fragment parse: whether the lexer
+// reported a diagnostic or hit a limit, the token count (the end of file
+// included) and the tokens inside the body `body_start..body_end`.
+copy struct Fragment {
+    bad: bool,
+    tokens: u64,
+    inside: u64
+}
+
+fn fragment_lex(in text: Slice[u8], body_start: u64, body_end: u64) -> Fragment {
+    let mut d = diags_new();
+    let t = lex_with_limits(in text, inout d, MAX_SOURCE_BYTES, MAX_TOKENS, MAX_DIAGNOSTICS);
+    if t.limited || t.rejected || d.code.len() != 0 {
+        return Fragment { bad: true, tokens: 0, inside: 0 };
+    }
+    let total = t.kind.len();
+    let mut inside: u64 = 0;
+    for i in 0..sub(total, 1) {
+        let start = widen_u64(t.start.try_get(i).unwrap_or(0));
+        let end = widen_u64(t.start.try_get(add(i, 1)).unwrap_or(0));
+        if start >= body_start && end <= body_end {
+            inside = add(inside, 1);
+        }
+    }
+    Fragment { bad: false, tokens: total, inside: inside }
+}
+
+// The one function whose body strictly contains the edit and that the body
+// reuse could take (complete, no generics, a body span of its own), or
+// `NONE64`; and how many declarations `try_body` looked at before it knew.
+copy struct Eligible {
+    id: u64,
+    visited: u64
+}
+
+fn eligible(in rows: ChunkSeq[u64], l: Layout, in old: Slice[u8], c: Change) -> Eligible {
+    let mut found = NONE64;
+    for d in 0..l.declarations {
+        let base = add(l.declarations_at, mul(d, DECLARATION_WORDS));
+        if word_at(in rows, add(base, DECL_KIND)) != KIND_FUNCTION
+            || word_at(in rows, add(base, DECL_STATUS)) != STATUS_COMPLETE
+        {
+            continue;
+        }
+        let start = word_at(in rows, add(base, DECL_BODY));
+        let end = word_at(in rows, add(add(base, DECL_BODY), 1));
+        let green_start = word_at(in rows, add(base, DECL_GREEN));
+        let green_end = word_at(in rows, add(add(base, DECL_GREEN), 1));
+        let name_end = word_at(in rows, add(add(base, DECL_NAME), 1));
+        if start == NONE64
+            || green_start != start
+            || green_end != end
+            || name_end == NONE64
+            || generic_after(in old, name_end)
+        {
+            continue;
+        }
+        if sub(end, start) < MIN_BODY_BYTES || c.old_start <= start || c.old_end >= end {
+            continue;
+        }
+        if found != NONE64 {
+            return Eligible { id: NONE64, visited: add(d, 1) };
+        }
+        found = d;
+    }
+    Eligible { id: found, visited: l.declarations }
+}
+
+// Takes `n` from `rem`; false (and nothing taken) when it is not there.
+fn spend(inout rem: u64, n: u64) -> bool {
+    if n > rem {
+        return false;
+    }
+    rem = sub(rem, n);
+    true
+}
+
+fn saturating_sub(a: u64, b: u64) -> u64 {
+    if b > a { 0 } else { sub(a, b) }
+}
+
+// The work `try_body` charges for scanning the edit's old and new text for a
+// delimiter, and whether it found one.
+copy struct Scan {
+    work: u64,
+    found: bool
+}
+
+fn delimiter_scan(in old: Slice[u8], in text: Slice[u8], c: Change) -> Scan {
+    let mut work: u64 = 0;
+    for i in c.old_start..c.old_end {
+        work = add(work, 1);
+        if delimiter(byte(in old, i)) {
+            return Scan { work: work, found: true };
+        }
+    }
+    for i in c.old_start..c.new_end {
+        work = add(work, 1);
+        if delimiter(byte(in text, i)) {
+            return Scan { work: work, found: true };
+        }
+    }
+    Scan { work: work, found: false }
+}
+
+// Whether the word `gen` stands in `b[from..to]`: Rust's fragment parser
+// does not take a body with a generator expression the way the full parse
+// does, and the session cannot tell where it gives up.
+fn has_generator_word(in b: Slice[u8], from: u64, to: u64) -> bool {
+    let word = GENERATOR_WORD.as_bytes();
+    let mut at = from;
+    while add(at, word.len()) <= to {
+        let before = if at == from {
+            BYTE_SPACE
+        } else {
+            byte(in b, sub(at, 1))
+        };
+        let after = byte(in b, add(at, word.len()));
+        let mut same = true;
+        for k in 0..word.len() {
+            if byte(in b, add(at, k)) != byte(in word, k) {
+                same = false;
+            }
+        }
+        if same && !name_byte(before) && !name_byte(after) {
+            return true;
+        }
+        at = add(at, 1);
+    }
+    false
+}
+
+// Follows `incremental.rs` `try_body` for the edit `c` from `old` (text
+// `previous`, rows `old_rows`) to `text` (string `source`), spending `rem`
+// as Rust does. `slack` is how much less than `rem` may be left, once
+// `try_body` charges what the rows cannot show (the children of the block's
+// ancestors).
+fn body_attempt(
+    in old: Slice[u8],
+    in previous: Str,
+    in text: Slice[u8],
+    in source: Str,
+    in old_rows: ChunkSeq[u64],
+    c: Change,
+    inout rem: u64,
+    inout slack: u64
+) -> Attempt {
+    let ol = layout(in old_rows);
+    let found = eligible(in old_rows, ol, in old, c);
+    if !spend(inout rem, found.visited) {
+        return Attempt::AttemptBudget;
+    }
+    if found.id == NONE64 {
+        return Attempt::AttemptFallback;
+    }
+    // Delimiter edits change the intended production boundary.
+    let scan = delimiter_scan(in old, in text, c);
+    if !spend(inout rem, scan.work) {
+        return Attempt::AttemptBudget;
+    }
+    if scan.found {
+        return Attempt::AttemptFallback;
+    }
+    let id = found.id;
+    let base = add(ol.declarations_at, mul(id, DECLARATION_WORDS));
+    let body_start = word_at(in old_rows, add(base, DECL_BODY));
+    let body_end = word_at(in old_rows, add(add(base, DECL_BODY), 1));
+    let new_end = shift(c, body_end);
+    if sub(new_end, body_start) < MIN_BODY_BYTES
+        || byte(in text, body_start) != BYTE_OPEN_BRACE
+        || byte(in text, sub(new_end, 1)) != BYTE_CLOSE_BRACE
+    {
+        return Attempt::AttemptFallback;
+    }
+    let inventory = parse_editor_inventory(in previous, NO_LIMIT_OVERRIDE, NO_LIMIT_OVERRIDE);
+    if inventory == NONE64 {
+        return Attempt::AttemptDecline;
+    }
+    if !spend(inout rem, inventory) {
+        return Attempt::AttemptBudget;
+    }
+    // A diagnostic or recovery site over the body forbids the reuse.
+    if touches_body(in old_rows, ol, body_start, body_end) {
+        return Attempt::AttemptFallback;
+    }
+    // Capturing the context takes the source and the names, far under its
+    // share unless the document is enormous.
+    // `Work::reserve_fraction`: a share of what is left, none when too little.
+    let capture = rem / CAPTURE_SHARE;
+    rem = sub(rem, capture);
+    if capture == 0 {
+        return Attempt::AttemptBudget;
+    }
+    if add(old.len(), inventory) > capture {
+        return Attempt::AttemptDecline;
+    }
+    let parse = rem / FRAGMENT_SHARE;
+    rem = sub(rem, parse);
+    if parse == 0 {
+        return Attempt::AttemptBudget;
+    }
+    // The body must lex alone, cleanly, and fit what the fragment parse is
+    // given.
+    let fragment = fragment_lex(in text, body_start, new_end);
+    if fragment.bad {
+        return Attempt::AttemptFallback;
+    }
+    let cost = add(
+        add(add(mul(text.len(), 2), old.len()), fragment.tokens),
+        add(
+            mul(fragment.inside, add(fragment.inside, 1)),
+            mul(FRAGMENT_BYTE_WORK, sub(new_end, body_start))
+        )
+    );
+    if cost > parse {
+        return Attempt::AttemptFallback;
+    }
+    if has_generator_word(in source.as_bytes(), body_start, new_end) {
+        return Attempt::AttemptDecline;
+    }
+    // The fresh parse is only read for its rows, whatever it would cost.
+    let rows = parse_editor_tables(in source, NO_LIMIT_OVERRIDE, HARD_WORK);
+    if word_at(in rows, HEADER_STATUS) != TABLES_OK {
+        // The new text cannot be assembled however much it may spend, so the
+        // update falls back to the full parse, which fails the same way; where
+        // `try_body` stopped is not shown, from before the search for the
+        // block to after the assembly's share.
+        let nodes = word_at(in old_rows, HEADER_NODES);
+        let children = add(nodes, word_at(in old_rows, HEADER_LEAVES));
+        let least = saturating_sub(rem, add(add(nodes, children), text.len()));
+        slack = sub(rem, sub(least, least / ASSEMBLE_SHARE));
+        return Attempt::AttemptFallback;
+    }
+    if !new_body_clean(in rows, body_start, new_end) {
+        return Attempt::AttemptFallback;
+    }
+    // The search for the block charges each node.
+    let nodes = word_at(in old_rows, HEADER_NODES);
+    if !spend(inout rem, nodes) {
+        return Attempt::AttemptBudget;
+    }
+    let block = body_block(in old_rows, body_start, body_end);
+    if block == NONE64 {
+        return Attempt::AttemptFallback;
+    }
+    // The declarations, sites and diagnostics must be the old ones moved.
+    let moved = match fresh_agrees(in old_rows, ol, in rows, id, c, body_start, body_end) {
+        Attempt::AttemptReuse => VERDICT_REUSE,
+        Attempt::AttemptFallback => VERDICT_FALLBACK,
+        Attempt::AttemptBudget => VERDICT_DECLINE,
+        Attempt::AttemptDecline => VERDICT_DECLINE,
+    };
+    if moved == VERDICT_DECLINE {
+        return Attempt::AttemptDecline;
+    }
+    // Rebuilding the ancestors charges their children, and the new source.
+    let children = ancestor_children(in old_rows, block);
+    if moved == VERDICT_FALLBACK {
+        // Where `try_body` gave up is not shown, from before the ancestors'
+        // charge to after the assembly's share.
+        let least = saturating_sub(rem, add(children, text.len()));
+        slack = sub(rem, sub(least, least / ASSEMBLE_SHARE));
+        return Attempt::AttemptFallback;
+    }
+    if !spend(inout rem, children) || !spend(inout rem, text.len()) {
+        return Attempt::AttemptBudget;
+    }
+    let assembly = rem / ASSEMBLE_SHARE;
+    if assembly == 0 {
+        return Attempt::AttemptBudget;
+    }
+    rem = sub(rem, assembly);
+    let cost = parse_editor_assembly(in source);
+    if cost == NONE64 {
+        return Attempt::AttemptDecline;
+    }
+    if cost > assembly {
+        return Attempt::AttemptFallback;
+    }
+    Attempt::AttemptReuse
+}
+
+// What parsing under `work` answers: `TABLES_OK` or the error's code.
+fn parse_status(in source: Str, work: u64) -> u64 {
+    let rows = parse_editor_tables(in source, NO_LIMIT_OVERRIDE, work);
+    word_at(in rows, HEADER_STATUS)
+}
+
+// The class of an error's text: its code up to `ERROR_INVALID_INVENTORY`,
+// else the budget.
+fn error_class(code: u64) -> u64 {
+    if code >= ERROR_INVALID_LIMITS && code <= ERROR_INVALID_INVENTORY {
+        code
+    } else {
+        ERROR_BUDGET
+    }
+}
+
+// The full reparse `update` falls back to under the `rem` work left, which
+// may be as little as `rem` less `slack`. False when the session cannot tell
+// which.
+fn full_reparse(in source: Str, rem: u64, slack: u64, inout next: ChunkSeq[u8]) -> bool {
+    if rem == 0 {
+        refuse(inout next, ERROR_BUDGET);
+        return true;
+    }
+    let least = saturating_sub(rem, slack);
+    let low = if least == 0 {
+        ERROR_BUDGET
+    } else {
+        parse_status(in source, least)
+    };
+    if low == TABLES_OK {
+        next.push(MIRROR_FULL_REPARSE);
+        return true;
+    }
+    if least == rem {
+        refuse(inout next, low);
+        return true;
+    }
+    let high = parse_status(in source, rem);
+    if high != TABLES_OK && error_class(high) == error_class(low) {
+        refuse(inout next, low);
+        return true;
+    }
+    false
+}
+
+// The mirror's next record, written to `next`: the document just opened (or
+// reopened after a reset, or whose previous record was unavailable) when
+// `ready` is false, else the update of the previous text `old` to `text`.
+// False when the session cannot tell what Rust records.
+pub fn recovery_mirror(
+    ready: bool,
+    in old: Slice[u8],
+    in text: Slice[u8],
+    inout next: ChunkSeq[u8]
+) -> bool {
+    if ready && same_bytes(in old, in text) {
+        next.push(MIRROR_UNCHANGED);
+        return true;
+    }
+    let source = match String::from_utf8(in text) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if !ready {
+        let status = parse_status(in source.as_str(), NO_LIMIT_OVERRIDE);
+        if status != TABLES_OK {
+            refuse(inout next, status);
+        } else {
+            next.push(MIRROR_OPENED);
+        }
+        return true;
+    }
+    if text.len() > MAX_SOURCE_BYTES {
+        refuse(inout next, ERROR_BUDGET);
+        return true;
+    }
+    let edit = difference(in old, in text);
+    if !edit.ok {
+        return false;
+    }
+    let mut rem = WORK_LIMIT;
+    if !spend(inout rem, edit.work) {
+        refuse(inout next, ERROR_BUDGET);
+        return true;
+    }
+    let previous = match String::from_utf8(in old) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let old_rows = parse_editor_tables(in previous.as_str(), NO_LIMIT_OVERRIDE, NO_LIMIT_OVERRIDE);
+    if word_at(in old_rows, HEADER_STATUS) != TABLES_OK {
+        return false;
+    }
+    let mut slack: u64 = 0;
+    let attempt = body_attempt(
+        in old,
+        in previous.as_str(),
+        in text,
+        in source.as_str(),
+        in old_rows,
+        edit.change,
+        inout rem,
+        inout slack
+    );
+    match attempt {
+        Attempt::AttemptReuse => {
+            next.push(MIRROR_BODY_REPARSE);
+            true
+        },
+        Attempt::AttemptBudget => {
+            refuse(inout next, ERROR_BUDGET);
+            true
+        },
+        Attempt::AttemptDecline => false,
+        Attempt::AttemptFallback => full_reparse(in source.as_str(), rem, slack, inout next),
+    }
+}
+
+test {
+    // The tag of the record for the update of `old` to `new`, or 0 on a decline.
+    fn tag_of(ready: bool, in old: Str, in new: Str) -> u64 {
+        let mut next = ChunkSeq::new[u8]();
+        if !recovery_mirror(ready, in old.as_bytes(), in new.as_bytes(), inout next) {
+            return 0;
+        }
+        widen_u64(next.try_get(0).unwrap_or(0))
+    }
+
+    // @case open(false, in "", in "fn f(){}", 1)
+    // @case identical(true, in "fn f()->u64{1}", in "fn f()->u64{1}", 2)
+    // @case body(true, in "//😀\r\nfn value()->u64{1}\r\nfn sibling()->u64{7}\r\n", in "//😀\r\nfn value()->u64{22}\r\nfn sibling()->u64{7}\r\n", 3)
+    // @case body_before_damaged(true, in "fn good()->u64{1}\r\nfn bad(x:u64){x.}\r\n", in "fn good()->u64{12345}\r\nfn bad(x:u64){x.}\r\n", 3)
+    // @case header(true, in "fn value()->u64{1}\r\nfn sibling()->u64{7}", in "fn renamed()->u64{1}\r\nfn sibling()->u64{7}", 4)
+    // @case delimiter(true, in "fn f()->u64{1}", in "fn f()->u64{(1)}", 4)
+    // @case comment(true, in "fn f(){0}\r\nfn later(){}", in "fn f(){/*0}\r\nfn later(){}", 4)
+    // @case generic(true, in "fn id[T:mod copy](sink x:T)->T{x}", in "fn id[T:mod copy](sink x:T)->T{x /*body*/}", 4)
+    // @case region_parameter(true, in "fn sum[r: Region](x: u64) -> u64 {1}", in "fn sum[r: Region](x: u64) -> u64 {22}", 3)
+    // @case appended_after(true, in "fn f()->u64{1}", in "fn f()->u64{1}\r\nfn g(){}", 4)
+    fn test_update_kind(ready: bool, in old: Str, in new: Str, expected: u64) -> bool {
+        tag_of(ready, in old, in new) == expected
+    }
+
+    fn test_budget_is_unavailable() -> bool {
+        let mut storm = ChunkSeq::new[u8]();
+        storm.extend(in "fn storm(){".as_bytes());
+        for _ in 0..20000 {
+            storm.push(59);
+        }
+        storm.push(125);
+        let text = match String::from_utf8(in storm.as_slice()) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let mut next = ChunkSeq::new[u8]();
+        if !recovery_mirror(
+            true,
+            in "fn old(){}".as_bytes(),
+            in text.as_str().as_bytes(),
+            inout next
+        ) {
+            return false;
+        }
+        next.try_get(0) == Option::Some(MIRROR_UNAVAILABLE)
+            && next.len() == 1 + TEXT_BUDGET.as_bytes().len()
+    }
+
+    // The text of a function with `lines` statements, one of which `edit`
+    // spells.
+    fn big_function(lines: u64, edit: u64) -> String {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in "fn big() -> u64 {\n".as_bytes());
+        for i in 0..lines {
+            text.extend(in "    let v: u64 = ".as_bytes());
+            text.push(
+                if i == 0 {
+                    wrapping_u8(wrapping_add(48, edit))
+                } else {
+                    49
+                }
+            );
+            text.extend(in ";\n".as_bytes());
+        }
+        text.extend(in "    1\n}\n".as_bytes());
+        match String::from_utf8(in text.as_slice()) {
+            Option::Some(v) => v,
+            Option::None => String::new(),
+        }
+    }
+
+    // A body the fragment parse can afford is reused; one whose fragment parse
+    // costs more than its share of the work falls back to the full parse, and
+    // a larger one leaves too little work for that parse.
+    // @case affordable(100, 3)
+    // @case full_parse(180, 4)
+    // @case no_work_left(260, 5)
+    fn test_fragment_budget(lines: u64, expected: u64) -> bool {
+        let old = big_function(lines, 1);
+        let edited = big_function(lines, 2);
+        tag_of(true, in old.as_str(), in edited.as_str()) == expected
+    }
+}

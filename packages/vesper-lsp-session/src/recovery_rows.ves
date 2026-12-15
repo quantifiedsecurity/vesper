@@ -1,0 +1,502 @@
+// The row readers of the recovery mirror (recovery_mirror.ves): the editor
+// parse tables' layout, how an edit moves their spans, and the checks
+// `incremental.rs` `try_body` makes on them before it reuses a function body.
+use self::recovery_status::{
+    DECL_BODY, DECL_HEADER, DECL_KIND, DECL_NAME, DECL_SPAN, DECL_STATUS, DECLARATION_WORDS,
+    DIAGNOSTIC_HEAD_WORDS, DIAGNOSTIC_TEXT_LEN, HEADER_DECLARATIONS, HEADER_DIAGNOSTICS,
+    HEADER_LEAVES, HEADER_NODES, HEADER_SITES, HEADER_WORDS, KIND_FUNCTION, STATUS_COMPLETE,
+    LEAF_WORDS, NODE_WORDS, NONE64, SITE_ABSENT_WORDS, SITE_END, SITE_KIND, SITE_OWNER,
+    SITE_PROJECTIONS, SITE_RECEIVER, SITE_ROOT, SITE_START, SPAN_WORDS, word_at
+};
+
+// The columns of a leaf row (kind, start, end, parent) and a node row (kind,
+// parent, start, end).
+pub const LEAF_PARENT_WORD: u64 = 3;
+
+pub const NODE_KIND_WORD: u64 = 0;
+
+pub const NODE_PARENT_WORD: u64 = 1;
+
+pub const NODE_START_WORD: u64 = 2;
+
+pub const NODE_END_WORD: u64 = 3;
+
+// `NodeKind::Block` (tree.ves), the kind of a function body's node.
+pub const NODE_BLOCK: u64 = 205;
+
+// A declaration's green body span, after its body span.
+pub const DECL_GREEN: u64 = 9;
+
+pub fn add(a: u64, b: u64) -> u64 {
+    wrapping_add(a, b)
+}
+
+pub fn sub(a: u64, b: u64) -> u64 {
+    wrapping_sub(a, b)
+}
+
+pub fn mul(a: u64, b: u64) -> u64 {
+    wrapping_mul(a, b)
+}
+
+pub fn byte(in b: Slice[u8], at: u64) -> u8 {
+    b.try_get(at).unwrap_or(0)
+}
+
+// What changed: the old text's `old_start..old_end` became the new text's
+// `old_start..new_end` (`incremental.rs` `difference`).
+pub copy struct Change {
+    old_start: u64,
+    old_end: u64,
+    new_end: u64
+}
+
+// `Change::shift`: where the old offset `at` (at or after the edit's end)
+// lies in the new text.
+pub fn shift(c: Change, at: u64) -> u64 {
+    add(c.new_end, sub(at, c.old_end))
+}
+
+// ------------------------------------------------------------------ rows
+
+// Where the tables' rows start and how many there are.
+pub copy struct Layout {
+    declarations: u64,
+    sites: u64,
+    diagnostics: u64,
+    diagnostics_at: u64,
+    declarations_at: u64,
+    sites_at: u64
+}
+
+pub fn layout(in rows: ChunkSeq[u64]) -> Layout {
+    let declarations = word_at(in rows, HEADER_DECLARATIONS);
+    let diagnostics = word_at(in rows, HEADER_DIAGNOSTICS);
+    let mut at = add(
+        HEADER_WORDS,
+        add(
+            mul(word_at(in rows, HEADER_LEAVES), LEAF_WORDS),
+            mul(word_at(in rows, HEADER_NODES), NODE_WORDS)
+        )
+    );
+    let diagnostics_at = at;
+    for _ in 0..diagnostics {
+        at = add(at, add(DIAGNOSTIC_HEAD_WORDS, word_at(in rows, add(at, DIAGNOSTIC_TEXT_LEN))));
+    }
+    Layout {
+        declarations: declarations,
+        sites: word_at(in rows, HEADER_SITES),
+        diagnostics: diagnostics,
+        diagnostics_at: diagnostics_at,
+        declarations_at: at,
+        sites_at: add(at, mul(declarations, DECLARATION_WORDS))
+    }
+}
+
+// The width in words of the site at `at`.
+pub fn site_width(in rows: ChunkSeq[u64], at: u64) -> u64 {
+    let count = word_at(in rows, add(at, SITE_RECEIVER));
+    if count == NONE64 {
+        SITE_ABSENT_WORDS
+    } else {
+        add(SITE_PROJECTIONS, mul(count, SPAN_WORDS))
+    }
+}
+
+// `incremental.rs` `touches`: a span overlapping the body, or an empty one
+// strictly inside it.
+pub fn touches(start: u64, end: u64, body_start: u64, body_end: u64) -> bool {
+    (start < body_end && end > body_start)
+        || (start == end && body_start < start && start < body_end)
+}
+
+// Whether the old span `os..oe` is where the new rows have `ns..ne` after
+// the edit (a span before the body stays, one after it moves); an absent
+// span matches an absent span.
+pub fn span_matches(
+    os: u64,
+    oe: u64,
+    ns: u64,
+    ne: u64,
+    c: Change,
+    body_start: u64,
+    body_end: u64
+) -> bool {
+    if os == NONE64 {
+        return ns == NONE64;
+    }
+    if oe <= body_start {
+        return ns == os && ne == oe;
+    }
+    if os >= body_end {
+        return ns == shift(c, os) && ne == shift(c, oe);
+    }
+    false
+}
+
+pub fn spans_at(
+    in old: ChunkSeq[u64],
+    o: u64,
+    in new: ChunkSeq[u64],
+    n: u64,
+    c: Change,
+    body_start: u64,
+    body_end: u64
+) -> bool {
+    span_matches(
+        word_at(in old, o),
+        word_at(in old, add(o, 1)),
+        word_at(in new, n),
+        word_at(in new, add(n, 1)),
+        c,
+        body_start,
+        body_end
+    )
+}
+
+// ------------------------------------------------------------------ body
+
+pub const VERDICT_REUSE: u64 = 0;
+
+pub const VERDICT_FALLBACK: u64 = 1;
+
+pub const VERDICT_DECLINE: u64 = 2;
+
+// What `try_body` concludes.
+pub enum Attempt {
+    // Falls back to the full parse.
+    AttemptFallback,
+    // Reuses the old syntax.
+    AttemptReuse,
+    // Fails on the work budget.
+    AttemptBudget,
+    // The session cannot tell.
+    AttemptDecline
+}
+
+// Whether a diagnostic or recovery site of the old rows lies over the body.
+pub fn touches_body(
+    in old_rows: ChunkSeq[u64],
+    ol: Layout,
+    body_start: u64,
+    body_end: u64
+) -> bool {
+    for k in 0..ol.diagnostics {
+        let at = diagnostic_at(in old_rows, ol, k);
+        if touches(
+            word_at(in old_rows, add(at, 1)),
+            word_at(in old_rows, add(at, 2)),
+            body_start,
+            body_end
+        ) {
+            return true;
+        }
+    }
+    let mut at = ol.sites_at;
+    for _ in 0..ol.sites {
+        if touches(
+            word_at(in old_rows, add(at, SITE_START)),
+            word_at(in old_rows, add(at, SITE_END)),
+            body_start,
+            body_end
+        ) {
+            return true;
+        }
+        let count = word_at(in old_rows, add(at, SITE_RECEIVER));
+        if count != NONE64 {
+            if touches(
+                word_at(in old_rows, add(at, SITE_ROOT)),
+                word_at(in old_rows, add(add(at, SITE_ROOT), 1)),
+                body_start,
+                body_end
+            ) {
+                return true;
+            }
+            for p in 0..count {
+                let projection = add(add(at, SITE_PROJECTIONS), mul(p, SPAN_WORDS));
+                if touches(
+                    word_at(in old_rows, projection),
+                    word_at(in old_rows, add(projection, 1)),
+                    body_start,
+                    body_end
+                ) {
+                    return true;
+                }
+            }
+        }
+        at = add(at, site_width(in old_rows, at));
+    }
+    false
+}
+
+// Whether no diagnostic of the fresh parse lies over the new body: the
+// fragment parse reports none.
+pub fn new_body_clean(in rows: ChunkSeq[u64], body_start: u64, new_end: u64) -> bool {
+    let nl = layout(in rows);
+    for k in 0..nl.diagnostics {
+        let at = diagnostic_at(in rows, nl, k);
+        if touches(
+            word_at(in rows, add(at, 1)),
+            word_at(in rows, add(at, 2)),
+            body_start,
+            new_end
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+// The children of node `at` (nodes and tokens).
+pub fn child_count(in rows: ChunkSeq[u64], at: u64) -> u64 {
+    let leaves = word_at(in rows, HEADER_LEAVES);
+    let nodes = word_at(in rows, HEADER_NODES);
+    let mut count: u64 = 0;
+    for i in 0..leaves {
+        let leaf = add(HEADER_WORDS, mul(i, LEAF_WORDS));
+        if word_at(in rows, add(leaf, LEAF_PARENT_WORD)) == at {
+            count = add(count, 1);
+        }
+    }
+    let first = add(HEADER_WORDS, mul(leaves, LEAF_WORDS));
+    for i in 0..nodes {
+        let node = add(first, mul(i, NODE_WORDS));
+        if word_at(in rows, add(node, NODE_PARENT_WORD)) == at {
+            count = add(count, 1);
+        }
+    }
+    count
+}
+
+// The block `try_body` replaces: the one block node spanning exactly the
+// body, as its index, `NONE64` when there is none or more than one.
+pub fn body_block(in rows: ChunkSeq[u64], body_start: u64, body_end: u64) -> u64 {
+    let leaves = word_at(in rows, HEADER_LEAVES);
+    let first = add(HEADER_WORDS, mul(leaves, LEAF_WORDS));
+    let mut found = NONE64;
+    for i in 0..word_at(in rows, HEADER_NODES) {
+        let node = add(first, mul(i, NODE_WORDS));
+        if word_at(in rows, add(node, NODE_KIND_WORD)) == NODE_BLOCK
+            && word_at(in rows, add(node, NODE_START_WORD)) == body_start
+            && word_at(in rows, add(node, NODE_END_WORD)) == body_end
+        {
+            if found != NONE64 {
+                return NONE64;
+            }
+            found = i;
+        }
+    }
+    found
+}
+
+// The children `try_body` counts along the ancestors of node `block`
+// (itself included).
+pub fn ancestor_children(in rows: ChunkSeq[u64], block: u64) -> u64 {
+    let leaves = word_at(in rows, HEADER_LEAVES);
+    let nodes = word_at(in rows, HEADER_NODES);
+    let first = add(HEADER_WORDS, mul(leaves, LEAF_WORDS));
+    let mut total: u64 = 0;
+    let mut at = block;
+    while at < nodes {
+        total = add(total, child_count(in rows, at));
+        at = word_at(in rows, add(add(first, mul(at, NODE_WORDS)), NODE_PARENT_WORD));
+    }
+    total
+}
+
+// Whether the fresh parse `rows` of the new text is what the reuse leaves:
+// the same declarations, sites and diagnostics around the edited body, and
+// no diagnostic over the new body.
+pub fn fresh_agrees(
+    in old_rows: ChunkSeq[u64],
+    ol: Layout,
+    in rows: ChunkSeq[u64],
+    id: u64,
+    c: Change,
+    body_start: u64,
+    body_end: u64
+) -> Attempt {
+    let new_end = shift(c, body_end);
+    let nl = layout(in rows);
+    if nl.declarations != ol.declarations
+        || nl.sites != ol.sites
+        || nl.diagnostics != ol.diagnostics
+    {
+        return Attempt::AttemptFallback;
+    }
+    let nbase = add(nl.declarations_at, mul(id, DECLARATION_WORDS));
+    if word_at(in rows, add(nbase, DECL_KIND)) != KIND_FUNCTION
+        || word_at(in rows, add(nbase, DECL_STATUS)) != STATUS_COMPLETE
+        || word_at(in rows, add(nbase, DECL_BODY)) != body_start
+        || word_at(in rows, add(add(nbase, DECL_BODY), 1)) != new_end
+    {
+        return Attempt::AttemptFallback;
+    }
+    // The reuse answers the old inventory moved by the edit. It must be the
+    // fresh parse's, or the session cannot tell what Rust answers.
+    if same_inventory(in old_rows, ol, in rows, nl, id, c, body_start, body_end) {
+        Attempt::AttemptReuse
+    } else {
+        Attempt::AttemptDecline
+    }
+}
+
+// The row of diagnostic `k` (its word offset).
+pub fn diagnostic_at(in rows: ChunkSeq[u64], l: Layout, k: u64) -> u64 {
+    let mut at = l.diagnostics_at;
+    for _ in 0..k {
+        at = add(at, add(DIAGNOSTIC_HEAD_WORDS, word_at(in rows, add(at, DIAGNOSTIC_TEXT_LEN))));
+    }
+    at
+}
+
+pub fn same_inventory(
+    in old: ChunkSeq[u64],
+    ol: Layout,
+    in new: ChunkSeq[u64],
+    nl: Layout,
+    id: u64,
+    c: Change,
+    body_start: u64,
+    body_end: u64
+) -> bool {
+    for d in 0..ol.declarations {
+        let o = add(ol.declarations_at, mul(d, DECLARATION_WORDS));
+        let n = add(nl.declarations_at, mul(d, DECLARATION_WORDS));
+        if word_at(in old, add(o, DECL_KIND)) != word_at(in new, add(n, DECL_KIND))
+            || word_at(in old, add(o, DECL_STATUS)) != word_at(in new, add(n, DECL_STATUS))
+            || !spans_at(
+                in old,
+                add(o, DECL_NAME),
+                in new,
+                add(n, DECL_NAME),
+                c,
+                body_start,
+                body_end
+            )
+            || !spans_at(
+                in old,
+                add(o, DECL_HEADER),
+                in new,
+                add(n, DECL_HEADER),
+                c,
+                body_start,
+                body_end
+            )
+        {
+            return false;
+        }
+        if d == id {
+            // The function around the edit keeps its start and moves its end;
+            // its body spans end where the edit leaves them.
+            let end = word_at(in old, add(add(o, DECL_SPAN), 1));
+            if word_at(in new, add(n, DECL_SPAN)) != word_at(in old, add(o, DECL_SPAN))
+                || word_at(in new, add(add(n, DECL_SPAN), 1)) != shift(c, end)
+                || word_at(in new, add(n, DECL_BODY)) != body_start
+                || word_at(in new, add(add(n, DECL_BODY), 1)) != shift(c, body_end)
+                || word_at(in new, add(n, DECL_GREEN)) != body_start
+                || word_at(in new, add(add(n, DECL_GREEN), 1)) != shift(c, body_end)
+            {
+                return false;
+            }
+        } else if !spans_at(
+            in old,
+            add(o, DECL_SPAN),
+            in new,
+            add(n, DECL_SPAN),
+            c,
+            body_start,
+            body_end
+        )
+            || !spans_at(
+                in old,
+                add(o, DECL_BODY),
+                in new,
+                add(n, DECL_BODY),
+                c,
+                body_start,
+                body_end
+            )
+            || !spans_at(
+                in old,
+                add(o, DECL_GREEN),
+                in new,
+                add(n, DECL_GREEN),
+                c,
+                body_start,
+                body_end
+            )
+        {
+            return false;
+        }
+    }
+    let mut o = ol.sites_at;
+    let mut n = nl.sites_at;
+    for _ in 0..ol.sites {
+        let count = word_at(in old, add(o, SITE_RECEIVER));
+        if word_at(in old, add(o, SITE_KIND)) != word_at(in new, add(n, SITE_KIND))
+            || word_at(in old, add(o, SITE_OWNER)) != word_at(in new, add(n, SITE_OWNER))
+            || count != word_at(in new, add(n, SITE_RECEIVER))
+            || !spans_at(
+                in old,
+                add(o, SITE_START),
+                in new,
+                add(n, SITE_START),
+                c,
+                body_start,
+                body_end
+            )
+        {
+            return false;
+        }
+        if count != NONE64 {
+            if !spans_at(
+                in old,
+                add(o, SITE_ROOT),
+                in new,
+                add(n, SITE_ROOT),
+                c,
+                body_start,
+                body_end
+            ) {
+                return false;
+            }
+            for p in 0..count {
+                let at = mul(p, SPAN_WORDS);
+                if !spans_at(
+                    in old,
+                    add(add(o, SITE_PROJECTIONS), at),
+                    in new,
+                    add(add(n, SITE_PROJECTIONS), at),
+                    c,
+                    body_start,
+                    body_end
+                ) {
+                    return false;
+                }
+            }
+        }
+        o = add(o, site_width(in old, o));
+        n = add(n, site_width(in new, n));
+    }
+    for k in 0..ol.diagnostics {
+        let o = diagnostic_at(in old, ol, k);
+        let n = diagnostic_at(in new, nl, k);
+        let text = word_at(in old, add(o, DIAGNOSTIC_TEXT_LEN));
+        if word_at(in old, o) != word_at(in new, n)
+            || text != word_at(in new, add(n, DIAGNOSTIC_TEXT_LEN))
+            || !spans_at(in old, add(o, 1), in new, add(n, 1), c, body_start, body_end)
+        {
+            return false;
+        }
+        for j in 0..text {
+            let at = add(DIAGNOSTIC_HEAD_WORDS, j);
+            if word_at(in old, add(o, at)) != word_at(in new, add(n, at)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// ------------------------------------------------------------------ step

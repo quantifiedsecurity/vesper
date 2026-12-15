@@ -1,0 +1,102 @@
+// The recovery mirror's records (#7864, slice 2): what `Session::accepted`
+// of src/lsp/session.rs keeps for each open document, as the Rust-free
+// session computes it (@vesper/lsp-session recovery_mirror.ves). The loop
+// holds the records in one byte string, each document's URI and record as a
+// length and bytes (the length a little-endian word), and appends them to
+// the packed documents the session reads (`pack_documents`).
+const WORD_BYTES: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const BYTE_BITS: u64 = 8;
+// The record tag of a document whose syntax could not follow its text
+// (recovery_mirror.ves `Mirror::MirrorUnavailable`).
+const TAG_UNAVAILABLE: u8 = 5;
+
+// Where the record of `uri` is in `book` (`start` and `len` of its bytes) and
+// where its entry begins and ends.
+copy struct Entry {
+    found: bool,
+    begin: u64,
+    end: u64,
+    start: u64,
+    len: u64
+}
+
+fn word(in b: Slice[u8], at: u64) -> u64 {
+    b.try_read_u64_le(at).unwrap_or(0)
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn put_word_le(inout dst: ChunkSeq[u8], value: u64) {
+    let mut w = value;
+    for _ in 0..WORD_BYTES {
+        dst.push(wrapping_u8(w & BYTE_MASK));
+        w = w >> BYTE_BITS;
+    }
+}
+
+fn find(in book: Slice[u8], in uri: Slice[u8]) -> Entry {
+    let mut at: u64 = 0;
+    while at < book.len() {
+        let uri_len = word(in book, at);
+        let uri_at = wrapping_add(at, WORD_BYTES);
+        let len_at = wrapping_add(uri_at, uri_len);
+        let len = word(in book, len_at);
+        let start = wrapping_add(len_at, WORD_BYTES);
+        let end = wrapping_add(start, len);
+        if same(in book[uri_at..len_at], in uri) {
+            return Entry { found: true, begin: at, end: end, start: start, len: len };
+        }
+        at = end;
+    }
+    Entry { found: false, begin: 0, end: 0, start: 0, len: 0 }
+}
+
+// Whether `uri` has a record that is a syntax update (not unavailable).
+pub fn mirror_ready(in book: Slice[u8], in uri: Slice[u8]) -> bool {
+    let e = find(in book, in uri);
+    e.found && e.len != 0 && book.try_get(e.start) != Option::Some(TAG_UNAVAILABLE)
+}
+
+// Replaces the record of `uri`.
+pub fn mirror_set(inout book: ChunkSeq[u8], in uri: Slice[u8], in record: Slice[u8]) {
+    mirror_forget(inout book, in uri);
+    put_word_le(inout book, uri.len());
+    book.extend(in uri);
+    put_word_le(inout book, record.len());
+    book.extend(in record);
+}
+
+pub fn mirror_forget(inout book: ChunkSeq[u8], in uri: Slice[u8]) {
+    let e = find(in book.as_slice(), in uri);
+    if !e.found {
+        return;
+    }
+    let mut kept = ChunkSeq::new[u8]();
+    kept.extend(in book[0..e.begin]);
+    kept.extend(in book[e.end..book.len()]);
+    book.truncate(0);
+    book.extend(in kept.as_slice());
+}
+
+// The length-prefixed record of `uri` (an empty one when it has none),
+// appended to `dst`.
+pub fn mirror_pack(in book: Slice[u8], in uri: Slice[u8], inout dst: ChunkSeq[u8]) {
+    let e = find(in book, in uri);
+    if !e.found {
+        put_word_le(inout dst, 0);
+        return;
+    }
+    put_word_le(inout dst, e.len);
+    dst.extend(in book[e.start..wrapping_add(e.start, e.len)]);
+}
