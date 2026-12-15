@@ -9,12 +9,11 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const MANIFEST: &str = include_str!("../../../crates/vesper-doc/examples/package/Loom.toml");
-const LEDGER: &str = include_str!("../../../crates/vesper-doc/examples/package/src/ledger.ves");
-const WIRE: &str = include_str!("../../../crates/vesper-doc/examples/package/wire.json");
-const AUDIT: &str =
-    include_str!("../../../crates/vesper-doc/tests/fixtures/proof-audit-ledger.json");
-const SNAPSHOT: &str = include_str!("../../../crates/vesper-doc/tests/fixtures/ledger-codex.html");
+const MANIFEST: &str = include_str!("../fixtures/doc/examples/package/Loom.toml");
+const LEDGER: &str = include_str!("../fixtures/doc/examples/package/src/ledger.ves");
+const WIRE: &str = include_str!("../fixtures/doc/examples/package/wire.json");
+const AUDIT: &str = include_str!("../fixtures/doc/golden/proof-audit-ledger.json");
+const SNAPSHOT: &str = include_str!("../fixtures/doc/golden/ledger-codex.html");
 
 /// A private copy of files as regular files (Bazel runfiles are symlinks,
 /// which package discovery deliberately never follows).
@@ -262,7 +261,8 @@ fn rendered_doc_snapshot_has_badges_wire_rulers_and_typestate_graph() {
     let actual = codex_sections(&html);
     if std::env::var_os("VESPER_UPDATE_SNAPSHOTS").is_some() {
         fs::write(
-            support::repo_root().join("crates/vesper-doc/tests/fixtures/ledger-codex.html"),
+            support::repo_root()
+                .join("crates/vesper-cli-tests/fixtures/doc/golden/ledger-codex.html"),
             actual,
         )
         .unwrap();

@@ -12,13 +12,16 @@ use std::{
     process::{Command, Output},
     sync::atomic::{AtomicU64, Ordering},
 };
-use vesper_doc::hoogle;
 
-const BROKER: &str = include_str!("../../../crates/vesper-doc/examples/broker.ves");
-const HEATMAP_GOLDEN: &str =
-    include_str!("../../../crates/vesper-doc/tests/fixtures/broker-heatmaps.json");
-const INDEX_GOLDEN: &str =
-    include_str!("../../../crates/vesper-doc/tests/fixtures/broker-search-index.json");
+// The page script both pages embed: the signature matcher the Rust `vesper-doc` crate
+// was checked against.
+const SEARCH_JS: &str = include_str!("../../../packages/vesper-doc/data/search.js");
+// What that crate's matcher answered for every query below, recorded before it was
+// retired (#7780): `[{"query", "hits"}]`, `hits` null for a malformed query.
+const SEARCH_RECORDED: &str = include_str!("../fixtures/doc/golden/broker-search-results.json");
+const BROKER: &str = include_str!("../fixtures/doc/examples/broker.ves");
+const HEATMAP_GOLDEN: &str = include_str!("../fixtures/doc/golden/broker-heatmaps.json");
+const INDEX_GOLDEN: &str = include_str!("../fixtures/doc/golden/broker-search-index.json");
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -77,7 +80,7 @@ fn golden(name: &str, actual: &str, expected: &str) {
     if std::env::var_os("VESPER_UPDATE_SNAPSHOTS").is_some() {
         fs::write(
             support::repo_root()
-                .join("crates/vesper-doc/tests/fixtures")
+                .join("crates/vesper-cli-tests/fixtures/doc/golden")
                 .join(name),
             actual,
         )
@@ -219,7 +222,7 @@ fn bundle_ships_a_self_contained_search_page_with_the_same_matcher() {
     ok(&vesper(&dir.0, &["doc", "broker.ves", "--bundle", "site"]));
     let site = dir.path("site");
     let index_text = fs::read_to_string(site.join("search-index.json")).unwrap();
-    let index = hoogle::parse_index(&index_text).unwrap();
+    serde_json::from_str::<Value>(&index_text).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&index_text).unwrap(),
         serde_json::from_str::<Value>(INDEX_GOLDEN).unwrap()
@@ -242,7 +245,7 @@ fn bundle_ships_a_self_contained_search_page_with_the_same_matcher() {
     assert!(!again.status.success());
 
     // Run the page's script under Node, when available, against the same
-    // index and compare every query with the Rust matcher.
+    // index and compare every query with the answers the Rust matcher recorded.
     let node = Command::new("node").arg("--version").output();
     if !node.is_ok_and(|o| o.status.success()) {
         eprintln!("node not found: skipping the search-page script parity check");
@@ -253,7 +256,7 @@ fn bundle_ships_a_self_contained_search_page_with_the_same_matcher() {
         .nth(1)
         .and_then(|s| s.split("</script>").next())
         .unwrap();
-    assert_eq!(script, hoogle::SEARCH_JS);
+    assert_eq!(script, SEARCH_JS);
     let mut queries: Vec<&str> = QUERIES.iter().map(|(q, _)| *q).collect();
     queries.extend([
         "inout Broker",
@@ -280,11 +283,15 @@ fn bundle_ships_a_self_contained_search_page_with_the_same_matcher() {
         .unwrap();
     ok(&out);
     let js: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
-    for (query, js) in queries.iter().zip(js) {
-        let rust = hoogle::parse_text_query(query)
-            .map(|q| serde_json::to_value(hoogle::search(&q, &index)).unwrap())
-            .unwrap_or(Value::Null);
-        assert_eq!(js, rust, "query {query}");
+    let recorded: Vec<Value> = serde_json::from_str(SEARCH_RECORDED).unwrap();
+    assert_eq!(
+        recorded.len(),
+        queries.len(),
+        "recorded answers cover every query"
+    );
+    for ((query, js), recorded) in queries.iter().zip(js).zip(recorded) {
+        assert_eq!(recorded["query"], *query, "recorded query order");
+        assert_eq!(js, recorded["hits"], "query {query}");
     }
 }
 

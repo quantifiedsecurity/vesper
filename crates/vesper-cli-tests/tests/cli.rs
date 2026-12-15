@@ -128,7 +128,7 @@ fn lsp_diagnostics_and_updates() {
     assert!(result.status.success());
     let mut frames = result.stdout.as_slice();
     let mut messages = Vec::new();
-    while let Some(body) = vesper_lsp::read_frame(&mut frames, Default::default()).unwrap() {
+    while let Some(body) = support::read_frame(&mut frames) {
         messages.push(serde_json::from_slice::<Value>(&body).unwrap());
     }
     assert!(messages.iter().all(|m| m.get("error").is_none()));

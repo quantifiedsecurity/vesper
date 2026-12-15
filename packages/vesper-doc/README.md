@@ -1,26 +1,22 @@
 # Checked API documentation
 
-`vesper-doc` is a root-free typed metadata, rendering and offline search library.
-It depends on `vesper-core` and the lossless `vesper-syntax` lexer, plus serde,
-`vesper-simpulse` (simulated doctest I/O) and `vesper-ffi` (wire layout checking).
+`@vesper/doc` renders typed documentation metadata, and `@vesper/doc-engine` builds it, in Vesper. Together they back `vesper doc`: typed metadata, static rendering and offline search. The Rust `vesper-doc` crate that preceded them was retired in #7780; its sources are in the git history before that.
 
-Documentation modules ([manuscript §§19.2–19.3](../../docs/manuscript/README.md)):
+Documentation concepts ([manuscript §§19.2–19.3](../../docs/manuscript/README.md)):
 
-- `sim`: the SimPulse doctest host behind `vesper,sim(seed=N,clock,net,disk)`
+- sim: the SimPulse doctest host behind `vesper,sim(seed=N,clock,net,disk)`
   fences. One kernel task per run; latency parks it on scheduled completions,
   network jitter is seed-derived, and a second run replays the first journal.
-- `visual`: the 16-byte `WireFieldSpan` and `LinearEdge` records of §19.3,
+- visual: the 16-byte `WireFieldSpan` and `LinearEdge` records of §19.3,
   compiled `vesper-wire-layouts` JSON (`--wire`), native struct rulers and
   static SVG for byte layouts and the linear obligation state machine.
-- `badges`: proved / audited / unverified from `vesper proof-audit --json`
+- badges: proved / audited / unverified from `vesper proof-audit --json`
   reports and `@proof(Name)` doc anchors only.
 
-`examples/package` is a Loom package for running `vesper lint` and
+`crates/vesper-cli-tests/fixtures/doc/examples/package` is a Loom package for running `vesper lint` and
 `vesper test --doc` with a package directory argument.
 The shipped `vesper doc` runs the checked engine in
-[`@vesper/doc-engine`](../../packages/vesper-doc-engine) and the renderers in
-[`@vesper/doc`](../../packages/vesper-doc). The Rust library supplies APIs
-for other Rust callers and an independent renderer reference. Its data
+[`@vesper/doc-engine`](../vesper-doc-engine) and the renderers in this package. Its data
 types alone cannot establish that a caller has checked the source.
 
 See the [Stage 2 guide](../../docs/parallel-results/codex-docs-alias-links.md)
@@ -30,9 +26,9 @@ Run from the repository root:
 
 ```sh
 bazel build //:vesper_shipped
-bazel-bin/shipped/vesper doc crates/vesper-doc/examples/api.ves --json
-bazel-bin/shipped/vesper doc crates/vesper-doc/examples/api.ves -o /tmp/api.html
-bazel-bin/shipped/vesper doc crates/vesper-doc/examples/api.ves --json --query crates/vesper-doc/examples/query.json
+bazel-bin/shipped/vesper doc crates/vesper-cli-tests/fixtures/doc/examples/api.ves --json
+bazel-bin/shipped/vesper doc crates/vesper-cli-tests/fixtures/doc/examples/api.ves -o /tmp/api.html
+bazel-bin/shipped/vesper doc crates/vesper-cli-tests/fixtures/doc/examples/api.ves --json --query crates/vesper-cli-tests/fixtures/doc/examples/query.json
 ```
 
 HTML is the default output. `--json` selects complete typed JSON metadata.
@@ -42,7 +38,7 @@ doctest is run, and no network service or remote asset is used.
 
 Queries use complete core Type JSON, passing modes (`In`, `Inout`, `Sink`), modes
 (`Copy`, `Affine`, `Linear`), a return mode ceiling, allowed selector footprints,
-and a structural effect ceiling. See `examples/query.json` for a real query
+and a structural effect ceiling. See `crates/vesper-cli-tests/fixtures/doc/examples/query.json` for a real query
 matching the example's `close` function. Empty effect instances with null tail
 mean a closed pure ceiling. Every declared effect instance must fit the ceiling
 with the same name, type arguments **and label**. Labels are compared

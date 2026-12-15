@@ -378,10 +378,8 @@ fn lsp(mut messages: Vec<Value>) -> Vec<Value> {
     assert!(bytes.len() <= 8 * 1024 * 1024 && errors.len() <= 1024 * 1024);
     let mut input = std::io::Cursor::new(bytes);
     let mut messages = Vec::new();
-    while let Some(bytes) =
-        vesper_lsp::read_frame(&mut input, vesper_lsp::ProtocolLimits::default()).unwrap()
-    {
-        vesper_lsp::parse_envelope(&bytes, vesper_lsp::ProtocolLimits::default()).unwrap();
+    while let Some(bytes) = support::read_frame(&mut input) {
+        support::check_envelope(&bytes);
         messages.push(serde_json::from_slice(&bytes).unwrap());
     }
     messages

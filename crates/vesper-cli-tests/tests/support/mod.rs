@@ -85,3 +85,53 @@ fn with_suffix(path: &Path) -> Option<PathBuf> {
     let suffixed = PathBuf::from(format!("{}{}", path.display(), env::consts::EXE_SUFFIX));
     suffixed.is_file().then_some(suffixed)
 }
+
+/// The header that gives a language server frame's body length.
+const CONTENT_LENGTH_HEADER: &str = "content-length";
+
+/// The JSON-RPC version every server message carries.
+const JSONRPC_VERSION: &str = "2.0";
+
+/// Reads one `Content-Length` framed message body from a language server's
+/// output: `None` at a clean end of input, a panic on a malformed frame.
+/// The server's own framing is checked by the @vesper/lsp package tests;
+/// this is the reader the CLI tests use on its output.
+pub fn read_frame<R: std::io::BufRead>(reader: &mut R) -> Option<Vec<u8>> {
+    let mut length = None;
+    let mut first = true;
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).expect("frame header");
+        if read == 0 {
+            assert!(first, "end of input inside a frame header");
+            return None;
+        }
+        first = false;
+        let line = line
+            .strip_suffix("\r\n")
+            .unwrap_or_else(|| panic!("header line {line:?} does not end in CRLF"));
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .unwrap_or_else(|| panic!("malformed header {line:?}"));
+        if name.eq_ignore_ascii_case(CONTENT_LENGTH_HEADER) {
+            assert!(length.is_none(), "duplicate Content-Length");
+            length = Some(value.trim().parse::<usize>().expect("Content-Length"));
+        }
+    }
+    let mut body = vec![0; length.expect("frame without Content-Length")];
+    reader.read_exact(&mut body).expect("frame body");
+    Some(body)
+}
+
+/// Checks that a frame body is a JSON-RPC 2.0 message object.
+pub fn check_envelope(body: &[u8]) {
+    let value: serde_json::Value = serde_json::from_slice(body).expect("frame body is JSON");
+    assert_eq!(
+        value.get("jsonrpc").and_then(|v| v.as_str()),
+        Some(JSONRPC_VERSION),
+        "not a JSON-RPC 2.0 object: {value}"
+    );
+}

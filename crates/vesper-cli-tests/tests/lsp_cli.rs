@@ -77,10 +77,8 @@ fn run(input: Vec<u8>) -> (bool, Vec<Value>, String) {
     assert!(stderr.len() <= 1024 * 1024);
     let mut cursor = std::io::Cursor::new(bytes);
     let mut messages = Vec::new();
-    while let Some(message) =
-        vesper_lsp::read_frame(&mut cursor, vesper_lsp::ProtocolLimits::default()).unwrap()
-    {
-        vesper_lsp::parse_envelope(&message, vesper_lsp::ProtocolLimits::default()).unwrap();
+    while let Some(message) = support::read_frame(&mut cursor) {
+        support::check_envelope(&message);
         messages.push(serde_json::from_slice(&message).unwrap());
     }
     (

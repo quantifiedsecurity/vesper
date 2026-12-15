@@ -1,10 +1,10 @@
 # @vesper/lsp
 
-The JSON-RPC transport of `crates/vesper-lsp` (`src/transport.rs`) and the
-transport half of the stdio loop of `src/lsp.rs`, in Vesper (self-hosting
-wave SH5 lane 16, #1339). Rust stays the default: the language server runs
-`crates/vesper-lsp`; this package is checked against it by
-`tests/self_host_lsp_core.rs`.
+The JSON-RPC transport and the transport half of the stdio loop of the
+language server, in Vesper (self-hosting wave SH5 lane 16, #1339). The Rust
+`crates/vesper-lsp` it was ported from was retired in #7780; its sources are in
+the git history before that. `vesper-cli-tests` (`lsp_cli`) checks the
+server's framed output.
 
 - `src/limits.ves`: `ProtocolLimits` and `ProtocolErrorKind` (`Perr`, each
   variant prefixed `P` because variant names share one namespace).

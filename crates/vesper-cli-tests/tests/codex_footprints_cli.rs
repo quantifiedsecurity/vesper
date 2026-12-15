@@ -14,35 +14,39 @@ use std::{
     process::{Command, Output},
     sync::atomic::{AtomicU64, Ordering},
 };
-use vesper_doc::hoogle;
 
-const ACCOUNT: &str = include_str!("../../../crates/vesper-doc/examples/footprints/account.ves");
+// The page script both pages embed: the signature matcher the Rust `vesper-doc` crate
+// was checked against.
+const SEARCH_JS: &str = include_str!("../../../packages/vesper-doc/data/search.js");
+// What that crate's matcher answered for every query below, recorded before it was
+// retired (#7780): `[{"query", "hits"}]`, `hits` null for a malformed query.
+const SEARCH_RECORDED: &str =
+    include_str!("../fixtures/doc/golden/codex-package-search-results.json");
+const ACCOUNT: &str = include_str!("../fixtures/doc/examples/footprints/account.ves");
 const PACKAGE_FILES: &[(&str, &str)] = &[
     (
         "Loom.toml",
-        include_str!("../../../crates/vesper-doc/examples/codex-package/Loom.toml"),
+        include_str!("../fixtures/doc/examples/codex-package/Loom.toml"),
     ),
     (
         "src/ledger.ves",
-        include_str!("../../../crates/vesper-doc/examples/codex-package/src/ledger.ves"),
+        include_str!("../fixtures/doc/examples/codex-package/src/ledger.ves"),
     ),
     (
         "src/audit.ves",
-        include_str!("../../../crates/vesper-doc/examples/codex-package/src/audit.ves"),
+        include_str!("../fixtures/doc/examples/codex-package/src/audit.ves"),
     ),
     (
         "src/models.ves",
-        include_str!("../../../crates/vesper-doc/examples/codex-package/src/models.ves"),
+        include_str!("../fixtures/doc/examples/codex-package/src/models.ves"),
     ),
 ];
-const FOOTPRINTS_GOLDEN: &str =
-    include_str!("../../../crates/vesper-doc/tests/fixtures/account-footprints.json");
-const FOOTPRINTS_HTML_GOLDEN: &str =
-    include_str!("../../../crates/vesper-doc/tests/fixtures/account-footprints.html");
+const FOOTPRINTS_GOLDEN: &str = include_str!("../fixtures/doc/golden/account-footprints.json");
+const FOOTPRINTS_HTML_GOLDEN: &str = include_str!("../fixtures/doc/golden/account-footprints.html");
 const PACKAGE_INDEX_GOLDEN: &str =
-    include_str!("../../../crates/vesper-doc/tests/fixtures/codex-package-search-index.json");
+    include_str!("../fixtures/doc/golden/codex-package-search-index.json");
 const PACKAGE_CAPS_GOLDEN: &str =
-    include_str!("../../../crates/vesper-doc/tests/fixtures/codex-package-capabilities.json");
+    include_str!("../fixtures/doc/golden/codex-package-capabilities.json");
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -108,7 +112,7 @@ fn golden(name: &str, actual: &str, expected: &str) {
     if std::env::var_os("VESPER_UPDATE_SNAPSHOTS").is_some() {
         fs::write(
             support::repo_root()
-                .join("crates/vesper-doc/tests/fixtures")
+                .join("crates/vesper-cli-tests/fixtures/doc/golden")
                 .join(name),
             actual,
         )
@@ -436,7 +440,7 @@ fn package_bundle_links_every_page_and_matches_the_page_script() {
     );
 
     let index_text = fs::read_to_string(dir.path("site/search-index.json")).unwrap();
-    let index = hoogle::parse_index(&index_text).unwrap();
+    serde_json::from_str::<Value>(&index_text).unwrap();
     let node = Command::new("node").arg("--version").output();
     if !node.is_ok_and(|o| o.status.success()) {
         eprintln!("node not found: skipping the package search-page parity check");
@@ -447,7 +451,7 @@ fn package_bundle_links_every_page_and_matches_the_page_script() {
         .nth(1)
         .and_then(|s| s.split("</script>").next())
         .unwrap();
-    assert_eq!(script, hoogle::SEARCH_JS);
+    assert_eq!(script, SEARCH_JS);
     let mut queries: Vec<&str> = PACKAGE_QUERIES.iter().map(|(q, _)| *q).collect();
     queries.extend([
         "_ -> _",
@@ -477,17 +481,21 @@ fn package_bundle_links_every_page_and_matches_the_page_script() {
         .unwrap();
     ok(&out);
     let js: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
-    for (query, js) in queries.iter().zip(js) {
-        let rust = hoogle::parse_text_query(query)
-            .map(|q| serde_json::to_value(hoogle::search(&q, &index)).unwrap())
-            .unwrap_or(Value::Null);
-        assert_eq!(js, rust, "query {query}");
+    let recorded: Vec<Value> = serde_json::from_str(SEARCH_RECORDED).unwrap();
+    assert_eq!(
+        recorded.len(),
+        queries.len(),
+        "recorded answers cover every query"
+    );
+    for ((query, js), recorded) in queries.iter().zip(js).zip(recorded) {
+        assert_eq!(recorded["query"], *query, "recorded query order");
+        assert_eq!(js, recorded["hits"], "query {query}");
     }
 }
 
 #[test]
 fn olean_certificates_publish_from_the_proof_audit_in_one_step() {
-    let broker = include_str!("../../../crates/vesper-doc/examples/broker.ves");
+    let broker = include_str!("../fixtures/doc/examples/broker.ves");
     let olean = b"\x00one-step olean bytes";
     let audit = audit_for("CodexBroker", olean);
     let dir = Scratch::new(&[

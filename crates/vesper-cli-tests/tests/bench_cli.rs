@@ -107,7 +107,7 @@ fn lens_measures_the_open_snapshot_and_refreshes_its_title() {
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
-        while let Some(bytes) = vesper_lsp::read_frame(&mut output, Default::default()).unwrap() {
+        while let Some(bytes) = support::read_frame(&mut output) {
             tx.send(serde_json::from_slice::<Value>(&bytes).unwrap())
                 .unwrap();
         }

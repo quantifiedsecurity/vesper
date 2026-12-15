@@ -7,7 +7,6 @@ use std::{
     process::Output,
     sync::atomic::{AtomicU64, Ordering},
 };
-use vesper_doc::Type;
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
@@ -38,7 +37,7 @@ fn report(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stderr)))
 }
-const SOURCE: &str = include_str!("../../../crates/vesper-doc/examples/api.ves");
+const SOURCE: &str = include_str!("../fixtures/doc/examples/api.ves");
 #[test]
 fn cli_json_html_and_local_output_are_bounded_escaped_and_deterministic() {
     let fixture = Fixture::new();
@@ -74,18 +73,19 @@ fn cli_structural_search_rejects_equal_mode_vectors_with_incompatible_full_types
         "types.ves",
         "fn number(in x: i64) -> i64 { x } fn boolean(in x: bool) -> bool { x }",
     );
-    let query = vesper_doc::Query {
-        parameters: vec![vesper_doc::QueryParameter {
-            pass: vesper_doc::Pass::In,
-            mode: vesper_doc::Mode::Copy,
-            ty: Type::named("bool"),
-            selector: vesper_doc::Selector::All,
+    // A core `Query`: a copy `bool` in, a `bool` out, a closed pure effect ceiling.
+    let query = serde_json::json!({
+        "parameters": [{
+            "pass": "In",
+            "mode": "Copy",
+            "ty": {"Named": ["bool", []]},
+            "selector": {"kind": "All"},
         }],
-        result: Type::named("bool"),
-        result_max_mode: vesper_doc::Mode::Copy,
-        effect_ceiling: Default::default(),
-    };
-    let query = fixture.write("query.json", &serde_json::to_string(&query).unwrap());
+        "result": {"Named": ["bool", []]},
+        "result_max_mode": "Copy",
+        "effect_ceiling": {"instances": [], "tail": null},
+    });
+    let query = fixture.write("query.json", &query.to_string());
     let out = run(&["doc", &source, "--query", &query, "--json"]);
     assert!(
         out.status.success(),

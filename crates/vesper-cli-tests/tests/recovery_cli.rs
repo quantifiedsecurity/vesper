@@ -118,10 +118,8 @@ fn run(mut messages: Vec<Value>) -> Vec<Value> {
     assert!(bytes.len() <= 16 * 1024 * 1024 && errors.len() <= 1024 * 1024);
     let mut cursor = std::io::Cursor::new(bytes);
     let mut output = Vec::new();
-    while let Some(bytes) =
-        vesper_lsp::read_frame(&mut cursor, vesper_lsp::ProtocolLimits::default()).unwrap()
-    {
-        vesper_lsp::parse_envelope(&bytes, vesper_lsp::ProtocolLimits::default()).unwrap();
+    while let Some(bytes) = support::read_frame(&mut cursor) {
+        support::check_envelope(&bytes);
         output.push(serde_json::from_slice(&bytes).unwrap());
     }
     output

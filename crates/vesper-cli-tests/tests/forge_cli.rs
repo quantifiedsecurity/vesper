@@ -567,10 +567,8 @@ fn ordinary_check_and_lsp_never_implicitly_expand_unchecked_original_source() {
     assert!(bytes.len() <= 4 * 1024 * 1024 && errors.len() <= 1024 * 1024);
     let mut cursor = std::io::Cursor::new(bytes);
     let mut replies = Vec::<Value>::new();
-    while let Some(bytes) =
-        vesper_lsp::read_frame(&mut cursor, vesper_lsp::ProtocolLimits::default()).unwrap()
-    {
-        vesper_lsp::parse_envelope(&bytes, vesper_lsp::ProtocolLimits::default()).unwrap();
+    while let Some(bytes) = support::read_frame(&mut cursor) {
+        support::check_envelope(&bytes);
         replies.push(serde_json::from_slice(&bytes).unwrap());
     }
     let publication = replies

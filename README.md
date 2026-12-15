@@ -26,7 +26,7 @@ bazel-bin/shipped/vesper run examples/fibonacci.ves
 This `vesper` is `@vesper/cli` (packages/vesper-cli), written in Vesper and
 built by Stage 2 with no Rust compiler in the loop (about 48 minutes and
 15 GiB). It includes `vesper doc` for files and packages. See the
-[documentation guide](crates/vesper-doc/README.md) for examples.
+[documentation guide](packages/vesper-doc/README.md) for examples.
 
 The Rust compiler (`cargo build --locked -p vesper`) also delegates
 `doc` and `proof-audit --store` to Stage 2. It checks `VESPER_SHIPPED`
