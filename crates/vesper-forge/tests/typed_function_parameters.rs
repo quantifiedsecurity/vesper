@@ -1,6 +1,8 @@
 use std::{collections::BTreeSet, ops::Range};
 use vesper_forge::{typed_quote::*, *};
-use vesper_syntax::macro_source::{self, FunctionId, MacroSource};
+#[path = "common/macro_facts.rs"]
+mod macro_facts;
+use macro_facts::{Facts, range};
 
 const PACKAGE: PackageId = PackageId(1);
 const MACRO: DefId = DefId {
@@ -41,7 +43,7 @@ fn host() -> HygieneHost {
 
 struct Prepared {
     host: HygieneHost,
-    syntax: MacroSource,
+    syntax: FunctionSyntax,
     source: ExprSource,
     budget: TypedBudget,
     function: FunctionId,
@@ -49,30 +51,27 @@ struct Prepared {
 }
 impl Prepared {
     fn new(text: &str) -> Self {
-        let syntax = macro_source::parse(text, macro_source::Limits::default()).unwrap();
-        let function = syntax
-            .functions()
-            .iter()
-            .find(|function| function.header.name == "target")
-            .unwrap()
-            .id;
+        let facts = Facts::load(text);
+        let (index, target) = facts.function_named("target");
+        let syntax = facts.function_syntax(text, index);
+        let function = syntax.function;
         let mut host = host();
         let mut budget = TypedBudget::new(TypedLimits::default()).unwrap();
         let source = host.import_expr_source(PACKAGE, text, &mut budget).unwrap();
         let mut replacements = Vec::new();
-        for id in &syntax.function(function).unwrap().invocations {
-            let invocation = syntax.invocation(*id).unwrap();
-            let definition = syntax.definition(invocation.definition).unwrap();
+        for id in &target.invocations {
+            let invocation = &facts.invocations[*id];
+            let definition = &facts.definitions[invocation.definition];
             let names = definition
-                .parameters
+                .parameter_names
                 .iter()
-                .map(|parameter| parameter.name_span.clone())
+                .map(|span| range(*span))
                 .collect::<Vec<_>>();
             let quote = host
                 .expr_quotation(
                     &source,
                     MACRO,
-                    definition.quote_span.clone(),
+                    range(definition.quote_span),
                     &names,
                     &mut budget,
                 )
@@ -80,7 +79,7 @@ impl Prepared {
             let mut inputs = Vec::new();
             for argument in &invocation.arguments {
                 inputs.push(
-                    host.expr_input(&source, argument.clone(), &mut budget)
+                    host.expr_input(&source, range(*argument), &mut budget)
                         .unwrap(),
                 );
             }
@@ -90,7 +89,7 @@ impl Prepared {
             let output = host
                 .finish_expr(expansion, quote.items(), &mut budget)
                 .unwrap();
-            replacements.push((invocation.span.clone(), output));
+            replacements.push((range(invocation.span), output));
         }
         Self {
             host,
@@ -105,7 +104,6 @@ impl Prepared {
         self.host.resolve_expr_function_body(
             &self.source,
             &self.syntax,
-            self.function,
             std::mem::take(&mut self.replacements),
             &mut self.budget,
         )
@@ -129,10 +127,7 @@ fn actual_header_tokens_are_suffix_bindings_and_plain_passes_are_preserved() {
         assert_eq!(parameter.ordinal(), ordinal);
         assert_eq!(
             parameter.name_span(),
-            &prepared
-                .syntax
-                .parameter_name_spans(prepared.function)
-                .unwrap()[ordinal]
+            &prepared.syntax.parameters[ordinal].name_span
         );
         assert_eq!(parameter.token(), fragment.tokens.len() - 3 + ordinal);
         assert!(*close < parameter.token());
@@ -152,20 +147,12 @@ fn actual_header_tokens_are_suffix_bindings_and_plain_passes_are_preserved() {
         Resolution::Local(resolved.parameters()[0].binder())
     );
     assert_eq!(
-        prepared
-            .syntax
-            .function(prepared.function)
-            .unwrap()
-            .header
+        Facts::load(text).functions[0]
             .params
             .iter()
-            .map(|p| p.pass)
+            .map(|p| p.pass.as_str())
             .collect::<Vec<_>>(),
-        vec![
-            vesper_syntax::ast::Pass::In,
-            vesper_syntax::ast::Pass::Inout,
-            vesper_syntax::ast::Pass::Sink
-        ]
+        ["In", "Inout", "Sink"]
     );
 }
 
@@ -249,40 +236,46 @@ fn foreign_host_exact_source_and_function_identity_refuse_before_resolution() {
         prepared.host.resolve_expr_function_body(
             &foreign_source,
             &prepared.syntax,
-            prepared.function,
             vec![],
             &mut prepared.budget
         ),
         Err(TypedError::Foreign)
     ));
-    let changed = macro_source::parse(
-        "fn target(in other:i64)->i64{other}",
-        macro_source::Limits::default(),
-    )
-    .unwrap();
-    assert_eq!(changed.source().len(), text.len());
+    let other = "fn target(in other:i64)->i64{other}";
+    let changed = Facts::load(other).function_syntax(other, 0);
+    assert_eq!(changed.source.len(), text.len());
     assert!(matches!(
         prepared.host.resolve_expr_function_body(
             &prepared.source,
             &changed,
-            changed.functions()[0].id,
             vec![],
             &mut prepared.budget
         ),
         Err(TypedError::SourceMismatch)
     ));
+    let mut copied = prepared.syntax.clone();
+    copied.source = other.to_owned();
     assert!(matches!(
         prepared.host.resolve_expr_function_body(
             &prepared.source,
-            &prepared.syntax,
-            changed.functions()[0].id,
+            &copied,
             vec![],
             &mut prepared.budget
         ),
         Err(TypedError::SourceMismatch)
     ));
-    let mut copied = prepared.syntax.function(prepared.function).unwrap().clone();
-    copied.header.params[0].name = "forged".into();
+    // A forged parameter name no longer matches the source token.
+    let mut forged = prepared.syntax.clone();
+    forged.parameters[0].name = "forged".into();
+    assert!(matches!(
+        prepared.host.resolve_expr_function_body(
+            &prepared.source,
+            &forged,
+            vec![],
+            &mut prepared.budget
+        ),
+        Err(TypedError::Structural)
+    ));
     assert_eq!(
         prepared.resolve().unwrap().fragment().binders[0].name,
         "value"
@@ -292,12 +285,7 @@ fn foreign_host_exact_source_and_function_identity_refuse_before_resolution() {
 #[test]
 fn legacy_and_zero_parameter_function_results_keep_distinct_association() {
     let mut prepared = Prepared::new("fn target()->i64{42}");
-    let body = prepared
-        .syntax
-        .function(prepared.function)
-        .unwrap()
-        .body_span
-        .clone();
+    let body = prepared.syntax.body_span.clone();
     let legacy = prepared
         .host
         .resolve_expr_body(&prepared.source, body, vec![], &mut prepared.budget)
@@ -318,13 +306,7 @@ fn legacy_and_zero_parameter_function_results_keep_distinct_association() {
 fn additional_parameter_scopes_are_refused_before_binder_minting() {
     let text = "fn target(in a:i64,in b:i64,in c:i64,in d:i64,in e:i64,in f:i64,in g:i64,in h:i64)->i64{a}";
     let mut prepared = Prepared::new(text);
-    let parameters = prepared
-        .syntax
-        .function(prepared.function)
-        .unwrap()
-        .header
-        .params
-        .len();
+    let parameters = prepared.syntax.parameters.len();
     // Body is `{a}`: 3 tokens plus real appended parameter identifiers.
     let tokens = parameters + 3;
     let legacy_envelope = tokens * (TypedLimits::default().max_depth + 2) + tokens;

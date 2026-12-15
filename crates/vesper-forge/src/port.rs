@@ -18,7 +18,7 @@ use crate::registry::{DefId, DefKind, PackageId, Visibility};
 use crate::resolve::{BinderInfo, EmittedOperation, OperationKind, Resolution, ResolvedRef};
 use crate::syntax::{Path, Term};
 use crate::token::{Delim, GeneratedToken, HostToken, Origin, QuoteLimits, TokenKind};
-use crate::typed_quote::TypedLimits;
+use crate::typed_quote::{LexClass, Token, TypedLimits};
 
 // Generated and committed, but kept outside src/ so formatters, which
 // check every file under src/, never reflow it (see the porting recipe).
@@ -1339,6 +1339,93 @@ pub(crate) fn typed_resolution_head_status(
         metadata_used as u64,
         max_metadata_bytes as u64,
     )
+}
+
+// The outcome word and the token classes of `fg_typed_lex`
+// (vesper/src/typed_lex.ves); a token is a (class, start, end) row after
+// the outcome.
+const TYPED_LEX_CLEAN: u64 = 0;
+const TYPED_LEX_LIMITED: u64 = 2;
+const TYPED_LEX_DIAGNOSTICS: u64 = 3;
+const TYPED_LEX_HEAD: usize = 1;
+const TYPED_LEX_ROW: usize = 3;
+const CLASS_TRIVIA: u64 = 0;
+const CLASS_EOF: u64 = 1;
+const CLASS_LOWER: u64 = 2;
+const CLASS_SELF: u64 = 3;
+const CLASS_WORD: u64 = 4;
+const CLASS_INT: u64 = 5;
+const CLASS_STRING: u64 = 6;
+const CLASS_LPAREN: u64 = 7;
+const CLASS_RPAREN: u64 = 8;
+const CLASS_LBRACE: u64 = 9;
+const CLASS_RBRACE: u64 = 10;
+const CLASS_PUNCT: u64 = 11;
+
+/// What lexing one typed Expr source produced.
+#[derive(Debug)]
+pub(crate) enum TypedLex {
+    /// The whole source, trivia and the final end of input included.
+    Clean(Vec<Token>),
+    /// The lexer refused the limits or the source size.
+    Refused,
+    /// The lexer stopped at its token limit.
+    Limited,
+    /// The lexer reported a diagnostic.
+    Diagnostics,
+}
+
+fn lex_class(code: u64) -> LexClass {
+    match code {
+        CLASS_TRIVIA => LexClass::Trivia,
+        CLASS_EOF => LexClass::Eof,
+        CLASS_LOWER => LexClass::Lower,
+        CLASS_SELF => LexClass::SelfKw,
+        CLASS_WORD => LexClass::Word,
+        CLASS_INT => LexClass::Int,
+        CLASS_STRING => LexClass::String,
+        CLASS_LPAREN => LexClass::LParen,
+        CLASS_RPAREN => LexClass::RParen,
+        CLASS_LBRACE => LexClass::LBrace,
+        CLASS_RBRACE => LexClass::RBrace,
+        CLASS_PUNCT => LexClass::Punct,
+        _ => LexClass::Other,
+    }
+}
+
+/// `lex_with_limits` of the Vesper front end over `src`.
+pub(crate) fn typed_lex(
+    src: &str,
+    max_source_bytes: usize,
+    max_tokens: usize,
+    max_diagnostics: usize,
+) -> TypedLex {
+    let raw = binding::fg_typed_lex(
+        src.as_bytes(),
+        max_source_bytes as u64,
+        max_tokens as u64,
+        max_diagnostics as u64,
+    );
+    match raw.first().copied() {
+        Some(TYPED_LEX_CLEAN) => {}
+        Some(TYPED_LEX_LIMITED) => return TypedLex::Limited,
+        Some(TYPED_LEX_DIAGNOSTICS) => return TypedLex::Diagnostics,
+        _ => return TypedLex::Refused,
+    }
+    let rows = raw[TYPED_LEX_HEAD..].as_chunks::<TYPED_LEX_ROW>().0;
+    TypedLex::Clean(
+        rows.iter()
+            .map(|row| Token {
+                kind: lex_class(row[0]),
+                span: u(row[1])..u(row[2]),
+            })
+            .collect(),
+    )
+}
+
+/// Whether the string-literal token `text` decodes.
+pub(crate) fn typed_string_ok(text: &str) -> bool {
+    binding::fg_typed_string_ok(text.as_bytes())
 }
 
 pub(crate) const LEX_KIND_UNSUPPORTED: u64 = 0;

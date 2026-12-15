@@ -1,6 +1,8 @@
 use std::{collections::BTreeSet, ops::Range};
 use vesper_forge::{typed_quote::*, *};
-use vesper_syntax::macro_source::{self, FunctionId, MacroSource};
+#[path = "common/macro_facts.rs"]
+mod macro_facts;
+use macro_facts::{Facts, range};
 
 const PACKAGE: PackageId = PackageId(1);
 const MACRO: DefId = DefId {
@@ -62,38 +64,33 @@ fn identity(host: &mut HygieneHost, text: &str, budget: &mut TypedBudget) -> Exp
 
 struct Prepared {
     host: HygieneHost,
-    syntax: MacroSource,
+    syntax: FunctionSyntax,
     source: ExprSource,
     budget: TypedBudget,
-    function: FunctionId,
     replacements: Vec<(Range<usize>, ExpandedExpr)>,
 }
 impl Prepared {
     fn new(text: &str) -> Self {
-        let syntax = macro_source::parse(text, macro_source::Limits::default()).unwrap();
-        let function = syntax
-            .functions()
-            .iter()
-            .find(|function| function.header.name == "target")
-            .unwrap()
-            .id;
+        let facts = Facts::load(text);
+        let (index, target) = facts.function_named("target");
+        let syntax = facts.function_syntax(text, index);
         let mut host = host();
         let mut budget = budget();
         let source = host.import_expr_source(PACKAGE, text, &mut budget).unwrap();
         let mut replacements = Vec::new();
-        for id in &syntax.function(function).unwrap().invocations {
-            let invocation = syntax.invocation(*id).unwrap();
-            let definition = syntax.definition(invocation.definition).unwrap();
+        for id in &target.invocations {
+            let invocation = &facts.invocations[*id];
+            let definition = &facts.definitions[invocation.definition];
             let names = definition
-                .parameters
+                .parameter_names
                 .iter()
-                .map(|parameter| parameter.name_span.clone())
+                .map(|span| range(*span))
                 .collect::<Vec<_>>();
             let quote = host
                 .expr_quotation(
                     &source,
                     MACRO,
-                    definition.quote_span.clone(),
+                    range(definition.quote_span),
                     &names,
                     &mut budget,
                 )
@@ -101,7 +98,7 @@ impl Prepared {
             let mut inputs = Vec::new();
             for argument in &invocation.arguments {
                 inputs.push(
-                    host.expr_input(&source, argument.clone(), &mut budget)
+                    host.expr_input(&source, range(*argument), &mut budget)
                         .unwrap(),
                 );
             }
@@ -111,14 +108,13 @@ impl Prepared {
             let output = host
                 .finish_expr(expansion, quote.items(), &mut budget)
                 .unwrap();
-            replacements.push((invocation.span.clone(), output));
+            replacements.push((range(invocation.span), output));
         }
         Self {
             host,
             syntax,
             source,
             budget,
-            function,
             replacements,
         }
     }
@@ -126,7 +122,6 @@ impl Prepared {
         self.host.resolve_expr_function_body(
             &self.source,
             &self.syntax,
-            self.function,
             std::mem::take(&mut self.replacements),
             &mut self.budget,
         )
@@ -299,7 +294,7 @@ fn tuple_global_pre_resolution_does_not_reuse_sibling_block_locals() {
     assert!(fragment.references[1].pre_resolved);
     let bad =
         "macro keep()->expr{quote{({let hidden=0;hidden},hidden)}} fn target()->(i64,i64){keep!()}";
-    let syntax = macro_source::parse(bad, macro_source::Limits::default()).unwrap();
+    let syntax = Facts::load(bad);
     let mut host = host();
     let mut budget = budget();
     let source = host.import_expr_source(PACKAGE, bad, &mut budget).unwrap();
@@ -307,7 +302,7 @@ fn tuple_global_pre_resolution_does_not_reuse_sibling_block_locals() {
         host.expr_quotation(
             &source,
             MACRO,
-            syntax.definitions()[0].quote_span.clone(),
+            range(syntax.definitions[0].quote_span),
             &[],
             &mut budget
         ),

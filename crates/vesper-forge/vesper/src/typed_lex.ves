@@ -1,0 +1,128 @@
+// The lexer behind typed Expr quotations (src/typed_quote.rs `import_expr_source`
+// and `lexical`): @vesper/front's lexer in place of vesper-syntax's, so the
+// Forge crate no longer links the Rust compiler front end (#7776). A
+// quotation source is lexed once, whole, with the caller's byte, token and
+// diagnostic budgets; the host keeps one class per token and reads the
+// spelling from the source.
+use @vesper/ast::text::{try_decode_string};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::kinds::{
+    k_colon_colon, k_comma, k_eof, k_eq, k_false, k_int, k_l_brace, k_l_paren, k_let, k_lower,
+    k_r_brace, k_r_paren, k_self_kw, k_semi, k_string, k_true, k_upper
+};
+use @vesper/front::lex::{
+    lex_with_limits, token_count, token_end, token_kind, token_start, trivia_kind
+};
+
+// The outcome of one lexing run: the lexer refused the limits or the size
+// (`Err` in Rust), stopped at a token limit, reported a diagnostic, or the
+// stream is clean.
+pub const LEX_CLEAN: u64 = 0;
+pub const LEX_REFUSED: u64 = 1;
+pub const LEX_LIMITED: u64 = 2;
+pub const LEX_DIAGNOSTICS: u64 = 3;
+
+// The class of one token: trivia (whitespace, comments, byte-order mark,
+// shebang), the end of input, a lowercase or `self` identifier, any other
+// identifier-like word (`Upper`, `let`, `true`, `false`), an integer or
+// string literal, a parenthesis or brace, one of `::` `,` `;` `=`, and
+// everything else (unsupported in a typed Expr).
+pub const CLASS_TRIVIA: u64 = 0;
+pub const CLASS_EOF: u64 = 1;
+pub const CLASS_LOWER: u64 = 2;
+pub const CLASS_SELF: u64 = 3;
+pub const CLASS_WORD: u64 = 4;
+pub const CLASS_INT: u64 = 5;
+pub const CLASS_STRING: u64 = 6;
+pub const CLASS_LPAREN: u64 = 7;
+pub const CLASS_RPAREN: u64 = 8;
+pub const CLASS_LBRACE: u64 = 9;
+pub const CLASS_RBRACE: u64 = 10;
+pub const CLASS_PUNCT: u64 = 11;
+pub const CLASS_OTHER: u64 = 12;
+
+// The result head: the outcome, then one row per token.
+pub const TYPED_LEX_HEAD: u64 = 1;
+// The words of one row: class, start, end.
+pub const TYPED_LEX_ROW: u64 = 3;
+
+fn class_of(k: u8) -> u64 {
+    if trivia_kind(k) {
+        CLASS_TRIVIA
+    } else if k == k_eof() {
+        CLASS_EOF
+    } else if k == k_lower() {
+        CLASS_LOWER
+    } else if k == k_self_kw() {
+        CLASS_SELF
+    } else if k == k_upper() || k == k_let() || k == k_true() || k == k_false() {
+        CLASS_WORD
+    } else if k == k_int() {
+        CLASS_INT
+    } else if k == k_string() {
+        CLASS_STRING
+    } else if k == k_l_paren() {
+        CLASS_LPAREN
+    } else if k == k_r_paren() {
+        CLASS_RPAREN
+    } else if k == k_l_brace() {
+        CLASS_LBRACE
+    } else if k == k_r_brace() {
+        CLASS_RBRACE
+    } else if k == k_colon_colon() || k == k_comma() || k == k_semi() || k == k_eq() {
+        CLASS_PUNCT
+    } else {
+        CLASS_OTHER
+    }
+}
+
+// `lex_with_limits(source, LexLimits { .. })`: the outcome word, then
+// (class, start, end) for every token including the final end of input.
+// An outcome other than `LEX_CLEAN` carries no rows.
+pub fn typed_lex(
+    in src: Slice[u8],
+    max_source_bytes: u64,
+    max_tokens: u64,
+    max_diagnostics: u64
+) -> ChunkSeq[u64] {
+    let mut rows = ChunkSeq::new[u64]();
+    let mut diagnostics = diags_new();
+    let tokens = lex_with_limits(
+        in src,
+        inout diagnostics,
+        max_source_bytes,
+        max_tokens,
+        max_diagnostics
+    );
+    if tokens.rejected {
+        rows.push(LEX_REFUSED);
+        return rows;
+    }
+    if tokens.limited {
+        rows.push(LEX_LIMITED);
+        return rows;
+    }
+    if diagnostics.code.len() != 0 {
+        rows.push(LEX_DIAGNOSTICS);
+        return rows;
+    }
+    rows.push(LEX_CLEAN);
+    let count = token_count(in tokens);
+    for i in 0..count {
+        rows.push(class_of(token_kind(in tokens, i)));
+        rows.push(token_start(in tokens, i));
+        rows.push(token_end(in tokens, i));
+    }
+    rows
+}
+
+// `vesper_syntax::parser::string_literal_value(token).is_some()` for a
+// token the lexer produced as one string literal.
+pub fn typed_string_ok(in token: Slice[u8]) -> bool {
+    let text = match String::from_utf8(in token) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut decoded = String::new();
+    try_decode_string(in text, 0, token.len(), inout decoded)
+}

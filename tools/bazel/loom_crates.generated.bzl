@@ -250,6 +250,10 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
+            deps = [
+                "//packages/vesper-ast:package",
+                "//packages/vesper-front:package",
+            ],
         ),
     ],
     "crates/vesper-fusion": [

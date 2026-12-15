@@ -5,10 +5,84 @@ use crate::{
     SessionId, TokenKind,
 };
 use std::{fmt, ops::Range, sync::Arc};
-use vesper_syntax::{
-    lexer::{self, Token, TokenKind as K},
-    macro_source::{FunctionId, MacroSource},
-};
+
+#[cfg(not(vesper_port))]
+compile_error!(
+    "typed Expr quotations lex with the Vesper port: build vesper-forge with its default \
+     `vesper-port` feature"
+);
+
+/// The class of one token of a typed Expr source, from the Vesper lexer
+/// (vesper/src/typed_lex.ves).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LexClass {
+    /// Whitespace, comments, a byte-order mark or a shebang.
+    Trivia,
+    /// The end of input.
+    Eof,
+    /// A lowercase identifier.
+    Lower,
+    /// The `self` keyword.
+    SelfKw,
+    /// Another identifier-like word: `Upper`, `let`, `true`, `false`.
+    Word,
+    Int,
+    String,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    /// `::`, `,`, `;` or `=`.
+    Punct,
+    /// Any token a typed Expr does not support.
+    Other,
+}
+use LexClass as K;
+
+/// One token of a typed Expr source: its class and byte span.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Token {
+    pub(crate) kind: LexClass,
+    pub(crate) span: Range<usize>,
+}
+
+/// Identifies one function of a source whose header and body the caller
+/// parsed (see [`FunctionSyntax`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FunctionId(pub usize);
+
+/// The most parameters a function header may have for body resolution.
+pub const MAX_FUNCTION_PARAMETERS: usize = 32;
+
+/// One parameter of a parsed function header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParameterSyntax {
+    /// The parameter name as written.
+    pub name: String,
+    /// The whole parameter, from its pass keyword to its type.
+    pub span: Range<usize>,
+    /// The span of the name inside the parameter.
+    pub name_span: Range<usize>,
+    /// Whether the parameter is projected (`inout a.b`); unsupported here.
+    pub projected: bool,
+}
+
+/// What `resolve_expr_function_body` needs of a parsed function: the source
+/// it was parsed from, its header and body spans, and its parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionSyntax {
+    /// The exact source text the spans index.
+    pub source: String,
+    /// The function this describes.
+    pub function: FunctionId,
+    /// The span of the header, up to the body's opening brace.
+    pub header_span: Range<usize>,
+    /// The span of the body, braces included.
+    pub body_span: Range<usize>,
+    /// Whether the header declares generics (unsupported here).
+    pub generic: bool,
+    pub parameters: Vec<ParameterSyntax>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TypedLimits {
@@ -488,16 +562,14 @@ fn cap_rust(n: usize, max: usize, name: &'static str) -> Result<(), TypedError> 
 #[cfg(vesper_port)]
 fn mapped(k: K) -> Result<TokenKind, TypedError> {
     let code = match k {
-        K::Lower | K::Upper | K::SelfKw | K::Let | K::True | K::False => {
-            crate::port::LEX_KIND_IDENT
-        }
+        K::Lower | K::SelfKw | K::Word => crate::port::LEX_KIND_IDENT,
         K::Int => crate::port::LEX_KIND_INT,
         K::String => crate::port::LEX_KIND_STRING,
         K::LParen => crate::port::LEX_KIND_LPAREN,
         K::RParen => crate::port::LEX_KIND_RPAREN,
         K::LBrace => crate::port::LEX_KIND_LBRACE,
         K::RBrace => crate::port::LEX_KIND_RBRACE,
-        K::ColonColon | K::Comma | K::Semi | K::Eq => crate::port::LEX_KIND_PUNCT,
+        K::Punct => crate::port::LEX_KIND_PUNCT,
         _ => crate::port::LEX_KIND_UNSUPPORTED,
     };
     crate::port::typed_mapped_kind(code).ok_or(TypedError::Unsupported)
@@ -509,33 +581,23 @@ fn mapped(k: K) -> Result<TokenKind, TypedError> {
 #[cfg(any(test, not(vesper_port)))]
 fn mapped_rust(k: K) -> Result<TokenKind, TypedError> {
     Ok(match k {
-        K::Lower | K::Upper | K::SelfKw | K::Let | K::True | K::False => TokenKind::Ident,
+        K::Lower | K::SelfKw | K::Word => TokenKind::Ident,
         K::Int => TokenKind::Int,
         K::String => TokenKind::Str,
         K::LParen => TokenKind::Open(Delim::Paren),
         K::RParen => TokenKind::Close(Delim::Paren),
         K::LBrace => TokenKind::Open(Delim::Brace),
         K::RBrace => TokenKind::Close(Delim::Brace),
-        K::ColonColon | K::Comma | K::Semi | K::Eq => TokenKind::Punct,
+        K::Punct => TokenKind::Punct,
         _ => return Err(TypedError::Unsupported),
     })
 }
 fn lexical(kind: TokenKind, text: &str) -> Result<(), TypedError> {
-    let l = lexer::lex_with_limits(
-        text,
-        lexer::LexLimits {
-            max_source_bytes: TypedLimits::HARD.max_input_bytes,
-            max_tokens: 4,
-            max_diagnostics: 2,
-        },
-    )
-    .map_err(|_| TypedError::Lexical)?;
-    if l.limit.is_some()
-        || !l.diagnostics.is_empty()
-        || l.tokens.len() != 2
-        || l.tokens[0].span != (0..text.len())
-        || mapped(l.tokens[0].kind).ok() != Some(kind)
-    {
+    let l = match crate::port::typed_lex(text, TypedLimits::HARD.max_input_bytes, 4, 2) {
+        crate::port::TypedLex::Clean(tokens) => tokens,
+        _ => return Err(TypedError::Lexical),
+    };
+    if l.len() != 2 || l[0].span != (0..text.len()) || mapped(l[0].kind).ok() != Some(kind) {
         return Err(TypedError::Lexical);
     }
     if kind == TokenKind::Int {
@@ -547,8 +609,8 @@ fn lexical(kind: TokenKind, text: &str) -> Result<(), TypedError> {
         };
         parsed.map_err(|_| TypedError::Lexical)?;
     }
-    if kind == TokenKind::Str {
-        vesper_syntax::parser::string_literal_value(text).ok_or(TypedError::Lexical)?;
+    if kind == TokenKind::Str && !crate::port::typed_string_ok(text) {
+        return Err(TypedError::Lexical);
     }
     Ok(())
 }
@@ -859,6 +921,8 @@ fn owner(id: &Arc<()>, host: &HygieneHost) -> Result<(), TypedError> {
         Err(TypedError::Foreign)
     }
 }
+/// Diagnostics the lexer may report for an imported source before it stops.
+const IMPORT_MAX_DIAGNOSTICS: usize = 128;
 fn source_range(source: &ExprSource, span: Range<usize>) -> Result<Vec<&Token>, TypedError> {
     if span.start > span.end || source.source.get(span.clone()).is_none() {
         return Err(TypedError::InvalidSpan);
@@ -875,7 +939,7 @@ fn source_range(source: &ExprSource, span: Range<usize>) -> Result<Vec<&Token>, 
     }
     Ok(source.tokens[start..end]
         .iter()
-        .filter(|t| !t.kind.trivia())
+        .filter(|t| t.kind != K::Trivia)
         .collect())
 }
 fn cost(host: &HygieneHost, tokens: &[HostToken]) -> Result<(usize, usize), TypedError> {
@@ -926,28 +990,25 @@ impl HygieneHost {
                 .checked_mul(32)
                 .ok_or(TypedError::Budget("metadata"))?,
         )?)?;
-        let lexed = lexer::lex_with_limits(
+        let tokens = match crate::port::typed_lex(
             source,
-            lexer::LexLimits {
-                max_source_bytes: budget.limits.max_input_bytes,
-                max_tokens: budget.limits.max_input_tokens,
-                max_diagnostics: 128,
-            },
-        )
-        .map_err(|_| TypedError::Lexical)?;
-        if lexed.limit.is_some() {
-            return Err(TypedError::Budget("input tokens"));
-        }
-        if !lexed.diagnostics.is_empty() {
-            return Err(TypedError::Lexical);
-        }
+            budget.limits.max_input_bytes,
+            budget.limits.max_input_tokens,
+            IMPORT_MAX_DIAGNOSTICS,
+        ) {
+            crate::port::TypedLex::Clean(tokens) => tokens,
+            crate::port::TypedLex::Limited => return Err(TypedError::Budget("input tokens")),
+            crate::port::TypedLex::Refused | crate::port::TypedLex::Diagnostics => {
+                return Err(TypedError::Lexical);
+            }
+        };
         self.module_scope(package)?;
         Ok(ExprSource {
             owner: Arc::clone(&self.typed_owner),
             session: self.session(),
             package,
             source: Arc::from(source),
-            tokens: lexed.tokens,
+            tokens,
         })
     }
     fn source_tokens(
@@ -1532,8 +1593,7 @@ impl HygieneHost {
     pub fn resolve_expr_function_body(
         &mut self,
         source: &ExprSource,
-        syntax: &MacroSource,
-        function: FunctionId,
+        syntax: &FunctionSyntax,
         replacements: Vec<(Range<usize>, ExpandedExpr)>,
         budget: &mut TypedBudget,
     ) -> Result<ResolvedBody, TypedError> {
@@ -1547,19 +1607,15 @@ impl HygieneHost {
             "input bytes",
         )?;
         budget.charge_work(source.source.len())?;
-        if syntax.source() != source.source.as_ref() {
+        if syntax.source != source.source.as_ref() {
             return Err(TypedError::SourceMismatch);
         }
-        let parsed = syntax
-            .function(function)
-            .map_err(|_| TypedError::SourceMismatch)?;
-        let spans = syntax
-            .parameter_name_spans(function)
-            .map_err(|_| TypedError::Structural)?;
-        if !parsed.header.generics.is_empty()
-            || spans.len() != parsed.header.params.len()
-            || spans.len() > vesper_syntax::macro_source::Limits::HARD.max_parameters
-        {
+        let spans: Vec<Range<usize>> = syntax
+            .parameters
+            .iter()
+            .map(|p| p.name_span.clone())
+            .collect();
+        if syntax.generic || spans.len() > MAX_FUNCTION_PARAMETERS {
             return Err(TypedError::Unsupported);
         }
         cap(spans.len(), budget.limits.max_slots, "parameters")?;
@@ -1572,27 +1628,22 @@ impl HygieneHost {
                 .checked_mul(add(spans.len(), 1)?)
                 .ok_or(TypedError::Budget("work"))?,
         )?;
-        if parsed
-            .header
-            .params
-            .iter()
-            .any(|p| !p.projections.is_empty())
-        {
+        if syntax.parameters.iter().any(|p| p.projected) {
             return Err(TypedError::Unsupported);
         }
-        for (ordinal, (span, parameter)) in spans.iter().zip(&parsed.header.params).enumerate() {
+        for (ordinal, (span, parameter)) in spans.iter().zip(&syntax.parameters).enumerate() {
             let index = source
                 .tokens
                 .partition_point(|token| token.span.start < span.start);
             if span.start < parameter.span.start
                 || span.end > parameter.span.end
-                || span.start < parsed.header.span.start
-                || span.end > parsed.header.span.end
+                || span.start < syntax.header_span.start
+                || span.end > syntax.header_span.end
                 || source.source.get(span.clone()) != Some(parameter.name.as_str())
                 || source.tokens.get(index).is_none_or(|token| {
                     !matches!(token.kind, K::Lower | K::SelfKw) || token.span != *span
                 })
-                || parsed.header.params[..ordinal]
+                || syntax.parameters[..ordinal]
                     .iter()
                     .any(|p| p.name == parameter.name)
             {
@@ -1601,9 +1652,9 @@ impl HygieneHost {
         }
         self.resolve_expr_body_inner(
             source,
-            parsed.body_span.clone(),
+            syntax.body_span.clone(),
             replacements,
-            Some((function, spans)),
+            Some((syntax.function, &spans)),
             budget,
         )
     }
@@ -2179,6 +2230,66 @@ mod port_tests {
     use std::hint::black_box;
     use std::time::Instant;
 
+    /// FNV-1a offset basis and prime, for the digest of a token stream.
+    const DIGEST_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const DIGEST_PRIME: u64 = 0x0100_0000_01b3;
+
+    fn class_code(kind: LexClass) -> u64 {
+        match kind {
+            K::Trivia => 0,
+            K::Eof => 1,
+            K::Lower => 2,
+            K::SelfKw => 3,
+            K::Word => 4,
+            K::Int => 5,
+            K::String => 6,
+            K::LParen => 7,
+            K::RParen => 8,
+            K::LBrace => 9,
+            K::RBrace => 10,
+            K::Punct => 11,
+            K::Other => 12,
+        }
+    }
+
+    /// The Vesper lexer answers exactly what `vesper_syntax::lexer` answered
+    /// when port/typed_lex.json was recorded (tag
+    /// `rust-compiler-final`): the outcome, and for a clean stream the class
+    /// and span of every token. The same code agreed on 24,540 repository
+    /// sources, truncations and limit variants when the Rust lexer left.
+    #[test]
+    fn typed_lex_matches_the_recorded_rust_lexer() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../port/typed_lex.json")).unwrap();
+        assert!(cases.len() > 100);
+        for case in &cases {
+            let text = case["text"].as_str().unwrap();
+            let limit = |i: usize| case["limits"][i].as_u64().unwrap() as usize;
+            let (status, tokens, digest) =
+                match crate::port::typed_lex(text, limit(0), limit(1), limit(2)) {
+                    crate::port::TypedLex::Refused => (1, 0, DIGEST_BASIS),
+                    crate::port::TypedLex::Limited => (2, 0, DIGEST_BASIS),
+                    crate::port::TypedLex::Diagnostics => (3, 0, DIGEST_BASIS),
+                    crate::port::TypedLex::Clean(tokens) => {
+                        let mut digest = DIGEST_BASIS;
+                        for t in &tokens {
+                            for word in [class_code(t.kind), t.span.start as u64, t.span.end as u64]
+                            {
+                                digest ^= word;
+                                digest = digest.wrapping_mul(DIGEST_PRIME);
+                            }
+                        }
+                        (0, tokens.len(), digest)
+                    }
+                };
+            assert_eq!(status, case["status"].as_u64().unwrap(), "{case}");
+            assert_eq!(tokens as u64, case["tokens"].as_u64().unwrap(), "{case}");
+            let recorded = u64::from_str_radix(case["digest"].as_str().unwrap(), 16).unwrap();
+            let expected = if status == 0 { recorded } else { DIGEST_BASIS };
+            assert_eq!(digest, expected, "{case}");
+        }
+    }
+
     #[test]
     fn typed_limits_and_budget_match_rust() {
         assert_eq!(
@@ -2415,22 +2526,17 @@ mod port_tests {
     fn mapped_matches_rust() {
         let kinds = [
             K::Lower,
-            K::Upper,
             K::SelfKw,
-            K::Let,
-            K::True,
-            K::False,
+            K::Word,
             K::Int,
             K::String,
             K::LParen,
             K::RParen,
             K::LBrace,
             K::RBrace,
-            K::ColonColon,
-            K::Comma,
-            K::Semi,
-            K::Eq,
-            K::Plus,
+            K::Punct,
+            K::Other,
+            K::Trivia,
             K::Eof,
         ];
         for k in kinds {
@@ -2450,8 +2556,8 @@ mod port_tests {
             K::RParen,
             K::LBrace,
             K::RBrace,
-            K::ColonColon,
-            K::Plus,
+            K::Punct,
+            K::Other,
         ];
         let run_rust = || {
             let mut ok = 0u64;
