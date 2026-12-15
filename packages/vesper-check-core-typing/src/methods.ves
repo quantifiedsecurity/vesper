@@ -19,7 +19,7 @@ use self::exprs::{
     mark_shared_view_operand, note_place_marker, previous_pass_type, E_BYTE_STRING,
     drop_unchecked_expr, ctor_of, element_chain, expr_lent, call_type_argument
 };
-use self::report::{error, fail, widening_error};
+use self::report::{error, fail, help, widening_error};
 use self::relations::{compatible, infer, item, lit_of, mk_lit};
 use self::ints::{Lit, default_of, fits, int_bits, int_unsigned};
 use self::floats::{float_to_integer};
@@ -99,6 +99,14 @@ const SEQ_EQ_IGNORE_ASCII_CASE: u8 = 47;
 const SEQ_MAKE_ASCII_LOWERCASE: u8 = 48;
 const SEQ_WIDE: u8 = 49;
 const SEQ_ATOMIC: u8 = 50;
+const SEQ_BYTE_LOAD: u8 = 51;
+const LOAD_U32: Str = "try_atomic_load_u32";
+const LOAD_U64: Str = "try_atomic_load_u64";
+const LOAD_RELAXED: Str = "MemoryOrder::Relaxed";
+const LOAD_ACQUIRE: Str = "MemoryOrder::Acquire";
+const LOAD_SEQCST: Str = "MemoryOrder::SeqCst";
+const ORDER_RELEASE: Str = "MemoryOrder::Release";
+const ORDER_ACQREL: Str = "MemoryOrder::AcqRel";
 
 // `Wide` widths in bytes.
 const WIDE_U16: u8 = 2;
@@ -803,9 +811,14 @@ fn shared_op(in ck: Ck, method: u32) -> SeqOp {
         seq_op(SEQ_MAKE_ASCII_LOWERCASE, false)
     } else if is_method(in ck, method, "try_make_ascii_lowercase") {
         seq_op(SEQ_MAKE_ASCII_LOWERCASE, true)
+    } else if is_method(in ck, method, LOAD_U32) || is_method(in ck, method, LOAD_U64) {
+        let bytes = if is_method(in ck, method, LOAD_U32) {
+            WIDE_U32
+        } else {
+            WIDE_U64
+        };
+        SeqOp { code: SEQ_BYTE_LOAD, total: true, bytes, write: false }
     } else if is_method(in ck, method, "try_atomic_load")
-        || is_method(in ck, method, "try_atomic_load_u32")
-        || is_method(in ck, method, "try_atomic_load_u64")
         || is_method(in ck, method, "try_atomic_store")
         || is_method(in ck, method, "try_atomic_store_u32")
         || is_method(in ck, method, "try_atomic_store_u64")
@@ -1024,7 +1037,8 @@ fn seq_index_arg(op: SeqOp, i: u64) -> bool {
         || c == SEQ_RESERVE
         || c == SEQ_COPY_FROM
         || c == SEQ_RESIZE
-        || c == SEQ_WIDE;
+        || c == SEQ_WIDE
+        || c == SEQ_BYTE_LOAD;
     (first && i == 0)
         || (c == SEQ_COPY_WITHIN && i < 3)
         || ((c == SEQ_FILL_RANGE || c == SEQ_EXTEND_FROM_WITHIN || c == SEQ_MAKE_ASCII_LOWERCASE)
@@ -1188,7 +1202,7 @@ fn in_param_view(in ck: Ck, e: u32) -> bool {
 }
 
 // `Checker::seq_method_call`: a method on a `ChunkSeq[T]` or `Slice[T]`
-// receiver, a place or a view. Atomic operations and the diagnostics of
+// receiver, a place or a view. Element atomics, stores and the diagnostics of
 // misuse (E1521-E1525) skip the function.
 pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     let hole = ck.ctx.types.infer;
@@ -1290,7 +1304,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     let misuse = elem_known
         && ((copies && elem_mode != TyMode::Copy)
             || (drops_elements && elem_mode == TyMode::Linear));
-    if elem_known && (c == SEQ_WIDE || byte_scan(op)) {
+    if elem_known && (c == SEQ_WIDE || c == SEQ_BYTE_LOAD || byte_scan(op)) {
         let defaulted = default_type(inout ck.ctx.types, elem_ty);
         if !is_named(in ck, defaulted, known.u8_) {
             fail(
@@ -1384,6 +1398,44 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
                 named(inout ck, known.bool_)
             };
             arg_of_type(inout ck, arg.expr, want);
+        } else if c == SEQ_BYTE_LOAD && i == 1 {
+            by_value(inout ck, arg);
+            let order = ck.ex(arg.expr);
+            if order.kind != E_NAME
+                || !(is_method(in ck, order.x, LOAD_RELAXED)
+                    || is_method(in ck, order.x, LOAD_ACQUIRE)
+                    || is_method(in ck, order.x, LOAD_SEQCST))
+            {
+                if order.kind == E_NAME
+                    && (is_method(in ck, order.x, ORDER_RELEASE)
+                        || is_method(in ck, order.x, ORDER_ACQREL))
+                {
+                    fail(
+                        inout ck,
+                        "E0820 '$n' cannot use '$n'",
+                        w(callee.y),
+                        w(order.x),
+                        0,
+                        order.start,
+                        order.end
+                    );
+                } else {
+                    fail(
+                        inout ck,
+                        "E0820 the memory order of '$n' must be a literal 'MemoryOrder'",
+                        w(callee.y),
+                        0,
+                        0,
+                        order.start,
+                        order.end
+                    );
+                    help(
+                        inout ck,
+                        "write one of `MemoryOrder::Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`"
+                    );
+                }
+            }
+            expr(inout ck, arg.expr);
         } else if c == SEQ_WIDE && i == 1 {
             by_value(inout ck, arg);
             let int_ty = wide_type(inout ck, op);
@@ -1430,7 +1482,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         elem_ty
     } else if c == SEQ_WIDE && !op.write && !op.total {
         wide_type(inout ck, op)
-    } else if c == SEQ_WIDE && !op.write {
+    } else if (c == SEQ_WIDE && !op.write) || c == SEQ_BYTE_LOAD {
         let int_ty = wide_type(inout ck, op);
         option_of(inout ck, int_ty)
     } else if c == SEQ_WIDE && op.total {
