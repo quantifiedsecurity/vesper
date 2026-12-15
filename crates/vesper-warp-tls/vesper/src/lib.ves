@@ -1,0 +1,792 @@
+// QUIC TLS 1.3 over CRYPTO streams (RFC 9001).
+// @export abi 4 options
+use self::path::StreamPath;
+use self::recovery::RecoveryError;
+pub use self::packet::{plain_packet, short_packet, stream_packet};
+pub use self::space::{
+    ack_frame, ack_sent, ack_delivered, boundary, receive_space_new, receive_long, receive_data
+};
+pub use self::receive::{receiver_new, receiver_packet};
+pub use self::path::{
+    stream_path_new, stream_path_offer, stream_path_send, stream_path_finished,
+    stream_path_feedback, stream_path_timeout, stream_path_ack, stream_path_probe,
+    stream_path_receive
+};
+pub use self::recovery::{
+    recovery_new, recovery_confirm, recovery_ack, recovery_sent, recovery_can_send,
+    recovery_discard, recovery_event, recovery_timeout
+};
+use @vesper/crypto::{CryptoError, ct_eq, random, wipe, zeros};
+use @vesper/warp-crypto::{
+    Cipher, Opened, OpenerSt, SealerSt, Unprot, WcErr, opener_new, sealer_new
+};
+pub use self::protection::{
+    initial as initial_keys, peek as peek_packet, protect as seal_packet, unprotect as open_packet
+};
+use self::flights::flight_complete;
+use self::update::{OneRtt, initiate, install, permitted};
+pub use self::update::{
+    acked as data_acked, close as close_data_keys, inspect as peek_data, open as open_data,
+    retire as retire_data_keys, seal as seal_data, send_phase as data_send_phase
+};
+use self::params::{
+    VARINT_MAX, TransportParameterError, params_check_peer, params_decode, params_encode
+};
+use self::schedule::{
+    HASH_LEN, HandshakeKeys, TrafficKeys, application, discard_handshake, discard_traffic,
+    finished as finished_mac, handshake, public_share, sign_ed25519, verify_certificate,
+    verify_finished
+};
+use self::wire::{
+    ED25519, RANDOM_LEN, WireError, certificate, certificate_verify, client_hello,
+    encrypted_extensions, finished, message_len, parse_certificate, parse_certificate_verify,
+    parse_client_hello, parse_encrypted_extensions, parse_finished, parse_server_hello, server_hello
+};
+
+pub copy enum BufferError {
+    InvalidBounds,
+    CryptoOffsetOverflow,
+    BufferExceeded {
+        end: u64,
+        limit: u64
+    },
+    TooFragmented,
+    ConflictingData {
+        offset: u64
+    }
+}
+
+// Like the Rust range list, count an isolated zero-length frame as a
+// range until another frame joins it. It contributes no readable bytes.
+const VACANT: u8 = 0;
+const RECEIVED: u8 = 1;
+const EMPTY_RANGE: u8 = 2;
+
+pub struct Reassembler {
+    ring: ChunkSeq[u8],
+    occupied: ChunkSeq[u8],
+    delivered: u64,
+    highest_end: u64,
+    buffered: u64,
+    ranges: u64,
+    max_ranges: u64
+}
+
+pub fn reassembler_new(capacity: u64, max_ranges: u64) -> Reassembler eff [Fail[BufferError]] {
+    if capacity == 0 || capacity > VARINT_MAX || max_ranges == 0 {
+        Fail::raise(BufferError::InvalidBounds);
+    }
+    Reassembler {
+        ring: zeros(capacity),
+        // An empty frame can be exactly at the right edge of the window.
+        occupied: zeros(capacity +% 1),
+        delivered: 0,
+        highest_end: 0,
+        buffered: 0,
+        ranges: 0,
+        max_ranges
+    }
+}
+
+fn octet(in src: Slice[u8], at: u64) -> u8 {
+    match src.try_get(at) {
+        Some(b) => b,
+        None => 0
+    }
+}
+
+fn ring_slot(at: u64, capacity: u64) -> u64 {
+    if capacity == 0 { 0 } else { at % capacity }
+}
+
+fn occupancy(in r: Reassembler, at: u64) -> u8 {
+    if at < r.delivered || at -% r.delivered > r.ring.len() {
+        return VACANT;
+    }
+    octet(in r.occupied.as_slice(), ring_slot(at, r.occupied.len()))
+}
+
+fn present(in r: Reassembler, at: u64) -> bool {
+    occupancy(in r, at) == RECEIVED
+}
+
+pub fn reassembler_insert(
+    inout r: Reassembler,
+    offset: u64,
+    in data: Slice[u8],
+) eff [Fail[BufferError]] {
+    if offset > VARINT_MAX || data.len() > VARINT_MAX -% offset {
+        Fail::raise(BufferError::CryptoOffsetOverflow);
+    }
+    let end = offset +% data.len();
+    if end <= r.delivered {
+        return;
+    }
+    let limit = r.delivered +% r.ring.len();
+    if end > limit {
+        Fail::raise(BufferError::BufferExceeded { end, limit });
+    }
+    let edge = ring_slot(end, r.occupied.len());
+    let edge_state = occupancy(in r, end);
+    if offset == end {
+        if edge_state == VACANT && !present(in r, end -% 1) {
+            if r.ranges == r.max_ranges {
+                Fail::raise(BufferError::TooFragmented);
+            }
+            let _ = r.occupied.try_set(edge, EMPTY_RANGE);
+            r.ranges = r.ranges +% 1;
+        }
+        if end > r.highest_end {
+            r.highest_end = end;
+        }
+        return;
+    }
+    let start = if offset < r.delivered {
+        r.delivered
+    } else {
+        offset
+    };
+    // First pass is read-only. A conflicting retransmission or an extra
+    // gap must not make any part of this frame readable.
+    let mut at = start;
+    let mut ranges = r.ranges;
+    let mut added: u64 = 0;
+    loop {
+        if at >= end {
+            break;
+        }
+        let current = occupancy(in r, at);
+        if current == RECEIVED {
+            let prior = octet(in r.ring.as_slice(), ring_slot(at, r.ring.len()));
+            if prior != octet(in data, at -% offset) {
+                Fail::raise(BufferError::ConflictingData { offset: at });
+            }
+        } else {
+            if current == EMPTY_RANGE {
+                ranges = ranges -% 1;
+            }
+            let left = at > start || (at > r.delivered && present(in r, at -% 1));
+            let right = present(in r, at +% 1);
+            if left && right {
+                ranges = ranges -% 1;
+            }
+            if !left && !right {
+                ranges = ranges +% 1;
+            }
+            added = added +% 1;
+        }
+        at = at +% 1;
+    }
+    if edge_state == EMPTY_RANGE {
+        ranges = ranges -% 1;
+    }
+    if ranges > r.max_ranges {
+        Fail::raise(BufferError::TooFragmented);
+    }
+    if edge_state == EMPTY_RANGE {
+        let _ = r.occupied.try_set(edge, VACANT);
+    }
+    at = start;
+    loop {
+        if at >= end {
+            break;
+        }
+        let slot = ring_slot(at, r.ring.len());
+        let _ = r.ring.try_set(slot, octet(in data, at -% offset));
+        let marker = ring_slot(at, r.occupied.len());
+        let _ = r.occupied.try_set(marker, RECEIVED);
+        at = at +% 1;
+    }
+    r.ranges = ranges;
+    r.buffered = r.buffered +% added;
+    if end > r.highest_end {
+        r.highest_end = end;
+    }
+}
+
+pub fn reassembler_readable(in r: Reassembler) -> u64 {
+    let mut at = r.delivered;
+    loop {
+        if !present(in r, at) {
+            break;
+        }
+        at = at +% 1;
+    }
+    at -% r.delivered
+}
+
+pub fn reassembler_read_into(inout r: Reassembler, inout dst: ChunkSeq[u8]) -> u64 {
+    let n = reassembler_readable(in r);
+    if n == 0 {
+        return 0;
+    }
+    let end = r.delivered +% n;
+    loop {
+        if r.delivered >= end {
+            break;
+        }
+        let slot = ring_slot(r.delivered, r.ring.len());
+        dst.push(octet(in r.ring.as_slice(), slot));
+        let marker = ring_slot(r.delivered, r.occupied.len());
+        let _ = r.occupied.try_set(marker, VACANT);
+        r.delivered = r.delivered +% 1;
+    }
+    r.buffered = r.buffered -% n;
+    r.ranges = r.ranges -% 1;
+    n
+}
+
+// Convert a peer's parameters to canonical wire order without losing
+// the distinction between absent and present empty connection IDs.
+pub fn canonical_parameters(
+    in encoded: Slice[u8],
+    server: bool
+) -> ChunkSeq[u8] eff [Fail[TransportParameterError]] {
+    let p = params_decode(in encoded, server);
+    params_encode(p, in encoded, server)
+}
+
+const X25519_SCALAR: u64 = 32;
+pub const MAX_FLIGHT: u64 = 65536;
+const MAX_RANGES: u64 = 256;
+
+// One reader per encryption level. A finished reader still accepts
+// retransmissions below the delivered offset, without delivering twice.
+pub struct FlightReader {
+    stream: Reassembler,
+    prefix: ChunkSeq[u8],
+    server: bool,
+    initial: bool,
+    complete: bool,
+    failed: bool
+}
+
+pub fn flight_reader_new(server: bool, initial: bool) -> FlightReader eff [Fail[BufferError]] {
+    FlightReader {
+        stream: reassembler_new(MAX_FLIGHT, MAX_RANGES),
+        prefix: ChunkSeq::new[u8](),
+        server,
+        initial,
+        complete: false,
+        failed: false
+    }
+}
+
+pub fn flight_reader_receive(
+    inout reader: FlightReader,
+    offset: u64,
+    in data: Slice[u8],
+    inout output: ChunkSeq[u8]
+) -> bool eff [Fail[BufferError], Fail[WireError]] {
+    if reader.failed {
+        Fail::raise(WireError::UnexpectedMessage);
+    }
+    reader.failed = true;
+    if offset > MAX_FLIGHT || data.len() > MAX_FLIGHT -% offset {
+        Fail::raise(WireError::Decode);
+    }
+    if reader.complete && offset +% data.len() > reader.stream.delivered {
+        Fail::raise(WireError::UnexpectedMessage);
+    }
+    reassembler_insert(inout reader.stream, offset, in data);
+    let n = reassembler_read_into(inout reader.stream, inout reader.prefix);
+    if n == 0 || !flight_complete(in reader.prefix.as_slice(), reader.server, reader.initial) {
+        reader.failed = false;
+        return false;
+    }
+    if reader.stream.buffered != 0 {
+        Fail::raise(WireError::UnexpectedMessage);
+    }
+    output.extend(in reader.prefix.as_slice());
+    reader.prefix.clear();
+    reader.complete = true;
+    reader.failed = false;
+    true
+}
+
+pub copy enum Phase {
+    AwaitServerHello,
+    AwaitServerFlight,
+    AwaitClientFinished,
+    TlsComplete,
+    Confirmed,
+    TlsClosed
+}
+
+pub copy enum HandshakeError {
+    WrongPhase,
+    NoBidirectionalCredit,
+    OversizeFlight,
+    UntrustedCertificate,
+    BadCertificateVerify,
+    BadFinished,
+    TrailingMessage
+}
+
+// A caller provides one reassembled Initial and one Handshake flight.
+// The client authenticates a prevalidated (leaf DER, public key) pair
+// pinned by the caller for the requested name. This is not a CA store.
+// Call close on failure and at connection teardown to erase secrets.
+pub struct QuicTls {
+    server: bool,
+    opened_stream: bool,
+    phase: Phase,
+    alpn: ChunkSeq[u8],
+    transcript: ChunkSeq[u8],
+    scalar: ChunkSeq[u8],
+    hs: HandshakeKeys,
+    traffic: TrafficKeys,
+    peer_params: ChunkSeq[u8]
+}
+
+fn fresh(n: u64) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut bytes = zeros(n);
+    random(inout bytes.as_slice_mut());
+    bytes
+}
+
+fn start(in alpn: Slice[u8], server: bool) -> QuicTls eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut protocol = ChunkSeq::new[u8]();
+    protocol.extend(in alpn);
+    QuicTls {
+        server,
+        opened_stream: false,
+        phase: Phase::AwaitServerHello,
+        alpn: protocol,
+        transcript: ChunkSeq::new[u8](),
+        scalar: fresh(X25519_SCALAR),
+        hs: HandshakeKeys {
+            client: ChunkSeq::new[u8](),
+            server: ChunkSeq::new[u8](),
+            master: ChunkSeq::new[u8]()
+        },
+        traffic: TrafficKeys { client: ChunkSeq::new[u8](), server: ChunkSeq::new[u8]() },
+        peer_params: ChunkSeq::new[u8]()
+    }
+}
+
+pub fn quic_tls_close(
+    inout tls.{phase, scalar, transcript, alpn, peer_params, hs, traffic}: QuicTls
+) eff [Ffi[Crypto]] {
+    tls.phase = Phase::TlsClosed;
+    wipe(inout tls.scalar.as_slice_mut());
+    tls.scalar.clear();
+    tls.transcript.clear();
+    tls.alpn.clear();
+    tls.peer_params.clear();
+    discard_handshake(inout tls.hs);
+    discard_traffic(inout tls.traffic);
+}
+
+// Enter a terminal state before any fallible operation. Only completion
+// of the whole flight commits the transition to the next phase.
+fn begin_flight(
+    inout tls.{phase, scalar, transcript, alpn, peer_params, hs, traffic}: QuicTls,
+    expected: Phase,
+    size: u64
+) eff [Ffi[Crypto], Fail[HandshakeError]] {
+    if tls.phase != expected {
+        quic_tls_close(inout tls);
+        Fail::raise(HandshakeError::WrongPhase);
+    }
+    if size > MAX_FLIGHT {
+        quic_tls_close(inout tls);
+        Fail::raise(HandshakeError::OversizeFlight);
+    }
+    tls.phase = Phase::TlsClosed;
+}
+
+pub fn quic_tls_client(
+    in name: Slice[u8],
+    in alpn: Slice[u8],
+    in params: Slice[u8],
+    inout initial: ChunkSeq[u8]
+) -> QuicTls eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[TransportParameterError]] {
+    let _ = params_decode(in params, false);
+    let mut tls = start(in alpn, false);
+    let share = public_share(in tls.scalar.as_slice());
+    let nonce = fresh(RANDOM_LEN);
+    tls.transcript = client_hello(
+        in nonce.as_slice(),
+        in share.as_slice(),
+        in name,
+        in alpn,
+        in params
+    );
+    initial.extend(in tls.transcript.as_slice());
+    tls
+}
+
+fn install_handshake(
+    inout scalar: ChunkSeq[u8],
+    in transcript: Slice[u8],
+    in peer_share: Slice[u8]
+) -> HandshakeKeys eff [Ffi[Crypto], Fail[CryptoError]] {
+    let keys = handshake(in scalar.as_slice(), in peer_share, in transcript);
+    wipe(inout scalar.as_slice_mut());
+    scalar.clear();
+    keys
+}
+
+pub fn quic_tls_server_hello(
+    inout tls.{phase, scalar, transcript, alpn, peer_params, hs, traffic}: QuicTls,
+    in msg: Slice[u8]
+) eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[HandshakeError]] {
+    begin_flight(inout tls, Phase::AwaitServerHello, msg.len());
+    let share = parse_server_hello(in msg);
+    tls.transcript.extend(in msg);
+    tls.hs = install_handshake(inout tls.scalar, in tls.transcript.as_slice(), in share.as_slice());
+    tls.phase = Phase::AwaitServerFlight;
+}
+
+fn next_message(in flight: Slice[u8], inout at: u64) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    let n = message_len(in flight, at);
+    let mut msg = ChunkSeq::with_capacity[u8](n);
+    for i in 0..n {
+        msg.push(octet(in flight, at +% i));
+    }
+    at = at +% n;
+    msg
+}
+
+// Finish authenticating the server before releasing application keys or
+// sending any client Finished. Include the original octets in the hash.
+pub fn quic_tls_server_flight(
+    inout tls.{phase, scalar, transcript, alpn, peer_params, hs, traffic}: QuicTls,
+    in flight: Slice[u8],
+    in trusted_der: Slice[u8],
+    in trusted_key: Slice[u8],
+    in initial_scid: Slice[u8],
+    in original_dcid: Slice[u8],
+    retried: bool,
+    in retry_scid: Slice[u8]
+) -> ChunkSeq[u8] eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError]
+] {
+    begin_flight(inout tls, Phase::AwaitServerFlight, flight.len());
+    let mut at: u64 = 0;
+    let ext = next_message(in flight, inout at);
+    let params = parse_encrypted_extensions(in ext.as_slice(), in tls.alpn.as_slice());
+    params_check_peer(
+        in params.as_slice(),
+        true,
+        in initial_scid,
+        in original_dcid,
+        retried,
+        in retry_scid
+    );
+    tls.transcript.extend(in ext.as_slice());
+
+    let cert = next_message(in flight, inout at);
+    let der = parse_certificate(in cert.as_slice());
+    if !ct_eq(in der.as_slice(), in trusted_der) {
+        Fail::raise(HandshakeError::UntrustedCertificate);
+    }
+    tls.transcript.extend(in cert.as_slice());
+    let signed = next_message(in flight, inout at);
+    let cv = parse_certificate_verify(in signed.as_slice());
+    if !verify_certificate(
+        cv.scheme,
+        true,
+        in trusted_key,
+        in tls.transcript.as_slice(),
+        in cv.signature.as_slice()
+    ) {
+        Fail::raise(HandshakeError::BadCertificateVerify);
+    }
+    tls.transcript.extend(in signed.as_slice());
+    let last = next_message(in flight, inout at);
+    if at != flight.len() {
+        Fail::raise(HandshakeError::TrailingMessage);
+    }
+    let received = parse_finished(in last.as_slice());
+    if !verify_finished(
+        in tls.hs.server.as_slice(),
+        in tls.transcript.as_slice(),
+        in received.as_slice()
+    ) {
+        Fail::raise(HandshakeError::BadFinished);
+    }
+    tls.transcript.extend(in last.as_slice());
+    let mac = finished_mac(in tls.hs.client.as_slice(), in tls.transcript.as_slice());
+    let reply = finished(in mac.as_slice());
+    tls.traffic = application(in tls.hs.master.as_slice(), in tls.transcript.as_slice());
+    tls.peer_params = params;
+    tls.phase = Phase::TlsComplete;
+    reply
+}
+
+pub fn quic_tls_confirm(
+    inout tls.{phase, scalar, transcript, alpn, peer_params, hs, traffic}: QuicTls
+) eff [Fail[HandshakeError], Ffi[Crypto]] {
+    if tls.phase == Phase::Confirmed {
+        return;
+    }
+    begin_flight(inout tls, Phase::TlsComplete, 0);
+    discard_handshake(inout tls.hs);
+    tls.phase = Phase::Confirmed;
+}
+
+fn append_message(inout transcript: ChunkSeq[u8], inout flight: ChunkSeq[u8], in msg: Slice[u8]) {
+    flight.extend(in msg);
+    transcript.extend(in msg);
+}
+
+// One Ed25519 identity, supplied by the server for its configured name.
+// No output is committed until every message in both flights is ready.
+pub fn quic_tls_server(
+    in hello: Slice[u8],
+    in alpn: Slice[u8],
+    in params: Slice[u8],
+    in client_scid: Slice[u8],
+    in der: Slice[u8],
+    in seed: Slice[u8],
+    inout initial: ChunkSeq[u8],
+    inout flight: ChunkSeq[u8]
+) -> QuicTls eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError]
+] {
+    if hello.len() > MAX_FLIGHT {
+        Fail::raise(HandshakeError::OversizeFlight);
+    }
+    let _ = params_decode(in params, true);
+    let peer = parse_client_hello(in hello, in alpn, ED25519);
+    params_check_peer(
+        in peer.params.as_slice(),
+        false,
+        in client_scid,
+        in "".as_bytes(),
+        false,
+        in "".as_bytes()
+    );
+    let mut tls = start(in alpn, true);
+    let share = public_share(in tls.scalar.as_slice());
+    let nonce = fresh(RANDOM_LEN);
+    let response = server_hello(
+        in nonce.as_slice(),
+        in share.as_slice(),
+        in peer.session_id.as_slice()
+    );
+    tls.transcript.extend(in hello);
+    tls.transcript.extend(in response.as_slice());
+    tls.hs = install_handshake(
+        inout tls.scalar,
+        in tls.transcript.as_slice(),
+        in peer.share.as_slice()
+    );
+    tls.peer_params.extend(in peer.params.as_slice());
+    let mut pending = ChunkSeq::new[u8]();
+    let ext = encrypted_extensions(in alpn, in params);
+    append_message(inout tls.transcript, inout pending, in ext.as_slice());
+    let cert = certificate(in der);
+    append_message(inout tls.transcript, inout pending, in cert.as_slice());
+    let sig = sign_ed25519(true, in seed, in tls.transcript.as_slice());
+    let cv = certificate_verify(ED25519, in sig.as_slice());
+    append_message(inout tls.transcript, inout pending, in cv.as_slice());
+    let mac = finished_mac(in tls.hs.server.as_slice(), in tls.transcript.as_slice());
+    let last = finished(in mac.as_slice());
+    append_message(inout tls.transcript, inout pending, in last.as_slice());
+    if pending.len() > MAX_FLIGHT {
+        Fail::raise(HandshakeError::OversizeFlight);
+    }
+    tls.phase = Phase::AwaitClientFinished;
+    initial.extend(in response.as_slice());
+    flight.extend(in pending.as_slice());
+    tls
+}
+
+pub fn quic_tls_client_finished(
+    inout tls.{phase, scalar, transcript, alpn, peer_params, hs, traffic}: QuicTls,
+    in msg: Slice[u8]
+) eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[HandshakeError]] {
+    begin_flight(inout tls, Phase::AwaitClientFinished, msg.len());
+    let received = parse_finished(in msg);
+    if !verify_finished(
+        in tls.hs.client.as_slice(),
+        in tls.transcript.as_slice(),
+        in received.as_slice()
+    ) {
+        Fail::raise(HandshakeError::BadFinished);
+    }
+    tls.traffic = application(in tls.hs.master.as_slice(), in tls.transcript.as_slice());
+    tls.phase = Phase::TlsComplete;
+    quic_tls_confirm(inout tls);
+}
+
+// Keep the state for the lifetime of each directional traffic secret.
+pub fn packet_sealer(id: u64) -> SealerSt {
+    sealer_new(id, Cipher::Aes128Gcm, 0)
+}
+
+pub fn packet_opener() -> OpenerSt {
+    opener_new(Cipher::Aes128Gcm)
+}
+
+// Consume the application secrets exactly once. A caller must retain
+// this state across key phases to avoid reissuing packet numbers.
+pub fn quic_tls_one_rtt(
+    inout tls.{phase, server, traffic}: QuicTls,
+    id: u64,
+    retire_window_ns: u64
+) -> OneRtt eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr], Fail[HandshakeError]] {
+    if (tls.phase != Phase::TlsComplete && tls.phase != Phase::Confirmed)
+        || tls.traffic.client.len() != HASH_LEN
+    {
+        Fail::raise(HandshakeError::WrongPhase);
+    }
+    let keys = if tls.server {
+        install(
+            in tls.traffic.server.as_slice(),
+            in tls.traffic.client.as_slice(),
+            id,
+            retire_window_ns
+        )
+    } else {
+        install(
+            in tls.traffic.client.as_slice(),
+            in tls.traffic.server.as_slice(),
+            id,
+            retire_window_ns
+        )
+    };
+    discard_traffic(inout tls.traffic);
+    keys
+}
+
+pub fn update_allowed(in tls: QuicTls, in keys: OneRtt) -> bool {
+    permitted(in keys, tls.phase == Phase::Confirmed)
+}
+
+pub fn update_keys(
+    in tls: QuicTls,
+    inout keys.{sealer, send, send_next, state}: OneRtt
+) eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
+    initiate(inout keys, tls.phase == Phase::Confirmed);
+}
+
+pub fn quic_tls_phase(in tls: QuicTls) -> Phase {
+    tls.phase
+}
+
+// The client authenticates the server parameters together with the
+// Finished message. A server waits for the client's Finished as well.
+pub fn quic_tls_peer_parameters(in tls: QuicTls) -> ChunkSeq[u8] eff [Fail[HandshakeError]] {
+    if tls.phase != Phase::TlsComplete && tls.phase != Phase::Confirmed {
+        Fail::raise(HandshakeError::WrongPhase);
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in tls.peer_params.as_slice());
+    bytes
+}
+
+const NS_PER_MS: u64 = 1000000;
+const CLIENT_FIRST_BIDI: u64 = 0;
+const SERVER_FIRST_BIDI: u64 = 1;
+
+// The peer's bidi_remote field governs a stream initiated here. Allocate
+// the entire connection credit once, after validating the peer's flight.
+pub fn quic_tls_first_stream(
+    inout tls.{server, opened_stream, phase, peer_params}: QuicTls,
+    buffer: u64,
+    local_mtu: u64,
+    initial_rtt_ns: u64,
+    history: u64
+) -> StreamPath eff [
+    Fail[TransportParameterError],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[HandshakeError]
+] {
+    if tls.phase != Phase::Confirmed || tls.opened_stream {
+        Fail::raise(HandshakeError::WrongPhase);
+    }
+    let peer = params_decode(in tls.peer_params.as_slice(), !tls.server);
+    if peer.initial_max_streams_bidi == 0 {
+        Fail::raise(HandshakeError::NoBidirectionalCredit);
+    }
+    let mtu = if local_mtu < peer.max_udp_payload_size {
+        local_mtu
+    } else {
+        peer.max_udp_payload_size
+    };
+    let path = stream_path_new(
+        if tls.server {
+            SERVER_FIRST_BIDI
+        } else {
+            CLIENT_FIRST_BIDI
+        },
+        buffer,
+        peer.initial_max_stream_data_bidi_remote,
+        peer.initial_max_data,
+        mtu,
+        peer.max_ack_delay_ms *% NS_PER_MS,
+        wrapping_u8(peer.ack_delay_exponent),
+        initial_rtt_ns,
+        history
+    );
+    tls.opened_stream = true;
+    path
+}
+
+fn handshake_active(phase: Phase) eff [Fail[HandshakeError]] {
+    if phase != Phase::AwaitServerFlight
+        && phase != Phase::AwaitClientFinished
+        && phase != Phase::TlsComplete
+    {
+        Fail::raise(HandshakeError::WrongPhase);
+    }
+}
+
+// Bind the direction and lifetime to the TLS state. Keep a separate
+// packet sealer and opener for each packet number space.
+pub fn quic_tls_seal_handshake(
+    in tls: QuicTls,
+    inout state: SealerSt,
+    pn: u64,
+    inout buf: Slice[u8],
+    pn_offset: u64,
+    payload_len: u64
+) -> u64 eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr], Fail[HandshakeError]] {
+    handshake_active(tls.phase);
+    if tls.server {
+        seal_packet(inout state, in tls.hs.server.as_slice(), pn, inout buf, pn_offset, payload_len)
+    } else {
+        seal_packet(inout state, in tls.hs.client.as_slice(), pn, inout buf, pn_offset, payload_len)
+    }
+}
+
+pub fn quic_tls_peek_handshake(
+    in tls: QuicTls,
+    inout buf: Slice[u8],
+    pn_offset: u64
+) -> Unprot eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr], Fail[HandshakeError]] {
+    handshake_active(tls.phase);
+    if tls.server {
+        peek_packet(in tls.hs.client.as_slice(), inout buf, pn_offset)
+    } else {
+        peek_packet(in tls.hs.server.as_slice(), inout buf, pn_offset)
+    }
+}
+
+pub fn quic_tls_open_handshake(
+    in tls: QuicTls,
+    inout state: OpenerSt,
+    pn: u64,
+    inout buf: Slice[u8],
+    pn_offset: u64
+) -> Opened eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr], Fail[HandshakeError]] {
+    handshake_active(tls.phase);
+    if tls.server {
+        open_packet(inout state, in tls.hs.client.as_slice(), pn, inout buf, pn_offset)
+    } else {
+        open_packet(inout state, in tls.hs.server.as_slice(), pn, inout buf, pn_offset)
+    }
+}

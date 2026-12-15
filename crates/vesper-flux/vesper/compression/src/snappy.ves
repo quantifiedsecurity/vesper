@@ -1,0 +1,185 @@
+// Snappy raw streams and the Xerial envelope used by Kafka's Java client.
+// Each raw block restarts the dictionary. The decoder accepts all three
+// offset widths, including 32-bit offsets in unframed streams.
+use self::CompressionError;
+use self::compression::{
+    MIN_RUN, WORD, MAX_WORD, SHORT_OFFSET_MAX, OCTET, require_room, require_bytes, put_le, read_le,
+    byte_at, hash_table, find_run, match_copy
+};
+
+const XERIAL_MAGIC: u64 = 0x00595050414e5382;
+const MAGIC_SIZE: u64 = 8;
+const XERIAL_VERSION: u64 = 1;
+const XERIAL_COMPATIBLE: u64 = 1;
+const XERIAL_HEADER: u64 = MAGIC_SIZE + WORD + WORD;
+const BLOCK_SIZE: u64 = 32768;
+const VARINT_BITS: u64 = 7;
+const MORE: u64 = 128;
+const MAX_VARINT: u64 = 5;
+const TAG_BITS: u64 = 2;
+const TAG_MASK: u64 = 3;
+const SHORT_LITERAL_MAX: u64 = 60;
+const LITERAL_BASE: u64 = SHORT_LITERAL_MAX - 1;
+const COPY_SHORT: u64 = 1;
+const COPY_NORMAL: u64 = 2;
+const COPY_LONG: u64 = 3;
+const COPY_MAX: u64 = 64;
+const SHORT_LENGTH_MASK: u64 = 7;
+const SHORT_OFFSET_MASK: u64 = 224;
+const OFFSET_SHIFT: u64 = 3;
+const LOW_BYTE: u64 = 255;
+const SHORT_WORD: u64 = 2;
+
+fn put_be_word(inout dst: ChunkSeq[u8], value: u64) {
+    for i in 0..WORD {
+        dst.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32((WORD -% 1 -% i) *% OCTET))));
+    }
+}
+
+fn encode_literals(inout dst: ChunkSeq[u8], in src: Slice[u8]) {
+    let n = src.len();
+    if n == 0 {
+        return;
+    }
+    if n <= SHORT_LITERAL_MAX {
+        dst.push(wrapping_u8((n -% 1) << TAG_BITS));
+    } else {
+        let width: u64 = if n -% 1 <= LOW_BYTE { 1 } else { SHORT_WORD };
+        dst.push(wrapping_u8((LITERAL_BASE +% width) << TAG_BITS));
+        put_le(inout dst, n -% 1, width);
+    }
+    dst.extend(in src);
+}
+
+fn encode_raw(in src: Slice[u8]) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::new[u8]();
+    let mut size = src.len();
+    while size >= MORE {
+        dst.push(wrapping_u8(size | MORE));
+        size = size >> VARINT_BITS;
+    }
+    dst.push(wrapping_u8(size));
+    let mut table = hash_table();
+    let mut at: u64 = 0;
+    let mut first = at;
+    while at +% MIN_RUN <= src.len() {
+        let (distance, n) = find_run(inout table, in src, at, src.len(), SHORT_OFFSET_MAX);
+        if n == 0 {
+            at = at +% 1;
+        } else {
+            encode_literals(inout dst, in src[first..at]);
+            let mut remaining = n;
+            while remaining > 0 {
+                let run = if remaining < COPY_MAX {
+                    remaining
+                } else {
+                    COPY_MAX
+                };
+                dst.push(wrapping_u8(((run -% 1) << TAG_BITS) | COPY_NORMAL));
+                put_le(inout dst, distance, SHORT_WORD);
+                remaining = remaining -% run;
+            }
+            at = at +% n;
+            first = at;
+        }
+    }
+    encode_literals(inout dst, in src[first..src.len()]);
+    dst
+}
+
+pub fn encode_xerial(in src: Slice[u8]) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::new[u8]();
+    put_le(inout dst, XERIAL_MAGIC, MAGIC_SIZE);
+    put_be_word(inout dst, XERIAL_VERSION);
+    put_be_word(inout dst, XERIAL_COMPATIBLE);
+    let mut at: u64 = 0;
+    while at < src.len() {
+        let end = if src.len() -% at < BLOCK_SIZE {
+            src.len()
+        } else {
+            at +% BLOCK_SIZE
+        };
+        let block = encode_raw(in src[at..end]);
+        put_be_word(inout dst, block.len());
+        dst.extend(in block.as_slice());
+        at = end;
+    }
+    dst
+}
+
+fn raw_header(in src: Slice[u8]) -> (u64, u64) eff [Fail[CompressionError]] {
+    let mut size: u64 = 0;
+    for i in 0..MAX_VARINT {
+        require_bytes(in src, i, 1);
+        let octet = byte_at(in src, i);
+        size = size | wrapping_shl_u64(octet & (MORE -% 1), wrapping_u32(i *% VARINT_BITS));
+        if octet < MORE && size <= MAX_WORD {
+            return (size, i +% 1);
+        }
+    }
+    Fail::raise(CompressionError::CorruptBatch)
+}
+
+fn decode_raw(inout dst: ChunkSeq[u8], in src: Slice[u8], limit: u64) eff [Fail[CompressionError]] {
+    let (size, first) = raw_header(in src);
+    let floor = dst.len();
+    require_room(floor, size, limit);
+    let end = floor +% size;
+    let mut at = first;
+    while at < src.len() {
+        let tag = byte_at(in src, at);
+        at = at +% 1;
+        let kind = tag & TAG_MASK;
+        let value = tag >> TAG_BITS;
+        if kind == 0 {
+            let mut n = value +% 1;
+            if value >= SHORT_LITERAL_MAX {
+                let width = value -% LITERAL_BASE;
+                n = read_le(in src, at, width) +% 1;
+                at = at +% width;
+            }
+            require_bytes(in src, at, n);
+            if n > end -% dst.len() {
+                Fail::raise(CompressionError::CorruptBatch);
+            }
+            dst.extend(in src[at..at +% n]);
+            at = at +% n;
+        } else {
+            let width = if kind == COPY_LONG { WORD } else { kind };
+            let mut distance = read_le(in src, at, width);
+            at = at +% width;
+            let mut n = value +% 1;
+            if kind == COPY_SHORT {
+                n = (value & SHORT_LENGTH_MASK) +% MIN_RUN;
+                distance = distance | ((tag & SHORT_OFFSET_MASK) << OFFSET_SHIFT);
+            }
+            if n > end -% dst.len() {
+                Fail::raise(CompressionError::CorruptBatch);
+            }
+            match_copy(inout dst, floor, distance, n, end);
+        }
+    }
+    if dst.len() != end {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+}
+
+pub fn decode_snappy(in src: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
+    let mut dst = ChunkSeq::new[u8]();
+    if src.try_read_u64_le(0).unwrap_or(0) != XERIAL_MAGIC {
+        decode_raw(inout dst, in src, limit);
+        return dst;
+    }
+    // Match the broker client, which skips both version fields.
+    require_bytes(in src, 0, XERIAL_HEADER);
+    let mut at = XERIAL_HEADER;
+    while at < src.len() {
+        require_bytes(in src, at, WORD);
+        let n = widen_u64(src.try_read_u32_be(at).unwrap_or(0));
+        at = at +% WORD;
+        require_bytes(in src, at, n);
+        decode_raw(inout dst, in src[at..at +% n], limit);
+        at = at +% n;
+    }
+    dst
+}

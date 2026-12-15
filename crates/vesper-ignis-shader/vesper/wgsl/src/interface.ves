@@ -1,0 +1,355 @@
+use super::layout::{Standard, record, append_member, array_layout, scalar};
+use super::lexer::{Lexer, Token, Bad, require};
+use super::spirv::{
+    OP_TYPE_ARRAY, OP_TYPE_RUNTIME_ARRAY, OP_TYPE_STRUCT, OP_TYPE_POINTER, OP_CONSTANT, OP_VARIABLE,
+    OP_DECORATE, OP_MEMBER_DECORATE, UINT, FLOAT, VEC3, INPUT, WORKGROUP, PUSH, STORAGE, BLOCK,
+    STRIDE, BUILTIN, NON_WRITABLE, BINDING, DESCRIPTOR_SET, OFFSET, WORKGROUP_ID, GLOBAL_ID,
+    LOCAL_INDEX, instruction, op2, op3, op4
+};
+
+const MAX_INSTRUCTION_WORDS: u64 = 0xffff;
+const TYPE_STRUCT_PREFIX: u32 = 2;
+pub const OPEN_BLOCK: Str = "{";
+pub const CLOSE_BLOCK: Str = "}";
+pub const MAX_GROUP: u32 = 1024;
+pub const VECTOR_WIDTH: u32 = 3;
+pub const MAX_NESTING: u32 = 96;
+pub const FLOAT_ONE: u32 = 0x3f800000;
+pub const FLOAT_MAX: u32 = 0x7f7fffff;
+pub const SOURCE_ARG: u64 = 1;
+pub const OUTPUT_ARG: u64 = 2;
+
+pub copy struct Value {
+    pub id: u32,
+    pub ty: u32
+}
+
+pub copy enum Role {
+    Local,
+    Constant,
+    Helper,
+    Buffer,
+    Shared,
+    Parameter,
+    Invocation,
+    ReadOnly
+}
+
+pub copy struct Symbol {
+    pub name: Token,
+    pub value: Value,
+    pub role: Role,
+    pub arity: u32
+}
+
+pub copy struct Pointer {
+    ty: u32,
+    storage: u32,
+    id: u32
+}
+
+pub struct Compiler {
+    pub lex: Lexer,
+    pub depth: u32,
+    pub bound: u32,
+    pub symbols: ChunkSeq[Symbol],
+    pub pointers: ChunkSeq[Pointer],
+    pub header: ChunkSeq[u32],
+    pub annotations: ChunkSeq[u32],
+    pub declarations: ChunkSeq[u32],
+    pub functions: ChunkSeq[u32],
+    pub locals: ChunkSeq[u32],
+    pub body: ChunkSeq[u32],
+    pub inputs: ChunkSeq[u32],
+    pub params: u32,
+    pub param_name: Token,
+    pub param_type: Token,
+    pub bindings: u32,
+    pub entry: bool,
+    pub result: u32,
+    pub block_id: u32,
+    pub terminated: bool,
+}
+
+pub fn typecheck(condition: bool) eff [Fail[Bad]] {
+    if !condition {
+        Fail::raise(Bad::Type);
+    }
+}
+
+pub fn fresh(inout bound: u32) -> u32 {
+    let id = bound;
+    bound = id +% 1;
+    id
+}
+
+pub fn parse_scalar(inout lex: Lexer) -> u32 eff [Fail[Bad]] {
+    if lex.take(in "u32") {
+        return UINT;
+    }
+    lex.expect(in "f32");
+    FLOAT
+}
+
+pub fn declare(
+    in lex: Lexer,
+    inout symbols: ChunkSeq[Symbol],
+    name: Token,
+    value: Value,
+    role: Role,
+    arity: u32
+) eff [Fail[Bad]] {
+    let mut i: u64 = 0;
+    while i < symbols.len() {
+        let old = match symbols.try_get(i) {
+            Option::Some(s) => s,
+            Option::None => Fail::raise(Bad::Name),
+        };
+        if lex.same(name, old.name) && (role == Role::Parameter) == (old.role == Role::Parameter) {
+            Fail::raise(Bad::Duplicate);
+        }
+        i = i +% 1;
+    }
+    symbols.push(Symbol { name, value, role, arity });
+}
+
+pub fn type_pointer(
+    inout c.{pointers, bound, declarations}: Compiler,
+    storage: u32,
+    ty: u32
+) -> u32 {
+    let mut i: u64 = 0;
+    while i < c.pointers.len() {
+        match c.pointers.try_get(i) {
+            Option::Some(p) => {
+                if p.ty == ty && p.storage == storage {
+                    return p.id;
+                }
+            },
+            Option::None => break,
+        };
+        i = i +% 1;
+    }
+    let id = fresh(inout c.bound);
+    op3(inout c.declarations, OP_TYPE_POINTER, id, storage, ty);
+    c.pointers.push(Pointer { ty, storage, id });
+    id
+}
+
+pub fn literal(inout c.{bound, declarations}: Compiler, ty: u32, bits: u32) -> Value {
+    let id = fresh(inout c.bound);
+    op3(inout c.declarations, OP_CONSTANT, ty, id, bits);
+    Value { id, ty }
+}
+
+pub fn structure(
+    inout c.{annotations, bound, declarations, lex, param_type, params, symbols}: Compiler
+) eff [Fail[Bad]] {
+    require(c.param_type.end == 0);
+    c.param_type = c.lex.ident();
+    c.lex.expect(in OPEN_BLOCK);
+    let ty = fresh(inout c.bound);
+    c.params = ty;
+    let mut layout = record();
+    // Reserve the OpTypeStruct header and patch its word count once
+    // the last member is known. Parsing scalar fields emits no types.
+    let start = c.declarations.len();
+    c.declarations.push(0);
+    c.declarations.push(ty);
+    let mut index: u32 = 0;
+    loop {
+        if c.lex.take(in CLOSE_BLOCK) {
+            break;
+        }
+        let field = c.lex.ident();
+        c.lex.expect(in ":");
+        let kind = parse_scalar(inout c.lex);
+        declare(
+            in c.lex,
+            inout c.symbols,
+            field,
+            Value { id: index, ty: kind },
+            Role::Parameter,
+            0
+        );
+        c.declarations.push(kind);
+        op4(
+            inout c.annotations,
+            OP_MEMBER_DECORATE,
+            ty,
+            index,
+            OFFSET,
+            append_member(inout layout, scalar())
+        );
+        index = index +% 1;
+        if !c.lex.take(in ",") {
+            c.lex.expect(in CLOSE_BLOCK);
+            break;
+        }
+    }
+    let width = c.declarations.len() -% start;
+    require(width > widen_u64(TYPE_STRUCT_PREFIX) && width <= MAX_INSTRUCTION_WORDS);
+    op2(inout c.annotations, OP_DECORATE, ty, BLOCK);
+    c.declarations.try_set(start, instruction(OP_TYPE_STRUCT, wrapping_u32(width)));
+}
+
+fn global(inout c.{bound, declarations, pointers}: Compiler, storage: u32, ty: u32) -> u32 {
+    let ptr = type_pointer(inout c, storage, ty);
+    let id = fresh(inout c.bound);
+    op3(inout c.declarations, OP_VARIABLE, ptr, id, storage);
+    id
+}
+
+impl Compiler {
+    pub fn lookup(in self, name: Token, field: bool) -> Symbol eff [Fail[Bad]] {
+        let mut i = self.symbols.len();
+        while i > 0 {
+            i = i -% 1;
+            let symbol = match self.symbols.try_get(i) {
+                Option::Some(s) => s,
+                Option::None => Fail::raise(Bad::Name),
+            };
+            if self.lex.same(name, symbol.name) && (symbol.role == Role::Parameter) == field {
+                return symbol;
+            }
+        }
+        Fail::raise(Bad::Name)
+    }
+}
+
+pub fn variable(
+    inout c.{
+        annotations,
+        bindings,
+        bound,
+        declarations,
+        lex,
+        param_name,
+        params,
+        pointers,
+        symbols
+    }: Compiler,
+    param_type: Token,
+    buffer: bool
+) eff [Fail[Bad]] {
+    if buffer {
+        c.lex.expect(in "group");
+        c.lex.expect(in "(");
+        require(c.lex.uint() == 0);
+        c.lex.expect(in ")");
+        c.lex.expect(in "@");
+        c.lex.expect(in "binding");
+        c.lex.expect(in "(");
+        let slot = c.lex.uint();
+        require(slot == c.bindings);
+        c.lex.expect(in ")");
+        c.lex.expect(in "var");
+    }
+    c.lex.expect(in "<");
+    let mut role = Role::Shared;
+    if buffer {
+        c.lex.expect(in "storage");
+        c.lex.expect(in ",");
+        if c.lex.take(in "read") {
+            role = Role::ReadOnly;
+        } else {
+            c.lex.expect(in "read_write");
+            role = Role::Buffer;
+        }
+    } else if c.lex.take(in "immediate") {
+        c.lex.expect(in ">");
+        require(c.param_name.end == 0 && c.params != 0);
+        c.param_name = c.lex.ident();
+        c.lex.expect(in ":");
+        let ty = c.lex.ident();
+        typecheck(c.lex.same(ty, param_type));
+        c.lex.expect(in ";");
+        let structure = c.params;
+        c.params = global(inout c, PUSH, structure);
+        return;
+    }
+    if !buffer {
+        c.lex.expect(in "workgroup");
+    }
+    c.lex.expect(in ">");
+    let name = c.lex.ident();
+    c.lex.expect(in ":");
+    let array = c.lex.take(in "array");
+    if array {
+        c.lex.expect(in "<");
+    }
+    let ty = parse_scalar(inout c.lex);
+    let mut object = ty;
+    if buffer {
+        require(array);
+        let runtime = fresh(inout c.bound);
+        object = fresh(inout c.bound);
+        op2(inout c.declarations, OP_TYPE_RUNTIME_ARRAY, runtime, ty);
+        op2(inout c.declarations, OP_TYPE_STRUCT, object, runtime);
+        op3(
+            inout c.annotations,
+            OP_DECORATE,
+            runtime,
+            STRIDE,
+            array_layout(Standard::Std430, scalar(), 1).stride
+        );
+        op2(inout c.annotations, OP_DECORATE, object, BLOCK);
+        op4(inout c.annotations, OP_MEMBER_DECORATE, object, 0, OFFSET, 0);
+        if role == Role::ReadOnly {
+            op3(inout c.annotations, OP_MEMBER_DECORATE, object, 0, NON_WRITABLE);
+        }
+    } else if array {
+        c.lex.expect(in ",");
+        let n = c.lex.uint();
+        require(n > 0);
+        let count = literal(inout c, UINT, n);
+        object = fresh(inout c.bound);
+        op3(inout c.declarations, OP_TYPE_ARRAY, object, ty, count.id);
+    }
+    if array {
+        c.lex.expect(in ">");
+    }
+    c.lex.expect(in ";");
+    let storage = if buffer { STORAGE } else { WORKGROUP };
+    let id = global(inout c, storage, object);
+    if buffer {
+        op3(inout c.annotations, OP_DECORATE, id, DESCRIPTOR_SET, 0);
+        op3(inout c.annotations, OP_DECORATE, id, BINDING, c.bindings);
+        c.bindings = c.bindings +% 1;
+    }
+    let arity: u32 = if array { 1 } else { 0 };
+    declare(in c.lex, inout c.symbols, name, Value { id, ty }, role, arity);
+}
+
+pub fn input(
+    inout c.{annotations, bound, declarations, inputs, lex, pointers, symbols}: Compiler
+) eff [Fail[Bad]] {
+    c.lex.expect(in "@");
+    c.lex.expect(in "builtin");
+    c.lex.expect(in "(");
+    let builtin = if c.lex.take(in "global_invocation_id") {
+        GLOBAL_ID
+    } else if c.lex.take(in "local_invocation_index") {
+        LOCAL_INDEX
+    } else {
+        c.lex.expect(in "workgroup_id");
+        WORKGROUP_ID
+    };
+    c.lex.expect(in ")");
+    let name = c.lex.ident();
+    c.lex.expect(in ":");
+    let ty = if builtin == LOCAL_INDEX {
+        c.lex.expect(in "u32");
+        UINT
+    } else {
+        c.lex.expect(in "vec3");
+        c.lex.expect(in "<");
+        c.lex.expect(in "u32");
+        c.lex.expect(in ">");
+        VEC3
+    };
+    let id = global(inout c, INPUT, ty);
+    op3(inout c.annotations, OP_DECORATE, id, BUILTIN, builtin);
+    c.inputs.push(id);
+    declare(in c.lex, inout c.symbols, name, Value { id, ty }, Role::Invocation, 0);
+}

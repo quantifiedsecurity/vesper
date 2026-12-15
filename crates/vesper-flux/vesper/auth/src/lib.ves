@@ -1,0 +1,230 @@
+// @export abi 4
+use @vesper/flux::{
+    KwErr, kw_req_sasl_authenticate, kw_req_sasl_handshake, kw_resp_header, kw_resp_lead_code,
+    kw_resp_sasl_authenticate
+};
+use @vesper/flux-sasl::{
+    SaslError, ScramProof, plain, scram_first, scram_nonce, scram_respond, scram_verify
+};
+
+// One exchange per encrypted connection. The caller transports a complete
+// request and supplies the corresponding reply without its length prefix.
+const SASL_VERSION: i64 = 1;
+const PLAIN: Str = "PLAIN";
+const SHA256: Str = "SCRAM-SHA-256";
+const SHA512: Str = "SCRAM-SHA-512";
+const WAIT_HANDSHAKE: u64 = 0;
+const WAIT_PLAIN: u64 = 1;
+const WAIT_CHALLENGE: u64 = 2;
+const WAIT_VERIFIER: u64 = 3;
+const TERMINAL: u64 = 4;
+const LAST_START_ID: i64 = 2147483645;
+
+pub copy enum Mechanism {
+    Plain,
+    Scram256,
+    Scram512
+}
+
+pub copy enum AuthError {
+    FinishedExchange,
+    BadCorrelation,
+    UnexpectedPayload,
+    BrokerError {
+        error: KwErr
+    },
+    MechanismError {
+        error: SaslError
+    }
+}
+
+pub struct Auth {
+    mechanism: Mechanism,
+    phase: u64,
+    correlation: i64,
+    client: ChunkSeq[u8],
+    user: ChunkSeq[u8],
+    nonce: ChunkSeq[u8],
+    proof: ScramProof,
+    max_rounds: u64
+}
+
+fn copy_bytes(in src: Slice[u8]) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::with_capacity[u8](src.len());
+    dst.extend(in src);
+    dst
+}
+
+pub fn auth_start(
+    mechanism: Mechanism,
+    correlation: i64,
+    in client: Slice[u8],
+    in user: Slice[u8],
+    max_rounds: u64,
+    inout request: ChunkSeq[u8]
+) -> Auth eff [Fail[AuthError]] {
+    // A handshake followed by at most two SaslAuthenticate requests.
+    if correlation < 0 || correlation > LAST_START_ID {
+        Fail::raise(AuthError::BadCorrelation);
+    }
+    let name = match mechanism {
+        Mechanism::Plain => PLAIN,
+        Mechanism::Scram256 => SHA256,
+        Mechanism::Scram512 => SHA512,
+    };
+    request = handle Fail[KwErr] in {
+        kw_req_sasl_handshake(SASL_VERSION, correlation, in client, in name.as_bytes())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(AuthError::BrokerError { error }),
+    };
+    Auth {
+        mechanism,
+        phase: WAIT_HANDSHAKE,
+        correlation,
+        client: copy_bytes(in client),
+        user: copy_bytes(in user),
+        nonce: ChunkSeq::new[u8](),
+        proof: ScramProof {
+            client_final: ChunkSeq::new[u8](),
+            expected_verifier: ChunkSeq::new[u8]()
+        },
+        max_rounds
+    }
+}
+
+fn advance(
+    inout state: Auth,
+    phase: u64,
+    in reply: Slice[u8],
+    in password: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[KwErr], Fail[SaslError], Fail[AuthError]] {
+    let at = kw_resp_header(in reply, state.correlation, false);
+    let body = reply[at..reply.len()];
+    let mut message = ChunkSeq::new[u8]();
+    let mut next = WAIT_PLAIN;
+    if phase == WAIT_HANDSHAKE {
+        kw_resp_lead_code(in body);
+        if state.mechanism == Mechanism::Plain {
+            message = plain(in state.user.as_slice(), in password);
+        } else {
+            state.nonce = scram_nonce();
+            message = scram_first(in state.user.as_slice(), in state.nonce.as_slice());
+            next = WAIT_CHALLENGE;
+        }
+    } else {
+        let span = kw_resp_sasl_authenticate(in body);
+        let start = wrapping_u64(span.try_get(0).unwrap_or(0));
+        let size = wrapping_u64(span.try_get(1).unwrap_or(0));
+        let payload = body[start..start +% size];
+        if phase == WAIT_PLAIN {
+            if size != 0 {
+                Fail::raise(AuthError::UnexpectedPayload);
+            }
+            return message;
+        }
+        if phase == WAIT_VERIFIER {
+            scram_verify(in state.proof, in payload);
+            return message;
+        }
+        state
+            .proof = scram_respond(
+                state.mechanism == Mechanism::Scram512,
+                in state.user.as_slice(),
+                in password,
+                in state.nonce.as_slice(),
+                in payload,
+                state.max_rounds
+            );
+        message.extend(in state.proof.client_final.as_slice());
+        next = WAIT_VERIFIER;
+    }
+    state.correlation = state.correlation +% 1;
+    let request = kw_req_sasl_authenticate(
+        SASL_VERSION,
+        state.correlation,
+        in state.client.as_slice(),
+        in message.as_slice()
+    );
+    state.phase = next;
+    request
+}
+
+// Give the inner handler a concrete result type at the function boundary
+// so both the reference compiler and Stage 2 can lay out the error.
+fn mechanism_step(
+    inout state: Auth,
+    phase: u64,
+    in reply: Slice[u8],
+    in password: Slice[u8]
+) -> Result[ChunkSeq[u8], SaslError] eff [Ffi[Crypto], Fail[KwErr], Fail[AuthError]] {
+    handle Fail[SaslError] in {
+        advance(inout state, phase, in reply, in password)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    }
+}
+
+// An empty request means success. An error permanently ends the exchange.
+pub fn auth_next(
+    inout state: Auth,
+    in reply: Slice[u8],
+    in password: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[AuthError]] {
+    let phase = state.phase;
+    if phase >= TERMINAL {
+        Fail::raise(AuthError::FinishedExchange);
+    }
+    state.phase = TERMINAL;
+    let outcome: Result[ChunkSeq[u8], SaslError] = handle Fail[KwErr] in {
+        mechanism_step(inout state, phase, in reply, in password)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(AuthError::BrokerError { error }),
+    };
+    match outcome {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(AuthError::MechanismError { error }),
+    }
+}
+
+test {
+    fn test_rejected_handshake_is_terminal() -> bool eff [Ffi[Crypto]] {
+        let mut request = ChunkSeq::new[u8]();
+        let mut reply = ChunkSeq::new[u8]();
+        // The broker echoes a different correlation ID.
+        reply.resize(6, 0);
+        handle Fail[AuthError] in {
+            let mut state = auth_start(
+                Mechanism::Plain,
+                1,
+                in "client".as_bytes(),
+                in "alice".as_bytes(),
+                0,
+                inout request
+            );
+            let rejected = handle Fail[AuthError] in {
+                let _ = auth_next(inout state, in reply.as_slice(), in "secret".as_bytes());
+                false
+            } with {
+                return value => value,
+                raise(error, _) => match error {
+                    AuthError::BrokerError { error: _ } => true,
+                    _ => false,
+                },
+            };
+            let closed = handle Fail[AuthError] in {
+                let _ = auth_next(inout state, in reply.as_slice(), in "secret".as_bytes());
+                false
+            } with {
+                return value => value,
+                raise(error, _) => error == AuthError::FinishedExchange,
+            };
+            rejected && closed
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+}

@@ -1,0 +1,275 @@
+// Decode an OTAP Schema and reconstruct its V5 FlatBuffer. Column order
+// is preorder, as in the FieldNode vector. Dictionary values have their
+// own layout. A record contains only indices for an encoded column.
+use self::flat::{
+    BYTE, SHORT, WORD, LONG, FIRST, SECOND, THIRD, FOURTH, FIFTH, SIXTH, SEVENTH, Error, check,
+    scalar, target, vector, text_range, follow
+};
+use @vesper/beacon-arrow::fb::Fb;
+use @vesper/beacon-arrow::ipc::{schema_message, key_value};
+
+const MAX_FIELDS: u64 = 64;
+const MAX_DEPTH: u64 = 4;
+const MAX_FIXED: u64 = 64;
+const MAX_ENTRIES: u64 = 256;
+const MAX_NAMES: u64 = 1048576;
+const BITS: u64 = 8;
+const NANOS: u64 = 3;
+const MILLIS: u64 = 1;
+const SINGLE: u64 = 1;
+const DOUBLE: u64 = 2;
+
+pub enum Type: u64 {
+    Integer = 2,
+    Floating = 3,
+    Binary = 4,
+    Utf8 = 5,
+    Boolean = 6,
+    Timestamp = 10,
+    List = 12,
+    Structure = 13,
+    FixedBinary = 15,
+    Duration = 18,
+}
+
+pub copy struct Column {
+    tag: u64,
+    width: u64,
+    depth: u64,
+    dictionary: bool,
+    id: u64,
+    key_width: u64,
+    signed: bool,
+    loaded: bool,
+    cardinality: u64
+}
+
+pub struct Layout {
+    cols: ChunkSeq[Column],
+    remaining: u64
+}
+
+pub fn empty() -> Layout {
+    Layout { cols: ChunkSeq::new[Column](), remaining: MAX_NAMES }
+}
+
+fn string(
+    in b: Slice[u8],
+    t: u64,
+    slot: u64,
+    inout fb: Fb,
+    inout l: Layout
+) -> u64 eff [Fail[Error]] {
+    let r = text_range(in b, t, slot);
+    check(r.len <= l.remaining);
+    l.remaining = l.remaining -% r.len;
+    fb.create_string(in b[r.start..r.start +% r.len])
+}
+
+fn metadata(
+    in b: Slice[u8],
+    t: u64,
+    slot: u64,
+    inout fb: Fb,
+    inout l: Layout
+) -> u64 eff [Fail[Error]] {
+    let entries = vector(in b, t, slot, WORD);
+    if entries.start == 0 {
+        return 0;
+    }
+    check(entries.len <= MAX_ENTRIES);
+    let mut offsets = ChunkSeq::new[u64]();
+    for i in 0..entries.len {
+        let item = follow(in b, entries.start +% i *% WORD);
+        let k = text_range(in b, item, FIRST);
+        let v = text_range(in b, item, SECOND);
+        check(k.len +% v.len <= l.remaining);
+        l.remaining = l.remaining -% k.len -% v.len;
+        offsets.push(key_value(
+            inout fb,
+            in b[k.start..k.start +% k.len],
+            in b[v.start..v.start +% v.len]
+        ));
+    }
+    fb.create_offsets(in offsets)
+}
+
+fn integer(in b: Slice[u8], t: u64, inout fb: Fb) -> (u64, u64, bool) eff [Fail[Error]] {
+    check(t != 0);
+    let bits = scalar(in b, t, FIRST, WORD, 0);
+    let sign = scalar(in b, t, SECOND, BYTE, 0);
+    let width = bits / BITS;
+    check(bits % BITS == 0 && (width == BYTE || width == SHORT || width == WORD || width == LONG));
+    check(sign <= 1);
+    let begin = fb.start_table();
+    fb.add_scalar(SECOND, sign, BYTE, 0);
+    fb.add_scalar(FIRST, bits, WORD, 0);
+    (fb.end_table(begin), width, sign == 1)
+}
+
+fn value(
+    in b: Slice[u8],
+    t: u64,
+    tag: u64,
+    inout fb: Fb,
+    inout l: Layout
+) -> (u64, u64) eff [Fail[Error]] {
+    check(t != 0);
+    if tag == Type::Integer {
+        let (object, width, _sign) = integer(in b, t, inout fb);
+        return (object, width);
+    }
+    let mut zone: u64 = 0;
+    if tag == Type::Timestamp {
+        if target(in b, t, SECOND) != 0 {
+            zone = string(in b, t, SECOND, inout fb, inout l);
+        } else {
+            let _ = fb.create_string(in "".as_bytes());
+        }
+    }
+    let start = fb.start_table();
+    let mut width: u64 = 0;
+    if tag == Type::Floating {
+        let precision = scalar(in b, t, FIRST, SHORT, 0);
+        check(precision == SINGLE || precision == DOUBLE);
+        fb.add_scalar(FIRST, precision, SHORT, 0);
+        width = if precision == SINGLE { WORD } else { LONG };
+    } else if tag == Type::FixedBinary {
+        width = scalar(in b, t, FIRST, WORD, 0);
+        check(width > 0 && width <= MAX_FIXED);
+        fb.add_scalar(FIRST, width, WORD, 0);
+    } else if tag == Type::Timestamp || tag == Type::Duration {
+        let default = if tag == Type::Timestamp { 0 } else { MILLIS };
+        let unit = scalar(in b, t, FIRST, SHORT, default);
+        check(unit <= NANOS);
+        fb.add_scalar(FIRST, unit, SHORT, default);
+        if zone != 0 {
+            fb.add_offset(SECOND, zone);
+        }
+        width = LONG;
+    } else {
+        check(
+            tag == Type::Utf8
+                || tag == Type::Binary
+                || tag == Type::Boolean
+                || tag == Type::List
+                || tag == Type::Structure
+        );
+        let _ = scalar(in b, t, FIRST, BYTE, 0);
+    }
+    (fb.end_table(start), width)
+}
+
+pub fn dictionary(in l: Layout, id: u64) -> u64 {
+    for i in 0..l.cols.len() {
+        match l.cols.try_get(i) {
+            Option::Some(c) => {
+                if c.dictionary && c.id == id {
+                    return i;
+                }
+            },
+            Option::None => break,
+        }
+    }
+    l.cols.len()
+}
+
+fn field(
+    in b: Slice[u8],
+    t: u64,
+    depth: u64,
+    inout fb: Fb,
+    inout l: Layout
+) -> u64 eff [Fail[Error]] {
+    check(depth <= MAX_DEPTH && l.cols.len() < MAX_FIELDS);
+    let meta = metadata(in b, t, SEVENTH, inout fb, inout l);
+    let name = string(in b, t, FIRST, inout fb, inout l);
+    let nullable = scalar(in b, t, SECOND, BYTE, 0);
+    check(nullable <= 1);
+    let tag = scalar(in b, t, THIRD, BYTE, 0);
+    let spec = target(in b, t, FOURTH);
+    let dict = target(in b, t, FIFTH);
+    let children = vector(in b, t, SIXTH, WORD);
+    let nested = tag == Type::List || tag == Type::Structure;
+    check(children.len <= MAX_FIELDS && (nested || children.len == 0));
+    check(tag != Type::List || children.len == 1);
+    check(dict == 0 || (!nested && tag != Type::Boolean));
+    let mut col = Column {
+        tag,
+        width: 0,
+        depth,
+        dictionary: dict != 0,
+        id: 0,
+        key_width: 0,
+        signed: false,
+        loaded: false,
+        cardinality: 0
+    };
+    let index = l.cols.len();
+    l.cols.push(col);
+    let mut child = ChunkSeq::new[u64]();
+    for i in 0..children.len {
+        let entry = follow(in b, children.start +% i *% WORD);
+        child.push(field(in b, entry, depth +% 1, inout fb, inout l));
+    }
+    // arrow-ipc builds the empty vector before numeric type tables.
+    let numeric = tag == Type::Integer || tag == Type::Floating;
+    let mut refs: u64 = 0;
+    if numeric {
+        refs = fb.create_offsets(in child);
+    }
+    let (object, width) = value(in b, spec, tag, inout fb, inout l);
+    col.width = width;
+    if !numeric {
+        refs = fb.create_offsets(in child);
+    }
+    let mut descriptor: u64 = 0;
+    if dict != 0 {
+        col.id = scalar(in b, dict, FIRST, LONG, 0);
+        let key = target(in b, dict, SECOND);
+        let (int_at, key_width, sign) = integer(in b, key, inout fb);
+        col.key_width = key_width;
+        col.signed = sign;
+        let order = scalar(in b, dict, THIRD, BYTE, 0);
+        check(order <= 1 && scalar(in b, dict, FOURTH, SHORT, 0) == 0);
+        let begin = fb.start_table();
+        fb.add_scalar(FIRST, col.id, LONG, 0);
+        fb.add_offset(SECOND, int_at);
+        fb.add_scalar(THIRD, order, BYTE, 0);
+        descriptor = fb.end_table(begin);
+        for previous in 0..index {
+            match l.cols.try_get(previous) {
+                Option::Some(v) => check(!v.dictionary || v.id != col.id),
+                Option::None => check(false),
+            }
+        }
+    }
+    l.cols.try_set(index, col);
+    let begin = fb.start_table();
+    fb.add_offset(FIRST, name);
+    if descriptor != 0 {
+        fb.add_offset(FIFTH, descriptor);
+    }
+    fb.add_scalar(THIRD, tag, BYTE, 0);
+    fb.add_scalar(SECOND, nullable, BYTE, 0);
+    fb.add_offset(SIXTH, refs);
+    fb.add_offset(FOURTH, object);
+    if meta != 0 {
+        fb.add_offset(SEVENTH, meta);
+    }
+    fb.end_table(begin)
+}
+
+pub fn schema(in b: Slice[u8], root: u64, inout fb: Fb, inout l: Layout) eff [Fail[Error]] {
+    check(scalar(in b, root, FIRST, SHORT, 0) == 0);
+    let fields = vector(in b, root, SECOND, WORD);
+    check(fields.start != 0 && fields.len <= MAX_FIELDS);
+    let mut offsets = ChunkSeq::new[u64]();
+    for i in 0..fields.len {
+        let item = follow(in b, fields.start +% i *% WORD);
+        offsets.push(field(in b, item, 1, inout fb, inout l));
+    }
+    let list = fb.create_offsets(in offsets);
+    let meta = metadata(in b, root, THIRD, inout fb, inout l);
+    schema_message(inout fb, list, meta);
+}

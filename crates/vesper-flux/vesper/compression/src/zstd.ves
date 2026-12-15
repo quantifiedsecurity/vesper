@@ -1,0 +1,220 @@
+// Zstandard frames per RFC 8878. Kafka batches do not use external
+// dictionaries. Limit the rolling history to the frame and the advertised
+// window, and account for all concatenated frames under the same budget.
+use @vesper-std/hash::fast::xxh64;
+use self::CompressionError;
+use self::compression::{MAX_WORD, WORD, byte_at, read_le, put_le, require_bytes, require_room};
+use self::zstd_fse::pow2;
+use self::zstd_literals::{empty_tree, literals};
+use self::zstd_sequences::{sequences, new_sequences, default_tables};
+use self::zstd_encode::encode_compressed;
+
+const MAGIC: u64 = 0xfd2fb528;
+const SKIP_MAGIC: u64 = 0x184d2a50;
+const SKIP_MASK: u64 = 0xfffffff0;
+const SIZE_SHIFT: u64 = 6;
+const SINGLE: u64 = 0x20;
+const RESERVED: u64 = 0x08;
+const CHECK: u64 = 0x04;
+const DICTIONARY_MASK: u64 = 3;
+const SHORT_SIZE: u64 = 2;
+const SHORT_BIAS: u64 = 256;
+const FULL_SIZE: u64 = 8;
+const FULL_DESCRIPTOR: u8 = 0xe0;
+const WINDOW_BASE: u64 = 10;
+const WINDOW_SHIFT: u64 = 3;
+const WINDOW_MASK: u64 = 7;
+const BLOCK_LIMIT: u64 = 131072;
+const BLOCK_BYTES: u64 = 3;
+const BLOCK_SHIFT: u64 = 3;
+const BLOCK_MASK: u64 = 3;
+const RAW: u64 = 0;
+const RUN: u64 = 1;
+const COMPRESSED: u64 = 2;
+
+fn frame(
+    in src: Slice[u8],
+    inout at: u64,
+    inout dst: ChunkSeq[u8],
+    limit: u64
+) eff [Fail[CompressionError]] {
+    let magic = read_le(in src, at, WORD);
+    at = at +% WORD;
+    if (magic & SKIP_MASK) == SKIP_MAGIC {
+        let n = read_le(in src, at, WORD);
+        at = at +% WORD;
+        require_bytes(in src, at, n);
+        at = at +% n;
+        return;
+    }
+    if magic != MAGIC {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    let descriptor = read_le(in src, at, 1);
+    at = at +% 1;
+    if (descriptor & RESERVED) != 0 {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    let single = (descriptor & SINGLE) != 0;
+    let mut window: u64 = 0;
+    if !single {
+        let wd = read_le(in src, at, 1);
+        at = at +% 1;
+        let base = pow2(WINDOW_BASE +% (wd >> WINDOW_SHIFT));
+        window = base +% (base >> WINDOW_SHIFT) *% (wd & WINDOW_MASK);
+    }
+    let dict = descriptor & DICTIONARY_MASK;
+    if dict > 0 {
+        let width = pow2(dict -% 1);
+        if read_le(in src, at, width) != 0 {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        at = at +% width;
+    }
+    let size_code = descriptor >> SIZE_SHIFT;
+    let has_size = single || size_code != 0;
+    let mut expected: u64 = 0;
+    if has_size {
+        let width = pow2(size_code);
+        expected = read_le(in src, at, width);
+        if width == SHORT_SIZE {
+            expected = expected +% SHORT_BIAS;
+        }
+        at = at +% width;
+        if single {
+            window = expected;
+        }
+    }
+    let floor = dst.len();
+    let mut tree = empty_tree();
+    let mut tables = new_sequences();
+    let maximum = if window < BLOCK_LIMIT {
+        window
+    } else {
+        BLOCK_LIMIT
+    };
+    loop {
+        let block = read_le(in src, at, BLOCK_BYTES);
+        at = at +% BLOCK_BYTES;
+        let kind = (block >> 1) & BLOCK_MASK;
+        let n = block >> BLOCK_SHIFT;
+        if n > maximum {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        if kind == RAW {
+            require_bytes(in src, at, n);
+            require_room(dst.len(), n, limit);
+            dst.extend(in src[at..at +% n]);
+            at = at +% n;
+        } else if kind == RUN {
+            require_bytes(in src, at, 1);
+            require_room(dst.len(), n, limit);
+            let end = dst.len() +% n;
+            dst.resize(end, wrapping_u8(byte_at(in src, at)));
+            at = at +% 1;
+        } else if kind == COMPRESSED {
+            require_bytes(in src, at, n);
+            let available = limit -% dst.len();
+            let bound = if available < maximum {
+                available
+            } else {
+                maximum
+            };
+            let mut start: u64 = 0;
+            let data = literals(inout tree, in src[at..at +% n], inout start, bound);
+            let end = dst.len() +% bound;
+            sequences(
+                inout tables,
+                in src[at +% start..at +% n],
+                in data.as_slice(),
+                inout dst,
+                floor,
+                window,
+                end
+            );
+            at = at +% n;
+        } else {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        if (block & 1) != 0 {
+            break;
+        }
+    }
+    if has_size && expected != dst.len() -% floor {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    if (descriptor & CHECK) != 0 {
+        let checksum = read_le(in src, at, WORD);
+        at = at +% WORD;
+        if checksum != (xxh64(in dst[floor..dst.len()], 0) & MAX_WORD) {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+    }
+}
+
+pub fn zstd_decode(in src: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
+    let mut dst = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    loop {
+        frame(in src, inout at, inout dst, limit);
+        if at == src.len() {
+            break;
+        }
+    }
+    dst
+}
+
+fn same_byte(in src: Slice[u8]) -> bool {
+    let n = src.len();
+    if n < 2 {
+        return false;
+    }
+    let first = byte_at(in src, 0);
+    for i in 1..n {
+        if byte_at(in src, i) != first {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn zstd_encode(in src: Slice[u8]) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
+    let mut dst = ChunkSeq::new[u8]();
+    put_le(inout dst, MAGIC, WORD);
+    dst.push(FULL_DESCRIPTOR);
+    put_le(inout dst, src.len(), FULL_SIZE);
+    let mut tables = new_sequences();
+    default_tables(inout tables);
+    let mut at: u64 = 0;
+    loop {
+        let n = if src.len() -% at < BLOCK_LIMIT {
+            src.len() -% at
+        } else {
+            BLOCK_LIMIT
+        };
+        let last: u64 = if src.len() == at +% n { 1 } else { 0 };
+        let block = src[at..at +% n];
+        if same_byte(in block) {
+            put_le(inout dst, (n << BLOCK_SHIFT) | (RUN << 1) | last, BLOCK_BYTES);
+            dst.push(wrapping_u8(byte_at(in block, 0)));
+        } else {
+            let packed = encode_compressed(in tables, in block);
+            if packed.len() < n {
+                put_le(
+                    inout dst,
+                    (packed.len() << BLOCK_SHIFT) | (COMPRESSED << 1) | last,
+                    BLOCK_BYTES
+                );
+                dst.extend(in packed.as_slice());
+            } else {
+                put_le(inout dst, (n << BLOCK_SHIFT) | last, BLOCK_BYTES);
+                dst.extend(in block);
+            }
+        }
+        at = at +% n;
+        if last != 0 {
+            break;
+        }
+    }
+    dst
+}

@@ -839,6 +839,8 @@ enum ApplicationInfo: _ {
 }
 
 enum InstanceCreateInfo: _ {
+    ExtensionCount = 48,
+    ExtensionNames = 56,
     ApplicationInfo = 24,
     Bytes = 64,
 }
@@ -886,6 +888,8 @@ enum Vulkan12Features: _ {
 }
 
 enum DeviceCreateInfo: _ {
+    ExtensionCount = 48,
+    ExtensionNames = 56,
     QueueCreateInfoCount = 20,
     QueueCreateInfos = 24,
     EnabledFeatures = 64,
@@ -1074,7 +1078,10 @@ enum InstanceBlock: _ {
     Instance = 48,
     AppName = 112,
     EngineName = 136,
-    Bytes = 160,
+    ExtensionNames = 160,
+    SurfaceName = 176,
+    XlibName = 192,
+    Bytes = 216,
 }
 
 // `properties`: VkPhysicalDeviceProperties2 at 0, then the driver
@@ -1091,7 +1098,9 @@ enum DeviceBlock: _ {
     Features = 48,
     Device = 256,
     CoreFeatures = 328,
-    Bytes = 548,
+    ExtensionNames = 552,
+    SwapchainName = 560,
+    Bytes = 584,
 }
 
 // `wait_value`: the semaphore, the value, then the wait info.
@@ -1330,8 +1339,11 @@ fn compute_family(
     found
 }
 
+const SURFACE_EXTENSIONS: u32 = 2;
+
 fn create_instance(
-    library: u64
+    library: u64,
+    xlib: bool
 ) -> u64 eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut version: u32 = 0;
     check(
@@ -1351,6 +1363,26 @@ fn create_instance(
     put32(inout s, ApplicationInfo::ApiVersion, Api::Version1_2);
     header(inout s, InstanceBlock::Instance, St::InstanceCreateInfo);
     put64(inout s, InstanceBlock::Instance + InstanceCreateInfo::ApplicationInfo, s.base);
+    if xlib {
+        put32(
+            inout s,
+            InstanceBlock::Instance + InstanceCreateInfo::ExtensionCount,
+            SURFACE_EXTENSIONS
+        );
+        put64(
+            inout s,
+            InstanceBlock::Instance + InstanceCreateInfo::ExtensionNames,
+            addr(in s, InstanceBlock::ExtensionNames)
+        );
+        put64(inout s, InstanceBlock::ExtensionNames, addr(in s, InstanceBlock::SurfaceName));
+        put64(
+            inout s,
+            InstanceBlock::ExtensionNames + Handle::Bytes,
+            addr(in s, InstanceBlock::XlibName)
+        );
+        put_bytes(inout s, InstanceBlock::SurfaceName, in "VK_KHR_surface".as_bytes());
+        put_bytes(inout s, InstanceBlock::XlibName, in "VK_KHR_xlib_surface".as_bytes());
+    }
     put_bytes(inout s, InstanceBlock::AppName, in app_name.as_bytes());
     put_bytes(inout s, InstanceBlock::EngineName, in engine_name.as_bytes());
     flush(in s);
@@ -1402,13 +1434,27 @@ fn open_loader() -> u64 eff [Ffi[Vk]] {
 pub fn open(
     in wanted: Str
 ) -> Dev eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    open_profile(in wanted, false)
+}
+
+// Explicit Xlib WSI opt-in. Headless compute needs no window extensions.
+pub fn open_xlib(
+    in wanted: Str
+) -> Dev eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    open_profile(in wanted, true)
+}
+
+fn open_profile(
+    in wanted: Str,
+    xlib: bool
+) -> Dev eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
     let library = open_loader();
     if library == 0 {
         fail(Kind::Unavailable, Unavailable::NoLoader, 0);
     }
     handle Fail[GpuErr] in {
         check_entry_points(library);
-        open_with(library, in wanted)
+        open_with(library, in wanted, xlib)
     } with {
         return d => d,
         raise(e, k) => {
@@ -1420,11 +1466,12 @@ pub fn open(
 
 fn open_with(
     library: u64,
-    in wanted: Str
+    in wanted: Str,
+    xlib: bool
 ) -> Dev eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let instance = create_instance(library);
+    let instance = create_instance(library, xlib);
     handle Fail[GpuErr] in {
-        open_on(library, instance, in wanted)
+        open_on(library, instance, in wanted, xlib)
     } with {
         return d => d,
         raise(e, k) => {
@@ -1437,7 +1484,8 @@ fn open_with(
 fn open_on(
     library: u64,
     instance: u64,
-    in wanted: Str
+    in wanted: Str,
+    xlib: bool
 ) -> Dev eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut count: u32 = 0;
     check(
@@ -1528,6 +1576,16 @@ fn open_on(
         DeviceBlock::Device + DeviceCreateInfo::EnabledFeatures,
         addr(in s, DeviceBlock::CoreFeatures)
     );
+    if xlib {
+        put32(inout s, DeviceBlock::Device + DeviceCreateInfo::ExtensionCount, 1);
+        put64(
+            inout s,
+            DeviceBlock::Device + DeviceCreateInfo::ExtensionNames,
+            addr(in s, DeviceBlock::ExtensionNames)
+        );
+        put64(inout s, DeviceBlock::ExtensionNames, addr(in s, DeviceBlock::SwapchainName));
+        put_bytes(inout s, DeviceBlock::SwapchainName, in "VK_KHR_swapchain".as_bytes());
+    }
     put32(inout s, DeviceBlock::CoreFeatures + DeviceFeatures::RobustBufferAccess, 1);
     flush(in s);
     let mut device: u64 = 0;

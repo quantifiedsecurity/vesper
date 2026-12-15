@@ -1,0 +1,757 @@
+// RFC 9000 §§7.3, 7.4 and 18. Byte fields are spans into the TLS extension
+// supplied to params_decode. Keep those bytes through CID authentication.
+// For locally constructed parameters, spans refer to the caller's source
+// buffer. Neither direction allocates storage based on a peer's lengths.
+
+enum Id: _ {
+    OriginalDcid = 0,
+    IdleTimeout = 1,
+    ResetToken = 2,
+    UdpPayload = 3,
+    MaxData = 4,
+    BidiLocal = 5,
+    BidiRemote = 6,
+    Uni = 7,
+    StreamsBidi = 8,
+    StreamsUni = 9,
+    AckExponent = 10,
+    MaxAckDelay = 11,
+    DisableMigration = 12,
+    PreferredAddress = 13,
+    ActiveCidLimit = 14,
+    InitialScid = 15,
+    RetryScid = 16
+}
+
+pub const MAX_CID_LEN: u64 = 20;
+const RESET_TOKEN_LEN: u64 = 16;
+const IPV4_LEN: u64 = 4;
+const IPV6_LEN: u64 = 16;
+const PORT_LEN: u64 = 2;
+const CID_LEN_OFFSET: u64 = IPV4_LEN + PORT_LEN + IPV6_LEN + PORT_LEN;
+const PREFERRED_FIXED_LEN: u64 = CID_LEN_OFFSET + 1 + RESET_TOKEN_LEN;
+const MAX_STREAMS_LIMIT: u64 = 1152921504606846976;
+pub const MIN_UDP_PAYLOAD: u64 = 1200;
+pub const MAX_UDP_PAYLOAD: u64 = 65527;
+const MAX_ACK_EXPONENT: u64 = 20;
+const MAX_ACK_DELAY_LIMIT_MS: u64 = 16384;
+const MIN_ACTIVE_CID_LIMIT: u64 = 2;
+
+pub copy enum TransportParameterError {
+    TruncatedParameter,
+    DuplicateParameter {
+        id: u64
+    },
+    InvalidValue {
+        id: u64
+    },
+    ServerOnly {
+        id: u64
+    },
+    Missing {
+        id: u64
+    },
+    ConnectionIdMismatch {
+        id: u64
+    },
+    ParameterCidTooLong {
+        len: u64
+    }
+}
+
+pub copy struct ParamSpan {
+    present: bool,
+    start: u64,
+    len: u64
+}
+
+pub copy struct TransportParameters {
+    original_destination_connection_id: ParamSpan,
+    max_idle_timeout_ms: u64,
+    stateless_reset_token: ParamSpan,
+    max_udp_payload_size: u64,
+    initial_max_data: u64,
+    initial_max_stream_data_bidi_local: u64,
+    initial_max_stream_data_bidi_remote: u64,
+    initial_max_stream_data_uni: u64,
+    initial_max_streams_bidi: u64,
+    initial_max_streams_uni: u64,
+    ack_delay_exponent: u64,
+    max_ack_delay_ms: u64,
+    disable_active_migration: bool,
+    preferred_address: ParamSpan,
+    active_connection_id_limit: u64,
+    initial_source_connection_id: ParamSpan,
+    retry_source_connection_id: ParamSpan
+}
+
+pub fn params_default() -> TransportParameters {
+    let absent = ParamSpan { present: false, start: 0, len: 0 };
+    TransportParameters {
+        original_destination_connection_id: absent,
+        max_idle_timeout_ms: 0,
+        stateless_reset_token: absent,
+        max_udp_payload_size: MAX_UDP_PAYLOAD,
+        initial_max_data: 0,
+        initial_max_stream_data_bidi_local: 0,
+        initial_max_stream_data_bidi_remote: 0,
+        initial_max_stream_data_uni: 0,
+        initial_max_streams_bidi: 0,
+        initial_max_streams_uni: 0,
+        ack_delay_exponent: 3,
+        max_ack_delay_ms: 25,
+        disable_active_migration: false,
+        preferred_address: absent,
+        active_connection_id_limit: MIN_ACTIVE_CID_LIMIT,
+        initial_source_connection_id: absent,
+        retry_source_connection_id: absent
+    }
+}
+
+fn fits(span: ParamSpan, size: u64) -> bool {
+    span.start <= size && span.len <= size -% span.start
+}
+
+fn param_octet(in wire: Slice[u8], pos: u64) -> u64 {
+    match wire.try_get(pos) {
+        Some(b) => widen_u64(b),
+        None => 0,
+    }
+}
+
+// RFC 9000 §16 allows non-minimal encodings. For an integer parameter the
+// encoded integer must consume exactly the advertised number of octets.
+const BYTE_BITS: u64 = 8;
+const PREFIX_SHIFT: u64 = 6;
+const VALUE_MASK: u64 = 63;
+const MAX_TWO: u64 = 16383;
+const MAX_FOUR: u64 = 1073741823;
+pub const VARINT_MAX: u64 = 4611686018427387903;
+const TWO_BYTES: u64 = 2;
+const FOUR_BYTES: u64 = 4;
+const EIGHT_BYTES: u64 = 8;
+const PREFIX_TWO: u64 = 0x4000;
+const PREFIX_FOUR: u64 = 0x80000000;
+const PREFIX_EIGHT: u64 = 0xc000000000000000;
+
+fn read_varint(
+    in wire: Slice[u8],
+    pos: u64,
+    limit: u64,
+    error: TransportParameterError
+) -> (u64, u64) eff [Fail[TransportParameterError]] {
+    let first = param_octet(in wire, pos);
+    let len = wrapping_shl_u64(1, wrapping_u32(first >> PREFIX_SHIFT));
+    if pos >= limit || len > limit -% pos {
+        Fail::raise(error);
+    }
+    let mut value = first & VALUE_MASK;
+    for i in 1..len {
+        value = (value << BYTE_BITS) | param_octet(in wire, pos +% i);
+    }
+    (value, pos +% len)
+}
+
+fn invalid(id: u64) eff [Fail[TransportParameterError]] {
+    Fail::raise(TransportParameterError::InvalidValue { id });
+}
+
+fn server_only(id: u64) -> bool {
+    id == Id::OriginalDcid
+        || id == Id::ResetToken
+        || id == Id::PreferredAddress
+        || id == Id::RetryScid
+}
+
+fn check_preferred(in source: Slice[u8], span: ParamSpan) eff [Fail[TransportParameterError]] {
+    if !fits(span, source.len()) || span.len <= PREFERRED_FIXED_LEN {
+        invalid(Id::PreferredAddress);
+    }
+    let n = param_octet(in source, span.start +% CID_LEN_OFFSET);
+    if n > MAX_CID_LEN || span.len != PREFERRED_FIXED_LEN +% n {
+        invalid(Id::PreferredAddress);
+    }
+}
+
+fn check_values(p: TransportParameters) eff [Fail[TransportParameterError]] {
+    if p.max_udp_payload_size < MIN_UDP_PAYLOAD {
+        invalid(Id::UdpPayload);
+    }
+    if p.initial_max_streams_bidi > MAX_STREAMS_LIMIT {
+        invalid(Id::StreamsBidi);
+    }
+    if p.initial_max_streams_uni > MAX_STREAMS_LIMIT {
+        invalid(Id::StreamsUni);
+    }
+    if p.ack_delay_exponent > MAX_ACK_EXPONENT {
+        invalid(Id::AckExponent);
+    }
+    if p.max_ack_delay_ms >= MAX_ACK_DELAY_LIMIT_MS {
+        invalid(Id::MaxAckDelay);
+    }
+    if p.active_connection_id_limit < MIN_ACTIVE_CID_LIMIT {
+        invalid(Id::ActiveCidLimit);
+    }
+}
+
+fn required(p: TransportParameters, server: bool) eff [Fail[TransportParameterError]] {
+    if !p.initial_source_connection_id.present {
+        Fail::raise(TransportParameterError::Missing { id: Id::InitialScid });
+    }
+    if server && !p.original_destination_connection_id.present {
+        Fail::raise(TransportParameterError::Missing { id: Id::OriginalDcid });
+    }
+}
+
+pub fn params_decode(
+    in wire: Slice[u8],
+    server: bool
+) -> TransportParameters eff [Fail[TransportParameterError]] {
+    let mut p = params_default();
+    let mut seen: u64 = 0;
+    let mut pos: u64 = 0;
+    loop {
+        if pos >= wire.len() {
+            break;
+        }
+        let (id, next) = read_varint(
+            in wire,
+            pos,
+            wire.len(),
+            TransportParameterError::TruncatedParameter
+        );
+        let (len, start) = read_varint(
+            in wire,
+            next,
+            wire.len(),
+            TransportParameterError::TruncatedParameter
+        );
+        let span = ParamSpan { present: true, start, len };
+        if !fits(span, wire.len()) {
+            Fail::raise(TransportParameterError::TruncatedParameter);
+        }
+        pos = start +% len;
+        // Skip unknown and reserved parameters even if repeated.
+        if id > Id::RetryScid {
+            continue;
+        }
+        let bit = wrapping_shl_u64(1, wrapping_u32(id));
+        if (seen & bit) != 0 {
+            Fail::raise(TransportParameterError::DuplicateParameter { id });
+        }
+        seen = seen | bit;
+        if !server && server_only(id) {
+            Fail::raise(TransportParameterError::ServerOnly { id });
+        }
+        if id == Id::OriginalDcid || id == Id::InitialScid || id == Id::RetryScid {
+            if len > MAX_CID_LEN {
+                invalid(id);
+            }
+            if id == Id::OriginalDcid {
+                p.original_destination_connection_id = span;
+            } else if id == Id::InitialScid {
+                p.initial_source_connection_id = span;
+            } else {
+                p.retry_source_connection_id = span;
+            }
+        } else if id == Id::ResetToken {
+            if len != RESET_TOKEN_LEN {
+                invalid(id);
+            }
+            p.stateless_reset_token = span;
+        } else if id == Id::DisableMigration {
+            if len != 0 {
+                invalid(id);
+            }
+            p.disable_active_migration = true;
+        } else if id == Id::PreferredAddress {
+            check_preferred(in wire, span);
+            p.preferred_address = span;
+        } else {
+            let (v, end) = read_varint(
+                in wire,
+                start,
+                pos,
+                TransportParameterError::InvalidValue { id }
+            );
+            if end != pos {
+                invalid(id);
+            }
+            if id == Id::IdleTimeout {
+                p.max_idle_timeout_ms = v;
+            } else if id == Id::UdpPayload {
+                p.max_udp_payload_size = v;
+            } else if id == Id::MaxData {
+                p.initial_max_data = v;
+            } else if id == Id::BidiLocal {
+                p.initial_max_stream_data_bidi_local = v;
+            } else if id == Id::BidiRemote {
+                p.initial_max_stream_data_bidi_remote = v;
+            } else if id == Id::Uni {
+                p.initial_max_stream_data_uni = v;
+            } else if id == Id::StreamsBidi {
+                p.initial_max_streams_bidi = v;
+            } else if id == Id::StreamsUni {
+                p.initial_max_streams_uni = v;
+            } else if id == Id::AckExponent {
+                p.ack_delay_exponent = v;
+            } else if id == Id::MaxAckDelay {
+                p.max_ack_delay_ms = v;
+            } else {
+                p.active_connection_id_limit = v;
+            }
+        }
+    }
+    check_values(p);
+    required(p, server);
+    p
+}
+
+pub fn params_validate(in wire: Slice[u8], server: bool) -> bool {
+    handle Fail[TransportParameterError] in {
+        let _ = params_decode(in wire, server);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn check_cid(span: ParamSpan, size: u64) eff [Fail[TransportParameterError]] {
+    if span.present {
+        if span.len > MAX_CID_LEN {
+            Fail::raise(TransportParameterError::ParameterCidTooLong { len: span.len });
+        }
+        if !fits(span, size) {
+            Fail::raise(TransportParameterError::TruncatedParameter);
+        }
+    }
+}
+
+fn integer_value(p: TransportParameters, id: u64) -> u64 {
+    if id == Id::IdleTimeout {
+        p.max_idle_timeout_ms
+    } else if id == Id::UdpPayload {
+        p.max_udp_payload_size
+    } else if id == Id::MaxData {
+        p.initial_max_data
+    } else if id == Id::BidiLocal {
+        p.initial_max_stream_data_bidi_local
+    } else if id == Id::BidiRemote {
+        p.initial_max_stream_data_bidi_remote
+    } else if id == Id::Uni {
+        p.initial_max_stream_data_uni
+    } else if id == Id::StreamsBidi {
+        p.initial_max_streams_bidi
+    } else if id == Id::StreamsUni {
+        p.initial_max_streams_uni
+    } else if id == Id::AckExponent {
+        p.ack_delay_exponent
+    } else if id == Id::MaxAckDelay {
+        p.max_ack_delay_ms
+    } else {
+        p.active_connection_id_limit
+    }
+}
+
+fn integer_id(id: u64) -> bool {
+    id == Id::IdleTimeout
+        || (id >= Id::UdpPayload && id <= Id::MaxAckDelay)
+        || id == Id::ActiveCidLimit
+}
+
+pub fn params_check_values(
+    p: TransportParameters,
+    in source: Slice[u8],
+    server: bool
+) eff [Fail[TransportParameterError]] {
+    for id in 0..Id::InitialScid {
+        if integer_id(id) && integer_value(p, id) > VARINT_MAX {
+            invalid(id);
+        }
+    }
+    check_values(p);
+    check_cid(p.initial_source_connection_id, source.len());
+    check_cid(p.original_destination_connection_id, source.len());
+    check_cid(p.retry_source_connection_id, source.len());
+    if p.stateless_reset_token.present
+        && (!fits(p.stateless_reset_token, source.len())
+            || p.stateless_reset_token.len != RESET_TOKEN_LEN)
+    {
+        invalid(Id::ResetToken);
+    }
+    if p.preferred_address.present {
+        check_preferred(in source, p.preferred_address);
+    }
+    if !server {
+        if p.original_destination_connection_id.present {
+            Fail::raise(TransportParameterError::ServerOnly { id: Id::OriginalDcid });
+        }
+        if p.stateless_reset_token.present {
+            Fail::raise(TransportParameterError::ServerOnly { id: Id::ResetToken });
+        }
+        if p.preferred_address.present {
+            Fail::raise(TransportParameterError::ServerOnly { id: Id::PreferredAddress });
+        }
+        if p.retry_source_connection_id.present {
+            Fail::raise(TransportParameterError::ServerOnly { id: Id::RetryScid });
+        }
+    }
+}
+
+// Every defined ID and every valid field length fits a single byte,
+// including preferred_address with a maximum-length connection ID.
+fn put_bytes(inout dst: ChunkSeq[u8], id: u64, span: ParamSpan, in source: Slice[u8]) {
+    if span.present {
+        dst.push(wrapping_u8(id));
+        dst.push(wrapping_u8(span.len));
+        for i in 0..span.len {
+            dst.push(wrapping_u8(param_octet(in source, span.start +% i)));
+        }
+    }
+}
+
+fn put_integer(inout dst: ChunkSeq[u8], id: u64, value: u64) {
+    let (len, prefix) = if value <= VALUE_MASK {
+        (1, 0)
+    } else if value <= MAX_TWO {
+        (TWO_BYTES, PREFIX_TWO)
+    } else if value <= MAX_FOUR {
+        (FOUR_BYTES, PREFIX_FOUR)
+    } else {
+        (EIGHT_BYTES, PREFIX_EIGHT)
+    };
+    dst.push(wrapping_u8(id));
+    dst.push(wrapping_u8(len));
+    for i in 0..len {
+        let shift = (len -% 1 -% i) *% BYTE_BITS;
+        dst.push(wrapping_u8(wrapping_shr_u64(value | prefix, wrapping_u32(shift))));
+    }
+}
+
+// Match TransportParameters::encode's ordering as well as its omissions.
+pub fn params_encode(
+    p: TransportParameters,
+    in source: Slice[u8],
+    server: bool
+) -> ChunkSeq[u8] eff [Fail[TransportParameterError]] {
+    params_check_values(p, in source, server);
+    required(p, server);
+    let defaults = params_default();
+    let mut dst = ChunkSeq::new[u8]();
+    put_bytes(inout dst, Id::OriginalDcid, p.original_destination_connection_id, in source);
+    for id in 0..Id::InitialScid {
+        if integer_id(id) {
+            let value = integer_value(p, id);
+            if value != integer_value(defaults, id) {
+                put_integer(inout dst, id, value);
+            }
+        }
+    }
+    put_bytes(inout dst, Id::ResetToken, p.stateless_reset_token, in source);
+    if p.disable_active_migration {
+        dst.push(Id::DisableMigration);
+        dst.push(0);
+    }
+    put_bytes(inout dst, Id::PreferredAddress, p.preferred_address, in source);
+    put_bytes(inout dst, Id::InitialScid, p.initial_source_connection_id, in source);
+    put_bytes(inout dst, Id::RetryScid, p.retry_source_connection_id, in source);
+    dst
+}
+
+fn matches_cid(in wire: Slice[u8], span: ParamSpan, in expected: Slice[u8]) -> bool {
+    if !span.present || !fits(span, wire.len()) || span.len != expected.len() {
+        return false;
+    }
+    for i in 0..span.len {
+        if wire.try_get(span.start +% i) != expected.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// RFC 9000 §7.3. A zero-length CID and an absent CID are distinct.
+pub fn params_authenticate_cids(
+    p: TransportParameters,
+    in wire: Slice[u8],
+    server: bool,
+    in initial_scid: Slice[u8],
+    in original_dcid: Slice[u8],
+    retried: bool,
+    in retry_scid: Slice[u8]
+) eff [Fail[TransportParameterError]] {
+    if !matches_cid(in wire, p.initial_source_connection_id, in initial_scid) {
+        Fail::raise(TransportParameterError::ConnectionIdMismatch { id: Id::InitialScid });
+    }
+    if server {
+        if !matches_cid(in wire, p.original_destination_connection_id, in original_dcid) {
+            Fail::raise(TransportParameterError::ConnectionIdMismatch { id: Id::OriginalDcid });
+        }
+        if retried && !p.retry_source_connection_id.present {
+            Fail::raise(TransportParameterError::Missing { id: Id::RetryScid });
+        }
+        if retried != p.retry_source_connection_id.present
+            || (retried && !matches_cid(in wire, p.retry_source_connection_id, in retry_scid))
+        {
+            Fail::raise(TransportParameterError::ConnectionIdMismatch { id: Id::RetryScid });
+        }
+    }
+}
+
+pub fn params_check_peer(
+    in wire: Slice[u8],
+    server: bool,
+    in initial_scid: Slice[u8],
+    in original_dcid: Slice[u8],
+    retried: bool,
+    in retry_scid: Slice[u8]
+) eff [Fail[TransportParameterError]] {
+    let p = params_decode(in wire, server);
+    params_authenticate_cids(
+        p,
+        in wire,
+        server,
+        in initial_scid,
+        in original_dcid,
+        retried,
+        in retry_scid
+    );
+}
+
+// Fixtures mirror tests/common/mod.rs and tests/params.rs.
+test {
+    const ASCII_ZERO: u64 = 48;
+    const ASCII_NINE: u64 = 57;
+    const ASCII_A: u64 = 97;
+    const HEX_DIGITS: u64 = 10;
+    const NIBBLE_BITS: u64 = 4;
+
+    fn nibble(ch: u64) -> u64 {
+        if ch <= ASCII_NINE {
+            ch -% ASCII_ZERO
+        } else {
+            HEX_DIGITS +% (ch -% ASCII_A)
+        }
+    }
+
+    fn param_hex(in text: Str) -> ChunkSeq[u8] {
+        let mut dst = ChunkSeq::new[u8]();
+        for i in 0..(text.len() / 2) {
+            let at = i *% 2;
+            let hi = nibble(param_octet(in text.as_bytes(), at));
+            let lo = nibble(param_octet(in text.as_bytes(), at +% 1));
+            dst.push(wrapping_u8((hi << NIBBLE_BITS) | lo));
+        }
+        dst
+    }
+
+    fn param_same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            if a.try_get(i) != b.try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_client_params_wire() -> bool {
+        let bytes = param_hex(in "0104800075300404801000000504800400000801100f04c1c2c3c4");
+        handle Fail[TransportParameterError] in {
+            let p = params_decode(in bytes.as_slice(), false);
+            let encoded = params_encode(p, in bytes.as_slice(), false);
+            p.max_idle_timeout_ms == 30000
+                && p.initial_max_data == 1048576
+                && p.initial_max_stream_data_bidi_local == 262144
+                && p.initial_max_streams_bidi == 16
+                && p.ack_delay_exponent == 3
+                && p.max_ack_delay_ms == 25
+                && param_same(in encoded.as_slice(), in bytes.as_slice())
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn full_server_params() -> ChunkSeq[u8] {
+        param_hex(
+            in "00088394c8f03e515708030245ac0404802000000604800400000808d0000000000000000901030a01140b027fff0e01080210abababababababababababababababab0c000d2dc0000201115120010db800000000000000000000000111520401020304424242424242424242424242424242420f055e5e5e5e5e10080707070707070707"
+        )
+    }
+
+    fn test_full_server_params_wire() -> bool {
+        let bytes = full_server_params();
+        handle Fail[TransportParameterError] in {
+            let p = params_decode(in bytes.as_slice(), true);
+            let encoded = params_encode(p, in bytes.as_slice(), true);
+            p.max_udp_payload_size == 1452
+                && p.initial_max_data == 2097152
+                && p.initial_max_stream_data_bidi_remote == 262144
+                && p.initial_max_streams_bidi == MAX_STREAMS_LIMIT
+                && p.initial_max_streams_uni == 3
+                && p.ack_delay_exponent == 20
+                && p.max_ack_delay_ms == 16383
+                && p.active_connection_id_limit == 8
+                && p.disable_active_migration
+                && p.preferred_address.len == 45
+                && p.stateless_reset_token.len == 16
+                && p.retry_source_connection_id.len == 8
+                && param_same(in encoded.as_slice(), in bytes.as_slice())
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    // Includes non-minimal IDs, lengths and values. Defaults disappear on write.
+    fn test_params_ignore_repeated_unknowns() -> bool {
+        let wire = param_hex(
+            in "407803010203800100000040780301020380010000004004400240250a01030f00"
+        );
+        let canonical = param_hex(in "0401250f00");
+        handle Fail[TransportParameterError] in {
+            let p = params_decode(in wire.as_slice(), false);
+            let encoded = params_encode(p, in wire.as_slice(), false);
+            p.initial_max_data == 37 && param_same(in encoded.as_slice(), in canonical.as_slice())
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn rejects(in text: Str, server: bool, want: TransportParameterError) -> bool {
+        let bytes = param_hex(in text);
+        handle Fail[TransportParameterError] in {
+            let _ = params_decode(in bytes.as_slice(), server);
+            false
+        } with {
+            return value => value,
+            raise(e, _) => e == want,
+        }
+    }
+
+    fn bad_value(in text: Str, id: u64) -> bool {
+        rejects(in text, false, TransportParameterError::InvalidValue { id })
+    }
+
+    fn test_params_malformed_lists() -> bool {
+        rejects(in "40", false, TransportParameterError::TruncatedParameter)
+            && rejects(in "04", false, TransportParameterError::TruncatedParameter)
+            && rejects(in "040480", false, TransportParameterError::TruncatedParameter)
+            && rejects(in "ffffffffffffffffff", true, TransportParameterError::TruncatedParameter)
+            && rejects(
+                in "0401010401020f00",
+                false,
+                TransportParameterError::DuplicateParameter { id: Id::MaxData }
+            )
+            && bad_value(in "040201000f00", Id::MaxData)
+            && bad_value(in "04000f00", Id::MaxData)
+            && bad_value(in "0401400f00", Id::MaxData)
+            && bad_value(in "030243e70f00", Id::UdpPayload)
+            && bad_value(in "0a01150f00", Id::AckExponent)
+            && bad_value(in "0b04800040000f00", Id::MaxAckDelay)
+            && bad_value(in "0e01010f00", Id::ActiveCidLimit)
+            && bad_value(in "0808d0000000000000010f00", Id::StreamsBidi)
+            && bad_value(in "0908d0000000000000010f00", Id::StreamsUni)
+            && bad_value(in "0c01000f00", Id::DisableMigration)
+            && bad_value(in "0f15000000000000000000000000000000000000000000", Id::InitialScid)
+    }
+
+    fn test_params_sender_rules() -> bool {
+        rejects(in "040101", false, TransportParameterError::Missing { id: Id::InitialScid })
+            && rejects(
+                in "0210000000000000000000000000000000000f00",
+                false,
+                TransportParameterError::ServerOnly { id: Id::ResetToken }
+            )
+            && rejects(
+                in "00000f00",
+                false,
+                TransportParameterError::ServerOnly { id: Id::OriginalDcid }
+            )
+            && rejects(
+                in "0d000f00",
+                false,
+                TransportParameterError::ServerOnly { id: Id::PreferredAddress }
+            )
+            && rejects(
+                in "10000f00",
+                false,
+                TransportParameterError::ServerOnly { id: Id::RetryScid }
+            )
+            && rejects(in "0f00", true, TransportParameterError::Missing { id: Id::OriginalDcid })
+            && rejects(
+                in "0000020f0000000000000000000000000000000f00",
+                true,
+                TransportParameterError::InvalidValue { id: Id::ResetToken }
+            )
+    }
+
+    fn test_params_preferred_address_length() -> bool {
+        let mut wire = full_server_params();
+        handle Fail[TransportParameterError] in {
+            let p = params_decode(in wire.as_slice(), true);
+            let at = p.preferred_address.start +% CID_LEN_OFFSET;
+            for n in [0, 3, 5, 21] {
+                let _ = wire.try_set(at, wrapping_u8(n));
+                if params_validate(in wire.as_slice(), true) {
+                    return false;
+                }
+            }
+            true
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn peer_result(
+        in wire: Slice[u8],
+        retried: bool,
+        in retry_hex: Str
+    ) -> Option[TransportParameterError] {
+        let initial = param_hex(in "5e5e5e5e5e");
+        let original = param_hex(in "8394c8f03e515708");
+        let retry = param_hex(in retry_hex);
+        handle Fail[TransportParameterError] in {
+            params_check_peer(
+                in wire,
+                true,
+                in initial.as_slice(),
+                in original.as_slice(),
+                retried,
+                in retry.as_slice()
+            );
+            Option::None
+        } with {
+            return value => value,
+            raise(e, _) => Option::Some(e),
+        }
+    }
+
+    fn test_params_authenticate_cids() -> bool {
+        let full = full_server_params();
+        let no_retry = param_hex(in "00088394c8f03e5157080f055e5e5e5e5e");
+        let bad_initial = param_hex(in "00088394c8f03e5157080f00");
+        let bad_original = param_hex(in "00000f055e5e5e5e5e");
+        let mismatch = TransportParameterError::ConnectionIdMismatch { id: Id::RetryScid };
+        peer_result(in full.as_slice(), true, in "0707070707070707") == Option::None
+            && peer_result(in full.as_slice(), false, in "") == Option::Some(mismatch)
+            && peer_result(in full.as_slice(), true, in "0808080808080808")
+                == Option::Some(mismatch)
+            && peer_result(in no_retry.as_slice(), false, in "") == Option::None
+            && peer_result(in no_retry.as_slice(), true, in "")
+                == Option::Some(TransportParameterError::Missing { id: Id::RetryScid })
+            && peer_result(in bad_initial.as_slice(), false, in "")
+                == Option::Some(
+                    TransportParameterError::ConnectionIdMismatch { id: Id::InitialScid }
+                )
+            && peer_result(in bad_original.as_slice(), false, in "")
+                == Option::Some(
+                    TransportParameterError::ConnectionIdMismatch { id: Id::OriginalDcid }
+                )
+    }
+}

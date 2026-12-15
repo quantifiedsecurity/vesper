@@ -33,6 +33,8 @@
 #[allow(unsafe_code, missing_docs, dead_code)]
 #[path = "../port/binding.rs"]
 mod binding;
+#[cfg(vesper_port)]
+pub mod interpreter;
 
 pub mod fuel;
 #[cfg(feature = "component-host")]

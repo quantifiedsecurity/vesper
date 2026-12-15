@@ -1,0 +1,196 @@
+// RFC 8446 §§5.2–5.5. AES-128-GCM uses the entire outer header as AAD
+// and a fresh implicit sequence number per direction and traffic epoch.
+use @vesper/crypto::{
+    AeadAlg, CryptoError, HashAlg, aead_new, aead_free, aead_open, aead_seal, hkdf_expand_label,
+    wipe, zeros
+};
+use self::TlsError;
+
+pub const CHANGE_CIPHER_SPEC: u64 = 20;
+pub const ALERT: u64 = 21;
+pub const HANDSHAKE: u64 = 22;
+pub const APPLICATION: u64 = 23;
+pub const HEADER: u64 = 5;
+pub const MAX_CONTENT: u64 = 16384;
+const CIPHERTEXT_ALLOWANCE: u64 = 256;
+const VERSION_OCTET: u8 = 3;
+const LENGTH_AT: u64 = 3;
+const OCTET: u64 = 8;
+const KEY_SIZE: u64 = 16;
+const IV_SIZE: u64 = 12;
+const SECRET_SIZE: u64 = 32;
+const COUNTER_BYTES: u64 = 8;
+const TAG_SIZE: u64 = 16;
+const KEY_LABEL: Str = "key";
+const IV_LABEL: Str = "iv";
+const UPDATE_LABEL: Str = "traffic upd";
+// Conservative whole-power bound below the 2^24.5 full records per key.
+const MAX_RECORDS: u64 = 16777216;
+
+pub struct RecordKey {
+    secret: ChunkSeq[u8],
+    key: ChunkSeq[u8],
+    iv: ChunkSeq[u8],
+    number: u64
+}
+
+pub fn empty_key() -> RecordKey {
+    RecordKey {
+        secret: ChunkSeq::new[u8](),
+        key: ChunkSeq::new[u8](),
+        iv: ChunkSeq::new[u8](),
+        number: 0
+    }
+}
+
+pub fn forget(inout key: RecordKey) eff [Ffi[Crypto]] {
+    wipe(inout key.secret.as_slice_mut());
+    wipe(inout key.key.as_slice_mut());
+    wipe(inout key.iv.as_slice_mut());
+    key.secret.clear();
+    key.key.clear();
+    key.iv.clear();
+}
+
+fn expand(
+    in secret: Slice[u8],
+    in label: Str,
+    size: u64
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[TlsError]] {
+    let mut dst = zeros(size);
+    handle Fail[CryptoError] in {
+        hkdf_expand_label(
+            HashAlg::Sha256,
+            in secret,
+            in label.as_bytes(),
+            in "".as_bytes(),
+            inout dst.as_slice_mut()
+        );
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(TlsError::CryptoFailure),
+    };
+    dst
+}
+
+pub fn install(inout key: RecordKey, in secret: Slice[u8]) eff [Ffi[Crypto], Fail[TlsError]] {
+    forget(inout key);
+    key.secret.extend(in secret);
+    key.key = expand(in secret, in KEY_LABEL, KEY_SIZE);
+    key.iv = expand(in secret, in IV_LABEL, IV_SIZE);
+    key.number = 0;
+}
+
+pub fn rotate(inout key: RecordKey) eff [Ffi[Crypto], Fail[TlsError]] {
+    let mut next = expand(in key.secret.as_slice(), in UPDATE_LABEL, SECRET_SIZE);
+    install(inout key, in next.as_slice());
+    wipe(inout next.as_slice_mut());
+}
+
+fn crypt(
+    inout key: RecordKey,
+    inout record: Slice[u8],
+    open: bool
+) eff [Ffi[Crypto], Fail[TlsError]] {
+    if key.number >= MAX_RECORDS {
+        Fail::raise(TlsError::RecordLimit);
+    }
+    let mut nonce = ChunkSeq::new[u8]();
+    nonce.extend(in key.iv.as_slice());
+    for i in 0..COUNTER_BYTES {
+        let pos = IV_SIZE -% 1 -% i;
+        let byte = nonce.try_get(pos).unwrap_or(0);
+        let mask = wrapping_u8(wrapping_shr_u64(key.number, wrapping_u32(i *% OCTET)));
+        let _ = nonce.try_set(pos, byte ^ mask);
+    }
+    let cipher = match aead_new(AeadAlg::Aes128Gcm, in key.key.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return Fail::raise(TlsError::CryptoFailure),
+    };
+    let n = record.len() -% HEADER -% TAG_SIZE;
+    let valid = handle Fail[CryptoError] in {
+        if open {
+            aead_open(in cipher, in nonce.as_slice(), inout record, HEADER);
+        } else {
+            aead_seal(in cipher, in nonce.as_slice(), inout record, HEADER, n);
+        }
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    aead_free(sink cipher);
+    if !valid {
+        Fail::raise(TlsError::BadRecord);
+    }
+    key.number = key.number +% 1;
+}
+
+fn header(inout dst: ChunkSeq[u8], kind: u64, size: u64) {
+    dst.push(wrapping_u8(kind));
+    dst.push(VERSION_OCTET);
+    dst.push(VERSION_OCTET);
+    dst.push(wrapping_u8(size >> OCTET));
+    dst.push(wrapping_u8(size));
+}
+
+pub fn hello_record(inout dst: ChunkSeq[u8], in message: Slice[u8]) eff [Fail[TlsError]] {
+    if message.len() > MAX_CONTENT {
+        Fail::raise(TlsError::BadConfiguration);
+    }
+    header(inout dst, HANDSHAKE, message.len());
+    dst.extend(in message);
+}
+
+pub fn record_size(in prefix: Slice[u8]) -> u64 eff [Fail[TlsError]] {
+    if prefix.try_get(1) != Option::Some(VERSION_OCTET)
+        || prefix.try_get(2) != Option::Some(VERSION_OCTET)
+    {
+        Fail::raise(TlsError::BadHeader);
+    }
+    let n = widen_u64(prefix.try_read_u16_be(LENGTH_AT).unwrap_or(0));
+    if n == 0 || n > MAX_CONTENT +% CIPHERTEXT_ALLOWANCE {
+        Fail::raise(TlsError::BadHeader);
+    }
+    HEADER +% n
+}
+
+pub fn seal(
+    inout key: RecordKey,
+    inout dst: ChunkSeq[u8],
+    kind: u64,
+    in payload: Slice[u8]
+) eff [Ffi[Crypto], Fail[TlsError]] {
+    if payload.len() > MAX_CONTENT {
+        Fail::raise(TlsError::RecordLimit);
+    }
+    // Publish a complete ciphertext only. A failed seal must never leave
+    // the plaintext available to tls_drain, even at the record limit.
+    let size = payload.len() +% 1 +% TAG_SIZE;
+    let mut frame = ChunkSeq::with_capacity[u8](HEADER +% size);
+    header(inout frame, APPLICATION, size);
+    frame.extend(in payload);
+    frame.push(wrapping_u8(kind));
+    frame.resize(HEADER +% size, 0);
+    crypt(inout key, inout frame.as_slice_mut(), false);
+    dst.extend(in frame.as_slice());
+}
+
+pub fn unseal(
+    inout key: RecordKey,
+    inout record: Slice[u8]
+) -> (u64, u64) eff [Ffi[Crypto], Fail[TlsError]] {
+    if record.len() <= HEADER +% TAG_SIZE || record.len() > HEADER +% MAX_CONTENT +% 1 +% TAG_SIZE {
+        Fail::raise(TlsError::BadRecord);
+    }
+    crypt(inout key, inout record, true);
+    let mut end = record.len() -% TAG_SIZE;
+    while end > HEADER {
+        end = end -% 1;
+        let kind = widen_u64(record.try_get(end).unwrap_or(0));
+        if kind != 0 {
+            return (kind, end);
+        }
+    }
+    Fail::raise(TlsError::BadRecord)
+}

@@ -1357,8 +1357,16 @@ pub(crate) async fn verify_target_attempt_with_sink(
     request: LocalRequest,
     sink: Option<Arc<dyn ProgressSink>>,
 ) -> VerificationAttempt {
+    verify_staged_target(request, sink, None).await
+}
+
+async fn verify_staged_target(
+    request: LocalRequest,
+    sink: Option<Arc<dyn ProgressSink>>,
+    deferred: Option<network::vesper::ConsistentTarget>,
+) -> VerificationAttempt {
     let mut checkpoint = None;
-    let mut result = verify_target_inner(request, &mut checkpoint, sink.clone()).await;
+    let mut result = verify_target_inner(request, &mut checkpoint, sink.clone(), deferred).await;
     if let Some(message) = sink.as_ref().and_then(|sink| sink.failure()) {
         result = Err(TufError(format!("durable fetch gate: {message}")));
     }
@@ -1372,6 +1380,7 @@ async fn verify_target_inner(
     request: LocalRequest,
     progress: &mut Option<Checkpoint>,
     sink: Option<Arc<dyn ProgressSink>>,
+    deferred: Option<network::vesper::ConsistentTarget>,
 ) -> Result<VerifiedUpdate, TufError> {
     let LocalRequest {
         repository_id,
@@ -1443,7 +1452,9 @@ async fn verify_target_inner(
     let targets = staging.path().join(STAGING_TARGETS_DIR);
     let mut files = 0;
     snapshot_tree(&metadata_dir, &metadata, &limits, true, &mut files)?;
-    snapshot_tree(&targets_dir, &targets, &limits, false, &mut files)?;
+    if deferred.is_none() {
+        snapshot_tree(&targets_dir, &targets, &limits, false, &mut files)?;
+    }
     preflight_metadata(&metadata, &limits)?;
     reserve_checkpoint_budget(
         &metadata,
@@ -1555,6 +1566,15 @@ async fn verify_target_inner(
         .map_err(|e| TufError(format!("target authorization: {e}")))?;
     if target.length > limits.target_bytes {
         return fail("signed target length exceeds limit");
+    }
+    if let Some(fetch) = deferred {
+        // Use the same authorized entry as read_target. Preserve the network
+        // client's staging-failure checkpoint and the normal snapshot limits.
+        if let Err(error) = fetch.stage(&targets_dir, &target_name, target.hashes.sha256.as_ref()) {
+            *progress = previous;
+            return Err(error);
+        }
+        snapshot_tree(&targets_dir, &targets, &limits, false, &mut files)?;
     }
     let stream = repo.read_target(&name).await;
     take_shared_progress(&shared_progress, progress)?;
@@ -2789,6 +2809,51 @@ mod tests {
             NANO_DIGITS
         };
         format!("{ts:.precision$}")
+    }
+
+    fn parse_time(text: &str) -> Option<jiff::Timestamp> {
+        let mut instant = [0; 2];
+        if !binding::tuf_parse_time(text.as_bytes(), &mut instant) {
+            return None;
+        }
+        let [seconds, nanos] = instant;
+        jiff::Timestamp::new(seconds as i64, i32::try_from(nanos).ok()?).ok()
+    }
+
+    #[test]
+    fn rfc3339_matches_jiff_across_gregorian_cycle_and_offsets() {
+        for year in 1800..=2200 {
+            for day in ["01-01", "02-28", "02-29", "03-01", "12-31"] {
+                for time in [
+                    "T00:00:00Z",
+                    "t00:00:00.000000001z",
+                    " 12:34:56.789-08:30",
+                    "T23:59:59.123456+05:45",
+                    "T23:59:60.9Z",
+                ] {
+                    let text = format!("{year}-{day}{time}");
+                    assert_eq!(parse_time(&text), text.parse().ok(), "{text}");
+                }
+            }
+        }
+        for text in [
+            "0000-01-01T00:00:00Z",
+            "9999-12-31T23:59:59Z",
+            "1969-12-31T23:59:59.999999999Z",
+            "2024-01-00T00:00:00Z",
+            "2024-13-01T00:00:00Z",
+            "2024-04-31T00:00:00Z",
+            "2024-01-01T24:00:00Z",
+            "2024-01-01T12:60:00Z",
+            "2024-01-01T00:00:61Z",
+            "2024-01-01T00:00:00+01:60",
+            "2024-01-01T00:00:00.Z",
+            "2024-01-01T00:00:00.1234567890Z",
+            "2024-01-01T00:00:00",
+            "2024-01-01T00:00:00Zjunk",
+        ] {
+            assert_eq!(parse_time(text), text.parse().ok(), "{text}");
+        }
     }
 
     #[test]

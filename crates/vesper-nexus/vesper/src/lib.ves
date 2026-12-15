@@ -1,12 +1,85 @@
 // Vesper port of vesper-nexus (@vesper/nexus).
 //
 // @export abi 3
+use self::binary::{Cursor};
+use self::component::{link};
+use self::machine::{execute};
+use self::module::{decode, Link};
+
+pub fn wasm_core(
+    in bytes: Slice[u8],
+    in export: Str,
+    in args: Slice[u64],
+    inout mem: Slice[u8],
+    budget: u64
+) -> WasmRun {
+    let mut run = WasmRun { status: 0, value: 0, consumed: 0 };
+    let outcome = handle Fail[u64] in {
+        let range = Cursor { pos: 0, end: bytes.len() };
+        let namespace = Cursor { pos: 0, end: 0 };
+        let links = ChunkSeq::new[Link]();
+        let module = decode(in bytes, range, in export, mem.len(), namespace, in links.as_slice());
+        let mut slots = ChunkSeq::new[BlobSlot]();
+        let mut tickets = ChunkSeq::new[BlobSlot]();
+        execute(
+            in bytes,
+            in module,
+            in args,
+            inout mem,
+            budget,
+            inout run.consumed,
+            false,
+            0,
+            inout slots.as_slice_mut(),
+            inout tickets.as_slice_mut()
+        )
+    } with {
+        return value => WasmRun { status: 0, value, consumed: 0 },
+        raise(status, _) => WasmRun { status, value: 0, consumed: 0 },
+    };
+    run.status = outcome.status;
+    run.value = outcome.value;
+    run
+}
 
 pub copy struct FuelChargeResult {
     ok: bool,
     remaining: u64,
     consumed: u64,
     exhausted_remaining: u64
+}
+
+pub fn wasm_plugin(
+    in bytes: Slice[u8],
+    in args: Slice[u64],
+    budget: u64,
+    tenant: u64,
+    inout slots: Slice[BlobSlot],
+    inout tickets: Slice[BlobSlot]
+) -> WasmRun {
+    let mut run = WasmRun { status: 0, value: 0, consumed: 0 };
+    let outcome = handle Fail[u64] in {
+        let module = link(in bytes);
+        let mut memory = ChunkSeq::new[u8]();
+        execute(
+            in bytes,
+            in module,
+            in args,
+            inout memory.as_slice_mut(),
+            budget,
+            inout run.consumed,
+            true,
+            tenant,
+            inout slots,
+            inout tickets
+        )
+    } with {
+        return value => WasmRun { status: 0, value, consumed: 0 },
+        raise(status, _) => WasmRun { status, value: 0, consumed: 0 },
+    };
+    run.status = outcome.status;
+    run.value = outcome.value;
+    run
 }
 
 // `FuelAccountant::charge`: if `cost > remaining`, drains `remaining` into
@@ -30,10 +103,25 @@ pub fn fuel_charge(remaining: u64, consumed: u64, cost: u64) -> FuelChargeResult
 
 const GRANT_BYTES: u64 = 24;
 const SLOT_ALIGN_BYTES: u64 = 8;
-const PAGE_BYTES: u64 = 65536;
+pub const PAGE_BYTES: u64 = 65536;
 const MIN_RING_PAGES: u64 = 1;
-const U32_MAX_U64: u64 = 4294967295;
-const U32_MAX_U32: u32 = 4294967295;
+pub const U32_MAX_U64: u64 = 4294967295;
+pub const U32_MAX_U32: u32 = 4294967295;
+
+pub copy struct BlobSlot {
+    tenant: u64,
+    value: u64,
+    generation: u32,
+    borrows: u32,
+    live: bool,
+    retired: bool
+}
+
+pub copy struct WasmRun {
+    status: u64,
+    value: u64,
+    consumed: u64
+}
 
 pub const TABLE_STATUS_OK: u32 = 0;
 pub const TABLE_STATUS_INVALID_HANDLE: u32 = 1;

@@ -1,0 +1,418 @@
+// Both roles use the protocol core's scheduler and the same byte pool.
+// Each poll consumes available contiguous input and fills at most one
+// caller-owned packet payload. Re-poll after credit or input arrives.
+use self::streams::{
+    WarpTransport, commands, copy_bytes, is_uni, warp_accept, warp_control, warp_finish, warp_open,
+    warp_read, warp_write
+};
+use @vesper/prism-h3::{
+    ClientCore, ConnCore, ConnectionError, DecoderConfig, DecoderCore, EncoderCore, FlushStep,
+    H3ConfigAbi, Huff, ServerCore, SessionError, TransportError, WtReadPre, decoder_core_new,
+    encoder_core_new, huff_new
+};
+use @vesper/prism-h3::core::{
+    FLUSH_STATUS_RESET, core_accept_uni, core_fail, core_flush_begin, core_flush_step,
+    core_open_local_push, core_uni_bytes, core_uni_closed
+};
+use @vesper/prism-h3::client::{
+    client_accept_bidi_finish, client_accept_bidi_need_sniff, client_can_read_stream,
+    client_drain_unblocked, client_handle_goaway, client_sniff_data, client_sniff_err,
+    client_stream_data, client_stream_reset
+};
+use @vesper/prism-h3::server::{
+    server_accept, server_drain_unblocked, server_on_peer_reset, server_on_read_data,
+    server_on_write_failures, server_on_zero_allowance, server_read_plan, server_relieve_budget,
+    server_report_goaway, server_retire
+};
+use @vesper/prism-h3::control::uni_contains;
+use @vesper/prism-h3::session::{
+    wt_can_open, wt_can_write, wt_finish_prepare, wt_on_read_fin, wt_on_write_reset, wt_read_pre,
+    wt_register_opened
+};
+use @vesper/prism-h3::int::word;
+
+const READ_SIZE: u64 = 4096;
+const SNIFF_SIZE: u64 = 64;
+const UNLIMITED: u64 = 18446744073709551615;
+
+pub struct Driver {
+    io: WarpTransport,
+    enc: EncoderCore,
+    dec: DecoderCore,
+    huff: Huff,
+    buf: ChunkSeq[u8]
+}
+
+pub fn driver_new(sink io: WarpTransport, cfg: H3ConfigAbi) -> Driver {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(READ_SIZE, 0);
+    let limit = match cfg.settings.max_field_section_size {
+        Option::Some(n) => n,
+        Option::None => UNLIMITED,
+    };
+    Driver {
+        io,
+        enc: encoder_core_new(cfg.encoder),
+        dec: decoder_core_new(DecoderConfig {
+            max_table_capacity: cfg.settings.qpack_max_table_capacity,
+            max_blocked_streams: cfg.settings.qpack_blocked_streams,
+            max_field_section_size: limit,
+            max_blocked_bytes: narrow_usize(cfg.max_blocked_bytes)
+        }),
+        huff: huff_new(),
+        buf
+    }
+}
+
+fn no_error() -> Option[ConnectionError] {
+    Option::None
+}
+
+fn with_error(e: ConnectionError) -> Option[ConnectionError] {
+    Option::Some(e)
+}
+
+fn checked(value: Result[Unit, ConnectionError]) eff [Fail[ConnectionError]] {
+    match value {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+fn ids(in src: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut result = ChunkSeq::new[u64]();
+    result.extend(in src.as_slice());
+    result
+}
+
+fn ready(inout d: Driver, inout c: ConnCore) -> bool eff [Fail[ConnectionError]] {
+    if d.io.server != c.server {
+        Fail::raise(ConnectionError::Transport(TransportError::Closed));
+    }
+    while c.has_local == false {
+        match warp_open(inout d.io, true) {
+            Result::Ok(id) => {
+                // Warp streams use the capsule path for HTTP Datagrams.
+                let _ = core_open_local_push(inout c, id, false);
+            },
+            Result::Err(TransportError::NotReady) => return false,
+            Result::Err(e) => Fail::raise(ConnectionError::Transport(e)),
+        }
+    }
+    true
+}
+
+fn read_uni(inout d: Driver, inout c: ConnCore) eff [Fail[ConnectionError]] {
+    let streams = ids(in c.uni.ids);
+    for i in 0..streams.len() {
+        let id = word(in streams.as_slice(), i);
+        while uni_contains(in c.uni, id) {
+            let r = warp_read(inout d.io, id, inout d.buf.as_slice_mut());
+            if r.reset != Option::None {
+                checked(core_uni_closed(inout c, id));
+                break;
+            }
+            if r.len == 0 && !r.fin {
+                break;
+            }
+            checked(core_uni_bytes(
+                inout c,
+                inout d.enc,
+                inout d.dec,
+                in d.huff,
+                id,
+                in d.buf[0..r.len],
+                r.fin
+            ));
+            if r.fin {
+                break;
+            }
+        }
+    }
+}
+
+fn flush(inout d: Driver, inout c: ConnCore, inout dst: Slice[u8]) -> u64 {
+    commands(inout d.io, inout c);
+    if d.io.closed != Option::None {
+        return warp_control(inout d.io, inout dst);
+    }
+    let end = dst.len();
+    let mut at = warp_control(inout d.io, inout dst);
+    let mut step = core_flush_begin(inout c, inout d.enc, inout d.dec);
+    commands(inout d.io, inout c);
+    loop {
+        match step {
+            FlushStep::Done => break,
+            FlushStep::Write { stream_id, off, len } => {
+                let r = warp_write(
+                    inout d.io,
+                    stream_id,
+                    in c.pool.data[off..off +% len],
+                    inout dst[at..end]
+                );
+                at = at +% r.used;
+                step = core_flush_step(inout c, r.status, r.len, r.code);
+            },
+        }
+    }
+    commands(inout d.io, inout c);
+    at +% warp_control(inout d.io, inout dst[at..end])
+}
+
+fn receive_server(inout d: Driver, inout s: ServerCore) eff [Fail[ConnectionError]] {
+    if ready(inout d, inout s.conn) == false {
+        return;
+    }
+    loop {
+        let id = match warp_accept(inout d.io) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        if is_uni(id) {
+            core_accept_uni(inout s.conn, inout d.enc, inout d.dec, in d.huff, id);
+        } else {
+            checked(server_accept(inout s, id));
+        }
+    }
+    read_uni(inout d, inout s.conn);
+    server_report_goaway(inout s);
+    checked(server_drain_unblocked(inout s, inout d.dec, in d.huff));
+    s.budget_blocked = false;
+    let streams = ids(in s.r_id);
+    for i in 0..streams.len() {
+        let id = word(in streams.as_slice(), i);
+        loop {
+            let plan = server_read_plan(in s, id, d.buf.len());
+            if plan.skip {
+                break;
+            }
+            let r = warp_read(inout d.io, id, inout d.buf[0..plan.allowance]);
+            match r.reset {
+                Option::Some(code) => {
+                    server_on_peer_reset(inout s, inout d.dec, id, code);
+                    break;
+                },
+                Option::None => {},
+            }
+            if r.len > 0 || r.fin {
+                checked(server_on_read_data(
+                    inout s,
+                    inout d.dec,
+                    in d.huff,
+                    id,
+                    in d.buf[0..r.len],
+                    r.fin
+                ));
+            }
+            if r.fin {
+                break;
+            }
+            if plan.allowance == 0 {
+                server_on_zero_allowance(inout s, id);
+            }
+            if r.len == 0 {
+                break;
+            }
+        }
+    }
+    if s.budget_blocked {
+        s.budget_blocked = false;
+        server_relieve_budget(inout s, inout d.dec);
+    }
+}
+
+pub fn warp_server_poll(inout d: Driver, inout s: ServerCore, inout dst: Slice[u8]) -> u64 {
+    if d.io.closed == Option::None {
+        let error: Option[ConnectionError] = handle Fail[ConnectionError] in {
+            receive_server(inout d, inout s);
+            no_error()
+        } with {
+            return value => value,
+            raise(e, _) => with_error(e),
+        };
+        match error {
+            Option::Some(e) => core_fail(inout s.conn, e),
+            Option::None => {},
+        }
+    }
+    let n = flush(inout d, inout s.conn, inout dst);
+    server_on_write_failures(inout s);
+    commands(inout d.io, inout s.conn);
+    server_retire(inout s);
+    n
+}
+
+fn sniff(inout d: Driver, inout c: ClientCore) eff [Fail[ConnectionError]] {
+    let streams = ids(in c.sn_id);
+    for i in 0..streams.len() {
+        let id = word(in streams.as_slice(), i);
+        let r = warp_read(inout d.io, id, inout d.buf[0..SNIFF_SIZE]);
+        if r.reset != Option::None {
+            client_sniff_err(inout c, id);
+        } else if r.len > 0 || r.fin {
+            checked(client_sniff_data(inout c, id, in d.buf[0..r.len], r.fin));
+        }
+    }
+}
+
+fn receive_client(inout d: Driver, inout c: ClientCore) eff [Fail[ConnectionError]] {
+    if ready(inout d, inout c.conn) == false {
+        return;
+    }
+    loop {
+        let id = match warp_accept(inout d.io) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        if is_uni(id) {
+            core_accept_uni(inout c.conn, inout d.enc, inout d.dec, in d.huff, id);
+        } else {
+            match client_accept_bidi_need_sniff(in c, id) {
+                Result::Ok(needed) => {
+                    if needed {
+                        sniff(inout d, inout c);
+                    }
+                },
+                Result::Err(e) => Fail::raise(e),
+            }
+            client_accept_bidi_finish(inout c, id);
+        }
+    }
+    read_uni(inout d, inout c.conn);
+    sniff(inout d, inout c);
+    client_handle_goaway(inout c);
+    checked(client_drain_unblocked(inout c, inout d.dec, in d.huff));
+    let streams = ids(in c.c_id);
+    for i in 0..streams.len() {
+        let id = word(in streams.as_slice(), i);
+        while client_can_read_stream(in c, id) {
+            let r = warp_read(inout d.io, id, inout d.buf.as_slice_mut());
+            match r.reset {
+                Option::Some(code) => {
+                    client_stream_reset(inout c, inout d.dec, id, code);
+                    break;
+                },
+                Option::None => {},
+            }
+            if r.len == 0 && !r.fin {
+                break;
+            }
+            checked(client_stream_data(
+                inout c,
+                inout d.dec,
+                in d.huff,
+                id,
+                in d.buf[0..r.len],
+                r.fin
+            ));
+            if r.fin {
+                break;
+            }
+        }
+    }
+}
+
+pub fn warp_client_poll(inout d: Driver, inout c: ClientCore, inout dst: Slice[u8]) -> u64 {
+    if d.io.closed == Option::None {
+        let error: Option[ConnectionError] = handle Fail[ConnectionError] in {
+            receive_client(inout d, inout c);
+            no_error()
+        } with {
+            return value => value,
+            raise(e, _) => with_error(e),
+        };
+        match error {
+            Option::Some(e) => core_fail(inout c.conn, e),
+            Option::None => {},
+        }
+    }
+    flush(inout d, inout c.conn, inout dst)
+}
+
+// WebTransport uses the same stream namespace. Its signal must drain
+// through the HTTP scheduler before opaque data can follow.
+pub fn warp_wt_open(
+    inout d: Driver,
+    inout c: ConnCore,
+    session: u64,
+    bidi: bool
+) -> Result[u64, SessionError] {
+    let allowed = wt_can_open(in c.sess, c.error, session);
+    match allowed {
+        Result::Ok(_) => {},
+        Result::Err(e) => return Result::Err(e),
+    }
+    let id = match warp_open(inout d.io, !bidi) {
+        Result::Ok(v) => v,
+        Result::Err(TransportError::NotReady) => return Result::Err(SessionError::NotReady),
+        Result::Err(_) => return Result::Err(SessionError::Connection),
+    };
+    wt_register_opened(inout c, id, session, bidi);
+    Result::Ok(id)
+}
+
+pub copy struct WtTransfer {
+    bytes: u64,
+    wire: u64,
+    fin: bool
+}
+
+pub fn warp_wt_write(
+    inout d: Driver,
+    inout c: ConnCore,
+    id: u64,
+    in data: Slice[u8],
+    inout dst: Slice[u8]
+) -> Result[WtTransfer, SessionError] {
+    match wt_can_write(in c.sess, in c.r#out, in c.pool, id) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(queued) => {
+            if queued {
+                return Result::Err(SessionError::NotReady);
+            }
+        },
+    }
+    let w = warp_write(inout d.io, id, in data, inout dst);
+    if w.status == FLUSH_STATUS_RESET {
+        let _ = wt_on_write_reset(inout c.sess, in c.pool, id, w.code);
+        return Result::Err(SessionError::StreamReset(w.code));
+    }
+    Result::Ok(WtTransfer { bytes: w.len, wire: w.used, fin: false })
+}
+
+pub fn warp_wt_finish(inout d: Driver, inout c: ConnCore, id: u64) -> Result[Unit, SessionError] {
+    match wt_finish_prepare(inout c.sess, in c.pool, inout c.r#out, id) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(queued) => {
+            if queued == false {
+                warp_finish(inout d.io, id);
+            }
+            Result::Ok(())
+        },
+    }
+}
+
+pub fn warp_wt_read(
+    inout d: Driver,
+    inout c: ConnCore,
+    id: u64,
+    inout dst: Slice[u8]
+) -> Result[WtTransfer, SessionError] {
+    match wt_read_pre(inout c.sess, inout c.pool, inout c.scratch, id, dst.len()) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(WtReadPre::Done { len, fin }) => {
+            copy_bytes(inout dst, in c.scratch[0..len]);
+            Result::Ok(WtTransfer { bytes: len, wire: 0, fin })
+        },
+        Result::Ok(WtReadPre::TryTransport) => {
+            let r = warp_read(inout d.io, id, inout dst);
+            if r.fin || r.reset != Option::None {
+                let _ = wt_on_read_fin(inout c.sess, in c.pool, id);
+            }
+            match r.reset {
+                Option::Some(code) => Result::Err(SessionError::StreamReset(code)),
+                Option::None => Result::Ok(WtTransfer { bytes: r.len, wire: 0, fin: r.fin }),
+            }
+        },
+    }
+}

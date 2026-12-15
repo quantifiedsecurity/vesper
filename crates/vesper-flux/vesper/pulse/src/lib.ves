@@ -1,0 +1,244 @@
+// @export abi 4
+// Linux Kafka stream I/O over a caller-owned, connected TCP descriptor.
+use @vesper/pulse::{
+    EpollDriver, EpollPoller, Operation, epoll_driver_new, epoll_driver_close, epoll_driver_submit,
+    epoll_driver_poll, epoll_driver_fd, epoll_driver_has_ready, epoll_new, epoll_arm, epoll_rearm,
+    epoll_wait_one, epoll_close
+};
+
+pub copy enum SocketError {
+    SocketIo {
+        errno: u32
+    },
+    SocketEof,
+    BadResponse,
+    OversizedResponse,
+    SocketTimeout,
+    UnexpectedCompletion
+}
+
+const READABLE: u32 = 0;
+const REQUEST_TOKEN: u64 = 1;
+const TRANSFER_LIMIT: u64 = 65536;
+pub const LENGTH_SIZE: u64 = 4;
+const CORRELATION_SIZE: u64 = 4;
+const REQUEST_CORRELATION_AT: u64 = 8;
+const MAX_LENGTH: u64 = 2147483647;
+
+pub struct Socket {
+    fd: i32,
+    timeout_ms: i32,
+    driver: EpollDriver,
+    waiter: EpollPoller,
+    closed: bool
+}
+
+// Pulse registers nonblocking I/O and owns its buffers until completion.
+// The outer poller waits on the driver's fd so timeouts never consume a
+// completion. Close this handle before reusing the borrowed descriptor.
+pub fn socket_attach(fd: i32, timeout_ms: i32) -> Socket eff [Ffi[PulseSys], Fail[SocketError]] {
+    if fd < 0 || timeout_ms < 0 {
+        Fail::raise(SocketError::BadResponse);
+    }
+    let driver = match epoll_driver_new(1) {
+        Result::Ok(value) => value,
+        Result::Err(errno) => return Fail::raise(SocketError::SocketIo { errno }),
+    };
+    let waiter = match epoll_new() {
+        Option::Some(value) => value,
+        Option::None => {
+            let _ = epoll_driver_close(in driver);
+            return Fail::raise(SocketError::UnexpectedCompletion);
+        },
+    };
+    let armed = epoll_arm(in waiter, epoll_driver_fd(in driver), READABLE, REQUEST_TOKEN);
+    if armed.status != 0 {
+        epoll_close(in waiter);
+        let _ = epoll_driver_close(in driver);
+        Fail::raise(SocketError::SocketIo { errno: armed.errno });
+    }
+    Socket { fd, timeout_ms, driver, waiter, closed: false }
+}
+
+pub fn socket_close(inout socket.{closed, driver, waiter}: Socket) eff [Ffi[PulseSys]] {
+    if !socket.closed {
+        socket.closed = true;
+        epoll_close(in socket.waiter);
+        let _ = epoll_driver_close(in socket.driver);
+    }
+}
+
+fn transfer(
+    inout socket: Socket,
+    op: Operation,
+    in bytes: Slice[u8]
+) -> (u64, ChunkSeq[u8]) eff [Ffi[PulseSys], Fail[SocketError]] {
+    if socket.closed {
+        Fail::raise(SocketError::SocketEof);
+    }
+    let id = match epoll_driver_submit(
+        inout socket.driver,
+        socket.fd,
+        op,
+        in bytes,
+        0,
+        REQUEST_TOKEN
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(errno) => return Fail::raise(SocketError::SocketIo { errno }),
+    };
+    loop {
+        if !epoll_driver_has_ready(in socket.driver) {
+            let event = epoll_wait_one(in socket.waiter, socket.timeout_ms);
+            if !event.ok {
+                Fail::raise(SocketError::SocketIo { errno: event.errno });
+            }
+            if !event.fired {
+                Fail::raise(SocketError::SocketTimeout);
+            }
+            let (ok, errno) = epoll_rearm(
+                in socket.waiter,
+                epoll_driver_fd(in socket.driver),
+                READABLE,
+                REQUEST_TOKEN
+            );
+            if !ok {
+                Fail::raise(SocketError::SocketIo { errno });
+            }
+        }
+        let poll = epoll_driver_poll(inout socket.driver, false);
+        if poll.error != 0 {
+            Fail::raise(SocketError::SocketIo { errno: poll.error });
+        }
+        match poll.completions.try_get(0) {
+            Option::Some(c) => {
+                if c.id.bits != id.bits || c.token != REQUEST_TOKEN {
+                    Fail::raise(SocketError::UnexpectedCompletion);
+                }
+                if !c.ok {
+                    Fail::raise(SocketError::SocketIo { errno: c.errno });
+                }
+                if c.bytes == 0 {
+                    Fail::raise(SocketError::SocketEof);
+                }
+                return (c.bytes, poll.data);
+            },
+            Option::None => (),
+        }
+    }
+}
+
+fn checked(
+    inout socket: Socket,
+    op: Operation,
+    in bytes: Slice[u8]
+) -> (u64, ChunkSeq[u8]) eff [Ffi[PulseSys], Fail[SocketError]] {
+    let result: Result[(u64, ChunkSeq[u8]), SocketError] = handle Fail[SocketError] in {
+        transfer(inout socket, op, in bytes)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(error) => {
+            socket_close(inout socket);
+            Fail::raise(error)
+        },
+    }
+}
+
+pub fn socket_write(
+    inout socket: Socket,
+    in data: Slice[u8]
+) eff [Ffi[PulseSys], Fail[SocketError]] {
+    let mut at: u64 = 0;
+    while at < data.len() {
+        let end = if data.len() -% at > TRANSFER_LIMIT {
+            at +% TRANSFER_LIMIT
+        } else {
+            data.len()
+        };
+        let (sent, _) = checked(inout socket, Operation::Write, in data[at..end]);
+        at = at +% sent;
+    }
+}
+
+pub fn socket_read(
+    inout socket: Socket,
+    max: u64
+) -> ChunkSeq[u8] eff [Ffi[PulseSys], Fail[SocketError]] {
+    let size = if max > TRANSFER_LIMIT {
+        TRANSFER_LIMIT
+    } else {
+        max
+    };
+    let mut buffer = ChunkSeq::new[u8]();
+    if size == 0 {
+        return buffer;
+    }
+    buffer.resize(size, 0);
+    let (_, data) = checked(inout socket, Operation::Read, in buffer.as_slice());
+    data
+}
+
+fn exact(inout socket: Socket, n: u64) -> ChunkSeq[u8] eff [Ffi[PulseSys], Fail[SocketError]] {
+    let mut dst = ChunkSeq::new[u8]();
+    while dst.len() < n {
+        let bytes = socket_read(inout socket, n -% dst.len());
+        dst.extend(in bytes.as_slice());
+    }
+    dst
+}
+
+// Both plain TCP and TLS serialize a single outstanding request. A
+// request carries API key and version before its correlation id.
+pub fn kafka_request_id(in request: Slice[u8]) -> u32 eff [Fail[SocketError]] {
+    let n = widen_u64(request.try_read_u32_be(0).unwrap_or(0));
+    if request.len() != LENGTH_SIZE +% n
+        || n > MAX_LENGTH
+        || request.len() < REQUEST_CORRELATION_AT +% CORRELATION_SIZE
+    {
+        Fail::raise(SocketError::BadResponse);
+    }
+    request.try_read_u32_be(REQUEST_CORRELATION_AT).unwrap_or(0)
+}
+
+pub fn kafka_response_size(in prefix: Slice[u8], max_response: u64) -> u64 eff [Fail[SocketError]] {
+    let size = widen_u64(prefix.try_read_u32_be(0).unwrap_or(0));
+    if size < CORRELATION_SIZE || size > MAX_LENGTH || size > max_response {
+        Fail::raise(SocketError::OversizedResponse);
+    }
+    size
+}
+
+// A serialized request/response pair. The caller's protocol decoder owns
+// the response header and any flexible tagged fields.
+pub fn kafka_exchange(
+    inout socket: Socket,
+    in request: Slice[u8],
+    max_response: u64
+) -> ChunkSeq[u8] eff [Ffi[PulseSys], Fail[SocketError]] {
+    let correlation = kafka_request_id(in request);
+    socket_write(inout socket, in request);
+    let prefix = exact(inout socket, LENGTH_SIZE);
+    let checked_size: Result[u64, SocketError] = handle Fail[SocketError] in {
+        kafka_response_size(in prefix.as_slice(), max_response)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let size = match checked_size {
+        Result::Ok(value) => value,
+        Result::Err(error) => {
+            socket_close(inout socket);
+            Fail::raise(error)
+        },
+    };
+    let response = exact(inout socket, size);
+    if response.as_slice().try_read_u32_be(0) != Option::Some(correlation) {
+        socket_close(inout socket);
+        Fail::raise(SocketError::BadResponse);
+    }
+    response
+}

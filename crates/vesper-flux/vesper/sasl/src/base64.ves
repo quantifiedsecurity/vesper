@@ -1,0 +1,106 @@
+// RFC 4648 standard base64 used by SCRAM. Reject misplaced padding,
+// non-alphabet octets and nonzero unused bits in the last group.
+use self::SaslError;
+const ALPHABET: Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const PAD: u64 = 61;
+const LETTERS: u64 = 26;
+const DIGITS: u64 = 10;
+const UPPER: u64 = 65;
+const LOWER: u64 = 97;
+const ZERO: u64 = 48;
+const PLUS: u64 = 43;
+const SLASH: u64 = 47;
+const PLUS_INDEX: u64 = 62;
+const MASK: u64 = 63;
+const GROUP: u64 = 4;
+const INPUT: u64 = 3;
+const BITS: u64 = 6;
+const PAIR: u64 = 2;
+const NIBBLE: u64 = 4;
+
+const HIGH_MASK: u64 = 15;
+const LOW_MASK: u64 = 3;
+
+pub fn octet(in src: Slice[u8], at: u64) -> u64 {
+    widen_u64(src.try_get(at).unwrap_or(0))
+}
+
+fn digit(index: u64) -> u8 {
+    wrapping_u8(octet(in ALPHABET.as_bytes(), index & MASK))
+}
+
+pub fn encode(in src: Slice[u8]) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    while at < src.len() {
+        let a = octet(in src, at);
+        let b = octet(in src, at +% 1);
+        let c = octet(in src, at +% PAIR);
+        dst.push(digit(a >> PAIR));
+        dst.push(digit((a << NIBBLE) | (b >> NIBBLE)));
+        if at +% 1 < src.len() {
+            dst.push(digit((b << PAIR) | (c >> BITS)));
+        } else {
+            dst.push(wrapping_u8(PAD));
+        }
+        if at +% PAIR < src.len() {
+            dst.push(digit(c));
+        } else {
+            dst.push(wrapping_u8(PAD));
+        }
+        at = at +% INPUT;
+    }
+    dst
+}
+
+fn value(c: u64) -> u64 eff [Fail[SaslError]] {
+    if c >= UPPER && c < UPPER +% LETTERS {
+        return c -% UPPER;
+    }
+    if c >= LOWER && c < LOWER +% LETTERS {
+        return c -% LOWER +% LETTERS;
+    }
+    if c >= ZERO && c < ZERO +% DIGITS {
+        return c -% ZERO +% LETTERS +% LETTERS;
+    }
+    if c == PLUS {
+        return PLUS_INDEX;
+    }
+    if c == SLASH {
+        return MASK;
+    }
+    Fail::raise(SaslError::InvalidSalt)
+}
+
+pub fn decode(in src: Slice[u8]) -> ChunkSeq[u8] eff [Fail[SaslError]] {
+    let mut dst = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    let n = src.len();
+    if n == 0 || (n & (GROUP -% 1)) != 0 {
+        Fail::raise(SaslError::InvalidSalt);
+    }
+    while at < n {
+        let a = value(octet(in src, at));
+        let b = value(octet(in src, at +% 1));
+        let third = octet(in src, at +% PAIR);
+        let fourth = octet(in src, at +% INPUT);
+        at = at +% GROUP;
+        dst.push(wrapping_u8((a << PAIR) | (b >> NIBBLE)));
+        if third == PAD {
+            if fourth != PAD || at != n || (b & HIGH_MASK) != 0 {
+                Fail::raise(SaslError::InvalidSalt);
+            }
+        } else {
+            let c = value(third);
+            dst.push(wrapping_u8((b << NIBBLE) | (c >> PAIR)));
+            if fourth == PAD {
+                if at != n || (c & LOW_MASK) != 0 {
+                    Fail::raise(SaslError::InvalidSalt);
+                }
+            } else {
+                dst.push(wrapping_u8((c << BITS) | value(fourth)));
+            }
+        }
+    }
+    dst
+}

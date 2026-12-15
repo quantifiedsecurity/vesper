@@ -1,0 +1,403 @@
+// Ordered x86-64 UAPI fixtures for linux_host::run_port_write_guest.
+// The replay uses synthetic file descriptors and a real anonymous run
+// mapping. Only Kernel sends requests or releases resources via the OS.
+pub copy enum Fixture {
+    Kernel,
+    Guest,
+    MissingReadonly,
+    VmRefused,
+    RegionRefused,
+    MapRefused,
+    RegisterRefused,
+    Fault,
+    Truncated,
+    Overrun,
+    NoWrite,
+    WrongByte,
+    Exhausted
+}
+
+pub const TRACE_KVM: i32 = 31;
+const TRACE_VM: i32 = 32;
+const TRACE_VCPU: i32 = 33;
+pub const TRACE_LENGTH: u64 = 12288;
+pub const MAP_FAILED: u64 = 0xffffffffffffffff;
+
+const IOC_SIZE_SHIFT: u64 = 16;
+const IOC_SIZE_MASK: u64 = 0x3fff;
+const REGION_BYTES: u64 = 32;
+const REGS_BYTES: u64 = 144;
+const SREGS_BYTES: u64 = 312;
+const WORD_BYTES: u64 = 8;
+const CODE_SLOT: u32 = 5;
+const DATA_SLOT: u32 = 6;
+const CREATE_CPU: u32 = 7;
+const READ_SEGMENTS: u32 = 8;
+const WRITE_SEGMENTS: u32 = 9;
+const READ_GENERAL: u32 = 10;
+const WRITE_GENERAL: u32 = 11;
+const FIRST_RUN: u32 = 12;
+const IO_RUN: u32 = 13;
+const HALT_RUN: u32 = 14;
+pub const EINTR: u32 = 4;
+const EIO: u32 = 5;
+
+pub struct Driver {
+    fixture: Fixture,
+    code: u64,
+    data: u64,
+    area: u64,
+    calls: u32,
+    ok: bool,
+    vm: bool,
+    cpu: bool,
+    mapped: bool,
+}
+
+pub fn driver(fixture: Fixture, code: u64, data: u64, area: u64) -> Driver {
+    Driver {
+        fixture,
+        code,
+        data,
+        area,
+        calls: 0,
+        ok: true,
+        vm: false,
+        cpu: false,
+        mapped: false,
+    }
+}
+
+fn live(in h: Driver) -> bool {
+    match h.fixture {
+        Fixture::Kernel => true,
+        _ => false,
+    }
+}
+
+fn record(inout h.{calls, ok}: Driver, good: bool) {
+    h.calls = h.calls +% 1;
+    h.ok = h.ok && good;
+}
+
+fn size(request: u64) -> u64 {
+    (request >> IOC_SIZE_SHIFT) & IOC_SIZE_MASK
+}
+
+fn word(base: u64, offset: u64) -> u64 eff [Ffi[KvmHost]] {
+    let mut result: u64 = 0;
+    let _ = KvmHost::load(inout result, base +% offset, WORD_BYTES);
+    result
+}
+
+fn put(base: u64, offset: u64, value: u64) eff [Ffi[KvmHost]] {
+    let _ = KvmHost::store(base +% offset, in value, WORD_BYTES);
+}
+
+// The following request numbers, byte offsets and expected field values
+// are fixture data independent of the runner's constants. The request size
+// is Linux _IOC_SIZE, and offsets are from asm/kvm.h and linux/kvm.h.
+pub fn memory(
+    inout h: Driver,
+    fd: i32,
+    request: u64,
+    in region: MemoryRegion
+) -> i32 eff [Ffi[KvmHost]] {
+    if live(in h) {
+        let (rc, _) = KvmHost::region(fd, request, in region);
+        return rc;
+    }
+    let _ = KvmHost::copy_region(h.area, in region, REGION_BYTES);
+    let page_ok = word(h.area, 16) == 4096;
+    let index = h.calls;
+    let slot_ok = match index {
+        CODE_SLOT =>
+            word(h.area, 0) == 0
+                && word(h.area, 8) == 0x1000
+                && word(h.area, 24) == h.code
+                && word(h.code, 0) == 0xf410e62000a0,
+        DATA_SLOT =>
+            word(h.area, 0) == 0x0000000200000001
+                && word(h.area, 8) == 0x2000
+                && word(h.area, 24) == h.data
+                && word(h.data, 0) == 0xa5,
+        _ => false,
+    };
+    let ok = h.vm
+        && fd == TRACE_VM
+        && request == 0x4020ae46
+        && size(request) == REGION_BYTES
+        && page_ok
+        && slot_ok
+        && h.code != h.data;
+    record(inout h, ok);
+    match h.fixture {
+        Fixture::RegionRefused => if index == DATA_SLOT { -1 } else { 0 },
+        _ => 0,
+    }
+}
+
+pub fn segments(
+    inout h: Driver,
+    fd: i32,
+    request: u64,
+    inout regs: Sregs
+) -> i32 eff [Ffi[KvmHost]] {
+    if live(in h) {
+        let (rc, _) = KvmHost::sregs(fd, request, inout regs);
+        return rc;
+    }
+    let ok = match h.calls {
+        READ_SEGMENTS => {
+            // Nonzero bases and selectors plus sentinels that must survive.
+            regs.cs_base = 0xffff0000;
+            regs.cs_limit_selector = 0x019bf0000000ffff;
+            regs.ds_base = 0x200;
+            regs.ds_limit_selector = 0x019300200000ffff;
+            regs.interrupts3 = 0x1a2b;
+            request == 0x8138ae83
+        },
+        WRITE_SEGMENTS => {
+            let _ = KvmHost::copy_sregs(h.area, in regs, SREGS_BYTES);
+            request == 0x4138ae84
+                && word(h.area, 0) == 0
+                && word(h.area, 8) == 0x019b00000000ffff
+                && word(h.area, 24) == 0
+                && word(h.area, 32) == 0x019300000000ffff
+                && word(h.area, 304) == 0x1a2b
+        },
+        _ => false,
+    };
+    let valid = ok && h.mapped && fd == TRACE_VCPU && size(request) == SREGS_BYTES;
+    record(inout h, valid);
+    0
+}
+
+pub fn registers(
+    inout h: Driver,
+    fd: i32,
+    request: u64,
+    inout regs: Regs
+) -> i32 eff [Ffi[KvmHost]] {
+    if live(in h) {
+        let (rc, _) = KvmHost::regs(fd, request, inout regs);
+        return rc;
+    }
+    let index = h.calls;
+    let ok = match index {
+        READ_GENERAL => {
+            regs.rax = 0x11223344;
+            regs.rip = 0xfff0;
+            regs.rflags = 0x246;
+            request == 0x8090ae81
+        },
+        WRITE_GENERAL => {
+            let _ = KvmHost::copy_regs(h.area, in regs, REGS_BYTES);
+            request == 0x4090ae82
+                && word(h.area, 0) == 0x11223344
+                && word(h.area, 128) == 0x1000
+                && word(h.area, 136) == 2
+        },
+        _ => false,
+    };
+    let valid = ok && h.mapped && fd == TRACE_VCPU && size(request) == REGS_BYTES;
+    record(inout h, valid);
+    match h.fixture {
+        Fixture::RegisterRefused => if index == WRITE_GENERAL { -1 } else { 0 },
+        _ => 0,
+    }
+}
+
+// Encode the little-endian kvm_run union, not a RunIo value. Both paths
+// have to snapshot and decode the same 48 bytes and follow data_offset.
+fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    match h.fixture {
+        Fixture::Exhausted => return (-1, EINTR),
+        Fixture::Fault => return (-1, EIO),
+        _ => (),
+    };
+    if index == FIRST_RUN {
+        return (-1, EINTR);
+    }
+    let no_write = match h.fixture {
+        Fixture::NoWrite => true,
+        _ => false,
+    };
+    if index == HALT_RUN || no_write {
+        put(h.area, 8, 5);
+        return (0, 0);
+    }
+    let offset = match h.fixture {
+        Fixture::Truncated => TRACE_LENGTH,
+        Fixture::Overrun => TRACE_LENGTH -% 1,
+        _ => 4096,
+    };
+    let io = match h.fixture {
+        Fixture::Overrun => 0x0000000200100101,
+        _ => 0x0000000100100101,
+    };
+    put(h.area, 8, 2);
+    put(h.area, 32, io);
+    put(h.area, 40, offset);
+    let byte = match h.fixture {
+        Fixture::WrongByte => 0x5a,
+        _ => 0xa5,
+    };
+    put(h.area, 4096, byte);
+    if offset == TRACE_LENGTH -% 1 {
+        // The first byte is correct. The count alone must reject this exit.
+        let _ = KvmHost::store(h.area +% offset, in byte, 1);
+    }
+    (0, 0)
+}
+
+fn expected(in h: Driver, fd: i32, request: u64, argument: u64) -> bool {
+    let index = h.calls;
+    let kvm = fd == TRACE_KVM;
+    match index {
+        0 => kvm && request == 0xae00 && argument == 0,
+        1 => kvm && request == 0xae03 && argument == 10,
+        2 => kvm && request == 0xae03 && argument == 81,
+        3 => kvm && request == 0xae04 && argument == 0,
+        4 => kvm && request == 0xae01 && argument == 0,
+        CREATE_CPU => h.vm && fd == TRACE_VM && request == 0xae41 && argument == 0,
+        _ =>
+            index >= FIRST_RUN
+                && h.mapped
+                && fd == TRACE_VCPU
+                && request == 0xae80
+                && argument == 0,
+    }
+}
+
+pub fn ioctl(
+    inout h: Driver,
+    fd: i32,
+    request: u64,
+    argument: u64
+) -> (i32, u32) eff [Ffi[KvmHost]] {
+    if live(in h) {
+        let (rc, err) = KvmHost::ioctl(fd, request, argument);
+        return (rc, err);
+    }
+    let index = h.calls;
+    let ok = expected(in h, fd, request, argument);
+    record(inout h, ok);
+    match index {
+        0 => (12, 0),
+        1 => (32, 0),
+        2 => match h.fixture {
+            Fixture::MissingReadonly => (0, 0),
+            _ => (1, 0),
+        },
+        3 => (wrapping_i32(wrapping_i64(TRACE_LENGTH)), 0),
+        4 => match h.fixture {
+            Fixture::VmRefused => (-1, EIO),
+            _ => {
+                h.vm = true;
+                (TRACE_VM, 0)
+            },
+        },
+        CREATE_CPU => {
+            h.cpu = true;
+            (TRACE_VCPU, 0)
+        },
+        _ => next_exit(in h, index),
+    }
+}
+
+pub fn map_run(
+    inout h: Driver,
+    fd: i32,
+    length: u64,
+    prot: i32,
+    flags: i32
+) -> u64 eff [Ffi[KvmHost]] {
+    if live(in h) {
+        return KvmHost::mmap(0, length, prot, flags, fd, 0);
+    }
+    h.ok = h.ok
+        && h.calls == READ_SEGMENTS
+        && h.cpu
+        && !h.mapped
+        && fd == TRACE_VCPU
+        && length == TRACE_LENGTH
+        && prot == 3
+        && flags == 1;
+    match h.fixture {
+        Fixture::MapRefused => MAP_FAILED,
+        _ => {
+            h.mapped = true;
+            h.area
+        },
+    }
+}
+
+pub fn unmap_run(inout h: Driver, addr: u64, length: u64) eff [Ffi[KvmHost]] {
+    if live(in h) {
+        let _ = KvmHost::munmap(addr, length);
+    } else {
+        h.ok = h.ok && h.mapped && h.area == addr && length == TRACE_LENGTH;
+        h.mapped = false;
+    }
+}
+
+pub fn release(inout h: Driver, fd: i32) eff [Ffi[KvmHost]] {
+    if live(in h) {
+        let _ = KvmHost::close(fd);
+    } else if fd == TRACE_VCPU {
+        h.ok = h.ok && h.cpu && !h.mapped;
+        h.cpu = false;
+    } else {
+        h.ok = h.ok && fd == TRACE_VM && h.vm && !h.cpu;
+        h.vm = false;
+    }
+}
+
+pub fn complete(in h: Driver, status: i64) -> bool {
+    if !h.ok || h.vm || h.cpu || h.mapped {
+        return false;
+    }
+    match h.fixture {
+        Fixture::Kernel => false,
+        Fixture::Guest => h.calls == HALT_RUN +% 1 && status == 0,
+        Fixture::MissingReadonly => h.calls == 4 && status == 77,
+        Fixture::VmRefused => h.calls == 5 && status == 1,
+        Fixture::RegionRefused => h.calls == DATA_SLOT +% 1 && status == 1,
+        Fixture::MapRefused => h.calls == CREATE_CPU +% 1 && status == 1,
+        Fixture::RegisterRefused => h.calls == WRITE_GENERAL +% 1 && status == 1,
+        Fixture::Fault => h.calls == FIRST_RUN +% 1 && status == 1,
+        Fixture::Exhausted => h.calls == FIRST_RUN +% 16 && status == 1,
+        _ => h.calls == IO_RUN +% 1 && status == 1,
+    }
+}
+
+test {
+    fn test_request_order_and_fd_identity() -> bool {
+        let mut h = driver(Fixture::Guest, 0, 0, 0);
+        if !expected(in h, TRACE_KVM, 0xae00, 0) || expected(in h, TRACE_KVM, 0xae01, 0) {
+            return false;
+        }
+        h.calls = 1;
+        if !expected(in h, TRACE_KVM, 0xae03, 10) || expected(in h, TRACE_KVM, 0xae03, 81) {
+            return false;
+        }
+        h.calls = FIRST_RUN;
+        if expected(in h, TRACE_VCPU, 0xae80, 0) {
+            return false;
+        }
+        h.mapped = true;
+        expected(in h, TRACE_VCPU, 0xae80, 0) && !expected(in h, TRACE_VM, 0xae80, 0)
+    }
+
+    fn test_release_before_completion() -> bool {
+        let mut h = driver(Fixture::Guest, 0, 0, 0);
+        h.calls = HALT_RUN +% 1;
+        h.vm = true;
+        if complete(in h, 0) {
+            return false;
+        }
+        h.vm = false;
+        complete(in h, 0) && !complete(in h, 77)
+    }
+}

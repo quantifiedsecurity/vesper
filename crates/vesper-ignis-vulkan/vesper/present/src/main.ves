@@ -1,0 +1,177 @@
+use @vesper/gpu-compute::{
+    Dev, Buf, Kern, GpuErr, open_xlib, kernel_new, kernel_free, buffer_new, buffer_read,
+    buffer_free, wait_idle, wait_value, rec_new, rec_dispatch, rec_submit, rec_free, close
+};
+use @vesper-std/env::arg_bytes;
+use @vesper-std/fs::{IoError, read_path, write_stdout};
+use self::window::{Window, EDGE, PIXEL_BYTES, acquire, transfer, show, matches, release};
+
+const KERNEL: Str = "triangle";
+const SHADER_ARGUMENT: u64 = 1;
+const GOLDEN_ARGUMENT: u64 = 2;
+
+fn submit(
+    in d: Dev,
+    in w: Window,
+    in kernel: Kern,
+    in pixels: Buf
+) -> bool eff [
+    Ffi[Vk],
+    Ffi[LibC],
+    Ffi[Wsi],
+    Fail[GpuErr],
+    Fail[RuntimeError],
+    Fail[ArithOverflow]
+] {
+    let mut recording = rec_new(in d);
+    let mut handles = ChunkSeq::new[u64]();
+    handles.push(pixels.buffer);
+    let ok = handle Fail[GpuErr] in {
+        rec_dispatch(
+            in d,
+            inout recording,
+            in kernel,
+            in handles.as_slice(),
+            in "".as_bytes(),
+            1,
+            EDGE,
+            1
+        );
+        transfer(in w, recording.cmd, pixels.buffer);
+        let done = rec_submit(in d, in recording, 0);
+        wait_value(in d, done);
+        show(in d, in w)
+    } with {
+        return passed => passed,
+        raise(_, _) => false,
+    };
+    wait_idle(in d);
+    rec_free(in d, in recording);
+    ok
+}
+
+fn draw(
+    in d: Dev,
+    in w: Window,
+    in shader: Slice[u8],
+    in golden: Slice[u8]
+) -> bool eff [
+    Ffi[Vk],
+    Ffi[LibC],
+    Ffi[Wsi],
+    Ffi[Display],
+    Fail[GpuErr],
+    Fail[RuntimeError],
+    Fail[ArithOverflow]
+] {
+    let bytes = widen_u64(EDGE) *% widen_u64(EDGE) *% PIXEL_BYTES;
+    let kernel = kernel_new(in d, in shader, in KERNEL, 1, 0);
+    let ok = handle Fail[GpuErr] in {
+        let pixels = buffer_new(in d, bytes);
+        let compared = handle Fail[GpuErr] in {
+            let mut data = ChunkSeq::new[u8]();
+            data.resize(bytes, 0);
+            let submitted = submit(in d, in w, in kernel, in pixels);
+            buffer_read(in pixels, 0, inout data.as_slice_mut());
+            submitted && matches(in w, in golden, in data.as_slice())
+        } with {
+            return passed => passed,
+            raise(_, _) => false,
+        };
+        buffer_free(in d, in pixels);
+        compared
+    } with {
+        return passed => passed,
+        raise(_, _) => false,
+    };
+    kernel_free(in d, in kernel);
+    ok
+}
+
+fn run(
+    in shader: Slice[u8],
+    in golden: Slice[u8]
+) -> bool eff [
+    Ffi[Vk],
+    Ffi[LibC],
+    Ffi[Wsi],
+    Ffi[Display],
+    Fail[GpuErr],
+    Fail[RuntimeError],
+    Fail[ArithOverflow]
+] {
+    let d = open_xlib(in "");
+    let mut w = Window {
+        display: 0,
+        window: 0,
+        surface: 0,
+        chain: 0,
+        fence: 0,
+        image: 0,
+        index: 0,
+        base: 0,
+    };
+    let ok = handle Fail[GpuErr] in {
+        acquire(in d, inout w) && draw(in d, in w, in shader, in golden)
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    release(in d, in w);
+    close(in d);
+    ok
+}
+
+fn launch()
+    -> i64 eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[Wsi],
+        Ffi[Display],
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Fail[IoError]
+    ] {
+    let module_path = match arg_bytes(SHADER_ARGUMENT) {
+        Option::Some(p) => p,
+        Option::None => return 1,
+    };
+    let golden_path = match arg_bytes(GOLDEN_ARGUMENT) {
+        Option::Some(p) => p,
+        Option::None => return 1,
+    };
+    let module = read_path(in module_path.as_slice());
+    let golden = read_path(in golden_path.as_slice());
+    let ok = handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[GpuErr] in {
+                run(in module.as_slice(), in golden.as_slice())
+            } with {
+                return passed => passed,
+                raise(_, _) => false,
+            }
+        } with {
+            return passed => passed,
+            raise(_, _) => false,
+        }
+    } with {
+        return passed => passed,
+        raise(_, _) => false,
+    };
+    if !ok {
+        return 1;
+    }
+    write_stdout(
+        in "Vulkan compute, swapchain and X11 readback matched all 4096 pixels\n".as_bytes()
+    );
+    0
+}
+
+fn main() -> i64 eff [Ffi[Vk], Ffi[LibC], Ffi[Wsi], Ffi[Display], Ffi[StdFs], Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        launch()
+    } with {
+        return status => status,
+        raise(_, _) => 1,
+    }
+}

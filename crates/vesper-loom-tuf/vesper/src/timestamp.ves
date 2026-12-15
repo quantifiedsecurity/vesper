@@ -1,0 +1,175 @@
+// TUF metadata and persisted clock samples use RFC 3339. Calendar
+// arithmetic is proleptic Gregorian, including year 0000. No host
+// timezone or locale participates in signature verification.
+use self::{
+    BYTE_SPACE, BYTE_ZERO, BYTE_NINE, BYTE_DASH, BYTE_DOT, BYTE_COLON, BYTE_UPPER_Z, BYTE_LOWER_Z,
+    BYTE_LOWER_T, BYTE_PLUS, CASE_DIFF, EXP_NANO_DIGITS
+};
+
+const YEAR_END: u64 = 4;
+const MONTH_AT: u64 = YEAR_END + 1;
+const DAY_AT: u64 = MONTH_AT + 3;
+const DATE_END: u64 = DAY_AT + 2;
+const HOUR_AT: u64 = DATE_END + 1;
+const MINUTE_AT: u64 = HOUR_AT + 3;
+const SECOND_AT: u64 = MINUTE_AT + 3;
+const TIME_END: u64 = SECOND_AT + 2;
+const OFFSET_LEN: u64 = 6;
+const OFFSET_SEPARATOR: u64 = 3;
+const DECIMAL: u64 = 10;
+const INVALID_DIGITS: u64 = 10000;
+const MONTHS: u64 = 12;
+const FEBRUARY: u64 = 2;
+const APRIL: u64 = 4;
+const JUNE: u64 = 6;
+const SEPTEMBER: u64 = 9;
+const NOVEMBER: u64 = 11;
+const SHORT_MONTH: u64 = 30;
+const LONG_MONTH: u64 = 31;
+const FEB_DAYS: u64 = 28;
+const DAYS_PER_YEAR: u64 = 365;
+const LEAP_PERIOD: u64 = 4;
+const CENTURY: u64 = 100;
+const CYCLE: u64 = 400;
+const UNIX_YEAR: u64 = 1970;
+const HOURS_PER_DAY: u64 = 24;
+const MINUTES_PER_HOUR: u64 = 60;
+const SECONDS_PER_MINUTE: u64 = 60;
+const SECONDS_WORD: u64 = 0;
+const NANOS_WORD: u64 = 1;
+const INSTANT_WORDS: u64 = 2;
+
+fn byte(in raw: Slice[u8], pos: u64) -> u8 {
+    raw.try_get(pos).unwrap_or(0)
+}
+
+fn digits(in raw: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut result: u64 = 0;
+    for i in start..end {
+        let b = byte(in raw, i);
+        if b < BYTE_ZERO || b > BYTE_NINE {
+            return INVALID_DIGITS;
+        }
+        result = result *% DECIMAL +% widen_u64(b -% BYTE_ZERO);
+    }
+    result
+}
+
+fn days_before(year: u64) -> u64 {
+    let leaps = (year +% LEAP_PERIOD -% 1) / LEAP_PERIOD
+        -% (year +% CENTURY -% 1) / CENTURY
+        +% (year +% CYCLE -% 1) / CYCLE;
+    year *% DAYS_PER_YEAR +% leaps
+}
+
+fn month_days(year: u64, month: u64) -> u64 {
+    if month == FEBRUARY {
+        let leap = year % LEAP_PERIOD == 0 && (year % CENTURY != 0 || year % CYCLE == 0);
+        if leap { FEB_DAYS +% 1 } else { FEB_DAYS }
+    } else if month == APRIL || month == JUNE || month == SEPTEMBER || month == NOVEMBER {
+        SHORT_MONTH
+    } else {
+        LONG_MONTH
+    }
+}
+
+pub fn parse_time(in raw: Slice[u8], inout instant: Slice[u64]) -> bool {
+    let end = raw.len();
+    if instant.len() != INSTANT_WORDS
+        || end <= TIME_END
+        || end > TIME_END +% 1 +% EXP_NANO_DIGITS +% OFFSET_LEN
+    {
+        return false;
+    }
+    let separator = byte(in raw, DATE_END);
+    if byte(in raw, YEAR_END) != BYTE_DASH
+        || byte(in raw, DAY_AT -% 1) != BYTE_DASH
+        || (separator != BYTE_SPACE
+            && separator != BYTE_LOWER_T
+            && separator != BYTE_LOWER_T -% CASE_DIFF)
+        || byte(in raw, MINUTE_AT -% 1) != BYTE_COLON
+        || byte(in raw, SECOND_AT -% 1) != BYTE_COLON
+    {
+        return false;
+    }
+    let year = digits(in raw, 0, YEAR_END);
+    let month = digits(in raw, MONTH_AT, DAY_AT -% 1);
+    let day = digits(in raw, DAY_AT, DATE_END);
+    let hour = digits(in raw, HOUR_AT, MINUTE_AT -% 1);
+    let minute = digits(in raw, MINUTE_AT, SECOND_AT -% 1);
+    let second = digits(in raw, SECOND_AT, TIME_END);
+    if year == INVALID_DIGITS
+        || month == 0
+        || month > MONTHS
+        || day == 0
+        || day > month_days(year, month)
+        || hour >= HOURS_PER_DAY
+        || minute >= MINUTES_PER_HOUR
+        || second > SECONDS_PER_MINUTE
+    {
+        return false;
+    }
+    let mut pos = TIME_END;
+    let mut nanos: u64 = 0;
+    if byte(in raw, pos) == BYTE_DOT {
+        pos = pos +% 1;
+        let start = pos;
+        loop {
+            let digit = byte(in raw, pos);
+            if digit < BYTE_ZERO || digit > BYTE_NINE {
+                break;
+            }
+            if pos -% start == EXP_NANO_DIGITS {
+                return false;
+            }
+            nanos = nanos *% DECIMAL +% widen_u64(digit -% BYTE_ZERO);
+            pos = pos +% 1;
+        }
+        let count = pos -% start;
+        if count == 0 {
+            return false;
+        }
+        for i in count..EXP_NANO_DIGITS {
+            nanos = nanos *% DECIMAL;
+        }
+    }
+    let zone = byte(in raw, pos);
+    let mut offset: u64 = 0;
+    if zone == BYTE_UPPER_Z || zone == BYTE_LOWER_Z {
+        if pos +% 1 != end {
+            return false;
+        }
+    } else {
+        let middle = pos +% OFFSET_SEPARATOR;
+        if (zone != BYTE_PLUS && zone != BYTE_DASH)
+            || end -% pos != OFFSET_LEN
+            || byte(in raw, middle) != BYTE_COLON
+        {
+            return false;
+        }
+        let hours = digits(in raw, pos +% 1, middle);
+        let minutes = digits(in raw, middle +% 1, end);
+        if hours >= HOURS_PER_DAY || minutes >= MINUTES_PER_HOUR {
+            return false;
+        }
+        offset = hours *% MINUTES_PER_HOUR +% minutes;
+        if zone == BYTE_DASH {
+            offset = 0 -% offset;
+        }
+    }
+    // Wrapping subtraction represents pre-epoch instants in two's
+    // complement. A leap second aliases :59, matching Jiff and Tough.
+    let mut days = days_before(year) -% days_before(UNIX_YEAR) +% day -% 1;
+    for m in 1..month {
+        days = days +% month_days(year, m);
+    }
+    let minutes = (days *% HOURS_PER_DAY +% hour) *% MINUTES_PER_HOUR +% minute -% offset;
+    let sec = if second == SECONDS_PER_MINUTE {
+        second -% 1
+    } else {
+        second
+    };
+    instant.try_set(SECONDS_WORD, minutes *% SECONDS_PER_MINUTE +% sec);
+    instant.try_set(NANOS_WORD, nanos);
+    true
+}

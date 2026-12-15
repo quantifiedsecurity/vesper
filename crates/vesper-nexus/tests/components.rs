@@ -264,6 +264,17 @@ const CTOR_NO_RUN: &str = r#"
 fn failed_instantiation_rolls_back_its_resources() {
     let (mut e, _) = engine();
     for text in [CTOR_THEN_TRAP, CTOR_NO_RUN] {
+        // The bounded plugin linker rejects a missing run export before
+        // starting the module. Neither fixture may populate host slots.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use vesper_nexus::interpreter::{BlobSlot, LINK_ERROR, wasm_plugin};
+            let bytes = wat::parse_str(text).unwrap();
+            let mut slots = [BlobSlot::vacant(); 2];
+            let result = wasm_plugin(&bytes, &[0, 0], FUEL, A, &mut slots, &mut []);
+            assert_eq!(result.status, LINK_ERROR);
+            assert!(slots.iter().all(|slot| !slot.live.get()));
+        }
         let c = e.compile(text.as_bytes()).expect("component compiles");
         for _ in 0..3 {
             assert!(matches!(

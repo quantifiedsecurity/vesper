@@ -5,14 +5,164 @@
 
 use vesper_port_abi::Abi;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FetchPlan { pub phase: u64, pub root_version: u64, pub rotations: u64, pub metadata_left: u64, pub max_bytes: u64, pub target_limit: u64, pub files_left: u64, pub roles: u64, pub cursor: u64, pub consistent: bool }
+
+impl Abi for FetchPlan {
+    const WORDS: usize = 10;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.phase, &mut out[0..]);
+        Abi::put(&self.root_version, &mut out[1..]);
+        Abi::put(&self.rotations, &mut out[2..]);
+        Abi::put(&self.metadata_left, &mut out[3..]);
+        Abi::put(&self.max_bytes, &mut out[4..]);
+        Abi::put(&self.target_limit, &mut out[5..]);
+        Abi::put(&self.files_left, &mut out[6..]);
+        Abi::put(&self.roles, &mut out[7..]);
+        Abi::put(&self.cursor, &mut out[8..]);
+        Abi::put(&self.consistent, &mut out[9..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        FetchPlan { phase: Abi::get(&words[0..]), root_version: Abi::get(&words[1..]), rotations: Abi::get(&words[2..]), metadata_left: Abi::get(&words[3..]), max_bytes: Abi::get(&words[4..]), target_limit: Abi::get(&words[5..]), files_left: Abi::get(&words[6..]), roles: Abi::get(&words[7..]), cursor: Abi::get(&words[8..]), consistent: Abi::get(&words[9..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HttpDecoder { pub phase: u64, pub status: u64, pub lines: u64, pub header_bytes: u64, pub line_len: u64, pub received: u64, pub remaining: u64, pub has_length: bool, pub chunked: bool }
+
+impl Abi for HttpDecoder {
+    const WORDS: usize = 9;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.phase, &mut out[0..]);
+        Abi::put(&self.status, &mut out[1..]);
+        Abi::put(&self.lines, &mut out[2..]);
+        Abi::put(&self.header_bytes, &mut out[3..]);
+        Abi::put(&self.line_len, &mut out[4..]);
+        Abi::put(&self.received, &mut out[5..]);
+        Abi::put(&self.remaining, &mut out[6..]);
+        Abi::put(&self.has_length, &mut out[7..]);
+        Abi::put(&self.chunked, &mut out[8..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        HttpDecoder { phase: Abi::get(&words[0..]), status: Abi::get(&words[1..]), lines: Abi::get(&words[2..]), header_bytes: Abi::get(&words[3..]), line_len: Abi::get(&words[4..]), received: Abi::get(&words[5..]), remaining: Abi::get(&words[6..]), has_length: Abi::get(&words[7..]), chunked: Abi::get(&words[8..]) }
+    }
+}
+
 /// `#[repr(C)]` mirrors of the library's copy structs in the Vesper word
 /// layout (export ABI v3): `in`/`inout` parameters and slices of them are
 /// lent to Vesper in place.
 pub mod repr {
+    /// Mirror of the Vesper copy struct `FetchPlan` (10 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct FetchPlan {
+        pub phase: u64,
+        pub root_version: u64,
+        pub rotations: u64,
+        pub metadata_left: u64,
+        pub max_bytes: u64,
+        pub target_limit: u64,
+        pub files_left: u64,
+        pub roles: u64,
+        pub cursor: u64,
+        pub consistent: vesper_port_abi::Word<bool>,
+    }
+
+    /// Mirror of the Vesper copy struct `HttpDecoder` (9 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct HttpDecoder {
+        pub phase: u64,
+        pub status: u64,
+        pub lines: u64,
+        pub header_bytes: u64,
+        pub line_len: u64,
+        pub received: u64,
+        pub remaining: u64,
+        pub has_length: vesper_port_abi::Word<bool>,
+        pub chunked: vesper_port_abi::Word<bool>,
+    }
+
 }
 
+// The mirror of `FetchPlan` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::FetchPlan>() == 10 * 8);
+    assert!(core::mem::align_of::<repr::FetchPlan>() == 8);
+    assert!(core::mem::offset_of!(repr::FetchPlan, phase) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::FetchPlan, root_version) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::FetchPlan, rotations) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::FetchPlan, metadata_left) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::FetchPlan, max_bytes) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::FetchPlan, target_limit) == 5 * 8);
+    assert!(core::mem::offset_of!(repr::FetchPlan, files_left) == 6 * 8);
+    assert!(core::mem::offset_of!(repr::FetchPlan, roles) == 7 * 8);
+    assert!(core::mem::offset_of!(repr::FetchPlan, cursor) == 8 * 8);
+    assert!(core::mem::offset_of!(repr::FetchPlan, consistent) == 9 * 8);
+};
+
+// SAFETY: `repr::FetchPlan` is `#[repr(C)]`, 10 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::FetchPlan {
+    const WORDS: usize = 10;
+}
+
+impl repr::FetchPlan {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &FetchPlan) -> Self {
+        let mut words = [0u64; 10];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> FetchPlan {
+        <FetchPlan as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `HttpDecoder` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::HttpDecoder>() == 9 * 8);
+    assert!(core::mem::align_of::<repr::HttpDecoder>() == 8);
+    assert!(core::mem::offset_of!(repr::HttpDecoder, phase) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::HttpDecoder, status) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::HttpDecoder, lines) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::HttpDecoder, header_bytes) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::HttpDecoder, line_len) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::HttpDecoder, received) == 5 * 8);
+    assert!(core::mem::offset_of!(repr::HttpDecoder, remaining) == 6 * 8);
+    assert!(core::mem::offset_of!(repr::HttpDecoder, has_length) == 7 * 8);
+    assert!(core::mem::offset_of!(repr::HttpDecoder, chunked) == 8 * 8);
+};
+
+// SAFETY: `repr::HttpDecoder` is `#[repr(C)]`, 9 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::HttpDecoder {
+    const WORDS: usize = 9;
+}
+
+impl repr::HttpDecoder {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &HttpDecoder) -> Self {
+        let mut words = [0u64; 9];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> HttpDecoder {
+        <HttpDecoder as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// `vesper_port_abi::OptionMirror<repr::FetchPlan>` has the Vesper layout of its value.
+const _: () = assert!(core::mem::size_of::<vesper_port_abi::OptionMirror<repr::FetchPlan>>() == 11 * 8 && <vesper_port_abi::OptionMirror<repr::FetchPlan> as vesper_port_abi::Mirror>::WORDS == 11);
 
 const _: () = assert!(<() as Abi>::WORDS == 1);
+const _: () = assert!(<FetchPlan as Abi>::WORDS == 10);
+const _: () = assert!(<HttpDecoder as Abi>::WORDS == 9);
+const _: () = assert!(<Option<FetchPlan> as Abi>::WORDS == 11);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
@@ -27,16 +177,22 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_check_graph_depth(adj_words: i64, max_depth: i64, budget_in: i64) -> i64;
     fn vesper_loom_tuf_tuf_check_root_chain_bounds(roots_len: i64, max_root_updates: i64, head_matches_bootstrap: i64, tail_lens: *mut u64, max_metadata_file_bytes: i64) -> i64;
     fn vesper_loom_tuf_tuf_check_targets_expiry(nodes: *mut u64, max_depth: i64, max_roles: i64) -> i64;
+    fn vesper_loom_tuf_tuf_consistent_target(target: *mut u64, digest: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_decode_key(key_json: i64, public: *mut u64, keyid: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_encode_checkpoint_json(schema_version: i64, timestamp_version: i64, snapshot_version: i64, repo_id: *mut u64, bootstrap_sha256: *mut u64, verified_at: *mut u64, checksum: *mut u64, roots_flat: *mut u64, root_lens: *mut u64, role_names_flat: *mut u64, role_name_lens: *mut u64, role_versions: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_expires_precision(nanos_abs: i64) -> i64;
+    fn vesper_loom_tuf_tuf_fetch_next(plan: *mut u64, target: *mut u64, document: i64, missing: i64, pending: *mut u64, path: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_fetch_start(result: *mut u64, initial_root_bytes: i64, metadata_file_bytes: i64, metadata_total_bytes: i64, target_bytes: i64, targets_total_bytes: i64, files: i64, roles: i64, root_updates: i64) -> i64;
     fn vesper_loom_tuf_tuf_hex_digest(bytes: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_http_feed(decoder: *mut u64, scratch: *mut u64, chunk: *mut u64, limit: i64, body: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_http_get(path: *mut u64, host: *mut u64, port: i64) -> i64;
     fn vesper_loom_tuf_tuf_normalize_expires(payload: *mut u64, raw: *mut u64, normalized: *mut u64, out: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_parse_checkpoint_json(b: *mut u64, out: *mut u64, roots_flat: *mut u64, root_lens: *mut u64, role_spans: *mut u64, role_vers: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_parse_meta_role(doc: i64, nums: *mut u64, blob: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_parse_root(doc: i64, nums: *mut u64, blob: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_parse_signatures(doc: i64, nums: *mut u64, blob: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_parse_targets(doc: i64, nums: *mut u64, blob: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_parse_time(raw: *mut u64, instant: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_percent_decode_role(encoded: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_percent_encode_role(name: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_safe_component(part: *mut u64) -> i64;
@@ -114,6 +270,15 @@ pub fn tuf_check_targets_expiry(nodes: &[u64], max_depth: u64, max_roles: u64) -
     raw as u64
 }
 
+/// Calls `tuf_consistent_target` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_consistent_target`).
+pub fn tuf_consistent_target(target: &str, digest: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_loom_tuf_tuf_consistent_target` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(target, |view_target| vesper_port_abi::with_slice(digest, |view_digest| unsafe { vesper_loom_tuf_tuf_consistent_target(view_target, view_digest) }));
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
 /// Calls `tuf_decode_key` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_decode_key`).
 pub fn tuf_decode_key(key_json: &[u8], public: &mut Vec<u8>, keyid: &mut Vec<u8>) -> u64 {
     // SAFETY: `vesper_loom_tuf_tuf_decode_key` has exactly this signature in the export ABI; every
@@ -141,6 +306,25 @@ pub fn tuf_expires_precision(nanos_abs: u64) -> u64 {
     raw as u64
 }
 
+/// Calls `tuf_fetch_next` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_fetch_next`).
+pub fn tuf_fetch_next(plan: &mut repr::FetchPlan, target: &str, document: &[u8], missing: bool, pending: &mut Vec<u8>, path: &mut Vec<u8>) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_fetch_next` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(target, |view_target| vesper_port_abi::with_seq(document, |seq_document| vesper_port_abi::with_seq_mut(RUNTIME, pending, |seq_pending| vesper_port_abi::with_seq_mut(RUNTIME, path, |seq_path| unsafe { vesper_loom_tuf_tuf_fetch_next((plan as *mut repr::FetchPlan).cast::<u64>(), view_target, seq_document as i64, missing as i64, seq_pending, seq_path) }))));
+    raw as u64
+}
+
+/// Calls `tuf_fetch_start` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_fetch_start`).
+pub fn tuf_fetch_start(initial_root_bytes: u64, metadata_file_bytes: u64, metadata_total_bytes: u64, target_bytes: u64, targets_total_bytes: u64, files: u64, roles: u64, root_updates: u64) -> vesper_port_abi::OptionMirror<repr::FetchPlan> {
+    let mut result = [0u64; 11];
+    // SAFETY: `vesper_loom_tuf_tuf_fetch_start` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_tuf_fetch_start(result.as_mut_ptr(), initial_root_bytes as i64, metadata_file_bytes as i64, metadata_total_bytes as i64, target_bytes as i64, targets_total_bytes as i64, files as i64, roles as i64, root_updates as i64) };
+    vesper_port_abi::mirror_from_words::<vesper_port_abi::OptionMirror<repr::FetchPlan>>(&result[0..])
+}
+
 /// Calls `tuf_hex_digest` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_hex_digest`).
 pub fn tuf_hex_digest(bytes: &[u8], dst: &mut [u8]) -> () {
     // SAFETY: `vesper_loom_tuf_tuf_hex_digest` has exactly this signature in the export ABI; every
@@ -148,6 +332,24 @@ pub fn tuf_hex_digest(bytes: &[u8], dst: &mut [u8]) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_loom_tuf_tuf_hex_digest(view_bytes, view_dst) }));
     { let _ = raw; }
+}
+
+/// Calls `tuf_http_feed` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_http_feed`).
+pub fn tuf_http_feed(decoder: &mut repr::HttpDecoder, scratch: &mut [u8], chunk: &[u8], limit: u64, body: &mut Vec<u8>) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_http_feed` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(scratch, |view_scratch| vesper_port_abi::with_slice(chunk, |view_chunk| vesper_port_abi::with_seq_mut(RUNTIME, body, |seq_body| unsafe { vesper_loom_tuf_tuf_http_feed((decoder as *mut repr::HttpDecoder).cast::<u64>(), view_scratch, view_chunk, limit as i64, seq_body) })));
+    raw as u64
+}
+
+/// Calls `tuf_http_get` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_http_get`).
+pub fn tuf_http_get(path: &str, host: &str, port: u64) -> Vec<u8> {
+    // SAFETY: `vesper_loom_tuf_tuf_http_get` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(path, |view_path| vesper_port_abi::with_str(host, |view_host| unsafe { vesper_loom_tuf_tuf_http_get(view_path, view_host, port as i64) }));
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
 /// Calls `tuf_normalize_expires` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_normalize_expires`).
@@ -202,6 +404,15 @@ pub fn tuf_parse_targets(doc: &[u8], nums: &mut Vec<u64>, blob: &mut Vec<u8>) ->
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_seq(doc, |seq_doc| vesper_port_abi::with_seq_mut(RUNTIME, nums, |seq_nums| vesper_port_abi::with_seq_mut(RUNTIME, blob, |seq_blob| unsafe { vesper_loom_tuf_tuf_parse_targets(seq_doc as i64, seq_nums, seq_blob) })));
     raw as u64
+}
+
+/// Calls `tuf_parse_time` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_parse_time`).
+pub fn tuf_parse_time(raw: &[u8], instant: &mut [u64]) -> bool {
+    // SAFETY: `vesper_loom_tuf_tuf_parse_time` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = vesper_port_abi::with_slice(raw, |view_raw| vesper_port_abi::with_slice_mut(instant, |view_instant| unsafe { vesper_loom_tuf_tuf_parse_time(view_raw, view_instant) }));
+    raw_ != 0
 }
 
 /// Calls `tuf_percent_decode_role` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_percent_decode_role`).

@@ -75,7 +75,7 @@ pub struct PriorityUpdate {
 impl PriorityUpdate {
     /// Parses a PRIORITY_UPDATE payload (the Vesper build).
     pub fn parse(frame_type: u64, payload: &[u8]) -> Result<Self, FrameError> {
-        port::h3_priority_update_parse(frame_type, payload)
+        port::h3_priority_update_parse(frame_type, payload).map_err(Into::into)
     }
 
     /// The PRIORITY_UPDATE frame (the Vesper build).

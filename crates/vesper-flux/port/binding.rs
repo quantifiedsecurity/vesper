@@ -647,6 +647,33 @@ impl Abi for ZErr {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__flux_2compression__CompressionError {
+    CorruptBatch,
+    ExpansionLimit,
+}
+
+impl Abi for vesper__flux_2compression__CompressionError {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__flux_2compression__CompressionError::CorruptBatch => {
+                out[0] = 0;
+            }
+            vesper__flux_2compression__CompressionError::ExpansionLimit => {
+                out[0] = 1;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__flux_2compression__CompressionError::CorruptBatch,
+            1 => vesper__flux_2compression__CompressionError::ExpansionLimit,
+            tag => panic!("invalid vesper__flux_2compression__CompressionError tag {tag} from Vesper"),
+        }
+    }
+}
+
 /// Owned handle of a Vesper `ZAcc` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_flux_ZAcc_drop`.
 pub struct ZAcc {
@@ -760,6 +787,7 @@ const _: () = assert!(<SinkErr as Abi>::WORDS == 1);
 const _: () = assert!(<ZErr as Abi>::WORDS == 1);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__flux_2compression__CompressionError as Abi>::WORDS == 1);
 
 unsafe extern "C" {
     fn vesper_flux_seq_new(capacity: i64, stride: i64) -> i64;
@@ -809,6 +837,10 @@ unsafe extern "C" {
     fn vesper_flux_kw_batch_head(b: *mut u64, at0: i64) -> i64;
     fn vesper_flux_kw_decode_records(raw: *mut u64, count: i64, base_offset: i64, base_ts: i64, is_control: i64, cur: *mut u64, out_rec: *mut u64, out_hdr: *mut u64, out_ctrl: *mut u64) -> i64;
     fn vesper_flux_kw_encode_records(data: *mut u64, meta: *mut u64, hdr: *mut u64, count: i64, base_ts: i64, out: *mut u64) -> i64;
+    fn vesper_flux_kw_gzip_decode(src: *mut u64, limit: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_kw_gzip_encode(src: *mut u64) -> i64;
+    fn vesper_flux_kw_lz4_decode(src: *mut u64, limit: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_kw_lz4_encode(src: *mut u64) -> i64;
     fn vesper_flux_kw_parse_assignment(b: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_kw_req_add_offsets(version: i64, corr: i64, cid: *mut u64, txn: *mut u64, pid: i64, epoch: i64, group: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_kw_req_add_partitions(version: i64, corr: i64, cid: *mut u64, txn: *mut u64, pid: i64, epoch: i64, topic: *mut u64, partition: i64, fail: *mut u64) -> i64;
@@ -848,7 +880,11 @@ unsafe extern "C" {
     fn vesper_flux_kw_resp_produce(b: *mut u64, partition: i64, fail: *mut u64) -> i64;
     fn vesper_flux_kw_resp_sasl_authenticate(b: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_kw_resp_sync_group(b: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_kw_snappy_decode(src: *mut u64, limit: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_kw_snappy_encode(src: *mut u64) -> i64;
     fn vesper_flux_kw_subscription(data: *mut u64, lens: *mut u64, parts: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_kw_zstd_decode(src: *mut u64, limit: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_kw_zstd_encode(src: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_log_decode(payload: *mut u64, epoch: i64, widths: *mut u64, max_rows: i64, fail: *mut u64) -> i64;
     fn vesper_flux_log_frame(epoch: i64, schema_at: i64, cells: *mut u64, counts: *mut u64, widths: *mut u64, max_rows: i64, max_frame: i64, fail: *mut u64) -> i64;
     fn vesper_flux_log_frame_ok(body: *mut u64, len: i64) -> i64;
@@ -1457,6 +1493,52 @@ pub fn kw_encode_records(data: &[u8], meta: &[i64], hdr: &[i64], count: u64, bas
     raw as u64
 }
 
+/// Calls `kw_gzip_decode` of the Vesper library `flux` (`vesper_flux_kw_gzip_decode`).
+pub fn kw_gzip_decode(src: &[u8], limit: u64) -> Result<Vec<u8>, vesper__flux_2compression__CompressionError> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_kw_gzip_decode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| unsafe { vesper_flux_kw_gzip_decode(view_src, limit as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<vesper__flux_2compression__CompressionError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_kw_gzip_decode"),
+    }
+}
+
+/// Calls `kw_gzip_encode` of the Vesper library `flux` (`vesper_flux_kw_gzip_encode`).
+pub fn kw_gzip_encode(src: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_flux_kw_gzip_encode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| unsafe { vesper_flux_kw_gzip_encode(view_src) });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `kw_lz4_decode` of the Vesper library `flux` (`vesper_flux_kw_lz4_decode`).
+pub fn kw_lz4_decode(src: &[u8], limit: u64) -> Result<Vec<u8>, vesper__flux_2compression__CompressionError> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_kw_lz4_decode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| unsafe { vesper_flux_kw_lz4_decode(view_src, limit as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<vesper__flux_2compression__CompressionError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_kw_lz4_decode"),
+    }
+}
+
+/// Calls `kw_lz4_encode` of the Vesper library `flux` (`vesper_flux_kw_lz4_encode`).
+pub fn kw_lz4_encode(src: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_flux_kw_lz4_encode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| unsafe { vesper_flux_kw_lz4_encode(view_src) });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
 /// Calls `kw_parse_assignment` of the Vesper library `flux` (`vesper_flux_kw_parse_assignment`).
 pub fn kw_parse_assignment(b: &[u8]) -> Result<Vec<i64>, KwErr> {
     let mut fail = [0u64; 5];
@@ -1993,6 +2075,29 @@ pub fn kw_resp_sync_group(b: &[u8]) -> Result<Vec<i64>, KwErr> {
     }
 }
 
+/// Calls `kw_snappy_decode` of the Vesper library `flux` (`vesper_flux_kw_snappy_decode`).
+pub fn kw_snappy_decode(src: &[u8], limit: u64) -> Result<Vec<u8>, vesper__flux_2compression__CompressionError> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_kw_snappy_decode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| unsafe { vesper_flux_kw_snappy_decode(view_src, limit as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<vesper__flux_2compression__CompressionError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_kw_snappy_decode"),
+    }
+}
+
+/// Calls `kw_snappy_encode` of the Vesper library `flux` (`vesper_flux_kw_snappy_encode`).
+pub fn kw_snappy_encode(src: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_flux_kw_snappy_encode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| unsafe { vesper_flux_kw_snappy_encode(view_src) });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
 /// Calls `kw_subscription` of the Vesper library `flux` (`vesper_flux_kw_subscription`).
 pub fn kw_subscription(data: &[u8], lens: &[u64], parts: &[i64]) -> Result<Vec<u8>, KwErr> {
     let mut fail = [0u64; 5];
@@ -2004,6 +2109,34 @@ pub fn kw_subscription(data: &[u8], lens: &[u64], parts: &[i64]) -> Result<Vec<u
         0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
         1 => Err(<KwErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_flux_kw_subscription"),
+    }
+}
+
+/// Calls `kw_zstd_decode` of the Vesper library `flux` (`vesper_flux_kw_zstd_decode`).
+pub fn kw_zstd_decode(src: &[u8], limit: u64) -> Result<Vec<u8>, vesper__flux_2compression__CompressionError> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_kw_zstd_decode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| unsafe { vesper_flux_kw_zstd_decode(view_src, limit as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<vesper__flux_2compression__CompressionError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_kw_zstd_decode"),
+    }
+}
+
+/// Calls `kw_zstd_encode` of the Vesper library `flux` (`vesper_flux_kw_zstd_encode`).
+pub fn kw_zstd_encode(src: &[u8]) -> Result<Vec<u8>, vesper__flux_2compression__CompressionError> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_kw_zstd_encode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| unsafe { vesper_flux_kw_zstd_encode(view_src, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<vesper__flux_2compression__CompressionError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_kw_zstd_encode"),
     }
 }
 

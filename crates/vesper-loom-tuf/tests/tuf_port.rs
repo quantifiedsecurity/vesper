@@ -2833,6 +2833,109 @@ fn port_targets(
     Some((parsed, payload))
 }
 
+/// Run on an unpacked Tough fixtures directory, or a collection of TUF
+/// repositories. A missing corpus or an empty comparison must fail.
+#[test]
+#[ignore = "requires TUF_FIXTURES pointed at a local repository corpus"]
+fn signed_repository_corpus_matches_tough() {
+    use std::{env, fs, path::PathBuf};
+    use tough::schema::{Root, Signed};
+    use vesper_loom_tuf::{parse_root_document, parse_signatures, verify_trusted_root};
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Rejection {
+        Encoding,
+        Signature,
+    }
+    const ROOT: &str = "root.json";
+    const ROOT_SUFFIX: &str = ".root.json";
+    const TIMESTAMP: &str = "timestamp.json";
+    const SNAPSHOT: &str = "snapshot.json";
+    const TARGETS: &str = "targets.json";
+    let mut dirs = vec![PathBuf::from(
+        env::var_os("TUF_FIXTURES").expect("set TUF_FIXTURES"),
+    )];
+    let mut accepted = 0;
+    let mut rejected = 0;
+    let mut roles = 0;
+    while let Some(dir) = dirs.pop() {
+        let mut docs = BTreeMap::new();
+        for item in fs::read_dir(&dir).unwrap() {
+            let entry = item.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file() {
+                let name = entry.file_name().into_string().unwrap();
+                if name.ends_with(".json") {
+                    docs.insert(name, fs::read(entry.path()).unwrap());
+                }
+            }
+        }
+        for (name, raw) in &docs {
+            if name != ROOT && !name.ends_with(ROOT_SUFFIX) {
+                continue;
+            }
+            let reference = serde_json::from_slice::<Signed<Root>>(raw)
+                .map_err(|_| Rejection::Encoding)
+                .and_then(|root| {
+                    root.signed
+                        .verify_role(&root)
+                        .map_err(|_| Rejection::Signature)?;
+                    Ok(root)
+                });
+            let port = parse_root_document(raw)
+                .and_then(|_| parse_signatures(raw))
+                .map_err(|_| Rejection::Encoding)
+                .and_then(|_| verify_trusted_root(raw).map_err(|_| Rejection::Signature));
+            assert_eq!(
+                reference.as_ref().err(),
+                port.as_ref().err(),
+                "{dir:?}/{name}"
+            );
+            let (Ok(reference), Ok(port)) = (reference, port) else {
+                rejected += 1;
+                continue;
+            };
+            accepted += 1;
+            for (role, bytes) in &docs {
+                let base = role
+                    .split_once('.')
+                    .filter(|(prefix, _)| prefix.parse::<u64>().is_ok())
+                    .map_or(role.as_str(), |(_, base)| base);
+                match base {
+                    TIMESTAMP | SNAPSHOT => {
+                        let kind = if base == TIMESTAMP {
+                            "timestamp"
+                        } else {
+                            "snapshot"
+                        };
+                        assert_eq!(
+                            reference_meta(&reference, kind, bytes),
+                            port_meta(&port, kind, bytes),
+                            "{dir:?}/{role}"
+                        );
+                    }
+                    TARGETS => assert_eq!(
+                        reference_targets(&reference, bytes),
+                        port_targets(&port, bytes),
+                        "{dir:?}/{role}"
+                    ),
+                    _ => continue,
+                }
+                roles += 1;
+            }
+        }
+    }
+    assert!(
+        accepted > 0 && rejected > 0 && roles > 0,
+        "incomplete fixture corpus"
+    );
+    println!(
+        "signed repository roots accepted={accepted} rejected={rejected} roles={roles} diffs=0"
+    );
+}
+
 #[test]
 fn targets_matches_tough() {
     use tough::schema::{Root, Signed, Targets};

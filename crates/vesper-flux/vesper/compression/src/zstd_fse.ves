@@ -1,0 +1,209 @@
+// RFC 8878: normalized distributions, FSE decoding tables and reverse
+// bitstreams shared by sequence codes and Huffman weights.
+use self::CompressionError;
+use self::compression::{byte_at, require_bytes, OCTET};
+
+const BYTE_SHIFT: u64 = 3;
+const BIT_MASK: u64 = OCTET - 1;
+const ACCURACY_BITS: u64 = 4;
+const MIN_ACCURACY: u64 = 5;
+const ZERO_BITS: u64 = 2;
+const ZERO_MORE: u64 = 3;
+const LOW_PROBABILITY: u64 = 65535;
+const STEP_SHIFT: u64 = 3;
+const STEP_EXTRA: u64 = 3;
+const BASE_SHIFT: u64 = 16;
+const CELL_MASK: u64 = 255;
+const DIGIT_ZERO: u64 = 48;
+
+pub fn pow2(bits: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(bits))
+}
+
+pub fn log2(n: u64) -> u64 {
+    let mut v = n;
+    let mut width: u64 = 0;
+    while v > 1 {
+        v = v >> 1;
+        width = width +% 1;
+    }
+    width
+}
+
+fn peek(in src: Slice[u8], at: u64, n: u64) -> u64 {
+    let start = at >> BYTE_SHIFT;
+    let shift = at & BIT_MASK;
+    let bytes = (shift +% n +% BIT_MASK) >> BYTE_SHIFT;
+    let mut value: u64 = 0;
+    for i in 0..bytes {
+        value = value | wrapping_shl_u64(byte_at(in src, start +% i), wrapping_u32(i *% OCTET));
+    }
+    wrapping_shr_u64(value, wrapping_u32(shift)) & (pow2(n) -% 1)
+}
+
+pub fn bit_end(in src: Slice[u8]) -> u64 eff [Fail[CompressionError]] {
+    let n = src.len();
+    if n == 0 {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    let last = byte_at(in src, n -% 1);
+    if last == 0 {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    ((n -% 1) << BYTE_SHIFT) +% log2(last)
+}
+
+pub fn back(in src: Slice[u8], inout at: u64, n: u64) -> u64 eff [Fail[CompressionError]] {
+    if n > at {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    at = at -% n;
+    peek(in src, at, n)
+}
+
+pub struct Fse {
+    bits: u64,
+    cells: ChunkSeq[u64]
+}
+
+pub fn empty_fse() -> Fse {
+    Fse { bits: 0, cells: ChunkSeq::new[u64]() }
+}
+
+pub fn cell_symbol(cell: u64) -> u64 {
+    cell & CELL_MASK
+}
+
+pub fn cell_width(cell: u64) -> u64 {
+    (cell >> OCTET) & CELL_MASK
+}
+
+pub fn cell_base(cell: u64) -> u64 {
+    cell >> BASE_SHIFT
+}
+
+pub fn advance(in src: Slice[u8], inout at: u64, cell: u64) -> u64 eff [Fail[CompressionError]] {
+    cell_base(cell) +% back(in src, inout at, cell_width(cell))
+}
+
+// The -1 frequencies occupy successive slots from the high end. All
+// remaining symbols spread around the table with the specified odd step.
+fn build(
+    inout table: Fse,
+    inout frequencies: ChunkSeq[u64],
+    bits: u64
+) eff [Fail[CompressionError]] {
+    let size = pow2(bits);
+    table.bits = bits;
+    table.cells.resize(size, 0);
+    let mut high = size;
+    for symbol in 0..frequencies.len() {
+        if frequencies.try_get(symbol).unwrap_or(0) == LOW_PROBABILITY {
+            if high == 0 {
+                Fail::raise(CompressionError::CorruptBatch);
+            }
+            high = high -% 1;
+            let _ = table.cells.try_set(high, symbol);
+        }
+    }
+    let step = (size >> 1) +% (size >> STEP_SHIFT) +% STEP_EXTRA;
+    let mut pos: u64 = 0;
+    for symbol in 0..frequencies.len() {
+        let count = frequencies.try_get(symbol).unwrap_or(0);
+        if count == LOW_PROBABILITY {
+            let _ = frequencies.try_set(symbol, 1);
+        } else {
+            for i in 0..count {
+                let _ = table.cells.try_set(pos, symbol);
+                pos = (pos +% step) & (size -% 1);
+                while pos >= high {
+                    pos = (pos +% step) & (size -% 1);
+                }
+            }
+        }
+    }
+    if pos != 0 {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    for i in 0..size {
+        let symbol = table.cells.try_get(i).unwrap_or(0);
+        let next = frequencies.try_get(symbol).unwrap_or(0);
+        let _ = frequencies.try_set(symbol, next +% 1);
+        let width = bits -% log2(next);
+        let base = next *% pow2(width) -% size;
+        let _ = table.cells.try_set(i, (base << BASE_SHIFT) | (width << OCTET) | symbol);
+    }
+}
+
+// In the predefined distributions the digit 0 denotes probability -1.
+pub fn predefined(inout table: Fse, in digits: Str, bits: u64) eff [Fail[CompressionError]] {
+    let mut frequencies = ChunkSeq::new[u64]();
+    for i in 0..digits.as_bytes().len() {
+        let f = byte_at(in digits.as_bytes(), i) -% DIGIT_ZERO;
+        frequencies.push(if f == 0 { LOW_PROBABILITY } else { f });
+    }
+    build(inout table, inout frequencies, bits);
+}
+
+pub fn read_fse(
+    inout table: Fse,
+    in src: Slice[u8],
+    inout at: u64,
+    max_symbol: u64,
+    max_bits: u64
+) eff [Fail[CompressionError]] {
+    require_bytes(in src, at, 1);
+    let mut cursor = at << BYTE_SHIFT;
+    let bits = peek(in src, cursor, ACCURACY_BITS) +% MIN_ACCURACY;
+    if bits > max_bits {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    cursor = cursor +% ACCURACY_BITS;
+    let mut left = pow2(bits);
+    let mut frequencies = ChunkSeq::new[u64]();
+    while left > 0 {
+        if frequencies.len() > max_symbol {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        let width = log2(left +% 1);
+        let threshold = pow2(width);
+        let cutoff = threshold +% threshold -% left -% 2;
+        let mut code = peek(in src, cursor, width);
+        cursor = cursor +% width;
+        if code >= cutoff {
+            if peek(in src, cursor, 1) != 0 {
+                code = code +% threshold -% cutoff;
+            }
+            cursor = cursor +% 1;
+        }
+        if code == 0 {
+            frequencies.push(LOW_PROBABILITY);
+            left = left -% 1;
+        } else if code == 1 {
+            frequencies.push(0);
+            loop {
+                let run = peek(in src, cursor, ZERO_BITS);
+                cursor = cursor +% ZERO_BITS;
+                if frequencies.len() +% run > max_symbol {
+                    Fail::raise(CompressionError::CorruptBatch);
+                }
+                for i in 0..run {
+                    frequencies.push(0);
+                }
+                if run < ZERO_MORE {
+                    break;
+                }
+            }
+        } else {
+            let count = code -% 1;
+            if count > left {
+                Fail::raise(CompressionError::CorruptBatch);
+            }
+            frequencies.push(count);
+            left = left -% count;
+        }
+    }
+    at = (cursor +% BIT_MASK) >> BYTE_SHIFT;
+    require_bytes(in src, at, 0);
+    build(inout table, inout frequencies, bits);
+}

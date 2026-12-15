@@ -1,0 +1,189 @@
+// Linux x86-64 asynchronous userfaultfd write tracking. Only register
+// private memory owned by this process. Quiesce writers before collecting.
+const STDOUT: i32 = 1;
+const PASSED: Str = "userfaultfd dirty pages and rearm passed\n";
+const SYS_USERFAULTFD: i64 = 323;
+const CLOEXEC_NONBLOCK_USER_ONLY: i64 = 0x80801;
+const PAGEMAP: Str = "/proc/self/pagemap";
+const READ_CLOEXEC: i32 = 0x80000;
+const API: u64 = 0xaa;
+const WP_ASYNC_UNPOPULATED: u64 = 0xa000;
+const WP_REGISTER: u64 = 2;
+const WP_ENABLE: u64 = 1;
+const NEGOTIATE: u64 = 0xc018aa3f;
+const REGISTER: u64 = 0xc020aa00;
+const WRITEPROTECT: u64 = 0xc018aa06;
+const PAGEMAP_SCAN: u64 = 0xc0606610;
+const CHECK_ASYNC: u64 = 2;
+const WRITTEN: u64 = 2;
+const SCAN_BYTES: u64 = 96;
+const REGION_BYTES: u64 = 24;
+const READ_WRITE: i32 = 3;
+const PRIVATE_ANON: i32 = 0x22;
+const MAP_FAILED: u64 = 0xffffffffffffffff;
+const SKIP: i64 = 77;
+const PAGES: u64 = 4;
+
+fn arm(fd: i32, start: u64, length: u64, mode: u64) -> bool eff [Ffi[WatchSys]] {
+    let mut range = UffdProtect { start, length, mode };
+    let (rc, _) = WatchSys::protect(fd, WRITEPROTECT, inout range);
+    rc == 0
+}
+
+fn valid_region(in region: Region, start: u64, walk: u64, mask: u64) -> bool {
+    region.start >= start
+        && region.start < region.end
+        && region.end <= walk
+        && ((region.start | region.end) & mask) == 0
+        && (region.categories & WRITTEN) != 0
+}
+
+// A one-record vector forces continuation when dirty spans are disjoint.
+// The output is a list of absolute page addresses.
+fn collect(
+    map: i32,
+    vector: u64,
+    base: u64,
+    end: u64,
+    page: u64,
+) -> Option[ChunkSeq[u64]] eff [Ffi[WatchSys]] {
+    let mut pages = ChunkSeq::new[u64]();
+    let mut cursor = base;
+    let mask = page -% 1;
+    while cursor < end {
+        let mut arg = Scan {
+            size: SCAN_BYTES,
+            flags: CHECK_ASYNC,
+            start: cursor,
+            end,
+            walk_end: 0,
+            vector,
+            capacity: 1,
+            max_pages: 0,
+            invert: 0,
+            mask: WRITTEN,
+            any_mask: 0,
+            return_mask: WRITTEN,
+        };
+        let (n, _) = WatchSys::scan(map, PAGEMAP_SCAN, inout arg);
+        if n < 0
+            || n > 1
+            || arg.walk_end <= cursor
+            || arg.walk_end > end
+            || (arg.walk_end & mask) != 0
+        {
+            return Option::None;
+        }
+        if n == 1 {
+            let mut region = Region { start: 0, end: 0, categories: 0 };
+            let _ = WatchSys::region(inout region, vector, REGION_BYTES);
+            if !valid_region(in region, cursor, arg.walk_end, mask) {
+                return Option::None;
+            }
+            let mut at = region.start;
+            while at < region.end {
+                pages.push(at);
+                at = at +% page;
+            }
+        }
+        cursor = arg.walk_end;
+    }
+    Option::Some(pages)
+}
+
+fn check_watch(
+    fd: i32,
+    map: i32,
+    vector: u64,
+    base: u64,
+    size: u64,
+    page: u64
+) -> bool eff [Ffi[WatchSys]] {
+    let end = base +% size;
+    let second = base +% page;
+    let last = end -% page;
+    if !arm(fd, base, size, WP_ENABLE) {
+        return false;
+    }
+    match collect(map, vector, base, end, page) {
+        Option::Some(initial) => {
+            if initial.try_get(0) != Option::None {
+                return false;
+            }
+        },
+        Option::None => return false,
+    };
+    let _ = WatchSys::memset(second, 1, 1);
+    let _ = WatchSys::memset(last, 1, 1);
+    let _ = WatchSys::memset(second, 0, 1);
+    let dirty = match collect(map, vector, base, end, page) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if dirty.len() != 2
+        || dirty.try_get(0) != Option::Some(second)
+        || dirty.try_get(1) != Option::Some(last)
+        || !arm(fd, base, size, WP_ENABLE)
+    {
+        return false;
+    }
+    match collect(map, vector, base, end, page) {
+        Option::Some(rearmed) => rearmed.try_get(0) == Option::None && arm(fd, base, size, 0),
+        Option::None => false,
+    }
+}
+
+fn exercise(fd: i32, base: u64, size: u64, page: u64) -> i64 eff [Ffi[WatchSys]] {
+    let mut api = UffdApi { api: API, features: WP_ASYNC_UNPOPULATED, ioctls: 0 };
+    let (rc, _) = WatchSys::negotiate(fd, NEGOTIATE, inout api);
+    if rc != 0 || api.api != API || (api.features & WP_ASYNC_UNPOPULATED) != WP_ASYNC_UNPOPULATED {
+        return SKIP;
+    }
+    let mut range = UffdRegister { start: base, length: size, mode: WP_REGISTER, ioctls: 0 };
+    let (registered, _) = WatchSys::watch(fd, REGISTER, inout range);
+    if registered != 0 {
+        return 1;
+    }
+    let map = match WatchSys::open(in PAGEMAP.as_bytes(), READ_CLOEXEC, 0) {
+        Result::Ok((fd, _)) => fd,
+        Result::Err(_) => return 1,
+    };
+    if map < 0 {
+        return SKIP;
+    }
+    let vector = WatchSys::malloc(REGION_BYTES);
+    let mut passed = false;
+    if vector != 0 {
+        passed = check_watch(fd, map, vector, base, size, page);
+        WatchSys::free(vector);
+    }
+    let _ = WatchSys::close(map);
+    if passed { 0 } else { 1 }
+}
+
+fn report(in message: Slice[u8]) -> bool eff [Ffi[WatchSys]] {
+    let (written, _) = WatchSys::write(STDOUT, in message);
+    written == wrapping_i64(message.len())
+}
+
+fn main() -> i64 eff [Ffi[WatchSys]] {
+    let page = wrapping_u64(widen_i64(WatchSys::getpagesize()));
+    let size = page *% PAGES;
+    let (raw, _) = WatchSys::syscall(SYS_USERFAULTFD, CLOEXEC_NONBLOCK_USER_ONLY);
+    if raw < 0 {
+        return SKIP;
+    }
+    let fd = wrapping_i32(raw);
+    let addr = WatchSys::mmap(0, size, READ_WRITE, PRIVATE_ANON, -1, 0);
+    if addr == MAP_FAILED {
+        let _ = WatchSys::close(fd);
+        return 1;
+    }
+    let status = exercise(fd, addr, size, page);
+    let _ = WatchSys::close(fd);
+    let _ = WatchSys::munmap(addr, size);
+    if status == 0 && !report(in PASSED.as_bytes()) {
+        return 1;
+    }
+    status
+}

@@ -136,7 +136,7 @@ pub struct Settings {
 impl Settings {
     /// Parses a SETTINGS payload (the Vesper build).
     pub fn parse(payload: &[u8]) -> Result<Self, FrameError> {
-        port::h3_settings_parse(payload)
+        port::h3_settings_parse(payload).map_err(Into::into)
     }
 
     /// The SETTINGS frame (the Vesper build).

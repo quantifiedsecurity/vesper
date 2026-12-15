@@ -1,0 +1,163 @@
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+const ZERO: u8 = 48;
+const NINE: u8 = 57;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const LOWER_Z: u8 = 122;
+const UNDERSCORE: u8 = 95;
+const SLASH: u8 = 47;
+const POINT: u8 = 46;
+const SUFFIX_U: u8 = 117;
+const HEX_X: u8 = 120;
+const DECIMAL: u32 = 10;
+const HEX: u32 = 16;
+const MAX_U32: u64 = 0xffffffff;
+pub copy struct Token {
+    pub start: u64,
+    pub end: u64
+}
+
+pub copy enum Bad {
+    Syntax,
+    Type,
+    Duplicate,
+    Name,
+    Unsupported,
+    TooDeep
+}
+
+pub fn digit(c: u8) -> bool {
+    c >= ZERO && c <= NINE
+}
+
+fn letter(c: u8) -> bool {
+    c == UNDERSCORE || (c >= UPPER_A && c <= UPPER_Z) || (c >= LOWER_A && c <= LOWER_Z)
+}
+
+pub fn require(condition: bool) eff [Fail[Bad]] {
+    if !condition {
+        Fail::raise(Bad::Syntax);
+    }
+}
+
+pub struct Lexer {
+    pub src: ChunkSeq[u8],
+    pub token: Token
+}
+
+impl Lexer {
+    pub fn byte(in self, index: u64) -> u8 {
+        self.src.try_get(index).unwrap_or(0)
+    }
+
+    pub fn is_token(in self, t: Token, in value: Str) -> bool {
+        let bytes = self.src.as_slice();
+        bytes[t.start..t.end].eq(in value.as_bytes())
+    }
+
+    pub fn same(in self, a: Token, b: Token) -> bool {
+        let bytes = self.src.as_slice();
+        bytes[a.start..a.end].eq(in bytes[b.start..b.end])
+    }
+
+    pub fn at(in self, in value: Str) -> bool {
+        self.is_token(self.token, in value)
+    }
+
+    pub fn advance(inout self) -> Token {
+        let previous = self.token;
+        let mut i = previous.end;
+        while i < self.src.len() {
+            if self.byte(i) == SLASH && self.byte(i +% 1) == SLASH {
+                while i < self.src.len() && self.byte(i) != NEWLINE {
+                    i = i +% 1;
+                }
+            } else if self.byte(i) <= SPACE {
+                i = i +% 1;
+            } else {
+                break;
+            }
+        }
+        let start = i;
+        if i < self.src.len() {
+            let first = self.byte(i);
+            i = i +% 1;
+            if letter(first) || digit(first) {
+                while letter(self.byte(i))
+                    || digit(self.byte(i))
+                    || (digit(first) && self.byte(i) == POINT)
+                {
+                    i = i +% 1;
+                }
+            } else if i < self.src.len() {
+                let pair = Token { start, end: i +% 1 };
+                if self.is_token(pair, in "==")
+                    || self.is_token(pair, in "!=")
+                    || self.is_token(pair, in "<=")
+                    || self.is_token(pair, in ">=")
+                    || self.is_token(pair, in "&&")
+                    || self.is_token(pair, in "||")
+                    || self.is_token(pair, in "<<")
+                    || self.is_token(pair, in ">>")
+                    || self.is_token(pair, in "+=")
+                    || self.is_token(pair, in "++")
+                    || self.is_token(pair, in "->")
+                {
+                    i = i +% 1;
+                }
+            }
+        }
+        self.token = Token { start, end: i };
+        previous
+    }
+
+    pub fn take(inout self, in value: Str) -> bool {
+        if !self.at(in value) {
+            return false;
+        }
+        let _ = self.advance();
+        true
+    }
+
+    pub fn expect(inout self, in value: Str) eff [Fail[Bad]] {
+        require(self.take(in value));
+    }
+
+    pub fn ident(inout self) -> Token eff [Fail[Bad]] {
+        require(letter(self.byte(self.token.start)));
+        self.advance()
+    }
+
+    pub fn uint(inout self) -> u32 eff [Fail[Bad]] {
+        let t = self.advance();
+        let mut i = t.start;
+        let mut radix = DECIMAL;
+        if self.byte(i) == ZERO && self.byte(i +% 1) == HEX_X {
+            radix = HEX;
+            i = i +% 2;
+        }
+        require(i < t.end && self.byte(i) != SUFFIX_U);
+        let mut n: u64 = 0;
+        while i < t.end {
+            let c = self.byte(i);
+            i = i +% 1;
+            if c == SUFFIX_U && i == t.end {
+                break;
+            }
+            let d = if digit(c) {
+                widen_u32(c -% ZERO)
+            } else if c >= LOWER_A && c <= LOWER_F {
+                widen_u32(c -% LOWER_A) +% DECIMAL
+            } else {
+                Fail::raise(Bad::Syntax)
+            };
+            require(d < radix);
+            n = n *% widen_u64(radix) +% widen_u64(d);
+            require(n <= MAX_U32);
+        }
+        wrapping_u32(n)
+    }
+}

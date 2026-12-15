@@ -984,8 +984,8 @@ impl RoleCore<'_> {
         match t.write(stream_id, data) {
             Ok(n) => Ok(n),
             Err(TransportError::Reset(code)) => Err(match self {
-                Self::Server(s) => s.wt_on_write_reset(stream_id, code).unwrap_err(),
-                Self::Client(c) => c.wt_on_write_reset(stream_id, code).unwrap_err(),
+                Self::Server(s) => s.wt_on_write_reset(stream_id, code).unwrap_err().into(),
+                Self::Client(c) => c.wt_on_write_reset(stream_id, code).unwrap_err().into(),
             }),
             Err(TransportError::NotReady) => Ok(0),
             Err(_) => Err(SessionError::Connection),

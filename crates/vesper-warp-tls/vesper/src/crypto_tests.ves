@@ -1,0 +1,296 @@
+test {
+    use self::protection::{initial, peek, protect, unprotect};
+    use self::schedule::{
+        application, discard_handshake, discard_traffic, finished, handshake, public_share,
+        sign_ed25519, verify_certificate, verify_finished
+    };
+    use self::wire::{ED25519};
+    use @vesper/crypto::{CryptoError, Status, ed25519_public, zeros};
+    use @vesper/warp-crypto::{Cipher, WcErr, opener_new, sealer_new};
+
+    // Lower-case RFC octet strings with the whitespace removed.
+    fn append(inout bytes: ChunkSeq[u8], in text: Str) {
+        let mut high = true;
+        let mut byte: u8 = 0;
+        for ch in text.as_bytes() {
+            let d = if ch <= 57 {
+                wrapping_sub(ch, 48)
+            } else {
+                wrapping_sub(ch, 87)
+            };
+            if high {
+                byte = d << 4;
+            } else {
+                bytes.push(byte | d);
+            }
+            high = !high;
+        }
+    }
+
+    fn hex(in text: Str) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        append(inout bytes, in text);
+        bytes
+    }
+
+    fn matches(in bytes: Slice[u8], in text: Str) -> bool {
+        let expected = hex(in text);
+        bytes.eq(in expected.as_slice())
+    }
+
+    // RFC 8448 §3, complete 1-RTT transcript up to the server Finished.
+    // The certificate is transcript input only.
+    fn test_rfc8448_key_schedule() -> bool eff [Ffi[Crypto]] {
+        let scalar = hex(in "49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005");
+        let peer = hex(in "c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f");
+        let mut transcript = hex(
+            in "010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113031302010000910000000b0009000006736572766572ff01000100000a00140012001d0017001800190100010101020103010400230000003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c00024001"
+        );
+        append(
+            inout transcript,
+            in "020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100002e00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304"
+        );
+        handle Fail[CryptoError] in {
+            let share = public_share(in scalar.as_slice());
+            let mut hs = handshake(
+                in scalar.as_slice(),
+                in peer.as_slice(),
+                in transcript.as_slice()
+            );
+            let ok = matches(
+                in share.as_slice(),
+                in "99381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c"
+            )
+                && matches(
+                    in hs.client.as_slice(),
+                    in "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21"
+                )
+                && matches(
+                    in hs.server.as_slice(),
+                    in "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38"
+                )
+                && matches(
+                    in hs.master.as_slice(),
+                    in "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919"
+                );
+            append(
+                inout transcript,
+                in "080000240022000a00140012001d00170018001901000101010201030104001c0002400100000000"
+            );
+            append(
+                inout transcript,
+                in "0b0001b9000001b50001b0308201ac30820115a003020102020102300d06092a864886f70d01010b0500300e310c300a06035504031303727361301e170d3136303733303031323335395a170d3236303733303031323335395a300e310c300a0603550403130372736130819f300d06092a864886f70d010101050003818d0030818902818100b4bb498f8279303d980836399b36c6988c0c68de55e1bdb826d3901a2461eafd2de49a91d015abbc9a95137ace6c1af19eaa6af98c7ced43120998e187a80ee0ccb0524b1b018c3e0b63264d449a6d38e22a5fda430846748030530ef0461c8ca9d9efbfae8ea6d1d03e2bd193eff0ab9a8002c47428a6d35a8d88d79f7f1e3f0203010001a31a301830090603551d1304023000300b0603551d0f0404030205a0300d06092a864886f70d01010b05000381810085aad2a0e5b9276b908c65f73a7267170618a54c5f8a7b337d2df7a594365417f2eae8f8a58c8f8172f9319cf36b7fd6c55b80f21a03015156726096fd335e5e67f2dbf102702e608ccae6bec1fc63a42a99be5c3eb7107c3c54e9b9eb2bd5203b1c3b84e0a8b2f759409ba3eac9d91d402dcc0cc8f8961229ac9187b42b4de10000"
+            );
+            append(
+                inout transcript,
+                in "0f000084080400805a747c5d88fa9bd2e55ab085a61015b7211f824cd484145ab3ff52f1fda8477b0b7abc90db78e2d33a5c141a078653fa6bef780c5ea248eeaaa785c4f394cab6d30bbe8d4859ee511f602957b15411ac027671459e46445c9ea58c181e818e95b8c3fb0bf3278409d3be152a3da5043e063dda65cdf5aea20d53dfacd42f74f3"
+            );
+            let mac = hex(in "9b9b141d906337fbd2cbdce71df4deda4ab42c309572cb7fffee5454b78f0718");
+            let valid = verify_finished(
+                in hs.server.as_slice(),
+                in transcript.as_slice(),
+                in mac.as_slice()
+            );
+            let wrong_side = verify_finished(
+                in hs.client.as_slice(),
+                in transcript.as_slice(),
+                in mac.as_slice()
+            );
+            append(
+                inout transcript,
+                in "140000209b9b141d906337fbd2cbdce71df4deda4ab42c309572cb7fffee5454b78f0718"
+            );
+            let mut app = application(in hs.master.as_slice(), in transcript.as_slice());
+            let reply = finished(in hs.client.as_slice(), in transcript.as_slice());
+            let traffic = matches(
+                in app.client.as_slice(),
+                in "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5"
+            )
+                && matches(
+                    in app.server.as_slice(),
+                    in "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643"
+                )
+                && matches(
+                    in reply.as_slice(),
+                    in "a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61"
+                );
+            discard_handshake(inout hs);
+            discard_traffic(inout app);
+            let discarded = handle Fail[CryptoError] in {
+                let _mac = finished(in hs.client.as_slice(), in transcript.as_slice());
+                false
+            } with {
+                return v => v,
+                raise(err, _) => err.status == Status::Length,
+            };
+            ok && valid && !wrong_side && traffic && discarded && app.server.len() == 0
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_reject_low_order_peer() -> bool eff [Ffi[Crypto]] {
+        let scalar = zeros(32);
+        let peer = zeros(32);
+        handle Fail[CryptoError] in {
+            let _keys = handshake(in scalar.as_slice(), in peer.as_slice(), in "".as_bytes());
+            false
+        } with {
+            return v => v,
+            raise(e, _) => e.status == Status::Auth,
+        }
+    }
+
+    fn test_certificate_verify_role_and_transcript() -> bool eff [Ffi[Crypto]] {
+        let seed = zeros(32);
+        let mut pk = zeros(32);
+        let transcript = "handshake through Certificate".as_bytes();
+        handle Fail[CryptoError] in {
+            ed25519_public(in seed.as_slice(), inout pk.as_slice_mut());
+            let sig = sign_ed25519(true, in seed.as_slice(), in transcript);
+            verify_certificate(ED25519, true, in pk.as_slice(), in transcript, in sig.as_slice())
+                && !verify_certificate(
+                    ED25519,
+                    false,
+                    in pk.as_slice(),
+                    in transcript,
+                    in sig.as_slice()
+                )
+                && !verify_certificate(
+                    ED25519,
+                    true,
+                    in pk.as_slice(),
+                    in "other".as_bytes(),
+                    in sig.as_slice()
+                )
+                && !verify_certificate(0, true, in pk.as_slice(), in transcript, in sig.as_slice())
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_abandon_invalid_packet_ticket() -> bool eff [Ffi[Crypto]] {
+        let mut seal = sealer_new(1, Cipher::Aes128Gcm, 0);
+        let mut buf = zeros(32);
+        let key = zeros(32);
+        handle Fail[CryptoError] in {
+            let rejected = handle Fail[WcErr] in {
+                let _n = protect(inout seal, in key.as_slice(), 0, inout buf.as_slice_mut(), 0, 1);
+                false
+            } with {
+                return v => v,
+                raise(err, _) => match err {
+                    WcErr::InvalidPacketNumberOffset => true,
+                    _ => false,
+                },
+            };
+            rejected
+                && seal.issued == 1
+                && seal.abandoned == 1
+                && seal.sealed == 0
+                && seal.next_pn == 1
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    }
+
+    // RFC 9001 Appendix A.1 and A.3: server Initial, including both the
+    // AEAD tag and header protection over a two-byte packet number.
+    fn test_rfc9001_server_initial() -> bool eff [Ffi[Crypto]] {
+        let dcid = hex(in "8394c8f03e515708");
+        let mut packet = hex(in "c1000000010008f067a5502a4262b50040750001");
+        let payload = hex(
+            in "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf73988cfc79825df566dc5430b9a045a1200130100002e00330024001d00209d3c940d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00020304"
+        );
+        let expected = hex(
+            in "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a5816b6394100f37a1c69797554780bb38cc5a99f5ede4cf73c3ec2493a1839b3dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc42158407dd074ee"
+        );
+        packet.extend(in payload.as_slice());
+        let end = packet.len();
+        packet.resize(expected.len(), 0);
+        let mut seal = sealer_new(1, Cipher::Aes128Gcm, 0);
+        let mut open = opener_new(Cipher::Aes128Gcm);
+        handle Fail[CryptoError] in {
+            handle Fail[WcErr] in {
+                let mut keys = initial(in dcid.as_slice());
+                let len = protect(
+                    inout seal,
+                    in keys.server.as_slice(),
+                    1,
+                    inout packet.as_slice_mut(),
+                    18,
+                    payload.len()
+                );
+                let hdr = peek(in keys.server.as_slice(), inout packet.as_slice_mut(), 18);
+                let exact = len == expected.len()
+                    && packet.as_slice().eq(in expected.as_slice())
+                    && hdr.first_byte == 0xc1
+                    && hdr.truncated_pn == 1
+                    && hdr.pn_len == 2
+                    && hdr.mask == 0x2ec0d8356a;
+                let repeated = handle Fail[WcErr] in {
+                    let _n = protect(
+                        inout seal,
+                        in keys.server.as_slice(),
+                        1,
+                        inout packet.as_slice_mut(),
+                        18,
+                        payload.len()
+                    );
+                    false
+                } with {
+                    return v => v,
+                    raise(err, _) => match err {
+                        WcErr::PacketNumberReused { pn } => pn == 1,
+                        _ => false,
+                    },
+                };
+                let last = wrapping_sub(len, 1);
+                let _bad = packet.try_set(last, 0);
+                let rejected = handle Fail[WcErr] in {
+                    let _info = unprotect(
+                        inout open,
+                        in keys.server.as_slice(),
+                        1,
+                        inout packet.as_slice_mut(),
+                        18
+                    );
+                    false
+                } with {
+                    return v => v,
+                    raise(err, _) => match err {
+                        WcErr::AuthenticationFailed => true,
+                        _ => false,
+                    },
+                };
+                let _restore = packet.try_set(last, 0xee);
+                let restored = packet.as_slice().eq(in expected.as_slice());
+                let info = unprotect(
+                    inout open,
+                    in keys.server.as_slice(),
+                    1,
+                    inout packet.as_slice_mut(),
+                    18
+                );
+                discard_traffic(inout keys);
+                exact
+                    && repeated
+                    && rejected
+                    && restored
+                    && info.header_len == 20
+                    && info.payload_len == payload.len()
+                    && info.packet_number == 1
+                    && packet[info.header_len..end].eq(in payload.as_slice())
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            }
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    }
+}

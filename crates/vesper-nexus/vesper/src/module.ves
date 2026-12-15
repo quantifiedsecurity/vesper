@@ -1,0 +1,239 @@
+// Core binary profile used by the Nexus ring and component adapters.
+// Only imported host functions and a single defined entry are admitted.
+// Unknown sections, multiple memories and unsupported types fail closed.
+use self::{PAGE_BYTES};
+use self::binary::{
+    Cursor, I32, I64, EMPTY, CUSTOM, CORE, INVALID, LINK_ERROR, MAX_IMPORTS, read, index, span,
+    header, require, named, custom
+};
+use self::blob::{parameter, result_type};
+
+const TYPES: u8 = 1;
+const IMPORTS: u8 = 2;
+const FUNCTIONS: u8 = 3;
+const MEMORY: u8 = 5;
+const EXPORTS: u8 = 7;
+const CODE: u8 = 10;
+const FUNCTION: u8 = 96;
+const FUNCTION_IMPORT: u8 = 0;
+const MEMORY_IMPORT: u8 = 2;
+const MAX_TYPES: u64 = 128;
+const MAX_LOCALS: u64 = 4096;
+const MAX_PARAMS: u64 = 2;
+const MAX_PAGES: u64 = 65536;
+const RING_MODULE: Str = "nexus";
+const RING_MEMORY: Str = "ring";
+
+pub copy struct Link {
+    name: Cursor,
+    kind: u64
+}
+
+pub copy struct Signature {
+    first: u8,
+    second: u8,
+    result: u8,
+    arity: u64
+}
+
+pub struct Module {
+    imports: ChunkSeq[u64],
+    locals: ChunkSeq[u8],
+    signature: Signature,
+    body: Cursor,
+    memory: bool
+}
+
+fn valtype(in bytes: Slice[u8], inout c: Cursor) -> u8 eff [Fail[u64]] {
+    let kind = read(in bytes, inout c);
+    require(kind == I32 || kind == I64);
+    kind
+}
+
+fn signature(in bytes: Slice[u8], inout c: Cursor) -> Signature eff [Fail[u64]] {
+    require(read(in bytes, inout c) == FUNCTION);
+    let arity = index(in bytes, inout c);
+    require(arity <= MAX_PARAMS);
+    let first = if arity > 0 {
+        valtype(in bytes, inout c)
+    } else {
+        EMPTY
+    };
+    let second = if arity == MAX_PARAMS {
+        valtype(in bytes, inout c)
+    } else {
+        EMPTY
+    };
+    let n = index(in bytes, inout c);
+    require(n <= 1);
+    let result = if n == 1 {
+        valtype(in bytes, inout c)
+    } else {
+        EMPTY
+    };
+    Signature { first, second, result, arity }
+}
+
+fn type_at(in types: Slice[Signature], n: u64) -> Signature eff [Fail[u64]] {
+    match types.try_get(n) {
+        Option::Some(t) => t,
+        Option::None => Fail::raise(INVALID),
+    }
+}
+
+fn same(in data: Slice[u8], a: Cursor, b: Cursor) -> bool {
+    let n = a.end -% a.pos;
+    if n != b.end -% b.pos {
+        return false;
+    }
+    for i in 0..n {
+        if data.try_get(a.pos +% i) != data.try_get(b.pos +% i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn find(in bytes: Slice[u8], in links: Slice[Link], field: Cursor) -> u64 eff [Fail[u64]] {
+    for i in 0..links.len() {
+        match links.try_get(i) {
+            Option::Some(link) => {
+                if same(in bytes, link.name, field) {
+                    return link.kind;
+                }
+            },
+            Option::None => return Fail::raise(LINK_ERROR),
+        }
+    }
+    Fail::raise(LINK_ERROR)
+}
+
+fn memory_type(in bytes: Slice[u8], inout c: Cursor, size: u64, imported: bool) eff [Fail[u64]] {
+    let flags = read(in bytes, inout c);
+    require(flags <= 1);
+    let low = index(in bytes, inout c);
+    let high = if flags == 1 {
+        index(in bytes, inout c)
+    } else {
+        MAX_PAGES
+    };
+    require(low <= high && high <= MAX_PAGES);
+    let pages = size / PAGE_BYTES;
+    if size % PAGE_BYTES != 0 || pages < low || pages > high || (!imported && pages != low) {
+        Fail::raise(LINK_ERROR);
+    }
+}
+
+pub fn decode(
+    in bytes: Slice[u8],
+    range: Cursor,
+    in export: Str,
+    memory_size: u64,
+    namespace: Cursor,
+    in links: Slice[Link]
+) -> Module eff [Fail[u64]] {
+    let mut file = range;
+    header(in bytes, inout file, CORE);
+    let mut types = ChunkSeq::new[Signature]();
+    let mut imports = ChunkSeq::new[u64]();
+    let mut locals = ChunkSeq::new[u8]();
+    let mut sig = Signature { first: EMPTY, second: EMPTY, result: EMPTY, arity: 0 };
+    let mut has_entry = false;
+    let mut memory = false;
+    let mut exported = false;
+    let mut body = Cursor { pos: 0, end: 0 };
+    let mut prior: u8 = CUSTOM;
+    while file.pos < file.end {
+        let id = read(in bytes, inout file);
+        let mut section = span(in bytes, inout file);
+        if id == CUSTOM {
+            custom(in bytes, section);
+            continue;
+        }
+        require(id > prior);
+        prior = id;
+        let count = index(in bytes, inout section);
+        if id == TYPES {
+            require(count <= MAX_TYPES);
+            for i in 0..count {
+                types.push(signature(in bytes, inout section));
+            }
+        } else if id == IMPORTS {
+            require(count <= MAX_IMPORTS);
+            for i in 0..count {
+                let module = span(in bytes, inout section);
+                let field = span(in bytes, inout section);
+                let kind = read(in bytes, inout section);
+                if kind == FUNCTION_IMPORT {
+                    if !same(in bytes, module, namespace) {
+                        return Fail::raise(LINK_ERROR);
+                    }
+                    let symbol = find(in bytes, in links, field);
+                    let t = type_at(in types.as_slice(), index(in bytes, inout section));
+                    if t.arity != 1
+                        || t.first != parameter(symbol)
+                        || t.result != result_type(symbol)
+                    {
+                        return Fail::raise(LINK_ERROR);
+                    }
+                    imports.push(symbol);
+                } else if kind == MEMORY_IMPORT {
+                    if memory
+                        || !named(in bytes, module, in RING_MODULE)
+                        || !named(in bytes, field, in RING_MEMORY)
+                    {
+                        return Fail::raise(LINK_ERROR);
+                    }
+                    memory_type(in bytes, inout section, memory_size, true);
+                    memory = true;
+                } else {
+                    return Fail::raise(INVALID);
+                }
+            }
+        } else if id == FUNCTIONS {
+            require(count == 1);
+            sig = type_at(in types.as_slice(), index(in bytes, inout section));
+            has_entry = true;
+            if sig.first != EMPTY {
+                locals.push(sig.first);
+            }
+            if sig.second != EMPTY {
+                locals.push(sig.second);
+            }
+        } else if id == MEMORY {
+            require(!memory && count == 1);
+            memory_type(in bytes, inout section, memory_size, false);
+            memory = true;
+        } else if id == EXPORTS {
+            require(count == 1);
+            let name = span(in bytes, inout section);
+            if !named(in bytes, name, in export) {
+                return Fail::raise(LINK_ERROR);
+            }
+            require(read(in bytes, inout section) == FUNCTION_IMPORT);
+            require(has_entry && index(in bytes, inout section) == imports.len());
+            exported = true;
+        } else if id == CODE {
+            require(has_entry && count == 1);
+            body = span(in bytes, inout section);
+            let groups = index(in bytes, inout body);
+            require(groups <= MAX_LOCALS);
+            for i in 0..groups {
+                let n = index(in bytes, inout body);
+                let t = valtype(in bytes, inout body);
+                require(n <= MAX_LOCALS -% locals.len());
+                for j in 0..n {
+                    locals.push(t);
+                }
+            }
+        } else {
+            return Fail::raise(INVALID);
+        }
+        require(section.pos == section.end);
+    }
+    require(body.pos < body.end);
+    if !exported {
+        return Fail::raise(LINK_ERROR);
+    }
+    Module { imports, locals, signature: sig, body, memory }
+}

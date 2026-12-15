@@ -1,0 +1,690 @@
+// Warp stream I/O for one confirmed H3 connection. Receive windows are
+// fixed at the advertised offsets. Allocate only on stream creation and
+// cap even implicitly opened streams by the local slot budget.
+use @vesper/prism-h3::{ConnCore, TransportError};
+use @vesper/prism-h3::core::{
+    FLUSH_STATUS_BLOCKED, FLUSH_STATUS_CLOSED, FLUSH_STATUS_OK, FLUSH_STATUS_RESET,
+    FLUSH_STATUS_UNKNOWN
+};
+use @vesper/prism-h3::int::{byte, min64, word};
+use @vesper/prism-h3::pool::{
+    CMD_CLOSE, CMD_FINISH, CMD_RESET, CMD_SET_PRIORITY, CMD_STOP_SENDING, cmd_clear
+};
+use @vesper/warp::{
+    AckRange, FrameErr, FrameW, PeerParams, PktType, RecvErr, RecvFlags, RecvSt, Sp, frame_encode,
+    frame_encode_stream_header, frame_parse_at, frame_stream_header_len, recv_buf_insert,
+    recv_buf_new, recv_buf_read, recv_stream_check_data, recv_stream_check_reset, stream_send_credit
+};
+use @vesper/warp-tls::{Phase, QuicTls, quic_tls_phase};
+use @vesper/warp-tls::params::{TransportParameterError, VARINT_MAX, params_decode};
+
+const SERVER: u64 = 1;
+const UNI: u64 = 2;
+const STRIDE: u64 = 4;
+const BITS: u64 = 64;
+const PRIORITY_SHIFT: u32 = 8;
+const MAX_STREAMS: u64 = 1 << 60;
+const H3_ALPN: Str = "h3";
+// One frame type and up to three varints (RESET_STREAM).
+const CONTROL_BYTES: u64 = 25;
+
+pub copy enum WarpError {
+    WrongProtocol,
+    InvalidBudget,
+    StreamBounds,
+    InvalidDirection,
+    BadStreamFrame,
+    ReceiveLimits(RecvErr),
+    PeerShutdown(u64)
+}
+
+copy struct Stream {
+    id: u64,
+    start: u64,
+    bits: u64,
+    rx: RecvSt,
+    flags: RecvFlags,
+    reset_code: u64,
+    sent: u64,
+    credit: u64,
+    fin: bool,
+    stop: Option[u64],
+    urgency: u8,
+    incremental: bool
+}
+
+pub struct WarpTransport {
+    server: bool,
+    local: PeerParams,
+    peer: PeerParams,
+    slots: u64,
+    streams: ChunkSeq[Stream],
+    data: ChunkSeq[u8],
+    have: ChunkSeq[u64],
+    highest: u64,
+    sent: u64,
+    incoming_bidi: u64,
+    incoming_uni: u64,
+    local_bidi: u64,
+    local_uni: u64,
+    accepted_bidi: u64,
+    accepted_uni: u64,
+    closed: Option[u64],
+    control: ChunkSeq[FrameW],
+    head: u64
+}
+
+fn stream_limit(p: PeerParams, uni: bool) -> u64 {
+    if uni {
+        p.initial_max_streams_uni
+    } else {
+        p.initial_max_streams_bidi
+    }
+}
+
+pub fn is_uni(id: u64) -> bool {
+    (id & UNI) != 0
+}
+
+fn ours(in t: WarpTransport, id: u64) -> bool {
+    ((id & SERVER) != 0) == t.server
+}
+
+fn number(server: bool, uni: bool, ordinal: u64) -> u64 {
+    let role = if server { SERVER } else { 0 };
+    let direction = if uni { UNI } else { 0 };
+    ordinal *% STRIDE +% role +% direction
+}
+
+fn words(cap: u64) -> u64 {
+    (cap +% (BITS -% 1)) / BITS
+}
+
+fn reject(e: WarpError) eff [Fail[WarpError]] {
+    Fail::raise(e);
+}
+
+fn flow_error() eff [Fail[RecvErr]] {
+    Fail::raise(RecvErr::FlowControl);
+}
+
+pub fn copy_bytes(inout dst: Slice[u8], in src: Slice[u8]) {
+    for i in 0..src.len() {
+        dst.try_set(i, byte(in src, i));
+    }
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn transport(
+    server: bool,
+    local: PeerParams,
+    peer: PeerParams,
+    slots: u64
+) -> WarpTransport eff [Fail[WarpError]] {
+    let budget = if slots == 0 { 0 } else { VARINT_MAX / slots };
+    if slots == 0
+        || slots > MAX_STREAMS
+        || local.initial_max_streams_bidi > slots
+        || local.initial_max_streams_uni > slots -% local.initial_max_streams_bidi
+        || local.initial_max_data > VARINT_MAX
+        || local.initial_max_stream_data_bidi_local > budget
+        || local.initial_max_stream_data_bidi_remote > budget
+        || local.initial_max_stream_data_uni > budget
+    {
+        Fail::raise(WarpError::InvalidBudget);
+    }
+    WarpTransport {
+        server,
+        local,
+        peer,
+        slots,
+        streams: ChunkSeq::new[Stream](),
+        data: ChunkSeq::new[u8](),
+        have: ChunkSeq::new[u64](),
+        highest: 0,
+        sent: 0,
+        incoming_bidi: 0,
+        incoming_uni: 0,
+        local_bidi: 0,
+        local_uni: 0,
+        accepted_bidi: 0,
+        accepted_uni: 0,
+        closed: Option::None,
+        control: ChunkSeq::new[FrameW](),
+        head: 0
+    }
+}
+
+// Reserve the confirmed connection's stream namespace once. Peer credit
+// is taken from the authenticated transport parameters, never from HTTP.
+pub fn warp_attach(
+    inout tls: QuicTls,
+    local: PeerParams,
+    slots: u64
+) -> WarpTransport eff [Fail[WarpError], Fail[TransportParameterError]] {
+    if quic_tls_phase(in tls) != Phase::Confirmed
+        || tls.opened_stream
+        || !same(in tls.alpn.as_slice(), in H3_ALPN.as_bytes())
+    {
+        reject(WarpError::WrongProtocol);
+    }
+    let p = params_decode(in tls.peer_params.as_slice(), !tls.server);
+    let peer = PeerParams {
+        initial_max_data: p.initial_max_data,
+        initial_max_stream_data_bidi_local: p.initial_max_stream_data_bidi_local,
+        initial_max_stream_data_bidi_remote: p.initial_max_stream_data_bidi_remote,
+        initial_max_stream_data_uni: p.initial_max_stream_data_uni,
+        initial_max_streams_bidi: p.initial_max_streams_bidi,
+        initial_max_streams_uni: p.initial_max_streams_uni
+    };
+    let t = transport(tls.server, local, peer, slots);
+    tls.opened_stream = true;
+    t
+}
+
+fn add(inout t: WarpTransport, id: u64) {
+    let local = ours(in t, id);
+    let uni = is_uni(id);
+    let cap = if local && uni {
+        0
+    } else {
+        stream_send_credit(t.local, !local, uni)
+    };
+    let start = t.data.len();
+    let bits = t.have.len();
+    t.data.resize(start +% cap, 0);
+    t.have.resize(bits +% words(cap), 0);
+    t.streams.push(Stream {
+        id,
+        start,
+        bits,
+        rx: recv_buf_new(cap),
+        flags: RecvFlags {
+            has_final_size: false,
+            final_size: 0,
+            reset: false,
+            reset_read: false,
+            all_read: false
+        },
+        sent: 0,
+        reset_code: 0,
+        credit: stream_send_credit(t.peer, local, uni),
+        fin: false,
+        stop: Option::None,
+        urgency: 0,
+        incremental: false
+    });
+}
+
+pub fn warp_open(inout t: WarpTransport, uni: bool) -> Result[u64, TransportError] {
+    if t.closed != Option::None {
+        return Result::Err(TransportError::Closed);
+    }
+    let next = if uni { t.local_uni } else { t.local_bidi };
+    if next >= stream_limit(t.peer, uni) || t.streams.len() >= t.slots {
+        return Result::Err(TransportError::NotReady);
+    }
+    let id = number(t.server, uni, next);
+    add(inout t, id);
+    if uni {
+        t.local_uni = next +% 1;
+    } else {
+        t.local_bidi = next +% 1;
+    }
+    Result::Ok(id)
+}
+
+pub fn warp_accept(inout t: WarpTransport) -> Option[u64] {
+    if t.accepted_uni < t.incoming_uni {
+        let id = number(!t.server, true, t.accepted_uni);
+        t.accepted_uni = t.accepted_uni +% 1;
+        return Option::Some(id);
+    }
+    if t.accepted_bidi < t.incoming_bidi {
+        let id = number(!t.server, false, t.accepted_bidi);
+        t.accepted_bidi = t.accepted_bidi +% 1;
+        return Option::Some(id);
+    }
+    Option::None
+}
+
+fn find(in t: WarpTransport, id: u64) -> u64 {
+    for i in 0..t.streams.len() {
+        match t.streams.try_get(i) {
+            Option::Some(s) => {
+                if s.id == id {
+                    return i;
+                }
+            },
+            Option::None => break,
+        }
+    }
+    t.streams.len()
+}
+
+// A peer may implicitly open earlier streams of its own type, never ours.
+fn ensure(inout t: WarpTransport, id: u64, receiving: bool) -> u64 eff [Fail[WarpError]] {
+    let uni = is_uni(id);
+    let local = ours(in t, id);
+    if uni && local == receiving {
+        Fail::raise(WarpError::InvalidDirection);
+    }
+    if !local {
+        let end = id / STRIDE +% 1;
+        let first = if uni { t.incoming_uni } else { t.incoming_bidi };
+        if end > stream_limit(t.local, uni) || end > first +% (t.slots -% t.streams.len()) {
+            reject(WarpError::StreamBounds);
+        }
+        if first < end {
+            for i in first..end {
+                let opened = number(!t.server, uni, i);
+                add(inout t, opened);
+            }
+            if uni {
+                t.incoming_uni = end;
+            } else {
+                t.incoming_bidi = end;
+            }
+        }
+    }
+    let i = find(in t, id);
+    if i == t.streams.len() {
+        reject(WarpError::StreamBounds);
+    }
+    i
+}
+
+fn insert(
+    inout stream: Stream,
+    inout data: ChunkSeq[u8],
+    inout have: ChunkSeq[u64],
+    off: u64,
+    in bytes: Slice[u8]
+) -> bool {
+    let cap = stream.rx.cap;
+    let start = stream.start;
+    let bits = stream.bits;
+    recv_buf_insert(
+        inout stream.rx,
+        inout data[start..start +% cap],
+        inout have[bits..bits +% words(cap)],
+        off,
+        in bytes
+    )
+}
+
+fn ingest(
+    inout t: WarpTransport,
+    id: u64,
+    off: u64,
+    in bytes: Slice[u8],
+    fin: bool,
+    reset: Option[u64]
+) eff [Fail[RecvErr], Fail[WarpError]] {
+    let i = ensure(inout t, id, true);
+    let mut s = match t.streams.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => return Fail::raise(WarpError::StreamBounds),
+    };
+    let high = s.rx.highest;
+    let end = recv_stream_check_data(off, bytes.len(), fin, s.flags, high, s.rx.cap);
+    let delta = if end > high { end -% high } else { 0 };
+    if delta > t.local.initial_max_data -% t.highest {
+        flow_error();
+    }
+    match reset {
+        Option::Some(code) => {
+            recv_stream_check_reset(end, s.flags, high, s.rx.cap);
+            if !s.flags.reset && !s.flags.all_read {
+                s.flags.reset = true;
+                s.reset_code = code;
+            }
+            s.rx.highest = end;
+        },
+        Option::None => {
+            if !s.flags.reset {
+                let ok = insert(inout s, inout t.data, inout t.have, off, in bytes);
+                if !ok {
+                    flow_error();
+                }
+            }
+        },
+    }
+    if fin {
+        s.flags.has_final_size = true;
+        s.flags.final_size = end;
+    }
+    t.highest = t.highest +% delta;
+    t.streams.try_set(i, s);
+}
+
+fn stop(inout t: WarpTransport, i: u64, code: u64) {
+    match t.streams.try_get(i) {
+        Option::Some(s) => {
+            if s.stop == Option::None {
+                let mut v = s;
+                v.stop = Option::Some(code);
+                t.streams.try_set(i, v);
+                t.control.push(FrameW::ResetStream {
+                    stream_id: s.id,
+                    error_code: code,
+                    final_size: s.sent
+                });
+            }
+        },
+        Option::None => {},
+    }
+}
+
+// Only authenticated 1-RTT payloads. Packet numbers, ACKs, loss and CID
+// management stay with the connection. Discard the transport on error.
+fn frames(
+    inout t: WarpTransport,
+    in payload: Slice[u8]
+) eff [Fail[WarpError], Fail[FrameErr], Fail[RecvErr]] {
+    let mut at: u64 = 0;
+    if payload.try_get(0) == Option::None {
+        reject(WarpError::BadStreamFrame);
+    }
+    while at < payload.len() {
+        let frame = frame_parse_at(in payload, at, PktType::OneRtt);
+        at = frame.end;
+        match frame.f {
+            FrameW::Stream { stream_id, offset, data, fin, .. } => {
+                ingest(
+                    inout t,
+                    stream_id,
+                    offset,
+                    in payload[data.start..data.start +% data.len],
+                    fin,
+                    Option::None
+                );
+            },
+            FrameW::ResetStream { stream_id, error_code, final_size } => {
+                ingest(
+                    inout t,
+                    stream_id,
+                    final_size,
+                    in payload[0..0],
+                    true,
+                    Option::Some(error_code)
+                );
+            },
+            FrameW::StopSending { stream_id, error_code } => {
+                let i = ensure(inout t, stream_id, false);
+                stop(inout t, i, error_code);
+            },
+            FrameW::MaxData { max } => {
+                if max > t.peer.initial_max_data {
+                    t.peer.initial_max_data = max;
+                }
+            },
+            FrameW::MaxStreamData { stream_id, max } => {
+                let i = ensure(inout t, stream_id, false);
+                match t.streams.try_get(i) {
+                    Option::Some(v) => {
+                        let mut s = v;
+                        if max > s.credit {
+                            s.credit = max;
+                            t.streams.try_set(i, s);
+                        }
+                    },
+                    Option::None => {},
+                }
+            },
+            FrameW::MaxStreams { uni, max } => {
+                if max > MAX_STREAMS {
+                    reject(WarpError::StreamBounds);
+                }
+                if max > stream_limit(t.peer, uni) {
+                    if uni {
+                        t.peer.initial_max_streams_uni = max;
+                    } else {
+                        t.peer.initial_max_streams_bidi = max;
+                    }
+                }
+            },
+            FrameW::ConnectionClose { error_code, .. } => {
+                t.closed = Option::Some(error_code);
+                reject(WarpError::PeerShutdown(error_code));
+            },
+            _ => {},
+        }
+    }
+}
+
+fn received_ok() -> Result[Unit, WarpError] {
+    Result::Ok(())
+}
+
+fn received_err(e: WarpError) -> Result[Unit, WarpError] {
+    Result::Err(e)
+}
+
+pub fn warp_receive(inout t: WarpTransport, in payload: Slice[u8]) -> Result[Unit, WarpError] {
+    handle Fail[WarpError] in {
+        handle Fail[RecvErr] in {
+            handle Fail[FrameErr] in {
+                frames(inout t, in payload);
+                received_ok()
+            } with {
+                return value => value,
+                raise(_, _) => received_err(WarpError::BadStreamFrame),
+            }
+        } with {
+            return value => value,
+            raise(error, _) => received_err(WarpError::ReceiveLimits(error)),
+        }
+    } with {
+        return value => value,
+        raise(error, _) => received_err(error),
+    }
+}
+
+pub copy struct Read {
+    len: u64,
+    fin: bool,
+    reset: Option[u64]
+}
+
+pub fn warp_read(inout t: WarpTransport, id: u64, inout dst: Slice[u8]) -> Read {
+    let i = find(in t, id);
+    let mut s = match t.streams.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => return Read { len: 0, fin: false, reset: Option::None },
+    };
+    if s.flags.reset {
+        return Read { len: 0, fin: false, reset: Option::Some(s.reset_code) };
+    }
+    let len = read_bytes(inout s, in t.data.as_slice(), inout t.have, inout dst);
+    let fin = s.flags.has_final_size && s.rx.read == s.flags.final_size;
+    if fin {
+        s.flags.all_read = true;
+    }
+    t.streams.try_set(i, s);
+    Read { len, fin, reset: Option::None }
+}
+
+fn read_bytes(
+    inout stream: Stream,
+    in data: Slice[u8],
+    inout have: ChunkSeq[u64],
+    inout dst: Slice[u8]
+) -> u64 {
+    let cap = stream.rx.cap;
+    let start = stream.start;
+    let bits = stream.bits;
+    recv_buf_read(
+        inout stream.rx,
+        in data[start..start +% cap],
+        inout have[bits..bits +% words(cap)],
+        inout dst
+    )
+}
+
+pub copy struct Write {
+    status: u64,
+    len: u64,
+    code: u64,
+    used: u64
+}
+
+fn blocked(status: u64, code: u64) -> Write {
+    Write { status, len: 0, code, used: 0 }
+}
+
+// Append one STREAM frame directly to a packet's plaintext. The caller
+// retains the emitted payload for retransmission under a fresh PN.
+pub fn warp_write(
+    inout t: WarpTransport,
+    id: u64,
+    in data: Slice[u8],
+    inout dst: Slice[u8]
+) -> Write {
+    if t.closed != Option::None {
+        return blocked(FLUSH_STATUS_CLOSED, 0);
+    }
+    let i = find(in t, id);
+    let mut s = match t.streams.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => return blocked(FLUSH_STATUS_UNKNOWN, 0),
+    };
+    match s.stop {
+        Option::Some(code) => return blocked(FLUSH_STATUS_RESET, code),
+        Option::None => {},
+    }
+    if s.fin || (is_uni(id) && !ours(in t, id)) {
+        return blocked(FLUSH_STATUS_UNKNOWN, 0);
+    }
+    let limit = min64(s.credit -% s.sent, t.peer.initial_max_data -% t.sent);
+    let mut n = min64(data.len(), min64(dst.len(), limit));
+    while n > 0 {
+        let h = frame_stream_header_len(id, s.sent, n);
+        if h <= dst.len() -% n {
+            break;
+        }
+        n = if dst.len() > h { dst.len() -% h } else { 0 };
+    }
+    if n == 0 {
+        return blocked(FLUSH_STATUS_BLOCKED, 0);
+    }
+    let header = handle Fail[FrameErr] in {
+        frame_encode_stream_header(inout dst, id, s.sent, n, false)
+    } with {
+        return value => value,
+        raise(_, _) => 0,
+    };
+    if header == 0 {
+        return blocked(FLUSH_STATUS_BLOCKED, 0);
+    }
+    copy_bytes(inout dst[header..header +% n], in data[0..n]);
+    s.sent = s.sent +% n;
+    t.sent = t.sent +% n;
+    t.streams.try_set(i, s);
+    Write { status: FLUSH_STATUS_OK, len: n, code: 0, used: header +% n }
+}
+
+pub fn warp_finish(inout t: WarpTransport, id: u64) {
+    let i = find(in t, id);
+    match t.streams.try_get(i) {
+        Option::Some(v) => {
+            if !v.fin && v.stop == Option::None && (!is_uni(id) || ours(in t, id)) {
+                let mut s = v;
+                s.fin = true;
+                t.streams.try_set(i, s);
+                t.control.push(FrameW::Stream {
+                    stream_id: id,
+                    offset: s.sent,
+                    data: Sp { start: 0, len: 0 },
+                    fin: true,
+                    has_length: true
+                });
+            }
+        },
+        Option::None => {},
+    }
+}
+
+pub fn commands(inout t: WarpTransport, inout c: ConnCore) {
+    for k in 0..c.cmd.kinds.len() {
+        let tag = word(in c.cmd.kinds.as_slice(), k);
+        let id = word(in c.cmd.a.as_slice(), k);
+        let b = word(in c.cmd.b.as_slice(), k);
+        let i = find(in t, id);
+        if tag == CMD_FINISH {
+            warp_finish(inout t, id);
+        } else if tag == CMD_CLOSE && t.closed == Option::None {
+            t.closed = Option::Some(id);
+            t.control.push(FrameW::ConnectionClose {
+                error_code: id,
+                has_frame_type: false,
+                frame_type: 0,
+                reason: Sp { start: 0, len: 0 }
+            });
+        } else if tag == CMD_RESET {
+            stop(inout t, i, b);
+        } else if tag == CMD_STOP_SENDING {
+            t.control.push(FrameW::StopSending { stream_id: id, error_code: b });
+        } else if tag == CMD_SET_PRIORITY {
+            match t.streams.try_get(i) {
+                Option::Some(v) => {
+                    let mut s = v;
+                    s.urgency = wrapping_u8(b);
+                    s.incremental = b >> PRIORITY_SHIFT != 0;
+                    t.streams.try_set(i, s);
+                },
+                Option::None => {},
+            }
+        }
+    }
+    cmd_clear(inout c.cmd);
+}
+
+pub fn warp_control(inout t: WarpTransport, inout dst: Slice[u8]) -> u64 {
+    let mut at: u64 = 0;
+    let mut scratch = ChunkSeq::new[u8]();
+    scratch.resize(CONTROL_BYTES, 0);
+    let empty = ChunkSeq::new[AckRange]();
+    while t.head < t.control.len() {
+        let frame = match t.control.try_get(t.head) {
+            Option::Some(f) => f,
+            Option::None => break,
+        };
+        let n = handle Fail[FrameErr] in {
+            frame_encode(
+                inout scratch.as_slice_mut(),
+                frame,
+                in "".as_bytes(),
+                in "".as_bytes(),
+                in empty.as_slice()
+            )
+        } with {
+            return value => value,
+            raise(_, _) => 0,
+        };
+        if n == 0 || n > dst.len() -% at {
+            break;
+        }
+        for j in 0..n {
+            dst.try_set(at +% j, byte(in scratch.as_slice(), j));
+        }
+        at = at +% n;
+        t.head = t.head +% 1;
+    }
+    if t.head == t.control.len() {
+        t.control.clear();
+        t.head = 0;
+    }
+    at
+}

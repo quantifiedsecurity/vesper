@@ -1,0 +1,175 @@
+// Every executable loop edge includes a charged branch. Metering follows
+// Wasmtime's default integer operator schedule, including function entry.
+use self::{BlobSlot, fuel_charge, PAGE_BYTES, U32_MAX_U64};
+use self::binary::{I32, I64, EMPTY, LINK_ERROR, UNREACHABLE, OUT_OF_FUEL, INVALID};
+use self::module::{Module};
+use self::validate::{validate};
+use self::blob::{invoke, result_type};
+use self::ops::{
+    TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR, BR_IF, RETURN, CALL, DROP, SELECT, GET, SET, TEE,
+    STORE32, MEM_SIZE, CONST32, CONST64, is_unary, is_memory, cost, unary, binary, memory
+};
+
+const ENTRY_COST: u64 = 1;
+const RUN_ARITY: u64 = 2;
+
+struct Machine {
+    locals: ChunkSeq[u64],
+    stack: ChunkSeq[u64],
+    charged: u64
+}
+
+fn machine(local_count: u64) -> Machine {
+    Machine {
+        locals: ChunkSeq::with_capacity[u64](local_count),
+        stack: ChunkSeq::new[u64](),
+        charged: 0
+    }
+}
+
+fn charge(inout consumed: u64, budget: u64, amount: u64, inout visible: u64) eff [Fail[u64]] {
+    let next = fuel_charge(budget -% consumed, consumed, amount);
+    consumed = next.consumed;
+    if !next.ok {
+        visible = consumed;
+        Fail::raise(OUT_OF_FUEL);
+    }
+}
+
+fn pop(inout stack: ChunkSeq[u64]) -> u64 eff [Fail[u64]] {
+    match stack.pop() {
+        Option::Some(v) => v,
+        Option::None => Fail::raise(INVALID),
+    }
+}
+
+pub fn execute(
+    in bytes: Slice[u8],
+    in module: Module,
+    in args: Slice[u64],
+    inout mem: Slice[u8],
+    budget: u64,
+    inout consumed: u64,
+    component: bool,
+    tenant: u64,
+    inout slots: Slice[BlobSlot],
+    inout tickets: Slice[BlobSlot]
+) -> u64 eff [Fail[u64]] {
+    let sig = module.signature;
+    if args.len() != sig.arity
+        || (component
+            && (sig.arity != RUN_ARITY
+                || sig.first != I32
+                || sig.second != I64
+                || sig.result != I64))
+    {
+        return Fail::raise(LINK_ERROR);
+    }
+    let code = validate(in bytes, in module);
+    let mut vm = machine(module.locals.len());
+    for i in 0..module.locals.len() {
+        let bits = args.try_get(i).unwrap_or(0);
+        vm.locals.push(
+            if module.locals.try_get(i).unwrap_or(EMPTY) == I32 {
+                bits & U32_MAX_U64
+            } else {
+                bits
+            }
+        );
+    }
+    let mut pc: u64 = 1;
+    charge(inout vm.charged, budget, ENTRY_COST, inout consumed);
+    while pc < code.len() {
+        let inst = match code.try_get(pc) {
+            Option::Some(v) => v,
+            Option::None => return Fail::raise(INVALID),
+        };
+        let op = inst.op;
+        pc = pc +% 1;
+        charge(inout vm.charged, budget, cost(op), inout consumed);
+        // Calls and explicit traps publish pending fuel. Hardware traps
+        // expose the last published counter in Wasmtime's Store.
+        if op == CALL || op == TRAP {
+            consumed = vm.charged;
+        }
+        if op == TRAP {
+            return Fail::raise(UNREACHABLE);
+        } else if op == RETURN {
+            break;
+        } else if op == IF {
+            if pop(inout vm.stack) == 0 {
+                pc = inst.arg;
+            }
+        } else if op == ELSE {
+            pc = inst.end;
+        } else if op == BR || op == BR_IF {
+            if op == BR || pop(inout vm.stack) != 0 {
+                let target = match code.try_get(inst.arg) {
+                    Option::Some(v) => v,
+                    Option::None => return Fail::raise(INVALID),
+                };
+                let value = if inst.carry { pop(inout vm.stack) } else { 0 };
+                while vm.stack.len() > inst.height {
+                    let _ = vm.stack.pop();
+                }
+                if inst.carry {
+                    vm.stack.push(value);
+                }
+                pc = if target.op == LOOP {
+                    inst.arg +% 1
+                } else {
+                    target.end
+                };
+            }
+        } else if op == CONST32 || op == CONST64 {
+            vm.stack.push(inst.arg);
+        } else if op == GET {
+            vm.stack.push(vm.locals.try_get(inst.arg).unwrap_or(0));
+        } else if op == SET || op == TEE {
+            let value = pop(inout vm.stack);
+            vm.locals.try_set(inst.arg, value);
+            if op == TEE {
+                vm.stack.push(value);
+            }
+        } else if op == CALL {
+            let arg = pop(inout vm.stack);
+            let value = invoke(inst.arg, arg, tenant, inout slots, inout tickets);
+            if result_type(inst.arg) != EMPTY {
+                vm.stack.push(value);
+            }
+        } else if op == DROP {
+            let _ = pop(inout vm.stack);
+        } else if op == SELECT {
+            let cond = pop(inout vm.stack);
+            let right = pop(inout vm.stack);
+            let left = pop(inout vm.stack);
+            vm.stack.push(if cond != 0 { left } else { right });
+        } else if is_unary(op) {
+            let value = pop(inout vm.stack);
+            vm.stack.push(unary(op, value));
+        } else if op == MEM_SIZE {
+            vm.stack.push(mem.len() / PAGE_BYTES);
+        } else if is_memory(op) {
+            let value = if op >= STORE32 {
+                pop(inout vm.stack)
+            } else {
+                0
+            };
+            let address = pop(inout vm.stack);
+            let loaded = memory(inout mem, op, address, inst.arg, value);
+            if op < STORE32 {
+                vm.stack.push(loaded);
+            }
+        } else if op != NOP && op != BLOCK && op != LOOP && op != END {
+            let b = pop(inout vm.stack);
+            let a = pop(inout vm.stack);
+            vm.stack.push(binary(op, a, b));
+        }
+    }
+    consumed = vm.charged;
+    if sig.result == EMPTY {
+        0
+    } else {
+        pop(inout vm.stack)
+    }
+}

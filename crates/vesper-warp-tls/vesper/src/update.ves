@@ -1,0 +1,499 @@
+// QUIC v1 application packet protection, RFC 9001 §6. Warp owns the
+// selection, update, integrity and confidentiality rules. This module
+// owns the AES-128-GCM keys, including the precomputed next receive key.
+// Only generation zero supplies header protection keys.
+use self::protection::{SCRATCH_LEN};
+use self::schedule::{HASH_LEN};
+use @vesper/crypto::{
+    AeadAlg, CryptoError, Size, aead_free, aead_new, aes_free, aes_new, wipe, zeros
+};
+use @vesper/warp-crypto::{
+    Choice, Cipher, OneRttOpened, OneRttSt, SealerSt, Unprot, WcErr, cipher_key_len, hp_apply_aes,
+    hp_reapply, hp_remove_aes, key_material, next_phase, onertt_check_form, onertt_check_limit,
+    onertt_check_update, onertt_choose, onertt_discard_expired, onertt_new, onertt_on_acked,
+    onertt_open, onertt_rotated_send, onertt_update_permitted, sealer_abandon, sealer_new,
+    sealer_seal, sealer_ticket, secret_check
+};
+
+const PHASE_ZERO: u8 = 1;
+const PHASE_ONE: u8 = 2;
+
+struct Packet {
+    key: ChunkSeq[u8],
+    iv: ChunkSeq[u8]
+}
+
+pub struct OneRtt {
+    state: OneRttSt,
+    sealer: SealerSt,
+    send_hp: ChunkSeq[u8],
+    recv_hp: ChunkSeq[u8],
+    send: Packet,
+    send_next: ChunkSeq[u8],
+    previous: Packet,
+    current: Packet,
+    next: Packet,
+    recv_after_next: ChunkSeq[u8]
+}
+
+fn erase(inout data: ChunkSeq[u8]) eff [Ffi[Crypto]] {
+    wipe(inout data.as_slice_mut());
+    data.clear();
+}
+
+fn discard(inout packet: Packet) eff [Ffi[Crypto]] {
+    erase(inout packet.key);
+    erase(inout packet.iv);
+}
+
+pub fn close(
+    inout keys.{send_hp, recv_hp, send_next, recv_after_next, send, previous, current, next}: OneRtt
+) eff [Ffi[Crypto]] {
+    erase(inout keys.send_hp);
+    erase(inout keys.recv_hp);
+    erase(inout keys.send_next);
+    erase(inout keys.recv_after_next);
+    discard(inout keys.send);
+    discard(inout keys.previous);
+    discard(inout keys.current);
+    discard(inout keys.next);
+}
+
+fn derive(
+    in secret: Slice[u8],
+    inout hp: Slice[u8]
+) -> Packet eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut scratch = zeros(SCRATCH_LEN);
+    let mut key = zeros(cipher_key_len(Cipher::Aes128Gcm));
+    let mut iv = zeros(Size::Nonce);
+    key_material(
+        Cipher::Aes128Gcm,
+        in secret,
+        inout key.as_slice_mut(),
+        inout iv.as_slice_mut(),
+        inout hp,
+        inout scratch.as_slice_mut()
+    );
+    Packet { key, iv }
+}
+
+fn following(in secret: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut scratch = zeros(SCRATCH_LEN);
+    let mut result = zeros(HASH_LEN);
+    next_phase(
+        Cipher::Aes128Gcm,
+        in secret,
+        inout result.as_slice_mut(),
+        inout scratch.as_slice_mut()
+    );
+    result
+}
+
+// Consume one secret, retain only its successor. No key derivation
+// depends on the phase bit of an unauthenticated packet.
+fn advance(inout secret: ChunkSeq[u8]) -> Packet eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut unused = zeros(cipher_key_len(Cipher::Aes128Gcm));
+    let packet = derive(in secret.as_slice(), inout unused.as_slice_mut());
+    erase(inout unused);
+    let after = following(in secret.as_slice());
+    erase(inout secret);
+    secret = after;
+    packet
+}
+
+// The caller supplies application traffic secrets ordered local, remote.
+// The retirement window is typically three PTOs, expressed in nanoseconds.
+pub fn install(
+    in local: Slice[u8],
+    in remote: Slice[u8],
+    id: u64,
+    retire_window_ns: u64
+) -> OneRtt eff [Ffi[Crypto], Fail[WcErr], Fail[CryptoError]] {
+    let cipher = Cipher::Aes128Gcm;
+    secret_check(cipher, local.len());
+    secret_check(cipher, remote.len());
+    let mut send_hp = zeros(cipher_key_len(cipher));
+    let mut recv_hp = zeros(cipher_key_len(cipher));
+    let send = derive(in local, inout send_hp.as_slice_mut());
+    let current = derive(in remote, inout recv_hp.as_slice_mut());
+    let send_next = following(in local);
+    let mut recv_after_next = following(in remote);
+    let next = advance(inout recv_after_next);
+    OneRtt {
+        state: onertt_new(cipher, retire_window_ns),
+        sealer: sealer_new(id, cipher, PHASE_ZERO),
+        send_hp,
+        recv_hp,
+        send,
+        send_next,
+        previous: Packet { key: zeros(0), iv: zeros(0) },
+        current,
+        next,
+        recv_after_next
+    }
+}
+
+pub fn send_phase(in keys: OneRtt) -> bool {
+    keys.sealer.key_phase == PHASE_ONE
+}
+
+// Only report an ACK for a packet actually sent on this connection.
+pub fn acked(inout keys.{state, sealer}: OneRtt, pn: u64) {
+    onertt_on_acked(inout keys.state, in keys.sealer, pn);
+}
+
+pub fn permitted(in keys: OneRtt, confirmed: bool) -> bool {
+    confirmed
+        && keys.send_next.len() == HASH_LEN
+        && onertt_update_permitted(in keys.state, in keys.sealer)
+}
+
+fn rotate(
+    inout keys.{sealer, send, send_next, state}: OneRtt
+) eff [Ffi[Crypto], Fail[CryptoError]] {
+    let packet = advance(inout keys.send_next);
+    discard(inout keys.send);
+    keys.send = packet;
+    onertt_rotated_send(inout keys.state, inout keys.sealer);
+}
+
+pub fn initiate(
+    inout keys.{sealer, send, send_next, state}: OneRtt,
+    confirmed: bool
+) eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
+    if !confirmed || keys.send_next.len() != HASH_LEN {
+        Fail::raise(WcErr::KeyUpdateNotPermitted);
+    }
+    onertt_check_update(in keys.state, in keys.sealer);
+    rotate(inout keys);
+}
+
+pub fn retire(inout keys.{state, previous}: OneRtt, now_ns: u64) eff [Ffi[Crypto]] {
+    if onertt_discard_expired(inout keys.state, now_ns) {
+        discard(inout keys.previous);
+    }
+}
+
+pub fn seal(
+    inout keys: OneRtt,
+    pn: u64,
+    inout buf: Slice[u8],
+    pn_offset: u64,
+    payload_len: u64
+) -> u64 eff [Ffi[Crypto], Fail[WcErr]] {
+    let mut scratch = zeros(SCRATCH_LEN);
+    let aead = match aead_new(AeadAlg::Aes128Gcm, in keys.send.key.as_slice()) {
+        Option::Some(a) => a,
+        Option::None => return Fail::raise(WcErr::KeyRetired),
+    };
+    let block = match aes_new(in keys.send_hp.as_slice()) {
+        Option::Some(h) => h,
+        Option::None => {
+            aead_free(sink aead);
+            return Fail::raise(WcErr::KeyRetired);
+        },
+    };
+    let before = keys.sealer;
+    let result = handle Fail[WcErr] in {
+        sealer_ticket(inout keys.sealer, pn);
+        let len = sealer_seal(
+            inout keys.sealer,
+            before.id,
+            before.generation,
+            pn,
+            in aead,
+            in keys.send.iv.as_slice(),
+            inout buf,
+            pn_offset,
+            payload_len,
+            inout scratch.as_slice_mut()
+        );
+        hp_apply_aes(in block, inout buf[0..len], pn_offset, inout scratch.as_slice_mut());
+        Result::Ok[u64, WcErr](len)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, WcErr](e),
+    };
+    aes_free(sink block);
+    aead_free(sink aead);
+    if keys.sealer.issued != before.issued && keys.sealer.sealed == before.sealed {
+        let _abandoned = sealer_abandon(inout keys.sealer, before.id);
+    }
+    match result {
+        Result::Ok(len) => len,
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+// Inspect before packet number reconstruction. Always restore the
+// protected header, even when the caller rejects its form or number.
+pub fn inspect(
+    in keys: OneRtt,
+    inout buf: Slice[u8],
+    pn_offset: u64
+) -> Unprot eff [Ffi[Crypto], Fail[WcErr]] {
+    onertt_check_limit(in keys.state);
+    let block = match aes_new(in keys.recv_hp.as_slice()) {
+        Option::Some(h) => h,
+        Option::None => return Fail::raise(WcErr::KeyRetired),
+    };
+    let mut scratch = zeros(SCRATCH_LEN);
+    let result = handle Fail[WcErr] in {
+        let hdr = hp_remove_aes(in block, inout buf, pn_offset, inout scratch.as_slice_mut());
+        hp_reapply(inout buf, in hdr);
+        onertt_check_form(in hdr);
+        Result::Ok[Unprot, WcErr](hdr)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Unprot, WcErr](e),
+    };
+    aes_free(sink block);
+    match result {
+        Result::Ok(hdr) => hdr,
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+fn authenticate(
+    inout state: OneRttSt,
+    in sealer: SealerSt,
+    in packet: Packet,
+    choice: Choice,
+    in hdr: Unprot,
+    pn: u64,
+    inout buf: Slice[u8],
+    now_ns: u64
+) -> OneRttOpened eff [Ffi[Crypto], Fail[WcErr]] {
+    let aead = match aead_new(AeadAlg::Aes128Gcm, in packet.key.as_slice()) {
+        Option::Some(a) => a,
+        Option::None => return Fail::raise(WcErr::KeyRetired),
+    };
+    let mut scratch = zeros(SCRATCH_LEN);
+    hp_reapply(inout buf, in hdr);
+    let result = handle Fail[WcErr] in {
+        let info = onertt_open(
+            inout state,
+            in sealer,
+            choice,
+            in aead,
+            in packet.iv.as_slice(),
+            inout buf,
+            in hdr,
+            pn,
+            now_ns,
+            inout scratch.as_slice_mut()
+        );
+        Result::Ok[OneRttOpened, WcErr](info)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[OneRttOpened, WcErr](e),
+    };
+    aead_free(sink aead);
+    match result {
+        Result::Ok(info) => info,
+        Result::Err(e) => {
+            hp_reapply(inout buf, in hdr);
+            Fail::raise(e)
+        },
+    }
+}
+
+pub fn open(
+    inout keys: OneRtt,
+    pn: u64,
+    inout buf: Slice[u8],
+    pn_offset: u64,
+    now_ns: u64
+) -> OneRttOpened eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
+    retire(inout keys, now_ns);
+    let hdr = inspect(in keys, inout buf, pn_offset);
+    let choice = onertt_choose(in keys.state, in hdr, pn);
+    let info = match choice {
+        Choice::Current => authenticate(
+            inout keys.state,
+            in keys.sealer,
+            in keys.current,
+            choice,
+            in hdr,
+            pn,
+            inout buf,
+            now_ns
+        ),
+        Choice::Previous => authenticate(
+            inout keys.state,
+            in keys.sealer,
+            in keys.previous,
+            choice,
+            in hdr,
+            pn,
+            inout buf,
+            now_ns
+        ),
+        Choice::Next => authenticate(
+            inout keys.state,
+            in keys.sealer,
+            in keys.next,
+            choice,
+            in hdr,
+            pn,
+            inout buf,
+            now_ns
+        ),
+    };
+    if info.promoted {
+        let next = advance(inout keys.recv_after_next);
+        discard(inout keys.previous);
+        swap(inout keys.previous, inout keys.current);
+        swap(inout keys.current, inout keys.next);
+        keys.next = next;
+    }
+    if info.rotate_send {
+        rotate(inout keys);
+    }
+    info
+}
+
+test {
+    // Short header, empty DCID, one-byte packet number, PING + padding.
+    fn packet(inout keys: OneRtt, pn: u64) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[WcErr]] {
+        let mut data = zeros(22);
+        data.try_set(0, if send_phase(in keys) { 0x44 } else { 0x40 });
+        data.try_set(1, wrapping_u8(pn));
+        data.try_set(2, 1);
+        let _len = seal(inout keys, pn, inout data.as_slice_mut(), 1, 4);
+        data
+    }
+
+    fn refused(inout keys: OneRtt, confirmed: bool) -> bool eff [Ffi[Crypto], Fail[CryptoError]] {
+        handle Fail[WcErr] in {
+            initiate(inout keys, confirmed);
+            false
+        } with {
+            return v => v,
+            raise(e, _) => match e {
+                WcErr::KeyUpdateNotPermitted => true,
+                _ => false,
+            },
+        }
+    }
+
+    fn test_update_requires_confirmation_ack_and_peer_response() -> bool eff [Ffi[Crypto]] {
+        let a = zeros(HASH_LEN);
+        let b = "01234567890123456789012345678901".as_bytes();
+        handle Fail[CryptoError] in {
+            handle Fail[WcErr] in {
+                let mut keys = install(in a.as_slice(), in b, 1, 10);
+                let _first = packet(inout keys, 0);
+                let no_ack = refused(inout keys, true);
+                acked(inout keys, 0);
+                let unconfirmed = refused(inout keys, false);
+                let ready = permitted(in keys, true);
+                initiate(inout keys, true);
+                // Independent OpenSSL HKDF-Expand vectors. From the zero
+                // traffic secret use "quic hp" directly, and "quic ku"
+                // followed by "quic key" for the new packet key.
+                let vectors = {
+                    let header = keys.send_hp.as_slice();
+                    let key = keys.send.key.as_slice();
+                    header.try_read_u64_be(0) == Option::Some(0x6c8e178d0deeab0e)
+                        && header.try_read_u64_be(8) == Option::Some(0xa797f195b374208a)
+                        && key.try_read_u64_be(0) == Option::Some(0x690ae0c1322a1ebf)
+                        && key.try_read_u64_be(8) == Option::Some(0x5d431b7d5e4c57bf)
+                };
+                let _second = packet(inout keys, 1);
+                acked(inout keys, 1);
+                let awaiting_peer = refused(inout keys, true);
+                let once = send_phase(in keys) && keys.sealer.generation == 1;
+                close(inout keys);
+                no_ack && unconfirmed && ready && vectors && awaiting_peer && once
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            }
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_update_bidirectional_and_retirement() -> bool eff [Ffi[Crypto]] {
+        let a = zeros(HASH_LEN);
+        let b = "01234567890123456789012345678901".as_bytes();
+        handle Fail[CryptoError] in {
+            handle Fail[WcErr] in {
+                let mut client = install(in a.as_slice(), in b, 1, 10);
+                let mut server = install(in b, in a.as_slice(), 2, 10);
+                let mut early = packet(inout client, 0);
+                let mut late = packet(inout client, 1);
+                let mut first = packet(inout client, 2);
+                let _initial = open(inout server, 2, inout first.as_slice_mut(), 1, 100);
+                acked(inout client, 2);
+                initiate(inout client, true);
+                let mut second = packet(inout client, 3);
+                // Generation zero's header key must still decode generation one.
+                let header = inspect(in server, inout second.as_slice_mut(), 1);
+                let mut forged = ChunkSeq::new[u8]();
+                forged.extend(in second.as_slice());
+                forged.try_set(2, forged.try_get(2).unwrap_or(0) ^ 1);
+                let rejected = handle Fail[WcErr] in {
+                    let _wrong = open(inout server, 3, inout forged.as_slice_mut(), 1, 101);
+                    false
+                } with {
+                    return v => v,
+                    raise(e, _) => match e {
+                        WcErr::AuthenticationFailed => true,
+                        _ => false,
+                    },
+                };
+                forged.try_set(2, forged.try_get(2).unwrap_or(0) ^ 1);
+                let intact = forged.as_slice().eq(in second.as_slice())
+                    && !send_phase(in server)
+                    && server.state.failures == 1
+                    && server.state.recv_generation == 0;
+                let update = open(inout server, 3, inout second.as_slice_mut(), 1, 102);
+                let responds = send_phase(in server) && update.promoted && update.rotate_send;
+                let mut response = packet(inout server, 0);
+                let echo = open(inout client, 0, inout response.as_slice_mut(), 1, 103);
+                let old = open(inout server, 0, inout early.as_slice_mut(), 1, 111);
+                let expired = handle Fail[WcErr] in {
+                    let _old = open(inout server, 1, inout late.as_slice_mut(), 1, 112);
+                    false
+                } with {
+                    return v => v,
+                    raise(e, _) => match e {
+                        WcErr::KeyRetired => true,
+                        _ => false,
+                    },
+                };
+                let retired = !server.state.has_previous && server.previous.key.len() == 0;
+                acked(inout server, 0);
+                initiate(inout server, true);
+                let mut third = packet(inout server, 1);
+                let next = open(inout client, 1, inout third.as_slice_mut(), 1, 113);
+                let wrapped = !send_phase(in client) && !send_phase(in server);
+                close(inout client);
+                close(inout server);
+                rejected
+                    && intact
+                    && header.first_byte == 0x44
+                    && header.truncated_pn == 3
+                    && responds
+                    && echo.promoted
+                    && !echo.rotate_send
+                    && echo.generation == 1
+                    && old.generation == 0
+                    && !old.promoted
+                    && expired
+                    && retired
+                    && next.generation == 2
+                    && wrapped
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            }
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    }
+}

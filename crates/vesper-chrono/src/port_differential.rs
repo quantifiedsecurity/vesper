@@ -83,6 +83,60 @@ fn capture(r: &mut Rng, mode: FormatterMode, frames: usize) -> Vec<u8> {
     out
 }
 
+/// OpenCSD decoder/tests/snapshots at 212cb7a24992c09c591425bfb78fb09de628ede4.
+/// Compare complete streams, source counters and exact partial-frame and
+/// output-budget errors. Require all three inputs even on non-Arm hosts.
+#[test]
+#[ignore = "point VESPER_OPENCSD_SNAPSHOTS at the pinned OpenCSD snapshot directory"]
+fn replay_recorded_coresight_frames() {
+    const SNAPSHOTS: [(&str, &str, usize); 3] = [
+        (
+            "Snowball/cstrace.bin",
+            "329daf604063c5063d40679bea124d4c9df0a8ba9fc8002d4ea2054b99896fdf",
+            2,
+        ),
+        (
+            "TC2/cstrace.bin",
+            "1746d07363e5df30c6671fbb7bb52406e060f77cdd60e77fdfbc3ecbb0353ac6",
+            4,
+        ),
+        (
+            "a57_single_step/CSTMC_TRACE_FIFO.bin",
+            "b1a9d22c6e8b05add149476864bf7ebf8fb1f2ae660d8c04c0d0bc27809be06f",
+            1,
+        ),
+    ];
+    let root = std::path::PathBuf::from(std::env::var_os("VESPER_OPENCSD_SNAPSHOTS").unwrap());
+    let mode = FormatterMode::Frames;
+    for (name, expected, sources) in SNAPSHOTS {
+        let input = std::fs::read(root.join(name)).unwrap();
+        assert_eq!(blake3::hash(&input).to_hex().as_str(), expected, "{name}");
+        let limits = FormatterLimits::default();
+        let reference = formatter::deformat_reference(&input, mode, &limits).unwrap();
+        assert_eq!(reference.frames * FRAME_LEN, input.len(), "{name}");
+        assert_eq!(reference.streams.len(), sources, "{name}");
+        assert_eq!(
+            formatter::deformat(&input, mode, &limits).unwrap(),
+            reference,
+            "{name}"
+        );
+        let bytes = reference.streams.values().map(Vec::len).sum::<usize>();
+        let short = FormatterLimits {
+            max_output: bytes - 1,
+        };
+        for trim in 0..FRAME_LEN {
+            let truncated = &input[..input.len() - trim];
+            let bound = if trim == 0 { &short } else { &limits };
+            let error = formatter::deformat_reference(truncated, mode, bound).unwrap_err();
+            assert_eq!(
+                formatter::deformat(truncated, mode, bound),
+                Err(error),
+                "{name}, trim {trim}"
+            );
+        }
+    }
+}
+
 #[test]
 fn deformat_matches_the_rust_deformatter() {
     let mut r = Rng(0xC0DE_5167);
@@ -417,6 +471,40 @@ fn x86_decoder_matches_seed_on_this_binary() {
         let ip = base + at as u64;
         at += check_x86(64, bytes, ip).map_or(1, |i| usize::from(i.len));
     }
+}
+
+/// Frozen iced-x86 1.21.0 answers for one glibc .text, with no decoder
+/// options. Hash the same record format as the randomized differential.
+/// The input is supplied separately to avoid redistributing a system DSO.
+#[test]
+#[ignore = "set VESPER_CHRONO_LIBC to the recorded x86-64 libc ELF image"]
+fn x86_decoder_matches_iced_on_libc() {
+    const TEXT_DIGEST: &str = "587ac2922b5f3cd54eb773d443e3c2b76e7bc752aef9f695d038f76be22ad714";
+    const ICED_DIGEST: &str = "59455547e0e8eb238b3972fefdf8917200eecce37a975695103b20a32825e506";
+    const TEXT_BASE: u64 = 0x287c0;
+    const INSTRUCTIONS: usize = 392_444;
+    const BITNESS: u32 = 64;
+    let path = std::env::var_os("VESPER_CHRONO_LIBC").expect("VESPER_CHRONO_LIBC is required");
+    let image = std::fs::read(path).unwrap();
+    let (base, text) = elf_text(&image).expect("expected ELF64 with a .text section");
+    assert_eq!(base, TEXT_BASE);
+    assert_eq!(
+        blake3::hash(text).to_hex().as_str(),
+        TEXT_DIGEST,
+        "wrong libc image"
+    );
+    let mut digest = blake3::Hasher::new();
+    let mut at = 0;
+    for _ in 0..INSTRUCTIONS {
+        let bytes = &text[at..(at + MAX_INSN_LEN).min(text.len())];
+        let insn =
+            check_x86(BITNESS, bytes, base + at as u64).expect("iced decoded this instruction");
+        digest.update(&[insn.len, insn.flow as u8, u8::from(insn.far)]);
+        digest.update(&insn.target.to_le_bytes());
+        at += usize::from(insn.len);
+    }
+    assert_eq!(at, text.len());
+    assert_eq!(digest.finalize().to_hex().as_str(), ICED_DIGEST);
 }
 
 /// Decode a code image front to back with one of the decoders.

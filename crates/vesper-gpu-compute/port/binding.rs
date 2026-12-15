@@ -318,6 +318,7 @@ unsafe extern "C" {
     fn vesper_gpu_max_buffer_bytes() -> i64;
     fn vesper_gpu_max_immediate_bytes() -> i64;
     fn vesper_gpu_open(result: *mut u64, wanted: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_gpu_open_xlib(result: *mut u64, wanted: *mut u64, fail: *mut u64) -> i64;
     fn vesper_gpu_order_key(bits: i64) -> i64;
     fn vesper_gpu_rec_dispatch(d: *mut u64, r: *mut u64, k: *mut u64, buffers: *mut u64, immediates: *mut u64, gx: i64, gy: i64, gz: i64, fail: *mut u64) -> i64;
     fn vesper_gpu_rec_free(d: *mut u64, r: *mut u64, fail: *mut u64) -> i64;
@@ -625,6 +626,31 @@ pub fn open(wanted: &str) -> Result<Dev, OpenError> {
         2 => Err(OpenError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
         3 => Err(OpenError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
         status => panic!("invalid failure status {status} from vesper_gpu_open"),
+    }
+}
+
+/// The errors `open_xlib` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OpenXlibError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `open_xlib` of the Vesper library `gpu` (`vesper_gpu_open_xlib`).
+pub fn open_xlib(wanted: &str) -> Result<Dev, OpenXlibError> {
+    let mut result = [0u64; 11];
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_open_xlib` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(wanted, |view_wanted| unsafe { vesper_gpu_open_xlib(result.as_mut_ptr(), view_wanted, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(<Dev as Abi>::get(&result[0..])),
+        1 => Err(OpenXlibError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(OpenXlibError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(OpenXlibError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_open_xlib"),
     }
 }
 

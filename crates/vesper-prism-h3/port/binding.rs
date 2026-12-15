@@ -21,25 +21,25 @@ impl Abi for crate::qpack::port::abi::CapsuleError {
     const WORDS: usize = 3;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::qpack::port::abi::CapsuleError::TooLarge { capsule_type: f0, len: f1 } => {
+            crate::qpack::port::abi::CapsuleError::H3TooLarge { capsule_type: f0, len: f1 } => {
                 out[0] = 0;
                 Abi::put(f0, &mut out[1..]);
                 Abi::put(f1, &mut out[2..]);
             }
-            crate::qpack::port::abi::CapsuleError::Malformed { capsule_type: f0 } => {
+            crate::qpack::port::abi::CapsuleError::H3Malformed { capsule_type: f0 } => {
                 out[0] = 1;
                 Abi::put(f0, &mut out[1..]);
             }
-            crate::qpack::port::abi::CapsuleError::Truncated => {
+            crate::qpack::port::abi::CapsuleError::IncompleteCapsule => {
                 out[0] = 2;
             }
         }
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::qpack::port::abi::CapsuleError::TooLarge { capsule_type: Abi::get(&words[1..]), len: Abi::get(&words[2..]) },
-            1 => crate::qpack::port::abi::CapsuleError::Malformed { capsule_type: Abi::get(&words[1..]) },
-            2 => crate::qpack::port::abi::CapsuleError::Truncated,
+            0 => crate::qpack::port::abi::CapsuleError::H3TooLarge { capsule_type: Abi::get(&words[1..]), len: Abi::get(&words[2..]) },
+            1 => crate::qpack::port::abi::CapsuleError::H3Malformed { capsule_type: Abi::get(&words[1..]) },
+            2 => crate::qpack::port::abi::CapsuleError::IncompleteCapsule,
             tag => panic!("invalid CapsuleError tag {tag} from Vesper"),
         }
     }
@@ -297,10 +297,10 @@ impl Abi for crate::qpack::port::abi::FrameError {
     const WORDS: usize = 3;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::qpack::port::abi::FrameError::Malformed => {
+            crate::qpack::port::abi::FrameError::H3Malformed => {
                 out[0] = 0;
             }
-            crate::qpack::port::abi::FrameError::TooLarge { frame_type: f0, len: f1 } => {
+            crate::qpack::port::abi::FrameError::H3TooLarge { frame_type: f0, len: f1 } => {
                 out[0] = 1;
                 Abi::put(f0, &mut out[1..]);
                 Abi::put(f1, &mut out[2..]);
@@ -317,8 +317,8 @@ impl Abi for crate::qpack::port::abi::FrameError {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::qpack::port::abi::FrameError::Malformed,
-            1 => crate::qpack::port::abi::FrameError::TooLarge { frame_type: Abi::get(&words[1..]), len: Abi::get(&words[2..]) },
+            0 => crate::qpack::port::abi::FrameError::H3Malformed,
+            1 => crate::qpack::port::abi::FrameError::H3TooLarge { frame_type: Abi::get(&words[1..]), len: Abi::get(&words[2..]) },
             2 => crate::qpack::port::abi::FrameError::Http2Frame(Abi::get(&words[1..])),
             3 => crate::qpack::port::abi::FrameError::BadSetting(Abi::get(&words[1..])),
             tag => panic!("invalid FrameError tag {tag} from Vesper"),
@@ -603,7 +603,7 @@ impl Abi for crate::qpack::port::abi::Reason {
     const WORDS: usize = 2;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::qpack::port::abi::Reason::Truncated => {
+            crate::qpack::port::abi::Reason::H3Truncated => {
                 out[0] = 0;
             }
             crate::qpack::port::abi::Reason::IntegerOverflow => {
@@ -662,7 +662,7 @@ impl Abi for crate::qpack::port::abi::Reason {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::qpack::port::abi::Reason::Truncated,
+            0 => crate::qpack::port::abi::Reason::H3Truncated,
             1 => crate::qpack::port::abi::Reason::IntegerOverflow,
             2 => crate::qpack::port::abi::Reason::StringTooLong,
             3 => crate::qpack::port::abi::Reason::Huffman(Abi::get(&words[1..])),
@@ -781,7 +781,7 @@ impl Abi for crate::qpack::port::abi::SessionError {
                 out[0] = 4;
                 Abi::put(f0, &mut out[1..]);
             }
-            crate::qpack::port::abi::SessionError::TooLarge => {
+            crate::qpack::port::abi::SessionError::H3TooLarge => {
                 out[0] = 5;
             }
             crate::qpack::port::abi::SessionError::BadReason => {
@@ -805,7 +805,7 @@ impl Abi for crate::qpack::port::abi::SessionError {
             2 => crate::qpack::port::abi::SessionError::NotWebTransport,
             3 => crate::qpack::port::abi::SessionError::UnknownStream,
             4 => crate::qpack::port::abi::SessionError::StreamReset(Abi::get(&words[1..])),
-            5 => crate::qpack::port::abi::SessionError::TooLarge,
+            5 => crate::qpack::port::abi::SessionError::H3TooLarge,
             6 => crate::qpack::port::abi::SessionError::BadReason,
             7 => crate::qpack::port::abi::SessionError::NotReady,
             8 => crate::qpack::port::abi::SessionError::Connection,
@@ -877,7 +877,7 @@ impl Abi for crate::qpack::port::abi::TransportError {
             crate::qpack::port::abi::TransportError::Unsupported => {
                 out[0] = 4;
             }
-            crate::qpack::port::abi::TransportError::TooLarge => {
+            crate::qpack::port::abi::TransportError::H3TooLarge => {
                 out[0] = 5;
             }
         }
@@ -889,7 +889,7 @@ impl Abi for crate::qpack::port::abi::TransportError {
             2 => crate::qpack::port::abi::TransportError::UnknownStream,
             3 => crate::qpack::port::abi::TransportError::Closed,
             4 => crate::qpack::port::abi::TransportError::Unsupported,
-            5 => crate::qpack::port::abi::TransportError::TooLarge,
+            5 => crate::qpack::port::abi::TransportError::H3TooLarge,
             tag => panic!("invalid TransportError tag {tag} from Vesper"),
         }
     }
@@ -902,7 +902,7 @@ impl Abi for crate::qpack::port::abi::UniCmd {
             crate::qpack::port::abi::UniCmd::None => {
                 out[0] = 0;
             }
-            crate::qpack::port::abi::UniCmd::StopSending { stream_id: f0, code: f1 } => {
+            crate::qpack::port::abi::UniCmd::H3StopSending { stream_id: f0, code: f1 } => {
                 out[0] = 1;
                 Abi::put(f0, &mut out[1..]);
                 Abi::put(f1, &mut out[2..]);
@@ -947,7 +947,7 @@ impl Abi for crate::qpack::port::abi::UniCmd {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::qpack::port::abi::UniCmd::None,
-            1 => crate::qpack::port::abi::UniCmd::StopSending { stream_id: Abi::get(&words[1..]), code: Abi::get(&words[2..]) },
+            1 => crate::qpack::port::abi::UniCmd::H3StopSending { stream_id: Abi::get(&words[1..]), code: Abi::get(&words[2..]) },
             2 => crate::qpack::port::abi::UniCmd::ToDecoder { at: Abi::get(&words[1..]), len: Abi::get(&words[2..]) },
             3 => crate::qpack::port::abi::UniCmd::ToEncoder { at: Abi::get(&words[1..]), len: Abi::get(&words[2..]) },
             4 => crate::qpack::port::abi::UniCmd::WebTransportStream { stream_id: Abi::get(&words[1..]), session: Abi::get(&words[2..]), at: Abi::get(&words[3..]), len: Abi::get(&words[4..]) },

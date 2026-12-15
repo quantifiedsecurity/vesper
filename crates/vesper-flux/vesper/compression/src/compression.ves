@@ -1,0 +1,114 @@
+// Bounded LZ77 primitives shared by the Kafka block and stream codecs.
+// Check a complete copy before growing the destination, even if the input
+// header advertises an arbitrarily large size.
+use self::CompressionError;
+
+pub const OCTET: u64 = 8;
+pub const WORD: u64 = 4;
+pub const MAX_WORD: u64 = 4294967295;
+pub const MIN_RUN: u64 = 4;
+pub const SHORT_OFFSET_MAX: u64 = 65535;
+const HASH_BITS: u64 = 14;
+const HASH_SHIFT: u64 = 32 - HASH_BITS;
+const HASH_FACTOR: u64 = 2654435761;
+const COMPARE_BYTES: u64 = 8;
+
+pub fn byte_at(in src: Slice[u8], at: u64) -> u64 {
+    widen_u64(src.try_get(at).unwrap_or(0))
+}
+
+pub fn require_room(used: u64, n: u64, limit: u64) eff [Fail[CompressionError]] {
+    if used > limit || n > limit -% used {
+        Fail::raise(CompressionError::ExpansionLimit);
+    }
+}
+
+pub fn require_bytes(in src: Slice[u8], at: u64, n: u64) eff [Fail[CompressionError]] {
+    if at > src.len() || n > src.len() -% at {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+}
+
+pub fn read_le(in src: Slice[u8], at: u64, n: u64) -> u64 eff [Fail[CompressionError]] {
+    require_bytes(in src, at, n);
+    let mut value: u64 = 0;
+    for i in 0..n {
+        value = value | wrapping_shl_u64(byte_at(in src, at +% i), wrapping_u32(i *% OCTET));
+    }
+    value
+}
+
+pub fn put_le(inout dst: ChunkSeq[u8], value: u64, n: u64) {
+    for i in 0..n {
+        dst.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(i *% OCTET))));
+    }
+}
+
+// An overlapping copy repeats its initial dictionary span. Bulk-copy
+// that span, then double the available prefix on each subsequent step.
+pub fn match_copy(
+    inout dst: ChunkSeq[u8],
+    floor: u64,
+    distance: u64,
+    n: u64,
+    limit: u64
+) eff [Fail[CompressionError]] {
+    if distance == 0 || distance > dst.len() -% floor {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    let start = dst.len();
+    require_room(start, n, limit);
+    let from = start -% distance;
+    if distance == 1 {
+        let value = dst.try_get(from).unwrap_or(0);
+        dst.resize(start +% n, value);
+        return;
+    }
+    dst.resize(start +% n, 0);
+    let mut copied: u64 = 0;
+    while copied < n {
+        let available = distance +% copied;
+        let remaining = n -% copied;
+        let step = if remaining < available {
+            remaining
+        } else {
+            available
+        };
+        let _ = dst.try_copy_within(from, from +% step, start +% copied);
+        copied = copied +% step;
+    }
+}
+
+pub fn hash_table() -> ChunkSeq[u64] {
+    let mut table = ChunkSeq::new[u64]();
+    table.resize(1 << HASH_BITS, 0);
+    table
+}
+
+// One candidate per bucket, always pointing backwards in the same input.
+pub fn find_run(
+    inout table: ChunkSeq[u64],
+    in src: Slice[u8],
+    at: u64,
+    end: u64,
+    window: u64
+) -> (u64, u64) {
+    let word = src.try_read_u32_le(at).unwrap_or(0);
+    let slot = (widen_u64(word) *% HASH_FACTOR & MAX_WORD) >> HASH_SHIFT;
+    let prev = table.try_get(slot).unwrap_or(0);
+    let _ = table.try_set(slot, at +% 1);
+    let distance = at +% 1 -% prev;
+    if prev == 0 || distance > window || src.try_read_u32_le(prev -% 1).unwrap_or(0) != word {
+        return (0, 0);
+    }
+    let mut next = at +% MIN_RUN;
+    while next +% COMPARE_BYTES <= end
+        && src.try_read_u64_le(next) == src.try_read_u64_le(next -% distance)
+    {
+        next = next +% COMPARE_BYTES;
+    }
+    while next < end && byte_at(in src, next) == byte_at(in src, next -% distance) {
+        next = next +% 1;
+    }
+    (distance, next -% at)
+}

@@ -1,0 +1,240 @@
+// RFC 8878 compressed literals. The tree can be transmitted as nibbles
+// or an interleaved FSE stream, then reused in later treeless blocks.
+use self::CompressionError;
+use self::compression::{OCTET, byte_at, read_le, require_bytes, require_room};
+use self::zstd_fse::{
+    log2, pow2, back, bit_end, empty_fse, read_fse, cell_width, cell_symbol, advance
+};
+
+const KIND_MASK: u64 = 3;
+const FORMAT_SHIFT: u64 = 2;
+const FORMAT_MASK: u64 = 3;
+const RAW: u64 = 0;
+const RUN: u64 = 1;
+const NEW_TREE: u64 = 2;
+const SHORT_SIZE_SHIFT: u64 = 3;
+const SIZE_SHIFT: u64 = 4;
+const DOUBLE_SIZE: u64 = 2;
+const TRIPLE_SIZE: u64 = 3;
+const DIRECT_WEIGHTS: u64 = 128;
+const WEIGHT_BITS: u64 = 4;
+const WEIGHT_MASK: u64 = 15;
+const MAX_WEIGHT: u64 = 11;
+const MAX_WEIGHTS: u64 = 255;
+const WEIGHT_TABLE_LOG: u64 = 6;
+const SYMBOL_MASK: u64 = 255;
+const FIRST_SIZE_BITS: u64 = 10;
+const SIZE_STEP: u64 = 4;
+const FOUR_STREAMS: u64 = 4;
+const JUMP_WIDTH: u64 = 2;
+const JUMP_COUNT: u64 = FOUR_STREAMS - 1;
+const JUMP_BYTES: u64 = JUMP_COUNT * JUMP_WIDTH;
+const SEGMENT_SHIFT: u64 = 2;
+
+pub struct Huffman {
+    bits: u64,
+    codes: ChunkSeq[u64]
+}
+
+pub fn empty_tree() -> Huffman {
+    Huffman { bits: 0, codes: ChunkSeq::new[u64]() }
+}
+
+fn fse_weights(in src: Slice[u8]) -> ChunkSeq[u64] eff [Fail[CompressionError]] {
+    let mut table = empty_fse();
+    let mut start: u64 = 0;
+    read_fse(inout table, in src, inout start, MAX_WEIGHT, WEIGHT_TABLE_LOG);
+    let stream = src[start..src.len()];
+    let mut at = bit_end(in stream);
+    let mut current = back(in stream, inout at, table.bits);
+    let mut other = back(in stream, inout at, table.bits);
+    let mut weights = ChunkSeq::new[u64]();
+    loop {
+        if weights.len() +% 1 >= MAX_WEIGHTS {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        let cell = table.cells.try_get(current).unwrap_or(0);
+        weights.push(cell_symbol(cell));
+        if at < cell_width(cell) {
+            weights.push(cell_symbol(table.cells.try_get(other).unwrap_or(0)));
+            break;
+        }
+        let next = advance(in stream, inout at, cell);
+        current = other;
+        other = next;
+    }
+    weights
+}
+
+fn read_tree(inout tree: Huffman, in src: Slice[u8]) -> u64 eff [Fail[CompressionError]] {
+    require_bytes(in src, 0, 1);
+    let header = byte_at(in src, 0);
+    let mut weights = ChunkSeq::new[u64]();
+    let mut used: u64 = 1;
+    if header >= DIRECT_WEIGHTS {
+        let n = header -% DIRECT_WEIGHTS +% 1;
+        used = used +% ((n +% 1) >> 1);
+        require_bytes(in src, 0, used);
+        for i in 0..n {
+            let byte = byte_at(in src, 1 +% (i >> 1));
+            let weight = if (i & 1) == 0 {
+                byte >> WEIGHT_BITS
+            } else {
+                byte & WEIGHT_MASK
+            };
+            weights.push(weight);
+        }
+    } else {
+        used = used +% header;
+        require_bytes(in src, 0, used);
+        weights = fse_weights(in src[1..used]);
+    }
+    let mut sum: u64 = 0;
+    for i in 0..weights.len() {
+        let weight = weights.try_get(i).unwrap_or(0);
+        if weight > MAX_WEIGHT {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        if weight != 0 {
+            sum = sum +% pow2(weight -% 1);
+        }
+    }
+    let bits = log2(sum) +% 1;
+    let remainder = pow2(bits) -% sum;
+    if sum == 0 || bits > MAX_WEIGHT || (remainder & (remainder -% 1)) != 0 {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    weights.push(log2(remainder) +% 1);
+    tree.bits = bits;
+    tree.codes.clear();
+    let mut lowest: u64 = 0;
+    for weight in 1..bits +% 1 {
+        let width = bits +% 1 -% weight;
+        let copies = pow2(weight -% 1);
+        for symbol in 0..weights.len() {
+            if weights.try_get(symbol).unwrap_or(0) == weight {
+                if weight == 1 {
+                    lowest = lowest +% 1;
+                }
+                let end = tree.codes.len() +% copies;
+                tree.codes.resize(end, (width << OCTET) | symbol);
+            }
+        }
+    }
+    if lowest == 0 || (lowest & 1) != 0 {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    used
+}
+
+fn huffman_stream(
+    in tree: Huffman,
+    in src: Slice[u8],
+    inout dst: ChunkSeq[u8],
+    n: u64
+) eff [Fail[CompressionError]] {
+    let mut at = bit_end(in src);
+    for i in 0..n {
+        let mut probe = at;
+        let width = if at < tree.bits { at } else { tree.bits };
+        let index = back(in src, inout probe, width) *% pow2(tree.bits -% width);
+        let code = tree.codes.try_get(index).unwrap_or(0);
+        let consumed = code >> OCTET;
+        if consumed == 0 || consumed > at {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        at = at -% consumed;
+        dst.push(wrapping_u8(code & SYMBOL_MASK));
+    }
+    if at != 0 {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+}
+
+fn huffman_literals(
+    inout tree: Huffman,
+    in src: Slice[u8],
+    inout dst: ChunkSeq[u8],
+    n: u64,
+    fresh: bool,
+    single: bool
+) eff [Fail[CompressionError]] {
+    let mut start: u64 = 0;
+    if fresh {
+        start = read_tree(inout tree, in src);
+    }
+    if tree.bits == 0 {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    if single {
+        huffman_stream(in tree, in src[start..src.len()], inout dst, n);
+    } else {
+        require_bytes(in src, start, JUMP_BYTES);
+        let mut pos = start +% JUMP_BYTES;
+        let segment = (n +% JUMP_COUNT) >> SEGMENT_SHIFT;
+        if segment *% JUMP_COUNT > n {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        for i in 0..JUMP_COUNT {
+            let size = read_le(in src, start +% i *% JUMP_WIDTH, JUMP_WIDTH);
+            require_bytes(in src, pos, size);
+            huffman_stream(in tree, in src[pos..pos +% size], inout dst, segment);
+            pos = pos +% size;
+        }
+        huffman_stream(in tree, in src[pos..src.len()], inout dst, n -% segment *% JUMP_COUNT);
+    }
+}
+
+pub fn literals(
+    inout tree: Huffman,
+    in src: Slice[u8],
+    inout at: u64,
+    limit: u64
+) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
+    let mut dst = ChunkSeq::new[u8]();
+    require_bytes(in src, 0, 1);
+    let first = byte_at(in src, 0);
+    let kind = first & KIND_MASK;
+    let format = (first >> FORMAT_SHIFT) & FORMAT_MASK;
+    if kind <= RUN {
+        let mut n = first >> SHORT_SIZE_SHIFT;
+        at = 1;
+        if (format & 1) != 0 {
+            at = if format == 1 {
+                DOUBLE_SIZE
+            } else {
+                TRIPLE_SIZE
+            };
+            n = read_le(in src, 0, at) >> SIZE_SHIFT;
+        }
+        require_room(0, n, limit);
+        if kind == RAW {
+            require_bytes(in src, at, n);
+            dst.extend(in src[at..at +% n]);
+            at = at +% n;
+        } else {
+            require_bytes(in src, at, 1);
+            dst.resize(n, wrapping_u8(byte_at(in src, at)));
+            at = at +% 1;
+        }
+    } else {
+        let extra = if format == 0 { 0 } else { format -% 1 };
+        let width = FIRST_SIZE_BITS +% extra *% SIZE_STEP;
+        let header = TRIPLE_SIZE +% extra;
+        let fields = read_le(in src, 0, header) >> SIZE_SHIFT;
+        let n = fields & (pow2(width) -% 1);
+        let size = wrapping_shr_u64(fields, wrapping_u32(width));
+        require_room(0, n, limit);
+        require_bytes(in src, header, size);
+        at = header +% size;
+        huffman_literals(
+            inout tree,
+            in src[header..at],
+            inout dst,
+            n,
+            kind == NEW_TREE,
+            format == 0
+        );
+    }
+    dst
+}

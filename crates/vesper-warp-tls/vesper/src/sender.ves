@@ -1,0 +1,401 @@
+// One QUIC send stream. The connection allocates its share of MAX_DATA
+// to this stream as an absolute offset, and retains SentFrame with each
+// packet number until the recovery layer reports ACK or loss.
+use self::BufferError;
+use self::packet::stream_packet;
+use self::params::VARINT_MAX;
+use @vesper/crypto::{Size, zeros};
+use @vesper/warp::{
+    FrameErr, HdrErr, LostRange, SendFlags, SendSt, SendState, frame_stream_header_len,
+    send_buf_copy_out, send_buf_new, send_buf_next_lost, send_buf_on_ack, send_buf_on_lost,
+    send_buf_take_new, send_buf_write, send_stream_credit, send_stream_fin_due, send_stream_state
+};
+
+const BITMAP_WORD_BITS: u64 = 64;
+const SHORT_FLAGS_LEN: u64 = 1;
+
+pub struct Sender {
+    stream_id: u64,
+    stream_limit: u64,
+    connection_limit: u64,
+    state: SendSt,
+    flags: SendFlags,
+    ring: ChunkSeq[u8],
+    scratch: ChunkSeq[u8],
+    acked: ChunkSeq[u64],
+    lost: ChunkSeq[u64]
+}
+
+// packet_len == 0 means blocked or idle. A FIN-only packet still has
+// a nonzero packet_len. The offsets here refer to stream bytes.
+pub copy struct SentFrame {
+    offset: u64,
+    len: u64,
+    fin: bool,
+    pn_offset: u64,
+    payload_len: u64,
+    packet_len: u64
+}
+
+fn bitmap(capacity: u64) -> ChunkSeq[u64] {
+    let words = (capacity +% (BITMAP_WORD_BITS -% 1)) / BITMAP_WORD_BITS;
+    let mut bits = ChunkSeq::with_capacity[u64](words);
+    bits.resize(words, 0);
+    bits
+}
+
+pub fn sender_new(
+    stream_id: u64,
+    capacity: u64,
+    stream_limit: u64,
+    connection_limit: u64
+) -> Sender eff [Fail[BufferError]] {
+    if capacity == 0
+        || capacity > VARINT_MAX
+        || stream_id > VARINT_MAX
+        || stream_limit > VARINT_MAX
+        || connection_limit > VARINT_MAX
+    {
+        Fail::raise(BufferError::InvalidBounds);
+    }
+    Sender {
+        stream_id,
+        stream_limit,
+        connection_limit,
+        state: send_buf_new(capacity),
+        flags: SendFlags {
+            has_fin: false,
+            fin: 0,
+            fin_sent: false,
+            fin_pending: false,
+            fin_acked: false,
+            reset: false,
+            reset_acked: false
+        },
+        ring: zeros(capacity),
+        scratch: zeros(capacity),
+        acked: bitmap(capacity),
+        lost: bitmap(capacity)
+    }
+}
+
+fn smaller(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// Queue as much as fits locally, even if the peer has not granted
+// credit yet. A partial write leaves the send stream open for the rest.
+pub fn sender_offer(inout tx: Sender, in data: Slice[u8], fin: bool) -> u64 {
+    if tx.flags.has_fin {
+        return 0;
+    }
+    let limit = smaller(data.len(), VARINT_MAX -% tx.state.end);
+    let n = send_buf_write(inout tx.state, inout tx.ring.as_slice_mut(), in data[0..limit]);
+    if fin && n == data.len() {
+        tx.flags.has_fin = true;
+        tx.flags.fin = tx.state.end;
+    }
+    n
+}
+
+// Reordered MAX_STREAM_DATA and MAX_DATA must not retract credit.
+pub fn sender_credit(inout tx: Sender, stream_limit: u64, connection_limit: u64) {
+    if stream_limit > tx.stream_limit && stream_limit <= VARINT_MAX {
+        tx.stream_limit = stream_limit;
+    }
+    if connection_limit > tx.connection_limit && connection_limit <= VARINT_MAX {
+        tx.connection_limit = connection_limit;
+    }
+}
+
+pub fn sender_finished(in tx: Sender) -> bool {
+    send_stream_state(tx.flags, in tx.state) == SendState::DataRecvd
+}
+
+fn feedback_valid(in tx: Sender, offset: u64, len: u64, fin: bool) -> bool {
+    if offset > tx.state.next || len > tx.state.next -% offset {
+        return false;
+    }
+    ! fin || (tx.flags.fin_sent && offset +% len == tx.flags.fin)
+}
+
+pub fn sender_ack(inout tx: Sender, offset: u64, len: u64, fin: bool) {
+    if !feedback_valid(in tx, offset, len, fin) {
+        return;
+    }
+    send_buf_on_ack(
+        inout tx.state,
+        inout tx.acked.as_slice_mut(),
+        inout tx.lost.as_slice_mut(),
+        offset,
+        len
+    );
+    if fin {
+        tx.flags.fin_acked = true;
+        tx.flags.fin_pending = false;
+    }
+}
+
+fn mark_lost(inout tx: Sender, offset: u64, len: u64) {
+    send_buf_on_lost(
+        inout tx.state,
+        inout tx.lost.as_slice_mut(),
+        in tx.acked.as_slice(),
+        offset,
+        len
+    );
+}
+
+pub fn sender_lost(inout tx: Sender, offset: u64, len: u64, fin: bool) {
+    if !feedback_valid(in tx, offset, len, fin) {
+        return;
+    }
+    mark_lost(inout tx, offset, len);
+    if fin && !tx.flags.fin_acked {
+        tx.flags.fin_pending = true;
+    }
+}
+
+// Peek first. Do not consume retransmission work if packet construction
+// fails, or new data if there is no room to commit this packet.
+fn select_range(inout tx: Sender, max_bytes: u64) -> LostRange {
+    let lost = send_buf_next_lost(inout tx.state, inout tx.lost.as_slice_mut(), max_bytes);
+    if lost.has {
+        mark_lost(inout tx, lost.off, lost.len);
+        return lost;
+    }
+    let limit = smaller(tx.stream_limit, tx.connection_limit);
+    let credit = send_stream_credit(limit, in tx.state);
+    LostRange { has: false, off: tx.state.next, len: smaller(max_bytes, credit) }
+}
+
+// The encoded length field can grow as the payload grows. Find the
+// largest fitting prefix. If no byte fits, ask stream_packet for one
+// byte so the caller gets the exact buffer-too-small error.
+fn fit(stream_id: u64, offset: u64, len: u64, overhead: u64, capacity: u64) -> u64 {
+    if len == 0 || overhead +% frame_stream_header_len(stream_id, offset, len) +% len <= capacity {
+        return len;
+    }
+    let mut lo: u64 = 1;
+    let mut hi = len;
+    while lo < hi {
+        let mid = lo +% ((hi -% lo +% 1) >> 1);
+        if overhead +% frame_stream_header_len(stream_id, offset, mid) +% mid <= capacity {
+            lo = mid;
+        } else {
+            hi = mid -% 1;
+        }
+    }
+    lo
+}
+
+// Assemble a plaintext packet. Call sender_lost with the returned range
+// if sealing or submitting it fails. Retransmitted bytes have already
+// consumed credit and take priority over new bytes.
+pub fn sender_next(
+    inout tx: Sender,
+    in dcid: Slice[u8],
+    pn: u64,
+    width: u64,
+    key_phase: bool,
+    max_bytes: u64,
+    inout dst: Slice[u8]
+) -> SentFrame eff [Fail[HdrErr], Fail[FrameErr]] {
+    let candidate = select_range(inout tx, max_bytes);
+    if candidate.len == 0 && !send_stream_fin_due(tx.flags, in tx.state) {
+        return SentFrame {
+            offset: 0,
+            len: 0,
+            fin: false,
+            pn_offset: 0,
+            payload_len: 0,
+            packet_len: 0
+        };
+    }
+    let overhead = SHORT_FLAGS_LEN +% dcid.len() +% width +% Size::Tag;
+    let offset = candidate.off;
+    let len = fit(tx.stream_id, offset, candidate.len, overhead, dst.len());
+    let fin = tx.flags.has_fin
+        && tx.flags.fin == offset +% len
+        && (!tx.flags.fin_sent || tx.flags.fin_pending);
+    send_buf_copy_out(in tx.ring.as_slice(), offset, inout tx.scratch[0..len]);
+    let packet = stream_packet(
+        in dcid,
+        in tx.scratch[0..len],
+        pn,
+        width,
+        tx.stream_id,
+        offset,
+        fin,
+        key_phase,
+        inout dst
+    );
+    if candidate.has {
+        let _ = send_buf_next_lost(inout tx.state, inout tx.lost.as_slice_mut(), len);
+    } else {
+        let _ = send_buf_take_new(inout tx.state, len);
+    }
+    if fin {
+        tx.flags.fin_sent = true;
+        tx.flags.fin_pending = false;
+    }
+    SentFrame {
+        offset,
+        len,
+        fin,
+        pn_offset: packet.pn_offset,
+        payload_len: packet.payload_len,
+        packet_len: packet.packet_len
+    }
+}
+
+test {
+    // The data suffix abuts the tag slot. Check the actual wire bytes so
+    // truncated retransmissions and a wrap at the end of the ring show up.
+    fn sent(inout tx: Sender, budget: u64, mtu: u64, offset: u64, in text: Str, fin: bool) -> bool {
+        let mut buf = zeros(mtu);
+        handle Fail[HdrErr] in {
+            handle Fail[FrameErr] in {
+                let frame = sender_next(
+                    inout tx,
+                    in "".as_bytes(),
+                    0,
+                    1,
+                    false,
+                    budget,
+                    inout buf.as_slice_mut()
+                );
+                if text.len() == 0 && !fin {
+                    frame.packet_len == 0
+                } else {
+                    let end = frame.packet_len -% Size::Tag;
+                    let start = end -% frame.len;
+                    frame.packet_len > 0
+                        && frame.fin == fin
+                        && frame.offset == offset
+                        && frame.len == text.len()
+                        && text.as_bytes().eq(in buf[start..end])
+                }
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_stream_and_connection_credit_gate_new_data_only() -> bool {
+        handle Fail[BufferError] in {
+            let mut tx = sender_new(0, 8, 2, 4);
+            let n = sender_offer(inout tx, in "abcdef".as_bytes(), true);
+            let prefix = sent(inout tx, 8, 64, 0, in "ab", false)
+                && sent(inout tx, 8, 64, 0, in "", false);
+            sender_credit(inout tx, 6, 3);
+            let middle = sent(inout tx, 8, 64, 2, in "cd", false)
+                && sent(inout tx, 8, 64, 0, in "", false);
+            sender_lost(inout tx, 0, 2, false);
+            let repair = sent(inout tx, 8, 64, 0, in "ab", false);
+            sender_credit(inout tx, 1, 6);
+            let tail = sent(inout tx, 8, 64, 4, in "ef", true);
+            sender_ack(inout tx, 4, 2, true);
+            let gap = !sender_finished(in tx);
+            sender_ack(inout tx, 0, 4, false);
+            n == 6 && prefix && middle && repair && tail && gap && sender_finished(in tx)
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_partial_offer_ring_wrap_and_late_ack() -> bool {
+        handle Fail[BufferError] in {
+            let mut tx = sender_new(0, 5, 8, 8);
+            let partial = sender_offer(inout tx, in "abcdefgh".as_bytes(), true);
+            let head = sent(inout tx, 3, 64, 0, in "abc", false);
+            sender_ack(inout tx, 0, 3, false);
+            let rest = sender_offer(inout tx, in "fgh".as_bytes(), true);
+            let tail = sent(inout tx, 5, 64, 3, in "defgh", true);
+            sender_lost(inout tx, 3, 5, true);
+            sender_ack(inout tx, 5, 2, false);
+            let gap = sent(inout tx, 5, 64, 3, in "de", false)
+                && sent(inout tx, 5, 64, 7, in "h", true);
+            sender_ack(inout tx, 3, 5, true);
+            sender_lost(inout tx, 7, 1, true);
+            partial == 5
+                && head
+                && rest == 3
+                && tail
+                && gap
+                && sender_finished(in tx)
+                && sent(inout tx, 5, 64, 0, in "", false)
+                && sender_offer(inout tx, in "x".as_bytes(), false) == 0
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn too_small(inout tx: Sender) -> bool {
+        let mut dst = zeros(1);
+        handle Fail[HdrErr] in {
+            handle Fail[FrameErr] in {
+                let _ = sender_next(
+                    inout tx,
+                    in "".as_bytes(),
+                    0,
+                    1,
+                    false,
+                    8,
+                    inout dst.as_slice_mut()
+                );
+                false
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(err, _) => match err {
+                HdrErr::BufferTooSmall { needed, available } => needed > available,
+                _ => false,
+            },
+        }
+    }
+
+    fn test_mtu_and_failed_transmission_preserve_ranges() -> bool {
+        handle Fail[BufferError] in {
+            let mut tx = sender_new(0, 8, 8, 8);
+            let _ = sender_offer(inout tx, in "abcdef".as_bytes(), true);
+            let head = too_small(inout tx) && sent(inout tx, 8, 24, 0, in "abc", false);
+            sender_lost(inout tx, 0, 3, false);
+            head
+                && too_small(inout tx)
+                && sent(inout tx, 8, 64, 0, in "abc", false)
+                && sent(inout tx, 8, 64, 3, in "def", true)
+                && fit(0, 0, 100, 18, 85) == 63
+                && fit(0, 0, 100, 18, 86) == 64
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_fin_only_rearmed_by_loss_and_retired_by_ack() -> bool {
+        handle Fail[BufferError] in {
+            let mut tx = sender_new(0, 1, 0, 0);
+            let _ = sender_offer(inout tx, in "".as_bytes(), true);
+            sender_ack(inout tx, 0, 0, true);
+            let first = sent(inout tx, 0, 64, 0, in "", true)
+                && sent(inout tx, 0, 64, 0, in "", false);
+            sender_lost(inout tx, 0, 0, true);
+            let repeated = sent(inout tx, 0, 64, 0, in "", true);
+            sender_ack(inout tx, 0, 0, true);
+            first && repeated && sender_finished(in tx)
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+}

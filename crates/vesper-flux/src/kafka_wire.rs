@@ -1191,6 +1191,10 @@ pub(crate) fn committed_records(
 }
 
 #[cfg(test)]
+#[path = "kafka_compression_tests.rs"]
+mod compression_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::codec::reference::{R, W};
     use super::*;

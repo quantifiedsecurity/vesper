@@ -801,11 +801,14 @@ fn copy_closure(source: &Path, scratch: &Path) -> Result<ClosureCopy, String> {
                 copy_file(&path, &copy.join(path.file_name().unwrap_or_default()))?;
             }
         }
-        // So are the files its `[package] objects` name, for every target.
+        // The same C source can be named for several targets and also
+        // reached by the data-directory walk. Bazel's divergent packages
+        // have read-only inputs and fs::copy preserves that mode.
+        let mut objects = std::collections::BTreeSet::new();
         for entry in manifest_objects(package)? {
             for t in TARGETS {
                 let file = package.join(expand(&entry, t));
-                if file.is_file() {
+                if file.is_file() && objects.insert(file.clone()) {
                     copy_file(&file, &copy.join(expand(&entry, t)))?;
                 }
             }
@@ -820,6 +823,9 @@ fn copy_closure(source: &Path, scratch: &Path) -> Result<ClosureCopy, String> {
             walk(&dir, &mut files)?;
         }
         for file in files {
+            if objects.contains(&file) {
+                continue;
+            }
             let target = copy.join(file.strip_prefix(package).unwrap_or(&file));
             copy_file(&file, &target)?;
             if file.extension().is_some_and(|e| e == "ves") {
@@ -950,6 +956,31 @@ fn env(name: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::{Backend, check_only, port_builder, vsys_target};
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_object_in_a_data_directory_is_copied_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("package");
+        let source = package.join("c/object.c");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(
+            package.join("Loom.toml"),
+            "[package]\nname = \"example\"\nobjects = [\"c/object.c\"]\n",
+        )
+        .unwrap();
+        let data = "int example(void) { return 1; }";
+        std::fs::write(&source, data).unwrap();
+        let mut mode = std::fs::metadata(&source).unwrap().permissions();
+        mode.set_readonly(true);
+        std::fs::set_permissions(&source, mode).unwrap();
+
+        let copy = super::copy_package(&package, &temp.path().join("stage")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(copy.join("c/object.c")).unwrap(),
+            data
+        );
+    }
 
     #[test]
     fn sh7_requires_a_builder_for_every_port_including_unlisted_ones() {

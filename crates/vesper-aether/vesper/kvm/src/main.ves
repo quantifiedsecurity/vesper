@@ -1,0 +1,339 @@
+// Linux x86-64 KVM ABI. This runner uses the same two slots as
+// linux_host::run_port_write_guest and only runs the built-in guest.
+use self::trace::{
+    Driver, Fixture, driver, ioctl, memory, segments, registers, map_run, unmap_run, release,
+    complete, TRACE_KVM, TRACE_LENGTH, MAP_FAILED, EINTR
+};
+
+const STDOUT: i32 = 1;
+const PASSED: Str = "Aether KVM_RUN replay passed\n";
+const DEVICE: Str = "/dev/kvm";
+const O_RDWR_CLOEXEC: i32 = 0x80002;
+const API_VERSION: i32 = 12;
+const GET_API_VERSION: u64 = 0xae00;
+const CREATE_VM: u64 = 0xae01;
+const CHECK_EXTENSION: u64 = 0xae03;
+const CAP_NR_MEMSLOTS: u64 = 10;
+const CAP_READONLY_MEM: u64 = 81;
+const GET_VCPU_MMAP_SIZE: u64 = 0xae04;
+const CREATE_VCPU: u64 = 0xae41;
+const SET_USER_MEMORY_REGION: u64 = 0x4020ae46;
+const RUN: u64 = 0xae80;
+const GET_REGS: u64 = 0x8090ae81;
+const SET_REGS: u64 = 0x4090ae82;
+const GET_SREGS: u64 = 0x8138ae83;
+const SET_SREGS: u64 = 0x4138ae84;
+const READONLY: u32 = 2;
+const REQUIRED_SLOTS: i32 = 2;
+const KEEP_NON_SELECTOR: u64 = 0xffff0000ffffffff;
+const RESERVED_FLAGS: u64 = 2;
+const CODE_GPA: u64 = 0x1000;
+const DATA_GPA: u64 = 0x2000;
+const PAGE: u64 = 4096;
+const RW: i32 = 3;
+const PRIVATE_ANON: i32 = 0x22;
+const SHARED: i32 = 1;
+const EXIT_IO: u32 = 2;
+const EXIT_HLT: u32 = 5;
+const IO_OUT: u8 = 1;
+const IO_PREFIX: u64 = 48;
+const EXIT_BUDGET: u32 = 16;
+const PORT: u16 = 0x10;
+const GUEST_BYTE: u64 = 0xa5;
+// mov al,[0x2000]; out 0x10,al; hlt
+const PROGRAM: u64 = 0xf410e62000a0;
+const PROGRAM_BYTES: u64 = 6;
+const SKIP: i64 = 77;
+
+fn initialize(inout host: Driver, vcpu: i32) -> bool eff [Ffi[KvmHost]] {
+    let mut special = Sregs {
+        cs_base: 0,
+        cs_limit_selector: 0,
+        cs_flags: 0,
+        ds_base: 0,
+        ds_limit_selector: 0,
+        ds_flags: 0,
+        es_base: 0,
+        es_limit_selector: 0,
+        es_flags: 0,
+        fs_base: 0,
+        fs_limit_selector: 0,
+        fs_flags: 0,
+        gs_base: 0,
+        gs_limit_selector: 0,
+        gs_flags: 0,
+        ss_base: 0,
+        ss_limit_selector: 0,
+        ss_flags: 0,
+        tr_base: 0,
+        tr_limit_selector: 0,
+        tr_flags: 0,
+        ldt_base: 0,
+        ldt_limit_selector: 0,
+        ldt_flags: 0,
+        gdt0: 0,
+        gdt1: 0,
+        idt0: 0,
+        idt1: 0,
+        cr0: 0,
+        cr2: 0,
+        cr3: 0,
+        cr4: 0,
+        cr8: 0,
+        efer: 0,
+        apic_base: 0,
+        interrupts0: 0,
+        interrupts1: 0,
+        interrupts2: 0,
+        interrupts3: 0,
+    };
+    let get_s = segments(inout host, vcpu, GET_SREGS, inout special);
+    if get_s != 0 {
+        return false;
+    }
+    special.cs_base = 0;
+    special.ds_base = 0;
+    special.cs_limit_selector = special.cs_limit_selector & KEEP_NON_SELECTOR;
+    special.ds_limit_selector = special.ds_limit_selector & KEEP_NON_SELECTOR;
+    let set_s = segments(inout host, vcpu, SET_SREGS, inout special);
+    if set_s != 0 {
+        return false;
+    }
+    let mut general = Regs {
+        rax: 0,
+        rbx: 0,
+        rcx: 0,
+        rdx: 0,
+        rsi: 0,
+        rdi: 0,
+        rsp: 0,
+        rbp: 0,
+        r8: 0,
+        r9: 0,
+        r10: 0,
+        r11: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+        rip: 0,
+        rflags: 0,
+    };
+    let get_g = registers(inout host, vcpu, GET_REGS, inout general);
+    if get_g != 0 {
+        return false;
+    }
+    general.rip = CODE_GPA;
+    general.rflags = RESERVED_FLAGS;
+    let set_g = registers(inout host, vcpu, SET_REGS, inout general);
+    set_g == 0
+}
+
+fn exit_header() -> RunIo {
+    RunIo {
+        input: 0,
+        reason: 0,
+        flags: 0,
+        cr8: 0,
+        apic_base: 0,
+        direction: 0,
+        width: 0,
+        port: 0,
+        count: 0,
+        data_offset: 0,
+    }
+}
+
+fn valid_output(in header: RunIo, length: u64) -> bool {
+    if header.reason != EXIT_IO
+        || header.direction != IO_OUT
+        || header.width == 0
+        || header.count == 0
+        || header.data_offset < IO_PREFIX
+        || header.data_offset >= length
+    {
+        return false;
+    }
+    let bytes = widen_u64(header.width) *% widen_u64(header.count);
+    bytes <= length -% header.data_offset
+}
+
+fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[KvmHost]] {
+    if length < IO_PREFIX {
+        return false;
+    }
+    let mut seen = false;
+    let mut exits: u32 = 0;
+    let mut header = exit_header();
+    while exits < EXIT_BUDGET {
+        exits = exits +% 1;
+        let (rc, err) = ioctl(inout host, vcpu, RUN, 0);
+        if rc < 0 {
+            if err == EINTR {
+                continue;
+            }
+            return false;
+        }
+        let _ = KvmHost::snapshot(inout header, area, IO_PREFIX);
+        if header.reason == EXIT_HLT {
+            return seen;
+        }
+        if !valid_output(in header, length) || header.port != PORT {
+            return false;
+        }
+        let mut byte: u64 = 0;
+        let _ = KvmHost::load(inout byte, area +% header.data_offset, 1);
+        if byte != GUEST_BYTE {
+            return false;
+        }
+        seen = true;
+    }
+    false
+}
+
+fn register_page(
+    inout host: Driver,
+    vm: i32,
+    slot: u32,
+    flags: u32,
+    gpa: u64,
+    addr: u64
+) -> bool eff [Ffi[KvmHost]] {
+    let region = MemoryRegion {
+        slot,
+        flags,
+        guest_phys_addr: gpa,
+        memory_size: PAGE,
+        userspace_addr: addr,
+    };
+    memory(inout host, vm, SET_USER_MEMORY_REGION, in region) == 0
+}
+
+fn boot(inout host: Driver, vm: i32, code: u64, data: u64, length: u64) -> bool eff [Ffi[KvmHost]] {
+    if !register_page(inout host, vm, 0, 0, CODE_GPA, code)
+        || !register_page(inout host, vm, 1, READONLY, DATA_GPA, data)
+    {
+        return false;
+    }
+    let (vcpu, _) = ioctl(inout host, vm, CREATE_VCPU, 0);
+    if vcpu < 0 {
+        return false;
+    }
+    let area = map_run(inout host, vcpu, length, RW, SHARED);
+    let mut passed = false;
+    if area != MAP_FAILED {
+        passed = initialize(inout host, vcpu) && run(inout host, vcpu, area, length);
+        unmap_run(inout host, area, length);
+    }
+    release(inout host, vcpu);
+    passed
+}
+
+fn guest(inout host: Driver, kvm: i32, code: u64, data: u64) -> i64 eff [Ffi[KvmHost]] {
+    let (api, _) = ioctl(inout host, kvm, GET_API_VERSION, 0);
+    let (slots, _) = ioctl(inout host, kvm, CHECK_EXTENSION, CAP_NR_MEMSLOTS);
+    let (ro, _) = ioctl(inout host, kvm, CHECK_EXTENSION, CAP_READONLY_MEM);
+    let (length, _) = ioctl(inout host, kvm, GET_VCPU_MMAP_SIZE, 0);
+    if api != API_VERSION || slots < REQUIRED_SLOTS || ro <= 0 || length <= 0 {
+        return SKIP;
+    }
+    let (vm, _) = ioctl(inout host, kvm, CREATE_VM, 0);
+    if vm < 0 {
+        return 1;
+    }
+    let passed = boot(inout host, vm, code, data, wrapping_u64(widen_i64(length)));
+    release(inout host, vm);
+    if passed { 0 } else { 1 }
+}
+
+fn replay(fixture: Fixture, code: u64, data: u64, area: u64) -> bool eff [Ffi[KvmHost]] {
+    let mut host = driver(fixture, code, data, area);
+    let status = guest(inout host, TRACE_KVM, code, data);
+    complete(in host, status)
+}
+
+fn fixtures(code: u64, data: u64) -> bool eff [Ffi[KvmHost]] {
+    let area = KvmHost::mmap(0, TRACE_LENGTH, RW, PRIVATE_ANON, -1, 0);
+    if area == MAP_FAILED {
+        return false;
+    }
+    let passed = replay(Fixture::Guest, code, data, area)
+        && replay(Fixture::MissingReadonly, code, data, area)
+        && replay(Fixture::VmRefused, code, data, area)
+        && replay(Fixture::RegionRefused, code, data, area)
+        && replay(Fixture::MapRefused, code, data, area)
+        && replay(Fixture::RegisterRefused, code, data, area)
+        && replay(Fixture::Fault, code, data, area)
+        && replay(Fixture::Truncated, code, data, area)
+        && replay(Fixture::Overrun, code, data, area)
+        && replay(Fixture::NoWrite, code, data, area)
+        && replay(Fixture::WrongByte, code, data, area)
+        && replay(Fixture::Exhausted, code, data, area);
+    let _ = KvmHost::munmap(area, TRACE_LENGTH);
+    passed
+}
+
+fn report(in message: Slice[u8]) -> bool eff [Ffi[KvmHost]] {
+    let (written, _) = KvmHost::write(STDOUT, in message);
+    written == wrapping_i64(message.len())
+}
+
+fn exercise(code: u64, data: u64) -> i64 eff [Ffi[KvmHost]] {
+    let value = GUEST_BYTE;
+    let program = PROGRAM;
+    let _ = KvmHost::store(code, in program, PROGRAM_BYTES);
+    let _ = KvmHost::store(data, in value, 1);
+    if !fixtures(code, data) {
+        return 1;
+    }
+    if !report(in PASSED.as_bytes()) {
+        return 1;
+    }
+    let fd = match KvmHost::open(in DEVICE.as_bytes(), O_RDWR_CLOEXEC, 0) {
+        Result::Ok((fd, _)) => fd,
+        Result::Err(_) => return 1,
+    };
+    if fd < 0 {
+        return SKIP;
+    }
+    let mut host = driver(Fixture::Kernel, code, data, 0);
+    let status = guest(inout host, fd, code, data);
+    let _ = KvmHost::close(fd);
+    status
+}
+
+fn main() -> i64 eff [Ffi[KvmHost]] {
+    let code = KvmHost::mmap(0, PAGE, RW, PRIVATE_ANON, -1, 0);
+    if code == MAP_FAILED {
+        return 1;
+    }
+    let data = KvmHost::mmap(0, PAGE, RW, PRIVATE_ANON, -1, 0);
+    if data == MAP_FAILED {
+        let _ = KvmHost::munmap(code, PAGE);
+        return 1;
+    }
+    let status = exercise(code, data);
+    let _ = KvmHost::munmap(data, PAGE);
+    let _ = KvmHost::munmap(code, PAGE);
+    status
+}
+
+test {
+    fn test_exit_buffer_bounds() -> bool {
+        let mut header = exit_header();
+        header.reason = EXIT_IO;
+        header.direction = IO_OUT;
+        header.width = 1;
+        header.count = 1;
+        header.data_offset = PAGE -% 1;
+        if !valid_output(in header, PAGE) {
+            return false;
+        }
+        header.count = 2;
+        if valid_output(in header, PAGE) {
+            return false;
+        }
+        header.data_offset = IO_PREFIX -% 1;
+        !valid_output(in header, PAGE)
+    }
+}

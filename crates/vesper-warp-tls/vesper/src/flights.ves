@@ -1,0 +1,198 @@
+// TLS 1.3 over QUIC, RFC 9001 §4.1.3. The reassembler suppresses
+// duplicates by stream offset. Inspect its contiguous output without
+// allocating or consuming it. At most four headers need inspection,
+// regardless of fragmentation or the length of the Certificate chain.
+use self::MAX_FLIGHT;
+use self::wire::{
+    CERTIFICATE, CERTIFICATE_VERIFY, CLIENT_HELLO, ENCRYPTED_EXTENSIONS, FINISHED, HEADER_LEN,
+    MAC_LEN, SERVER_HELLO, U24_MAX, WireError
+};
+
+// Reserve room for the remaining messages even before their headers
+// arrive. All messages in this profile have a nonempty body and the
+// SHA-256 Finished has a fixed size. Field validation is done by wire.
+fn minimum_tail(kind: u64) -> u64 {
+    let last = HEADER_LEN +% MAC_LEN;
+    let minimum = HEADER_LEN +% 1;
+    if kind == ENCRYPTED_EXTENSIONS {
+        minimum +% minimum +% last
+    } else if kind == CERTIFICATE {
+        minimum +% last
+    } else if kind == CERTIFICATE_VERIFY {
+        last
+    } else {
+        0
+    }
+}
+
+fn first_kind(server: bool, initial: bool) -> u64 {
+    if initial {
+        if server { SERVER_HELLO } else { CLIENT_HELLO }
+    } else if server {
+        ENCRYPTED_EXTENSIONS
+    } else {
+        FINISHED
+    }
+}
+
+// 'server' describes the sender. Return false only for a prefix that
+// still needs bytes. A complete flight cannot have any trailing bytes,
+// including another copy of a message under a different stream offset.
+pub fn flight_complete(
+    in bytes: Slice[u8],
+    server: bool,
+    initial: bool
+) -> bool eff [Fail[WireError]] {
+    if bytes.len() > MAX_FLIGHT {
+        Fail::raise(WireError::Decode);
+    }
+    let mut kind = first_kind(server, initial);
+    let mut at: u64 = 0;
+    loop {
+        if at == bytes.len() {
+            return false;
+        }
+        if bytes.try_get(at) != Option::Some(wrapping_u8(kind)) {
+            Fail::raise(WireError::UnexpectedMessage);
+        }
+        let body = match bytes.try_read_u32_be(at) {
+            Option::Some(header) => widen_u64(header) & U24_MAX,
+            Option::None => return false,
+        };
+        let end = at +% HEADER_LEN +% body;
+        if body == 0
+            || (kind == FINISHED && body != MAC_LEN)
+            || end +% minimum_tail(kind) > MAX_FLIGHT
+        {
+            Fail::raise(WireError::Decode);
+        }
+        if end > bytes.len() {
+            return false;
+        }
+        at = end;
+        if kind == ENCRYPTED_EXTENSIONS {
+            kind = CERTIFICATE;
+        } else if kind == CERTIFICATE {
+            kind = CERTIFICATE_VERIFY;
+        } else if kind == CERTIFICATE_VERIFY {
+            kind = FINISHED;
+        } else {
+            break;
+        }
+    }
+    if at != bytes.len() {
+        Fail::raise(WireError::UnexpectedMessage);
+    }
+    true
+}
+
+test {
+    use self::{BufferError, reassembler_insert, reassembler_new, reassembler_read_into};
+
+    fn test_retransmission_does_not_grow_the_flight() -> bool {
+        let input = "\x02\x00\x00\x03xyz".as_bytes();
+        handle Fail[BufferError] in {
+            let mut receiver = reassembler_new(8, 2);
+            let mut data = ChunkSeq::new[u8]();
+            reassembler_insert(inout receiver, 4, in input[4..7]);
+            reassembler_insert(inout receiver, 4, in input[4..7]);
+            let gap = reassembler_read_into(inout receiver, inout data);
+            reassembler_insert(inout receiver, 0, in input[0..5]);
+            let ready = reassembler_read_into(inout receiver, inout data);
+            reassembler_insert(inout receiver, 0, in input);
+            let repeat = reassembler_read_into(inout receiver, inout data);
+            let valid = handle Fail[WireError] in {
+                flight_complete(in data.as_slice(), true, true)
+            } with {
+                return value => value,
+                raise(_, _) => false,
+            };
+            valid && gap == 0 && ready == input.len() && repeat == 0 && data.as_slice().eq(in input)
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_exact_flight_limit() -> bool {
+        let mut data = ChunkSeq::new[u8]();
+        data.push(1);
+        data.push(0);
+        data.push(255);
+        data.push(252);
+        data.resize(MAX_FLIGHT, 0);
+        let exact = handle Fail[WireError] in {
+            flight_complete(in data.as_slice(), false, true)
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        };
+        data.push(0);
+        let over = handle Fail[WireError] in {
+            let _ = flight_complete(in data.as_slice(), false, true);
+            false
+        } with {
+            return value => value,
+            raise(err, _) => err == WireError::Decode,
+        };
+        exact && over
+    }
+
+    fn every_prefix(in data: Slice[u8], server: bool, initial: bool) -> bool eff [Fail[WireError]] {
+        for n in 0..data.len() {
+            if flight_complete(in data[0..n], server, initial) {
+                return false;
+            }
+        }
+        flight_complete(in data, server, initial)
+    }
+
+    // The body bytes here are opaque to the framer. Include partial
+    // headers, exact message boundaries, and a type byte inside a body.
+    fn test_flight_boundaries() -> bool {
+        let client = "\x01\x00\x00\x03abc".as_bytes();
+        let server = "\x02\x00\x00\x02xy".as_bytes();
+        let last = "\x14\x00\x00\x2001234567890123456789012345678901".as_bytes();
+        let mut flight = ChunkSeq::new[u8]();
+        flight.extend(in "\x08\x00\x00\x02\x0bA\x0b\x00\x00\x01B\x0f\x00\x00\x01C".as_bytes());
+        flight.extend(in last);
+        handle Fail[WireError] in {
+            every_prefix(in client, false, true)
+                && every_prefix(in server, true, true)
+                && every_prefix(in last, false, false)
+                && every_prefix(in flight.as_slice(), true, false)
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn rejected(in data: Str, server: bool, initial: bool, expected: WireError) -> bool {
+        handle Fail[WireError] in {
+            let _ = flight_complete(in data.as_bytes(), server, initial);
+            false
+        } with {
+            return value => value,
+            raise(error, _) => error == expected,
+        }
+    }
+
+    fn test_wrong_space_or_order() -> bool {
+        let wrong = WireError::UnexpectedMessage;
+        rejected(in "\x01", true, true, wrong)
+            && rejected(in "\x02", true, false, wrong)
+            && rejected(in "\x14", false, true, wrong)
+            && rejected(in "\x08", false, false, wrong)
+            && rejected(in "\x08\x00\x00\x01x\x0f", true, false, wrong)
+            && rejected(in "\x01\x00\x00\x01x\x01\x00\x00\x01x", false, true, wrong)
+    }
+
+    fn test_impossible_lengths() -> bool {
+        let invalid = WireError::Decode;
+        rejected(in "\x01\x01\x00\x00", false, true, invalid)
+            && rejected(in "\x02\x00\x00\x00", true, true, invalid)
+            && rejected(in "\x14\x00\x00\x1f", false, false, invalid)
+            && rejected(in "\x14\x00\x00\x21", false, false, invalid)
+            && rejected(in "\x08\x00\x00\x01x\x0b\x01\x00\x00", true, false, invalid)
+    }
+}

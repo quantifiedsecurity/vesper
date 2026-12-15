@@ -1,0 +1,38 @@
+"""Compile a Vesper package to a local executable for a native acceptance test."""
+
+load("./process.axl", "check", "root_path")
+
+_TARGET = "x86_64-unknown-linux-gnu"
+_STACK = "max-wasm-stack=8388608"
+
+def package_compiler(ctx, root, work):
+    cwd = ctx.std.env.current_dir()
+    if bool(ctx.args.compiler) == bool(ctx.args.stage2):
+        fail("Choose --compiler for a native compiler or --stage2 for the standalone CLI Wasm")
+    if ctx.args.compiler:
+        return struct(native = root_path(cwd, ctx.args.compiler))
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
+        fail("Standalone package linking requires Linux x86-64")
+    wasm = root_path(cwd, ctx.args.stage2)
+    wasmtime = root_path(cwd, ctx.args.wasmtime) if ctx.args.wasmtime else ctx.std.process.which("wasmtime")
+    if not wasmtime:
+        fail("Install wasmtime on PATH or provide its path with --wasmtime")
+    # Only permit precompiled code produced inside this private task.
+    cli = work + "/vesper.cwasm"
+    check(ctx, wasmtime, ["compile", "-W", _STACK, wasm, "-o", cli], root)
+    ctx.std.fs.create_dir_all(work + "/obj")
+    return struct(native = None, cli = cli, wasmtime = wasmtime)
+
+def build_package(ctx, root, work, compiler, name, package, binary, link_flags = []):
+    if compiler.native:
+        check(ctx, compiler.native, ["build", package, "-o", binary], root, {"VESPER_BUILD_UI": "simple"})
+        return
+    # Wasmtime cannot spawn the native linker. The standalone CLI emits
+    # a complete object with main, leaving only the host ABI link to cc.
+    obj = name + ".o"
+    check(ctx, compiler.wasmtime, [
+        "run", "-W", _STACK, "--dir", ".::.", "--dir", work + "/obj::/out",
+        "--argv0", "vesper", "--allow-precompiled", compiler.cli,
+        "emit", package, "--emit", "object", "--target", _TARGET, "-o", "/out/" + obj,
+    ], root)
+    check(ctx, "cc", [work + "/obj/" + obj, "-o", binary] + link_flags, root)

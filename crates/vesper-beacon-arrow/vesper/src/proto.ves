@@ -104,7 +104,7 @@ fn varint_len(value: u64) -> u64 {
         if v == 0 {
             break;
         }
-        n = wrapping_add(n, 1);
+        n = n +% 1;
         v = wrapping_shr_u64(v, wrapping_u32(VARINT_PAYLOAD_BITS));
     }
     n
@@ -115,12 +115,12 @@ fn varint_field_len(field: u64, value: u64) -> u64 {
     if value == 0 {
         return 0;
     }
-    wrapping_add(varint_len(key(field, WIRE_VARINT)), varint_len(value))
+    varint_len(key(field, WIRE_VARINT)) +% varint_len(value)
 }
 
 // A length-delimited field with a `len`-byte body, always written.
 fn len_field_len(field: u64, len: u64) -> u64 {
-    wrapping_add(wrapping_add(varint_len(key(field, WIRE_LEN)), varint_len(len)), len)
+    varint_len(key(field, WIRE_LEN)) +% varint_len(len) +% len
 }
 
 // A string or bytes field, left out when empty.
@@ -136,11 +136,11 @@ fn put_varint(inout r#out: Slice[u8], inout pos: u64, value: u64) {
     loop {
         if v < VARINT_CONTINUE {
             r#out.try_set(pos, wrapping_u8(v));
-            pos = wrapping_add(pos, 1);
+            pos = pos +% 1;
             break;
         }
         r#out.try_set(pos, wrapping_u8((v & VARINT_PAYLOAD_MASK) | VARINT_CONTINUE));
-        pos = wrapping_add(pos, 1);
+        pos = pos +% 1;
         v = wrapping_shr_u64(v, wrapping_u32(VARINT_PAYLOAD_BITS));
     }
 }
@@ -154,23 +154,19 @@ fn put_varint_field(inout r#out: Slice[u8], inout pos: u64, field: u64, value: u
 }
 
 fn put_bytes_field(inout r#out: Slice[u8], inout pos: u64, field: u64, in bytes: Slice[u8]) {
-    if bytes.len() == 0 {
+    if bytes.try_get(0) == Option::None {
         return;
     }
     put_varint(inout r#out, inout pos, key(field, WIRE_LEN));
     put_varint(inout r#out, inout pos, bytes.len());
     let _ = r#out.try_copy_from(pos, in bytes);
-    pos = wrapping_add(pos, bytes.len());
+    pos = pos +% bytes.len();
 }
 
 fn payload_body_len(schema_id_len: u64, payload_type: i64, record_len: u64) -> u64 {
-    wrapping_add(
-        wrapping_add(
-            bytes_field_len(PAYLOAD_SCHEMA_ID_FIELD, schema_id_len),
-            varint_field_len(PAYLOAD_TYPE_FIELD, wrapping_u64(payload_type))
-        ),
-        bytes_field_len(PAYLOAD_RECORD_FIELD, record_len)
-    )
+    bytes_field_len(PAYLOAD_SCHEMA_ID_FIELD, schema_id_len)
+        +% varint_field_len(PAYLOAD_TYPE_FIELD, wrapping_u64(payload_type))
+        +% bytes_field_len(PAYLOAD_RECORD_FIELD, record_len)
 }
 
 // The bytes one `ArrowPayload` takes inside `BatchArrowRecords` (its field
@@ -235,13 +231,9 @@ pub fn batch_headers_into(in headers: Slice[u8], inout r#out: Slice[u8]) -> u64 
 
 // The encoded length of a `BatchStatus`.
 pub fn status_len(batch_id: i64, status_code: i64, message_len: u64) -> u64 {
-    wrapping_add(
-        wrapping_add(
-            varint_field_len(STATUS_BATCH_ID_FIELD, wrapping_u64(batch_id)),
-            varint_field_len(STATUS_CODE_FIELD, wrapping_u64(status_code))
-        ),
-        bytes_field_len(STATUS_MESSAGE_FIELD, message_len)
-    )
+    varint_field_len(STATUS_BATCH_ID_FIELD, wrapping_u64(batch_id))
+        +% varint_field_len(STATUS_CODE_FIELD, wrapping_u64(status_code))
+        +% bytes_field_len(STATUS_MESSAGE_FIELD, message_len)
 }
 
 // Writes a `BatchStatus` at the start of `r#out`; returns the bytes written,
@@ -275,17 +267,17 @@ fn read_varint(in bytes: Slice[u8], end: u64, inout pos: u64, inout value: u64) 
             return PB_INVALID_VARINT;
         }
         let b: u64 = widen_u64(byte_at(in bytes, pos));
-        pos = wrapping_add(pos, 1);
+        pos = pos +% 1;
         if i == VARINT_LAST_INDEX && b > VARINT_LAST_BYTE_MAX {
             return PB_INVALID_VARINT;
         }
-        let shift: u64 = wrapping_mul(i, VARINT_PAYLOAD_BITS);
+        let shift: u64 = i *% VARINT_PAYLOAD_BITS;
         v = v | wrapping_shl_u64(b & VARINT_PAYLOAD_MASK, wrapping_u32(shift));
         if b < VARINT_CONTINUE {
             value = v;
             return PB_OK;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
 }
 
@@ -331,11 +323,11 @@ fn read_len(
     if status != PB_OK {
         return status;
     }
-    if len > wrapping_sub(end, pos) {
+    if len > end -% pos {
         return PB_BUFFER_UNDERFLOW;
     }
     start = pos;
-    stop = wrapping_add(pos, len);
+    stop = pos +% len;
     pos = stop;
     PB_OK
 }
@@ -383,14 +375,7 @@ fn skip_field(
                 }
                 return PB_OK;
             }
-            let inner = skip_field(
-                in bytes,
-                end,
-                inout pos,
-                inner_field,
-                inner_wire,
-                wrapping_sub(depth, 1)
-            );
+            let inner = skip_field(in bytes, end, inout pos, inner_field, inner_wire, depth -% 1);
             if inner != PB_OK {
                 return inner;
             }
@@ -398,10 +383,10 @@ fn skip_field(
     } else {
         return PB_UNEXPECTED_END_GROUP;
     }
-    if len > wrapping_sub(end, pos) {
+    if len > end -% pos {
         return PB_BUFFER_UNDERFLOW;
     }
-    pos = wrapping_add(pos, len);
+    pos = pos +% len;
     PB_OK
 }
 
@@ -439,7 +424,7 @@ fn utf8_lead(lead: u8, inout second_min: u8, inout second_max: u8) -> u64 {
     0
 }
 
-fn is_utf8(in bytes: Slice[u8], start: u64, stop: u64) -> bool {
+pub fn is_utf8(in bytes: Slice[u8], start: u64, stop: u64) -> bool {
     let mut i: u64 = start;
     loop {
         if i >= stop {
@@ -447,16 +432,16 @@ fn is_utf8(in bytes: Slice[u8], start: u64, stop: u64) -> bool {
         }
         let lead = byte_at(in bytes, i);
         if lead < UTF8_ASCII_END {
-            i = wrapping_add(i, 1);
+            i = i +% 1;
             continue;
         }
         let mut second_min: u8 = 0;
         let mut second_max: u8 = 0;
         let width = utf8_lead(lead, inout second_min, inout second_max);
-        if width == 0 || width > wrapping_sub(stop, i) {
+        if width == 0 || width > stop -% i {
             return false;
         }
-        let second = byte_at(in bytes, wrapping_add(i, 1));
+        let second = byte_at(in bytes, i +% 1);
         if second < second_min || second > second_max {
             return false;
         }
@@ -465,13 +450,13 @@ fn is_utf8(in bytes: Slice[u8], start: u64, stop: u64) -> bool {
             if k >= width {
                 break;
             }
-            let b = byte_at(in bytes, wrapping_add(i, k));
+            let b = byte_at(in bytes, i +% k);
             if b < UTF8_CONT_MIN || b > UTF8_CONT_MAX {
                 return false;
             }
-            k = wrapping_add(k, 1);
+            k = k +% 1;
         }
-        i = wrapping_add(i, width);
+        i = i +% width;
     }
 }
 
@@ -515,10 +500,10 @@ pub fn scan_batch(
             let mut start: u64 = 0;
             let mut stop: u64 = 0;
             status = read_len(in bytes, end, inout pos, inout start, inout stop);
-            let slot = wrapping_mul(payload_count, RANGE_WORDS);
+            let slot = payload_count *% RANGE_WORDS;
             ranges.try_set(slot, start);
-            ranges.try_set(wrapping_add(slot, 1), stop);
-            payload_count = wrapping_add(payload_count, 1);
+            ranges.try_set(slot +% 1, stop);
+            payload_count = payload_count +% 1;
         } else if field == BATCH_HEADERS_FIELD {
             if wire != WIRE_LEN {
                 return PB_UNEXPECTED_WIRE_TYPE;
@@ -580,14 +565,7 @@ pub fn scan_payload(
             status = read_len(in bytes, end, inout pos, inout record_start, inout record_end);
         } else {
             // A payload is one level below the batch.
-            status = skip_field(
-                in bytes,
-                end,
-                inout pos,
-                field,
-                wire,
-                wrapping_sub(RECURSION_LIMIT, 1)
-            );
+            status = skip_field(in bytes, end, inout pos, field, wire, RECURSION_LIMIT -% 1);
         }
         if status != PB_OK {
             return status;

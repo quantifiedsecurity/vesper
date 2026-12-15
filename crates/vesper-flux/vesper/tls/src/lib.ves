@@ -1,0 +1,504 @@
+// @export abi 4
+// TLS 1.3 for stream transports. Trust is scoped to a preconfigured
+// DER leaf and its public key. No ambient trust store or name lookup.
+use @vesper/crypto::{CryptoError, ct_eq, random, wipe, zeros};
+use @vesper/warp-tls::schedule::{
+    HandshakeKeys, application, discard_handshake, discard_traffic, finished, handshake,
+    public_share, verify_certificate, verify_finished
+};
+use @vesper/warp-tls::wire::{
+    WireError, parse_server_hello, parse_certificate, parse_certificate_verify, parse_finished,
+    finished as finished_message, stream_client_hello, RANDOM_LEN, SHARE_LEN, SERVER_HELLO,
+    ENCRYPTED_EXTENSIONS, CERTIFICATE, CERTIFICATE_VERIFY, FINISHED
+};
+use self::record::{
+    RecordKey, HEADER, CHANGE_CIPHER_SPEC, HANDSHAKE, APPLICATION, ALERT, MAX_CONTENT, seal, unseal,
+    forget, empty_key, install, rotate, record_size, hello_record
+};
+
+pub copy enum TlsError {
+    BadConfiguration,
+    BadHeader,
+    BadRecord,
+    BadHandshake,
+    CertificateMismatch,
+    SignatureMismatch,
+    FinishedMismatch,
+    WrongTlsPhase,
+    CryptoFailure,
+    RecordLimit,
+    PeerAlert
+}
+
+const ACTIVE: u64 = 256;
+const CLOSED: u64 = 257;
+const MESSAGE_HEADER: u64 = 4;
+const MESSAGE_MASK: u64 = 0xffffff;
+const MAX_HANDSHAKE: u64 = 1048576;
+const WORD: u64 = 2;
+const EXT_HEADER: u64 = WORD + WORD;
+const SERVER_NAME: u64 = 0;
+const SUPPORTED_GROUPS: u64 = 10;
+const ALPN: u64 = 16;
+const ALERT_SIZE: u64 = 2;
+const WARNING: u8 = 1;
+const CLOSE_NOTIFY: u8 = 0;
+const NEW_TICKET: u64 = 4;
+const KEY_UPDATE: u64 = 24;
+const UPDATE_SIZE: u64 = MESSAGE_HEADER + 1;
+const P256_BYTES: u64 = 65;
+const ED_BYTES: u64 = 32;
+
+pub struct TlsClient {
+    phase: u64,
+    host_cert: ChunkSeq[u8],
+    public_key: ChunkSeq[u8],
+    alpn: ChunkSeq[u8],
+    private: ChunkSeq[u8],
+    hs: HandshakeKeys,
+    send: RecordKey,
+    recv: RecordKey,
+    transcript: ChunkSeq[u8],
+    pending: ChunkSeq[u8],
+    incoming: ChunkSeq[u8],
+    outgoing: ChunkSeq[u8]
+}
+
+fn copy_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    data.extend(in bytes);
+    data
+}
+
+fn start(
+    in host: Slice[u8],
+    in alpn: Slice[u8],
+    in cert: Slice[u8],
+    in key: Slice[u8]
+) -> TlsClient eff [Ffi[Crypto], Fail[WireError], Fail[CryptoError]] {
+    let mut scalar = zeros(SHARE_LEN);
+    let mut nonce = zeros(RANDOM_LEN);
+    random(inout scalar.as_slice_mut());
+    random(inout nonce.as_slice_mut());
+    let share = public_share(in scalar.as_slice());
+    let transcript = stream_client_hello(
+        in nonce.as_slice(),
+        in share.as_slice(),
+        in host,
+        in alpn
+    );
+    TlsClient {
+        phase: SERVER_HELLO,
+        host_cert: copy_bytes(in cert),
+        public_key: copy_bytes(in key),
+        alpn: copy_bytes(in alpn),
+        private: scalar,
+        hs: HandshakeKeys {
+            client: ChunkSeq::new[u8](),
+            server: ChunkSeq::new[u8](),
+            master: ChunkSeq::new[u8]()
+        },
+        send: empty_key(),
+        recv: empty_key(),
+        transcript,
+        pending: ChunkSeq::new[u8](),
+        incoming: ChunkSeq::new[u8](),
+        outgoing: ChunkSeq::new[u8]()
+    }
+}
+
+fn start_checked(
+    in host: Slice[u8],
+    in alpn: Slice[u8],
+    in cert: Slice[u8],
+    in key: Slice[u8]
+) -> TlsClient eff [Ffi[Crypto], Fail[WireError], Fail[TlsError]] {
+    handle Fail[CryptoError] in {
+        start(in host, in alpn, in cert, in key)
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(TlsError::CryptoFailure),
+    }
+}
+
+// Configure the trusted leaf and key together for the requested host.
+// Drain the initial ClientHello, then feed the peer's arbitrary TCP chunks.
+pub fn tls_client(
+    in host: Slice[u8],
+    in alpn: Slice[u8],
+    in pinned_der: Slice[u8],
+    in pinned_public: Slice[u8]
+) -> TlsClient eff [Ffi[Crypto], Fail[TlsError]] {
+    if pinned_der.try_get(0) == Option::None
+        || (pinned_public.len() != P256_BYTES && pinned_public.len() != ED_BYTES)
+    {
+        Fail::raise(TlsError::BadConfiguration);
+    }
+    let mut client = handle Fail[WireError] in {
+        start_checked(in host, in alpn, in pinned_der, in pinned_public)
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(TlsError::BadConfiguration),
+    };
+    hello_record(inout client.outgoing, in client.transcript.as_slice());
+    client
+}
+
+pub fn tls_connected(in client: TlsClient) -> bool {
+    client.phase == ACTIVE
+}
+
+pub fn tls_closed(in client: TlsClient) -> bool {
+    client.phase == CLOSED
+}
+
+pub fn tls_drain(inout client: TlsClient) -> ChunkSeq[u8] {
+    replace(inout client.outgoing, ChunkSeq::new[u8]())
+}
+
+fn retire(inout client: TlsClient) eff [Ffi[Crypto]] {
+    client.phase = CLOSED;
+    wipe(inout client.private.as_slice_mut());
+    client.private.clear();
+    discard_handshake(inout client.hs);
+    forget(inout client.send);
+    forget(inout client.recv);
+    client.pending.clear();
+    client.incoming.clear();
+    client.transcript.clear();
+}
+
+fn require(ok: bool) eff [Fail[TlsError]] {
+    if !ok {
+        Fail::raise(TlsError::BadHandshake);
+    }
+}
+
+fn word(in src: Slice[u8], at: u64) -> u64 eff [Fail[TlsError]] {
+    match src.try_read_u16_be(at) {
+        Option::Some(value) => widen_u64(value),
+        Option::None => Fail::raise(TlsError::BadHandshake),
+    }
+}
+
+// Only extensions offered by this client may be acknowledged. ALPN is
+// mandatory when the caller supplied an application protocol.
+fn extensions(in msg: Slice[u8], in alpn: Slice[u8]) eff [Ffi[Crypto], Fail[TlsError]] {
+    let mut at = MESSAGE_HEADER +% WORD;
+    require(word(in msg, MESSAGE_HEADER) +% at == msg.len());
+    let mut name = false;
+    let mut groups = false;
+    let mut protocol = false;
+    while at < msg.len() {
+        let kind = word(in msg, at);
+        let n = word(in msg, at +% WORD);
+        at = at +% EXT_HEADER;
+        let end = at +% n;
+        require(end <= msg.len());
+        if kind == SERVER_NAME {
+            require(!name && n == 0);
+            name = true;
+        } else if kind == SUPPORTED_GROUPS {
+            require(!groups && n >= WORD +% WORD && (n & 1) == 0);
+            require(word(in msg, at) +% WORD == n);
+            groups = true;
+        } else if kind == ALPN {
+            require(!protocol && alpn.len() > 0 && n == WORD +% 1 +% alpn.len());
+            require(word(in msg, at) +% WORD == n);
+            require(widen_u64(msg.try_get(at +% WORD).unwrap_or(0)) == alpn.len());
+            require(ct_eq(in msg[at +% WORD +% 1..end], in alpn));
+            protocol = true;
+        } else {
+            Fail::raise(TlsError::BadHandshake);
+        }
+        at = end;
+    }
+    require(protocol == (alpn.len() > 0));
+}
+
+fn post_handshake(
+    inout client: TlsClient,
+    kind: u64,
+    in msg: Slice[u8],
+    boundary: bool
+) eff [Ffi[Crypto], Fail[TlsError]] {
+    if kind == NEW_TICKET {
+        // Resumption is disabled, so no ticket or PSK is retained.
+        return;
+    }
+    require(kind == KEY_UPDATE && msg.len() == UPDATE_SIZE && boundary);
+    let request = msg.try_get(MESSAGE_HEADER).unwrap_or(0);
+    require(request <= 1);
+    rotate(inout client.recv);
+    if request == 1 {
+        let mut ack = copy_bytes(in msg);
+        let _ = ack.try_set(MESSAGE_HEADER, 0);
+        seal(inout client.send, inout client.outgoing, HANDSHAKE, in ack.as_slice());
+        rotate(inout client.send);
+    }
+}
+
+fn process_message(
+    inout client: TlsClient,
+    in msg: Slice[u8],
+    boundary: bool
+) eff [Ffi[Crypto], Fail[WireError], Fail[CryptoError], Fail[TlsError]] {
+    let kind = widen_u64(msg.try_get(0).unwrap_or(0));
+    if client.phase == ACTIVE {
+        post_handshake(inout client, kind, in msg, boundary);
+        return;
+    }
+    require(client.phase == kind && client.transcript.len() +% msg.len() <= MAX_HANDSHAKE);
+    if kind == SERVER_HELLO {
+        require(boundary);
+        let share = parse_server_hello(in msg);
+        client.transcript.extend(in msg);
+        client
+            .hs = handshake(
+                in client.private.as_slice(),
+                in share.as_slice(),
+                in client.transcript.as_slice()
+            );
+        wipe(inout client.private.as_slice_mut());
+        client.private.clear();
+        install(inout client.send, in client.hs.client.as_slice());
+        install(inout client.recv, in client.hs.server.as_slice());
+        client.phase = ENCRYPTED_EXTENSIONS;
+        return;
+    }
+    if kind == ENCRYPTED_EXTENSIONS {
+        extensions(in msg, in client.alpn.as_slice());
+        client.phase = CERTIFICATE;
+    } else if kind == CERTIFICATE {
+        let leaf = parse_certificate(in msg);
+        if !ct_eq(in leaf.as_slice(), in client.host_cert.as_slice()) {
+            Fail::raise(TlsError::CertificateMismatch);
+        }
+        client.phase = CERTIFICATE_VERIFY;
+    } else if kind == CERTIFICATE_VERIFY {
+        let cv = parse_certificate_verify(in msg);
+        let valid = verify_certificate(
+            cv.scheme,
+            true,
+            in client.public_key.as_slice(),
+            in client.transcript.as_slice(),
+            in cv.signature.as_slice()
+        );
+        if !valid {
+            Fail::raise(TlsError::SignatureMismatch);
+        }
+        client.phase = FINISHED;
+    } else {
+        require(kind == FINISHED && boundary);
+        let received = parse_finished(in msg);
+        let valid = verify_finished(
+            in client.hs.server.as_slice(),
+            in client.transcript.as_slice(),
+            in received.as_slice()
+        );
+        if !valid {
+            Fail::raise(TlsError::FinishedMismatch);
+        }
+        client.transcript.extend(in msg);
+        let mac = finished(in client.hs.client.as_slice(), in client.transcript.as_slice());
+        let reply = finished_message(in mac.as_slice());
+        seal(inout client.send, inout client.outgoing, HANDSHAKE, in reply.as_slice());
+        let mut traffic = application(
+            in client.hs.master.as_slice(),
+            in client.transcript.as_slice()
+        );
+        discard_handshake(inout client.hs);
+        install(inout client.send, in traffic.client.as_slice());
+        install(inout client.recv, in traffic.server.as_slice());
+        discard_traffic(inout traffic);
+        client.transcript.clear();
+        client.phase = ACTIVE;
+        return;
+    }
+    client.transcript.extend(in msg);
+}
+
+fn process_checked(
+    inout client: TlsClient,
+    in msg: Slice[u8],
+    boundary: bool
+) eff [Ffi[Crypto], Fail[WireError], Fail[TlsError]] {
+    handle Fail[CryptoError] in {
+        process_message(inout client, in msg, boundary);
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(TlsError::CryptoFailure),
+    }
+}
+
+fn messages(inout client: TlsClient, in data: Slice[u8]) eff [Ffi[Crypto], Fail[TlsError]] {
+    let mut at: u64 = 0;
+    while at < data.len() {
+        let mut goal = MESSAGE_HEADER;
+        if client.pending.len() >= MESSAGE_HEADER {
+            let first = widen_u64(client.pending.as_slice().try_read_u32_be(0).unwrap_or(0));
+            goal = goal +% (first & MESSAGE_MASK);
+            require(goal <= MAX_HANDSHAKE);
+        }
+        let remaining = goal -% client.pending.len();
+        let end = if remaining > data.len() -% at {
+            data.len()
+        } else {
+            at +% remaining
+        };
+        client.pending.extend(in data[at..end]);
+        at = end;
+        if client.pending.len() >= MESSAGE_HEADER {
+            let first = widen_u64(client.pending.as_slice().try_read_u32_be(0).unwrap_or(0));
+            let size = MESSAGE_HEADER +% (first & MESSAGE_MASK);
+            require(size <= MAX_HANDSHAKE);
+            if size == client.pending.len() {
+                let msg = copy_bytes(in client.pending.as_slice());
+                client.pending.clear();
+                handle Fail[WireError] in {
+                    process_checked(inout client, in msg.as_slice(), at == data.len());
+                } with {
+                    return value => value,
+                    raise(_, _) => Fail::raise(TlsError::BadHandshake),
+                };
+            }
+        }
+    }
+}
+
+fn process_record(
+    inout client: TlsClient,
+    inout plain: ChunkSeq[u8]
+) eff [Ffi[Crypto], Fail[TlsError]] {
+    let mut kind = widen_u64(client.incoming.try_get(0).unwrap_or(0));
+    let mut end = client.incoming.len();
+    if kind == CHANGE_CIPHER_SPEC {
+        require(
+            client.phase != ACTIVE
+                && end == HEADER +% 1
+                && client.incoming.try_get(HEADER) == Option::Some(1)
+        );
+        client.incoming.clear();
+        return;
+    }
+    if client.phase == SERVER_HELLO {
+        require(kind == HANDSHAKE && end <= HEADER +% MAX_CONTENT);
+    } else {
+        require(kind == APPLICATION);
+        let (actual, length) = unseal(inout client.recv, inout client.incoming.as_slice_mut());
+        kind = actual;
+        end = length;
+    }
+    if kind == HANDSHAKE {
+        require(end > HEADER);
+        let data = copy_bytes(in client.incoming[(HEADER)..end]);
+        client.incoming.clear();
+        messages(inout client, in data.as_slice());
+        return;
+    }
+    require(client.pending.try_get(0) == Option::None && client.phase == ACTIVE);
+    if kind == ALERT {
+        if end != HEADER +% ALERT_SIZE
+            || client.incoming.try_get(HEADER +% 1) != Option::Some(CLOSE_NOTIFY)
+        {
+            Fail::raise(TlsError::PeerAlert);
+        }
+        tls_close(inout client);
+        return;
+    }
+    require(kind == APPLICATION);
+    plain.extend(in client.incoming[(HEADER)..end]);
+    client.incoming.clear();
+}
+
+fn consume(
+    inout client: TlsClient,
+    in bytes: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[TlsError]] {
+    let mut at: u64 = 0;
+    let mut plain = ChunkSeq::new[u8]();
+    while at < bytes.len() {
+        if client.phase == CLOSED {
+            Fail::raise(TlsError::WrongTlsPhase);
+        }
+        let mut goal = HEADER;
+        if client.incoming.len() >= HEADER {
+            goal = record_size(in client.incoming.as_slice());
+        }
+        let n = goal -% client.incoming.len();
+        let end = if n > bytes.len() -% at {
+            bytes.len()
+        } else {
+            at +% n
+        };
+        client.incoming.extend(in bytes[at..end]);
+        at = end;
+        if client.incoming.len() >= HEADER
+            && client.incoming.len() == record_size(in client.incoming.as_slice())
+        {
+            process_record(inout client, inout plain);
+        }
+    }
+    plain
+}
+
+// Deliver only authenticated content. A malformed record terminates the
+// connection, including any outbound bytes queued under that epoch.
+pub fn tls_feed(
+    inout client: TlsClient,
+    in bytes: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[TlsError]] {
+    let result: Result[ChunkSeq[u8], TlsError] = handle Fail[TlsError] in {
+        consume(inout client, in bytes)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(error) => {
+            client.outgoing.clear();
+            retire(inout client);
+            Fail::raise(error)
+        },
+    }
+}
+
+pub fn tls_send(
+    inout client: TlsClient,
+    in plaintext: Slice[u8]
+) eff [Ffi[Crypto], Fail[TlsError]] {
+    if client.phase != ACTIVE {
+        Fail::raise(TlsError::WrongTlsPhase);
+    }
+    let mut at: u64 = 0;
+    while at < plaintext.len() {
+        let end = if plaintext.len() -% at < MAX_CONTENT {
+            plaintext.len()
+        } else {
+            at +% MAX_CONTENT
+        };
+        seal(inout client.send, inout client.outgoing, APPLICATION, in plaintext[at..end]);
+        at = end;
+    }
+}
+
+pub fn tls_close(inout client: TlsClient) eff [Ffi[Crypto], Fail[TlsError]] {
+    if client.phase == ACTIVE {
+        let mut alert = zeros(ALERT_SIZE);
+        let _ = alert.try_set(0, WARNING);
+        let _ = alert.try_set(1, CLOSE_NOTIFY);
+        let result: Result[(), TlsError] = handle Fail[TlsError] in {
+            seal(inout client.send, inout client.outgoing, ALERT, in alert.as_slice());
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        retire(inout client);
+        return match result {
+            Result::Ok(_) => (),
+            Result::Err(error) => Fail::raise(error),
+        };
+    }
+    retire(inout client);
+}

@@ -1,0 +1,179 @@
+// Zstandard encoder using raw literals and predefined sequence tables.
+// Invert the decoder's transitions: for each symbol choose the cell
+// whose output interval contains the state for the next sequence.
+use self::CompressionError;
+use self::compression::{OCTET, MIN_RUN, put_le, hash_table, find_run};
+use self::zstd_fse::{Fse, cell_base, cell_width, cell_symbol, log2, pow2};
+use self::zstd_sequences::{
+    Sequences, OFFSET_BIAS, COUNT_MORE, COUNT_WIDE, COUNT_WIDTH, COUNT_BASE, WIDTH_MASK, length_base
+};
+
+const TRIPLE_HEADER: u64 = 3;
+const LONG_RAW_LITERALS: u64 = 12;
+const LITERAL_SHIFT: u64 = 4;
+const SEQUENCE_WORDS: u64 = 3;
+const OFFSET_WORD: u64 = 2;
+
+struct Writer {
+    data: ChunkSeq[u8],
+    value: u64,
+    bits: u64
+}
+
+fn push_bits(inout w: Writer, value: u64, width: u64) {
+    w.value = w.value | (value *% pow2(w.bits));
+    w.bits = w.bits +% width;
+    while w.bits >= OCTET {
+        w.data.push(wrapping_u8(w.value));
+        w.value = w.value >> OCTET;
+        w.bits = w.bits -% OCTET;
+    }
+}
+
+// In the predefined tables each symbol occupies at most four cells.
+// A linked list per symbol avoids rescanning every state for every code.
+struct Index {
+    first: ChunkSeq[u64],
+    next: ChunkSeq[u64]
+}
+
+fn index_cells(in table: Fse) -> Index {
+    let size = table.cells.len();
+    let mut first = ChunkSeq::new[u64]();
+    let mut next = ChunkSeq::new[u64]();
+    first.resize(size, size);
+    next.resize(size, size);
+    let mut i = size;
+    while i > 0 {
+        i = i -% 1;
+        let symbol = cell_symbol(table.cells.try_get(i).unwrap_or(0));
+        let _ = next.try_set(i, first.try_get(symbol).unwrap_or(size));
+        let _ = first.try_set(symbol, i);
+    }
+    Index { first, next }
+}
+
+fn step(
+    inout w: Writer,
+    in table: Fse,
+    in index: Index,
+    symbol: u64,
+    next: u64,
+    last: bool
+) -> u64 eff [Fail[CompressionError]] {
+    let size = table.cells.len();
+    let mut i = index.first.try_get(symbol).unwrap_or(size);
+    while i < size {
+        let cell = table.cells.try_get(i).unwrap_or(0);
+        if last {
+            return i;
+        }
+        let base = cell_base(cell);
+        let bits = cell_width(cell);
+        if next >= base && next -% base < pow2(bits) {
+            push_bits(inout w, next -% base, bits);
+            return i;
+        }
+        i = index.next.try_get(i).unwrap_or(size);
+    }
+    Fail::raise(CompressionError::CorruptBatch)
+}
+
+fn slot(in ranges: ChunkSeq[u64], value: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = ranges.len();
+    while lo +% 1 < hi {
+        let mid = (lo +% hi) >> 1;
+        if length_base(ranges.try_get(mid).unwrap_or(0)) <= value {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn write_sequences(
+    in tables: Sequences,
+    in commands: ChunkSeq[u64],
+    inout dst: ChunkSeq[u8]
+) eff [Fail[CompressionError]] {
+    let count = commands.len() / SEQUENCE_WORDS;
+    if count < COUNT_MORE {
+        dst.push(wrapping_u8(count));
+    } else if count < COUNT_BASE {
+        dst.push(wrapping_u8(COUNT_MORE +% (count >> OCTET)));
+        dst.push(wrapping_u8(count));
+    } else {
+        dst.push(wrapping_u8(COUNT_WIDE));
+        put_le(inout dst, count -% COUNT_BASE, COUNT_WIDTH);
+    }
+    if count == 0 {
+        return;
+    }
+    dst.push(0);
+    let mut w = Writer { data: ChunkSeq::new[u8](), value: 0, bits: 0 };
+    let mut ll: u64 = 0;
+    let mut ml: u64 = 0;
+    let mut of: u64 = 0;
+    let mut index = commands.len();
+    let offsets = index_cells(in tables.of);
+    let matches = index_cells(in tables.ml);
+    let prefixes = index_cells(in tables.ll);
+    while index > 0 {
+        let last = index == commands.len();
+        index = index -% SEQUENCE_WORDS;
+        let literals = commands.try_get(index).unwrap_or(0);
+        let n = commands.try_get(index +% 1).unwrap_or(0);
+        let code = commands.try_get(index +% OFFSET_WORD).unwrap_or(0) +% OFFSET_BIAS;
+        let literal_slot = slot(in tables.literal_ranges, literals);
+        let match_slot = slot(in tables.match_ranges, n);
+        let offset_bits = log2(code);
+        of = step(inout w, in tables.of, in offsets, offset_bits, of, last);
+        ml = step(inout w, in tables.ml, in matches, match_slot, ml, last);
+        ll = step(inout w, in tables.ll, in prefixes, literal_slot, ll, last);
+        let l = tables.literal_ranges.try_get(literal_slot).unwrap_or(0);
+        let m = tables.match_ranges.try_get(match_slot).unwrap_or(0);
+        push_bits(inout w, literals -% length_base(l), l & WIDTH_MASK);
+        push_bits(inout w, n -% length_base(m), m & WIDTH_MASK);
+        push_bits(inout w, code -% pow2(offset_bits), offset_bits);
+    }
+    push_bits(inout w, ml, tables.ml.bits);
+    push_bits(inout w, of, tables.of.bits);
+    push_bits(inout w, ll, tables.ll.bits);
+    push_bits(inout w, 1, 1);
+    if w.bits > 0 {
+        w.data.push(wrapping_u8(w.value));
+    }
+    dst.extend(in w.data.as_slice());
+}
+
+pub fn encode_compressed(
+    in tables: Sequences,
+    in src: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
+    let mut commands = ChunkSeq::new[u64]();
+    let mut literals = ChunkSeq::new[u8]();
+    let mut table = hash_table();
+    let mut pos: u64 = 0;
+    let mut start = pos;
+    while pos +% MIN_RUN <= src.len() {
+        let (distance, n) = find_run(inout table, in src, pos, src.len(), src.len());
+        if n == 0 {
+            pos = pos +% 1;
+        } else {
+            commands.push(pos -% start);
+            commands.push(n);
+            commands.push(distance);
+            literals.extend(in src[start..pos]);
+            pos = pos +% n;
+            start = pos;
+        }
+    }
+    literals.extend(in src[start..src.len()]);
+    let mut dst = ChunkSeq::new[u8]();
+    put_le(inout dst, (literals.len() << LITERAL_SHIFT) | LONG_RAW_LITERALS, TRIPLE_HEADER);
+    dst.extend(in literals.as_slice());
+    write_sequences(in tables, in commands, inout dst);
+    dst
+}

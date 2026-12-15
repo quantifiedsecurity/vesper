@@ -4,6 +4,9 @@
 //
 // @export abi 4 options
 use self::checkpoint::parse_checkpoint_json as parse_checkpoint_json_impl;
+use self::fetch::{START, consistent_target, fetch_limit, fetch_next, push_u64_dec};
+use self::http::{http_feed, request_target};
+use self::timestamp::parse_time;
 use @vesper-std/unicode::norm::nfc_into;
 use @vesper-std/unicode::utf8::{INVALID_BASE, byte_len, code_point, decode_at, encode_into};
 use @vesper/crypto::{
@@ -19,48 +22,48 @@ const MAX_JSON_DEPTH_LIMIT: u64 = 128;
 const MAX_ROLES_LIMIT: u64 = 4096;
 const MAX_ROOT_UPDATES_LIMIT: u64 = 4096;
 
-const BYTE_TAB: u8 = 9;
-const BYTE_LF: u8 = 10;
-const BYTE_CR: u8 = 13;
-const BYTE_SPACE: u8 = 32;
+pub const BYTE_TAB: u8 = 9;
+pub const BYTE_LF: u8 = 10;
+pub const BYTE_CR: u8 = 13;
+pub const BYTE_SPACE: u8 = 32;
 const BYTE_QUOTE: u8 = 34;
 const BYTE_STAR: u8 = 42;
-const BYTE_PLUS: u8 = 43;
+pub const BYTE_PLUS: u8 = 43;
 const BYTE_COMMA: u8 = 44;
-const BYTE_DASH: u8 = 45;
-const BYTE_DOT: u8 = 46;
-const BYTE_SLASH: u8 = 47;
-const BYTE_ZERO: u8 = 48;
+pub const BYTE_DASH: u8 = 45;
+pub const BYTE_DOT: u8 = 46;
+pub const BYTE_SLASH: u8 = 47;
+pub const BYTE_ZERO: u8 = 48;
 const BYTE_ONE: u8 = 49;
-const BYTE_NINE: u8 = 57;
-const BYTE_COLON: u8 = 58;
+pub const BYTE_NINE: u8 = 57;
+pub const BYTE_COLON: u8 = 58;
 const BYTE_LT: u8 = 60;
 const BYTE_GT: u8 = 62;
 const BYTE_QUESTION: u8 = 63;
 const BYTE_AT: u8 = 64;
-const BYTE_UPPER_A: u8 = 65;
+pub const BYTE_UPPER_A: u8 = 65;
 const BYTE_UPPER_E: u8 = 69;
-const BYTE_UPPER_F: u8 = 70;
-const BYTE_UPPER_Z: u8 = 90;
+pub const BYTE_UPPER_F: u8 = 70;
+pub const BYTE_UPPER_Z: u8 = 90;
 const BYTE_LBRACKET: u8 = 91;
 const BYTE_BACKSLASH: u8 = 92;
 const BYTE_RBRACKET: u8 = 93;
 const BYTE_UNDERSCORE: u8 = 95;
-const BYTE_LOWER_A: u8 = 97;
+pub const BYTE_LOWER_A: u8 = 97;
 const BYTE_LOWER_B: u8 = 98;
 const BYTE_LOWER_E: u8 = 101;
-const BYTE_LOWER_F: u8 = 102;
+pub const BYTE_LOWER_F: u8 = 102;
 const BYTE_LOWER_N: u8 = 110;
 const BYTE_LOWER_R: u8 = 114;
-const BYTE_LOWER_T: u8 = 116;
+pub const BYTE_LOWER_T: u8 = 116;
 const BYTE_LOWER_U: u8 = 117;
-const BYTE_LOWER_Z: u8 = 122;
+pub const BYTE_LOWER_Z: u8 = 122;
 const BYTE_LBRACE: u8 = 123;
 const BYTE_PIPE: u8 = 124;
 const BYTE_RBRACE: u8 = 125;
 const BYTE_TILDE: u8 = 126;
 const BYTE_DEL: u8 = 127;
-const CASE_DIFF: u8 = 32;
+pub const CASE_DIFF: u8 = 32;
 
 // UTF-8 bytes for C1 controls (U+0080..=U+009F -> 0xC2 0x80..=0x9F) and
 // superscripts ¹ (U+00B9 -> 0xC2 0xB9), ² (U+00B2 -> 0xC2 0xB2), ³ (U+00B3 -> 0xC2 0xB3).
@@ -771,7 +774,7 @@ pub fn tuf_sha256_hex(in data: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
     r#out
 }
 
-const HEX_PAIR_STRIDE: u64 = 2;
+pub const HEX_PAIR_STRIDE: u64 = 2;
 
 pub fn tuf_hex_digest(in bytes: Slice[u8], inout dst: Slice[u8]) {
     let n = bytes.len();
@@ -1186,7 +1189,7 @@ pub fn tuf_check_checkpoint_invariants(
 // ---------------------------------------------------------------------------
 // OLPC canonical JSON checkpoint state serializer + SHA-256 checksum.
 
-const DEC_BASE: u64 = 10;
+pub const DEC_BASE: u64 = 10;
 
 fn push_str_bytes(inout r#out: ChunkSeq[u8], in s: Str) {
     let tb = s.as_bytes();
@@ -1225,45 +1228,7 @@ fn push_cjson_string(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], start: u64,
     r#out.push(BYTE_QUOTE);
 }
 
-const POW10_19: u64 = 10000000000000000000;
-
-fn push_u64_dec(inout r#out: ChunkSeq[u8], val: u64) {
-    if val == 0 {
-        r#out.push(BYTE_ZERO);
-        return;
-    }
-    let mut powers: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut p: u64 = 1;
-    loop {
-        powers.push(p);
-        if p >= POW10_19 || p > val {
-            break;
-        }
-        p = wrapping_mul(p, DEC_BASE);
-    }
-    let mut rem = val;
-    let mut started = false;
-    let mut idx = powers.len();
-    loop {
-        if idx == 0 {
-            break;
-        }
-        idx = wrapping_sub(idx, 1);
-        let place = at_u64(in powers, idx);
-        let mut digit: u8 = 0;
-        loop {
-            if rem < place {
-                break;
-            }
-            rem = wrapping_sub(rem, place);
-            digit = wrapping_add(digit, 1);
-        }
-        if digit > 0 || started {
-            started = true;
-            r#out.push(wrapping_add(BYTE_ZERO, digit));
-        }
-    }
-}
+pub const POW10_19: u64 = 10000000000000000000;
 
 fn push_u8_dec(inout r#out: ChunkSeq[u8], val: u8) {
     if val >= 100 {
@@ -3031,7 +2996,7 @@ pub fn tuf_decode_key(
 // is read from the canonical form of the whole document, whose `signed`
 // member is also the canonical payload the signatures cover.
 
-const ROOT_OK: u64 = 0;
+pub const ROOT_OK: u64 = 0;
 const ROOT_INVALID: u64 = 1;
 
 const ROLE_ROOT: u64 = 1;
@@ -3041,13 +3006,13 @@ const ROLE_TIMESTAMP: u64 = 4;
 const ROLE_DELEGATED_TARGETS: u64 = 5;
 
 // Layout of the `nums` output of `tuf_parse_root`.
-const ROOT_NUM_VERSION: u64 = 0;
-const ROOT_NUM_CONSISTENT: u64 = 1;
+pub const ROOT_NUM_VERSION: u64 = 0;
+pub const ROOT_NUM_CONSISTENT: u64 = 1;
 const ROOT_NUM_KEY_COUNT: u64 = 2;
 const ROOT_NUM_ROLE_COUNT: u64 = 3;
 const ROOT_NUM_PAYLOAD_LEN: u64 = 4;
 const ROOT_NUM_EXPIRES_LEN: u64 = 5;
-const ROOT_NUM_HEAD_WORDS: u64 = 6;
+pub const ROOT_NUM_HEAD_WORDS: u64 = 6;
 
 const U64_DECIMAL_DIGITS_MAX: u64 = 20;
 const ROOT_ROLE_FIELDS: u64 = 3;
@@ -3528,13 +3493,13 @@ pub fn tuf_parse_signatures(
 // raw document (a file name is not NFC-normalized as in the canonical form);
 // the canonical form supplies the signed payload and refuses floats.
 
-const META_OK: u64 = 0;
+pub const META_OK: u64 = 0;
 const META_INVALID: u64 = 1;
 
 const META_HAS_LENGTH: u64 = 1;
 const META_HAS_HASHES: u64 = 2;
-const META_HEAD_WORDS: u64 = 4;
-const META_ENTRY_WORDS: u64 = 5;
+pub const META_HEAD_WORDS: u64 = 4;
+pub const META_ENTRY_WORDS: u64 = 5;
 
 fn mt_scalar_end(in src: ChunkSeq[u8], pos: u64) -> u64 {
     let n = src.len();
@@ -3757,11 +3722,11 @@ pub fn tuf_parse_meta_role(
 // `expires`, `targets` map (`length`, `hashes.sha256`), and optional
 // `delegations` (`keys`, `roles`).
 
-const TGT_OK: u64 = 0;
+pub const TGT_OK: u64 = 0;
 const TGT_INVALID: u64 = 1;
 
-const TGT_HEAD_WORDS: u64 = 7;
-const TGT_ENTRY_WORDS: u64 = 3;
+pub const TGT_HEAD_WORDS: u64 = 7;
+pub const TGT_ENTRY_WORDS: u64 = 3;
 const TGT_KEY_WORDS: u64 = 2;
 const TGT_ROLE_WORDS: u64 = 6;
 
@@ -4319,7 +4284,7 @@ const EXP_MILLI: u64 = 1000000;
 const EXP_MICRO: u64 = 1000;
 const EXP_MILLI_DIGITS: u64 = 3;
 const EXP_MICRO_DIGITS: u64 = 6;
-const EXP_NANO_DIGITS: u64 = 9;
+pub const EXP_NANO_DIGITS: u64 = 9;
 
 pub fn tuf_expires_precision(nanos_abs: u64) -> u64 {
     if nanos_abs == 0 {
@@ -4331,6 +4296,114 @@ pub fn tuf_expires_precision(nanos_abs: u64) -> u64 {
     } else {
         EXP_NANO_DIGITS
     }
+}
+
+// The first output word contains two's complement Unix seconds and
+// the second holds nanoseconds since the beginning of that second.
+pub fn tuf_parse_time(in raw: Slice[u8], inout instant: Slice[u64]) -> bool {
+    parse_time(in raw, inout instant)
+}
+
+// HTTP/1.1 sans-I/O boundary. Each response starts with a zeroed
+// decoder. The caller keeps scratch between reads and discards all
+// previously returned body fragments on a terminal error.
+pub copy struct HttpDecoder {
+    phase: u64,
+    status: u64,
+    lines: u64,
+    header_bytes: u64,
+    line_len: u64,
+    received: u64,
+    remaining: u64,
+    has_length: bool,
+    chunked: bool
+}
+
+pub fn tuf_http_get(in path: Str, in host: Str, port: u64) -> ChunkSeq[u8] {
+    let mut request = ChunkSeq::new[u8]();
+    if request_target(in path, in host, port) {
+        push_str_bytes(inout request, in "GET ");
+        push_str_bytes(inout request, in path);
+        push_str_bytes(inout request, in " HTTP/1.1\r\nHost: ");
+        push_str_bytes(inout request, in host);
+        request.push(BYTE_COLON);
+        push_u64_dec(inout request, port);
+        push_str_bytes(
+            inout request,
+            in "\r\nConnection: close\r\nUser-Agent: vesper-loom-tuf/0.1\r\n\r\n"
+        );
+    }
+    request
+}
+
+pub fn tuf_http_feed(
+    inout decoder: HttpDecoder,
+    inout scratch: Slice[u8],
+    in chunk: Slice[u8],
+    limit: u64,
+    inout body: ChunkSeq[u8]
+) -> u64 {
+    http_feed(inout decoder, inout scratch, in chunk, limit, inout body)
+}
+
+// A fetch plan determines only what to stage. It never authorizes
+// target bytes or changes checkpoint floors.
+pub copy struct FetchPlan {
+    phase: u64,
+    root_version: u64,
+    rotations: u64,
+    metadata_left: u64,
+    max_bytes: u64,
+    target_limit: u64,
+    files_left: u64,
+    roles: u64,
+    cursor: u64,
+    consistent: bool
+}
+
+// Check the caller's existing root before copying or parsing it. It
+// counts toward the per-file bound but consumes no remote staging bytes.
+// Each plan fetches one artifact, so its limit stays fixed.
+pub fn tuf_fetch_start(
+    initial_root_bytes: u64,
+    metadata_file_bytes: u64,
+    metadata_total_bytes: u64,
+    target_bytes: u64,
+    targets_total_bytes: u64,
+    files: u64,
+    roles: u64,
+    root_updates: u64
+) -> Option[FetchPlan] {
+    if initial_root_bytes > metadata_file_bytes {
+        return Option::None;
+    }
+    Option::Some(FetchPlan {
+        phase: START,
+        root_version: 0,
+        rotations: root_updates,
+        metadata_left: metadata_total_bytes,
+        max_bytes: fetch_limit(metadata_file_bytes, metadata_total_bytes),
+        target_limit: fetch_limit(target_bytes, targets_total_bytes),
+        files_left: files,
+        roles,
+        cursor: 0,
+        consistent: false
+    })
+}
+
+pub fn tuf_fetch_next(
+    inout plan: FetchPlan,
+    in target: Str,
+    in document: ChunkSeq[u8],
+    missing: bool,
+    inout pending: ChunkSeq[u8],
+    inout path: ChunkSeq[u8]
+) -> u64 eff [Ffi[Crypto]] {
+    fetch_next(inout plan, in target, in document, missing, inout pending, inout path)
+}
+
+pub fn tuf_consistent_target(in target: Str, in digest: Slice[u8]) -> ChunkSeq[u8] {
+    consistent_target(in target, in digest)
 }
 
 const ROOT_CHAIN_OK: u64 = 0;

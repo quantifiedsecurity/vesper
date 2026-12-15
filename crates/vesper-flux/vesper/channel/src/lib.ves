@@ -1,0 +1,196 @@
+// @export abi 4
+// TLS 1.3 over Linux Pulse, one outstanding Kafka request at a time.
+use @vesper/flux-pulse::{
+    Socket, SocketError, LENGTH_SIZE, kafka_request_id, kafka_response_size, socket_attach,
+    socket_close, socket_read, socket_write
+};
+use @vesper/flux-tls::{
+    TlsClient, TlsError, tls_client, tls_close, tls_closed, tls_connected, tls_drain, tls_feed,
+    tls_send
+};
+
+const READ_CHUNK: u64 = 4096;
+
+pub copy enum ChannelError {
+    ChannelTransport {
+        error: SocketError
+    },
+    ChannelTls {
+        error: TlsError
+    }
+}
+
+pub struct Channel {
+    socket: Socket,
+    client: TlsClient
+}
+
+fn flush(inout channel: Channel) eff [Ffi[PulseSys], Fail[SocketError]] {
+    let records = tls_drain(inout channel.client);
+    socket_write(inout channel.socket, in records.as_slice());
+}
+
+fn receive(
+    inout channel: Channel
+) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
+    if tls_closed(in channel.client) {
+        Fail::raise(SocketError::SocketEof);
+    }
+    let wire = socket_read(inout channel.socket, READ_CHUNK);
+    let plaintext = tls_feed(inout channel.client, in wire.as_slice());
+    // A handshake flight, key update or close_notify may queue a response.
+    flush(inout channel);
+    plaintext
+}
+
+fn handshake(
+    inout channel: Channel
+) eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
+    flush(inout channel);
+    loop {
+        if tls_connected(in channel.client) {
+            return;
+        }
+        let early = receive(inout channel);
+        if early.try_get(0) != Option::None {
+            Fail::raise(SocketError::BadResponse);
+        }
+    }
+}
+
+fn exchange(
+    inout channel: Channel,
+    in request: Slice[u8],
+    max_response: u64
+) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
+    let correlation = kafka_request_id(in request);
+    tls_send(inout channel.client, in request);
+    flush(inout channel);
+    let mut first = ChunkSeq::new[u8]();
+    while first.len() < LENGTH_SIZE {
+        let data = receive(inout channel);
+        first.extend(in data.as_slice());
+    }
+    let size = kafka_response_size(in first.as_slice(), max_response);
+    let mut body = ChunkSeq::new[u8]();
+    body.extend(in first[(LENGTH_SIZE)..first.len()]);
+    while body.len() < size {
+        let data = receive(inout channel);
+        if data.len() > size -% body.len() {
+            Fail::raise(SocketError::BadResponse);
+        }
+        body.extend(in data.as_slice());
+    }
+    if body.len() != size || body.as_slice().try_read_u32_be(0) != Option::Some(correlation) {
+        Fail::raise(SocketError::BadResponse);
+    }
+    body
+}
+
+// Erase keys and release Pulse's driver and poller. The descriptor still
+// belongs to the caller. Attempt close_notify only on a clean shutdown.
+fn retire(inout channel: Channel, notify: bool) eff [Ffi[PulseSys], Ffi[Crypto]] {
+    let ready = handle Fail[TlsError] in {
+        tls_close(inout channel.client);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if ready && notify {
+        handle Fail[SocketError] in {
+            flush(inout channel);
+        } with {
+            return value => value,
+            raise(_, _) => (),
+        };
+    }
+    socket_close(inout channel.socket);
+}
+
+pub fn channel_close(inout channel: Channel) eff [Ffi[PulseSys], Ffi[Crypto]] {
+    retire(inout channel, true);
+}
+
+// Borrow an already connected TCP descriptor. A failed handshake closes
+// the Pulse handle before returning the specific transport or TLS error.
+pub fn channel_open(
+    fd: i32,
+    timeout_ms: i32,
+    in host: Slice[u8],
+    in pinned_der: Slice[u8],
+    in pinned_public: Slice[u8]
+) -> Channel eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+    let mut socket = handle Fail[SocketError] in {
+        socket_attach(fd, timeout_ms)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelTransport { error }),
+    };
+    let startup: Result[TlsClient, TlsError] = handle Fail[TlsError] in {
+        tls_client(in host, in host[0..0], in pinned_der, in pinned_public)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let client = match startup {
+        Result::Ok(value) => value,
+        Result::Err(error) => {
+            socket_close(inout socket);
+            Fail::raise(ChannelError::ChannelTls { error })
+        },
+    };
+    let mut channel = Channel { socket, client };
+    let _ = drive(inout channel, true, in host[0..0], 0);
+    channel
+}
+
+// Includes the Kafka response header, excludes the signed length prefix.
+// A partial transfer leaves the framing ambiguous. Never reuse that stream.
+pub fn channel_call(
+    inout channel: Channel,
+    in request: Slice[u8],
+    max_response: u64
+) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+    drive(inout channel, false, in request, max_response)
+}
+
+fn drive_transport(
+    inout channel: Channel,
+    opening: bool,
+    in request: Slice[u8],
+    max_response: u64
+) -> Result[ChunkSeq[u8], ChannelError] eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError]] {
+    handle Fail[SocketError] in {
+        if opening {
+            handshake(inout channel);
+            ChunkSeq::new[u8]()
+        } else {
+            exchange(inout channel, in request, max_response)
+        }
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(ChannelError::ChannelTransport { error }),
+    }
+}
+
+fn drive(
+    inout channel: Channel,
+    opening: bool,
+    in request: Slice[u8],
+    max_response: u64
+) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+    let outcome: Result[ChunkSeq[u8], ChannelError] = handle Fail[TlsError] in {
+        drive_transport(inout channel, opening, in request, max_response)
+    } with {
+        return value => value,
+        raise(error, _) => Result::Err(ChannelError::ChannelTls { error }),
+    };
+    match outcome {
+        Result::Ok(value) => value,
+        Result::Err(error) => {
+            retire(inout channel, false);
+            Fail::raise(error)
+        },
+    }
+}

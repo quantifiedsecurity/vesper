@@ -1,0 +1,100 @@
+// RFC 1952 gzip member. Kafka uses a single member, matching GzDecoder.
+use self::CompressionError;
+use self::compression::{
+    WORD, MAX_WORD, OCTET, SHORT_OFFSET_MAX, put_le, read_le, byte_at, require_bytes
+};
+use self::deflate::{inflate, deflate_encode};
+
+const MAGIC_METHOD: u64 = 0x088b1f;
+const METHOD_END: u64 = 3;
+const HEADER_LENGTH: u64 = 10;
+const FHCRC: u64 = 2;
+const FEXTRA: u64 = 4;
+const FNAME: u64 = 8;
+const FCOMMENT: u64 = 16;
+const RESERVED_FLAGS: u64 = 224;
+const OS_UNKNOWN: u8 = 255;
+const EXTRA_LEN_BYTES: u64 = 2;
+const HEADER_CRC_BYTES: u64 = 2;
+const CRC_POLYNOMIAL: u64 = 0xedb88320;
+const CRC_TABLE_SIZE: u64 = 256;
+
+// IEEE CRC32. Kafka's outer batch checksum uses a different polynomial.
+fn crc(in src: Slice[u8]) -> u64 {
+    let mut table = ChunkSeq::new[u64]();
+    for i in 0..CRC_TABLE_SIZE {
+        let mut v = i;
+        for j in 0..OCTET {
+            v = if (v & 1) == 0 {
+                v >> 1
+            } else {
+                (v >> 1) ^ CRC_POLYNOMIAL
+            };
+        }
+        table.push(v);
+    }
+    let mut state = MAX_WORD;
+    for i in 0..src.len() {
+        let key = (state ^ byte_at(in src, i)) & (CRC_TABLE_SIZE -% 1);
+        state = (state >> OCTET) ^ table.try_get(key).unwrap_or(0);
+    }
+    state ^ MAX_WORD
+}
+
+pub fn gzip_encode(in src: Slice[u8]) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::new[u8]();
+    put_le(inout dst, MAGIC_METHOD, METHOD_END);
+    dst.resize(HEADER_LENGTH -% 1, 0);
+    dst.push(OS_UNKNOWN);
+    let compressed = deflate_encode(in src);
+    dst.extend(in compressed.as_slice());
+    put_le(inout dst, crc(in src), WORD);
+    put_le(inout dst, src.len(), WORD);
+    dst
+}
+
+fn skip_text(in src: Slice[u8], start: u64) -> u64 eff [Fail[CompressionError]] {
+    let mut at = start;
+    while at < src.len() {
+        if byte_at(in src, at) == 0 {
+            return at +% 1;
+        }
+        at = at +% 1;
+    }
+    Fail::raise(CompressionError::CorruptBatch)
+}
+
+pub fn gzip_decode(in src: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
+    require_bytes(in src, 0, HEADER_LENGTH);
+    let flags = byte_at(in src, METHOD_END);
+    if read_le(in src, 0, METHOD_END) != MAGIC_METHOD || (flags & RESERVED_FLAGS) != 0 {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    let mut at = HEADER_LENGTH;
+    if (flags & FEXTRA) != 0 {
+        let n = read_le(in src, at, EXTRA_LEN_BYTES);
+        at = at +% EXTRA_LEN_BYTES;
+        require_bytes(in src, at, n);
+        at = at +% n;
+    }
+    if (flags & FNAME) != 0 {
+        at = skip_text(in src, at);
+    }
+    if (flags & FCOMMENT) != 0 {
+        at = skip_text(in src, at);
+    }
+    if (flags & FHCRC) != 0 {
+        let expected = read_le(in src, at, HEADER_CRC_BYTES);
+        if (crc(in src[0..at]) & SHORT_OFFSET_MAX) != expected {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        at = at +% HEADER_CRC_BYTES;
+    }
+    let dst = inflate(in src, inout at, limit);
+    let expected = read_le(in src, at, WORD);
+    let size = read_le(in src, at +% WORD, WORD);
+    if (dst.len() & MAX_WORD) != size || crc(in dst.as_slice()) != expected {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    dst
+}

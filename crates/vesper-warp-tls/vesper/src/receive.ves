@@ -1,0 +1,376 @@
+// Authenticated packet payloads, one receiver per encryption level.
+// This bounded path carries one configured stream. ACK recovery, token
+// storage and connection ID management belong to the owning endpoint.
+use self::{
+    BufferError, MAX_FLIGHT, Reassembler, reassembler_insert, reassembler_new, reassembler_read_into
+};
+use self::params::VARINT_MAX;
+use @vesper/crypto::zeros;
+use @vesper/warp::{
+    FrameErr, FrameW, PktType, RecvErr, RecvFlags, RecvSt, frame_parse_at, recv_buf_insert,
+    recv_buf_new, recv_buf_read, recv_stream_check_data
+};
+
+const WORD_BITS: u64 = 64;
+const UNIDIRECTIONAL: u64 = 2;
+const SERVER_INITIATED: u64 = 1;
+
+pub copy enum ReceiveError {
+    WrongStream,
+    WrongSender,
+    UnsupportedFrame,
+    ReceiverFailed
+}
+
+pub struct Receiver {
+    packet_type: PktType,
+    from_server: bool,
+    stream_id: u64,
+    stream: RecvSt,
+    flags: RecvFlags,
+    data: ChunkSeq[u8],
+    have: ChunkSeq[u64],
+    fragments: Reassembler,
+    crypto: ChunkSeq[u8],
+    response: ChunkSeq[u8],
+    confirmed: bool,
+    finished: bool,
+    failed: bool
+}
+
+// stream_limit is local receive credit for this single stream, capped
+// by the caller's remaining connection credit. Never allocate based on
+// a peer-provided offset or a MAX_STREAM_DATA frame.
+pub fn receiver_new(
+    packet_type: PktType,
+    from_server: bool,
+    stream_id: u64,
+    stream_limit: u64,
+    max_ranges: u64
+) -> Receiver eff [Fail[BufferError]] {
+    if stream_id > VARINT_MAX || stream_limit > VARINT_MAX {
+        Fail::raise(BufferError::InvalidBounds);
+    }
+    let cap = if packet_type == PktType::Initial || packet_type == PktType::Handshake {
+        0
+    } else {
+        stream_limit
+    };
+    let words = (cap +% (WORD_BITS -% 1)) / WORD_BITS;
+    let mut have = ChunkSeq::with_capacity[u64](words);
+    have.resize(words, 0);
+    Receiver {
+        packet_type,
+        from_server,
+        stream_id,
+        stream: recv_buf_new(cap),
+        flags: RecvFlags {
+            has_final_size: false,
+            final_size: 0,
+            reset: false,
+            reset_read: false,
+            all_read: false
+        },
+        data: zeros(cap),
+        have,
+        fragments: reassembler_new(MAX_FLIGHT, max_ranges),
+        crypto: ChunkSeq::new[u8](),
+        response: ChunkSeq::new[u8](),
+        confirmed: false,
+        finished: false,
+        failed: false
+    }
+}
+
+fn flow_control() eff [Fail[RecvErr]] {
+    Fail::raise(RecvErr::FlowControl);
+}
+
+fn empty_payload() eff [Fail[FrameErr]] {
+    Fail::raise(FrameErr::EmptyPayload);
+}
+
+fn over_limit(end: u64) eff [Fail[BufferError]] {
+    Fail::raise(BufferError::BufferExceeded { end, limit: MAX_FLIGHT });
+}
+
+// The sender of STREAM needs a sending part. For MAX_STREAM_DATA
+// the peer granting credit must instead have a receiving part.
+fn check_stream(id: u64, expected: u64, sending_server: bool) eff [Fail[ReceiveError]] {
+    if id != expected {
+        Fail::raise(ReceiveError::WrongStream);
+    }
+    let initiated_by_server = (id & SERVER_INITIATED) != 0;
+    if (id & UNIDIRECTIONAL) != 0 && initiated_by_server != sending_server {
+        Fail::raise(ReceiveError::WrongSender);
+    }
+}
+
+fn stream_data(
+    inout rx: Receiver,
+    stream_id: u64,
+    offset: u64,
+    in data: Slice[u8],
+    fin: bool
+) eff [Fail[RecvErr], Fail[ReceiveError]] {
+    check_stream(stream_id, rx.stream_id, rx.from_server);
+    let end = recv_stream_check_data(
+        offset,
+        data.len(),
+        fin,
+        rx.flags,
+        rx.stream.highest,
+        rx.stream.cap
+    );
+    let accepted = recv_buf_insert(
+        inout rx.stream,
+        inout rx.data.as_slice_mut(),
+        inout rx.have.as_slice_mut(),
+        offset,
+        in data
+    );
+    if !accepted {
+        flow_control();
+    }
+    if fin {
+        rx.flags.has_final_size = true;
+        rx.flags.final_size = end;
+    }
+}
+
+fn deliver_stream(inout rx: Receiver) {
+    let start = rx.stream.read;
+    let end = rx.stream.contig;
+    if end > start {
+        rx.response.resize(end, 0);
+        let _ = recv_buf_read(
+            inout rx.stream,
+            in rx.data.as_slice(),
+            inout rx.have.as_slice_mut(),
+            inout rx.response[start..end]
+        );
+    }
+    rx.finished = rx.flags.has_final_size && rx.stream.read == rx.flags.final_size;
+}
+
+// A protocol error is terminal. Publish newly contiguous bytes and FIN
+// only after every frame in the authenticated packet has been accepted.
+pub fn receiver_packet(
+    inout rx: Receiver,
+    in payload: Slice[u8]
+) eff [Fail[FrameErr], Fail[BufferError], Fail[RecvErr], Fail[ReceiveError]] {
+    if rx.failed {
+        Fail::raise(ReceiveError::ReceiverFailed);
+    }
+    rx.failed = true;
+    if payload.try_get(0) == Option::None {
+        empty_payload();
+    }
+    if rx.packet_type == PktType::ZeroRtt && rx.from_server {
+        Fail::raise(ReceiveError::WrongSender);
+    }
+    let mut at: u64 = 0;
+    let mut confirmed = rx.confirmed;
+    while at < payload.len() {
+        let parsed = frame_parse_at(in payload, at, rx.packet_type);
+        at = parsed.end;
+        match parsed.f {
+            FrameW::Crypto { offset, data } => {
+                if offset > MAX_FLIGHT || data.len > MAX_FLIGHT -% offset {
+                    over_limit(offset +% data.len);
+                }
+                reassembler_insert(inout rx.fragments, offset, in payload[data.start..at]);
+            },
+            FrameW::Stream { stream_id, offset, data, fin, .. } => {
+                stream_data(inout rx, stream_id, offset, in payload[data.start..at], fin);
+            },
+            // StreamPath consumes grants on the sending half. Never
+            // increase this receiver's own limits from a peer frame.
+            FrameW::MaxData { .. } => {},
+            FrameW::MaxStreamData { stream_id, .. } => {
+                check_stream(stream_id, rx.stream_id, !rx.from_server);
+            },
+            FrameW::HandshakeDone => {
+                if !rx.from_server {
+                    Fail::raise(ReceiveError::WrongSender);
+                }
+                confirmed = true;
+            },
+            FrameW::NewToken { .. } => {
+                if !rx.from_server {
+                    Fail::raise(ReceiveError::WrongSender);
+                }
+            },
+            FrameW::Padding { .. } | FrameW::Ping => {},
+            FrameW::Ack { .. } | FrameW::NewConnectionId { .. } => {},
+            _ => Fail::raise(ReceiveError::UnsupportedFrame),
+        }
+    }
+    let _ = reassembler_read_into(inout rx.fragments, inout rx.crypto);
+    deliver_stream(inout rx);
+    rx.confirmed = confirmed;
+    rx.failed = false;
+}
+
+test {
+    copy enum Outcome {
+        AcceptedPacket,
+        FrameFailure,
+        BufferFailure,
+        ReceiverFailure,
+        FinalSizeFailure,
+        FlowFailure
+    }
+
+    fn receive(inout rx: Receiver, in bytes: Str) -> Outcome {
+        handle Fail[FrameErr] in {
+            handle Fail[BufferError] in {
+                handle Fail[RecvErr] in {
+                    handle Fail[ReceiveError] in {
+                        receiver_packet(inout rx, in bytes.as_bytes());
+                        Outcome::AcceptedPacket
+                    } with {
+                        return value => value,
+                        raise(_, _) => Outcome::ReceiverFailure,
+                    }
+                } with {
+                    return value => value,
+                    raise(e, _) => match e {
+                        RecvErr::FinalSize => Outcome::FinalSizeFailure,
+                        RecvErr::FlowControl => Outcome::FlowFailure,
+                        _ => Outcome::FrameFailure,
+                    },
+                }
+            } with {
+                return value => value,
+                raise(_, _) => Outcome::BufferFailure,
+            }
+        } with {
+            return value => value,
+            raise(_, _) => Outcome::FrameFailure,
+        }
+    }
+
+    fn test_crypto_frames_reassemble_across_packets() -> bool {
+        handle Fail[BufferError] in {
+            let mut rx = receiver_new(PktType::Initial, true, 0, 0, 2);
+            let suffix = receive(inout rx, in "\x00\x01\x02\x00\x00\x00\x00\x06\x03\x03def");
+            let gap = rx.crypto.len();
+            let prefix = receive(inout rx, in "\x06\x00\x03abc");
+            let repeat = receive(inout rx, in "\x06\x03\x03def");
+            suffix == Outcome::AcceptedPacket
+                && gap == 0
+                && prefix == Outcome::AcceptedPacket
+                && repeat == Outcome::AcceptedPacket
+                && rx.crypto.as_slice().eq(in "abcdef".as_bytes())
+                && rx.fragments.buffered == 0
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_fin_waits_for_stream_gaps() -> bool {
+        handle Fail[BufferError] in {
+            let mut rx = receiver_new(PktType::OneRtt, true, 4, 6, 2);
+            let tail = receive(inout rx, in "\x1e\x0f\x04\x03\x03def");
+            let blocked = rx.confirmed && !rx.finished && rx.response.len() == 0;
+            let head = receive(inout rx, in "\x0a\x04\x02ab\x00");
+            let partial = !rx.finished && rx.response.as_slice().eq(in "ab".as_bytes());
+            let fill = receive(inout rx, in "\x0c\x04\x02c");
+            let repeat = receive(inout rx, in "\x0f\x04\x03\x03def");
+            tail == Outcome::AcceptedPacket
+                && head == Outcome::AcceptedPacket
+                && blocked
+                && partial
+                && fill == Outcome::AcceptedPacket
+                && repeat == Outcome::AcceptedPacket
+                && rx.finished
+                && rx.response.as_slice().eq(in "abcdef".as_bytes())
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_stream_flow_control_and_final_size() -> bool {
+        handle Fail[BufferError] in {
+            let mut rx = receiver_new(PktType::OneRtt, true, 0, 5, 2);
+            let fin = receive(inout rx, in "\x09\x00xyz");
+            let inconsistent = receive(inout rx, in "\x09\x00xy");
+            let mut short = receiver_new(PktType::OneRtt, true, 0, 2, 2);
+            let overflow = receive(inout short, in "\x0c\x00\x02x");
+            fin == Outcome::AcceptedPacket
+                && rx.finished
+                && inconsistent == Outcome::FinalSizeFailure
+                && overflow == Outcome::FlowFailure
+                && short.response.len() == 0
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_wrong_space_direction_and_stream() -> bool {
+        handle Fail[BufferError] in {
+            let mut handshake = receiver_new(PktType::Handshake, true, 0, 8, 2);
+            let mut sender = receiver_new(PktType::OneRtt, false, 0, 8, 2);
+            let mut wrong = receiver_new(PktType::OneRtt, true, 0, 8, 2);
+            let mut uni = receiver_new(PktType::OneRtt, true, 2, 8, 2);
+            receive(inout handshake, in "\x09\x00xyz") == Outcome::FrameFailure
+                && receive(inout sender, in "\x1e") == Outcome::ReceiverFailure
+                && receive(inout wrong, in "\x09\x04xyz") == Outcome::ReceiverFailure
+                && receive(inout uni, in "\x09\x02xyz") == Outcome::ReceiverFailure
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_peer_credit_shares_a_packet_with_stream_data() -> bool {
+        handle Fail[BufferError] in {
+            let mut rx = receiver_new(PktType::OneRtt, true, 4, 3, 2);
+            let update = receive(inout rx, in "\x10\x20\x0a\x04\x02ab\x11\x04\x10");
+            let credit_did_not_raise_our_limit = receive(inout rx, in "\x0c\x04\x02cd");
+            update == Outcome::AcceptedPacket
+                && rx.response.as_slice().eq(in "ab".as_bytes())
+                && credit_did_not_raise_our_limit == Outcome::FlowFailure
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_credit_requires_a_receiving_part() -> bool {
+        handle Fail[BufferError] in {
+            let mut client = receiver_new(PktType::OneRtt, true, 2, 0, 2);
+            let mut server = receiver_new(PktType::OneRtt, false, 3, 0, 2);
+            let mut wrong = receiver_new(PktType::OneRtt, true, 3, 8, 2);
+            let mut other = receiver_new(PktType::OneRtt, true, 0, 8, 2);
+            receive(inout client, in "\x11\x02\x20") == Outcome::AcceptedPacket
+                && receive(inout server, in "\x11\x03\x20") == Outcome::AcceptedPacket
+                && receive(inout wrong, in "\x11\x03\x20") == Outcome::ReceiverFailure
+                && receive(inout other, in "\x11\x04\x20") == Outcome::ReceiverFailure
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_invalid_packet_is_terminal_and_publishes_nothing() -> bool {
+        handle Fail[BufferError] in {
+            let mut rx = receiver_new(PktType::OneRtt, true, 0, 8, 2);
+            let bad = receive(inout rx, in "\x1e\x0b\x00\x01x\x06\x01");
+            let after = receive(inout rx, in "\x01");
+            bad == Outcome::FrameFailure
+                && after == Outcome::ReceiverFailure
+                && rx.failed
+                && !rx.confirmed
+                && !rx.finished
+                && rx.response.len() == 0
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+}

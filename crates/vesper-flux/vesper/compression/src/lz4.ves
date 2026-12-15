@@ -1,0 +1,297 @@
+// LZ4 frame v1 and block format. Emit independent 64 KiB blocks, decode
+// both independent and linked histories with optional size and checksums.
+use self::CompressionError;
+use self::compression::{
+    MIN_RUN, WORD, SHORT_OFFSET_MAX, OCTET, require_room, require_bytes, put_le, read_le, byte_at,
+    hash_table, find_run, match_copy
+};
+
+// XXH32, seed zero, as required by the frame format.
+const PRIME1: u32 = 2654435761;
+const PRIME2: u32 = 2246822519;
+const PRIME3: u32 = 3266489917;
+const PRIME4: u32 = 668265263;
+const PRIME5: u32 = 374761393;
+const STRIPE: u64 = 16;
+const ROUND_ROT: u32 = 13;
+const LANE2_ROT: u32 = 7;
+const LANE3_ROT: u32 = 12;
+const LANE4_ROT: u32 = 18;
+const WORD_ROT: u32 = 17;
+const BYTE_ROT: u32 = 11;
+const MIX_A: u32 = 15;
+const MIX_B: u32 = 13;
+const MIX_C: u32 = 16;
+const LANE_BITS: u32 = 32;
+
+fn rotate_left_u32(word: u32, n: u32) -> u32 {
+    wrapping_shl_u32(word, n) | wrapping_shr_u32(word, LANE_BITS -% n)
+}
+
+fn lane(acc: u32, in src: Slice[u8], at: u64) -> u32 {
+    let word = src.try_read_u32_le(at).unwrap_or(0);
+    rotate_left_u32(acc +% (word *% PRIME2), ROUND_ROT) *% PRIME1
+}
+
+fn checksum(in src: Slice[u8]) -> u64 {
+    let mut at: u64 = 0;
+    let mut h = PRIME5;
+    if src.len() >= STRIPE {
+        let mut a = PRIME1 +% PRIME2;
+        let mut b = PRIME2;
+        let mut c: u32 = 0;
+        let mut d: u32 = 0 -% PRIME1;
+        while at +% STRIPE <= src.len() {
+            a = lane(a, in src, at);
+            b = lane(b, in src, at +% WORD);
+            c = lane(c, in src, at +% WORD +% WORD);
+            d = lane(d, in src, at +% STRIPE -% WORD);
+            at = at +% STRIPE;
+        }
+        h = rotate_left_u32(a, 1)
+            +% rotate_left_u32(b, LANE2_ROT)
+            +% rotate_left_u32(c, LANE3_ROT)
+            +% rotate_left_u32(d, LANE4_ROT);
+    }
+    h = h +% wrapping_u32(src.len());
+    while at +% WORD <= src.len() {
+        let word = src.try_read_u32_le(at).unwrap_or(0);
+        h = rotate_left_u32(h +% word *% PRIME3, WORD_ROT) *% PRIME4;
+        at = at +% WORD;
+    }
+    while at < src.len() {
+        h = rotate_left_u32(h +% wrapping_u32(byte_at(in src, at)) *% PRIME5, BYTE_ROT) *% PRIME1;
+        at = at +% 1;
+    }
+    h = (h ^ (h >> MIX_A)) *% PRIME2;
+    h = (h ^ (h >> MIX_B)) *% PRIME3;
+    widen_u64(h ^ (h >> MIX_C))
+}
+
+const MAGIC: u64 = 0x184d2204;
+const LEGACY_MAGIC: u64 = 0x184c2102;
+const LEGACY_BLOCK_MAX: u64 = 8388608;
+const VERSION: u64 = 0x40;
+const VERSION_RESERVED_DICT: u64 = 0xc3;
+const INDEPENDENT: u64 = 0x20;
+const BLOCK_CHECK: u64 = 0x10;
+const HAS_SIZE: u64 = 0x08;
+const CONTENT_CHECK: u64 = 0x04;
+const SIZE_WIDTH: u64 = 8;
+const BD_RESERVED: u64 = 0x8f;
+const BD_64K: u64 = 0x40;
+const BD_STEP: u64 = 0x10;
+const BLOCK_GROWTH_BITS: u64 = 2;
+const BLOCK_SIZE: u64 = 65536;
+const RAW_BLOCK: u64 = 0x80000000;
+const HEADER_FIELDS: u64 = 2;
+const OFFSET_SIZE: u64 = 2;
+const NIBBLE_BITS: u64 = 4;
+const NIBBLE_MAX: u64 = 15;
+const EXTEND_LEN: u64 = 255;
+const LAST_LITERALS: u64 = 5;
+const LAST_MATCH_START: u64 = 12;
+
+fn nibble(n: u64) -> u64 {
+    if n < NIBBLE_MAX { n } else { NIBBLE_MAX }
+}
+
+fn put_length(inout dst: ChunkSeq[u8], n: u64) {
+    if n >= NIBBLE_MAX {
+        let mut extra = n -% NIBBLE_MAX;
+        while extra >= EXTEND_LEN {
+            dst.push(wrapping_u8(EXTEND_LEN));
+            extra = extra -% EXTEND_LEN;
+        }
+        dst.push(wrapping_u8(extra));
+    }
+}
+
+fn encode_block(in src: Slice[u8]) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::new[u8]();
+    let mut table = hash_table();
+    let mut at: u64 = 0;
+    let mut first = at;
+    while at +% LAST_MATCH_START <= src.len() {
+        let (distance, n) = find_run(
+            inout table,
+            in src,
+            at,
+            src.len() -% LAST_LITERALS,
+            SHORT_OFFSET_MAX
+        );
+        if n == 0 {
+            at = at +% 1;
+        } else {
+            let literals = at -% first;
+            dst.push(wrapping_u8((nibble(literals) << NIBBLE_BITS) | nibble(n -% MIN_RUN)));
+            put_length(inout dst, literals);
+            dst.extend(in src[first..at]);
+            put_le(inout dst, distance, OFFSET_SIZE);
+            put_length(inout dst, n -% MIN_RUN);
+            at = at +% n;
+            first = at;
+        }
+    }
+    let tail = src.len() -% first;
+    dst.push(wrapping_u8(nibble(tail) << NIBBLE_BITS));
+    put_length(inout dst, tail);
+    dst.extend(in src[first..src.len()]);
+    dst
+}
+
+pub fn encode_frame(in src: Slice[u8]) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::new[u8]();
+    put_le(inout dst, MAGIC, WORD);
+    dst.push(wrapping_u8(VERSION | INDEPENDENT));
+    dst.push(wrapping_u8(BD_64K));
+    let check = checksum(in dst[(WORD)..WORD +% HEADER_FIELDS]);
+    dst.push(wrapping_u8(check >> OCTET));
+    let mut at: u64 = 0;
+    while at < src.len() {
+        let n = if src.len() -% at < BLOCK_SIZE {
+            src.len() -% at
+        } else {
+            BLOCK_SIZE
+        };
+        let block = encode_block(in src[at..at +% n]);
+        if block.len() >= n {
+            put_le(inout dst, RAW_BLOCK | n, WORD);
+            dst.extend(in src[at..at +% n]);
+        } else {
+            put_le(inout dst, block.len(), WORD);
+            dst.extend(in block.as_slice());
+        }
+        at = at +% n;
+    }
+    put_le(inout dst, 0, WORD);
+    dst
+}
+
+fn length(in src: Slice[u8], inout at: u64, initial: u64) -> u64 eff [Fail[CompressionError]] {
+    let mut n = initial;
+    if initial == NIBBLE_MAX {
+        loop {
+            require_bytes(in src, at, 1);
+            let b = byte_at(in src, at);
+            at = at +% 1;
+            n = n +% b;
+            if b < EXTEND_LEN {
+                break;
+            }
+        }
+    }
+    n
+}
+
+fn decode_block(
+    inout dst: ChunkSeq[u8],
+    in src: Slice[u8],
+    floor: u64,
+    limit: u64
+) eff [Fail[CompressionError]] {
+    let mut at: u64 = 0;
+    loop {
+        require_bytes(in src, at, 1);
+        let token = byte_at(in src, at);
+        at = at +% 1;
+        let literals = length(in src, inout at, token >> NIBBLE_BITS);
+        require_bytes(in src, at, literals);
+        require_room(dst.len(), literals, limit);
+        dst.extend(in src[at..at +% literals]);
+        at = at +% literals;
+        if at == src.len() {
+            break;
+        }
+        let distance = read_le(in src, at, OFFSET_SIZE);
+        at = at +% OFFSET_SIZE;
+        let n = length(in src, inout at, token & NIBBLE_MAX) +% MIN_RUN;
+        match_copy(inout dst, floor, distance, n, limit);
+    }
+}
+
+fn frame_header(in src: Slice[u8]) -> (u64, u64, u64, u64) eff [Fail[CompressionError]] {
+    let magic = read_le(in src, 0, WORD);
+    if magic == LEGACY_MAGIC {
+        return (INDEPENDENT, LEGACY_BLOCK_MAX, 0, WORD);
+    }
+    if magic != MAGIC {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    let flags = byte_at(in src, WORD);
+    let bd = byte_at(in src, WORD +% 1);
+    if (flags & VERSION_RESERVED_DICT) != VERSION || (bd & BD_RESERVED) != 0 || bd < BD_64K {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    let mut max_block = BLOCK_SIZE;
+    let mut descriptor = BD_64K;
+    while descriptor < bd {
+        max_block = max_block << BLOCK_GROWTH_BITS;
+        descriptor = descriptor +% BD_STEP;
+    }
+    let mut at = WORD +% HEADER_FIELDS;
+    let mut declared: u64 = 0;
+    if (flags & HAS_SIZE) != 0 {
+        declared = read_le(in src, at, SIZE_WIDTH);
+        at = at +% SIZE_WIDTH;
+    }
+    require_bytes(in src, at, 1);
+    if wrapping_u8(checksum(in src[(WORD)..at]) >> OCTET) != src.try_get(at).unwrap_or(0) {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    (flags, max_block, declared, at +% 1)
+}
+
+pub fn decode_frame(in src: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
+    let mut dst = ChunkSeq::new[u8]();
+    let (flags, max_block, declared, start) = frame_header(in src);
+    let mut at = start;
+    loop {
+        // Legacy frames terminate at the end of the input.
+        if start == WORD && at == src.len() {
+            break;
+        }
+        let header = read_le(in src, at, WORD);
+        at = at +% WORD;
+        if header == 0 {
+            break;
+        }
+        let n = header & (RAW_BLOCK -% 1);
+        if n > max_block {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        require_bytes(in src, at, n);
+        let end = at +% n;
+        if (flags & BLOCK_CHECK) != 0 && read_le(in src, end, WORD) != checksum(in src[at..end]) {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        if (header & RAW_BLOCK) != 0 {
+            require_room(dst.len(), n, limit);
+            dst.extend(in src[at..end]);
+        } else {
+            let floor = if (flags & INDEPENDENT) != 0 {
+                dst.len()
+            } else {
+                0
+            };
+            let bound = if limit -% dst.len() < max_block {
+                limit
+            } else {
+                dst.len() +% max_block
+            };
+            decode_block(inout dst, in src[at..end], floor, bound);
+        }
+        at = if (flags & BLOCK_CHECK) != 0 {
+            end +% WORD
+        } else {
+            end
+        };
+    }
+    if (flags & HAS_SIZE) != 0 && declared != dst.len() {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    if (flags & CONTENT_CHECK) != 0 && read_le(in src, at, WORD) != checksum(in dst.as_slice()) {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    dst
+}

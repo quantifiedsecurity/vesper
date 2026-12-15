@@ -3,7 +3,7 @@
 
 use self::{
     Settings, ConnectionError, CapsuleError, SessionKind, SessionError, SessionStats, SessionTable,
-    DatagramPath, WtReadPre, DgramSendPlan
+    DatagramPath, WtReadPre, DgramSendPlan, ConnCore
 };
 use self::int::{inc, min64, word, remove_word};
 use self::varint::{vdec, vput, put_record};
@@ -515,7 +515,7 @@ pub fn session_data(
             max_frame_payload,
         ) {
             Result::Ok(s) => s,
-            Result::Err(CapsuleError::TooLarge { capsule_type, len: _len }) => {
+            Result::Err(CapsuleError::H3TooLarge { capsule_type, len: _len }) => {
                 let code = if capsule_type == datagram_type() {
                     CODE_DATAGRAM_ERROR
                 } else {
@@ -523,7 +523,7 @@ pub fn session_data(
                 };
                 return SessionDataRes { rx_q: next_rx, err_code: code };
             }
-            Result::Err(CapsuleError::Malformed { capsule_type }) => {
+            Result::Err(CapsuleError::H3Malformed { capsule_type }) => {
                 let code = if capsule_type == datagram_type() {
                     CODE_DATAGRAM_ERROR
                 } else {
@@ -531,7 +531,7 @@ pub fn session_data(
                 };
                 return SessionDataRes { rx_q: next_rx, err_code: code };
             }
-            Result::Err(CapsuleError::Truncated) => {
+            Result::Err(CapsuleError::IncompleteCapsule) => {
                 return SessionDataRes { rx_q: next_rx, err_code: CODE_MESSAGE_ERROR };
             }
         };
@@ -686,7 +686,7 @@ pub fn send_datagram_prepare(
         match max_dgram {
             Option::Some(m) => {
                 if scratch.len() > m {
-                    return Result::Err(SessionError::TooLarge);
+                    return Result::Err(SessionError::H3TooLarge);
                 }
             }
             Option::None => {}
@@ -694,14 +694,14 @@ pub fn send_datagram_prepare(
         return Result::Ok(DgramSendPlan::SendQuic);
     }
     if payload.len() > cfg_max_frame_payload {
-        return Result::Err(SessionError::TooLarge);
+        return Result::Err(SessionError::H3TooLarge);
     }
     let mut cap = ChunkSeq::new[u8]();
     let _ok1 = put_record(inout cap, datagram_type(), in payload);
     if wrapping_add(wrapping_add(out_queued(in r#out, in pool, session), cap.len()), 9)
         > cfg_max_stream_buffer
     {
-        return Result::Err(SessionError::TooLarge);
+        return Result::Err(SessionError::H3TooLarge);
     }
     scratch.clear();
     let _ok2 = put_record(inout scratch, data_type(), in cap.as_slice());
@@ -753,9 +753,7 @@ pub fn wt_can_open(
 }
 
 pub fn wt_register_opened(
-    inout st: SessionTable,
-    inout pool: BytePool,
-    inout r#out: OutMap,
+    inout c.{sess, pool, r#out}: ConnCore,
     id: u64,
     session: u64,
     bidi: bool,
@@ -768,8 +766,11 @@ pub fn wt_register_opened(
     };
     let _ok1 = vput(inout hdr, tag);
     let _ok2 = vput(inout hdr, session);
-    out_queue(inout r#out, inout pool, id, in hdr.as_slice());
+    out_queue(inout c.r#out, inout c.pool, id, in hdr.as_slice());
+    track_opened(inout c.sess, id, session, bidi);
+}
 
+fn track_opened(inout st: SessionTable, id: u64, session: u64, bidi: bool) {
     let flags = if !bidi { WT_FLAG_RECV_DONE } else { 0 };
     let f = bsearch_u64(in st.w_id.as_slice(), id);
     if f.found {

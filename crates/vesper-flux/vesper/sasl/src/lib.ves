@@ -1,0 +1,294 @@
+// @export abi 4
+// Kafka SASL PLAIN and non-channel-bound SCRAM-SHA-256 / SCRAM-SHA-512.
+use @vesper/crypto::{CryptoError, HashAlg, ct_eq, hash, hash_len, hmac, random, wipe, zeros};
+use self::base64::{decode, encode, octet};
+
+pub copy enum SaslError {
+    InvalidCredentials,
+    InvalidNonce,
+    InvalidChallenge,
+    InvalidSalt,
+    InvalidIterations,
+    InvalidSignature,
+    CryptoFailure
+}
+
+fn credential(in bytes: Slice[u8]) eff [Fail[SaslError]] {
+    if bytes.try_get(0) == Option::None {
+        Fail::raise(SaslError::InvalidCredentials);
+    }
+    for i in 0..bytes.len() {
+        if bytes.try_get(i).unwrap_or(0) == 0 {
+            Fail::raise(SaslError::InvalidCredentials);
+        }
+    }
+}
+
+// No separate authorization ID, as in Kafka's SASLConfig.
+pub fn plain(in username: Slice[u8], in password: Slice[u8]) -> ChunkSeq[u8] eff [Fail[SaslError]] {
+    credential(in username);
+    credential(in password);
+    let mut dst = ChunkSeq::new[u8]();
+    dst.push(0);
+    dst.extend(in username);
+    dst.push(0);
+    dst.extend(in password);
+    dst
+}
+
+const COMMA: u64 = 44;
+const EQUAL: u64 = 61;
+const PRINTABLE_MIN: u64 = 33;
+const PRINTABLE_MAX: u64 = 126;
+const NONCE_BYTES: u64 = 18;
+const DIGIT_ZERO: u64 = 48;
+const DECIMAL: u64 = 10;
+const MAX_ROUNDS: u64 = 4294967295;
+const ATTR_PREFIX: u64 = 2;
+const NONCE_TAG: u64 = 114;
+const SALT_TAG: u64 = 115;
+const ROUNDS_TAG: u64 = 105;
+const VERIFIER_TAG: u64 = 118;
+const GS2: Str = "n,,";
+const USER_PREFIX: Str = "n=";
+const NONCE_PREFIX: Str = ",r=";
+const FINAL_PREFIX: Str = "c=biws,r=";
+const PROOF_PREFIX: Str = ",p=";
+const ESCAPED_COMMA: Str = "=2C";
+const ESCAPED_EQUAL: Str = "=3D";
+const CLIENT_LABEL: Str = "Client Key";
+const SERVER_LABEL: Str = "Server Key";
+const BLOCK_INDEX_BYTES: u64 = 4;
+
+fn check_nonce(in nonce: Slice[u8]) eff [Fail[SaslError]] {
+    if nonce.try_get(0) == Option::None {
+        Fail::raise(SaslError::InvalidNonce);
+    }
+    for i in 0..nonce.len() {
+        let c = octet(in nonce, i);
+        if c < PRINTABLE_MIN || c > PRINTABLE_MAX || c == COMMA {
+            Fail::raise(SaslError::InvalidNonce);
+        }
+    }
+}
+
+pub fn scram_nonce() -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[SaslError]] {
+    let mut nonce = zeros(NONCE_BYTES);
+    handle Fail[CryptoError] in {
+        random(inout nonce.as_slice_mut());
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(SaslError::CryptoFailure),
+    };
+    encode(in nonce.as_slice())
+}
+
+fn first_bare(
+    inout dst: ChunkSeq[u8],
+    in username: Slice[u8],
+    in nonce: Slice[u8]
+) eff [Fail[SaslError]] {
+    credential(in username);
+    check_nonce(in nonce);
+    dst.extend(in USER_PREFIX.as_bytes());
+    for i in 0..username.len() {
+        let c = octet(in username, i);
+        if c == COMMA {
+            dst.extend(in ESCAPED_COMMA.as_bytes());
+        } else if c == EQUAL {
+            dst.extend(in ESCAPED_EQUAL.as_bytes());
+        } else {
+            dst.push(wrapping_u8(c));
+        }
+    }
+    dst.extend(in NONCE_PREFIX.as_bytes());
+    dst.extend(in nonce);
+}
+
+pub fn scram_first(
+    in username: Slice[u8],
+    in nonce: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[SaslError]] {
+    let mut dst = ChunkSeq::new[u8]();
+    dst.extend(in GS2.as_bytes());
+    first_bare(inout dst, in username, in nonce);
+    dst
+}
+
+fn field_end(in message: Slice[u8], at: u64, tag: u64) -> u64 eff [Fail[SaslError]] {
+    if octet(in message, at) != tag || octet(in message, at +% 1) != EQUAL {
+        Fail::raise(SaslError::InvalidChallenge);
+    }
+    let mut end = at +% ATTR_PREFIX;
+    while end < message.len() && octet(in message, end) != COMMA {
+        end = end +% 1;
+    }
+    if end == at +% ATTR_PREFIX {
+        Fail::raise(SaslError::InvalidChallenge);
+    }
+    end
+}
+
+struct Challenge {
+    nonce_end: u64,
+    salt: ChunkSeq[u8],
+    rounds: u64
+}
+
+fn challenge_fields(
+    in message: Slice[u8],
+    in nonce: Slice[u8],
+    max_rounds: u64
+) -> Challenge eff [Fail[SaslError]] {
+    let end = field_end(in message, 0, NONCE_TAG);
+    if end <= ATTR_PREFIX +% nonce.len() {
+        Fail::raise(SaslError::InvalidNonce);
+    }
+    check_nonce(in message[(ATTR_PREFIX)..end]);
+    for i in 0..nonce.len() {
+        if octet(in nonce, i) != octet(in message, ATTR_PREFIX +% i) {
+            Fail::raise(SaslError::InvalidNonce);
+        }
+    }
+    let salt_start = end +% 1;
+    let salt_end = field_end(in message, salt_start, SALT_TAG);
+    let salt = decode(in message[salt_start +% ATTR_PREFIX..salt_end]);
+    let start = salt_end +% 1;
+    if field_end(in message, start, ROUNDS_TAG) != message.len() {
+        Fail::raise(SaslError::InvalidChallenge);
+    }
+    let mut rounds: u64 = 0;
+    for i in start +% ATTR_PREFIX..message.len() {
+        let digit = octet(in message, i) -% DIGIT_ZERO;
+        if digit >= DECIMAL {
+            Fail::raise(SaslError::InvalidIterations);
+        }
+        rounds = rounds *% DECIMAL +% digit;
+        if rounds > MAX_ROUNDS || rounds > max_rounds {
+            Fail::raise(SaslError::InvalidIterations);
+        }
+    }
+    if rounds == 0 {
+        Fail::raise(SaslError::InvalidIterations);
+    }
+    Challenge { nonce_end: end, salt, rounds }
+}
+
+// Hi(password, salt, iterations) in RFC 5802. Both mechanisms require
+// exactly one output block, the size of the selected HMAC digest.
+fn salted(
+    alg: u32,
+    in password: Slice[u8],
+    in challenge: Challenge
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut seed = ChunkSeq::new[u8]();
+    seed.extend(in challenge.salt.as_slice());
+    let n = seed.len() +% BLOCK_INDEX_BYTES -% 1;
+    seed.resize(n, 0);
+    seed.push(1);
+    let size = hash_len(alg);
+    let mut current = zeros(size);
+    let mut next = zeros(size);
+    hmac(alg, in password, in seed.as_slice(), inout current.as_slice_mut());
+    let mut key = ChunkSeq::new[u8]();
+    key.extend(in current.as_slice());
+    for i in 1..challenge.rounds {
+        hmac(alg, in password, in current.as_slice(), inout next.as_slice_mut());
+        for j in 0..size {
+            let b = next.try_get(j).unwrap_or(0);
+            let k = key.try_get(j).unwrap_or(0);
+            let _ = key.try_set(j, b ^ k);
+            let _ = current.try_set(j, b);
+        }
+    }
+    wipe(inout current.as_slice_mut());
+    wipe(inout next.as_slice_mut());
+    key
+}
+
+pub struct ScramProof {
+    client_final: ChunkSeq[u8],
+    expected_verifier: ChunkSeq[u8]
+}
+
+fn signatures(
+    alg: u32,
+    in password: Slice[u8],
+    in challenge: Challenge,
+    in auth: Slice[u8]
+) -> (ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut key = salted(alg, in password, in challenge);
+    let size = hash_len(alg);
+    let mut client_key = zeros(size);
+    let mut server_key = zeros(size);
+    hmac(alg, in key.as_slice(), in CLIENT_LABEL.as_bytes(), inout client_key.as_slice_mut());
+    hmac(alg, in key.as_slice(), in SERVER_LABEL.as_bytes(), inout server_key.as_slice_mut());
+    wipe(inout key.as_slice_mut());
+    let mut stored_key = hash(alg, in client_key.as_slice());
+    let mut proof = zeros(size);
+    let mut verifier = zeros(size);
+    hmac(alg, in stored_key.as_slice(), in auth, inout proof.as_slice_mut());
+    hmac(alg, in server_key.as_slice(), in auth, inout verifier.as_slice_mut());
+    wipe(inout stored_key.as_slice_mut());
+    wipe(inout server_key.as_slice_mut());
+    for i in 0..size {
+        let b = proof.try_get(i).unwrap_or(0) ^ client_key.try_get(i).unwrap_or(0);
+        let _ = proof.try_set(i, b);
+    }
+    wipe(inout client_key.as_slice_mut());
+    (proof, verifier)
+}
+
+// The caller supplies the nonce from scram_first and its own work limit.
+pub fn scram_respond(
+    sha512: bool,
+    in username: Slice[u8],
+    in password: Slice[u8],
+    in nonce: Slice[u8],
+    in message: Slice[u8],
+    max_rounds: u64
+) -> ScramProof eff [Ffi[Crypto], Fail[SaslError]] {
+    let mut auth = ChunkSeq::new[u8]();
+    first_bare(inout auth, in username, in nonce);
+    let challenge = challenge_fields(in message, in nonce, max_rounds);
+    let mut reply = ChunkSeq::new[u8]();
+    reply.extend(in FINAL_PREFIX.as_bytes());
+    reply.extend(in message[(ATTR_PREFIX)..challenge.nonce_end]);
+    auth.push(wrapping_u8(COMMA));
+    auth.extend(in message);
+    auth.push(wrapping_u8(COMMA));
+    auth.extend(in reply.as_slice());
+    let alg: u32 = if sha512 {
+        HashAlg::Sha512
+    } else {
+        HashAlg::Sha256
+    };
+    let (proof, verifier) = handle Fail[CryptoError] in {
+        signatures(alg, in password, in challenge, in auth.as_slice())
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(SaslError::CryptoFailure),
+    };
+    let encoded = encode(in proof.as_slice());
+    reply.extend(in PROOF_PREFIX.as_bytes());
+    reply.extend(in encoded.as_slice());
+    ScramProof { client_final: reply, expected_verifier: encode(in verifier.as_slice()) }
+}
+
+// Compare the canonical base64 encoding directly to reject ambiguous
+// spellings and unsupported extensions without exposing a timing oracle.
+pub fn scram_verify(
+    in state: ScramProof,
+    in response: Slice[u8]
+) eff [Ffi[Crypto], Fail[SaslError]] {
+    if octet(in response, 0) != VERIFIER_TAG || octet(in response, 1) != EQUAL {
+        Fail::raise(SaslError::InvalidSignature);
+    }
+    let valid = ct_eq(
+        in state.expected_verifier.as_slice(),
+        in response[(ATTR_PREFIX)..response.len()]
+    );
+    if !valid {
+        Fail::raise(SaslError::InvalidSignature);
+    }
+}

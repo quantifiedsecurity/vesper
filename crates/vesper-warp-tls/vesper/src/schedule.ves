@@ -1,0 +1,208 @@
+// TLS 1.3, RFC 8446 §§4.4 and 7.1, X25519 and SHA-256 without a PSK.
+// Transcript arguments are the concatenated handshake messages,
+// including their type/length headers, never TLS
+// record headers or QUIC frame headers.
+use self::wire::{ECDSA_P256, ED25519, ED25519_SIG_LEN, MAC_LEN, SHARE_LEN};
+use @vesper/crypto::{
+    CryptoError, EcdsaAlg, HashAlg, Size, Status, ct_eq, ecdsa_verify, ed25519_sign, ed25519_verify,
+    hash, hkdf_expand_label, hkdf_extract, hmac, wipe, x25519, x25519_base, zeros
+};
+
+// TLS Finished uses the full transcript hash output.
+pub const HASH_LEN: u64 = MAC_LEN;
+const CONTEXT_PADDING: u64 = 64;
+const SPACE: u8 = 32;
+const SERVER_CONTEXT: Str = "TLS 1.3, server CertificateVerify";
+const CLIENT_CONTEXT: Str = "TLS 1.3, client CertificateVerify";
+const DERIVED: Str = "derived";
+const CLIENT_HANDSHAKE: Str = "c hs traffic";
+const SERVER_HANDSHAKE: Str = "s hs traffic";
+const CLIENT_APPLICATION: Str = "c ap traffic";
+const SERVER_APPLICATION: Str = "s ap traffic";
+const FINISHED: Str = "finished";
+
+pub struct HandshakeKeys {
+    pub client: ChunkSeq[u8],
+    pub server: ChunkSeq[u8],
+    pub master: ChunkSeq[u8]
+}
+
+pub struct TrafficKeys {
+    pub client: ChunkSeq[u8],
+    pub server: ChunkSeq[u8]
+}
+
+pub fn discard_handshake(inout keys: HandshakeKeys) eff [Ffi[Crypto]] {
+    wipe(inout keys.client.as_slice_mut());
+    wipe(inout keys.server.as_slice_mut());
+    wipe(inout keys.master.as_slice_mut());
+    // A discarded key must fail length checks, even if accidentally reused.
+    keys.client.clear();
+    keys.server.clear();
+    keys.master.clear();
+}
+
+pub fn discard_traffic(inout keys: TrafficKeys) eff [Ffi[Crypto]] {
+    wipe(inout keys.client.as_slice_mut());
+    wipe(inout keys.server.as_slice_mut());
+    keys.client.clear();
+    keys.server.clear();
+}
+
+pub fn public_share(in scalar: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut share = zeros(SHARE_LEN);
+    x25519_base(in scalar, inout share.as_slice_mut());
+    share
+}
+
+fn expand(
+    in secret: Slice[u8],
+    in label: Str,
+    in context: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
+    if secret.len() != HASH_LEN {
+        Fail::raise(CryptoError { status: Status::Length });
+    }
+    let mut result = zeros(HASH_LEN);
+    hkdf_expand_label(
+        HashAlg::Sha256,
+        in secret,
+        in label.as_bytes(),
+        in context,
+        inout result.as_slice_mut()
+    );
+    result
+}
+
+// Advance from early to handshake or from handshake to master.
+// The context for "derived" is Hash(""), unlike the empty context
+// for the Finished key.
+fn advance(
+    in secret: Slice[u8],
+    in empty_digest: Slice[u8],
+    in input: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut salt = expand(in secret, in DERIVED, in empty_digest);
+    let mut result = zeros(HASH_LEN);
+    hkdf_extract(HashAlg::Sha256, in salt.as_slice(), in input, inout result.as_slice_mut());
+    wipe(inout salt.as_slice_mut());
+    result
+}
+
+// `transcript` ends with ServerHello. The caller owns and wipes the
+// private scalar. The shim rejects low-order peer shares.
+pub fn handshake(
+    in scalar: Slice[u8],
+    in peer_share: Slice[u8],
+    in transcript: Slice[u8]
+) -> HandshakeKeys eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut shared = zeros(Size::SharedSecret);
+    x25519(in scalar, in peer_share, inout shared.as_slice_mut());
+    let empty_digest = hash(HashAlg::Sha256, in "".as_bytes());
+    let zero = zeros(HASH_LEN);
+    let mut early = zeros(HASH_LEN);
+    hkdf_extract(
+        HashAlg::Sha256,
+        in zero.as_slice(),
+        in zero.as_slice(),
+        inout early.as_slice_mut()
+    );
+    let mut hs = advance(in early.as_slice(), in empty_digest.as_slice(), in shared.as_slice());
+    wipe(inout shared.as_slice_mut());
+    wipe(inout early.as_slice_mut());
+    let digest = hash(HashAlg::Sha256, in transcript);
+    let client = expand(in hs.as_slice(), in CLIENT_HANDSHAKE, in digest.as_slice());
+    let server = expand(in hs.as_slice(), in SERVER_HANDSHAKE, in digest.as_slice());
+    let master = advance(in hs.as_slice(), in empty_digest.as_slice(), in zero.as_slice());
+    wipe(inout hs.as_slice_mut());
+    HandshakeKeys { client, server, master }
+}
+
+// `transcript` includes the server Finished, excludes the client Finished.
+pub fn application(
+    in master: Slice[u8],
+    in transcript: Slice[u8]
+) -> TrafficKeys eff [Ffi[Crypto], Fail[CryptoError]] {
+    let digest = hash(HashAlg::Sha256, in transcript);
+    let client = expand(in master, in CLIENT_APPLICATION, in digest.as_slice());
+    let server = expand(in master, in SERVER_APPLICATION, in digest.as_slice());
+    TrafficKeys { client, server }
+}
+
+// `secret` is the sender's handshake traffic secret. The transcript
+// excludes this Finished message.
+pub fn finished(
+    in secret: Slice[u8],
+    in transcript: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut key = expand(in secret, in FINISHED, in "".as_bytes());
+    let digest = hash(HashAlg::Sha256, in transcript);
+    let mut result = zeros(HASH_LEN);
+    hmac(HashAlg::Sha256, in key.as_slice(), in digest.as_slice(), inout result.as_slice_mut());
+    wipe(inout key.as_slice_mut());
+    result
+}
+
+pub fn verify_finished(
+    in secret: Slice[u8],
+    in transcript: Slice[u8],
+    in received: Slice[u8]
+) -> bool eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut expected = finished(in secret, in transcript);
+    let ok = ct_eq(in expected.as_slice(), in received);
+    wipe(inout expected.as_slice_mut());
+    ok
+}
+
+fn certificate_input(
+    server: bool,
+    in transcript: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](CONTEXT_PADDING);
+    message.resize(CONTEXT_PADDING, SPACE);
+    if server {
+        message.extend(in SERVER_CONTEXT.as_bytes());
+    } else {
+        message.extend(in CLIENT_CONTEXT.as_bytes());
+    }
+    message.push(0);
+    let digest = hash(HashAlg::Sha256, in transcript);
+    message.extend(in digest.as_slice());
+    message
+}
+
+// Verify CertificateVerify only. The caller must validate the certificate
+// and bind the scheme to its authenticated key and the offered schemes.
+// Key encodings: SEC1 uncompressed P-256 or raw Ed25519.
+pub fn verify_certificate(
+    scheme: u64,
+    server: bool,
+    in public_key: Slice[u8],
+    in transcript: Slice[u8],
+    in signature: Slice[u8]
+) -> bool eff [Ffi[Crypto], Fail[CryptoError]] {
+    let msg = certificate_input(server, in transcript);
+    if scheme == ED25519 {
+        return ed25519_verify(in public_key, in msg.as_slice(), in signature);
+    }
+    if scheme == ECDSA_P256 {
+        return ecdsa_verify(
+            EcdsaAlg::P256Sha256Asn1,
+            in public_key,
+            in msg.as_slice(),
+            in signature
+        );
+    }
+    false
+}
+
+pub fn sign_ed25519(
+    server: bool,
+    in seed: Slice[u8],
+    in transcript: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
+    let msg = certificate_input(server, in transcript);
+    let mut signature = zeros(ED25519_SIG_LEN);
+    ed25519_sign(in seed, in msg.as_slice(), inout signature.as_slice_mut());
+    signature
+}

@@ -1,0 +1,311 @@
+// RFC 8949 attribute cells. Keep Aegis's preorder (kind, argument) pairs
+// and concatenate the strings in visit order. String arguments are byte
+// lengths, map arguments are pair counts, and floats hold binary64 bits.
+// Major 1 represents -1 - argument, including i64::MIN.
+use @vesper/aegis::AErr;
+use @vesper/aegis::cbor::{
+    STACK_WORDS, K_UINT, K_NINT, K_BYTES, K_TEXT, K_ARRAY, K_MAP, K_BOOL, K_NULL, K_FLOAT,
+    CBOR_MAJOR_SHIFT, I64_MAX, CborAdditional, decode, cur_len, kind, arg, str_len
+};
+use @vesper/beacon-arrow::otap_cbor_scan;
+use @vesper/beacon-arrow::proto::is_utf8;
+use @vesper/beacon-arrow::cbor::{SCAN_BAD_VALUE, SCAN_OK, SCAN_TOO_LARGE};
+
+const MAX_DEPTH: u64 = 32;
+const NODE_WEIGHT: u64 = 32;
+const WORD_BYTES: u64 = 8;
+const PAIR: u64 = 2;
+const FALSE: u8 = 0xf4;
+const NULL: u8 = 0xf6;
+const HALF: u8 = 0xf9;
+const SINGLE: u8 = 0xfa;
+const DOUBLE: u8 = 0xfb;
+const BYTE_BITS: u64 = 8;
+const U8_MAX: u64 = 255;
+const U16_MAX: u64 = 65535;
+const U32_MAX: u64 = 4294967295;
+const W16: u64 = 2;
+const W32: u64 = 4;
+const W64: u64 = 8;
+const NOT_EXACT: u64 = 18446744073709551615;
+const DOUBLE_SIGN: u64 = 63;
+const DOUBLE_FRACTION: u64 = 52;
+const DOUBLE_BIAS: u64 = 1023;
+const DOUBLE_SPECIAL: u64 = 2047;
+const DOUBLE_HIDDEN: u64 = 1 << DOUBLE_FRACTION;
+const HALF_SIGN: u64 = 15;
+const HALF_FRACTION: u64 = 10;
+const HALF_BIAS: u64 = 15;
+const SINGLE_SIGN: u64 = 31;
+const SINGLE_FRACTION: u64 = 23;
+const SINGLE_BIAS: u64 = 127;
+
+fn be(inout wire: ChunkSeq[u8], n: u64, width: u64) {
+    for i in 0..width {
+        let shift = (width -% i -% 1) *% BYTE_BITS;
+        wire.push(wrapping_u8(wrapping_shr_u64(n, wrapping_u32(shift))));
+    }
+}
+
+fn header(inout wire: ChunkSeq[u8], major: u64, value: u64) {
+    let prefix = major << CBOR_MAJOR_SHIFT;
+    if value <= CborAdditional::ImmediateMax {
+        wire.push(wrapping_u8(prefix | value));
+    } else if value <= U8_MAX {
+        wire.push(wrapping_u8(prefix | CborAdditional::OneByte));
+        wire.push(wrapping_u8(value));
+    } else if value <= U16_MAX {
+        wire.push(wrapping_u8(prefix | CborAdditional::TwoBytes));
+        be(inout wire, value, W16);
+    } else if value <= U32_MAX {
+        wire.push(wrapping_u8(prefix | CborAdditional::FourBytes));
+        be(inout wire, value, W32);
+    } else {
+        wire.push(wrapping_u8(prefix | CborAdditional::EightBytes));
+        be(inout wire, value, W64);
+    }
+}
+
+// Only narrow if widening would restore every bit. This also preserves
+// signed zero, subnormals and NaN payloads without floating-point casts.
+fn narrow(bits: u64, sign_bit: u64, precision: u64, bias: u64) -> u64 {
+    let sign = wrapping_shl_u64(bits >> DOUBLE_SIGN, wrapping_u32(sign_bit));
+    let exponent = (bits >> DOUBLE_FRACTION) & DOUBLE_SPECIAL;
+    let mut fraction = bits & (DOUBLE_HIDDEN -% 1);
+    if exponent == 0 {
+        return if fraction == 0 { sign } else { NOT_EXACT };
+    }
+    let offset = DOUBLE_BIAS -% bias;
+    let mut shift = DOUBLE_FRACTION -% precision;
+    let mut field: u64 = 0;
+    if exponent == DOUBLE_SPECIAL {
+        if fraction != 0 && (fraction & (DOUBLE_HIDDEN >> 1)) == 0 {
+            return NOT_EXACT;
+        }
+        field = bias *% PAIR +% 1;
+    } else if exponent > DOUBLE_BIAS +% bias {
+        return NOT_EXACT;
+    } else if exponent > offset {
+        field = exponent -% offset;
+    } else {
+        let extra = offset +% 1 -% exponent;
+        if extra > precision {
+            return NOT_EXACT;
+        }
+        fraction = fraction | DOUBLE_HIDDEN;
+        shift = shift +% extra;
+    }
+    let reduced = wrapping_shr_u64(fraction, wrapping_u32(shift));
+    if wrapping_shl_u64(reduced, wrapping_u32(shift)) != fraction {
+        return NOT_EXACT;
+    }
+    sign | wrapping_shl_u64(field, wrapping_u32(precision)) | reduced
+}
+
+fn floating(inout wire: ChunkSeq[u8], bits: u64) {
+    let half = narrow(bits, HALF_SIGN, HALF_FRACTION, HALF_BIAS);
+    if half != NOT_EXACT {
+        wire.push(HALF);
+        be(inout wire, half, W16);
+        return;
+    }
+    let single = narrow(bits, SINGLE_SIGN, SINGLE_FRACTION, SINGLE_BIAS);
+    if single != NOT_EXACT {
+        wire.push(SINGLE);
+        be(inout wire, single, W32);
+    } else {
+        wire.push(DOUBLE);
+        be(inout wire, bits, W64);
+    }
+}
+
+copy struct Cursor {
+    word: u64,
+    byte: u64
+}
+
+fn write_item(
+    in nodes: Slice[u64],
+    in strings: Slice[u8],
+    inout pos: Cursor,
+    depth: u64,
+    key: bool,
+    inout wire: ChunkSeq[u8]
+) -> bool {
+    if depth > MAX_DEPTH || nodes.len() -% pos.word < PAIR {
+        return false;
+    }
+    let tag = kind(in nodes, pos.word);
+    let n = arg(in nodes, pos.word);
+    pos.word = pos.word +% PAIR;
+    if key && tag != K_TEXT {
+        return false;
+    }
+    if tag == K_UINT || tag == K_NINT {
+        if n > I64_MAX {
+            return false;
+        }
+        header(inout wire, tag, n);
+    } else if tag == K_BYTES || tag == K_TEXT {
+        if n > strings.len() -% pos.byte {
+            return false;
+        }
+        let end = pos.byte +% n;
+        if tag == K_TEXT && !is_utf8(in strings, pos.byte, end) {
+            return false;
+        }
+        header(inout wire, tag, n);
+        wire.extend(in strings[pos.byte..end]);
+        pos.byte = end;
+    } else if tag == K_ARRAY || tag == K_MAP {
+        if n > (nodes.len() -% pos.word) / PAIR {
+            return false;
+        }
+        header(inout wire, tag, n);
+        for _i in 0..n {
+            if tag == K_MAP
+                && !write_item(in nodes, in strings, inout pos, depth +% 1, true, inout wire)
+            {
+                return false;
+            }
+            if !write_item(in nodes, in strings, inout pos, depth +% 1, false, inout wire) {
+                return false;
+            }
+        }
+    } else if tag == K_FLOAT {
+        floating(inout wire, n);
+    } else if tag == K_BOOL && n <= 1 {
+        wire.push(FALSE +% wrapping_u8(n));
+    } else if tag == K_NULL && n == 0 {
+        wire.push(NULL);
+    } else {
+        return false;
+    }
+    true
+}
+
+pub fn encode_cell(in nodes: Slice[u64], in strings: Slice[u8], inout wire: ChunkSeq[u8]) -> u64 {
+    wire.clear();
+    let mut pos = Cursor { word: 0, byte: 0 };
+    let ok = write_item(in nodes, in strings, inout pos, 1, false, inout wire);
+    if !ok || pos.word != nodes.len() || pos.byte != strings.len() {
+        wire.clear();
+        return SCAN_BAD_VALUE;
+    }
+    SCAN_OK
+}
+
+fn parse(in bytes: Slice[u8], inout scratch: ChunkSeq[u64], inout stack: ChunkSeq[u64]) -> bool {
+    handle Fail[AErr] in {
+        decode(in bytes, inout scratch.as_slice_mut(), inout stack.as_slice_mut()) == bytes.len()
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn unpack(
+    in bytes: Slice[u8],
+    in raw: Slice[u64],
+    inout nodes: ChunkSeq[u64],
+    inout strings: ChunkSeq[u8],
+    inout pos: u64,
+    key: bool,
+    depth: u64
+) -> bool {
+    if depth > MAX_DEPTH || pos >= raw.len() {
+        return false;
+    }
+    let tag = kind(in raw, pos);
+    let n = arg(in raw, pos);
+    if key && tag != K_TEXT {
+        return false;
+    }
+    nodes.push(tag);
+    if tag == K_BYTES || tag == K_TEXT {
+        nodes.push(str_len(in raw, pos));
+        pos = pos +% PAIR;
+        for _i in 0..n {
+            let start = kind(in raw, pos);
+            let len = arg(in raw, pos);
+            strings.extend(in bytes[start..start +% len]);
+            pos = pos +% PAIR;
+        }
+        return true;
+    }
+    nodes.push(n);
+    pos = pos +% PAIR;
+    if tag == K_ARRAY || tag == K_MAP {
+        for _i in 0..n {
+            if tag == K_MAP
+                && !unpack(
+                    in bytes,
+                    in raw,
+                    inout nodes,
+                    inout strings,
+                    inout pos,
+                    true,
+                    depth +% 1
+                )
+            {
+                return false;
+            }
+            if !unpack(in bytes, in raw, inout nodes, inout strings, inout pos, false, depth +% 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    tag == K_NULL
+        || tag == K_BOOL
+        || tag == K_FLOAT
+        || ((tag == K_UINT || tag == K_NINT) && n <= I64_MAX)
+}
+
+pub fn decode_cell(
+    in bytes: Slice[u8],
+    budget: u64,
+    inout nodes: ChunkSeq[u64],
+    inout strings: ChunkSeq[u8]
+) -> u64 {
+    nodes.clear();
+    strings.clear();
+    let scan = otap_cbor_scan(in bytes, budget, NODE_WEIGHT, MAX_DEPTH);
+    if scan != SCAN_OK {
+        return scan;
+    }
+    let mut stack = ChunkSeq::new[u64]();
+    stack.resize((MAX_DEPTH +% 1) *% STACK_WORDS, 0);
+    let mut scratch = ChunkSeq::new[u64]();
+    // The Aegis reader counts required words even with a short output.
+    // Count first so many empty indefinite chunks cannot exhaust memory.
+    scratch.push(0);
+    if !parse(in bytes, inout scratch, inout stack) {
+        return SCAN_BAD_VALUE;
+    }
+    let needed = cur_len(in scratch.as_slice());
+    if needed > budget / WORD_BYTES {
+        return SCAN_TOO_LARGE;
+    }
+    scratch.clear();
+    scratch.resize(needed +% 1, 0);
+    if !parse(in bytes, inout scratch, inout stack) {
+        return SCAN_BAD_VALUE;
+    }
+    let mut pos: u64 = 1;
+    let ok = unpack(
+        in bytes,
+        in scratch.as_slice(),
+        inout nodes,
+        inout strings,
+        inout pos,
+        false,
+        1
+    );
+    if !ok || pos != scratch.len() {
+        nodes.clear();
+        strings.clear();
+        return SCAN_BAD_VALUE;
+    }
+    SCAN_OK
+}

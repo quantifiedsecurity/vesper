@@ -1,0 +1,244 @@
+// RFC 9002 §7 and Appendix B. One controller per path, shared by all
+// packet number spaces. The recovery driver supplies in-flight bytes only.
+use self::params::{MIN_UDP_PAYLOAD, MAX_UDP_PAYLOAD};
+use @vesper/warp::varint::{sat_add};
+
+pub const MIN_DATAGRAM: u64 = MIN_UDP_PAYLOAD;
+pub const MAX_DATAGRAM: u64 = MAX_UDP_PAYLOAD;
+const INITIAL_PACKETS: u64 = 10;
+const INITIAL_BYTE_LIMIT: u64 = 14720;
+const MIN_PACKETS: u64 = 2;
+const LOSS_DIVISOR: u64 = 2;
+const UNBOUNDED: u64 = 18446744073709551615;
+
+pub copy struct NewReno {
+    max_datagram: u64,
+    window: u64,
+    bytes_in_flight: u64,
+    ssthresh: u64,
+    recovery_start_ns: u64,
+    has_epoch: bool,
+    in_recovery: bool,
+    limited: bool,
+    credit: u64
+}
+
+pub fn new_reno(max_datagram: u64) -> NewReno {
+    let size = if max_datagram < MIN_DATAGRAM {
+        MIN_DATAGRAM
+    } else if max_datagram > MAX_DATAGRAM {
+        MAX_DATAGRAM
+    } else {
+        max_datagram
+    };
+    let minimum = MIN_PACKETS *% size;
+    let limit = if minimum > INITIAL_BYTE_LIMIT {
+        minimum
+    } else {
+        INITIAL_BYTE_LIMIT
+    };
+    let initial = INITIAL_PACKETS *% size;
+    NewReno {
+        max_datagram: size,
+        window: if initial < limit { initial } else { limit },
+        bytes_in_flight: 0,
+        ssthresh: UNBOUNDED,
+        recovery_start_ns: 0,
+        has_epoch: false,
+        in_recovery: false,
+        limited: false,
+        credit: 0
+    }
+}
+
+// ACK-only packets bypass this gate. PTO probes may exceed the window,
+// but are still counted by sent().
+pub fn can_send(in cc: NewReno, bytes: u64) -> bool {
+    bytes <= cc.max_datagram
+        && cc.bytes_in_flight <= cc.window
+        && bytes <= cc.window -% cc.bytes_in_flight
+}
+
+pub fn sent(inout cc.{bytes_in_flight}: NewReno, bytes: u64) {
+    cc.bytes_in_flight = sat_add(cc.bytes_in_flight, bytes);
+}
+
+pub fn discarded(inout cc.{bytes_in_flight}: NewReno, bytes: u64) {
+    cc.bytes_in_flight = if bytes >= cc.bytes_in_flight {
+        0
+    } else {
+        cc.bytes_in_flight -% bytes
+    };
+}
+
+// Set by the sender when application or flow control limits sending.
+pub fn set_limited(inout cc.{limited}: NewReno, limited: bool) {
+    cc.limited = limited;
+}
+
+// Keep the epoch boundary after leaving recovery. A reordered ACK or
+// a late loss from the same flight must not change the new window.
+fn before_recovery(in cc: NewReno, sent_ns: u64) -> bool {
+    cc.has_epoch && sent_ns <= cc.recovery_start_ns
+}
+
+pub fn acked(inout cc: NewReno, bytes: u64, sent_ns: u64) {
+    if bytes == 0 || bytes > cc.bytes_in_flight {
+        return;
+    }
+    discarded(inout cc, bytes);
+    if before_recovery(in cc, sent_ns) {
+        return;
+    }
+    cc.in_recovery = false;
+    if cc.limited {
+        return;
+    }
+    let window = cc.window;
+    if window < cc.ssthresh {
+        cc.window = sat_add(window, bytes);
+    } else if window != 0 {
+        // Appendix B.5, retaining the fractional credit so even windows
+        // larger than a datagram squared can grow. Each ACK event covers
+        // one packet, hence the product is bounded by MAX_DATAGRAM².
+        let packet = if bytes > cc.max_datagram {
+            cc.max_datagram
+        } else {
+            bytes
+        };
+        let total = sat_add(cc.credit, cc.max_datagram *% packet);
+        cc.credit = total % window;
+        cc.window = sat_add(window, total / window);
+    }
+}
+
+fn congestion_event(inout cc: NewReno, sent_ns: u64, now_ns: u64) {
+    if before_recovery(in cc, sent_ns) {
+        return;
+    }
+    cc.has_epoch = true;
+    cc.in_recovery = true;
+    cc.recovery_start_ns = now_ns;
+    cc.ssthresh = cc.window / LOSS_DIVISOR;
+    let minimum = MIN_PACKETS *% cc.max_datagram;
+    cc.window = if cc.ssthresh > minimum {
+        cc.ssthresh
+    } else {
+        minimum
+    };
+    cc.credit = 0;
+}
+
+pub fn ecn_ce(inout cc: NewReno, sent_ns: u64, now_ns: u64) {
+    congestion_event(inout cc, sent_ns, now_ns);
+}
+
+pub fn persistent(
+    inout cc.{window, max_datagram, has_epoch, in_recovery, recovery_start_ns, credit}: NewReno
+) {
+    cc.window = MIN_PACKETS *% cc.max_datagram;
+    cc.has_epoch = false;
+    cc.in_recovery = false;
+    cc.recovery_start_ns = 0;
+    cc.credit = 0;
+}
+
+pub fn lost(inout cc: NewReno, bytes: u64, sent_ns: u64, now_ns: u64, sustained: bool) {
+    if bytes != 0 {
+        discarded(inout cc, bytes);
+        congestion_event(inout cc, sent_ns, now_ns);
+    }
+    if sustained {
+        persistent(inout cc);
+    }
+}
+
+test {
+    fn test_initial_and_minimum_windows() -> bool {
+        let a = new_reno(MIN_DATAGRAM);
+        let b = new_reno(1500);
+        let c = new_reno(MAX_DATAGRAM);
+        a.window == 12000
+            && b.window == 14720
+            && c.window == 131054
+            && can_send(in a, 1200)
+            && !can_send(in a, 1201)
+    }
+
+    fn test_send_budget_probes_and_limited_growth() -> bool {
+        let mut cc = new_reno(MIN_DATAGRAM);
+        sent(inout cc, 12000);
+        if can_send(in cc, 1) {
+            return false;
+        }
+        sent(inout cc, 1200);
+        if can_send(in cc, 1) {
+            return false;
+        }
+        discarded(inout cc, 1200);
+        set_limited(inout cc, true);
+        acked(inout cc, 1200, 0);
+        if cc.window != 12000 || !can_send(in cc, 1200) {
+            return false;
+        }
+        set_limited(inout cc, false);
+        acked(inout cc, 1200, 0);
+        cc.window == 13200 && cc.bytes_in_flight == 9600
+    }
+
+    fn test_loss_ecn_and_reordered_ack_share_an_epoch() -> bool {
+        let mut cc = new_reno(MIN_DATAGRAM);
+        sent(inout cc, 4800);
+        lost(inout cc, 1200, 0, 0, false);
+        lost(inout cc, 1200, 0, 1, false);
+        ecn_ce(inout cc, 0, 2);
+        acked(inout cc, 1200, 0);
+        if !cc.in_recovery || cc.window != 6000 || cc.bytes_in_flight != 1200 {
+            return false;
+        }
+        sent(inout cc, 1200);
+        acked(inout cc, 1200, 3);
+        acked(inout cc, 1200, 0);
+        ecn_ce(inout cc, 0, 4);
+        if cc.in_recovery || cc.window != 6240 || cc.bytes_in_flight != 0 {
+            return false;
+        }
+        ecn_ce(inout cc, 3, 5);
+        cc.in_recovery && cc.window == 3120 && cc.ssthresh == 3120
+    }
+
+    fn test_persistent_resets_recovery_and_restarts_slow_start() -> bool {
+        let mut cc = new_reno(MIN_DATAGRAM);
+        sent(inout cc, 2400);
+        lost(inout cc, 1200, 1, 3, true);
+        if cc.window != 2400 || cc.ssthresh != 6000 || cc.in_recovery {
+            return false;
+        }
+        acked(inout cc, 1200, 2);
+        if cc.window != 3600 {
+            return false;
+        }
+        ecn_ce(inout cc, 4, 5);
+        cc.window == 2400 && cc.bytes_in_flight == 0
+    }
+
+    fn test_flight_never_wraps_and_avoidance_retains_credit() -> bool {
+        let mut cc = new_reno(MIN_DATAGRAM);
+        sent(inout cc, UNBOUNDED);
+        sent(inout cc, 1);
+        if cc.bytes_in_flight != UNBOUNDED || can_send(in cc, 1) {
+            return false;
+        }
+        discarded(inout cc, UNBOUNDED);
+        discarded(inout cc, 1);
+        if cc.bytes_in_flight != 0 {
+            return false;
+        }
+        cc.window = 2880000;
+        cc.ssthresh = cc.window;
+        sent(inout cc, 2400);
+        acked(inout cc, 1200, 1);
+        acked(inout cc, 1200, 2);
+        cc.window == 2880001 && cc.credit == 0
+    }
+}

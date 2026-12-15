@@ -1,0 +1,543 @@
+// QUIC v1 receive path, one replay window per packet number space.
+// The caller demultiplexes a datagram with boundary(), then supplies
+// exactly one packet to receive_long() or receive_data(). Neither a
+// header-protection guess nor a failed AEAD advances the replay window.
+use self::params::{MAX_CID_LEN};
+use self::protection::{peek, unprotect};
+use self::update::{OneRtt, inspect, open};
+use @vesper/crypto::{CryptoError};
+use @vesper/warp::{
+    AckErr, AckRange, FrameErr, FrameW, HdrErr, Parsed, PktType, PnErr, RxState, frame_parse_at,
+    header_check_reserved_bits, header_parse, pn_decode, received_check, received_new,
+    received_on_packet, received_ack_delay, received_on_ack_sent, received_on_ack_of_ack,
+    frame_encode, Sp
+};
+use @vesper/warp-crypto::{Cipher, Opened, OpenerSt, Unprot, WcErr, opener_new};
+
+const INITIAL_INDEX: u8 = 0;
+const HANDSHAKE_INDEX: u8 = 1;
+pub const DATA_INDEX: u8 = 2;
+const BITS_PER_OCTET: u64 = 8;
+const NOT_ECT: u8 = 0;
+// Matches vesper_warp::ack::DEFAULT_MAX_RANGES. Older disjoint ranges
+// advance the floor so discarded packet numbers cannot be replayed.
+const RANGE_CAPACITY: u64 = 32;
+
+pub copy enum SpaceError {
+    Header {
+        error: HdrErr
+    },
+    WrongDestination,
+    UnsupportedPacket,
+    WrongSpace,
+    TrailingPacket,
+    Number {
+        error: PnErr
+    },
+    Tracking {
+        error: AckErr
+    },
+    SpaceFrame {
+        error: FrameErr
+    }
+}
+
+pub copy struct Boundary {
+    space: PktType,
+    pn_offset: u64,
+    packet_len: u64,
+    scid_start: u64,
+    scid_len: u64
+}
+
+pub struct ReceiveSpace {
+    space: PktType,
+    opener: OpenerSt,
+    state: RxState,
+    ranges: ChunkSeq[AckRange]
+}
+
+pub fn index(space: PktType) -> u8 eff [Fail[SpaceError]] {
+    match space {
+        PktType::Initial => INITIAL_INDEX,
+        PktType::Handshake => HANDSHAKE_INDEX,
+        PktType::OneRtt => DATA_INDEX,
+        PktType::ZeroRtt => Fail::raise(SpaceError::UnsupportedPacket),
+    }
+}
+
+pub fn receive_space_new(
+    space: PktType,
+    max_ack_delay_ns: u64
+) -> ReceiveSpace eff [Fail[SpaceError]] {
+    let state = received_new(index(space), max_ack_delay_ns);
+    let mut ranges = ChunkSeq::with_capacity[AckRange](RANGE_CAPACITY);
+    ranges.resize(RANGE_CAPACITY, AckRange { smallest: 0, largest: 0 });
+    ReceiveSpace { space, opener: opener_new(Cipher::Aes128Gcm), state, ranges }
+}
+
+// Encode the current ranges without clearing the ACK deadline. A short
+// buffer or a failed packet seal must leave a pending ACK available.
+pub fn ack_frame(
+    in rx: ReceiveSpace,
+    now_ns: u64,
+    exponent: u8,
+    piggyback: bool,
+    inout dst: Slice[u8]
+) -> u64 eff [Fail[AckErr], Fail[FrameErr]] {
+    if !rx.state.has_deadline
+        || rx.state.len == 0
+        || (!piggyback && now_ns < rx.state.deadline_ns)
+    {
+        return 0;
+    }
+    let delay = match received_ack_delay(in rx.state, now_ns, exponent) {
+        Option::Some(value) => value,
+        Option::None => return 0,
+    };
+    let frame = FrameW::Ack {
+        largest: rx.state.largest,
+        ack_delay: if rx.space == PktType::OneRtt {
+            delay
+        } else {
+            0
+        },
+        has_ecn: false,
+        ect0: 0,
+        ect1: 0,
+        ce: 0,
+        decoded: true,
+        first_range: 0,
+        count: 0,
+        pairs: Sp { start: 0, len: 0 }
+    };
+    let empty = ChunkSeq::new[u8]();
+    frame_encode(
+        inout dst,
+        frame,
+        in empty.as_slice(),
+        in empty.as_slice(),
+        in rx.ranges[0..rx.state.len]
+    )
+}
+
+// Commit only after transmission, before the next packet is received.
+pub fn ack_sent(inout rx.{state}: ReceiveSpace) {
+    received_on_ack_sent(inout rx.state);
+}
+
+pub fn ack_delivered(inout rx.{state, ranges}: ReceiveSpace, largest: u64) {
+    received_on_ack_of_ack(inout rx.state, inout rx.ranges.as_slice_mut(), largest);
+}
+
+// All spans are relative to the current datagram suffix. The short
+// header, which has no length field, consumes the remainder.
+pub fn boundary(in datagram: Slice[u8], in dcid: Slice[u8]) -> Boundary eff [Fail[SpaceError]] {
+    if dcid.len() > MAX_CID_LEN {
+        Fail::raise(SpaceError::Header { error: HdrErr::BadConfiguredCidLen { len: dcid.len() } });
+    }
+    let parsed = handle Fail[HdrErr] in {
+        header_parse(in datagram, dcid.len())
+    } with {
+        return v => v,
+        raise(error, _) => Fail::raise(SpaceError::Header { error }),
+    };
+    let h = match parsed {
+        Parsed::Protected { h } => h,
+        _ => return Fail::raise(SpaceError::UnsupportedPacket),
+    };
+    let _space = index(h.packet_type);
+    let end = h.dcid.start +% h.dcid.len;
+    if !datagram[h.dcid.start..end].eq(in dcid) {
+        Fail::raise(SpaceError::WrongDestination);
+    }
+    Boundary {
+        space: h.packet_type,
+        pn_offset: h.pn_offset,
+        packet_len: h.packet_end,
+        scid_start: h.scid.start,
+        scid_len: h.scid.len
+    }
+}
+
+fn offset(
+    space: PktType,
+    in packet: Slice[u8],
+    in dcid: Slice[u8],
+    short: bool
+) -> u64 eff [Fail[SpaceError]] {
+    let h = boundary(in packet, in dcid);
+    if h.packet_len != packet.len() {
+        Fail::raise(SpaceError::TrailingPacket);
+    }
+    if h.space != space || short != (space == PktType::OneRtt) {
+        Fail::raise(SpaceError::WrongSpace);
+    }
+    h.pn_offset
+}
+
+// Reject replay before opening so a duplicate never triggers a key
+// promotion. Record nothing until both the packet and frames validate.
+fn reconstruct(in rx: ReceiveSpace, in hdr: Unprot, now_ns: u64) -> u64 eff [Fail[SpaceError]] {
+    let largest = if rx.state.has_largest {
+        Option::Some(rx.state.largest)
+    } else {
+        Option::None
+    };
+    let bits = wrapping_u32(hdr.pn_len *% BITS_PER_OCTET);
+    let pn = handle Fail[PnErr] in {
+        pn_decode(largest, hdr.truncated_pn, bits)
+    } with {
+        return v => v,
+        raise(error, _) => Fail::raise(SpaceError::Number { error }),
+    };
+    handle Fail[AckErr] in {
+        received_check(in rx.state, in rx.ranges.as_slice(), pn);
+    } with {
+        return v => v,
+        raise(error, _) => Fail::raise(SpaceError::Tracking { error }),
+    };
+    if now_ns < rx.state.last_received_ns {
+        Fail::raise(SpaceError::Tracking { error: AckErr::ClockWentBackwards });
+    }
+    pn
+}
+
+fn ack_eliciting(space: PktType, in payload: Slice[u8]) -> bool eff [Fail[SpaceError]] {
+    if payload.try_get(0) == Option::None {
+        Fail::raise(SpaceError::SpaceFrame { error: FrameErr::EmptyPayload });
+    }
+    let mut at: u64 = 0;
+    let mut elicits = false;
+    while at < payload.len() {
+        let frame = handle Fail[FrameErr] in {
+            frame_parse_at(in payload, at, space)
+        } with {
+            return v => v,
+            raise(error, _) => Fail::raise(SpaceError::SpaceFrame { error }),
+        };
+        match frame.f {
+            FrameW::Ack { .. } | FrameW::Padding { .. } | FrameW::ConnectionClose { .. } => {},
+            _ => {
+                elicits = true;
+            },
+        }
+        at = frame.end;
+    }
+    elicits
+}
+
+fn record(
+    inout rx.{space, state, ranges}: ReceiveSpace,
+    in packet: Slice[u8],
+    info: Opened,
+    now_ns: u64
+) eff [Fail[SpaceError]] {
+    // RFC 9000 §17: reserved bits are a protocol error only after AEAD
+    // authentication. They are not a basis for rejecting a trial key.
+    handle Fail[HdrErr] in {
+        header_check_reserved_bits(info.first_byte, rx.space == PktType::OneRtt);
+    } with {
+        return v => v,
+        raise(error, _) => Fail::raise(SpaceError::Header { error }),
+    };
+    let end = info.header_len +% info.payload_len;
+    let elicits = ack_eliciting(rx.space, in packet[info.header_len..end]);
+    handle Fail[AckErr] in {
+        let _received = received_on_packet(
+            inout rx.state,
+            inout rx.ranges.as_slice_mut(),
+            info.packet_number,
+            now_ns,
+            elicits,
+            NOT_ECT
+        );
+    } with {
+        return v => v,
+        raise(error, _) => Fail::raise(SpaceError::Tracking { error }),
+    };
+}
+
+pub fn receive_long(
+    inout rx: ReceiveSpace,
+    in secret: Slice[u8],
+    inout packet: Slice[u8],
+    in dcid: Slice[u8],
+    now_ns: u64
+) -> Opened eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr], Fail[SpaceError]] {
+    let at = offset(rx.space, in packet, in dcid, false);
+    let hdr = peek(in secret, inout packet, at);
+    let pn = reconstruct(in rx, in hdr, now_ns);
+    let info = unprotect(inout rx.opener, in secret, pn, inout packet, at);
+    record(inout rx, in packet, info, now_ns);
+    info
+}
+
+pub fn receive_data(
+    inout rx: ReceiveSpace,
+    inout keys: OneRtt,
+    inout packet: Slice[u8],
+    in dcid: Slice[u8],
+    now_ns: u64
+) -> Opened eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr], Fail[SpaceError]] {
+    let at = offset(rx.space, in packet, in dcid, true);
+    let hdr = inspect(in keys, inout packet, at);
+    let pn = reconstruct(in rx, in hdr, now_ns);
+    let opened = open(inout keys, pn, inout packet, at, now_ns);
+    let info = Opened {
+        packet_number: opened.packet_number,
+        header_len: opened.header_len,
+        payload_len: opened.payload_len,
+        first_byte: opened.first_byte
+    };
+    record(inout rx, in packet, info, now_ns);
+    info
+}
+
+test {
+    use self::protection::{protect};
+    use self::update::{close, install, seal};
+    use @vesper/crypto::{zeros};
+    use @vesper/warp-crypto::{sealer_new};
+
+    // One-byte CIDs 'a' and 'b', empty token, PN plus four payload
+    // bytes and a tag. Only the first frame differs between cases.
+    fn initial_packet(first: u8, pn: u8, frame: u8) -> ChunkSeq[u8] {
+        let mut data = zeros(32);
+        data.try_set(0, first);
+        data.try_set(4, 1);
+        data.try_set(5, 1);
+        data.try_set(6, 97);
+        data.try_set(7, 1);
+        data.try_set(8, 98);
+        data.try_set(10, 21);
+        data.try_set(11, pn);
+        data.try_set(12, frame);
+        data
+    }
+
+    fn test_coalesced_boundaries() -> bool {
+        let mut bytes = initial_packet(0xc0, 0, 1);
+        bytes.push(0x40);
+        bytes.push(97);
+        bytes.resize(54, 0);
+        handle Fail[SpaceError] in {
+            let a = boundary(in bytes.as_slice(), in "a".as_bytes());
+            let b = boundary(in bytes[a.packet_len..bytes.len()], in "a".as_bytes());
+            let misrouted = handle Fail[SpaceError] in {
+                let _bad = boundary(in bytes.as_slice(), in "x".as_bytes());
+                false
+            } with {
+                return v => v,
+                raise(e, _) => match e {
+                    SpaceError::WrongDestination => true,
+                    _ => false,
+                },
+            };
+            let truncated = handle Fail[SpaceError] in {
+                let _bad = boundary(in bytes[0..31], in "a".as_bytes());
+                false
+            } with {
+                return v => v,
+                raise(_, _) => true,
+            };
+            misrouted
+                && truncated
+                && a.packet_len == 32
+                && a.pn_offset == 11
+                && a.space == PktType::Initial
+                && a.scid_start == 8
+                && a.scid_len == 1
+                && b.packet_len == 22
+                && b.pn_offset == 2
+                && b.space == PktType::OneRtt
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    }
+
+    fn initial_checks()
+        -> bool eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr], Fail[SpaceError]] {
+        let key = zeros(32);
+        let mut tx = sealer_new(1, Cipher::Aes128Gcm, 0);
+        let mut rx = receive_space_new(PktType::Initial, 0);
+        let mut invalid = initial_packet(0xc4, 0, 1);
+        let _len = protect(inout tx, in key.as_slice(), 0, inout invalid.as_slice_mut(), 11, 4);
+        let mut forged = ChunkSeq::new[u8]();
+        forged.extend(in invalid.as_slice());
+        forged.try_set(31, forged.try_get(31).unwrap_or(0) ^ 1);
+        let unauthenticated = handle Fail[WcErr] in {
+            let _bad = receive_long(
+                inout rx,
+                in key.as_slice(),
+                inout forged.as_slice_mut(),
+                in "a".as_bytes(),
+                1
+            );
+            false
+        } with {
+            return v => v,
+            raise(e, _) => match e {
+                WcErr::AuthenticationFailed => true,
+                _ => false,
+            },
+        };
+        let authenticated = handle Fail[SpaceError] in {
+            let _bad = receive_long(
+                inout rx,
+                in key.as_slice(),
+                inout invalid.as_slice_mut(),
+                in "a".as_bytes(),
+                2
+            );
+            false
+        } with {
+            return v => v,
+            raise(e, _) => match e {
+                SpaceError::Header { error: HdrErr::ReservedBitsSet } => true,
+                _ => false,
+            },
+        };
+        let mut illegal = initial_packet(0xc0, 1, 0x1e);
+        let _len2 = protect(inout tx, in key.as_slice(), 1, inout illegal.as_slice_mut(), 11, 4);
+        let disallowed = handle Fail[SpaceError] in {
+            let _bad = receive_long(
+                inout rx,
+                in key.as_slice(),
+                inout illegal.as_slice_mut(),
+                in "a".as_bytes(),
+                3
+            );
+            false
+        } with {
+            return v => v,
+            raise(e, _) => match e {
+                SpaceError::SpaceFrame { error: FrameErr::NotAllowed { .. } } => true,
+                _ => false,
+            },
+        };
+        let clean = !rx.state.has_largest && rx.state.len == 0;
+        let mut valid = initial_packet(0xc0, 2, 1);
+        let _len3 = protect(inout tx, in key.as_slice(), 2, inout valid.as_slice_mut(), 11, 4);
+        let received = receive_long(
+            inout rx,
+            in key.as_slice(),
+            inout valid.as_slice_mut(),
+            in "a".as_bytes(),
+            4
+        );
+        unauthenticated
+            && authenticated
+            && disallowed
+            && clean
+            && received.packet_number == 2
+            && rx.state.largest == 2
+            && rx.state.has_deadline
+            && rx.state.deadline_ns == 4
+    }
+
+    fn test_authenticate_before_reserved_bits_and_record() -> bool eff [Ffi[Crypto]] {
+        handle Fail[CryptoError] in {
+            handle Fail[WcErr] in {
+                handle Fail[SpaceError] in {
+                    initial_checks()
+                } with {
+                    return v => v,
+                    raise(_, _) => false,
+                }
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            }
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    }
+
+    fn short_packet(
+        inout keys: OneRtt,
+        pn: u64,
+        wide: bool
+    ) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[WcErr]] {
+        let mut data = zeros(if wide { 23 } else { 22 });
+        data.try_set(0, if wide { 0x41 } else { 0x40 });
+        data.try_set(if wide { 2 } else { 1 }, wrapping_u8(pn));
+        data.try_set(if wide { 3 } else { 2 }, 1);
+        let _n = seal(inout keys, pn, inout data.as_slice_mut(), 1, 4);
+        data
+    }
+
+    fn data_checks() -> bool eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr], Fail[SpaceError]] {
+        let local = zeros(32);
+        let remote = "01234567890123456789012345678901".as_bytes();
+        let mut sender = install(in local.as_slice(), in remote, 1, 10);
+        let mut peer = install(in remote, in local.as_slice(), 2, 10);
+        let mut rx = receive_space_new(PktType::OneRtt, 100);
+        let mut a = short_packet(inout sender, 254, true);
+        let mut b = short_packet(inout sender, 255, false);
+        let mut c = short_packet(inout sender, 256, false);
+        let mut replay = ChunkSeq::new[u8]();
+        replay.extend(in c.as_slice());
+        let first = receive_data(inout rx, inout peer, inout a.as_slice_mut(), in "".as_bytes(), 1);
+        let wrapped = receive_data(
+            inout rx,
+            inout peer,
+            inout c.as_slice_mut(),
+            in "".as_bytes(),
+            2
+        );
+        let delayed = receive_data(
+            inout rx,
+            inout peer,
+            inout b.as_slice_mut(),
+            in "".as_bytes(),
+            3
+        );
+        let duplicate = handle Fail[SpaceError] in {
+            let _dup = receive_data(
+                inout rx,
+                inout peer,
+                inout replay.as_slice_mut(),
+                in "".as_bytes(),
+                4
+            );
+            false
+        } with {
+            return v => v,
+            raise(err, _) => match err {
+                SpaceError::Tracking { error: AckErr::Duplicate { pn } } => pn == 256,
+                _ => false,
+            },
+        };
+        close(inout sender);
+        close(inout peer);
+        duplicate
+            && first.packet_number == 254
+            && wrapped.packet_number == 256
+            && delayed.packet_number == 255
+            && rx.state.largest == 256
+            && rx.state.len == 1
+            && rx.state.last_received_ns == 3
+    }
+
+    fn test_one_rtt_pn_wrap_reordering_and_replay() -> bool eff [Ffi[Crypto]] {
+        handle Fail[CryptoError] in {
+            handle Fail[WcErr] in {
+                handle Fail[SpaceError] in {
+                    data_checks()
+                } with {
+                    return v => v,
+                    raise(_, _) => false,
+                }
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            }
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    }
+}

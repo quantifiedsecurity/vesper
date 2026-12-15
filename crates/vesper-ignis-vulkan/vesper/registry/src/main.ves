@@ -1,0 +1,295 @@
+// Produce Linux LP64 window-system imports from the Khronos registry.
+// Inputs are trusted vk.xml release files. Reject unknown by-value types
+// and missing commands instead of guessing the native calling convention.
+use @vesper-std/env::arg_bytes;
+use @vesper-std/fs::{IoError, read_path, write_path};
+
+const XML_ARGUMENT: u64 = 1;
+const OUT_ARGUMENT: u64 = 2;
+const COMMAND_END: Str = "</command>";
+const PROTO: Str = "<proto>";
+const TYPE: Str = "<type>";
+const END_TYPE: Str = "</type>";
+const NAME: Str = "<name>";
+const END_NAME: Str = "</name>";
+const PARAM: Str = "<param";
+const END_PARAM: Str = "</param>";
+const POINTER: Str = "*";
+const VK_RESULT: Str = "VkResult";
+const VOID: Str = "void";
+const WIDE: Str = "u64";
+const NARROW: Str = "u32";
+
+const CREATE_XLIB_SURFACE_KHR: Str = "vkCreateXlibSurfaceKHR";
+const CREATE_XLIB_SURFACE_KHR_BIT: u64 = 1;
+const DESTROY_SURFACE_KHR: Str = "vkDestroySurfaceKHR";
+const DESTROY_SURFACE_KHR_BIT: u64 = 2;
+const GET_PHYSICAL_DEVICE_SURFACE_SUPPORT_KHR: Str = "vkGetPhysicalDeviceSurfaceSupportKHR";
+const GET_PHYSICAL_DEVICE_SURFACE_SUPPORT_KHR_BIT: u64 = 4;
+const GET_PHYSICAL_DEVICE_SURFACE_CAPABILITIES_KHR: Str = "vkGetPhysicalDeviceSurfaceCapabilitiesKHR";
+const GET_PHYSICAL_DEVICE_SURFACE_CAPABILITIES_KHR_BIT: u64 = 8;
+const GET_PHYSICAL_DEVICE_SURFACE_FORMATS_KHR: Str = "vkGetPhysicalDeviceSurfaceFormatsKHR";
+const GET_PHYSICAL_DEVICE_SURFACE_FORMATS_KHR_BIT: u64 = 16;
+const CREATE_SWAPCHAIN_KHR: Str = "vkCreateSwapchainKHR";
+const CREATE_SWAPCHAIN_KHR_BIT: u64 = 32;
+const DESTROY_SWAPCHAIN_KHR: Str = "vkDestroySwapchainKHR";
+const DESTROY_SWAPCHAIN_KHR_BIT: u64 = 64;
+const GET_SWAPCHAIN_IMAGES_KHR: Str = "vkGetSwapchainImagesKHR";
+const GET_SWAPCHAIN_IMAGES_KHR_BIT: u64 = 128;
+const ACQUIRE_NEXT_IMAGE_KHR: Str = "vkAcquireNextImageKHR";
+const ACQUIRE_NEXT_IMAGE_KHR_BIT: u64 = 256;
+const QUEUE_PRESENT_KHR: Str = "vkQueuePresentKHR";
+const QUEUE_PRESENT_KHR_BIT: u64 = 512;
+const CREATE_FENCE: Str = "vkCreateFence";
+const CREATE_FENCE_BIT: u64 = 1024;
+const WAIT_FOR_FENCES: Str = "vkWaitForFences";
+const WAIT_FOR_FENCES_BIT: u64 = 2048;
+const DESTROY_FENCE: Str = "vkDestroyFence";
+const DESTROY_FENCE_BIT: u64 = 4096;
+const CMD_PIPELINE_BARRIER: Str = "vkCmdPipelineBarrier";
+const CMD_PIPELINE_BARRIER_BIT: u64 = 8192;
+const CMD_COPY_BUFFER_TO_IMAGE: Str = "vkCmdCopyBufferToImage";
+const CMD_COPY_BUFFER_TO_IMAGE_BIT: u64 = 16384;
+const WIDE_TYPE: u32 = 1;
+const NARROW_TYPE: u32 = 2;
+const ALL_COMMANDS: u64 = 0x7fff;
+
+fn length(in s: Str) -> u64 {
+    let bytes = s.as_bytes();
+    bytes.len()
+}
+
+fn find(in xml: Slice[u8], start: u64, stop: u64, in marker: Str) -> u64 {
+    let needle = marker.as_bytes();
+    let mut i = start;
+    while i < stop && needle.len() <= stop -% i {
+        if xml.try_get(i) == needle.try_get(0) && xml[i..i +% needle.len()].eq(in needle) {
+            return i;
+        }
+        i = i +% 1;
+    }
+    stop
+}
+
+fn same(in text: Slice[u8], in expected: Str) -> bool {
+    text.eq(in expected.as_bytes())
+}
+
+fn kind(in token: Slice[u8], pointer: bool) -> u32 {
+    if pointer
+        || same(in token, in "VkInstance")
+        || same(in token, in "VkPhysicalDevice")
+        || same(in token, in "VkDevice")
+        || same(in token, in "VkSurfaceKHR")
+        || same(in token, in "VkSwapchainKHR")
+        || same(in token, in "VkCommandBuffer")
+        || same(in token, in "VkImage")
+        || same(in token, in "VkBuffer")
+        || same(in token, in "VkQueue")
+        || same(in token, in "VkFence")
+        || same(in token, in "VkSemaphore")
+        || same(in token, in "uint64_t")
+    {
+        return WIDE_TYPE;
+    }
+    if same(in token, in "VkBool32")
+        || same(in token, in "uint32_t")
+        || same(in token, in "VkPipelineStageFlags")
+        || same(in token, in "VkDependencyFlags")
+        || same(in token, in "VkImageLayout")
+    {
+        return NARROW_TYPE;
+    }
+    0
+}
+
+fn command(in xml: Slice[u8], start: u64, stop: u64, inout result: ChunkSeq[u8]) -> bool {
+    let t0 = find(in xml, start, stop, in TYPE);
+    if t0 == stop {
+        return false;
+    }
+    let t = t0 +% length(in TYPE);
+    let end = find(in xml, t, stop, in END_TYPE);
+    let name = find(in xml, end, stop, in NAME);
+    if name == stop {
+        return false;
+    }
+    let first = name +% length(in NAME);
+    let last = find(in xml, first, stop, in END_NAME);
+    if last == stop {
+        return false;
+    }
+    result.extend(in "    fn ".as_bytes());
+    result.extend(in xml[first..last]);
+    result.extend(in "(".as_bytes());
+    let mut pos = last;
+    let mut comma = false;
+    loop {
+        let arg = find(in xml, pos, stop, in PARAM);
+        if arg == stop {
+            break;
+        }
+        let limit = find(in xml, arg, stop, in END_PARAM);
+        let ty = find(in xml, arg, limit, in TYPE);
+        if limit == stop || ty == limit {
+            return false;
+        }
+        if find(in xml, arg, ty, in "api=\"vulkansc\"") < ty {
+            pos = limit;
+            continue;
+        }
+        let begin = ty +% length(in TYPE);
+        let finish = find(in xml, begin, limit, in END_TYPE);
+        let label = find(in xml, finish, limit, in NAME);
+        if label == limit {
+            return false;
+        }
+        let key = label +% length(in NAME);
+        let right = find(in xml, key, limit, in END_NAME);
+        if right == limit {
+            return false;
+        }
+        if comma {
+            result.extend(in ", ".as_bytes());
+        }
+        result.extend(in xml[key..right]);
+        result.extend(in ": ".as_bytes());
+        let width = kind(in xml[begin..finish], find(in xml, finish, label, in POINTER) < label);
+        if width == WIDE_TYPE {
+            result.extend(in WIDE.as_bytes());
+        } else if width == NARROW_TYPE {
+            result.extend(in NARROW.as_bytes());
+        } else {
+            return false;
+        }
+        comma = true;
+        pos = limit;
+    }
+    if same(in xml[t..end], in VK_RESULT) {
+        result.extend(in ") -> ForeignVal[i32];\n".as_bytes());
+    } else if same(in xml[t..end], in VOID) {
+        result.extend(in ");\n".as_bytes());
+    } else {
+        return false;
+    }
+    true
+}
+
+fn selected(in name: Slice[u8]) -> u64 {
+    if same(in name, in CREATE_XLIB_SURFACE_KHR) {
+        return CREATE_XLIB_SURFACE_KHR_BIT;
+    }
+    if same(in name, in DESTROY_SURFACE_KHR) {
+        return DESTROY_SURFACE_KHR_BIT;
+    }
+    if same(in name, in GET_PHYSICAL_DEVICE_SURFACE_SUPPORT_KHR) {
+        return GET_PHYSICAL_DEVICE_SURFACE_SUPPORT_KHR_BIT;
+    }
+    if same(in name, in GET_PHYSICAL_DEVICE_SURFACE_CAPABILITIES_KHR) {
+        return GET_PHYSICAL_DEVICE_SURFACE_CAPABILITIES_KHR_BIT;
+    }
+    if same(in name, in GET_PHYSICAL_DEVICE_SURFACE_FORMATS_KHR) {
+        return GET_PHYSICAL_DEVICE_SURFACE_FORMATS_KHR_BIT;
+    }
+    if same(in name, in CREATE_SWAPCHAIN_KHR) {
+        return CREATE_SWAPCHAIN_KHR_BIT;
+    }
+    if same(in name, in DESTROY_SWAPCHAIN_KHR) {
+        return DESTROY_SWAPCHAIN_KHR_BIT;
+    }
+    if same(in name, in GET_SWAPCHAIN_IMAGES_KHR) {
+        return GET_SWAPCHAIN_IMAGES_KHR_BIT;
+    }
+    if same(in name, in ACQUIRE_NEXT_IMAGE_KHR) {
+        return ACQUIRE_NEXT_IMAGE_KHR_BIT;
+    }
+    if same(in name, in QUEUE_PRESENT_KHR) {
+        return QUEUE_PRESENT_KHR_BIT;
+    }
+    if same(in name, in CREATE_FENCE) {
+        return CREATE_FENCE_BIT;
+    }
+    if same(in name, in WAIT_FOR_FENCES) {
+        return WAIT_FOR_FENCES_BIT;
+    }
+    if same(in name, in DESTROY_FENCE) {
+        return DESTROY_FENCE_BIT;
+    }
+    if same(in name, in CMD_PIPELINE_BARRIER) {
+        return CMD_PIPELINE_BARRIER_BIT;
+    }
+    if same(in name, in CMD_COPY_BUFFER_TO_IMAGE) {
+        return CMD_COPY_BUFFER_TO_IMAGE_BIT;
+    }
+    0
+}
+
+fn generate(in xml: Slice[u8], inout result: ChunkSeq[u8]) -> bool {
+    result.extend(
+        in "// Generated from vk.xml by @vesper-tool/vulkan-registry for Linux LP64.\nsys library Wsi (\n"
+            .as_bytes()
+    );
+    result.extend(
+        in "    target = \"@TARGET@\", abi = \"@ABI@\", link = \"dynamic\", name = \"vulkan\",\n"
+            .as_bytes()
+    );
+    result.extend(
+        in "    artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\"\n) {\n"
+            .as_bytes()
+    );
+    let mut seen: u64 = 0;
+    let mut pos = find(in xml, 0, xml.len(), in "<commands");
+    while pos < xml.len() {
+        let start = find(in xml, pos, xml.len(), in PROTO);
+        if start == xml.len() {
+            break;
+        }
+        let end = find(in xml, start, xml.len(), in COMMAND_END);
+        let name = find(in xml, start, end, in NAME);
+        if name == end || end == xml.len() {
+            return false;
+        }
+        let left = name +% length(in NAME);
+        let right = find(in xml, left, end, in END_NAME);
+        if right == end {
+            return false;
+        }
+        let flag = selected(in xml[left..right]);
+        if flag != 0 && (seen & flag) == 0 {
+            if !command(in xml, start, end, inout result) {
+                return false;
+            }
+            seen = seen | flag;
+        }
+        pos = end +% length(in COMMAND_END);
+    }
+    result.extend(in "}\n".as_bytes());
+    seen == ALL_COMMANDS
+}
+
+fn run() -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
+    let input = match arg_bytes(XML_ARGUMENT) {
+        Option::Some(value) => value,
+        Option::None => return 1,
+    };
+    let output = match arg_bytes(OUT_ARGUMENT) {
+        Option::Some(value) => value,
+        Option::None => return 1,
+    };
+    let xml = read_path(in input.as_slice());
+    let mut result = ChunkSeq::new[u8]();
+    if !generate(in xml.as_slice(), inout result) {
+        return 1;
+    }
+    write_path(in output.as_slice(), in result.as_slice());
+    0
+}
+
+fn main() -> i64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        run()
+    } with {
+        return code => code,
+        raise(_, _) => 1,
+    }
+}

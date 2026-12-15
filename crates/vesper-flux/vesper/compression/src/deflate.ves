@@ -1,0 +1,427 @@
+// RFC 1951. The encoder uses fixed Huffman codes over a sliding LZ77
+// dictionary. The inflater accepts stored, fixed and dynamic blocks.
+use self::CompressionError;
+use self::compression::{
+    OCTET, MIN_RUN, SHORT_OFFSET_MAX, require_room, require_bytes, read_le, byte_at, hash_table,
+    find_run, match_copy
+};
+
+const LOG_OCTET: u64 = 3;
+const BYTE_MASK: u64 = OCTET - 1;
+const WINDOW: u64 = 32768;
+const MAX_MATCH: u64 = 258;
+const MIN_MATCH: u64 = 3;
+const EOB: u64 = 256;
+const FIRST_LENGTH: u64 = EOB + 1;
+const LAST_LENGTH: u64 = 285;
+const DISTANCE_COUNT: u64 = 30;
+const LENGTH_GROUP: u64 = 4;
+const DISTANCE_GROUP: u64 = 2;
+const LENGTH_SINGLE: u64 = 8;
+const DISTANCE_SINGLE: u64 = 4;
+const FIXED_LOW_END: u64 = 144;
+const FIXED_HIGH_START: u64 = 280;
+const FIXED_SYMBOLS: u64 = 288;
+const FIXED_DISTANCE_SYMBOLS: u64 = 32;
+const FIXED_DISTANCE_BITS: u64 = 5;
+const FIXED_LOW_BASE: u64 = 48;
+const FIXED_LITERAL_BASE: u64 = 400;
+const FIXED_HIGH_BASE: u64 = 192;
+const SHORT_BITS: u64 = 7;
+const MEDIUM_BITS: u64 = 8;
+const LONG_BITS: u64 = 9;
+const FINAL_FIXED: u64 = 3;
+const HEADER_BITS: u64 = 3;
+const TYPE_BITS: u64 = 2;
+const STORED: u64 = 0;
+const FIXED: u64 = 1;
+const DYNAMIC: u64 = 2;
+const STORED_LENGTH_BYTES: u64 = 2;
+const CODE_BITS: u64 = 15;
+const HLIT_BITS: u64 = 5;
+const HDIST_BITS: u64 = 5;
+const HCLEN_BITS: u64 = 4;
+const HCLEN_BASE: u64 = 4;
+const CLEN_BITS: u64 = 3;
+const CLEN_SYMBOLS: u64 = 19;
+const REPEAT: u64 = 16;
+const SHORT_ZERO: u64 = 17;
+const LONG_ZERO: u64 = 18;
+const REPEAT_MIN: u64 = 3;
+const REPEAT_BITS: u64 = 2;
+const SHORT_ZERO_BITS: u64 = 3;
+const LONG_ZERO_BITS: u64 = 7;
+const LONG_ZERO_MIN: u64 = 11;
+const ORDER_ZERO: u64 = 3;
+const ORDER_CENTER: u64 = 8;
+const THIRD_BYTE: u64 = 2;
+const THIRD_SHIFT: u64 = OCTET + OCTET;
+
+fn power(bits: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(bits))
+}
+
+// Each group doubles the span of each code. Lengths end with a
+// singleton 258 instead of the last value in the preceding group.
+fn range_info(slot: u64, distance: bool) -> (u64, u64) {
+    let start: u64 = if distance { 1 } else { MIN_MATCH };
+    let singles = if distance {
+        DISTANCE_SINGLE
+    } else {
+        LENGTH_SINGLE
+    };
+    let group = if distance {
+        DISTANCE_GROUP
+    } else {
+        LENGTH_GROUP
+    };
+    if slot < singles {
+        return (start +% slot, 0);
+    }
+    if !distance && slot == LAST_LENGTH -% FIRST_LENGTH {
+        return (MAX_MATCH, 0);
+    }
+    let mut pos = slot -% singles;
+    let mut extra: u64 = 1;
+    while pos >= group {
+        extra = extra +% 1;
+        pos = pos -% group;
+    }
+    (start +% (group +% pos) *% power(extra), extra)
+}
+
+fn find_slot(value: u64, distance: bool) -> (u64, u64, u64) {
+    let mut slot = if distance {
+        DISTANCE_COUNT -% 1
+    } else {
+        LAST_LENGTH -% FIRST_LENGTH
+    };
+    loop {
+        let (base, width) = range_info(slot, distance);
+        if base <= value {
+            return (slot, value -% base, width);
+        }
+        slot = slot -% 1;
+    }
+}
+
+struct BitWriter {
+    data: ChunkSeq[u8],
+    bits: u64,
+    count: u64
+}
+
+fn put_bits(inout w: BitWriter, value: u64, width: u64) {
+    w.bits = w.bits | wrapping_shl_u64(value, wrapping_u32(w.count));
+    w.count = w.count +% width;
+    while w.count >= OCTET {
+        w.data.push(wrapping_u8(w.bits));
+        w.bits = w.bits >> OCTET;
+        w.count = w.count -% OCTET;
+    }
+}
+
+fn put_code(inout w: BitWriter, code: u64, width: u64) {
+    let mut reversed: u64 = 0;
+    for i in 0..width {
+        reversed = (reversed << 1) | (wrapping_shr_u64(code, wrapping_u32(i)) & 1);
+    }
+    put_bits(inout w, reversed, width);
+}
+
+fn fixed_code(symbol: u64) -> (u64, u64) {
+    if symbol < FIXED_LOW_END {
+        return (FIXED_LOW_BASE +% symbol, MEDIUM_BITS);
+    }
+    if symbol < EOB {
+        return (FIXED_LITERAL_BASE +% symbol -% FIXED_LOW_END, LONG_BITS);
+    }
+    if symbol < FIXED_HIGH_START {
+        return (symbol -% EOB, SHORT_BITS);
+    }
+    (FIXED_HIGH_BASE +% symbol -% FIXED_HIGH_START, MEDIUM_BITS)
+}
+
+fn put_symbol(inout w: BitWriter, symbol: u64) {
+    let (code, width) = fixed_code(symbol);
+    put_code(inout w, code, width);
+}
+
+pub fn deflate_encode(in src: Slice[u8]) -> ChunkSeq[u8] {
+    let mut w = BitWriter { data: ChunkSeq::new[u8](), bits: 0, count: 0 };
+    put_bits(inout w, FINAL_FIXED, HEADER_BITS);
+    let mut table = hash_table();
+    let mut at: u64 = 0;
+    while at +% MIN_RUN <= src.len() {
+        let end = if src.len() -% at < MAX_MATCH {
+            src.len()
+        } else {
+            at +% MAX_MATCH
+        };
+        let (distance, n) = find_run(inout table, in src, at, end, WINDOW);
+        if n == 0 {
+            put_symbol(inout w, byte_at(in src, at));
+            at = at +% 1;
+        } else {
+            let (length_slot, length_extra, length_width) = find_slot(n, false);
+            put_symbol(inout w, FIRST_LENGTH +% length_slot);
+            put_bits(inout w, length_extra, length_width);
+            let (dist_slot, dist_extra, dist_width) = find_slot(distance, true);
+            put_code(inout w, dist_slot, FIXED_DISTANCE_BITS);
+            put_bits(inout w, dist_extra, dist_width);
+            at = at +% n;
+        }
+    }
+    while at < src.len() {
+        put_symbol(inout w, byte_at(in src, at));
+        at = at +% 1;
+    }
+    put_symbol(inout w, EOB);
+    if w.count > 0 {
+        w.data.push(wrapping_u8(w.bits));
+    }
+    w.data
+}
+
+// Read from at most three bytes. Callers request at most 13 bits.
+fn take_bits(in src: Slice[u8], inout at: u64, n: u64) -> u64 eff [Fail[CompressionError]] {
+    let first = at >> LOG_OCTET;
+    let shift = at & BYTE_MASK;
+    at = at +% n;
+    if ((at +% BYTE_MASK) >> LOG_OCTET) > src.len() {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    let value = byte_at(in src, first)
+        | (byte_at(in src, first +% 1) << OCTET)
+        | (byte_at(in src, first +% THIRD_BYTE) << THIRD_SHIFT);
+    wrapping_shr_u64(value, wrapping_u32(shift)) & (power(n) -% 1)
+}
+
+struct Tree {
+    counts: ChunkSeq[u64],
+    symbols: ChunkSeq[u64],
+    longest: u64
+}
+
+// Canonical order is by code length, then symbol. Track unused slots at
+// each depth to reject oversubscribed and incomplete trees before decoding.
+fn tree(
+    in lengths: Slice[u64],
+    single_ok: bool,
+    empty_ok: bool
+) -> Tree eff [Fail[CompressionError]] {
+    let mut counts = ChunkSeq::new[u64]();
+    counts.resize(CODE_BITS +% 1, 0);
+    let mut longest: u64 = 0;
+    for i in 0..lengths.len() {
+        let width = lengths.try_get(i).unwrap_or(0);
+        if width > CODE_BITS {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        if width > longest {
+            longest = width;
+        }
+        let count = counts.try_get(width).unwrap_or(0);
+        let _ = counts.try_set(width, count +% 1);
+    }
+    let mut slots: u64 = 1;
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.push(0);
+    let mut n: u64 = 0;
+    for width in 1..longest +% 1 {
+        slots = slots << 1;
+        let count = counts.try_get(width).unwrap_or(0);
+        if count > slots {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        slots = slots -% count;
+        offsets.push(n);
+        n = n +% count;
+    }
+    let exceptional = (single_ok && longest == 1) || (empty_ok && longest == 0);
+    if slots > 0 && !exceptional {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    let mut symbols = ChunkSeq::new[u64]();
+    symbols.resize(n, 0);
+    for i in 0..lengths.len() {
+        let width = lengths.try_get(i).unwrap_or(0);
+        if width != 0 {
+            let pos = offsets.try_get(width).unwrap_or(0);
+            let _ = symbols.try_set(pos, i);
+            let _ = offsets.try_set(width, pos +% 1);
+        }
+    }
+    Tree { counts: counts, symbols: symbols, longest: longest }
+}
+
+fn decode_symbol(
+    in src: Slice[u8],
+    inout at: u64,
+    in codes: Tree
+) -> u64 eff [Fail[CompressionError]] {
+    let mut code: u64 = 0;
+    let mut base: u64 = 0;
+    for width in 1..codes.longest +% 1 {
+        let pos = at >> LOG_OCTET;
+        if pos >= src.len() {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        let bit = wrapping_shr_u64(byte_at(in src, pos), wrapping_u32(at & BYTE_MASK)) & 1;
+        at = at +% 1;
+        code = (code << 1) | bit;
+        let count = codes.counts.try_get(width).unwrap_or(0);
+        if code < count {
+            return codes.symbols.try_get(base +% code).unwrap_or(0);
+        }
+        base = base +% count;
+        code = code -% count;
+    }
+    Fail::raise(CompressionError::CorruptBatch)
+}
+
+// RFC 1951 section 3.2.7, the code-length alphabet's transmission order.
+fn order(i: u64) -> u64 {
+    if i < ORDER_ZERO {
+        return REPEAT +% i;
+    }
+    if i == ORDER_ZERO {
+        return 0;
+    }
+    let delta = (i -% ORDER_ZERO) >> 1;
+    if (i & 1) == 0 {
+        ORDER_CENTER +% delta
+    } else {
+        ORDER_CENTER -% delta
+    }
+}
+
+fn fixed_trees() -> (Tree, Tree) eff [Fail[CompressionError]] {
+    let mut lengths = ChunkSeq::new[u64]();
+    for i in 0..FIXED_SYMBOLS {
+        let (_, width) = fixed_code(i);
+        lengths.push(width);
+    }
+    let mut distances = ChunkSeq::new[u64]();
+    distances.resize(FIXED_DISTANCE_SYMBOLS, FIXED_DISTANCE_BITS);
+    (tree(in lengths.as_slice(), false, false), tree(in distances.as_slice(), false, false))
+}
+
+fn dynamic_trees(in src: Slice[u8], inout at: u64) -> (Tree, Tree) eff [Fail[CompressionError]] {
+    let nl = take_bits(in src, inout at, HLIT_BITS) +% FIRST_LENGTH;
+    let nd = take_bits(in src, inout at, HDIST_BITS) +% 1;
+    let nc = take_bits(in src, inout at, HCLEN_BITS) +% HCLEN_BASE;
+    if nl > LAST_LENGTH +% 1 || nd > DISTANCE_COUNT {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    let mut code_lengths = ChunkSeq::new[u64]();
+    code_lengths.resize(CLEN_SYMBOLS, 0);
+    for i in 0..nc {
+        let width = take_bits(in src, inout at, CLEN_BITS);
+        let _ = code_lengths.try_set(order(i), width);
+    }
+    let codes = tree(in code_lengths.as_slice(), false, false);
+    let mut lengths = ChunkSeq::new[u64]();
+    let total = nl +% nd;
+    while lengths.len() < total {
+        let symbol = decode_symbol(in src, inout at, in codes);
+        if symbol < REPEAT {
+            lengths.push(symbol);
+        } else {
+            let mut value: u64 = 0;
+            let mut n = REPEAT_MIN;
+            if symbol == REPEAT {
+                let used = lengths.len();
+                if used == 0 {
+                    Fail::raise(CompressionError::CorruptBatch);
+                }
+                value = lengths.try_get(used -% 1).unwrap_or(0);
+                n = n +% take_bits(in src, inout at, REPEAT_BITS);
+            } else if symbol == SHORT_ZERO {
+                n = n +% take_bits(in src, inout at, SHORT_ZERO_BITS);
+            } else {
+                n = LONG_ZERO_MIN +% take_bits(in src, inout at, LONG_ZERO_BITS);
+            }
+            let end = lengths.len() +% n;
+            if end > total {
+                Fail::raise(CompressionError::CorruptBatch);
+            }
+            lengths.resize(end, value);
+        }
+    }
+    if lengths.try_get(EOB).unwrap_or(0) == 0 {
+        Fail::raise(CompressionError::CorruptBatch);
+    }
+    (tree(in lengths[0..nl], true, false), tree(in lengths[nl..total], true, true))
+}
+
+fn decode_codes(
+    in src: Slice[u8],
+    inout at: u64,
+    inout dst: ChunkSeq[u8],
+    limit: u64,
+    in literals: Tree,
+    in distances: Tree
+) eff [Fail[CompressionError]] {
+    loop {
+        let symbol = decode_symbol(in src, inout at, in literals);
+        if symbol == EOB {
+            break;
+        }
+        if symbol < EOB {
+            require_room(dst.len(), 1, limit);
+            dst.push(wrapping_u8(symbol));
+        } else {
+            if symbol > LAST_LENGTH {
+                Fail::raise(CompressionError::CorruptBatch);
+            }
+            let (length, width) = range_info(symbol -% FIRST_LENGTH, false);
+            let n = length +% take_bits(in src, inout at, width);
+            let slot = decode_symbol(in src, inout at, in distances);
+            if slot >= DISTANCE_COUNT {
+                Fail::raise(CompressionError::CorruptBatch);
+            }
+            let (base, extra) = range_info(slot, true);
+            let distance = base +% take_bits(in src, inout at, extra);
+            match_copy(inout dst, 0, distance, n, limit);
+        }
+    }
+}
+
+pub fn inflate(
+    in src: Slice[u8],
+    inout offset: u64,
+    limit: u64
+) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
+    let mut dst = ChunkSeq::new[u8]();
+    let mut at = offset << LOG_OCTET;
+    let mut last = false;
+    while last == false {
+        last = take_bits(in src, inout at, 1) != 0;
+        let kind = take_bits(in src, inout at, TYPE_BITS);
+        if kind == STORED {
+            let start = (at +% BYTE_MASK) >> LOG_OCTET;
+            let n = read_le(in src, start, STORED_LENGTH_BYTES);
+            let inverse = read_le(in src, start +% STORED_LENGTH_BYTES, STORED_LENGTH_BYTES);
+            if (n ^ inverse) != SHORT_OFFSET_MAX {
+                Fail::raise(CompressionError::CorruptBatch);
+            }
+            let data = start +% STORED_LENGTH_BYTES +% STORED_LENGTH_BYTES;
+            require_bytes(in src, data, n);
+            require_room(dst.len(), n, limit);
+            dst.extend(in src[data..data +% n]);
+            at = (data +% n) << LOG_OCTET;
+        } else if kind == FIXED || kind == DYNAMIC {
+            let (literals, distances) = if kind == FIXED {
+                fixed_trees()
+            } else {
+                dynamic_trees(in src, inout at)
+            };
+            decode_codes(in src, inout at, inout dst, limit, in literals, in distances);
+        } else {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+    }
+    offset = (at +% BYTE_MASK) >> LOG_OCTET;
+    dst
+}

@@ -1,0 +1,129 @@
+// Shared bounded decoder for the core and component encodings.
+pub const INVALID: u64 = 1;
+pub const LINK_ERROR: u64 = 2;
+pub const OUT_OF_FUEL: u64 = 3;
+pub const UNREACHABLE: u64 = 4;
+pub const BOUNDS: u64 = 5;
+pub const DIV_ZERO: u64 = 6;
+pub const OVERFLOW: u64 = 7;
+pub const RESOURCE: u64 = 8;
+pub const BORROWED: u64 = 9;
+pub const MAX_BINARY: u64 = 1048576;
+pub const CORE: u64 = 1;
+pub const COMPONENT: u64 = 65549;
+pub const CUSTOM: u8 = 0;
+pub const WORD_BITS: u64 = 32;
+pub const LONG_BITS: u64 = 64;
+pub const I32: u8 = 127;
+pub const I64: u8 = 126;
+pub const EMPTY: u8 = 64;
+pub const MAX_IMPORTS: u64 = 32;
+const MAGIC: u64 = 0x6d736100;
+const LEB_BITS: u64 = 7;
+const LEB_MASK: u8 = 127;
+const LEB_SIGN: u8 = 64;
+const LEB_MORE: u8 = 128;
+const OCTET_BITS: u64 = 8;
+const MAGIC_BYTES: u64 = 4;
+
+pub copy struct Cursor {
+    pos: u64,
+    end: u64
+}
+
+pub fn require(ok: bool) eff [Fail[u64]] {
+    if !ok {
+        Fail::raise(INVALID);
+    }
+}
+
+pub fn read(in data: Slice[u8], inout c: Cursor) -> u8 eff [Fail[u64]] {
+    if c.pos >= c.end {
+        return Fail::raise(INVALID);
+    }
+    let at = c.pos;
+    c.pos = at +% 1;
+    match data.try_get(at) {
+        Option::Some(value) => value,
+        Option::None => Fail::raise(INVALID),
+    }
+}
+
+fn fixed(in data: Slice[u8], inout c: Cursor) -> u64 eff [Fail[u64]] {
+    let mut value: u64 = 0;
+    for i in 0..MAGIC_BYTES {
+        value = value
+            | wrapping_shl_u64(widen_u64(read(in data, inout c)), wrapping_u32(i *% OCTET_BITS));
+    }
+    value
+}
+
+pub fn header(in data: Slice[u8], inout c: Cursor, version: u64) eff [Fail[u64]] {
+    require(data.len() <= MAX_BINARY);
+    require(fixed(in data, inout c) == MAGIC);
+    require(fixed(in data, inout c) == version);
+}
+
+// Permit non-minimal LEB encodings. Unused high bits in the final byte
+// must be zero or the sign extension of the declared integer width.
+pub fn leb(in data: Slice[u8], inout c: Cursor, bits: u64, signed: bool) -> u64 eff [Fail[u64]] {
+    let mut value: u64 = 0;
+    let mut shift: u64 = 0;
+    loop {
+        if shift >= bits {
+            return Fail::raise(INVALID);
+        }
+        let b = read(in data, inout c);
+        let payload = b & LEB_MASK;
+        let negative = signed && (payload & LEB_SIGN) != 0;
+        let left = bits -% shift;
+        if left < LEB_BITS {
+            let width = if signed { left -% 1 } else { left };
+            let top = wrapping_shr_u64(widen_u64(payload), wrapping_u32(width));
+            let ones = wrapping_shr_u64(widen_u64(LEB_MASK), wrapping_u32(width));
+            require(if negative { top == ones } else { top == 0 });
+        }
+        value = value | wrapping_shl_u64(widen_u64(payload), wrapping_u32(shift));
+        shift = shift +% LEB_BITS;
+        if (b & LEB_MORE) == 0 {
+            if negative && shift < LONG_BITS {
+                value = value | wrapping_shl_u64(0 -% 1, wrapping_u32(shift));
+            }
+            return if bits == WORD_BITS {
+                widen_u64(wrapping_u32(value))
+            } else {
+                value
+            };
+        }
+    }
+}
+
+pub fn index(in data: Slice[u8], inout c: Cursor) -> u64 eff [Fail[u64]] {
+    leb(in data, inout c, WORD_BITS, false)
+}
+
+pub fn span(in data: Slice[u8], inout c: Cursor) -> Cursor eff [Fail[u64]] {
+    let size = index(in data, inout c);
+    let pos = c.pos;
+    require(size <= c.end -% pos);
+    c.pos = pos +% size;
+    Cursor { pos, end: c.pos }
+}
+
+pub fn named(in data: Slice[u8], range: Cursor, in text: Str) -> bool {
+    let bytes = text.as_bytes();
+    if range.end -% range.pos != bytes.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if data.try_get(range.pos +% i) != bytes.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn custom(in data: Slice[u8], section: Cursor) eff [Fail[u64]] {
+    let mut c = section;
+    let _ = span(in data, inout c);
+}

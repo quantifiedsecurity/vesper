@@ -1,0 +1,130 @@
+// GLSL buffer layouts for 32-bit scalars. Matrix columns follow the
+// array rule. A vec3 occupies twelve bytes with a sixteen-byte alignment,
+// so a following scalar can still use the fourth lane of the same slot.
+use super::spirv::SCALAR_BYTES;
+use super::lexer::Bad;
+
+pub copy enum Standard {
+    Std140,
+    Std430
+}
+
+pub copy struct Layout {
+    pub alignment: u32,
+    pub size: u32,
+    pub stride: u32,
+}
+
+const VEC3_LANES: u32 = 3;
+const VEC4_LANES: u32 = 4;
+const MAX_OFFSET: u64 = 0xffffffff;
+
+fn checked(n: u64) -> u32 eff [Fail[Bad]] {
+    if n > MAX_OFFSET {
+        Fail::raise(Bad::Unsupported);
+    }
+    wrapping_u32(n)
+}
+
+fn round_up(n: u32, align: u32) -> u32 eff [Fail[Bad]] {
+    if align == 0 || (align & (align -% 1)) != 0 {
+        Fail::raise(Bad::Type);
+    }
+    let mask = widen_u64(align) -% 1;
+    let padded = widen_u64(n) +% mask;
+    checked(padded -% (padded & mask))
+}
+
+fn aggregate_alignment(standard: Standard, natural: u32) -> u32 {
+    let minimum = VEC4_LANES *% SCALAR_BYTES;
+    if standard == Standard::Std140 && natural < minimum {
+        minimum
+    } else {
+        natural
+    }
+}
+
+pub fn scalar() -> Layout {
+    Layout { alignment: SCALAR_BYTES, size: SCALAR_BYTES, stride: 0 }
+}
+
+pub fn vector(lanes: u32) -> Layout eff [Fail[Bad]] {
+    if lanes == 0 || lanes > VEC4_LANES {
+        Fail::raise(Bad::Type);
+    }
+    let slots = if lanes == VEC3_LANES {
+        VEC4_LANES
+    } else {
+        lanes
+    };
+    Layout { alignment: slots *% SCALAR_BYTES, size: lanes *% SCALAR_BYTES, stride: 0 }
+}
+
+pub fn array_layout(standard: Standard, item: Layout, count: u32) -> Layout eff [Fail[Bad]] {
+    if item.alignment == 0 || item.size == 0 {
+        Fail::raise(Bad::Type);
+    }
+    let alignment = aggregate_alignment(standard, item.alignment);
+    let stride = round_up(item.size, alignment);
+    let size = checked(widen_u64(stride) *% widen_u64(count));
+    Layout { alignment, size, stride }
+}
+
+pub fn record() -> Layout {
+    Layout { alignment: 1, size: 0, stride: 0 }
+}
+
+pub fn append_member(
+    inout aggregate.{alignment, size}: Layout,
+    item: Layout
+) -> u32 eff [Fail[Bad]] {
+    if item.alignment == 0 || item.size == 0 {
+        Fail::raise(Bad::Type);
+    }
+    let offset = round_up(aggregate.size, item.alignment);
+    aggregate.size = checked(widen_u64(offset) +% widen_u64(item.size));
+    if item.alignment > aggregate.alignment {
+        aggregate.alignment = item.alignment;
+    }
+    offset
+}
+
+pub fn finish_record(standard: Standard, aggregate: Layout) -> Layout eff [Fail[Bad]] {
+    let alignment = aggregate_alignment(standard, aggregate.alignment);
+    Layout { alignment, size: round_up(aggregate.size, alignment), stride: 0 }
+}
+
+test {
+    fn test_uniform_storage_matrix_and_vector_tail() -> bool {
+        handle Fail[Bad] in {
+            let uniform = array_layout(Standard::Std140, scalar(), 3);
+            let storage = array_layout(Standard::Std430, scalar(), 3);
+            let matrix = array_layout(Standard::Std430, vector(2), 3);
+            let mut members = record();
+            let a = append_member(inout members, vector(3));
+            let b = append_member(inout members, scalar());
+            let c = append_member(inout members, matrix);
+            let layout = finish_record(Standard::Std430, members);
+            uniform.size == 48
+                && storage.size == 12
+                && matrix.stride == 8
+                && a == 0
+                && b == 12
+                && c == 16
+                && layout.size == 48
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_array_layout_rejects_overflow() -> bool {
+        handle Fail[Bad] in {
+            let _ = array_layout(Standard::Std140, scalar(), 0xffffffff);
+            false
+        } with {
+            return ok => ok,
+            raise(_, _) => true,
+        }
+    }
+}

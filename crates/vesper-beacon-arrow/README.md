@@ -100,6 +100,48 @@ bitmap boundaries and the hard row ceiling. Descriptor tests check lengths,
 null counts, 64-byte offsets and body bounds. This is interoperability evidence,
 not a general untrusted Arrow validator or a Grammar ([manuscript §30](../../docs/manuscript/README.md)) implementation.
 
+## Vesper OTAP candidates
+
+Three additional Loom packages run alongside the Rust OTAP implementation.
+Rust still plans columns, manages schemas and dictionaries, and supplies the
+production client and server. The following tests exercise the candidates
+directly through their generated native bindings.
+
+* `vesper/ipc` handles V5 streams with the OTAP eight-byte alignment. Keep a
+  `Stream` per schema ID. Feed each complete IPC message to `stream_next`,
+  advancing by the returned byte count. Zero indicates a terminal error.
+  The reader verifies node lengths, validity bitmaps, offsets, dictionary
+  indices and UTF-8, and decompresses Zstandard buffers with a shared 64 MiB
+  budget per batch. Callers retain dictionary values between messages.
+  To write batches, initialize a separate stream with the shared schema via
+  `stream_next`, then pass node pairs, buffer ranges and unpadded data to
+  `stream_encode`. The writer constructs FlatBuffer tables, aligns the
+  buffers and optionally applies Zstandard. `:ipc_differential` compares
+  uncompressed output byte for byte and decodes the compressed output with
+  Arrow Rust for logs, metrics and traces.
+* `vesper/values` reads and writes structured OTAP CBOR cells as preorder
+  node pairs plus a byte pool. `:cbor_differential` checks the encoding
+  against ciborium, including all half-precision bit patterns.
+* `vesper/grpc` drives one bidirectional gRPC call per HTTP/2 connection.
+  Pass received plaintext to `call_feed` and send the bytes from `call_drain`.
+  Once SETTINGS are acknowledged, `call_start` opens the stream.
+  `call_send` queues a protobuf message, and `call_next` and `call_status`
+  expose received messages and OTAP acknowledgements. The implementation
+  negotiates a zero HPACK dynamic table and sends uncompressed gRPC messages.
+  Linux `:grpc_differential` supplies a connected descriptor, runs TCP I/O
+  through Pulse and uses the Vesper TLS client with a pinned certificate,
+  public key and ALPN `h2`. The peer is a tonic server on loopback.
+
+Run the optional real collector test with the absolute path to an
+`otelcol-contrib` binary accessible to the test. This test starts a loopback
+receiver, sends a log batch rebuilt by the IPC writer and the OTAP protobuf
+codec, and checks the acknowledgement and exported JSON. It was exercised
+with Collector Contrib 0.165.0.
+
+```sh
+bazel test //crates/vesper-beacon-arrow:grpc_differential --test_env=VESPER_OTELCOL --test_arg=--include-ignored
+```
+
 ## OTAP (`vesper_beacon_arrow::otap`)
 
 **Messages.** `otap::proto` carries `BatchArrowRecords`, `ArrowPayload`,

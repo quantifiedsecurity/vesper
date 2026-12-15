@@ -6,9 +6,11 @@
 //! temporary directory, and delegates full cryptographic and rollback
 //! verification to [`crate::verify_target_attempt`].
 
-use crate::{
-    Checkpoint, Limits, LocalRequest, TufError, VerificationAttempt, verify_target_attempt,
-};
+/// Opt-in Vesper staging client. Verification and checkpoint ownership
+/// are shared with the default client.
+pub mod vesper;
+
+use crate::{Checkpoint, Limits, LocalRequest, TufError, VerificationAttempt};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -46,9 +48,17 @@ pub struct NetworkRequest {
 }
 
 /// Fetches TUF metadata and target bytes from live HTTP/1.1 endpoints into a
-/// temporary staging directory, then runs [`verify_target_attempt`].
+/// temporary staging directory, then uses the same verifier as [`crate::verify_target_attempt`].
 pub async fn verify_network_target(request: NetworkRequest) -> VerificationAttempt {
-    let staged = match stage_network_repository(&request) {
+    let staged = stage_network_repository(&request);
+    verify_staged(request, staged).await
+}
+
+async fn verify_staged(
+    request: NetworkRequest,
+    staged: Result<StagedRepository, TufError>,
+) -> VerificationAttempt {
+    let staged = match staged {
         Ok(staged) => staged,
         Err(error) => {
             return VerificationAttempt {
@@ -66,13 +76,14 @@ pub async fn verify_network_target(request: NetworkRequest) -> VerificationAttem
         previous: request.previous,
         limits: request.limits,
     };
-    verify_target_attempt(local).await
+    crate::verify_staged_target(local, None, staged.deferred).await
 }
 
 struct StagedRepository {
     _dir: TempDir,
     metadata_dir: std::path::PathBuf,
     targets_dir: std::path::PathBuf,
+    deferred: Option<vesper::ConsistentTarget>,
 }
 
 fn stage_network_repository(request: &NetworkRequest) -> Result<StagedRepository, TufError> {
@@ -141,6 +152,7 @@ fn stage_network_repository(request: &NetworkRequest) -> Result<StagedRepository
         _dir: dir,
         metadata_dir,
         targets_dir,
+        deferred: None,
     })
 }
 
@@ -198,17 +210,11 @@ fn join_url(base: &Url, relative: &str) -> Result<Url, TufError> {
         .map_err(|e| TufError(format!("join TUF URL: {e}")))
 }
 
-/// Performs a single bounded HTTP/1.1 `GET` request.
-///
-/// Returns `Ok(Some(body))` on `200 OK`, `Ok(None)` on `404 Not Found`, and
-/// `Err` on any other status, malformed response, timeout, or byte-limit
-/// violation.
-pub fn http_get_bounded(
+fn connect(
     url: &Url,
-    max_bytes: u64,
     connect_timeout: Duration,
     read_timeout: Duration,
-) -> Result<Option<Vec<u8>>, TufError> {
+) -> Result<(TcpStream, &str, u16), TufError> {
     validate_base_url(url)?;
     let host = url
         .host_str()
@@ -220,7 +226,7 @@ pub fn http_get_bounded(
         .next()
         .ok_or_else(|| TufError(format!("no socket address for {host}:{port}")))?;
 
-    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)
+    let stream = TcpStream::connect_timeout(&addr, connect_timeout)
         .map_err(|e| TufError(format!("connect {addr}: {e}")))?;
     stream
         .set_read_timeout(Some(read_timeout))
@@ -229,6 +235,21 @@ pub fn http_get_bounded(
         .set_write_timeout(Some(read_timeout))
         .map_err(|e| TufError(format!("set write timeout: {e}")))?;
 
+    Ok((stream, host, port))
+}
+
+/// Performs a single bounded HTTP/1.1 `GET` request.
+///
+/// Returns `Ok(Some(body))` on `200 OK`, `Ok(None)` on `404 Not Found`, and
+/// `Err` on any other status, malformed response, timeout, or byte-limit
+/// violation.
+pub fn http_get_bounded(
+    url: &Url,
+    max_bytes: u64,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<Option<Vec<u8>>, TufError> {
+    let (mut stream, host, port) = connect(url, connect_timeout, read_timeout)?;
     let request_target = url.path();
     let request_text = format!(
         "GET {request_target} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nUser-Agent: vesper-loom-tuf/0.1\r\n\r\n"

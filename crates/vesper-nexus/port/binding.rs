@@ -6,6 +6,24 @@
 use vesper_port_abi::Abi;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlobSlot { pub tenant: u64, pub value: u64, pub generation: u32, pub borrows: u32, pub live: bool, pub retired: bool }
+
+impl Abi for BlobSlot {
+    const WORDS: usize = 6;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.tenant, &mut out[0..]);
+        Abi::put(&self.value, &mut out[1..]);
+        Abi::put(&self.generation, &mut out[2..]);
+        Abi::put(&self.borrows, &mut out[3..]);
+        Abi::put(&self.live, &mut out[4..]);
+        Abi::put(&self.retired, &mut out[5..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        BlobSlot { tenant: Abi::get(&words[0..]), value: Abi::get(&words[1..]), generation: Abi::get(&words[2..]), borrows: Abi::get(&words[3..]), live: Abi::get(&words[4..]), retired: Abi::get(&words[5..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FuelChargeResult { pub ok: bool, pub remaining: u64, pub consumed: u64, pub exhausted_remaining: u64 }
 
 impl Abi for FuelChargeResult {
@@ -64,10 +82,37 @@ impl Abi for TableDropResult {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WasmRun { pub status: u64, pub value: u64, pub consumed: u64 }
+
+impl Abi for WasmRun {
+    const WORDS: usize = 3;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.status, &mut out[0..]);
+        Abi::put(&self.value, &mut out[1..]);
+        Abi::put(&self.consumed, &mut out[2..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        WasmRun { status: Abi::get(&words[0..]), value: Abi::get(&words[1..]), consumed: Abi::get(&words[2..]) }
+    }
+}
+
 /// `#[repr(C)]` mirrors of the library's copy structs in the Vesper word
 /// layout (export ABI v3): `in`/`inout` parameters and slices of them are
 /// lent to Vesper in place.
 pub mod repr {
+    /// Mirror of the Vesper copy struct `BlobSlot` (6 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct BlobSlot {
+        pub tenant: u64,
+        pub value: u64,
+        pub generation: vesper_port_abi::Word<u32>,
+        pub borrows: vesper_port_abi::Word<u32>,
+        pub live: vesper_port_abi::Word<bool>,
+        pub retired: vesper_port_abi::Word<bool>,
+    }
+
     /// Mirror of the Vesper copy struct `FuelChargeResult` (4 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,6 +148,47 @@ pub mod repr {
         pub retired: vesper_port_abi::Word<bool>,
     }
 
+    /// Mirror of the Vesper copy struct `WasmRun` (3 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct WasmRun {
+        pub status: u64,
+        pub value: u64,
+        pub consumed: u64,
+    }
+
+}
+
+// The mirror of `BlobSlot` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::BlobSlot>() == 6 * 8);
+    assert!(core::mem::align_of::<repr::BlobSlot>() == 8);
+    assert!(core::mem::offset_of!(repr::BlobSlot, tenant) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::BlobSlot, value) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::BlobSlot, generation) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::BlobSlot, borrows) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::BlobSlot, live) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::BlobSlot, retired) == 5 * 8);
+};
+
+// SAFETY: `repr::BlobSlot` is `#[repr(C)]`, 6 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::BlobSlot {
+    const WORDS: usize = 6;
+}
+
+impl repr::BlobSlot {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &BlobSlot) -> Self {
+        let mut words = [0u64; 6];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> BlobSlot {
+        <BlobSlot as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
 }
 
 // The mirror of `FuelChargeResult` has exactly the Vesper layout.
@@ -220,10 +306,41 @@ impl repr::TableDropResult {
     }
 }
 
+// The mirror of `WasmRun` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::WasmRun>() == 3 * 8);
+    assert!(core::mem::align_of::<repr::WasmRun>() == 8);
+    assert!(core::mem::offset_of!(repr::WasmRun, status) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::WasmRun, value) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::WasmRun, consumed) == 2 * 8);
+};
+
+// SAFETY: `repr::WasmRun` is `#[repr(C)]`, 3 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::WasmRun {
+    const WORDS: usize = 3;
+}
+
+impl repr::WasmRun {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &WasmRun) -> Self {
+        let mut words = [0u64; 3];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> WasmRun {
+        <WasmRun as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+const _: () = assert!(<BlobSlot as Abi>::WORDS == 6);
 const _: () = assert!(<FuelChargeResult as Abi>::WORDS == 4);
 const _: () = assert!(<RingGeometryResult as Abi>::WORDS == 2);
 const _: () = assert!(<TableBorrowResult as Abi>::WORDS == 2);
 const _: () = assert!(<TableDropResult as Abi>::WORDS == 3);
+const _: () = assert!(<WasmRun as Abi>::WORDS == 3);
 
 unsafe extern "C" {
     fn vesper_nexus_seq_new(capacity: i64, stride: i64) -> i64;
@@ -235,6 +352,8 @@ unsafe extern "C" {
     fn vesper_nexus_table_drop_check(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64, max_generation: i64) -> i64;
     fn vesper_nexus_table_end_borrow(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64) -> i64;
     fn vesper_nexus_table_transfer_check(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64, max_generation: i64) -> i64;
+    fn vesper_nexus_wasm_core(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64) -> i64;
+    fn vesper_nexus_wasm_plugin(result: *mut u64, bytes: *mut u64, args: *mut u64, budget: i64, tenant: i64, slots: *mut u64, tickets: *mut u64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `nexus`.
@@ -307,4 +426,24 @@ pub fn table_transfer_check(slot_live: bool, slot_gen: u32, handle_gen: u32, own
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_nexus_table_transfer_check(result.as_mut_ptr(), slot_live as i64, slot_gen as i64, handle_gen as i64, owner_tenant as i64, req_tenant as i64, active_borrows as i64, max_generation as i64) };
     vesper_port_abi::mirror_from_words::<repr::TableDropResult>(&result[0..])
+}
+
+/// Calls `wasm_core` of the Vesper library `nexus` (`vesper_nexus_wasm_core`).
+pub fn wasm_core(bytes: &[u8], export: &str, args: &[u64], mem: &mut [u8], budget: u64) -> repr::WasmRun {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_nexus_wasm_core` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_str(export, |view_export| vesper_port_abi::with_slice(args, |view_args| vesper_port_abi::with_slice_mut(mem, |view_mem| unsafe { vesper_nexus_wasm_core(result.as_mut_ptr(), view_bytes, view_export, view_args, view_mem, budget as i64) }))));
+    vesper_port_abi::mirror_from_words::<repr::WasmRun>(&result[0..])
+}
+
+/// Calls `wasm_plugin` of the Vesper library `nexus` (`vesper_nexus_wasm_plugin`).
+pub fn wasm_plugin(bytes: &[u8], args: &[u64], budget: u64, tenant: u64, slots: &mut [repr::BlobSlot], tickets: &mut [repr::BlobSlot]) -> repr::WasmRun {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_nexus_wasm_plugin` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice(args, |view_args| vesper_port_abi::with_mirror_slice_mut(slots, |view_slots| vesper_port_abi::with_mirror_slice_mut(tickets, |view_tickets| unsafe { vesper_nexus_wasm_plugin(result.as_mut_ptr(), view_bytes, view_args, budget as i64, tenant as i64, view_slots, view_tickets) }))));
+    vesper_port_abi::mirror_from_words::<repr::WasmRun>(&result[0..])
 }

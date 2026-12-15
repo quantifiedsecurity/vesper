@@ -15,10 +15,9 @@ use super::{Decoded, DecoderConfig, EncoderConfig, EncoderStats, Field, FieldSec
 pub(crate) mod abi {
     pub use crate::qpack::huffman::HuffmanError;
     pub use crate::qpack::prefix::PrefixError;
-    pub use crate::qpack::{DecoderConfig, EncoderConfig, EncoderStats, QpackError, Reason};
+    pub use crate::qpack::{DecoderConfig, EncoderConfig, EncoderStats, QpackError};
 
-    pub use crate::capsule::CapsuleError;
-    pub use crate::frame::{FrameError, Settings};
+    pub use crate::frame::Settings;
     pub use crate::message::MessageError;
 
     /// A byte range of a flattened field list.
@@ -79,14 +78,98 @@ pub(crate) mod abi {
     }
 
     pub use crate::connection::ConnectionError;
-    pub use crate::transport::TransportError;
+    // Vesper enum variants share a namespace across the entire package
+    // graph. The H3 prefix disambiguates Warp's variants. Keep the Rust
+    // public errors and their existing names, including nested ABI fields.
+    macro_rules! abi_error {
+        ($name:ident, $public:path, {
+            $($variant:ident => $api:ident $(($arg:ident: $ty:ty))? $({ $($field:ident: $ft:ty),+ })?),+ $(,)?
+        }) => {
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub enum $name {
+                $($variant $(($ty))? $({ $($field: $ft),+ })?),+
+            }
+            impl From<$name> for $public {
+                fn from(value: $name) -> Self {
+                    match value {
+                        $($name::$variant $(($arg))? $({ $($field),+ })? =>
+                            Self::$api $(($arg))? $({ $($field),+ })?),+
+                    }
+                }
+            }
+            impl vesper_port_abi::Abi for $public {
+                const WORDS: usize = <$name as vesper_port_abi::Abi>::WORDS;
+                fn put(&self, words: &mut [u64]) {
+                    let value = match *self {
+                        $(Self::$api $(($arg))? $({ $($field),+ })? =>
+                            $name::$variant $(($arg))? $({ $($field),+ })?),+
+                    };
+                    value.put(words);
+                }
+                fn get(words: &[u64]) -> Self {
+                    $name::get(words).into()
+                }
+            }
+        };
+    }
+
+    abi_error!(CapsuleError, crate::capsule::CapsuleError, {
+        H3TooLarge => TooLarge { capsule_type: u64, len: u64 },
+        H3Malformed => Malformed { capsule_type: u64 },
+        IncompleteCapsule => Truncated,
+    });
+    abi_error!(FrameError, crate::frame::FrameError, {
+        H3Malformed => Malformed,
+        H3TooLarge => TooLarge { frame_type: u64, len: u64 },
+        Http2Frame => Http2Frame(kind: u64),
+        BadSetting => BadSetting(id: u64),
+    });
+    abi_error!(TransportError, crate::transport::TransportError, {
+        NotReady => NotReady,
+        Reset => Reset(code: u64),
+        UnknownStream => UnknownStream,
+        Closed => Closed,
+        Unsupported => Unsupported,
+        H3TooLarge => TooLarge,
+    });
+    abi_error!(SessionError, crate::session::SessionError, {
+        NotEstablished => NotEstablished,
+        Closed => Closed,
+        NotWebTransport => NotWebTransport,
+        UnknownStream => UnknownStream,
+        StreamReset => StreamReset(code: u64),
+        H3TooLarge => TooLarge,
+        BadReason => BadReason,
+        NotReady => NotReady,
+        Connection => Connection,
+        Foreign => Foreign,
+    });
+    abi_error!(Reason, crate::qpack::Reason, {
+        H3Truncated => Truncated,
+        IntegerOverflow => IntegerOverflow,
+        StringTooLong => StringTooLong,
+        Huffman => Huffman(error: HuffmanError),
+        BadStaticIndex => BadStaticIndex(index: u64),
+        BadDynamicIndex => BadDynamicIndex,
+        BadRequiredInsertCount => BadRequiredInsertCount,
+        NegativeBase => NegativeBase,
+        CapacityExceeded => CapacityExceeded,
+        EntryTooLarge => EntryTooLarge,
+        TooManyBlockedStreams => TooManyBlockedStreams,
+        BlockedBytesLimit => BlockedBytesLimit,
+        UnexpectedAcknowledgment => UnexpectedAcknowledgment(id: u64),
+        ZeroIncrement => ZeroIncrement,
+        IncrementBeyondInserts => IncrementBeyondInserts,
+        InstructionTooLong => InstructionTooLong,
+        StreamAlreadyBlocked => StreamAlreadyBlocked(id: u64),
+    });
 
     /// What the stream router (`vesper/src/control.ves`) asks the driver to
     /// do; bytes are the router's `out[at..at + len]`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum UniCmd {
         None,
-        StopSending {
+        H3StopSending {
             stream_id: u64,
             code: u64,
         },
@@ -123,7 +206,7 @@ pub(crate) mod abi {
 
     pub use crate::client::ClientError;
     pub use crate::connection::{ConnectionStats, SendError};
-    pub use crate::session::{SessionError, SessionStats};
+    pub use crate::session::SessionStats;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct H3ConfigAbi {

@@ -1,0 +1,427 @@
+// QUIC v1 plaintext packets ready for seal_packet or seal_data. The caller
+// owns dst. packet_len includes the empty AEAD tag slot, payload_len does
+// not. data_start is relative to the start of the unprotected payload.
+use @vesper/crypto::Size;
+use @vesper/warp::{
+    FrameErr, HdrErr, PktType, frame_crypto_header_len, frame_encode_crypto_header,
+    frame_encode_stream_header, frame_stream_header_len, header_write_long, header_write_short
+};
+use @vesper/warp::varint::vi_len_or_zero;
+use self::params::{MAX_CID_LEN, VARINT_MAX};
+
+pub copy struct PacketInfo {
+    pn_offset: u64,
+    header_len: u64,
+    payload_len: u64,
+    data_start: u64,
+    packet_len: u64
+}
+
+// RFC 9000 §§17.2 and 17.3. The fixed long prefix has a flags octet,
+// version and two CID lengths. RFC 9001 §5.4.2 samples at pn_offset + 4.
+const LONG_PREFIX: u64 = 7;
+const INITIAL_TYPE: u8 = 0;
+const HANDSHAKE_TYPE: u8 = 2;
+const PN_MAX_WIDTH: u64 = 4;
+const SHORT_PREFIX: u64 = 1;
+
+fn check_number(pn: u64, width: u64) eff [Fail[HdrErr]] {
+    if width == 0 || width > PN_MAX_WIDTH || pn > VARINT_MAX {
+        Fail::raise(HdrErr::FieldOverflow);
+    }
+}
+
+fn check_id(in cid: Slice[u8]) eff [Fail[HdrErr]] {
+    if cid.len() > MAX_CID_LEN {
+        Fail::raise(HdrErr::CidTooLong { len: cid.len() });
+    }
+}
+
+fn packet_info(
+    pn_offset: u64,
+    width: u64,
+    payload_len: u64,
+    data_start: u64,
+    available: u64
+) -> PacketInfo eff [Fail[HdrErr]] {
+    let header_len = pn_offset +% width;
+    let packet_len = header_len +% payload_len +% Size::Tag;
+    if packet_len > available {
+        Fail::raise(HdrErr::BufferTooSmall { needed: packet_len, available });
+    }
+    PacketInfo { pn_offset, header_len, payload_len, data_start, packet_len }
+}
+
+fn finish_packet(info: PacketInfo, in data: Slice[u8], inout dst: Slice[u8]) {
+    let at = info.header_len +% info.data_start;
+    let _ = dst.try_copy_from(at, in data);
+    // Both PADDING and the tag slot must replace any previous contents.
+    for i in (at +% data.len())..info.packet_len {
+        let _ = dst.try_set(i, 0);
+    }
+}
+
+// Minimal RFC 9000 Length includes the PN and AEAD tag. The varint
+// itself can grow when padding moves Length across a width boundary.
+// Start with a lower bound on Length and take the first encodable size.
+fn padded_length(prefix: u64, body: u64, pad_to: u64) -> u64 {
+    if pad_to <= prefix +% body +% vi_len_or_zero(body) {
+        return body;
+    }
+    let target = pad_to -% prefix;
+    let mut len = target -% vi_len_or_zero(target);
+    loop {
+        if len +% vi_len_or_zero(len) >= target {
+            break;
+        }
+        len = len +% 1;
+    }
+    len
+}
+
+fn validate_packet(ty: PktType, token_len: u64, offset: u64, pad_to: u64) eff [Fail[HdrErr]] {
+    if ty != PktType::Initial && (token_len != 0 || pad_to != 0) {
+        Fail::raise(HdrErr::WrongForm);
+    }
+    if ty == PktType::ZeroRtt || (ty == PktType::OneRtt && offset != 0) {
+        Fail::raise(HdrErr::WrongForm);
+    }
+    if token_len > VARINT_MAX || pad_to > VARINT_MAX {
+        Fail::raise(HdrErr::FieldOverflow);
+    }
+}
+
+// Initial and Handshake wrap data in one CRYPTO frame at offset. pad_to
+// is a minimum wire size for Initial, or zero when padding is unnecessary.
+// OneRtt takes pre-encoded frames in phase zero. No 0-RTT key is implied.
+pub fn plain_packet(
+    ty: PktType,
+    in dcid: Slice[u8],
+    in scid: Slice[u8],
+    in token: Slice[u8],
+    in data: Slice[u8],
+    pn: u64,
+    width: u64,
+    offset: u64,
+    pad_to: u64,
+    inout dst: Slice[u8]
+) -> PacketInfo eff [Fail[HdrErr], Fail[FrameErr]] {
+    validate_packet(ty, token.len(), offset, pad_to);
+    if ty == PktType::OneRtt {
+        return short_packet(in dcid, in data, pn, width, false, inout dst);
+    }
+    check_number(pn, width);
+    check_id(in dcid);
+    check_id(in scid);
+    if data.len() > VARINT_MAX || offset > VARINT_MAX -% data.len() {
+        Fail::raise(FrameErr::Encode);
+    }
+    let frame_len = frame_crypto_header_len(offset, data.len());
+    let body = width +% frame_len +% data.len() +% Size::Tag;
+    if body > VARINT_MAX {
+        Fail::raise(FrameErr::Encode);
+    }
+    let mut prefix = LONG_PREFIX +% dcid.len() +% scid.len();
+    let mut kind = HANDSHAKE_TYPE;
+    if ty == PktType::Initial {
+        kind = INITIAL_TYPE;
+        prefix = prefix +% vi_len_or_zero(token.len()) +% token.len();
+    }
+    let len = padded_length(prefix, body, pad_to);
+    let info = packet_info(
+        prefix +% vi_len_or_zero(len),
+        width,
+        len -% width -% Size::Tag,
+        frame_len,
+        dst.len()
+    );
+    let header = header_write_long(
+        inout dst,
+        kind,
+        in dcid,
+        in scid,
+        in token,
+        pn,
+        width,
+        len -% width
+    );
+    let _ = frame_encode_crypto_header(
+        inout dst[header.header_len..header.packet_len],
+        offset,
+        data.len()
+    );
+    finish_packet(info, in data, inout dst);
+    info
+}
+
+fn short_header(
+    in dcid: Slice[u8],
+    pn: u64,
+    width: u64,
+    key_phase: bool,
+    frame_len: u64,
+    data_len: u64,
+    inout dst: Slice[u8]
+) -> PacketInfo eff [Fail[HdrErr]] {
+    check_number(pn, width);
+    check_id(in dcid);
+    if data_len > VARINT_MAX {
+        Fail::raise(HdrErr::FieldOverflow);
+    }
+    let payload = frame_len +% data_len;
+    let minimum = PN_MAX_WIDTH -% width;
+    let padding = if minimum > payload {
+        minimum -% payload
+    } else {
+        0
+    };
+    let info = packet_info(
+        SHORT_PREFIX +% dcid.len(),
+        width,
+        payload +% padding,
+        frame_len +% padding,
+        dst.len()
+    );
+    let start = header_write_short(inout dst, in dcid, dcid.len(), false, key_phase, pn, width);
+    // Prepend sample padding. Appending would silently extend a STREAM
+    // frame whose length is implicit.
+    for i in 0..padding {
+        let _ = dst.try_set(start +% i, 0);
+    }
+    info
+}
+
+pub fn short_packet(
+    in dcid: Slice[u8],
+    in frames: Slice[u8],
+    pn: u64,
+    width: u64,
+    key_phase: bool,
+    inout dst: Slice[u8]
+) -> PacketInfo eff [Fail[HdrErr], Fail[FrameErr]] {
+    if frames.try_get(0) == Option::None {
+        Fail::raise(FrameErr::EmptyPayload);
+    }
+    let info = short_header(in dcid, pn, width, key_phase, 0, frames.len(), inout dst);
+    finish_packet(info, in frames, inout dst);
+    info
+}
+
+pub fn stream_packet(
+    in dcid: Slice[u8],
+    in data: Slice[u8],
+    pn: u64,
+    width: u64,
+    stream_id: u64,
+    offset: u64,
+    fin: bool,
+    key_phase: bool,
+    inout dst: Slice[u8]
+) -> PacketInfo eff [Fail[HdrErr], Fail[FrameErr]] {
+    if stream_id > VARINT_MAX || data.len() > VARINT_MAX || offset > VARINT_MAX -% data.len() {
+        Fail::raise(FrameErr::Encode);
+    }
+    let len = frame_stream_header_len(stream_id, offset, data.len());
+    let info = short_header(in dcid, pn, width, key_phase, len, data.len(), inout dst);
+    let at = info.header_len +% info.data_start -% len;
+    let _ = frame_encode_stream_header(
+        inout dst[at..info.packet_len],
+        stream_id,
+        offset,
+        data.len(),
+        fin
+    );
+    finish_packet(info, in data, inout dst);
+    info
+}
+
+test {
+    fn test_initial_token_offset_padding_and_tag() -> bool {
+        let mut dst = ChunkSeq::new[u8]();
+        dst.resize(1201, 255);
+        handle Fail[HdrErr] in {
+            handle Fail[FrameErr] in {
+                let info = plain_packet(
+                    PktType::Initial,
+                    in "D".as_bytes(),
+                    in "S".as_bytes(),
+                    in "abc".as_bytes(),
+                    in "xyz".as_bytes(),
+                    0x1234,
+                    2,
+                    64,
+                    1200,
+                    inout dst.as_slice_mut()
+                );
+                let mut expected = ChunkSeq::new[u8]();
+                for b in [
+                    0xc1, 0, 0, 0, 1, 1, 68, 1, 83, 3, 97, 98, 99, 0x44, 0xa1, 0x12, 0x34, 6, 0x40,
+                    0x40, 3, 120, 121, 122
+                ] {
+                    expected.push(wrapping_u8(b));
+                }
+                expected.resize(1200, 0);
+                expected.push(255);
+                info.pn_offset == 15
+                    && info.header_len == 17
+                    && info.packet_len == 1200
+                    && info.payload_len == 1167
+                    && info.data_start == 4
+                    && dst.as_slice().eq(in expected.as_slice())
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_handshake_minimal_length_and_short_padding() -> bool {
+        let mut dst = ChunkSeq::new[u8]();
+        dst.resize(31, 255);
+        handle Fail[HdrErr] in {
+            handle Fail[FrameErr] in {
+                let hs = plain_packet(
+                    PktType::Handshake,
+                    in "D".as_bytes(),
+                    in "S".as_bytes(),
+                    in "".as_bytes(),
+                    in "x".as_bytes(),
+                    1,
+                    1,
+                    0,
+                    0,
+                    inout dst.as_slice_mut()
+                );
+                let mut expected = ChunkSeq::new[u8]();
+                for b in [0xe0, 0, 0, 0, 1, 1, 68, 1, 83, 21, 1, 6, 0, 1, 120] {
+                    expected.push(wrapping_u8(b));
+                }
+                expected.resize(31, 0);
+                let long_ok = hs.pn_offset == 10
+                    && hs.header_len == 11
+                    && hs.packet_len == 31
+                    && dst.as_slice().eq(in expected.as_slice());
+                let mut ping = ChunkSeq::new[u8]();
+                ping.push(1);
+                let short = short_packet(
+                    in "C".as_bytes(),
+                    in ping.as_slice(),
+                    7,
+                    1,
+                    true,
+                    inout dst.as_slice_mut()
+                );
+                expected.truncate(0);
+                for b in [0x44, 67, 7, 0, 0, 1] {
+                    expected.push(wrapping_u8(b));
+                }
+                expected.resize(22, 0);
+                dst.truncate(short.packet_len);
+                long_ok
+                    && short.data_start == 2
+                    && short.payload_len == 3
+                    && dst.as_slice().eq(in expected.as_slice())
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_stream_with_fin_and_key_phase() -> bool {
+        let mut dst = ChunkSeq::new[u8]();
+        dst.resize(29, 255);
+        handle Fail[HdrErr] in {
+            handle Fail[FrameErr] in {
+                let info = stream_packet(
+                    in "C".as_bytes(),
+                    in "xyz".as_bytes(),
+                    0x123456,
+                    3,
+                    4,
+                    64,
+                    true,
+                    true,
+                    inout dst.as_slice_mut()
+                );
+                let mut expected = ChunkSeq::new[u8]();
+                for b in [0x46, 67, 0x12, 0x34, 0x56, 0x0f, 4, 0x40, 0x40, 3, 120, 121, 122] {
+                    expected.push(wrapping_u8(b));
+                }
+                expected.resize(29, 0);
+                info.pn_offset == 2
+                    && info.header_len == 5
+                    && info.data_start == 5
+                    && info.payload_len == 8
+                    && dst.as_slice().eq(in expected.as_slice())
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn rejected(ty: PktType, in token: Str, width: u64, offset: u64, cap: u64) -> bool {
+        let mut dst = ChunkSeq::new[u8]();
+        dst.resize(cap, 255);
+        let invalid = handle Fail[HdrErr] in {
+            handle Fail[FrameErr] in {
+                let _ = plain_packet(
+                    ty,
+                    in "".as_bytes(),
+                    in "".as_bytes(),
+                    in token.as_bytes(),
+                    in "x".as_bytes(),
+                    0,
+                    width,
+                    offset,
+                    0,
+                    inout dst.as_slice_mut()
+                );
+                false
+            } with {
+                return ok => ok,
+                raise(_, _) => true,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => true,
+        };
+        for i in 0..cap {
+            if dst.try_get(i) != Option::Some(255) {
+                return false;
+            }
+        }
+        invalid
+    }
+
+    fn test_invalid_packets_leave_storage_unchanged() -> bool {
+        rejected(PktType::Initial, in "", 0, 0, 64)
+            && rejected(PktType::OneRtt, in "", 5, 0, 64)
+            && rejected(PktType::Handshake, in "token", 1, 0, 64)
+            && rejected(PktType::Handshake, in "", 1, VARINT_MAX, 64)
+            && rejected(PktType::Initial, in "", 4, 0, 16)
+            && rejected(PktType::ZeroRtt, in "", 1, 0, 64)
+    }
+
+    // Minimal varints leave gaps in the total lengths a packet can have.
+    // A caller asking for a size in a gap gets the next legal length.
+    fn test_padding_across_length_widths() -> bool {
+        padded_length(8, 20, 72) == 63
+            && padded_length(8, 20, 73) == 64
+            && padded_length(8, 20, 74) == 64
+            && padded_length(8, 20, 16393) == 16383
+            && padded_length(8, 20, 16394) == 16384
+            && padded_length(8, 20, 16395) == 16384
+            && padded_length(8, 20, 16396) == 16384
+    }
+}

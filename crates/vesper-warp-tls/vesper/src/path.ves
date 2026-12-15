@@ -1,0 +1,366 @@
+// Confirmed 1-RTT path with one send stream. Every emitted packet owns
+// one packet number. Buffer the stream offsets, not ciphertext, so a lost
+// range is sealed under a fresh number and the current key phase.
+use self::BufferError;
+use self::packet::short_packet;
+use self::space::{DATA_INDEX, ReceiveSpace, SpaceError, ack_frame, ack_sent, receive_data};
+use self::receive::{ReceiveError, Receiver, receiver_packet};
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{AckErr, RecErr, RecvErr};
+use self::sender::{
+    Sender, sender_ack, sender_credit, sender_finished, sender_lost, sender_new, sender_next,
+    sender_offer
+};
+use self::recovery::{
+    EVENT_ACKED, EVENT_LOST, Recovery, RecoveryError, recovery_ack, recovery_can_send,
+    recovery_confirm, recovery_event, recovery_new, recovery_sent, recovery_timeout
+};
+use self::update::{OneRtt, acked, seal, send_phase};
+use @vesper/warp::{FrameErr, FrameW, HdrErr, PktType, TimeoutOut, frame_parse_at};
+use @vesper/warp-crypto::WcErr;
+
+// RFC 9002 permits at most two probes on a PTO. Keep room in the sent
+// ring when the stream has occupied every ordinary history slot.
+const PROBE_RESERVE: u64 = 2;
+const PING: u8 = 1;
+
+copy struct Flight {
+    pn: u64,
+    offset: u64,
+    len: u64,
+    fin: bool,
+    pending: bool
+}
+
+pub struct StreamPath {
+    tx: Sender,
+    recovery: Recovery,
+    flights: ChunkSeq[Flight],
+    probes: u8,
+    next_pn: u64,
+    mtu: u64,
+    stream_id: u64,
+    stream_credit: u64,
+    connection_credit: u64
+}
+
+// Start before sending the first application packet, after confirmation.
+// The caller supplies validated peer limits and a local buffer budget.
+pub fn stream_path_new(
+    stream_id: u64,
+    buffer: u64,
+    stream_credit: u64,
+    connection_credit: u64,
+    mtu: u64,
+    ack_delay_ns: u64,
+    exponent: u8,
+    initial_rtt_ns: u64,
+    history: u64
+) -> StreamPath eff [Fail[RecoveryError], Fail[BufferError]] {
+    let tx = sender_new(stream_id, buffer, stream_credit, connection_credit);
+    let mut recovery = recovery_new(mtu, ack_delay_ns, exponent, initial_rtt_ns, history);
+    check_history(history);
+    recovery_confirm(inout recovery, 0);
+    let mut flights = ChunkSeq::with_capacity[Flight](history);
+    flights.resize(history, Flight { pn: 0, offset: 0, len: 0, fin: false, pending: false });
+    StreamPath {
+        tx,
+        recovery,
+        flights,
+        probes: 0,
+        next_pn: 0,
+        mtu,
+        stream_id,
+        stream_credit,
+        connection_credit
+    }
+}
+
+pub fn stream_path_offer(inout path.{tx}: StreamPath, in data: Slice[u8], fin: bool) -> u64 {
+    sender_offer(inout path.tx, in data, fin)
+}
+
+pub fn stream_path_finished(in path: StreamPath) -> bool {
+    sender_finished(in path.tx)
+}
+
+fn check_history(history: u64) eff [Fail[RecoveryError]] {
+    if history <= PROBE_RESERVE {
+        Fail::raise(RecoveryError::InvalidRecoveryConfig);
+    }
+}
+
+fn room(in path: StreamPath, reserve: u64) -> bool {
+    match path.recovery.spaces.try_get(widen_u64(DATA_INDEX)) {
+        Option::Some(space) => space.len +% reserve < path.recovery.state.cap,
+        Option::None => false,
+    }
+}
+
+fn slot(pn: u64, size: u64) -> u64 {
+    if size == 0 { 0 } else { pn % size }
+}
+
+fn outstanding(in path: StreamPath, at: u64) -> bool {
+    match path.flights.try_get(at) {
+        Option::Some(packet) => packet.pending,
+        Option::None => true,
+    }
+}
+
+// Returns zero when idle, blocked on credit, awaiting a free history
+// slot or congestion limited. Hand off a nonempty packet to the datagram
+// transport immediately. Errors after sealing terminate this path.
+pub fn stream_path_send(
+    inout path: StreamPath,
+    inout keys: OneRtt,
+    in dcid: Slice[u8],
+    width: u64,
+    max_bytes: u64,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[Crypto], Fail[WcErr], Fail[HdrErr], Fail[FrameErr], Fail[RecoveryError]] {
+    let pn = path.next_pn;
+    let at = slot(pn, path.flights.len());
+    let limit = if dst.len() < path.mtu {
+        dst.len()
+    } else {
+        path.mtu
+    };
+    if outstanding(in path, at)
+        || !room(in path, PROBE_RESERVE)
+        || !recovery_can_send(in path.recovery, limit)
+    {
+        return 0;
+    }
+    let frame = sender_next(
+        inout path.tx,
+        in dcid,
+        pn,
+        width,
+        send_phase(in keys),
+        max_bytes,
+        inout dst[0..limit]
+    );
+    if frame.packet_len == 0 {
+        return 0;
+    }
+    path.next_pn = pn +% 1;
+    let n = seal(
+        inout keys,
+        pn,
+        inout dst[0..frame.packet_len],
+        frame.pn_offset,
+        frame.payload_len
+    );
+    recovery_sent(inout path.recovery, PktType::OneRtt, pn, now_ns, wrapping_u32(n), true, true);
+    path.flights.try_set(
+        at,
+        Flight { pn, offset: frame.offset, len: frame.len, fin: frame.fin, pending: true }
+    );
+    n
+}
+
+// ACK-only packets consume packet numbers and may appear in subsequent
+// ACK ranges. They do not consume congestion window credit.
+pub fn stream_path_ack(
+    inout path: StreamPath,
+    inout keys: OneRtt,
+    inout rx: ReceiveSpace,
+    in dcid: Slice[u8],
+    width: u64,
+    exponent: u8,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[AckErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[WcErr],
+    Fail[RecoveryError]
+] {
+    if rx.space != PktType::OneRtt {
+        Fail::raise(RecoveryError::InvalidRecoverySpace);
+    }
+    let limit = if dst.len() < path.mtu {
+        dst.len()
+    } else {
+        path.mtu
+    };
+    let mut scratch = zeros(limit);
+    let len = ack_frame(in rx, now_ns, exponent, true, inout scratch.as_slice_mut());
+    if len == 0 {
+        return 0;
+    }
+    let pn = path.next_pn;
+    let frame = short_packet(
+        in dcid,
+        in scratch[0..len],
+        pn,
+        width,
+        send_phase(in keys),
+        inout dst[0..limit]
+    );
+    path.next_pn = pn +% 1;
+    let n = seal(
+        inout keys,
+        pn,
+        inout dst[0..frame.packet_len],
+        frame.pn_offset,
+        frame.payload_len
+    );
+    recovery_sent(inout path.recovery, PktType::OneRtt, pn, now_ns, wrapping_u32(n), false, false);
+    ack_sent(inout rx);
+    n
+}
+
+fn dispatch(inout path: StreamPath, inout keys: OneRtt) eff [Fail[RecoveryError]] {
+    for i in 0..path.recovery.state.n_events {
+        let event = recovery_event(in path.recovery, i);
+        if event.kind == EVENT_ACKED || event.kind == EVENT_LOST {
+            if event.kind == EVENT_ACKED {
+                acked(inout keys, event.pn);
+                path.probes = 0;
+            }
+            let at = slot(event.pn, path.flights.len());
+            match path.flights.try_get(at) {
+                Option::Some(f) => {
+                    if f.pending && f.pn == event.pn {
+                        if event.kind == EVENT_ACKED {
+                            sender_ack(inout path.tx, f.offset, f.len, f.fin);
+                        } else {
+                            sender_lost(inout path.tx, f.offset, f.len, f.fin);
+                        }
+                        let mut done = f;
+                        done.pending = false;
+                        path.flights.try_set(at, done);
+                    }
+                },
+                Option::None => {},
+            }
+        }
+    }
+}
+
+// Pass only the payload of a successfully authenticated 1-RTT packet.
+// MAX_DATA belongs entirely to this stream in the single-stream profile.
+pub fn stream_path_feedback(
+    inout path: StreamPath,
+    inout keys: OneRtt,
+    in payload: Slice[u8],
+    now_ns: u64
+) -> u64 eff [Fail[RecoveryError], Fail[FrameErr]] {
+    let n = recovery_ack(inout path.recovery, PktType::OneRtt, in payload, now_ns);
+    dispatch(inout path, inout keys);
+    let mut at: u64 = 0;
+    while at < payload.len() {
+        let frame = frame_parse_at(in payload, at, PktType::OneRtt);
+        at = frame.end;
+        match frame.f {
+            FrameW::MaxData { max } => {
+                if max > path.connection_credit {
+                    path.connection_credit = max;
+                }
+            },
+            FrameW::MaxStreamData { stream_id, max } => {
+                if stream_id == path.stream_id && max > path.stream_credit {
+                    path.stream_credit = max;
+                }
+            },
+            _ => {},
+        }
+    }
+    sender_credit(inout path.tx, path.stream_credit, path.connection_credit);
+    n
+}
+
+// An authenticated protocol violation is terminal. The caller must
+// discard this path before handing any more bytes to the application.
+pub fn stream_path_receive(
+    inout path: StreamPath,
+    inout keys: OneRtt,
+    inout numbers: ReceiveSpace,
+    inout frames: Receiver,
+    inout packet: Slice[u8],
+    in dcid: Slice[u8],
+    now_ns: u64
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[BufferError],
+    Fail[RecvErr],
+    Fail[ReceiveError],
+    Fail[RecoveryError]
+] {
+    check_receiver(in path, in frames);
+    let opened = receive_data(inout numbers, inout keys, inout packet, in dcid, now_ns);
+    let end = opened.header_len +% opened.payload_len;
+    receiver_packet(inout frames, in packet[opened.header_len..end]);
+    stream_path_feedback(inout path, inout keys, in packet[opened.header_len..end], now_ns)
+}
+
+fn check_receiver(in path: StreamPath, in frames: Receiver) eff [Fail[ReceiveError]] {
+    if frames.packet_type != PktType::OneRtt || frames.stream_id != path.stream_id {
+        Fail::raise(ReceiveError::WrongStream);
+    }
+}
+
+pub fn stream_path_timeout(
+    inout path: StreamPath,
+    inout keys: OneRtt,
+    now_ns: u64
+) -> TimeoutOut eff [Fail[RecoveryError]] {
+    let result = recovery_timeout(inout path.recovery, now_ns);
+    dispatch(inout path, inout keys);
+    if result.packets > 0 {
+        path.probes = result.packets;
+    }
+    result
+}
+
+// A timeout alone is not proof of loss. PING requests an ACK without
+// discarding the original packet or marking its stream range as lost.
+pub fn stream_path_probe(
+    inout path: StreamPath,
+    inout keys: OneRtt,
+    in dcid: Slice[u8],
+    width: u64,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[Crypto], Fail[WcErr], Fail[HdrErr], Fail[FrameErr], Fail[RecoveryError]] {
+    if path.probes == 0 {
+        return 0;
+    }
+    // Do not silently stall or infer loss from a timeout. Tell the
+    // endpoint when it cannot track another probe. Existing flights
+    // remain available to a delayed ACK.
+    if !room(in path, 0) {
+        Fail::raise(RecoveryError::RecoveryKernel { error: RecErr::TooManyTracked });
+    }
+    let mut ping = ChunkSeq::new[u8]();
+    ping.push(PING);
+    let pn = path.next_pn;
+    let frame = short_packet(
+        in dcid,
+        in ping.as_slice(),
+        pn,
+        width,
+        send_phase(in keys),
+        inout dst
+    );
+    path.next_pn = pn +% 1;
+    let n = seal(
+        inout keys,
+        pn,
+        inout dst[0..frame.packet_len],
+        frame.pn_offset,
+        frame.payload_len
+    );
+    recovery_sent(inout path.recovery, PktType::OneRtt, pn, now_ns, wrapping_u32(n), true, true);
+    path.probes = path.probes -% 1;
+    n
+}

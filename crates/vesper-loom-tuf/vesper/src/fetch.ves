@@ -1,0 +1,259 @@
+// Sans-I/O TUF repository staging. Filenames are hints, never trust
+// decisions. The verifier replays the complete private snapshot before
+// releasing bytes. A missing next root is the sole optional fetch.
+use self::{
+    FetchPlan, BYTE_ZERO, BYTE_DOT, DEC_BASE, POW10_19, HEX_PAIR_STRIDE, META_HEAD_WORDS,
+    META_ENTRY_WORDS, META_OK, ROOT_OK, ROOT_NUM_VERSION, ROOT_NUM_CONSISTENT, ROOT_NUM_HEAD_WORDS,
+    tuf_parse_root, tuf_parse_meta_role, tuf_hex_digest, tuf_percent_encode_role, tuf_valid_name
+};
+
+pub const START: u64 = 0;
+const ROOT: u64 = 1;
+const TIMESTAMP: u64 = 2;
+const SNAPSHOT: u64 = 3;
+const ROLE: u64 = 4;
+const ARTIFACT: u64 = 5;
+
+const REQUEST_METADATA: u64 = 1;
+const REQUEST_TARGET: u64 = 2;
+const INVALID: u64 = 3;
+const EXHAUSTED: u64 = 4;
+const REQUIRED: u64 = 5;
+const RESOLVE_TARGET: u64 = 6;
+
+const EXPIRES_LEN: u64 = 1;
+const PAYLOAD_LEN: u64 = 2;
+const ENTRY_COUNT: u64 = 3;
+const META_VERSION: u64 = 1;
+const META_HASH_LEN: u64 = 4;
+const SHA256_BYTES: u64 = 32;
+const NAME_END: u8 = 0;
+const ROOT_FILE: Str = "root.json";
+const TIMESTAMP_FILE: Str = "timestamp.json";
+const SNAPSHOT_FILE: Str = "snapshot.json";
+const TARGETS_FILE: Str = "targets.json";
+const JSON_SUFFIX: Str = ".json";
+
+pub fn fetch_limit(per_file: u64, total: u64) -> u64 {
+    if per_file < total { per_file } else { total }
+}
+
+pub fn push_u64_dec(inout r#out: ChunkSeq[u8], val: u64) {
+    if val == 0 {
+        r#out.push(BYTE_ZERO);
+        return;
+    }
+    let mut place = POW10_19;
+    let mut rem = val;
+    let mut started = false;
+    while place > 0 {
+        let mut digit: u8 = 0;
+        loop {
+            if rem < place {
+                break;
+            }
+            rem = rem -% place;
+            digit = digit +% 1;
+        }
+        if digit > 0 || started {
+            started = true;
+            r#out.push(BYTE_ZERO +% digit);
+        }
+        place = place / DEC_BASE;
+    }
+}
+
+// Existing parsers return a word index and a byte arena. Their size
+// varies with the number of keys, roles and hashes in the document.
+struct Fields {
+    nums: ChunkSeq[u64],
+    blob: ChunkSeq[u8]
+}
+
+fn fields(header: u64, bytes: u64) -> Fields {
+    Fields { nums: ChunkSeq::with_capacity[u64](header), blob: ChunkSeq::with_capacity[u8](bytes) }
+}
+
+fn word(in nums: Slice[u64], pos: u64) -> u64 {
+    nums.try_get(pos).unwrap_or(0)
+}
+
+fn same(in data: Slice[u8], in text: Str) -> bool {
+    let expected = text.as_bytes();
+    if data.len() != expected.len() {
+        return false;
+    }
+    for i in 0..data.len() {
+        if data.try_get(i) != expected.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn prefix(inout path: ChunkSeq[u8], version: u64) {
+    push_u64_dec(inout path, version);
+    path.push(BYTE_DOT);
+}
+
+fn next_root(
+    inout plan.{phase, root_version, rotations}: FetchPlan,
+    inout path: ChunkSeq[u8]
+) -> u64 {
+    if plan.rotations > 0 {
+        plan.rotations = plan.rotations -% 1;
+        plan.root_version = plan.root_version +% 1;
+        if plan.root_version == 0 {
+            return INVALID;
+        }
+        plan.phase = ROOT;
+        prefix(inout path, plan.root_version);
+        path.extend(in ROOT_FILE.as_bytes());
+    } else {
+        plan.phase = TIMESTAMP;
+        path.extend(in TIMESTAMP_FILE.as_bytes());
+    }
+    REQUEST_METADATA
+}
+
+fn metadata(
+    inout plan.{phase, roles, consistent}: FetchPlan,
+    in doc: ChunkSeq[u8],
+    inout pending: ChunkSeq[u8],
+    inout path: ChunkSeq[u8]
+) -> u64 {
+    let mut data = fields(META_HEAD_WORDS +% META_ENTRY_WORDS, doc.len());
+    if tuf_parse_meta_role(in doc, inout data.nums, inout data.blob) != META_OK {
+        return INVALID;
+    }
+    let n = word(in data.nums.as_slice(), ENTRY_COUNT);
+    let mut at = word(in data.nums.as_slice(), EXPIRES_LEN)
+        +% word(in data.nums.as_slice(), PAYLOAD_LEN);
+    if plan.phase == TIMESTAMP {
+        let end = at +% word(in data.nums.as_slice(), META_HEAD_WORDS);
+        if n != 1 || !same(in data.blob[at..end], in SNAPSHOT_FILE) {
+            return INVALID;
+        }
+        if plan.consistent {
+            prefix(inout path, word(in data.nums.as_slice(), META_HEAD_WORDS +% META_VERSION));
+        }
+        path.extend(in SNAPSHOT_FILE.as_bytes());
+        plan.phase = SNAPSHOT;
+        return REQUEST_METADATA;
+    }
+    if n > plan.roles {
+        return EXHAUSTED;
+    }
+    let mut targets = false;
+    let suffix = JSON_SUFFIX.as_bytes();
+    for i in 0..n {
+        let slot = META_HEAD_WORDS +% i *% META_ENTRY_WORDS;
+        let len = word(in data.nums.as_slice(), slot);
+        let end = at +% len;
+        if len <= suffix.len() || !same(in data.blob[end -% suffix.len()..end], in JSON_SUFFIX) {
+            return INVALID;
+        }
+        if same(in data.blob[at..end], in TARGETS_FILE) {
+            targets = true;
+        }
+        // Percent encoding produces a single flat, NUL-free filename even
+        // for roles containing slashes. The staging sink refuses collisions.
+        if plan.consistent {
+            prefix(inout pending, word(in data.nums.as_slice(), slot +% META_VERSION));
+        }
+        let name = tuf_percent_encode_role(in data.blob[at..end]);
+        pending.extend(in name.as_slice());
+        pending.push(NAME_END);
+        at = end +% word(in data.nums.as_slice(), slot +% META_HASH_LEN);
+    }
+    if !targets {
+        return INVALID;
+    }
+    plan.phase = ROLE;
+    START
+}
+
+// Only the verifier's authorized target supplies the digest. Snapshot
+// metadata order carries no information about delegation precedence.
+pub fn consistent_target(in target: Str, in digest: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    if digest.len() != SHA256_BYTES || !tuf_valid_name(in target) {
+        return path;
+    }
+    path.resize(SHA256_BYTES *% HEX_PAIR_STRIDE, 0);
+    tuf_hex_digest(in digest, inout path.as_slice_mut());
+    path.push(BYTE_DOT);
+    path.extend(in target.as_bytes());
+    path
+}
+
+pub fn fetch_next(
+    inout plan: FetchPlan,
+    in target: Str,
+    in document: ChunkSeq[u8],
+    missing: bool,
+    inout pending: ChunkSeq[u8],
+    inout path: ChunkSeq[u8]
+) -> u64 eff [Ffi[Crypto]] {
+    if plan.phase >= ARTIFACT || !tuf_valid_name(in target) {
+        return INVALID;
+    }
+    if missing {
+        if plan.phase != ROOT {
+            return REQUIRED;
+        }
+        plan.rotations = 0;
+        return next_root(inout plan, inout path);
+    }
+    if plan.phase != START {
+        if document.len() > plan.max_bytes || plan.files_left == 0 {
+            return EXHAUSTED;
+        }
+        plan.metadata_left = plan.metadata_left -% document.len();
+        plan.max_bytes = fetch_limit(plan.max_bytes, plan.metadata_left);
+        plan.files_left = plan.files_left -% 1;
+    }
+    if plan.files_left == 0 {
+        return EXHAUSTED;
+    }
+    if plan.phase == START || plan.phase == ROOT {
+        let mut data = fields(ROOT_NUM_HEAD_WORDS, document.len());
+        if tuf_parse_root(in document, inout data.nums, inout data.blob) != ROOT_OK {
+            return INVALID;
+        }
+        let version = word(in data.nums.as_slice(), ROOT_NUM_VERSION);
+        if plan.phase == ROOT && plan.root_version != version {
+            return INVALID;
+        }
+        plan.root_version = version;
+        plan.consistent = word(in data.nums.as_slice(), ROOT_NUM_CONSISTENT) != 0;
+        return next_root(inout plan, inout path);
+    }
+    if plan.phase == TIMESTAMP || plan.phase == SNAPSHOT {
+        let result = metadata(inout plan, in document, inout pending, inout path);
+        if result != START {
+            return result;
+        }
+    }
+    if plan.cursor < pending.len() {
+        let first = plan.cursor;
+        while plan.cursor < pending.len()
+            && pending.try_get(plan.cursor).unwrap_or(NAME_END) != NAME_END
+        {
+            plan.cursor = plan.cursor +% 1;
+        }
+        if first == plan.cursor || plan.cursor == pending.len() {
+            return INVALID;
+        }
+        path.extend(in pending[first..plan.cursor]);
+        plan.cursor = plan.cursor +% 1;
+        return REQUEST_METADATA;
+    }
+    plan.phase = ARTIFACT;
+    plan.max_bytes = plan.target_limit;
+    if plan.consistent {
+        return RESOLVE_TARGET;
+    }
+    path.extend(in target.as_bytes());
+    REQUEST_TARGET
+}

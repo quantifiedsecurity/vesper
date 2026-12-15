@@ -1,0 +1,491 @@
+// One state per OTAP schema ID. The input is the remaining bytes of
+// an ArrowPayload. A successful step consumes exactly one IPC message.
+// Nodes and ranges expose the decoded column buffers in preorder.
+// The wire output reconstructs metadata and keeps the original body,
+// including Arrow's per-buffer compression and alignment padding.
+use self::flat::{
+    BYTE, SHORT, WORD, LONG, PAIR_BYTES, FIRST, SECOND, THIRD, FOURTH, FIFTH, Range, Error, check,
+    read, follow, scalar, target, vector
+};
+use self::schema::{Column, Layout, Type, empty, dictionary, schema};
+use @vesper/beacon-arrow::ipc::{message, write_framed, framed_len, write_eos};
+use @vesper/beacon-arrow::ipc_read::{
+    parse_ipc_message_prefix, check_buffer_desc, check_field_node, compressed_buf_len
+};
+use @vesper/beacon-arrow::fb::{Fb, fb_new, padding};
+use @vesper/beacon-arrow::proto::is_utf8;
+use @vesper/flux-compression::CompressionError;
+use @vesper/flux-compression::zstd::{zstd_decode, zstd_encode};
+
+const PREFIX: u64 = 8;
+const ALIGNMENT: u64 = 8;
+const V5: u64 = 4;
+const SCHEMA: u64 = 1;
+const DICTIONARY: u64 = 2;
+const RECORD: u64 = 3;
+const EOS: u64 = 2;
+const ZSTD: u64 = 1;
+const MAX_BODY: u64 = 67108864;
+const MAX_ROWS: u64 = 1048576;
+const MAX_BUFFERS: u64 = 192;
+const INITIAL_CAPACITY: u64 = 256;
+const BITS: u64 = 8;
+const PAIR: u64 = 2;
+const STORED: u64 = 18446744073709551615;
+
+pub struct Stream {
+    layout: Layout,
+    started: bool,
+    ended: bool,
+    failed: bool,
+    kind: u64,
+    rows: u64,
+    dict_id: u64,
+    delta: bool,
+    compressed: bool,
+    nodes: ChunkSeq[u64],
+    ranges: ChunkSeq[u64],
+    values: ChunkSeq[u8],
+    wire: ChunkSeq[u8]
+}
+
+pub fn stream_new() -> Stream {
+    Stream {
+        layout: empty(),
+        started: false,
+        ended: false,
+        failed: false,
+        kind: 0,
+        rows: 0,
+        dict_id: 0,
+        delta: false,
+        compressed: false,
+        nodes: ChunkSeq::new[u64](),
+        ranges: ChunkSeq::new[u64](),
+        values: ChunkSeq::new[u8](),
+        wire: ChunkSeq::new[u8]()
+    }
+}
+
+fn decompress(in payload: Slice[u8], size: u64, inout dest: ChunkSeq[u8]) -> bool {
+    handle Fail[CompressionError] in {
+        let bytes = zstd_decode(in payload, size);
+        dest.extend(in bytes.as_slice());
+        bytes.len() == size
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn unpack(
+    inout s.{compressed, ranges, values}: Stream,
+    in payload: Slice[u8],
+    inout budget: u64
+) eff [Fail[Error]] {
+    let at = s.values.len();
+    if s.compressed && payload.try_get(0) != Option::None {
+        let mut size: u64 = 0;
+        let mut stored = false;
+        let skip = LONG;
+        check(compressed_buf_len(in payload, inout budget, inout size, inout stored) == 0);
+        if stored {
+            s.values.extend(in payload[skip..payload.len()]);
+        } else {
+            check(decompress(in payload[skip..payload.len()], size, inout s.values));
+        }
+    } else {
+        check(payload.len() <= budget);
+        budget = budget -% payload.len();
+        s.values.extend(in payload);
+    }
+    s.ranges.push(at);
+    s.ranges.push(s.values.len() -% at);
+}
+
+fn range(in pairs: Slice[u64], index: u64) -> Range eff [Fail[Error]] {
+    let at = index *% PAIR;
+    check(at +% 1 < pairs.len());
+    Range { start: pairs.try_get(at).unwrap_or(0), len: pairs.try_get(at +% 1).unwrap_or(0) }
+}
+
+fn bitmap(rows: u64) -> u64 {
+    (rows +% (BITS -% 1)) / BITS
+}
+
+fn valid(in b: Slice[u8], mask: Range, index: u64) -> bool eff [Fail[Error]] {
+    if mask.len == 0 {
+        return true;
+    }
+    let byte = read(in b, mask.start +% index / BITS, BYTE);
+    (byte & wrapping_shl_u64(1, wrapping_u32(index % BITS))) != 0
+}
+
+// Return the child row count for lists or structs. Record batches
+// carry only integer keys for dictionary-encoded columns.
+fn column(
+    in b: Slice[u8],
+    in ranges: Slice[u64],
+    inout cursor: u64,
+    col: Column,
+    node: Range,
+    keys: bool
+) -> u64 eff [Fail[Error]] {
+    let rows = node.start;
+    let nulls = node.len;
+    let mask = range(in ranges, cursor);
+    cursor = cursor +% 1;
+    check(check_field_node(rows, nulls, MAX_ROWS, mask.len, false) == 0);
+    if mask.len != 0 {
+        check(mask.len >= bitmap(rows));
+        let mut count: u64 = 0;
+        for i in 0..rows {
+            if !valid(in b, mask, i) {
+                count = count +% 1;
+            }
+        }
+        check(count == nulls);
+    }
+    if col.tag == Type::Structure {
+        return rows;
+    }
+    let data = range(in ranges, cursor);
+    cursor = cursor +% 1;
+    if keys {
+        check(col.loaded && data.len >= rows *% col.key_width);
+        for i in 0..rows {
+            if valid(in b, mask, i) {
+                let k = read(in b, data.start +% i *% col.key_width, col.key_width);
+                check(k < col.cardinality);
+                if col.signed {
+                    check(k < wrapping_shl_u64(1, wrapping_u32(BITS *% col.key_width -% 1)));
+                }
+            }
+        }
+    } else if col.tag == Type::Boolean {
+        check(data.len >= bitmap(rows));
+    } else if col.width != 0 {
+        check(data.len >= rows *% col.width);
+    } else {
+        let mut blob = Range { start: 0, len: MAX_ROWS };
+        if col.tag != Type::List {
+            blob = range(in ranges, cursor);
+            cursor = cursor +% 1;
+        }
+        // The Arrow Rust writer elides the zero offset in an empty array.
+        if rows == 0 && data.len == 0 {
+            return 0;
+        }
+        check(data.len >= (rows +% 1) *% WORD);
+        let mut prior = read(in b, data.start, WORD);
+        check(prior == 0);
+        for i in 0..rows {
+            let next = read(in b, data.start +% (i +% 1) *% WORD, WORD);
+            check(next >= prior && next <= blob.len);
+            if col.tag == Type::Utf8 {
+                check(is_utf8(in b, blob.start +% prior, blob.start +% next));
+            }
+            prior = next;
+        }
+        return prior;
+    }
+    0
+}
+
+fn validate(in s: Stream, ordinal: u64) eff [Fail[Error]] {
+    let mut cursor: u64 = 0;
+    let mut expected = ChunkSeq::new[u64]();
+    expected.push(s.rows);
+    let count = s.nodes.len() / PAIR;
+    for i in 0..count {
+        let idx = if s.kind == DICTIONARY { ordinal } else { i };
+        let col = match s.layout.cols.try_get(idx) {
+            Option::Some(c) => c,
+            Option::None => Fail::raise(Error::InvalidIpc),
+        };
+        let node = range(in s.nodes.as_slice(), i);
+        // A nested dictionary has its own top-level value array.
+        let depth = if s.kind == DICTIONARY { 1 } else { col.depth };
+        check(expected.try_get(depth -% 1) == Option::Some(node.start));
+        let keys = col.dictionary && s.kind == RECORD;
+        let children = column(
+            in s.values.as_slice(),
+            in s.ranges.as_slice(),
+            inout cursor,
+            col,
+            node,
+            keys
+        );
+        if depth == expected.len() {
+            expected.push(children);
+        } else {
+            expected.try_set(depth, children);
+        }
+    }
+    check(cursor *% PAIR == s.ranges.len());
+}
+
+fn batch(
+    inout s: Stream,
+    in m: Slice[u8],
+    root: u64,
+    in body: Slice[u8],
+    inout fb: Fb
+) eff [Fail[Error]] {
+    let mut t = root;
+    let mut ordinal: u64 = 0;
+    let mut count = s.layout.cols.len();
+    if s.kind == DICTIONARY {
+        count = 1;
+        s.dict_id = scalar(in m, root, FIRST, LONG, 0);
+        ordinal = dictionary(in s.layout, s.dict_id);
+        check(ordinal < s.layout.cols.len());
+        t = target(in m, root, SECOND);
+        let delta = scalar(in m, root, THIRD, BYTE, 0);
+        check(delta <= 1 && t != 0);
+        s.delta = delta != 0;
+    }
+    s.rows = scalar(in m, t, FIRST, LONG, 0);
+    check(s.rows <= MAX_ROWS && target(in m, t, FIFTH) == 0);
+    let nodes = vector(in m, t, SECOND, PAIR_BYTES);
+    let buffers = vector(in m, t, THIRD, PAIR_BYTES);
+    check(nodes.len == count && buffers.len <= MAX_BUFFERS);
+    let codec = target(in m, t, FOURTH);
+    s.compressed = codec != 0;
+    if s.compressed {
+        check(
+            scalar(in m, codec, FIRST, BYTE, 0) == ZSTD && scalar(in m, codec, SECOND, BYTE, 0) == 0
+        );
+    }
+    for i in 0..nodes.len {
+        let item = nodes.start +% i *% PAIR_BYTES;
+        s.nodes.push(read(in m, item, LONG));
+        s.nodes.push(read(in m, item +% LONG, LONG));
+    }
+    let mut words = ChunkSeq::new[u64]();
+    let mut end: u64 = 0;
+    let mut budget = MAX_BODY;
+    for i in 0..buffers.len {
+        let item = buffers.start +% i *% PAIR_BYTES;
+        let offset = read(in m, item, LONG);
+        let length = read(in m, item +% LONG, LONG);
+        check(offset >= end && check_buffer_desc(offset, length, body.len()) == 0);
+        words.push(offset);
+        words.push(length);
+        end = offset +% length;
+        unpack(inout s, in body[offset..end], inout budget);
+    }
+    finish_batch(inout s, inout fb, in words, ordinal, body.len());
+}
+
+fn finish_batch(
+    inout s: Stream,
+    inout fb: Fb,
+    in words: ChunkSeq[u64],
+    ordinal: u64,
+    size: u64
+) eff [Fail[Error]] {
+    validate(in s, ordinal);
+    let mut compression: u64 = 0;
+    if s.compressed {
+        let start = fb.start_table();
+        fb.add_scalar(FIRST, ZSTD, BYTE, 0);
+        compression = fb.end_table(start);
+    }
+    let data = fb.create_pairs(in words);
+    let fields = fb.create_pairs(in s.nodes);
+    let begin = fb.start_table();
+    fb.add_scalar(FIRST, s.rows, LONG, 0);
+    fb.add_offset(SECOND, fields);
+    fb.add_offset(THIRD, data);
+    if compression != 0 {
+        fb.add_offset(FOURTH, compression);
+    }
+    let mut header = fb.end_table(begin);
+    if s.kind == DICTIONARY {
+        let mut col = match s.layout.cols.try_get(ordinal) {
+            Option::Some(c) => c,
+            Option::None => Fail::raise(Error::InvalidIpc),
+        };
+        check(!s.delta || col.loaded);
+        col.cardinality = if s.delta {
+            col.cardinality +% s.rows
+        } else {
+            s.rows
+        };
+        check(col.cardinality <= MAX_ROWS);
+        col.loaded = true;
+        s.layout.cols.try_set(ordinal, col);
+        let start = fb.start_table();
+        fb.add_scalar(FIRST, s.dict_id, LONG, 0);
+        fb.add_offset(SECOND, header);
+        fb.add_scalar(THIRD, if s.delta { 1 } else { 0 }, BYTE, 0);
+        header = fb.end_table(start);
+    }
+    message(inout fb, s.kind, size, header);
+}
+
+fn emit(in fb: Fb, in body: Slice[u8], inout wire: ChunkSeq[u8]) eff [Fail[Error]] {
+    let size = framed_len(fb.used(), ALIGNMENT);
+    wire.resize(size, 0);
+    check(write_framed(in fb, ALIGNMENT, inout wire.as_slice_mut(), 0) == size);
+    wire.extend(in body);
+}
+
+fn consume(inout s: Stream, in input: Slice[u8]) -> u64 eff [Fail[Error]] {
+    check(!s.ended);
+    let mut n: u64 = 0;
+    let prefix = parse_ipc_message_prefix(in input, inout n);
+    if prefix == EOS {
+        check(s.started);
+        s.ended = true;
+        s.kind = 0;
+        s.wire.resize(PREFIX, 0);
+        return write_eos(inout s.wire.as_slice_mut(), 0);
+    }
+    check(prefix == 0 && n % ALIGNMENT == 0);
+    let start = PREFIX +% n;
+    let skip = PREFIX;
+    let m = input[skip..start];
+    let root = follow(in m, 0);
+    check(scalar(in m, root, FIRST, SHORT, 0) == V5 && target(in m, root, FIFTH) == 0);
+    s.kind = scalar(in m, root, SECOND, BYTE, 0);
+    let header = target(in m, root, THIRD);
+    let length = scalar(in m, root, FOURTH, LONG, 0);
+    check(header != 0 && length <= MAX_BODY && length <= input.len() -% start);
+    let end = start +% length;
+    let mut fb = fb_new(INITIAL_CAPACITY);
+    if s.kind == SCHEMA {
+        check(!s.started && length == 0);
+        schema(in m, header, inout fb, inout s.layout);
+        s.started = true;
+    } else {
+        check(s.started && (s.kind == DICTIONARY || s.kind == RECORD));
+        batch(inout s, in m, header, in input[start..end], inout fb);
+    }
+    emit(in fb, in input[start..end], inout s.wire);
+    end
+}
+
+fn compress(in bytes: Slice[u8], inout body: ChunkSeq[u8]) -> bool {
+    handle Fail[CompressionError] in {
+        let frame = zstd_encode(in bytes);
+        let at = body.len();
+        body.resize(at +% LONG, 0);
+        if frame.len() < bytes.len() {
+            body.try_write_u64_le(at, bytes.len());
+            body.extend(in frame.as_slice());
+        } else {
+            body.try_write_u64_le(at, STORED);
+            body.extend(in bytes);
+        }
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn encode(
+    inout s: Stream,
+    in nodes: Slice[u64],
+    in ranges: Slice[u64],
+    in values: Slice[u8]
+) eff [Fail[Error]] {
+    check(s.started && !s.ended && s.rows <= MAX_ROWS);
+    let mut count = s.layout.cols.len();
+    let mut ordinal: u64 = 0;
+    if s.kind == DICTIONARY {
+        count = 1;
+        ordinal = dictionary(in s.layout, s.dict_id);
+        check(ordinal < s.layout.cols.len());
+    } else {
+        check(s.kind == RECORD && !s.delta);
+    }
+    check(nodes.len() == count *% PAIR && ranges.len() % PAIR == 0);
+    check(ranges.len() / PAIR <= MAX_BUFFERS && values.len() <= MAX_BODY);
+    s.nodes.clear();
+    s.nodes.extend(in nodes);
+    s.ranges.clear();
+    s.ranges.extend(in ranges);
+    s.values.clear();
+    s.values.extend(in values);
+    let mut body = ChunkSeq::new[u8]();
+    let mut words = ChunkSeq::new[u64]();
+    let mut end: u64 = 0;
+    for i in 0..ranges.len() / PAIR {
+        let r = range(in ranges, i);
+        check(r.start >= end && r.start <= values.len() && r.len <= values.len() -% r.start);
+        end = r.start +% r.len;
+        let at = body.len();
+        if s.compressed && r.len != 0 {
+            check(compress(in values[r.start..end], inout body));
+        } else {
+            body.extend(in values[r.start..end]);
+        }
+        words.push(at);
+        words.push(body.len() -% at);
+        let padded = body.len() +% padding(body.len(), ALIGNMENT);
+        check(padded <= MAX_BODY);
+        body.resize(padded, 0);
+    }
+    let mut fb = fb_new(INITIAL_CAPACITY);
+    finish_batch(inout s, inout fb, in words, ordinal, body.len());
+    emit(in fb, in body.as_slice(), inout s.wire);
+}
+
+// Begin the writer by feeding the shared schema once to stream_next.
+// Each node is a (length, null_count) pair. Each range names a buffer
+// in the caller's unpadded column data by (offset, length).
+pub fn stream_encode(
+    inout s: Stream,
+    kind: u64,
+    rows: u64,
+    dict_id: u64,
+    delta: bool,
+    compressed: bool,
+    in nodes: Slice[u64],
+    in ranges: Slice[u64],
+    in values: Slice[u8]
+) -> bool {
+    if s.failed {
+        return false;
+    }
+    s.kind = kind;
+    s.rows = rows;
+    s.dict_id = dict_id;
+    s.delta = delta;
+    s.compressed = compressed;
+    s.wire.clear();
+    let ok = handle Fail[Error] in {
+        encode(inout s, in nodes, in ranges, in values);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    s.failed = !ok;
+    ok
+}
+
+pub fn stream_next(inout s: Stream, in input: Slice[u8]) -> u64 {
+    if s.failed {
+        return 0;
+    }
+    s.nodes.clear();
+    s.values.clear();
+    s.ranges.clear();
+    s.wire.clear();
+    s.rows = 0;
+    s.dict_id = 0;
+    s.delta = false;
+    s.compressed = false;
+    let consumed = handle Fail[Error] in {
+        consume(inout s, in input)
+    } with {
+        return value => value,
+        raise(_, _) => 0,
+    };
+    s.failed = consumed == 0;
+    consumed
+}

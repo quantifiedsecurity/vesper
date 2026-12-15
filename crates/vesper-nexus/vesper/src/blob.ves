@@ -1,0 +1,196 @@
+// Canonical ABI for the Nexus plugin world. Component resources are
+// one-based i32 handles. Raw blob identifiers and lend tickets carry
+// the generation in their upper word and never cross tenant boundaries.
+use self::{
+    BlobSlot, U32_MAX_U64, U32_MAX_U32, TABLE_STATUS_OK, TABLE_STATUS_ACTIVE_BORROWS,
+    table_begin_borrow, table_end_borrow, table_drop_check
+};
+use self::binary::{RESOURCE, BORROWED, I32, I64, EMPTY};
+
+pub const CTOR: u64 = 1;
+pub const TAG: u64 = 2;
+pub const LEND: u64 = 3;
+pub const RAW: u64 = 4;
+pub const UNLEND: u64 = 5;
+pub const CONSUME: u64 = 6;
+pub const PEEK: u64 = 7;
+pub const DROP: u64 = 8;
+const GEN_SHIFT: u32 = 32;
+const INITIAL_GENERATION: u32 = 1;
+
+pub fn parameter(kind: u64) -> u8 {
+    if kind == PEEK || kind == UNLEND {
+        I64
+    } else {
+        I32
+    }
+}
+
+pub fn result_type(kind: u64) -> u8 {
+    if kind == LEND || kind == RAW {
+        I64
+    } else if kind == DROP {
+        EMPTY
+    } else {
+        I32
+    }
+}
+
+fn raw_id(index: u64, generation: u32) -> u64 {
+    wrapping_shl_u64(widen_u64(generation), GEN_SHIFT) | index
+}
+
+fn insert(inout slots: Slice[BlobSlot], tenant: u64, value: u64) -> u64 eff [Fail[u64]] {
+    for i in 0..slots.len() {
+        match slots.try_get(i) {
+            Option::Some(slot) => {
+                if !slot.live && !slot.retired {
+                    let generation = if slot.generation == 0 {
+                        INITIAL_GENERATION
+                    } else {
+                        slot.generation
+                    };
+                    slots.try_set(
+                        i,
+                        BlobSlot {
+                            tenant,
+                            value,
+                            generation,
+                            borrows: 0,
+                            live: true,
+                            retired: false
+                        }
+                    );
+                    return raw_id(i, generation);
+                }
+            },
+            Option::None => return Fail::raise(RESOURCE),
+        }
+    }
+    Fail::raise(RESOURCE)
+}
+
+fn lookup(in slots: Slice[BlobSlot], tenant: u64, raw: u64) -> Option[BlobSlot] {
+    match slots.try_get(raw & U32_MAX_U64) {
+        Option::Some(slot) => {
+            if slot.live
+                && slot.tenant == tenant
+                && widen_u64(slot.generation) == wrapping_shr_u64(raw, GEN_SHIFT)
+            {
+                Option::Some(slot)
+            } else {
+                Option::None
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn remove(inout slots: Slice[BlobSlot], index: u64, slot: BlobSlot, tenant: u64) eff [Fail[u64]] {
+    let check = table_drop_check(
+        slot.live,
+        slot.generation,
+        slot.generation,
+        slot.tenant,
+        tenant,
+        slot.borrows,
+        U32_MAX_U32
+    );
+    if check.status == TABLE_STATUS_ACTIVE_BORROWS {
+        Fail::raise(BORROWED);
+    }
+    if check.status != TABLE_STATUS_OK {
+        Fail::raise(RESOURCE);
+    }
+    slots.try_set(
+        index,
+        BlobSlot {
+            tenant: 0,
+            value: 0,
+            generation: check.next_generation,
+            borrows: 0,
+            live: false,
+            retired: check.retired
+        }
+    );
+}
+
+pub fn invoke(
+    kind: u64,
+    arg: u64,
+    tenant: u64,
+    inout slots: Slice[BlobSlot],
+    inout tickets: Slice[BlobSlot]
+) -> u64 eff [Fail[u64]] {
+    if kind == CTOR {
+        return (insert(inout slots, tenant, arg) & U32_MAX_U64) +% 1;
+    }
+    if kind == PEEK {
+        return match lookup(in slots, tenant, arg) {
+            Option::Some(slot) => slot.value,
+            Option::None => U32_MAX_U64,
+        };
+    }
+    if kind == UNLEND {
+        let ticket = match lookup(in tickets, tenant, arg) {
+            Option::Some(t) => t,
+            Option::None => return 0,
+        };
+        let mut slot = match lookup(in slots, tenant, ticket.value) {
+            Option::Some(s) => s,
+            Option::None => return Fail::raise(RESOURCE),
+        };
+        let end = table_end_borrow(
+            slot.live,
+            slot.generation,
+            slot.generation,
+            slot.tenant,
+            tenant,
+            slot.borrows
+        );
+        if end.status != TABLE_STATUS_OK {
+            return Fail::raise(RESOURCE);
+        }
+        remove(inout tickets, arg & U32_MAX_U64, ticket, tenant);
+        slot.borrows = end.active_borrows;
+        slots.try_set(ticket.value & U32_MAX_U64, slot);
+        return 1;
+    }
+    let index = arg -% 1;
+    let mut slot = match slots.try_get(index) {
+        Option::Some(v) => v,
+        Option::None => return Fail::raise(RESOURCE),
+    };
+    if !slot.live || slot.tenant != tenant {
+        return Fail::raise(RESOURCE);
+    }
+    if kind == DROP || kind == CONSUME {
+        remove(inout slots, index, slot, tenant);
+        return slot.value;
+    }
+    let raw = raw_id(index, slot.generation);
+    if kind == TAG {
+        return slot.value;
+    }
+    if kind == RAW {
+        return raw;
+    }
+    if kind != LEND {
+        return Fail::raise(RESOURCE);
+    }
+    let begin = table_begin_borrow(
+        slot.live,
+        slot.generation,
+        slot.generation,
+        slot.tenant,
+        tenant,
+        slot.borrows
+    );
+    if begin.status != TABLE_STATUS_OK {
+        return Fail::raise(RESOURCE);
+    }
+    let ticket = insert(inout tickets, tenant, raw);
+    slot.borrows = begin.active_borrows;
+    slots.try_set(index, slot);
+    ticket
+}

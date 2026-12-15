@@ -11,6 +11,8 @@ const HEADER_RECORD_BATCH: u64 = 3;
 // Schema.fbs: Type Int.
 const TYPE_INT: u64 = 2;
 pub const CONTINUATION: u64 = 4294967295;
+const MARKER_BYTES: u64 = 4;
+const PREFIX_BYTES: u64 = 8;
 
 // An `Int` field with no children, dictionary or custom metadata.
 pub fn int_field(inout fb: Fb, in name: Slice[u8], bits: u64, signed: bool, nullable: bool) -> u64 {
@@ -76,7 +78,7 @@ pub fn batch_message(
     message(inout fb, HEADER_RECORD_BATCH, body, batch);
 }
 
-fn message(inout fb: Fb, header_type: u64, body: u64, header: u64) {
+pub fn message(inout fb: Fb, header_type: u64, body: u64, header: u64) {
     let t = fb.start_table();
     // Message: version 4, header_type 6, header 8, bodyLength 10.
     fb.add_scalar(4, VERSION_V5, 2, 0);
@@ -89,19 +91,19 @@ fn message(inout fb: Fb, header_type: u64, body: u64, header: u64) {
 
 // Bytes of a framed message whose metadata is `meta` bytes, before its body.
 pub fn framed_len(meta: u64, align: u64) -> u64 {
-    let n = wrapping_add(meta, 8);
-    wrapping_add(n, padding(n, align))
+    let n = meta +% PREFIX_BYTES;
+    n +% padding(n, align)
 }
 
 // Writes the framed metadata of `fb` at `at`; returns the end.
 pub fn write_framed(in fb: Fb, align: u64, inout r#out: Slice[u8], at: u64) -> u64 {
-    let meta = wrapping_sub(fb.end(), fb.start());
+    let meta = fb.end() -% fb.start();
     let total = framed_len(meta, align);
     r#out.try_write_u32_le(at, wrapping_u32(CONTINUATION));
-    r#out.try_write_u32_le(wrapping_add(at, 4), wrapping_u32(wrapping_sub(total, 8)));
-    fb.copy_to(inout r#out, wrapping_add(at, 8));
-    let pad_at = wrapping_add(wrapping_add(at, 8), meta);
-    let end = wrapping_add(at, total);
+    r#out.try_write_u32_le(at +% MARKER_BYTES, wrapping_u32(total -% PREFIX_BYTES));
+    fb.copy_to(inout r#out, at +% PREFIX_BYTES);
+    let pad_at = at +% PREFIX_BYTES +% meta;
+    let end = at +% total;
     r#out.try_fill(pad_at, end, 0);
     end
 }
@@ -109,6 +111,6 @@ pub fn write_framed(in fb: Fb, align: u64, inout r#out: Slice[u8], at: u64) -> u
 // The end-of-stream marker: a continuation and a zero length.
 pub fn write_eos(inout r#out: Slice[u8], at: u64) -> u64 {
     r#out.try_write_u32_le(at, wrapping_u32(CONTINUATION));
-    r#out.try_write_u32_le(wrapping_add(at, 4), 0);
-    wrapping_add(at, 8)
+    r#out.try_write_u32_le(at +% MARKER_BYTES, 0);
+    at +% PREFIX_BYTES
 }

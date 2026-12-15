@@ -1,0 +1,515 @@
+// RFC 9002. The Warp kernels own the RTT, loss, ACK range and PTO
+// calculations. This driver owns the three sent rings and feeds every
+// event to the path's single NewReno controller in kernel emission order.
+use self::space::{SpaceError, index};
+use self::congestion::{
+    MIN_DATAGRAM, MAX_DATAGRAM, NewReno, acked, can_send, discarded, ecn_ce, lost, new_reno,
+    persistent, sent
+};
+use @vesper/warp::{
+    AckRange, FrameAt, FrameErr, FrameW, PktType, RecEntry, RecErr, RecEvent, RecSpace, RecState,
+    Rtt, TimeoutOut, frame_parse_at, recovery_ack_delay_ns, recovery_clear_space,
+    recovery_new as new_state, recovery_on_ack_received, recovery_on_packet_sent,
+    recovery_on_timeout, recovery_rtt_new, recovery_set_timer, recovery_space_new
+};
+
+const SPACE_COUNT: u64 = 3;
+// Local admission bound per space. All storage is sized before sending.
+pub const MAX_TRACKED: u64 = 65536;
+const IN_FLIGHT: u8 = 0;
+// Each ACK frame can add ECN-CE and persistent congestion in addition
+// to one ACK/loss per packet. Both require at least one newly ACKed PN.
+const EXTRA_EVENTS: u64 = 2;
+pub const EVENT_ACKED: u8 = 0;
+pub const EVENT_LOST: u8 = 1;
+const EVENT_ECN_CE: u8 = 2;
+const EVENT_PERSISTENT: u8 = 3;
+
+pub copy enum RecoveryError {
+    InvalidRecoveryConfig,
+    InvalidRecoverySpace,
+    InvalidEvent,
+    RecoveryFrame {
+        error: FrameErr
+    },
+    RecoveryKernel {
+        error: RecErr
+    }
+}
+
+pub struct Recovery {
+    state: RecState,
+    rtt: Rtt,
+    cc: NewReno,
+    spaces: ChunkSeq[RecSpace],
+    entries: ChunkSeq[RecEntry],
+    scratch: ChunkSeq[RecEvent],
+    events: ChunkSeq[RecEvent],
+    event_space: u8,
+    exponent: u8,
+    now_ns: u64
+}
+
+fn recovery_index(space: PktType) -> u8 eff [Fail[RecoveryError]] {
+    handle Fail[SpaceError] in {
+        index(space)
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(RecoveryError::InvalidRecoverySpace),
+    }
+}
+
+fn delay(encoded: u64, exponent: u8) -> u64 eff [Fail[RecoveryError]] {
+    handle Fail[RecErr] in {
+        recovery_ack_delay_ns(encoded, exponent)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(RecoveryError::RecoveryKernel { error }),
+    }
+}
+
+fn check_time(in rx: Recovery, now_ns: u64) eff [Fail[RecoveryError]] {
+    if now_ns < rx.now_ns {
+        Fail::raise(RecoveryError::RecoveryKernel { error: RecErr::ClockWentBackwards });
+    }
+}
+
+pub fn recovery_new(
+    max_datagram: u64,
+    max_ack_delay_ns: u64,
+    ack_delay_exponent: u8,
+    initial_rtt_ns: u64,
+    capacity: u64
+) -> Recovery eff [Fail[RecoveryError]] {
+    if capacity == 0
+        || capacity > MAX_TRACKED
+        || initial_rtt_ns == 0
+        || max_datagram < MIN_DATAGRAM
+        || max_datagram > MAX_DATAGRAM
+    {
+        Fail::raise(RecoveryError::InvalidRecoveryConfig);
+    }
+    let _ = delay(0, ack_delay_exponent);
+    let mut spaces = ChunkSeq::with_capacity[RecSpace](SPACE_COUNT);
+    spaces.resize(SPACE_COUNT, recovery_space_new());
+    let records = capacity *% SPACE_COUNT;
+    let mut entries = ChunkSeq::with_capacity[RecEntry](records);
+    entries.resize(
+        records,
+        RecEntry {
+            pn: 0,
+            sent_ns: 0,
+            bytes: 0,
+            ack_eliciting: false,
+            in_flight: false,
+            status: IN_FLIGHT
+        }
+    );
+    let batch = capacity +% EXTRA_EVENTS;
+    let mut scratch = ChunkSeq::with_capacity[RecEvent](batch);
+    scratch.resize(batch, RecEvent { kind: EVENT_ACKED, pn: 0, sent_ns: 0, bytes: 0, count: 0 });
+    Recovery {
+        state: new_state(max_ack_delay_ns, initial_rtt_ns, capacity, false, false, false, false),
+        rtt: recovery_rtt_new(initial_rtt_ns),
+        cc: new_reno(max_datagram),
+        spaces,
+        entries,
+        scratch,
+        events: ChunkSeq::with_capacity[RecEvent](capacity *% (1 +% EXTRA_EVENTS)),
+        event_space: 0,
+        exponent: ack_delay_exponent,
+        now_ns: 0
+    }
+}
+
+// Test before ordinary sends. PTO probes may bypass the window and
+// must still be recorded after transmission.
+pub fn recovery_can_send(in rx: Recovery, bytes: u64) -> bool {
+    can_send(in rx.cc, bytes)
+}
+
+pub fn recovery_sent(
+    inout rx: Recovery,
+    space: PktType,
+    pn: u64,
+    sent_ns: u64,
+    bytes: u32,
+    ack_eliciting: bool,
+    in_flight: bool
+) eff [Fail[RecoveryError]] {
+    check_time(in rx, sent_ns);
+    let i = recovery_index(space);
+    let packet = RecEntry { pn, sent_ns, bytes, ack_eliciting, in_flight, status: IN_FLIGHT };
+    handle Fail[RecErr] in {
+        recovery_on_packet_sent(
+            inout rx.state,
+            in rx.rtt,
+            inout rx.spaces.as_slice_mut(),
+            inout rx.entries.as_slice_mut(),
+            widen_u64(i),
+            packet
+        );
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(RecoveryError::RecoveryKernel { error }),
+    };
+    if in_flight {
+        sent(inout rx.cc, widen_u64(bytes));
+    }
+    if space == PktType::Handshake {
+        rx.state.has_handshake_keys = true;
+    }
+    rx.now_ns = sent_ns;
+}
+
+// events is the concatenated batch of the last authenticated packet or
+// timeout. Every record uses event_space (the Warp packet-space index).
+pub fn recovery_event(in rx: Recovery, nth: u64) -> RecEvent eff [Fail[RecoveryError]] {
+    match rx.events.try_get(nth) {
+        Option::Some(event) => event,
+        Option::None => Fail::raise(RecoveryError::InvalidEvent),
+    }
+}
+
+fn replay(inout rx: Recovery, now_ns: u64) eff [Fail[RecoveryError]] {
+    let mut latest: u64 = 0;
+    for k in 0..rx.state.n_events {
+        match rx.scratch.try_get(k) {
+            Option::Some(event) => {
+                if event.kind == EVENT_ACKED && event.sent_ns > latest {
+                    latest = event.sent_ns;
+                }
+            },
+            Option::None => Fail::raise(RecoveryError::InvalidEvent),
+        }
+    }
+    for k in 0..rx.state.n_events {
+        let event = match rx.scratch.try_get(k) {
+            Option::Some(v) => v,
+            Option::None => return Fail::raise(RecoveryError::InvalidEvent),
+        };
+        let bytes = widen_u64(event.bytes);
+        if event.kind == EVENT_ACKED {
+            acked(inout rx.cc, bytes, event.sent_ns);
+        } else if event.kind == EVENT_LOST {
+            lost(inout rx.cc, bytes, event.sent_ns, now_ns, false);
+        } else if event.kind == EVENT_ECN_CE {
+            ecn_ce(inout rx.cc, latest, now_ns);
+        } else if event.kind == EVENT_PERSISTENT {
+            persistent(inout rx.cc);
+        }
+        rx.events.push(event);
+    }
+}
+
+fn frame(in payload: Slice[u8], at: u64, space: PktType) -> FrameAt eff [Fail[RecoveryError]] {
+    handle Fail[FrameErr] in {
+        frame_parse_at(in payload, at, space)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(RecoveryError::RecoveryFrame { error }),
+    }
+}
+
+// Validate the entire payload before a late malformed frame or an ACK
+// of an unsent packet can partially advance RTT, loss or congestion.
+fn preflight(
+    in payload: Slice[u8],
+    space: PktType,
+    number: u8,
+    history: RecSpace
+) eff [Fail[RecoveryError]] {
+    if payload.try_get(0) == Option::None {
+        Fail::raise(RecoveryError::RecoveryFrame { error: FrameErr::EmptyPayload });
+    }
+    if history.discarded {
+        Fail::raise(RecoveryError::RecoveryKernel {
+            error: RecErr::SpaceDiscarded { space: number }
+        });
+    }
+    let mut at: u64 = 0;
+    while at < payload.len() {
+        let parsed = frame(in payload, at, space);
+        at = parsed.end;
+        let largest = match parsed.f {
+            FrameW::Ack { largest, .. } => largest,
+            _ => continue,
+        };
+        if !history.has_last_sent || largest > history.last_sent_pn {
+            Fail::raise(RecoveryError::RecoveryKernel {
+                error: RecErr::AckOfUnsentPacket { largest_acked: largest }
+            });
+        }
+    }
+}
+
+pub fn recovery_ack(
+    inout rx: Recovery,
+    space: PktType,
+    in payload: Slice[u8],
+    now_ns: u64
+) -> u64 eff [Fail[RecoveryError]] {
+    check_time(in rx, now_ns);
+    let i = recovery_index(space);
+    let history = match rx.spaces.try_get(widen_u64(i)) {
+        Option::Some(s) => s,
+        Option::None => return Fail::raise(RecoveryError::InvalidRecoverySpace),
+    };
+    preflight(in payload, space, i, history);
+    rx.events.clear();
+    rx.event_space = i;
+    let ranges = ChunkSeq::new[AckRange]();
+    let mut at: u64 = 0;
+    let mut total: u64 = 0;
+    while at < payload.len() {
+        let parsed = frame(in payload, at, space);
+        at = parsed.end;
+        match parsed.f {
+            FrameW::Ack { largest, ack_delay, has_ecn, ce, first_range, count, pairs, .. } => {
+                let delay_ns = if space == PktType::OneRtt {
+                    delay(ack_delay, rx.exponent)
+                } else {
+                    0
+                };
+                if space != PktType::Initial && !rx.state.pcav {
+                    rx.state.pcav = true;
+                    // ACK-only sends have no entry. Even in that case,
+                    // address validation stops the idle probe timer.
+                    recovery_set_timer(inout rx.state, in rx.rtt, in rx.spaces.as_slice(), now_ns);
+                }
+                let outcome = handle Fail[RecErr] in {
+                    recovery_on_ack_received(
+                        inout rx.state,
+                        inout rx.rtt,
+                        inout rx.spaces.as_slice_mut(),
+                        inout rx.entries.as_slice_mut(),
+                        inout rx.scratch.as_slice_mut(),
+                        widen_u64(i),
+                        largest,
+                        false,
+                        first_range,
+                        count,
+                        in payload[pairs.start..pairs.start +% pairs.len],
+                        in ranges.as_slice(),
+                        has_ecn,
+                        ce,
+                        delay_ns,
+                        now_ns
+                    )
+                } with {
+                    return value => value,
+                    raise(error, _) => Fail::raise(RecoveryError::RecoveryKernel { error }),
+                };
+                total = total +% widen_u64(outcome.newly_acked);
+                replay(inout rx, now_ns);
+            },
+            _ => {},
+        }
+    }
+    rx.state.n_events = rx.events.len();
+    rx.now_ns = now_ns;
+    total
+}
+
+pub fn recovery_timeout(inout rx: Recovery, now_ns: u64) -> TimeoutOut eff [Fail[RecoveryError]] {
+    check_time(in rx, now_ns);
+    let result = recovery_on_timeout(
+        inout rx.state,
+        in rx.rtt,
+        inout rx.spaces.as_slice_mut(),
+        inout rx.entries.as_slice_mut(),
+        inout rx.scratch.as_slice_mut(),
+        now_ns
+    );
+    rx.events.clear();
+    rx.event_space = result.space;
+    replay(inout rx, now_ns);
+    rx.now_ns = now_ns;
+    result
+}
+
+pub fn recovery_discard(
+    inout rx: Recovery,
+    space: PktType,
+    now_ns: u64
+) -> u64 eff [Fail[RecoveryError]] {
+    check_time(in rx, now_ns);
+    let i = recovery_index(space);
+    if space == PktType::Initial {
+        rx.state.has_handshake_keys = true;
+    }
+    let removed = recovery_clear_space(
+        inout rx.state,
+        in rx.rtt,
+        inout rx.spaces.as_slice_mut(),
+        in rx.entries.as_slice(),
+        widen_u64(i),
+        true,
+        now_ns
+    );
+    discarded(inout rx.cc, removed);
+    rx.now_ns = now_ns;
+    removed
+}
+
+pub fn recovery_confirm(inout rx: Recovery, now_ns: u64) eff [Fail[RecoveryError]] {
+    check_time(in rx, now_ns);
+    rx.state.confirmed = true;
+    rx.state.pcav = true;
+    recovery_set_timer(inout rx.state, in rx.rtt, in rx.spaces.as_slice(), now_ns);
+    rx.now_ns = now_ns;
+}
+
+test {
+    fn tracked(capacity: u64) -> Recovery eff [Fail[RecoveryError]] {
+        recovery_new(1200, 25000000, 3, 333000000, capacity)
+    }
+
+    fn four_packets() -> Recovery eff [Fail[RecoveryError]] {
+        let mut rx = tracked(4);
+        recovery_confirm(inout rx, 0);
+        for n in 0..4 {
+            recovery_sent(inout rx, PktType::OneRtt, n, 1000000, 1200, true, true);
+        }
+        rx
+    }
+
+    fn test_recovery_packet_and_time_loss() -> bool {
+        handle Fail[RecoveryError] in {
+            let mut rx = four_packets();
+            let total = recovery_ack(
+                inout rx,
+                PktType::OneRtt,
+                in "\x01\x02\x03\x00\x00\x00".as_bytes(),
+                11000000
+            );
+            let loss = recovery_event(in rx, 0);
+            let ack = recovery_event(in rx, 1);
+            let reduced = rx.cc.window < 12000 && rx.cc.bytes_in_flight == 2400;
+            let alarm = rx.state.timer_deadline_ns;
+            let early = recovery_timeout(inout rx, alarm -% 1);
+            let due = recovery_timeout(inout rx, alarm);
+            let left = recovery_event(in rx, 0);
+            let right = recovery_event(in rx, 1);
+            total == 1
+                && reduced
+                && rx.rtt.latest == 10000000
+                && loss.kind == EVENT_LOST
+                && loss.pn == 0
+                && ack.kind == EVENT_ACKED
+                && ack.pn == 3
+                && early.kind == 0
+                && due.kind == 1
+                && due.lost == 2
+                && left.kind == EVENT_LOST
+                && left.pn == 1
+                && right.kind == EVENT_LOST
+                && right.pn == 2
+                && rx.cc.bytes_in_flight == 0
+                && rx.state.bytes_in_flight == 0
+                && !rx.state.has_timer
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_recovery_multiple_ack_frames_and_ranges() -> bool {
+        handle Fail[RecoveryError] in {
+            let mut rx = four_packets();
+            // ACK_ECN for 3 and 1, followed by a plain ACK for 2.
+            let payload = "\x03\x03\x00\x01\x00\x00\x00\x02\x00\x01\x02\x02\x00\x00\x00".as_bytes();
+            let total = recovery_ack(inout rx, PktType::OneRtt, in payload, 11000000);
+            let ce = recovery_event(in rx, 0);
+            let loss = recovery_event(in rx, 1);
+            let first = recovery_event(in rx, 2);
+            let second = recovery_event(in rx, 3);
+            let last = recovery_event(in rx, 4);
+            let count = rx.state.n_events;
+            let repeat = recovery_ack(inout rx, PktType::OneRtt, in payload, 11000001);
+            total == 3
+                && count == 5
+                && ce.kind == EVENT_ECN_CE
+                && ce.count == 1
+                && loss.kind == EVENT_LOST
+                && loss.pn == 0
+                && first.pn == 1
+                && second.pn == 3
+                && last.pn == 2
+                && repeat == 0
+                && rx.state.n_events == 0
+                && rx.cc.bytes_in_flight == 0
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_recovery_probe_backoff_and_discard() -> bool {
+        handle Fail[RecoveryError] in {
+            let mut rx = tracked(2);
+            recovery_sent(inout rx, PktType::Initial, 0, 0, 1200, true, true);
+            recovery_sent(inout rx, PktType::Handshake, 0, 1, 900, true, true);
+            let deadline = rx.state.timer_deadline_ns;
+            let probe = recovery_timeout(inout rx, deadline);
+            let backed_off = rx.state.pto_count == 1 && rx.state.timer_deadline_ns > deadline;
+            let removed = recovery_discard(inout rx, PktType::Initial, deadline);
+            let data = "\x02\x00\x00\x00\x00".as_bytes();
+            let n = recovery_ack(inout rx, PktType::Handshake, in data, deadline);
+            probe.kind == 2
+                && probe.packets == 2
+                && probe.space == 0
+                && backed_off
+                && removed == 1200
+                && n == 1
+                && rx.event_space == 1
+                && rx.cc.bytes_in_flight == 0
+                && rx.state.bytes_in_flight == 0
+                && rx.state.pto_count == 0
+                && !rx.state.has_timer
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn rejects_ack(inout rx: Recovery, in data: Str) -> bool {
+        handle Fail[RecoveryError] in {
+            let _ = recovery_ack(inout rx, PktType::OneRtt, in data.as_bytes(), 11000000);
+            false
+        } with {
+            return value => value,
+            raise(_, _) => true,
+        }
+    }
+
+    fn test_recovery_invalid_suffix_does_not_retire_packets() -> bool {
+        handle Fail[RecoveryError] in {
+            let mut rx = four_packets();
+            let bad = rejects_ack(inout rx, in "\x02\x01\x00\x00\x00\x02");
+            let unsent = rejects_ack(inout rx, in "\x02\x01\x00\x00\x00\x02\x04\x00\x00\x00");
+            let unchanged = rx.state.bytes_in_flight == 4800 && rx.cc.bytes_in_flight == 4800;
+            let data = "\x02\x03\x00\x00\x03".as_bytes();
+            let all = recovery_ack(inout rx, PktType::OneRtt, in data, 11000000);
+            bad && unsent && unchanged && all == 4 && rx.cc.bytes_in_flight == 0
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_recovery_full_ring() -> bool {
+        handle Fail[RecoveryError] in {
+            let mut rx = tracked(1);
+            recovery_sent(inout rx, PktType::Initial, 0, 0, 1200, true, true);
+            recovery_sent(inout rx, PktType::Initial, 1, 1, 1200, true, true);
+            false
+        } with {
+            return value => value,
+            raise(e, _) => match e {
+                RecoveryError::RecoveryKernel { error } => error == RecErr::TooManyTracked,
+                _ => false,
+            },
+        }
+    }
+}

@@ -1,0 +1,217 @@
+"""Compile the committed GPU kernels with Vesper and validate dispatch and presentation.
+
+Both Vulkan checks require the Khronos validation layer. For a private SDK
+use VK_LAYER_PATH, LIBRARY_PATH and LD_LIBRARY_PATH to locate the manifest,
+linker library and shared objects. The compute check honors the port harness
+object/binding overrides, including VESPER_PORT_OBJECT_KINETIC and
+VESPER_PORT_GENERATED_BINDING_KINETIC for a standalone Stage 2 library.
+"""
+
+load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./lib/native-package.axl", "build_package", "package_compiler")
+load("./lib/process.axl", "check", "root_path", "scratch_dir")
+
+_FRONTEND = "crates/vesper-ignis-shader/vesper/wgsl"
+_LOGICAL = "short_circuit"
+_GPU = "crates/vesper-gpu-compute"
+_IGNIS = "crates/vesper-ignis-vulkan"
+_PRESENT = _IGNIS + "/vesper/present"
+_PRESENT_PASS = "Vulkan compute, swapchain and X11 readback matched all 4096 pixels"
+_SHADERS = _GPU + "/src/shaders/"
+_MATMUL = "matmul"
+_TENSOR = ["attention", "kv_write", _MATMUL, "rms_norm", "rope", "swiglu"]
+_BROADPHASE = ["keys", "sort", "scan", "sweep"]
+_VULKAN = "vulkan1.1"
+_RUNTIME_VULKAN = "vulkan1.2"
+_LAYER = "VK_LAYER_KHRONOS_validation"
+_LAYER_INSERT = 'Insert instance layer "' + _LAYER + '"'
+_VALIDATION_ERRORS = ["VUID-", "Validation Error", "ERROR / SPEC"]
+_VALIDATOR = "spirv-val"
+_INVALID_EXIT = 1
+_DIAGNOSTIC = "invalid or unsupported WGSL near "
+_COMPILE_SECONDS = 30
+_LOG_LIMIT = 64 * 1024
+_VULKAN_LOG_LIMIT = 4 * 1024 * 1024
+_DISPATCH_SECONDS = 600
+_PRESENT_SECONDS = 60
+
+def _negative_cases(source):
+    return {
+        "empty": "",
+        "missing-entry": source.partition("@compute")[0],
+        "unclosed-body": source.rstrip()[:-1],
+        "unknown-identifier": source.replace("let col = id.x;", "let col = missing.x;"),
+        "unsupported-type": source.replace("array<f32>", "array<unknown_type>"),
+        "logical-integer-left": source.replace("col >= p.n ||", "col ||"),
+        "logical-integer-right": source.replace("|| row >= p.m", "&& row"),
+        "trailing-garbage": source + "\n@bad",
+    }
+
+def _compile(ctx, root, work, cli, source, entry, reject = False):
+    path = work + "/" + entry + ".wgsl"
+    output = work + "/" + entry + ".spv"
+    ctx.std.fs.write(path, source)
+    result = bounded_run(ctx, root, work, cli, [path, output], timeout = _COMPILE_SECONDS, stdout_limit = _LOG_LIMIT, stderr_limit = _LOG_LIMIT, label = entry)
+    if reject:
+        if result.code != _INVALID_EXIT or not utf8(result.stderr).startswith(_DIAGNOSTIC) or ctx.std.fs.exists(output):
+            fail("%s must issue a WGSL diagnostic without producing a module (exit %d, stderr %r)" % (entry, result.code, utf8(result.stderr)))
+    elif result.code != 0 or not ctx.std.fs.exists(output):
+        fail("%s WGSL compilation failed (exit %d, stderr %r)" % (entry, result.code, utf8(result.stderr)))
+    return output
+
+def _frontend(ctx, root, work, compiler):
+    cli = work + "/wgsl"
+    build_package(ctx, root, work, compiler, "wgsl", _FRONTEND, cli)
+    return cli
+
+def _validate(ctx, root, work, compiler, validator):
+    cli = _frontend(ctx, root, work, compiler)
+    shaders = root + "/" + _SHADERS
+    sources = {entry: ctx.std.fs.read_to_string(shaders + entry + ".wgsl") for entry in _TENSOR}
+    common = ctx.std.fs.read_to_string(shaders + "broadphase.wgsl")
+    for stage in _BROADPHASE:
+        # Match the exact concat! used by src/broadphase.rs.
+        sources[stage + "_main"] = common + ctx.std.fs.read_to_string(shaders + "bp_" + stage + ".wgsl")
+    modules = {}
+    for entry, source in sources.items():
+        output = _compile(ctx, root, work, cli, source, entry)
+        check(ctx, validator, ["--target-env", _VULKAN, output], root)
+        modules[entry] = output
+        ctx.std.io.stdout.write("PASS %s SPIR-V (%s)\n" % (entry, _VULKAN))
+    invalid = _negative_cases(sources[_MATMUL])
+    for name, source in invalid.items():
+        _compile(ctx, root, work, cli, source, name, reject = True)
+    ctx.std.io.stdout.write("Validated %d kernels and rejected %d invalid WGSL inputs\n" % (len(modules), len(invalid)))
+    fixture = ctx.std.fs.read_to_string(root + "/" + _FRONTEND + "/tests/" + _LOGICAL + ".wgsl")
+    modules[_LOGICAL] = _compile(ctx, root, work, cli, fixture, _LOGICAL)
+    check(ctx, validator, ["--target-env", _VULKAN, modules[_LOGICAL]], root)
+    # kernel_from_spirv requires validation for the runtime's target.
+    check(ctx, validator, ["--target-env", _RUNTIME_VULKAN, modules[_LOGICAL]], root)
+    return modules
+
+def _vulkan(ctx, cwd, work, driver, argv, timeout, label):
+    # The loader can silently ignore a missing layer. Require proof it was
+    # inserted and fail on validation diagnostics even when the app succeeds.
+    environment = [
+        "VK_DRIVER_FILES=" + driver,
+        "VK_INSTANCE_LAYERS=" + _LAYER,
+        "VK_LOADER_DEBUG=layer",
+    ]
+    result = bounded_run(ctx, cwd, work, "env", environment + argv, timeout = timeout, stdout_limit = _VULKAN_LOG_LIMIT, stderr_limit = _VULKAN_LOG_LIMIT, label = label)
+    output = utf8(result.stdout)
+    ctx.std.io.stdout.write(output)
+    diagnostics = utf8(result.stderr)
+    if result.code or _LAYER_INSERT not in diagnostics or any([tag in diagnostics or tag in output for tag in _VALIDATION_ERRORS]):
+        ctx.std.io.stderr.write(diagnostics)
+        fail("%s failed or Vulkan validation was missing or reported an error (exit %d)" % (label, result.code))
+    ctx.std.io.stdout.write("PASS %s with %s\n" % (label, _LAYER))
+    return output
+
+def _dispatch(ctx, root, work, compiler, driver, modules):
+    # The existing compute tests embed their SPIR-V with include_bytes!.
+    # Build the same tests in a private source tree, substituting only
+    # the generated modules. Keep path dependencies at the real workspace.
+    if ctx.std.env.os() != "linux":
+        fail("The dispatch check needs a Linux Vulkan ICD manifest")
+    source = root + "/" + _GPU
+    package = work + "/compute"
+    check(ctx, "cp", ["-R", source, package], root)
+    manifest = package + "/Cargo.toml"
+    prefix = json.encode(root + "/crates/")[:-1]
+    ctx.std.fs.write(manifest, ctx.std.fs.read_to_string(manifest).replace('path = "../', "path = " + prefix))
+    ctx.std.fs.copy(root + "/Cargo.lock", package + "/Cargo.lock")
+    models = work + "/vesper-tensor/models/"
+    ctx.std.fs.create_dir_all(models)
+    for name in ["stories260K.bin", "tok512.bin", "stories260K-greedy-200.txt"]:
+        ctx.std.fs.copy(root + "/crates/vesper-tensor/models/" + name, models + name)
+    # Missing Vesper output must not fall back to an embedded golden.
+    generated = package + "/src/shaders/spirv/"
+    ctx.std.fs.remove_dir_all(generated)
+    ctx.std.fs.create_dir_all(generated)
+    for entry, output in modules.items():
+        ctx.std.fs.copy(output, generated + entry + ".spv")
+    test = "/tests/" + _LOGICAL + ".rs"
+    ctx.std.fs.copy(root + "/" + _FRONTEND + test, package + test)
+    port_env = ["VESPER_PORT_COMPILER=" + compiler.native] if compiler.native else []
+    _vulkan(ctx, package, work, driver, port_env + [
+        "CARGO_PROFILE_TEST_DEBUG=0",
+        "VESPER_GPU_REQUIRE=1",
+        "cargo", "+1.100.0", "test", "--offline", "--target-dir", work + "/target",
+        "--test", "kernels", "--test", "broadphase", "--test", "generation",
+        "--test", _LOGICAL,
+        "--", "--nocapture",
+    ], _DISPATCH_SECONDS, "Vulkan compute")
+
+def _validator(ctx):
+    cwd = ctx.std.env.current_dir()
+    validator = root_path(cwd, ctx.args.validator) if ctx.args.validator else ctx.std.process.which(_VALIDATOR)
+    if not validator:
+        fail("Install spirv-val on PATH or provide its path with --validator")
+    return validator
+
+def _run(ctx):
+    validator = _validator(ctx)
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "vesper-wgsl-")
+    compiler = package_compiler(ctx, root, work)
+    modules = _validate(ctx, root, work, compiler, validator)
+    if ctx.args.driver:
+        _dispatch(ctx, root, work, compiler, root_path(ctx.std.env.current_dir(), ctx.args.driver), modules)
+    return 0
+
+def _present(ctx):
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
+        fail("The X11 presentation check needs Linux x86-64")
+    if not ctx.args.driver or not ctx.args.registry:
+        fail("Provide --driver with an ICD manifest and --registry with vk.xml")
+    validator = _validator(ctx)
+    root = ctx.std.env.aspect_root_dir()
+    cwd = ctx.std.env.current_dir()
+    work = scratch_dir(ctx, "vesper-present-")
+    compiler = package_compiler(ctx, root, work)
+    registry = work + "/registry"
+    wsi = work + "/wsi.vsys"
+    build_package(ctx, root, work, compiler, "registry", _IGNIS + "/vesper/registry", registry)
+    check(ctx, registry, [root_path(cwd, ctx.args.registry), wsi], root)
+    check(ctx, "cmp", [wsi, _PRESENT + "/wsi.vsys"], root)
+    ctx.std.io.stdout.write("PASS generated WSI bindings match wsi.vsys\n")
+    cli = _frontend(ctx, root, work, compiler)
+    source = ctx.std.fs.read_to_string(root + "/" + _PRESENT + "/triangle.wgsl")
+    shader = _compile(ctx, root, work, cli, source, "triangle")
+    check(ctx, validator, ["--target-env", _VULKAN, shader], root)
+    binary = work + "/present"
+    build_package(ctx, root, work, compiler, "present", _PRESENT, binary, ["-lvulkan", "-lX11", "-ldl"])
+    golden = _IGNIS + "/tests/goldens/present_triangle.pam"
+    output = _vulkan(ctx, root, work, root_path(cwd, ctx.args.driver), ["xvfb-run", "-a", binary, shader, golden], _PRESENT_SECONDS, "Vulkan presentation")
+    if output.strip() != _PRESENT_PASS:
+        fail("Missing successful comparison against " + golden)
+    return 0
+
+wgsl = task(
+    kind = "test-wgsl",
+    group = ["acceptance"],
+    summary = "Validate Vesper WGSL output for all ten committed compute kernels",
+    implementation = _run,
+    args = {
+        "compiler": args.string(description = "Path to the native vesper compiler"),
+        "stage2": args.string(description = "Path to the standalone CLI Wasm built by //:cli_wasm"),
+        "wasmtime": args.string(description = "Path to wasmtime for --stage2 (default: PATH)"),
+        "validator": args.string(description = "Path to spirv-val (default: PATH)"),
+        "driver": args.string(description = "Optional Vulkan ICD JSON for live dispatch against CPU references"),
+    },
+)
+
+presentation = task(
+    kind = "test-vulkan-present",
+    group = ["acceptance"],
+    summary = "Regenerate Vulkan WSI bindings and compare an Xvfb swapchain image with the golden",
+    implementation = _present,
+    args = {
+        "compiler": args.string(description = "Path to the native vesper compiler"),
+        "stage2": args.string(description = "Path to the standalone CLI Wasm built by //:cli_wasm"),
+        "wasmtime": args.string(description = "Path to wasmtime for --stage2 (default: PATH)"),
+        "validator": args.string(description = "Path to spirv-val (default: PATH)"),
+        "registry": args.string(description = "Path to the Vulkan vk.xml registry"),
+        "driver": args.string(description = "Path to a Vulkan ICD JSON with X11 presentation"),
+    },
+)

@@ -1,0 +1,223 @@
+// Decode the whole body before running any instruction. Each structured
+// branch records its destination and stack height, including forward
+// branches whose matching end is only known later in the pass.
+use self::binary::{read, index, leb, require, INVALID, WORD_BITS, LONG_BITS, I32, I64, EMPTY};
+use self::module::{Module};
+use self::blob::{parameter, result_type};
+use self::ops::{
+    TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR, BR_IF, RETURN, CALL, DROP, SELECT, GET, SET, TEE,
+    LOAD64, STORE32, STORE64, MEM_SIZE, CONST32, CONST64, is_unary, unary_input, unary_output,
+    is_memory, comparison, alignment, binary_type
+};
+
+const UNKNOWN: u8 = 0;
+const MAX_NESTING: u64 = 1024;
+const MAX_OPS: u64 = 131072;
+
+pub copy struct Instruction {
+    op: u8,
+    arg: u64,
+    end: u64,
+    height: u64,
+    carry: bool
+}
+
+copy struct Frame {
+    opener: u64,
+    alternate: u64,
+    base: u64,
+    result: u8,
+    dead: bool
+}
+
+struct TypeState {
+    values: ChunkSeq[u8],
+    scopes: ChunkSeq[Frame]
+}
+
+fn type_state() -> TypeState {
+    TypeState { values: ChunkSeq::new[u8](), scopes: ChunkSeq::new[Frame]() }
+}
+
+fn instruction(op: u8) -> Instruction {
+    Instruction { op, arg: 0, end: 0, height: 0, carry: false }
+}
+
+fn frame(in frames: Slice[Frame], depth: u64) -> Frame eff [Fail[u64]] {
+    match frames.try_get(frames.len() -% 1 -% depth) {
+        Option::Some(f) => f,
+        Option::None => Fail::raise(INVALID),
+    }
+}
+
+fn take(inout types: ChunkSeq[u8], scope: Frame, expected: u8) -> u8 eff [Fail[u64]] {
+    if types.len() == scope.base && scope.dead {
+        return UNKNOWN;
+    }
+    require(types.len() > scope.base);
+    let t = types.pop().unwrap_or(UNKNOWN);
+    require(t == UNKNOWN || expected == UNKNOWN || t == expected);
+    t
+}
+
+fn close(inout types: ChunkSeq[u8], scope: Frame) eff [Fail[u64]] {
+    if scope.result != EMPTY {
+        let _ = take(inout types, scope, scope.result);
+    }
+    require(types.len() == scope.base);
+}
+
+fn unreachable(inout types: ChunkSeq[u8], inout frames: ChunkSeq[Frame], scope: Frame) {
+    while types.len() > scope.base {
+        let _ = types.pop();
+    }
+    let mut stopped = scope;
+    stopped.dead = true;
+    frames.try_set(frames.len() -% 1, stopped);
+}
+
+pub fn validate(in bytes: Slice[u8], in module: Module) -> ChunkSeq[Instruction] eff [Fail[u64]] {
+    let mut c = module.body;
+    let mut state = type_state();
+    let mut code = ChunkSeq::new[Instruction]();
+    let result = module.signature.result;
+    state.scopes.push(Frame { opener: 0, alternate: 0, base: 0, result, dead: false });
+    code.push(instruction(BLOCK));
+    while c.pos < c.end {
+        let pc = code.len();
+        require(pc < MAX_OPS);
+        let op = read(in bytes, inout c);
+        let mut inst = instruction(op);
+        let scope = frame(in state.scopes.as_slice(), 0);
+        if op == BLOCK || op == LOOP || op == IF {
+            if op == IF {
+                let _ = take(inout state.values, scope, I32);
+            }
+            let t = read(in bytes, inout c);
+            require(t == EMPTY || t == I32 || t == I64);
+            require(state.scopes.len() < MAX_NESTING);
+            state.scopes.push(Frame {
+                opener: pc,
+                alternate: 0,
+                base: state.values.len(),
+                result: t,
+                dead: false
+            });
+        } else if op == ELSE || op == END {
+            close(inout state.values, scope);
+            let _ = state.scopes.pop();
+            let mut opening = code.try_get(scope.opener).unwrap_or(instruction(TRAP));
+            if op == ELSE {
+                require(opening.op == IF && scope.alternate == 0);
+                opening.arg = pc +% 1;
+                state.scopes.push(Frame {
+                    opener: scope.opener,
+                    alternate: pc,
+                    base: scope.base,
+                    result: scope.result,
+                    dead: false
+                });
+            } else {
+                opening.end = pc +% 1;
+                if scope.alternate != 0 {
+                    let mut other = instruction(ELSE);
+                    other.end = pc +% 1;
+                    code.try_set(scope.alternate, other);
+                } else if opening.op == IF {
+                    require(scope.result == EMPTY);
+                    opening.arg = opening.end;
+                }
+                if scope.result != EMPTY {
+                    state.values.push(scope.result);
+                }
+            }
+            code.try_set(scope.opener, opening);
+        } else if op == BR || op == BR_IF {
+            let depth = index(in bytes, inout c);
+            let target = frame(in state.scopes.as_slice(), depth);
+            if op == BR_IF {
+                let _ = take(inout state.values, scope, I32);
+            }
+            inst.arg = target.opener;
+            inst.height = target.base;
+            let opening = code.try_get(target.opener).unwrap_or(instruction(TRAP));
+            if opening.op != LOOP && target.result != EMPTY {
+                inst.carry = true;
+                let _ = take(inout state.values, scope, target.result);
+                if op == BR_IF {
+                    state.values.push(target.result);
+                }
+            }
+            if op == BR {
+                unreachable(inout state.values, inout state.scopes, scope);
+            }
+        } else if op == RETURN || op == TRAP {
+            if op == RETURN && result != EMPTY {
+                let _ = take(inout state.values, scope, result);
+            }
+            unreachable(inout state.values, inout state.scopes, scope);
+        } else if op == GET || op == SET || op == TEE {
+            inst.arg = index(in bytes, inout c);
+            let t = module.locals.try_get(inst.arg).unwrap_or(UNKNOWN);
+            require(t != UNKNOWN);
+            if op != GET {
+                let _ = take(inout state.values, scope, t);
+            }
+            if op != SET {
+                state.values.push(t);
+            }
+        } else if op == CALL {
+            let slot = index(in bytes, inout c);
+            inst.arg = module.imports.try_get(slot).unwrap_or(0);
+            require(inst.arg != 0);
+            let _ = take(inout state.values, scope, parameter(inst.arg));
+            let out_type = result_type(inst.arg);
+            if out_type != EMPTY {
+                state.values.push(out_type);
+            }
+        } else if op == DROP {
+            let _ = take(inout state.values, scope, UNKNOWN);
+        } else if op == SELECT {
+            let _ = take(inout state.values, scope, I32);
+            let b = take(inout state.values, scope, UNKNOWN);
+            let a = take(inout state.values, scope, b);
+            state.values.push(if b == UNKNOWN { a } else { b });
+        } else if op == CONST32 || op == CONST64 {
+            inst.arg = leb(
+                in bytes,
+                inout c,
+                if op == CONST32 { WORD_BITS } else { LONG_BITS },
+                true
+            );
+            state.values.push(if op == CONST32 { I32 } else { I64 });
+        } else if is_unary(op) {
+            let _ = take(inout state.values, scope, unary_input(op));
+            state.values.push(unary_output(op));
+        } else if op == MEM_SIZE {
+            require(module.memory && read(in bytes, inout c) == 0);
+            state.values.push(I32);
+        } else if is_memory(op) {
+            require(module.memory);
+            require(index(in bytes, inout c) <= alignment(op));
+            inst.arg = index(in bytes, inout c);
+            if op >= STORE32 {
+                let _ = take(inout state.values, scope, if op == STORE64 { I64 } else { I32 });
+            }
+            let _ = take(inout state.values, scope, I32);
+            if op < STORE32 {
+                state.values.push(if op == LOAD64 { I64 } else { I32 });
+            }
+        } else if op != NOP {
+            let t = binary_type(op);
+            let _ = take(inout state.values, scope, t);
+            let _ = take(inout state.values, scope, t);
+            state.values.push(if comparison(op) { I32 } else { t });
+        }
+        code.push(inst);
+        if scope.opener == 0 && op == END {
+            require(c.pos == c.end);
+            return code;
+        }
+    }
+    Fail::raise(INVALID)
+}

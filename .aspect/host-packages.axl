@@ -1,0 +1,70 @@
+"""Build and exercise the native Linux host packages without privilege escalation."""
+
+load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./lib/native-package.axl", "build_package", "package_compiler")
+load("./lib/process.axl", "capture", "scratch_dir")
+
+_SKIP = 77
+_ROOT_UID = "0"
+_KPC = "kpc"
+_LINK_FLAGS = {"xdp": ["-latomic"], "rdpmc": ["-latomic"], _KPC: ["-ldl"]}
+_PROBE_SECONDS = 30
+_OUTPUT_LIMIT = 64 * 1024
+_KVM_REPLAY = "Aether KVM_RUN replay passed\n"
+_XDP_REPLAY = "AF_XDP descriptor replay passed\n"
+_WATCH_OK = "userfaultfd dirty pages and rearm passed\n"
+
+# The KVM and XDP programs replay before opening a device. Require that
+# evidence even on a machine without access to the corresponding device.
+_PACKAGES = [
+    ("kvm", "aether/vesper/kvm", _KVM_REPLAY),
+    ("xdp", "warp-umem/vesper/xdp", _XDP_REPLAY),
+    ("write-watch", "chrono/vesper/write-watch", ""),
+    ("rdpmc", "bench-pmu/vesper/rdpmc", ""),
+    (_KPC, "bench-pmu/vesper/kpc", ""),
+]
+
+def _run(ctx):
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
+        fail("Native host packages require Linux x86-64")
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "vesper-host-packages-")
+    compiler = package_compiler(ctx, root, work)
+    privileged = capture(ctx, "id", ["-u"], root).strip() == _ROOT_UID
+    skipped = []
+    for name, package, replay in _PACKAGES:
+        binary = work + "/" + name
+        build_package(ctx, root, work, compiler, name, "crates/vesper-" + package, binary, _LINK_FLAGS.get(name, []))
+        if name == _KPC and privileged:
+            ctx.std.io.stdout.write("SKIP kpc live probe disabled for root\n")
+            skipped.append(name)
+            continue
+        result = bounded_run(ctx, root, work, binary, [], timeout = _PROBE_SECONDS, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT, label = name)
+        if result.stderr:
+            ctx.std.io.stderr.write(result.stderr)
+        if result.code not in [0, _SKIP]:
+            fail("%s failed with exit %d" % (name, result.code))
+        expected = _WATCH_OK if name == "write-watch" and result.code == 0 else replay
+        if utf8(result.stdout) != expected:
+            fail("%s output did not match %r, got %r" % (name, expected, utf8(result.stdout)))
+        if expected:
+            ctx.std.io.stdout.write(expected)
+        if result.code == _SKIP:
+            skipped.append(name)
+            ctx.std.io.stdout.write("SKIP %s live probe unavailable (exit %d)\n" % (name, _SKIP))
+        else:
+            ctx.std.io.stdout.write("PASS %s live probe\n" % name)
+    ctx.std.io.stdout.write("Host probes: %d passed, %d skipped\n" % (len(_PACKAGES) - len(skipped), len(skipped)))
+    return 0
+
+host_packages = task(
+    kind = "test-host-packages",
+    group = ["acceptance"],
+    summary = "Exercise KVM, XDP, userfaultfd and PMU packages with a native or standalone Stage 2 compiler",
+    implementation = _run,
+    args = {
+        "compiler": args.string(description = "Path to the native vesper compiler"),
+        "stage2": args.string(description = "Path to the standalone CLI Wasm built by //:cli_wasm"),
+        "wasmtime": args.string(description = "Path to wasmtime for --stage2 (default: PATH)"),
+    },
+)
