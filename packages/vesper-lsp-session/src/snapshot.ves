@@ -17,13 +17,13 @@ use @vesper/lsp::commands::{PUBLICATION_RELATED};
 use @vesper/lsp-publish::{checked_params_profiled, publish_params, publish_params_recovering};
 use self::answer::{Answer};
 use self::budget::{Verdict, diagnostics_verdict, verdict_reason};
-use self::lens::{poison_of, put_word, unavailable_lens};
+use self::lens::{poison_of, put_word, semantic_lens, unavailable_lens};
 use self::recovery::{CODE_WIDTH, LETTER_E, NO_LIMIT_OVERRIDE, ZERO_DIGIT, recovery_syntax};
 use self::scoped::{SCOPED_ANALYZED, SCOPED_UNAVAILABLE, scoped_recovery, unavailable_metadata};
 use self::publish::{
     DiagBudget, TAG_PARSE, TAG_RESOURCE, TAG_SEMANTIC, TAG_UNSUPPORTED, budget_input,
     budget_input_limited, diagnostics_input, editor_budget, lens_bound_bytes, lens_budget,
-    lens_limits, publish_checked, reason_input, source_digest_hex
+    lens_limits, publish_checked, reason_input, snapshot_unavailable, source_digest_hex
 };
 use self::unavailable::{guard_unavailable, diagnostic_unavailable};
 
@@ -447,6 +447,36 @@ fn lens_reason(in outcome: Snapshot) -> Option[Str] {
     }
 }
 
+// Whether `outcome` is a buffer that parses and fails the semantic check.
+fn semantic_failure(in outcome: Snapshot) -> bool {
+    match outcome {
+        Snapshot::SnapRejection(syntax, _, _) => !syntax,
+        _ => false,
+    }
+}
+
+// A buffer that parses and whose semantic diagnostics pass the guards but
+// overflow the editor's diagnostic count: the count's refusal.
+fn publish_semantic_budget(
+    in uri: Str,
+    version: i64,
+    in text: Str,
+    flags: u64,
+    inout params: ChunkSeq[u8]
+) -> bool {
+    if text.as_bytes().len() > MAX_SOURCE_BYTES {
+        return false;
+    }
+    let verdict = match profile(in text, editor_limits(), editor_budget(), true) {
+        Snapshot::SnapBudget(v) => v,
+        _ => return false,
+    };
+    if verdict != Verdict::Count || snapshot_unavailable(in text) {
+        return false;
+    }
+    lens_refusal(in uri, version, in text, flags, inout params, in verdict_reason(verdict))
+}
+
 // The refusal of a buffer over the editor's resource budgets
 // (`Session::diagnostics`): it is checked again under Lens's profile, and a
 // pass publishes "checked", a semantic failure its diagnostics, both marked
@@ -524,11 +554,20 @@ fn lens_refusal(
     // Lens's own view of the buffer is checked under all of Lens's budgets,
     // the diagnostic ones too.
     let viewed = profile(in text, lens_limits(), lens_budget(), true);
-    let named = match lens_reason(in viewed) {
-        Option::Some(r) => r,
-        Option::None => return false,
+    // A buffer that parses and fails only the diagnostic count has a view:
+    // the metadata is Lens's own, over the partial world of the text.
+    let lens = if semantic_failure(in viewed) {
+        match semantic_lens(in text, in uri.as_bytes()) {
+            Option::Some(l) => l.metadata,
+            Option::None => return false,
+        }
+    } else {
+        let named = match lens_reason(in viewed) {
+            Option::Some(r) => r,
+            Option::None => return false,
+        };
+        unavailable_lens(in named.as_bytes())
     };
-    let lens = unavailable_lens(in named.as_bytes());
     let input = reason_input(
         in uri.as_bytes(),
         in bytes,
@@ -652,5 +691,8 @@ pub fn publish_diagnostics(
     if publish_checked(in uri, version, in text, flags, inout params) {
         return true;
     }
-    publish_front_failure(in uri, version, in text, flags, inout params)
+    if publish_front_failure(in uri, version, in text, flags, inout params) {
+        return true;
+    }
+    publish_semantic_budget(in uri, version, in text, flags, inout params)
 }

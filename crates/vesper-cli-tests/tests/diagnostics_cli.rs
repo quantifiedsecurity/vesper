@@ -533,8 +533,6 @@ fn eof_and_empty_metadata_stay_exact_in_stdio_and_client_labels_are_not_authorit
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn oversized_causal_batch_is_explicit_unavailable_without_partial_or_clamped_causes() {
     let source = format!(
         "// 🦀\r\nlinear struct Tx{{}} fn bad(sink tx:Tx){{{}}}",
@@ -558,8 +556,6 @@ fn oversized_causal_batch_is_explicit_unavailable_without_partial_or_clamped_cau
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn publication_capabilities_filter_only_optional_fields_independently() {
     let case = cases().remove(0);
     let file = File::new(case.source);
