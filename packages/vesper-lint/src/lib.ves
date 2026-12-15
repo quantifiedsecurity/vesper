@@ -640,6 +640,7 @@ fn validate_effect(in p: Prog, e: u32) eff [Fail[LintFail]] {
 // The limit checks of `analyze`, in its order.
 fn check_limits(
     in p: Prog,
+    dependencies: u64,
     functions: u64,
     actions: u64,
     work: u64,
@@ -656,10 +657,12 @@ fn check_limits(
     {
         fail(L_INVALID_LIMITS);
     }
-    if p.fns.len() > functions {
+    if p.fns.len() -% dependencies > functions {
         fail(L_FUNCTION_LIMIT);
     }
-    let mut count: u64 = 0;
+    // Dependency rows participate in the fixed point. Charge even empty
+    // declarations to the same bounded fact budget as their actions.
+    let mut count = dependencies;
     for i in 0..p.fns.len() {
         let f = fn_at(in p, i);
         count = wrapping_add(count, widen_u64(f.act_len));
@@ -1637,7 +1640,8 @@ pub fn analyze(
     work: u64,
     call_depth: u64
 ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
-    analyze_impl(in facts, in blob, functions, actions, work, call_depth, false)
+    let all = ChunkSeq::new[bool]();
+    analyze_impl(in facts, in blob, functions, actions, work, call_depth, false, in all.as_slice())
 }
 
 // The typed lint engine can prove whether a used parent projection still
@@ -1656,6 +1660,18 @@ impl AnalysisLimits {
         in facts: Slice[u64],
         in blob: Str
     ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
+        let all = ChunkSeq::new[bool]();
+        self.analyze_file_candidates(in facts, in blob, in all.as_slice())
+    }
+
+    // Solve the whole graph but emit candidates only for the selected
+    // source. An empty selection mask requests the original whole report.
+    pub fn analyze_file_candidates(
+        in self,
+        in facts: Slice[u64],
+        in blob: Str,
+        in local: Slice[bool]
+    ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
         analyze_impl(
             in facts,
             in blob,
@@ -1663,7 +1679,8 @@ impl AnalysisLimits {
             self.actions,
             self.work,
             self.call_depth,
-            true
+            true,
+            in local
         )
     }
 }
@@ -1675,10 +1692,20 @@ fn analyze_impl(
     actions: u64,
     work: u64,
     call_depth: u64,
-    nested_candidates: bool
+    nested_candidates: bool,
+    in local: Slice[bool]
 ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
     let mut p = decode(in facts, in blob);
-    check_limits(in p, functions, actions, work, call_depth);
+    if local.try_get(0) != Option::None && local.len() != p.fns.len() {
+        fail(L_INVALID_LIMITS);
+    }
+    let mut dependencies: u64 = 0;
+    for selected in local {
+        if !selected {
+            dependencies = inc(dependencies);
+        }
+    }
+    check_limits(in p, dependencies, functions, actions, work, call_depth);
     let mut w = Work {
         remaining: work,
         used: 0,
@@ -1694,6 +1721,9 @@ fn analyze_impl(
         solve_residuals(inout p, inout seen, inout w);
     }
     for fi in 0..p.fns.len() {
+        if !local.try_get(fi).unwrap_or(true) {
+            continue;
+        }
         let f = fn_at(in p, fi);
         if !f.owned || !f.body {
             continue;
@@ -1816,7 +1846,7 @@ pub fn analyze_modes(
     call_depth: u64
 ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
     let p = decode(in facts, in blob);
-    check_limits(in p, functions, actions, work, call_depth);
+    check_limits(in p, 0, functions, actions, work, call_depth);
     let mut w = Work {
         remaining: work,
         used: 0,

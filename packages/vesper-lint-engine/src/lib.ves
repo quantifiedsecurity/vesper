@@ -2065,16 +2065,6 @@ fn surface_report(
         );
     }
     let compiler_report = operators.len() != 0;
-    let mut reason = ChunkSeq::new[u8]();
-    if compiler_report {
-        put(inout reason, in COMPILER_REPORT_REASON);
-    } else {
-        put(inout reason, in SYNTAX_ONLY_REASON);
-    }
-    if detail.len() != 0 {
-        put(inout reason, in " / ");
-        reason.extend(in detail);
-    }
     let excluded = conformance_bodies(in lowered.ast);
     partial_report(
         in bytes,
@@ -2084,7 +2074,14 @@ fn surface_report(
         in items,
         in proof_names,
         sink excluded,
-        in reason.as_slice(),
+        in (
+            if compiler_report {
+                COMPILER_REPORT_REASON
+            } else {
+                SYNTAX_ONLY_REASON
+            }
+        ),
+        in detail,
         compiler_report
     )
 }
@@ -2100,7 +2097,8 @@ fn partial_report(
     in items: ChunkSeq[IdiomFinding],
     in proof_names: ChunkSeq[ProofName],
     sink excluded: ChunkSeq[GeneratedRange],
-    in reason: Slice[u8],
+    in reason: Str,
+    in detail: Slice[u8],
     compiler_report: bool
 ) -> PassResult {
     let scopes = read_scopes(in executable, in levels);
@@ -2112,7 +2110,11 @@ fn partial_report(
     pass.compiler_report = compiler_report;
     pass.scoped_policy = scoped_policy_json(in scopes, in bytes);
     pass.excluded_bodies = excluded;
-    pass.skip_strings.extend(in reason);
+    put(inout pass.skip_strings, in reason);
+    if detail.try_get(0) != Option::None {
+        put(inout pass.skip_strings, in " / ");
+        pass.skip_strings.extend(in detail);
+    }
     pass.skips.push(SkipEntry {
         function_at: 0,
         function_len: 0,
@@ -2210,6 +2212,7 @@ fn package_catalog(
     in ast: Ast,
     in joined: Str,
     base: u64,
+    in detail: Slice[u8],
     inout decline_reason: ChunkSeq[u8]
 ) -> Option[PassResult] {
     let end = wrapping_add(base, bytes.len());
@@ -2304,7 +2307,8 @@ fn package_catalog(
         in local,
         in proof_names,
         sink excluded,
-        in PACKAGE_CATALOG_REASON.as_bytes(),
+        in PACKAGE_CATALOG_REASON,
+        in detail,
         false
     ))
 }
@@ -2771,6 +2775,7 @@ pub fn lint_prepare_package_report_with_decline(
                 in module.ast,
                 in module.text.as_str(),
                 module.base,
+                in pass.skip_strings.as_slice(),
                 inout catalog_decline
             ) {
                 Option::Some(typed) => pass = typed,
@@ -3760,6 +3765,7 @@ fn analyze_checked_pass(
     }
     let sorted = lint_sorted_functions(in module);
     let referenced = value_references(in module);
+    let mut local = ChunkSeq::new[bool]();
     let effect_rule = rule_for_number(CODE_NUMBER_UNUSED_EFFECT);
     // A function whose own report is allowed keeps its declared row for its
     // callers, because no edit will remove it. When the rule is allowed
@@ -3779,6 +3785,12 @@ fn analyze_checked_pass(
     for fi in 0..sorted.len() {
         let id = sorted.try_get(fi).unwrap_or(none());
         let node = lint_fn_node(in module, id);
+        if package_graph && sorted.len() > MAX_FUNCTIONS {
+            local.push(match map_span(in mappings, widen_u64(node.start), widen_u64(node.end)) {
+                Option::Some(_) => true,
+                Option::None => false,
+            });
+        }
         if node.body == none() || node.effects == none() {
             continue;
         }
@@ -3800,20 +3812,24 @@ fn analyze_checked_pass(
         Option::Some(t) => t,
         Option::None => return declined_stage(in "invalid fact text", 0),
     };
-    let result = handle Fail[LintFail] in {
+    let (result, failure) = handle Fail[LintFail] in {
         let limits = AnalysisLimits {
             functions: MAX_FUNCTIONS,
             actions: MAX_ACTIONS,
             work: MAX_WORK,
             call_depth: MAX_CALL_DEPTH
         };
-        limits.analyze_projection_candidates(in facts.words.as_slice(), in blob_text.as_str())
+        limits.analyze_file_candidates(
+            in facts.words.as_slice(),
+            in blob_text.as_str(),
+            in local.as_slice()
+        )
     } with {
-        return v => v,
-        raise(_e, _) => ChunkSeq::new[u64](),
+        return v => (v, 0),
+        raise(error, _) => (ChunkSeq::new[u64](), policy_failure_code(error)),
     };
     if result.len() < 2 {
-        return declined_stage(in "projection analysis refused graph", 0);
+        return declined_stage(in "projection analysis refused graph", failure);
     }
     let work = word(in result, 0);
     let findings = word(in result, 1);

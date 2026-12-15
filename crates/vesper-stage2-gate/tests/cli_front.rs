@@ -4127,7 +4127,8 @@ edition = "2026"
         let end = start + "x == x".len();
         std::fs::write(dir.join("src/lib.ves"), source).unwrap();
         let report = lint(&dir, "src/lib.ves");
-        assert!(report.contains("typed package catalog only"));
+        assert!(report.contains("\"skipped\": []"), "{report}");
+        assert!(report.contains("\"unavailable\": []"), "{report}");
         assert!(report.contains("L0601"));
         assert!(report.contains(&format!("\"start\": {start}")));
         assert!(report.contains(&format!("\"end\": {end}")));
@@ -4144,14 +4145,50 @@ edition = "2026"
         )
         .unwrap();
         let backend = lint(&dir, "src/enc.ves");
-        assert!(backend.contains("typed package catalog only"), "{backend}");
-        assert!(backend.contains("\"detail\":"), "{backend}");
+        assert!(backend.contains("\"skipped\": []"), "{backend}");
+        assert!(backend.contains("\"unavailable\": []"), "{backend}");
+        assert!(backend.contains("L0101"), "{backend}");
+
+        // Like String::new, the checked UTF-8 constructor has a closed,
+        // empty effect row. Its borrowed input is still a caller read.
+        std::fs::write(
+            dir.join("src/lib.ves"),
+            "pub fn decode(in bytes: Slice[u8]) -> Option[String] { String::from_utf8(in bytes) }\n",
+        )
+        .unwrap();
+        let decoded = lint(&dir, "src/lib.ves");
+        assert!(decoded.contains("\"status\": \"checked\""), "{decoded}");
+        assert!(decoded.contains("\"skipped\": []"), "{decoded}");
+        assert!(decoded.contains("\"unavailable\": []"), "{decoded}");
+
+        // Generic methods still fall outside the lint facts surface. A
+        // successful catalog must retain the original decline in both places.
+        let catalog = fresh("typed-catalog");
+        std::fs::create_dir_all(catalog.join("src")).unwrap();
+        std::fs::copy(dir.join("Loom.toml"), catalog.join("Loom.toml")).unwrap();
+        std::fs::write(
+            catalog.join("src/lib.ves"),
+            "pub fn number() -> i64 { 1 }\npub fn unrelated(y: i64) -> bool { y == y }\n\
+             pub struct Holder { value: i64 }\nimpl Holder {\n\
+             pub fn identity[T](sink x: T) -> T { x }\n}\n",
+        )
+        .unwrap();
+        let partial = lint(&catalog, "src/lib.ves");
+        assert!(partial.contains("L0601"), "{partial}");
+        for field in ["reason", "detail"] {
+            let prefix = format!("\"{field}\": \"lint: typed package catalog only");
+            assert!(
+                partial.lines().any(|line| {
+                    line.contains(&prefix)
+                        && line.contains(" / lint fact extraction declined (code 1)")
+                }),
+                "{partial}"
+            );
+        }
     });
 }
 
-/// Verify that `vesper lint --json` exposes individual graph-check and
-/// lowering decline reasons in `skipped` and `policy.unavailable[*].detail`
-/// instead of collapsing sub-phase failures into a generic message.
+/// Check the JSON detail on both invalid graphs and partial reports.
 #[test]
 #[ignore = "focused Stage 2 package lint run"]
 fn typed_package_lint_exposes_decline_reasons() {
@@ -4181,8 +4218,7 @@ fn typed_package_lint_exposes_decline_reasons() {
             String::from_utf8(answer.stdout).unwrap()
         };
 
-        // 1. A package with a graph-check failure must expose the specific
-        //    sub-phase decline reason in both `skipped` and `policy.unavailable[*].detail`.
+        // Invalid graphs fail before the per-file policy report exists.
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(
             dir.join("Loom.toml"),
@@ -4201,11 +4237,11 @@ edition = "2026"
         .unwrap();
         let broken_report = lint(&dir, "src/lib.ves");
         assert!(
-            broken_report.contains("\"detail\":"),
-            "expected policy.unavailable detail in JSON: {broken_report}"
+            broken_report.contains("\"status\":\"invalid\""),
+            "expected rejection of the ill-typed dependency: {broken_report}"
         );
         assert!(
-            broken_report.contains("graph check failed: dh_"),
+            broken_report.contains("\"detail\":\"graph check failed: dh_lint_graph_check\""),
             "expected specific graph-check sub-phase decline reason: {broken_report}"
         );
 
@@ -4220,6 +4256,14 @@ edition = "2026"
             !wasm_report.contains("checked module source map unavailable"),
             "generic source map decline should be replaced by specific sub-phase reason: {wasm_report}"
         );
+
+        // The TUF graph includes crypto and Unicode dependencies. Its file
+        // report fits the function budget even when the joined graph does not.
+        let fetch = lint(&repo(), "crates/vesper-loom-tuf/vesper/src/fetch.ves");
+        assert!(fetch.contains("\"status\": \"checked\""), "{fetch}");
+        assert!(fetch.contains("\"skipped\": []"), "{fetch}");
+        assert!(fetch.contains("\"unavailable\": []"), "{fetch}");
+        assert!(!fetch.contains("\"work\": 0"), "{fetch}");
     });
 }
 
