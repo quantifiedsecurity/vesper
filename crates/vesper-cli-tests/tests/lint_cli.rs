@@ -703,6 +703,43 @@ literal = '''# [ { . text } ]'''
     assert!(r["diagnostics"].as_array().unwrap().is_empty());
     assert_eq!(f.text(), POLICY_SOURCE);
 }
+
+#[test]
+fn empty_string_constructor_keeps_the_caller_in_checked_lint() {
+    let f = Fixture::new("pub fn blank() -> String { String::new() }\n");
+    let report = f.json(&["--json"]);
+    assert_eq!(report["status"], "checked");
+    assert_eq!(report["skipped"], serde_json::json!([]));
+}
+
+#[test]
+fn explicit_target_checks_directory_imports_in_the_package_graph() {
+    const TARGET: &str = "x86_64-unknown-linux-gnu";
+    const IMPORTER: &str = "use self::helper::answer;\npub fn read() -> u64 { answer() }\n";
+    let fixture = Fixture::new(IMPORTER);
+    let src = fixture.dir.join("src");
+    fs::create_dir(&src).unwrap();
+    let importer = src.join("lib.ves");
+    fs::rename(&fixture.path, &importer).unwrap();
+    fs::write(src.join("helper.ves"), "pub fn answer() -> u64 { 42 }\n").unwrap();
+    fs::write(
+        fixture.dir.join("Loom.toml"),
+        "[package]\nname = \"@test/lint-target\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    let output = support::vesper()
+        .arg("lint")
+        .arg(&fixture.dir)
+        .args(["--target", TARGET, "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["changed_files"], 0);
+    assert_eq!(report["files"].as_array().unwrap().len(), 2);
+    assert_eq!(fs::read_to_string(importer).unwrap(), IMPORTER);
+}
+
 #[test]
 fn discovers_package_policy_and_rejects_invalid_manifest() {
     let f = Fixture::new(POLICY_SOURCE);
