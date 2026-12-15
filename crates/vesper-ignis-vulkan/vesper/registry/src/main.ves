@@ -1,10 +1,17 @@
-// Produce Linux LP64 window-system imports from the Khronos registry.
+// Produce Linux LP64 compute and window-system imports from the Khronos registry.
 // Inputs are trusted vk.xml release files. Reject unknown by-value types
 // and missing commands instead of guessing the native calling convention.
 use @vesper-std/env::arg_bytes;
 use @vesper-std/fs::{IoError, read_path, write_path};
 
 const XML_ARGUMENT: u64 = 1;
+const COMPUTE_ARGUMENT: u64 = 3;
+const VK_PREFIX_LENGTH: u64 = 2;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWERCASE_OFFSET: u8 = 32;
+const UNDERSCORE: u8 = 95;
+const COMPUTE: Str = "vkEnumerateInstanceVersion vkCreateInstance vkDestroyInstance vkEnumeratePhysicalDevices vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceFeatures2 vkGetPhysicalDeviceQueueFamilyProperties vkGetPhysicalDeviceMemoryProperties vkCreateDevice vkDestroyDevice vkDeviceWaitIdle vkGetDeviceQueue vkCreateSemaphore vkDestroySemaphore vkGetSemaphoreCounterValue vkWaitSemaphores vkCreateBuffer vkDestroyBuffer vkGetBufferMemoryRequirements vkAllocateMemory vkFreeMemory vkBindBufferMemory vkMapMemory vkUnmapMemory vkCreateDescriptorSetLayout vkDestroyDescriptorSetLayout vkCreatePipelineLayout vkDestroyPipelineLayout vkCreateShaderModule vkDestroyShaderModule vkCreateComputePipelines vkDestroyPipeline vkCreateCommandPool vkDestroyCommandPool vkAllocateCommandBuffers vkBeginCommandBuffer vkEndCommandBuffer vkCreateDescriptorPool vkDestroyDescriptorPool vkAllocateDescriptorSets vkUpdateDescriptorSets vkCmdBindPipeline vkCmdBindDescriptorSets vkCmdPushConstants vkCmdDispatch vkCmdPipelineBarrier vkQueueSubmit";
 const OUT_ARGUMENT: u64 = 2;
 const COMMAND_END: Str = "</command>";
 const PROTO: Str = "<proto>";
@@ -13,8 +20,10 @@ const END_TYPE: Str = "</type>";
 const NAME: Str = "<name>";
 const END_NAME: Str = "</name>";
 const PARAM: Str = "<param";
+const IMPLICIT_SYNC: Str = "<implicitexternsyncparams>";
 const END_PARAM: Str = "</param>";
 const POINTER: Str = "*";
+const CONST_INPUT: Str = "const ";
 const VK_RESULT: Str = "VkResult";
 const VOID: Str = "void";
 const WIDE: Str = "u64";
@@ -69,6 +78,10 @@ fn kind(in token: Slice[u8], pointer: bool) -> u32 {
         || same(in token, in "VkDeviceSize")
         || same(in token, in "VkBuffer")
         || same(in token, in "VkQueue")
+        || same(in token, in "VkDescriptorSetLayout")
+        || same(in token, in "VkDescriptorPool")
+        || same(in token, in "VkDescriptorSet")
+        || same(in token, in "VkCommandPool")
         || same(in token, in "VkFence")
         || same(in token, in "VkSemaphore")
         || same(in token, in "uint64_t")
@@ -81,6 +94,8 @@ fn kind(in token: Slice[u8], pointer: bool) -> u32 {
         || same(in token, in "VkDependencyFlags")
         || same(in token, in "VkImageLayout")
         || same(in token, in "VkFormat")
+        || same(in token, in "VkMemoryMapFlags")
+        || same(in token, in "VkShaderStageFlags")
         || same(in token, in "VkFilter")
         || same(in token, in "VkSubpassContents")
         || same(in token, in "VkPipelineBindPoint")
@@ -90,7 +105,57 @@ fn kind(in token: Slice[u8], pointer: bool) -> u32 {
     0
 }
 
-fn command(in xml: Slice[u8], start: u64, stop: u64, inout result: ChunkSeq[u8]) -> bool {
+// Only these output locations are represented by borrowed scalar storage.
+// Arrays passed through pPipelines, pCommandBuffers and pDescriptorSets
+// use a count of one in the compute runtime.
+fn borrowed(in key: Slice[u8]) -> bool {
+    same(in key, in "pApiVersion")
+        || same(in key, in "pInstance")
+        || same(in key, in "pPhysicalDeviceCount")
+        || same(in key, in "pQueueFamilyPropertyCount")
+        || same(in key, in "pDevice")
+        || same(in key, in "pQueue")
+        || same(in key, in "pSemaphore")
+        || same(in key, in "pValue")
+        || same(in key, in "pBuffer")
+        || same(in key, in "pMemory")
+        || same(in key, in "ppData")
+        || same(in key, in "pSetLayout")
+        || same(in key, in "pPipelineLayout")
+        || same(in key, in "pShaderModule")
+        || same(in key, in "pPipelines")
+        || same(in key, in "pCommandPool")
+        || same(in key, in "pCommandBuffers")
+        || same(in key, in "pDescriptorPool")
+        || same(in key, in "pDescriptorSets")
+}
+
+fn loader(in suffix: Slice[u8], inout result: ChunkSeq[u8]) {
+    result.extend(in "    @link_name(\"dlsym\")\n    fn load_".as_bytes());
+    for i in 0..suffix.len() {
+        let c = suffix.try_get(i).unwrap_or(0);
+        if c >= UPPER_A && c <= UPPER_Z {
+            if i > 0 {
+                result.push(UNDERSCORE);
+            }
+            result.push(c +% LOWERCASE_OFFSET);
+        } else {
+            result.push(c);
+        }
+    }
+    result
+        .extend(in "(library: u64, nocapture in name: CStr) -> ForeignVal[NonNull[Pfn".as_bytes());
+    result.extend(in suffix);
+    result.extend(in "]];\n".as_bytes());
+}
+
+fn command(
+    in xml: Slice[u8],
+    start: u64,
+    stop: u64,
+    compute: bool,
+    inout result: ChunkSeq[u8]
+) -> bool {
     let t0 = find(in xml, start, stop, in TYPE);
     if t0 == stop {
         return false;
@@ -110,7 +175,9 @@ fn command(in xml: Slice[u8], start: u64, stop: u64, inout result: ChunkSeq[u8])
     // them through the device, keeping the signature from the registry.
     let device_proc = same(in xml[first..last], in "vkGetSemaphoreFdKHR")
         || same(in xml[first..last], in "vkGetMemoryFdKHR");
-    if device_proc {
+    if compute {
+        result.extend(in "    callback Pfn".as_bytes());
+    } else if device_proc {
         result.extend(in "    @link_name(\"vkGetDeviceProcAddr\")\n    fn load_".as_bytes());
         result.extend(in xml[first..last]);
         result
@@ -120,18 +187,21 @@ fn command(in xml: Slice[u8], start: u64, stop: u64, inout result: ChunkSeq[u8])
     } else {
         result.extend(in "    fn ".as_bytes());
     }
-    result.extend(in xml[first..last]);
+    let prefix = if compute { VK_PREFIX_LENGTH } else { 0 };
+    result.extend(in xml[first +% prefix..last]);
     result.extend(in "(".as_bytes());
     let mut pos = last;
+    // Synchronization prose contains <param> elements outside the ABI.
+    let parameters_end = find(in xml, last, stop, in IMPLICIT_SYNC);
     let mut comma = false;
     loop {
-        let arg = find(in xml, pos, stop, in PARAM);
-        if arg == stop {
+        let arg = find(in xml, pos, parameters_end, in PARAM);
+        if arg == parameters_end {
             break;
         }
-        let limit = find(in xml, arg, stop, in END_PARAM);
+        let limit = find(in xml, arg, parameters_end, in END_PARAM);
         let ty = find(in xml, arg, limit, in TYPE);
-        if limit == stop || ty == limit {
+        if limit == parameters_end || ty == limit {
             return false;
         }
         if find(in xml, arg, ty, in "api=\"vulkansc\"") < ty {
@@ -152,9 +222,23 @@ fn command(in xml: Slice[u8], start: u64, stop: u64, inout result: ChunkSeq[u8])
         if comma {
             result.extend(in ", ".as_bytes());
         }
+        let pointer = find(in xml, finish, label, in POINTER) < label;
+        // pDescriptorSets is also a const input array when binding sets.
+        let scalar = compute
+            && find(in xml, arg, ty, in CONST_INPUT) == ty
+            && borrowed(in xml[key..right]);
+        if scalar {
+            if !pointer {
+                return false;
+            }
+            result.extend(in "nocapture inout ".as_bytes());
+        }
         result.extend(in xml[key..right]);
         result.extend(in ": ".as_bytes());
-        let width = kind(in xml[begin..finish], find(in xml, finish, label, in POINTER) < label);
+        let width = kind(
+            in xml[begin..finish],
+            pointer && (!scalar || same(in xml[key..right], in "ppData"))
+        );
         if width == WIDE_TYPE {
             result.extend(in WIDE.as_bytes());
         } else if width == NARROW_TYPE {
@@ -167,16 +251,25 @@ fn command(in xml: Slice[u8], start: u64, stop: u64, inout result: ChunkSeq[u8])
     }
     if same(in xml[t..end], in VK_RESULT) {
         result.extend(in ") -> ForeignVal[i32];\n".as_bytes());
+    } else if compute && same(in xml[t..end], in VOID) {
+        result.extend(in ") -> ForeignVal[Unit];\n".as_bytes());
     } else if same(in xml[t..end], in VOID) {
         result.extend(in ");\n".as_bytes());
     } else {
         return false;
     }
+    if compute {
+        loader(in xml[first +% VK_PREFIX_LENGTH..last], inout result);
+    }
     true
 }
 
-fn selected(in name: Slice[u8]) -> u64 {
-    let list = COMMANDS.as_bytes();
+fn selected(in name: Slice[u8], compute: bool) -> u64 {
+    let list = if compute {
+        COMPUTE.as_bytes()
+    } else {
+        COMMANDS.as_bytes()
+    };
     let mut start: u64 = 0;
     let mut bit: u64 = 1;
     let mut mask: u64 = 0;
@@ -204,19 +297,44 @@ fn selected(in name: Slice[u8]) -> u64 {
     }
 }
 
-fn generate(in xml: Slice[u8], inout result: ChunkSeq[u8]) -> bool {
-    result.extend(
-        in "// Generated from vk.xml by @vesper-tool/vulkan-registry for Linux LP64.\nsys library Wsi (\n"
-            .as_bytes()
-    );
-    result.extend(
-        in "    target = \"@TARGET@\", abi = \"@ABI@\", link = \"dynamic\", name = \"vulkan\",\n"
-            .as_bytes()
-    );
-    result.extend(
-        in "    artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\"\n) {\n"
-            .as_bytes()
-    );
+fn generate(in xml: Slice[u8], compute: bool, inout result: ChunkSeq[u8]) -> bool {
+    if compute {
+        result.extend(
+            in "// Generated from vk.xml by @vesper-tool/vulkan-registry for LP64.\n".as_bytes()
+        );
+        result.extend(
+            in "// The optional Vulkan loader is resolved at runtime through libc.\n".as_bytes()
+        );
+        result.extend(
+            in "sys library Vk (\n    target = \"@TARGET@\", abi = \"@ABI@\",\n    link = \"dynamic\", name = \"c\",\n"
+                .as_bytes()
+        );
+        result.extend(
+            in "    artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\"\n) {\n"
+                .as_bytes()
+        );
+        result.extend(
+            in "    fn dlopen(nocapture in path: CStr, flags: i32) -> ForeignVal[u64];\n    fn dlclose(library: u64) -> ForeignVal[i32];\n"
+                .as_bytes()
+        );
+        result.extend(
+            in "    @link_name(\"dlsym\")\n    fn lookup(library: u64, nocapture in name: CStr) -> ForeignVal[u64];\n"
+                .as_bytes()
+        );
+    } else {
+        result.extend(
+            in "// Generated from vk.xml by @vesper-tool/vulkan-registry for Linux LP64.\nsys library Wsi (\n"
+                .as_bytes()
+        );
+        result.extend(
+            in "    target = \"@TARGET@\", abi = \"@ABI@\", link = \"dynamic\", name = \"vulkan\",\n"
+                .as_bytes()
+        );
+        result.extend(
+            in "    artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\"\n) {\n"
+                .as_bytes()
+        );
+    }
     let mut seen: u64 = 0;
     let mut pos = find(in xml, 0, xml.len(), in "<commands");
     while pos < xml.len() {
@@ -234,9 +352,9 @@ fn generate(in xml: Slice[u8], inout result: ChunkSeq[u8]) -> bool {
         if right == end {
             return false;
         }
-        let flag = selected(in xml[left..right]);
+        let flag = selected(in xml[left..right], compute);
         if flag != 0 && (seen & flag) == 0 {
-            if !command(in xml, start, end, inout result) {
+            if !command(in xml, start, end, compute, inout result) {
                 return false;
             }
             seen = seen | flag;
@@ -244,7 +362,7 @@ fn generate(in xml: Slice[u8], inout result: ChunkSeq[u8]) -> bool {
         pos = end +% length(in COMMAND_END);
     }
     result.extend(in "}\n".as_bytes());
-    seen != 0 && seen == selected(in "".as_bytes())
+    seen != 0 && seen == selected(in "".as_bytes(), compute)
 }
 
 fn run() -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
@@ -258,9 +376,19 @@ fn run() -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
     };
     let xml = read_path(in input.as_slice());
     let mut result = ChunkSeq::new[u8]();
-    if !generate(in xml.as_slice(), inout result) {
+    if !generate(in xml.as_slice(), false, inout result) {
         return 1;
     }
+    match arg_bytes(COMPUTE_ARGUMENT) {
+        Option::Some(path) => {
+            let mut compute = ChunkSeq::new[u8]();
+            if !generate(in xml.as_slice(), true, inout compute) {
+                return 1;
+            }
+            write_path(in path.as_slice(), in compute.as_slice());
+        },
+        Option::None => (),
+    };
     write_path(in output.as_slice(), in result.as_slice());
     0
 }

@@ -1,6 +1,14 @@
 # Vulkan graphics and scene acceptance
 
-The registry tool reads a trusted Khronos vk.xml and generates 50 Linux LP64 command signatures for WSI, graphics and memory. It checks parameter widths and requires every selected command. The GPU compute package owns instance and device selection, queues, buffers, descriptors, compute pipelines and timeline submission. The Xlib and Wayland profiles request a queue that supports graphics and compute.
+The registry tool reads a trusted Khronos vk.xml and generates 50 Linux LP64 command signatures for WSI, graphics and memory plus 47 compute callbacks and their typed loader functions. It checks parameter widths and requires every selected command. The GPU compute package owns instance and device selection, queues, buffers, descriptors, compute pipelines and timeline submission. The Xlib and Wayland profiles request a queue that supports graphics and compute.
+
+Run the built registry tool with `vk.xml wsi.vsys vk.vsys` to generate
+both files. Omitting the third argument keeps the WSI-only mode.
+Compute commands use the optional dynamic loader. The runtime borrows
+scalar outputs and allocates one pipeline, command buffer or descriptor
+set per call. Binding descriptor sets passes a const array address.
+The acceptance task compares both generated files and checks that a
+missing compute command or an unknown by-value type stops generation.
 
 ## Reproduce
 

@@ -9,7 +9,7 @@ VESPER_PORT_GENERATED_BINDING_KINETIC for a standalone Stage 2 library.
 
 load("./bounded-stdio.axl", "bounded_run", "utf8")
 load("./lib/native-package.axl", "build_package", "package_compiler")
-load("./lib/process.axl", "check", "root_path", "scratch_dir")
+load("./lib/process.axl", "check", "command", "root_path", "scratch_dir")
 
 _FRONTEND = "crates/vesper-ignis-shader/vesper/wgsl"
 _LOGICAL = "short_circuit"
@@ -315,6 +315,18 @@ def _run(ctx):
         _dispatch(ctx, root, work, compiler, root_path(ctx.std.env.current_dir(), ctx.args.driver), modules)
     return 0
 
+def _registry_rejections(ctx, root, work, registry, xml_path):
+    xml = ctx.std.fs.read_to_string(xml_path)
+    invalid = work + "/invalid.xml"
+    for token in ["vkEnumerateInstanceVersion", "VkMemoryMapFlags"]:
+        if token not in xml:
+            fail("Missing registry fixture token " + token)
+        ctx.std.fs.write(invalid, xml.replace(token, "Unknown" + token))
+        status = command(ctx, registry, [invalid, work + "/invalid-wsi", work + "/invalid-vk"], root).status()
+        if status.code != 1:
+            fail("Expected a clean registry refusal for " + token)
+    ctx.std.io.stdout.write("PASS missing compute command and unknown by-value type rejected\n")
+
 def _present(ctx):
     if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
         fail("The X11 presentation check needs Linux x86-64")
@@ -327,9 +339,13 @@ def _present(ctx):
     compiler = package_compiler(ctx, root, work)
     registry = work + "/registry"
     wsi = work + "/wsi.vsys"
+    compute = work + "/vk.vsys"
     build_package(ctx, root, work, compiler, "registry", _IGNIS + "/vesper/registry", registry)
-    check(ctx, registry, [root_path(cwd, ctx.args.registry), wsi], root)
+    check(ctx, registry, [root_path(cwd, ctx.args.registry), wsi, compute], root)
     check(ctx, "cmp", [wsi, _PRESENT + "/wsi.vsys"], root)
+    check(ctx, "cmp", [compute, _GPU + "/vesper/vk.vsys"], root)
+    _registry_rejections(ctx, root, work, registry, root_path(cwd, ctx.args.registry))
+    ctx.std.io.stdout.write("PASS generated compute callbacks match vk.vsys\n")
     ctx.std.io.stdout.write("PASS generated WSI bindings match wsi.vsys\n")
     cli = _frontend(ctx, root, work, compiler)
     source = ctx.std.fs.read_to_string(root + "/" + _PRESENT + "/triangle.wgsl")
@@ -447,7 +463,7 @@ wgsl = task(
 presentation = task(
     kind = "test-vulkan-present",
     group = ["acceptance"],
-    summary = "Regenerate Vulkan WSI bindings and check compute, graphics and depth/stencil on Xvfb",
+    summary = "Regenerate Vulkan WSI and compute bindings and check compute, graphics and depth/stencil on Xvfb",
     implementation = _present,
     args = {
         "compiler": args.string(description = "Path to the native vesper compiler"),
