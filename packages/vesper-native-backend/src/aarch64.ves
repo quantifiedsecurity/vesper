@@ -112,9 +112,9 @@ pub const ARM64_GOT_PAGE: u64 = 6;
 pub const ARM64_GOT_LOAD: u64 = 7;
 pub const ARM64_FUNCTION_GOT_PAGE: u64 = 8;
 pub const ARM64_FUNCTION_GOT_LOAD: u64 = 9;
-// Every frame slot of a frame this size is reachable with a scaled 12-bit
-// immediate, so no scratch register is needed to address it.
-const MAX_FRAME_BYTES: u64 = 32768;
+// The largest frame the encoder lays out. A slot past what a scaled 12-bit
+// immediate reaches is addressed through the scratch register.
+pub const MAX_FRAME_BYTES: u64 = 262144;
 // The incoming and outgoing stack argument areas stay within one page.
 const MAX_ARGUMENT_BYTES: u64 = 4096;
 // Frames larger than a page touch each of their pages in order, and are
@@ -619,11 +619,29 @@ fn stack_offset_address(inout r#out: ChunkSeq[u8], dest: u32, offset: u64) {
     };
 }
 
-// STR XZR at an offset from SP, which touches the page holding it.
-fn probe_instruction(offset: u64) -> u32 {
+// A probe of the page at a page-aligned offset from SP: the page's address
+// in the scratch register, then a store of zero through it. Any frame
+// offset a shifted immediate reaches can be probed this way.
+const PROBE_WORDS: u64 = 2;
+
+fn probe_address(offset: u64) -> u32 {
+    let page = arithmetic_immediate(offset).unwrap_or(0);
+    ADD_IMM | page | sh(SP, RN_SHIFT) | SCRATCH
+}
+
+fn probe_store() -> u32 {
     let scale = trailing_zeros_u64(HOME_WORD_BYTES);
-    let addressing = memory_immediate(HOME_WORD_BYTES, scale, wrapping_i64(offset)).unwrap_or(0);
-    addressing | sh(scale, MEMORY_SIZE_SHIFT) | sh(SP, RN_SHIFT) | ZERO
+    MEMORY_SCALED | sh(scale, MEMORY_SIZE_SHIFT) | sh(SCRATCH, RN_SHIFT) | ZERO
+}
+
+fn push_probe(inout r#out: ChunkSeq[u8], offset: u64) {
+    push32(inout r#out, probe_address(offset));
+    push32(inout r#out, probe_store());
+}
+
+fn write_probe(inout r#out: ChunkSeq[u8], at: u64, offset: u64) {
+    write_instruction(inout r#out, at, probe_address(offset));
+    write_instruction(inout r#out, wrapping_add(at, INSTRUCTION_BYTES), probe_store());
 }
 
 // Probe offset of the page `index` pages below the top of a frame, so the
@@ -813,6 +831,20 @@ fn memory(
     data: u32,
     displacement: u64
 ) {
+    memory_through(inout r#out, load, width, address, data, displacement, SCRATCH);
+}
+
+// `memory`, building an offset an immediate cannot hold in `offset_register`
+// instead of the scratch register, for callers whose scratch holds a value.
+fn memory_through(
+    inout r#out: ChunkSeq[u8],
+    load: bool,
+    width: u64,
+    address: u32,
+    data: u32,
+    displacement: u64,
+    offset_register: u32
+) {
     let bytes = width / BYTE_BITS;
     let scale = trailing_zeros_u64(bytes);
     let size = if width == VECTOR_BITS {
@@ -827,8 +859,8 @@ fn memory(
             push32(inout r#out, addressing | opcode | sh(address, RN_SHIFT) | data);
         },
         Option::None => {
-            immediate(inout r#out, SCRATCH, wrapping_u64(offset));
-            rrr(inout r#out, MEMORY_REGISTER | opcode, data, address, SCRATCH);
+            immediate(inout r#out, offset_register, wrapping_u64(offset));
+            rrr(inout r#out, MEMORY_REGISTER | opcode, data, address, offset_register);
         },
     };
 }
@@ -2871,7 +2903,7 @@ fn emit_epilogue(
     if callee.frame_record != NO_VALUE {
         memory(inout output, true, QWORD_BITS, SP, FRAME_POINTER, callee.frame_record);
     }
-    frame_registers(inout output, in callee, true);
+    frame_registers(inout output, in callee, true, SCRATCH);
     if spill_mode || adjustment != 0 {
         restores.push(output.len());
         push32(inout output, stack_adjust(ADD_IMM, adjustment));
@@ -2889,9 +2921,14 @@ fn call_save_slot(frame_bytes: u64, register: u64) -> u64 {
     )
 }
 
-fn frame_registers(inout r#out: ChunkSeq[u8], in saved: SavedRegisters, load: bool) {
+fn frame_registers(
+    inout r#out: ChunkSeq[u8],
+    in saved: SavedRegisters,
+    load: bool,
+    offset_register: u32
+) {
     let mut ignored = ChunkSeq::new[u64]();
-    frame_registers_with_events(inout r#out, in saved, load, false, inout ignored);
+    frame_registers_with_events(inout r#out, in saved, load, false, inout ignored, offset_register);
 }
 
 fn frame_registers_with_events(
@@ -2899,7 +2936,8 @@ fn frame_registers_with_events(
     in saved: SavedRegisters,
     load: bool,
     record: bool,
-    inout events: ChunkSeq[u64]
+    inout events: ChunkSeq[u64],
+    offset_register: u32
 ) {
     let mut remaining = saved.mask;
     loop {
@@ -2938,7 +2976,7 @@ fn frame_registers_with_events(
                 );
             }
         } else {
-            memory(inout r#out, load, QWORD_BITS, SP, first, offset);
+            memory_through(inout r#out, load, QWORD_BITS, SP, first, offset, offset_register);
         }
         if record {
             cfi_event(inout events, EVENT_SAVE, r#out.len(), widen_u64(first), offset);
@@ -3071,7 +3109,8 @@ fn emit_call(
     frame_registers(
         inout r#out,
         in SavedRegisters { mask: save, first: 0, offset: save_base, frame_record: NO_VALUE },
-        false
+        false,
+        SCRATCH
     );
     // Copy stack and floating inputs before the GP shuffle changes their sources.
     for arg in 0..stack_arguments {
@@ -3171,10 +3210,14 @@ fn emit_call(
         };
         rrr(inout r#out, ORR_REG, SECOND_SCRATCH, ZERO, status);
     }
+    // The call's result may sit in the scratch registers, and the call left
+    // the link register dead until the epilogue reloads it, so a slot past an
+    // immediate's reach is addressed through the link register.
     frame_registers(
         inout r#out,
         in SavedRegisters { mask: used, first: 0, offset: save_base, frame_record: NO_VALUE },
-        true
+        true,
+        LINK_REGISTER
     );
     Option::Some(result)
 }
@@ -3904,12 +3947,12 @@ fn encode_pass(
         if spill_mode {
             // The final size is patched in with the slots' probes.
             probe_at = r#out.len();
-            for slot in 0..probe_slots {
+            for slot in 0..wrapping_mul(probe_slots, PROBE_WORDS) {
                 push32(inout r#out, NOP);
             }
         } else if frame_size > FRAME_PAGE_BYTES {
             for page in 0..(frame_size / FRAME_PAGE_BYTES) {
-                push32(inout r#out, probe_instruction(probe_offset(frame_size, page)));
+                push_probe(inout r#out, probe_offset(frame_size, page));
             }
         }
     }
@@ -3932,7 +3975,7 @@ fn encode_pass(
         }
         stack_offset_address(inout r#out, FRAME_POINTER, frame_record);
     }
-    frame_registers_with_events(inout r#out, in callee, false, record, inout events);
+    frame_registers_with_events(inout r#out, in callee, false, record, inout events, SCRATCH);
     let register_mask = if spill_mode {
         SPILL_REGISTER_MASK
     } else {
@@ -4708,10 +4751,13 @@ fn encode_pass(
                 return ChunkSeq::new[u8]();
             }
             for page in 0..pages {
-                write_instruction(
+                write_probe(
                     inout r#out,
-                    wrapping_add(probe_at, wrapping_mul(page, INSTRUCTION_BYTES)),
-                    probe_instruction(probe_offset(size, page))
+                    wrapping_add(
+                        probe_at,
+                        wrapping_mul(wrapping_mul(page, PROBE_WORDS), INSTRUCTION_BYTES)
+                    ),
+                    probe_offset(size, page)
                 );
             }
         }
