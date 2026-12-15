@@ -438,6 +438,59 @@ test {
     );
 }
 
+const NOISE: &str = "NOISE-FROM-A-TEST";
+const BUFFERED_NOISE: &str = "BUFFERED-NOISE-FROM-A-TEST";
+
+// What a library prints during a test must not reach the JSON report on
+// stdout (#7964): it goes to stderr under `--json`.
+#[test]
+fn host_test_output_stays_out_of_the_json_report() {
+    let temp = Temp::new(&[
+        (
+            "app/Loom.toml",
+            "[package]\nname = \"@test/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Ffi[Noisy]\"]\n[dependencies]\n\"@test/host\" = { version = \"^0.1\", path = \"../host\" }\n",
+        ),
+        (
+            "host/Loom.toml",
+            "[package]\nname = \"@test/host\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Ffi[Noisy]\"]\nvsys = [\"noisy.vsys\"]\n",
+        ),
+        (
+            "host/noisy.vsys",
+            r#"sys library Noisy (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "dynamic", name = "c",
+    artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    fn write(fd: i32, nocapture in buf: CSlice[u8]) -> ForeignVal[i64];
+    fn puts(nocapture in text: CStr) -> ForeignVal[i32];
+}"#,
+        ),
+        (
+            "host/src/lib.ves",
+            "pub fn say() -> i64 eff [Ffi[Noisy]] {\n    let buffered = Noisy::puts(in \"BUFFERED-NOISE-FROM-A-TEST\".as_bytes());\n    Noisy::write(1, in \"NOISE-FROM-A-TEST\\n\".as_bytes())\n}",
+        ),
+        (
+            "app/src/suite.ves",
+            "use @test/host::say;\n\ntest {\n    fn test_prints() -> bool eff [Ffi[Noisy]] {\n        say() == 18\n    }\n}\n",
+        ),
+    ]);
+    let out = vesper(&temp.0, &["test", "app", "--json"]);
+    let report = parse_json(&out);
+    assert!(out.status.success(), "{report}");
+    assert_eq!(report["total"], 1);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(NOISE),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // libc's buffered output is flushed into stderr, not left for exit.
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(BUFFERED_NOISE),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 // Refused until the Rust-free engine lands (#1996); remove this mark then.
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]

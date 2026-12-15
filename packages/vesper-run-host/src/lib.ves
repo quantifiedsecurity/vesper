@@ -839,6 +839,35 @@ pub fn evaluate_with_host(
     RunOutput { status: status, message: message }
 }
 
+const STDOUT_FD: i32 = 1;
+const STDERR_FD: i32 = 2;
+// `fflush`'s null stream: every open output stream.
+const ALL_STREAMS: u64 = 0;
+
+// `evaluate_with_host` with the process's standard output pointing at its
+// standard error for the run, so what a test's libraries print cannot mix
+// with a report on stdout (#7964). The descriptor is put back afterwards.
+pub fn evaluate_with_host_stdout_aside(
+    in bytes: Slice[u8],
+    in libraries: Slice[u64],
+    inout host: HostState
+) -> RunOutput eff [Ffi[RunHost]] {
+    let saved = RunHost::dup(STDOUT_FD);
+    if saved < 0 {
+        return evaluate_with_host(in bytes, in libraries, inout host);
+    }
+    // Whatever libc buffered so far belongs to the real stdout.
+    let _ = RunHost::fflush(ALL_STREAMS);
+    let _ = RunHost::dup2(STDERR_FD, STDOUT_FD);
+    let answer = evaluate_with_host(in bytes, in libraries, inout host);
+    // `puts` and `printf` buffer when stdout is a pipe: flush them into
+    // stderr before stdout is put back.
+    let _ = RunHost::fflush(ALL_STREAMS);
+    let _ = RunHost::dup2(saved, STDOUT_FD);
+    let _ = RunHost::close(saved);
+    answer
+}
+
 test {
     fn test_jit_prebound_symbol_dispatches_with_the_original_arity() -> bool eff [Ffi[RunHost]] {
         let mut host = jit_host_new();
