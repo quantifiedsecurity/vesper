@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use wasmtime::component::{Component, Linker, ResourceTable};
-use wasmtime::{Config, Engine, ResourceLimiter, Store, Trap};
+use wasmtime::{Config, Engine, ResourceLimiter, Store, Trap, WasmFeatures};
 use wasmtime_wasi::clocks::{HostMonotonicClock, HostWallClock};
 use wasmtime_wasi::p2::pipe::{ClosedInputStream, MemoryOutputPipe};
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
@@ -163,8 +163,11 @@ impl SandboxHost {
         cfg.wasm_component_model(true)
             .consume_fuel(true)
             // Determinism: canonical NaNs and relaxed SIMD pinned to its
-            // deterministic lowering. The `threads` cargo feature is not
-            // enabled, so shared memories and atomics.wait are unavailable.
+            // deterministic lowering. Threads are switched off explicitly:
+            // a build that unifies Wasmtime's cargo features with another
+            // crate's (Bazel) compiles `threads` in, and Wasmtime would then
+            // accept shared memories and atomics.wait.
+            .wasm_features(WasmFeatures::THREADS, false)
             .cranelift_nan_canonicalization(true)
             .relaxed_simd_deterministic(true)
             .max_wasm_stack(MAX_WASM_STACK_BYTES);

@@ -258,9 +258,11 @@ fn frame_tape(size: u64) -> Vec<u64> {
     tape
 }
 
+/// `sub rsp, imm32`: the opcode bytes before the frame's allocation.
+const SUB_RSP: [u8; 3] = [0x48, 0x81, 0xec];
+
 fn probed_allocation(code: &[u8], pages: u64) -> (usize, u32) {
     const STORE_RAX_BELOW_RSP: [u8; 4] = [0x48, 0x89, 0x84, 0x24];
-    const SUB_RSP: [u8; 3] = [0x48, 0x81, 0xec];
     let mut rest = code;
     for page in 1..=pages {
         rest = rest.strip_prefix(&STORE_RAX_BELOW_RSP).unwrap();
@@ -273,14 +275,35 @@ fn probed_allocation(code: &[u8], pages: u64) -> (usize, u32) {
     (code.len() - body.len(), u32::from_le_bytes(*allocation))
 }
 
+// A frame of more pages than this probes with a loop (STACK_PROBE_UNROLL_LIMIT
+// in packages/vesper-native-backend/src/x86_64.ves); up to it, one store per page.
+const UNROLLED_PROBE_LIMIT: u64 = 8;
+
+/// The allocation of a frame probed by a loop: the immediate of the `sub rsp`
+/// that follows the loop.
+fn looped_allocation(code: &[u8]) -> u32 {
+    let at = code
+        .windows(SUB_RSP.len())
+        .position(|w| w == SUB_RSP)
+        .unwrap();
+    let (allocation, _) = code[at + SUB_RSP.len()..].split_first_chunk().unwrap();
+    u32::from_le_bytes(*allocation)
+}
+
 #[test]
 fn large_stack_probes_precede_the_cfa_change_and_preserve_arguments() {
-    const EXTENDED_ADVANCE_PAGES: u64 = 9;
-    for pages in [1, 2, EXTENDED_ADVANCE_PAGES] {
+    // Eight unrolled stores are 64 bytes, which needs the extended advance.
+    const EXTENDED_ADVANCE_PAGES: u64 = UNROLLED_PROBE_LIMIT;
+    const LOOP_PAGES: [u64; 2] = [UNROLLED_PROBE_LIMIT + 1, 2 * UNROLLED_PROBE_LIMIT];
+    for pages in [1, 2, EXTENDED_ADVANCE_PAGES].into_iter().chain(LOOP_PAGES) {
         let tape = frame_tape(pages * PROBE_INTERVAL);
         let packet = binding::x86_64_system_v_function(&tape);
         let code = &packet[WORD_BYTES..][..word(&packet, 0) as usize];
-        let (_, allocation) = probed_allocation(code, pages);
+        let allocation = if pages <= UNROLLED_PROBE_LIMIT {
+            probed_allocation(code, pages).1
+        } else {
+            looped_allocation(code)
+        };
         let outcome = run(&tape, 431);
         assert_eq!(outcome.result, 431 + PROBE_RESULT);
         assert_eq!(outcome.hits, 1);

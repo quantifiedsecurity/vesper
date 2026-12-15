@@ -60,7 +60,8 @@ fn build_module() -> Option<PathBuf> {
         .unwrap_or_else(std::env::temp_dir)
         .join("vesper-chroma-wasm");
     let status = Command::new(cargo)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        // Read at run time: `env!` would embed the sandbox path in the Bazel-built binary.
+        .current_dir(std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"))
         .args([
             "rustc",
             "--locked",
