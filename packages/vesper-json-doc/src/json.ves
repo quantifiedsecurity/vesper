@@ -3,8 +3,8 @@
 // error messages and positions, and its compact string writer.
 //
 // A parsed document is a node table. Node kinds: NULL, BOOL (`a` is 0 or
-// 1), NUMBER (`a` is 1 for a u64 and `b` its value), STRING (`a`, `b`:
-// offset and length of the decoded bytes in `pool`), ARRAY (`a`, `b`:
+// 1), NUMBER (`a` is the numeric form and `b` the integer magnitude),
+// STRING (`a`, `b` are the offset and length in `pool`), ARRAY (`a`, `b`:
 // offset and count of its element ids in `kids`) and OBJECT (`a`, `b`:
 // offset and count of its key and value id pairs in `kids`; keys are
 // STRING nodes).
@@ -23,6 +23,11 @@ pub const NUMBER: u8 = 2;
 pub const STRING: u8 = 3;
 pub const ARRAY: u8 = 4;
 pub const OBJECT: u8 = 5;
+
+const NON_INTEGER: u64 = 0;
+const UNSIGNED_INTEGER: u64 = 1;
+const NEGATIVE_INTEGER: u64 = 2;
+const I64_MIN_MAGNITUDE: u64 = 9223372036854775808;
 
 pub const NONE: u64 = 18446744073709551615;
 
@@ -82,24 +87,11 @@ struct P {
 }
 
 fn byte(in bytes: Slice[u8], i: u64) -> u8 {
-    match bytes.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
+    bytes.try_get(i).unwrap_or(0)
 }
 
-fn g64(in values: ChunkSeq[u64], i: u64) -> u64 {
-    match values.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
-}
-
-fn g8(in values: ChunkSeq[u8], i: u64) -> u8 {
-    match values.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
+fn g64(in values: Slice[u64], i: u64) -> u64 {
+    values.try_get(i).unwrap_or(0)
 }
 
 fn min64(a: u64, b: u64) -> u64 {
@@ -107,7 +99,7 @@ fn min64(a: u64, b: u64) -> u64 {
 }
 
 // `error`: at the index after the last byte read.
-fn fail(inout doc: Doc, code: u8, at: u64) -> u64 {
+fn fail(inout doc.{error_at, error_code}: Doc, code: u8, at: u64) -> u64 {
     if doc.error_code == E_NONE {
         doc.error_code = code;
         doc.error_at = at;
@@ -116,32 +108,42 @@ fn fail(inout doc: Doc, code: u8, at: u64) -> u64 {
 }
 
 // `peek_error`: at the index after the peeked byte.
-fn peek_fail(inout doc: Doc, in text: Slice[u8], cursor: P, code: u8) -> u64 {
-    fail(inout doc, code, min64(text.len(), wrapping_add(cursor.pos, 1)))
+fn peek_fail(
+    inout doc.{error_at, error_code}: Doc,
+    in text: Slice[u8],
+    cursor: P,
+    code: u8
+) -> u64 {
+    fail(inout doc, code, min64(text.len(), cursor.pos +% 1))
 }
 
-fn node(inout doc: Doc, kind: u8, a: u64, b: u64) -> u64 {
+fn node(inout doc.{a, b, kind}: Doc, kind: u8, a: u64, b: u64) -> u64 {
     doc.kind.push(kind);
     doc.a.push(a);
     doc.b.push(b);
-    wrapping_sub(doc.kind.len(), 1)
+    doc.kind.len() -% 1
 }
 
-fn whitespace(in text: Slice[u8], inout cursor: P) -> bool {
+fn whitespace(in text: Slice[u8], inout cursor.{pos}: P) -> bool {
     loop {
         if cursor.pos >= text.len() {
             return false;
         }
         let c = byte(in text, cursor.pos);
         if c == SPACE || c == NEWLINE || c == TAB || c == CARRIAGE_RETURN {
-            cursor.pos = wrapping_add(cursor.pos, 1);
+            cursor.pos = cursor.pos +% 1;
         } else {
             return true;
         }
     }
 }
 
-fn ident(inout doc: Doc, in text: Slice[u8], inout cursor: P, in rest: Str) -> bool {
+fn ident(
+    inout doc.{error_at, error_code}: Doc,
+    in text: Slice[u8],
+    inout cursor.{pos}: P,
+    in rest: Str
+) -> bool {
     let expected = rest.as_bytes();
     for k in 0..expected.len() {
         if cursor.pos >= text.len() {
@@ -149,7 +151,7 @@ fn ident(inout doc: Doc, in text: Slice[u8], inout cursor: P, in rest: Str) -> b
             return false;
         }
         let c = byte(in text, cursor.pos);
-        cursor.pos = wrapping_add(cursor.pos, 1);
+        cursor.pos = cursor.pos +% 1;
         if c != byte(in expected, k) {
             let _ = fail(inout doc, EXPECTED_IDENT, cursor.pos);
             return false;
@@ -163,12 +165,18 @@ fn is_digit(c: u8) -> bool {
 }
 
 // `parse_any_number` after an optional `-` (already eaten).
-fn number(inout doc: Doc, in text: Slice[u8], inout cursor: P, positive: bool, start: u64) -> u64 {
+fn number(
+    inout doc.{a, b, error_at, error_code, kind}: Doc,
+    in text: Slice[u8],
+    inout cursor: P,
+    positive: bool,
+    start: u64
+) -> u64 {
     if cursor.pos >= text.len() {
         return fail(inout doc, EOF_VALUE, cursor.pos);
     }
     let c = byte(in text, cursor.pos);
-    cursor.pos = wrapping_add(cursor.pos, 1);
+    cursor.pos = cursor.pos +% 1;
     let mut float = false;
     let mut significand: u64 = 0;
     if c == DIGIT_ZERO {
@@ -176,35 +184,35 @@ fn number(inout doc: Doc, in text: Slice[u8], inout cursor: P, positive: bool, s
             return peek_fail(inout doc, in text, cursor, INVALID_NUMBER);
         }
     } else if c >= DIGIT_ONE && c <= DIGIT_NINE {
-        significand = widen_u64(wrapping_sub(c, DIGIT_ZERO));
+        significand = widen_u64(c -% DIGIT_ZERO);
         loop {
             let digit_byte = byte(in text, cursor.pos);
             if !is_digit(digit_byte) {
                 break;
             }
-            let digit = widen_u64(wrapping_sub(digit_byte, DIGIT_ZERO));
+            let digit = widen_u64(digit_byte -% DIGIT_ZERO);
             if significand > U64_MAX_TENTH
                 || (significand == U64_MAX_TENTH && digit > U64_MAX_LAST_DIGIT)
             {
                 float = true;
             } else {
-                significand = wrapping_add(wrapping_mul(significand, 10), digit);
+                significand = significand *% 10 +% digit;
             }
-            cursor.pos = wrapping_add(cursor.pos, 1);
+            cursor.pos = cursor.pos +% 1;
         }
     } else {
         return fail(inout doc, INVALID_NUMBER, cursor.pos);
     }
     if byte(in text, cursor.pos) == DOT {
         float = true;
-        cursor.pos = wrapping_add(cursor.pos, 1);
+        cursor.pos = cursor.pos +% 1;
         let mut frac_len: u64 = 0;
         loop {
             if !is_digit(byte(in text, cursor.pos)) {
                 break;
             }
-            cursor.pos = wrapping_add(cursor.pos, 1);
-            frac_len = wrapping_add(frac_len, 1);
+            cursor.pos = cursor.pos +% 1;
+            frac_len = frac_len +% 1;
         }
         if frac_len == 0 {
             if cursor.pos < text.len() {
@@ -216,16 +224,16 @@ fn number(inout doc: Doc, in text: Slice[u8], inout cursor: P, positive: bool, s
     let exp_marker = byte(in text, cursor.pos);
     if exp_marker == LOWER_E || exp_marker == UPPER_E {
         float = true;
-        cursor.pos = wrapping_add(cursor.pos, 1);
+        cursor.pos = cursor.pos +% 1;
         let exp_sign = byte(in text, cursor.pos);
         if exp_sign == PLUS || exp_sign == HYPHEN {
-            cursor.pos = wrapping_add(cursor.pos, 1);
+            cursor.pos = cursor.pos +% 1;
         }
         if cursor.pos >= text.len() {
             return fail(inout doc, EOF_VALUE, cursor.pos);
         }
         let digit_byte = byte(in text, cursor.pos);
-        cursor.pos = wrapping_add(cursor.pos, 1);
+        cursor.pos = cursor.pos +% 1;
         if !is_digit(digit_byte) {
             return fail(inout doc, INVALID_NUMBER, cursor.pos);
         }
@@ -233,45 +241,51 @@ fn number(inout doc: Doc, in text: Slice[u8], inout cursor: P, positive: bool, s
             if !is_digit(byte(in text, cursor.pos)) {
                 break;
             }
-            cursor.pos = wrapping_add(cursor.pos, 1);
+            cursor.pos = cursor.pos +% 1;
         }
     }
     if float && number_out_of_range(in text[start..cursor.pos]) {
         return fail(inout doc, OUT_OF_RANGE, cursor.pos);
     }
-    // A negative or fractional number is not a u64.
-    let is_u64 = positive && !float;
-    node(inout doc, NUMBER, if is_u64 { 1 } else { 0 }, significand)
+    // Like serde_json, represent -0 as a float. Its sign would be lost as an integer.
+    let form = if float || (!positive && significand == 0) {
+        NON_INTEGER
+    } else if positive {
+        UNSIGNED_INTEGER
+    } else {
+        NEGATIVE_INTEGER
+    };
+    node(inout doc, NUMBER, form, significand)
 }
 
 fn hex_digit(c: u8) -> u64 {
     if c >= DIGIT_ZERO && c <= DIGIT_NINE {
-        widen_u64(wrapping_sub(c, DIGIT_ZERO))
+        widen_u64(c -% DIGIT_ZERO)
     } else if c >= LOWER_A && c <= LOWER_F {
-        widen_u64(wrapping_sub(c, HEX_LETTER_BASE))
+        widen_u64(c -% HEX_LETTER_BASE)
     } else if c >= UPPER_A && c <= UPPER_F {
-        widen_u64(wrapping_sub(c, HEX_UPPER_LETTER_BASE))
+        widen_u64(c -% HEX_UPPER_LETTER_BASE)
     } else {
         NONE
     }
 }
 
 // `decode_hex_escape` of `SliceRead`: NONE on an error.
-fn hex4(inout doc: Doc, in text: Slice[u8], inout cursor: P) -> u64 {
-    if wrapping_add(cursor.pos, HEX_ESCAPE_DIGITS) > text.len() {
+fn hex4(inout doc.{error_at, error_code}: Doc, in text: Slice[u8], inout cursor.{pos}: P) -> u64 {
+    if cursor.pos +% HEX_ESCAPE_DIGITS > text.len() {
         cursor.pos = text.len();
         return fail(inout doc, EOF_STRING, cursor.pos);
     }
     let mut value: u64 = 0;
     let mut bad = false;
     for k in 0..HEX_ESCAPE_DIGITS {
-        let digit = hex_digit(byte(in text, wrapping_add(cursor.pos, k)));
+        let digit = hex_digit(byte(in text, cursor.pos +% k));
         if digit == NONE {
             bad = true;
         }
-        value = wrapping_add(wrapping_mul(value, 16), digit);
+        value = value *% 16 +% digit;
     }
-    cursor.pos = wrapping_add(cursor.pos, HEX_ESCAPE_DIGITS);
+    cursor.pos = cursor.pos +% HEX_ESCAPE_DIGITS;
     if bad {
         return fail(inout doc, INVALID_ESCAPE, cursor.pos);
     }
@@ -282,29 +296,33 @@ fn push_code(inout r#out: ChunkSeq[u8], code_point: u64) {
     if code_point < 128 {
         r#out.push(wrapping_u8(code_point));
     } else if code_point < 2048 {
-        r#out.push(wrapping_u8(wrapping_add(192, code_point >> 6)));
-        r#out.push(wrapping_u8(wrapping_add(128, code_point & 63)));
+        r#out.push(wrapping_u8(192 +% (code_point >> 6)));
+        r#out.push(wrapping_u8(128 +% (code_point & 63)));
     } else if code_point < 65536 {
-        r#out.push(wrapping_u8(wrapping_add(224, code_point >> 12)));
-        r#out.push(wrapping_u8(wrapping_add(128, (code_point >> 6) & 63)));
-        r#out.push(wrapping_u8(wrapping_add(128, code_point & 63)));
+        r#out.push(wrapping_u8(224 +% (code_point >> 12)));
+        r#out.push(wrapping_u8(128 +% ((code_point >> 6) & 63)));
+        r#out.push(wrapping_u8(128 +% (code_point & 63)));
     } else {
-        r#out.push(wrapping_u8(wrapping_add(240, code_point >> 18)));
-        r#out.push(wrapping_u8(wrapping_add(128, (code_point >> 12) & 63)));
-        r#out.push(wrapping_u8(wrapping_add(128, (code_point >> 6) & 63)));
-        r#out.push(wrapping_u8(wrapping_add(128, code_point & 63)));
+        r#out.push(wrapping_u8(240 +% (code_point >> 18)));
+        r#out.push(wrapping_u8(128 +% ((code_point >> 12) & 63)));
+        r#out.push(wrapping_u8(128 +% ((code_point >> 6) & 63)));
+        r#out.push(wrapping_u8(128 +% (code_point & 63)));
     }
 }
 
 // `parse_str` (validating) after the opening quote: a STRING node.
-fn string(inout doc: Doc, in text: Slice[u8], inout cursor: P) -> u64 {
+fn string(
+    inout doc.{a, b, error_at, error_code, kind, pool}: Doc,
+    in text: Slice[u8],
+    inout cursor.{pos}: P
+) -> u64 {
     let start = doc.pool.len();
     loop {
         if cursor.pos >= text.len() {
             return fail(inout doc, EOF_STRING, cursor.pos);
         }
         let c = byte(in text, cursor.pos);
-        cursor.pos = wrapping_add(cursor.pos, 1);
+        cursor.pos = cursor.pos +% 1;
         if c == QUOTE {
             break;
         }
@@ -319,7 +337,7 @@ fn string(inout doc: Doc, in text: Slice[u8], inout cursor: P) -> u64 {
             return fail(inout doc, EOF_STRING, cursor.pos);
         }
         let escape = byte(in text, cursor.pos);
-        cursor.pos = wrapping_add(cursor.pos, 1);
+        cursor.pos = cursor.pos +% 1;
         if escape == QUOTE || escape == BACKSLASH || escape == SLASH {
             doc.pool.push(escape);
         } else if escape == LOWER_B {
@@ -349,18 +367,18 @@ fn string(inout doc: Doc, in text: Slice[u8], inout cursor: P) -> u64 {
                 return fail(inout doc, EOF_STRING, cursor.pos);
             }
             if byte(in text, cursor.pos) != BACKSLASH {
-                cursor.pos = wrapping_add(cursor.pos, 1);
+                cursor.pos = cursor.pos +% 1;
                 return fail(inout doc, END_OF_HEX, cursor.pos);
             }
-            cursor.pos = wrapping_add(cursor.pos, 1);
+            cursor.pos = cursor.pos +% 1;
             if cursor.pos >= text.len() {
                 return fail(inout doc, EOF_STRING, cursor.pos);
             }
             if byte(in text, cursor.pos) != LOWER_U {
-                cursor.pos = wrapping_add(cursor.pos, 1);
+                cursor.pos = cursor.pos +% 1;
                 return fail(inout doc, END_OF_HEX, cursor.pos);
             }
-            cursor.pos = wrapping_add(cursor.pos, 1);
+            cursor.pos = cursor.pos +% 1;
             let low_unit = hex4(inout doc, in text, inout cursor);
             if low_unit == NONE {
                 return NONE;
@@ -368,17 +386,15 @@ fn string(inout doc: Doc, in text: Slice[u8], inout cursor: P) -> u64 {
             if low_unit < LOW_SURROGATE_FIRST || low_unit > LOW_SURROGATE_LAST {
                 return fail(inout doc, LONE_SURROGATE, cursor.pos);
             }
-            let code_point = wrapping_add(
-                wrapping_shl_u64(wrapping_sub(code_unit, HIGH_SURROGATE_FIRST), SURROGATE_BITS)
-                    | wrapping_sub(low_unit, LOW_SURROGATE_FIRST),
-                SUPPLEMENTARY_FIRST
-            );
+            let code_point = ((wrapping_shl_u64(code_unit -% HIGH_SURROGATE_FIRST, SURROGATE_BITS)
+                | (low_unit -% LOW_SURROGATE_FIRST))
+                +% SUPPLEMENTARY_FIRST);
             push_code(inout doc.pool, code_point);
         } else {
             return fail(inout doc, INVALID_ESCAPE, cursor.pos);
         }
     }
-    node(inout doc, STRING, start, wrapping_sub(doc.pool.len(), start))
+    node(inout doc, STRING, start, doc.pool.len() -% start)
 }
 
 // `deserialize_any` into a `Value`.
@@ -388,21 +404,21 @@ fn value(inout doc: Doc, in text: Slice[u8], inout cursor: P) -> u64 {
     }
     let c = byte(in text, cursor.pos);
     if c == LOWER_N {
-        cursor.pos = wrapping_add(cursor.pos, 1);
+        cursor.pos = cursor.pos +% 1;
         if !ident(inout doc, in text, inout cursor, in "ull") {
             return NONE;
         }
         return node(inout doc, NULL, 0, 0);
     }
     if c == LOWER_T {
-        cursor.pos = wrapping_add(cursor.pos, 1);
+        cursor.pos = cursor.pos +% 1;
         if !ident(inout doc, in text, inout cursor, in "rue") {
             return NONE;
         }
         return node(inout doc, BOOL, 1, 0);
     }
     if c == LOWER_F {
-        cursor.pos = wrapping_add(cursor.pos, 1);
+        cursor.pos = cursor.pos +% 1;
         if !ident(inout doc, in text, inout cursor, in "alse") {
             return NONE;
         }
@@ -410,31 +426,43 @@ fn value(inout doc: Doc, in text: Slice[u8], inout cursor: P) -> u64 {
     }
     if c == HYPHEN {
         let start = cursor.pos;
-        cursor.pos = wrapping_add(cursor.pos, 1);
+        cursor.pos = cursor.pos +% 1;
         return number(inout doc, in text, inout cursor, false, start);
     }
     if is_digit(c) {
         return number(inout doc, in text, inout cursor, true, cursor.pos);
     }
     if c == QUOTE {
-        cursor.pos = wrapping_add(cursor.pos, 1);
+        cursor.pos = cursor.pos +% 1;
         return string(inout doc, in text, inout cursor);
     }
     if c == OPEN_BRACKET || c == OPEN_BRACE {
-        if wrapping_add(cursor.depth, 1) >= MAX_DEPTH {
+        if cursor.depth +% 1 >= MAX_DEPTH {
             return peek_fail(inout doc, in text, cursor, RECURSION);
         }
-        cursor.depth = wrapping_add(cursor.depth, 1);
-        cursor.pos = wrapping_add(cursor.pos, 1);
+        cursor.depth = cursor.depth +% 1;
+        cursor.pos = cursor.pos +% 1;
         let container = if c == OPEN_BRACKET {
             array(inout doc, in text, inout cursor)
         } else {
             object(inout doc, in text, inout cursor)
         };
-        cursor.depth = wrapping_sub(cursor.depth, 1);
+        cursor.depth = cursor.depth -% 1;
         return container;
     }
     peek_fail(inout doc, in text, cursor, EXPECTED_VALUE)
+}
+
+// Reuse the first container's storage for the document's child index.
+// Subsequent containers store their entries contiguously after nested ones.
+fn store_children(inout kids: ChunkSeq[u64], sink items: ChunkSeq[u64]) -> u64 {
+    let at = kids.len();
+    if at == 0 {
+        kids = items;
+    } else {
+        kids.extend(in items.as_slice());
+    }
+    at
 }
 
 // The elements of an array after its `[` (`SeqAccess`, then `end_seq`).
@@ -452,7 +480,7 @@ fn array(inout doc: Doc, in text: Slice[u8], inout cursor: P) -> u64 {
         if first {
             first = false;
         } else if c == COMMA {
-            cursor.pos = wrapping_add(cursor.pos, 1);
+            cursor.pos = cursor.pos +% 1;
             if !whitespace(in text, inout cursor) {
                 return peek_fail(inout doc, in text, cursor, EOF_VALUE);
             }
@@ -468,12 +496,10 @@ fn array(inout doc: Doc, in text: Slice[u8], inout cursor: P) -> u64 {
         }
         items.push(element);
     }
-    cursor.pos = wrapping_add(cursor.pos, 1);
-    let at = doc.kids.len();
-    for k in 0..items.len() {
-        doc.kids.push(g64(in items, k));
-    }
-    node(inout doc, ARRAY, at, items.len())
+    cursor.pos = cursor.pos +% 1;
+    let count = items.len();
+    let at = store_children(inout doc.kids, sink items);
+    node(inout doc, ARRAY, at, count)
 }
 
 // The entries of an object after its `{` (`MapAccess`, then `end_map`).
@@ -494,7 +520,7 @@ fn object(inout doc: Doc, in text: Slice[u8], inout cursor: P) -> u64 {
                 return peek_fail(inout doc, in text, cursor, KEY_STRING);
             }
         } else if c == COMMA {
-            cursor.pos = wrapping_add(cursor.pos, 1);
+            cursor.pos = cursor.pos +% 1;
             if !whitespace(in text, inout cursor) {
                 return peek_fail(inout doc, in text, cursor, EOF_VALUE);
             }
@@ -508,7 +534,7 @@ fn object(inout doc: Doc, in text: Slice[u8], inout cursor: P) -> u64 {
         } else {
             return peek_fail(inout doc, in text, cursor, EXPECTED_OBJECT);
         }
-        cursor.pos = wrapping_add(cursor.pos, 1);
+        cursor.pos = cursor.pos +% 1;
         let key = string(inout doc, in text, inout cursor);
         if key == NONE {
             return NONE;
@@ -519,7 +545,7 @@ fn object(inout doc: Doc, in text: Slice[u8], inout cursor: P) -> u64 {
         if byte(in text, cursor.pos) != COLON {
             return peek_fail(inout doc, in text, cursor, EXPECTED_COLON);
         }
-        cursor.pos = wrapping_add(cursor.pos, 1);
+        cursor.pos = cursor.pos +% 1;
         let value_id = value(inout doc, in text, inout cursor);
         if value_id == NONE {
             return NONE;
@@ -527,12 +553,10 @@ fn object(inout doc: Doc, in text: Slice[u8], inout cursor: P) -> u64 {
         items.push(key);
         items.push(value_id);
     }
-    cursor.pos = wrapping_add(cursor.pos, 1);
-    let at = doc.kids.len();
-    for k in 0..items.len() {
-        doc.kids.push(g64(in items, k));
-    }
-    node(inout doc, OBJECT, at, items.len() / 2)
+    cursor.pos = cursor.pos +% 1;
+    let count = items.len() / 2;
+    let at = store_children(inout doc.kids, sink items);
+    node(inout doc, OBJECT, at, count)
 }
 
 // `serde_json::from_slice::<Value>`: the document; its root is the last
@@ -560,14 +584,14 @@ pub fn failed(in doc: Doc) -> bool {
 }
 
 pub fn root(in doc: Doc) -> u64 {
-    wrapping_sub(doc.kind.len(), 1)
+    doc.kind.len() -% 1
 }
 
 pub fn kind(in doc: Doc, node_id: u64) -> u8 {
     if node_id == NONE {
         return NULL;
     }
-    g8(in doc.kind, node_id)
+    byte(in doc.kind.as_slice(), node_id)
 }
 
 // `value[key]`: the last entry named `key` of an object, or NONE.
@@ -576,12 +600,12 @@ pub fn field(in doc: Doc, node_id: u64, in key: Str) -> u64 {
         return NONE;
     }
     let key_bytes = key.as_bytes();
-    let at = g64(in doc.a, node_id);
+    let at = g64(in doc.a.as_slice(), node_id);
     let mut found = NONE;
-    for entry in 0..g64(in doc.b, node_id) {
-        let key_id = g64(in doc.kids, wrapping_add(at, wrapping_mul(entry, 2)));
+    for entry in 0..g64(in doc.b.as_slice(), node_id) {
+        let key_id = g64(in doc.kids.as_slice(), at +% entry *% 2);
         if str_is(in doc, key_id, in key_bytes) {
-            found = g64(in doc.kids, wrapping_add(at, inc(wrapping_mul(entry, 2))));
+            found = g64(in doc.kids.as_slice(), at +% inc(entry *% 2));
         }
     }
     found
@@ -593,22 +617,22 @@ pub fn unique_field(in doc: Doc, node_id: u64, in key: Str) -> u64 {
         return NONE;
     }
     let key_bytes = key.as_bytes();
-    let start = g64(in doc.a, node_id);
+    let start = g64(in doc.a.as_slice(), node_id);
     let mut found = NONE;
-    for entry in 0..g64(in doc.b, node_id) {
-        let pair = wrapping_add(start, wrapping_mul(entry, 2));
-        if str_is(in doc, g64(in doc.kids, pair), in key_bytes) {
+    for entry in 0..g64(in doc.b.as_slice(), node_id) {
+        let pair = start +% entry *% 2;
+        if str_is(in doc, g64(in doc.kids.as_slice(), pair), in key_bytes) {
             if found != NONE {
                 return NONE;
             }
-            found = g64(in doc.kids, inc(pair));
+            found = g64(in doc.kids.as_slice(), inc(pair));
         }
     }
     found
 }
 
 fn inc(x: u64) -> u64 {
-    wrapping_add(x, 1)
+    x +% 1
 }
 
 // Whether `node_id` is a string equal to `expected`.
@@ -616,13 +640,13 @@ pub fn str_is(in doc: Doc, node_id: u64, in expected: Slice[u8]) -> bool {
     if kind(in doc, node_id) != STRING {
         return false;
     }
-    let at = g64(in doc.a, node_id);
-    let len = g64(in doc.b, node_id);
+    let at = g64(in doc.a.as_slice(), node_id);
+    let len = g64(in doc.b.as_slice(), node_id);
     if len != expected.len() {
         return false;
     }
     for i in 0..len {
-        if g8(in doc.pool, wrapping_add(at, i)) != byte(in expected, i) {
+        if byte(in doc.pool.as_slice(), at +% i) != byte(in expected, i) {
             return false;
         }
     }
@@ -630,19 +654,35 @@ pub fn str_is(in doc: Doc, node_id: u64, in expected: Slice[u8]) -> bool {
 }
 
 pub fn put_str_of(inout r#out: ChunkSeq[u8], in doc: Doc, node_id: u64) {
-    let at = g64(in doc.a, node_id);
-    for i in 0..g64(in doc.b, node_id) {
-        r#out.push(g8(in doc.pool, wrapping_add(at, i)));
+    let at = g64(in doc.a.as_slice(), node_id);
+    for i in 0..g64(in doc.b.as_slice(), node_id) {
+        r#out.push(byte(in doc.pool.as_slice(), at +% i));
     }
 }
 
 pub fn is_true(in doc: Doc, node_id: u64) -> bool {
-    kind(in doc, node_id) == BOOL && g64(in doc.a, node_id) == 1
+    kind(in doc, node_id) == BOOL && g64(in doc.a.as_slice(), node_id) == 1
 }
 
 pub fn u64_value(in doc: Doc, node_id: u64) -> Option[u64] {
-    if kind(in doc, node_id) == NUMBER && g64(in doc.a, node_id) == 1 {
-        Option::Some(g64(in doc.b, node_id))
+    if kind(in doc, node_id) == NUMBER && g64(in doc.a.as_slice(), node_id) == UNSIGNED_INTEGER {
+        Option::Some(g64(in doc.b.as_slice(), node_id))
+    } else {
+        Option::None
+    }
+}
+
+// Exact signed integers only. Decimal fractions and exponents stay non-integral.
+pub fn i64_value(in doc: Doc, node_id: u64) -> Option[i64] {
+    if kind(in doc, node_id) != NUMBER {
+        return Option::None;
+    }
+    let form = g64(in doc.a.as_slice(), node_id);
+    let magnitude = g64(in doc.b.as_slice(), node_id);
+    if form == UNSIGNED_INTEGER && magnitude < I64_MIN_MAGNITUDE {
+        Option::Some(wrapping_i64(magnitude))
+    } else if form == NEGATIVE_INTEGER && magnitude <= I64_MIN_MAGNITUDE {
+        Option::Some(wrapping_i64(0 -% magnitude))
     } else {
         Option::None
     }
@@ -658,11 +698,11 @@ pub fn items(in doc: Doc, node_id: u64) -> u64 {
     if kind(in doc, node_id) != ARRAY {
         return 0;
     }
-    g64(in doc.b, node_id)
+    g64(in doc.b.as_slice(), node_id)
 }
 
 pub fn item(in doc: Doc, node_id: u64, i: u64) -> u64 {
-    g64(in doc.kids, wrapping_add(g64(in doc.a, node_id), i))
+    g64(in doc.kids.as_slice(), g64(in doc.a.as_slice(), node_id) +% i)
 }
 
 // The entries of an object, in document order: their count, and the id of
@@ -671,15 +711,15 @@ pub fn entries(in doc: Doc, node_id: u64) -> u64 {
     if kind(in doc, node_id) != OBJECT {
         return 0;
     }
-    g64(in doc.b, node_id)
+    g64(in doc.b.as_slice(), node_id)
 }
 
 pub fn entry_key(in doc: Doc, node_id: u64, i: u64) -> u64 {
-    g64(in doc.kids, wrapping_add(g64(in doc.a, node_id), wrapping_mul(i, 2)))
+    g64(in doc.kids.as_slice(), g64(in doc.a.as_slice(), node_id) +% i *% 2)
 }
 
 pub fn entry_value(in doc: Doc, node_id: u64, i: u64) -> u64 {
-    g64(in doc.kids, wrapping_add(wrapping_add(g64(in doc.a, node_id), wrapping_mul(i, 2)), 1))
+    g64(in doc.kids.as_slice(), g64(in doc.a.as_slice(), node_id) +% i *% 2 +% 1)
 }
 
 pub fn put(inout r#out: ChunkSeq[u8], in text: Str) {
@@ -693,7 +733,7 @@ pub fn put_u64(inout r#out: ChunkSeq[u8], n: u64) {
     if n >= 10 {
         put_u64(inout r#out, n / 10);
     }
-    r#out.push(wrapping_u8(wrapping_add(widen_u64(DIGIT_ZERO), n % 10)));
+    r#out.push(wrapping_u8(widen_u64(DIGIT_ZERO) +% n % 10));
 }
 
 // The error as serde_json's `Display` writes it: the message, then
@@ -752,14 +792,14 @@ pub fn put_error(inout r#out: ChunkSeq[u8], in doc: Doc, in text: Slice[u8]) {
     put(inout r#out, in " at line ");
     put_u64(inout r#out, line);
     put(inout r#out, in " column ");
-    put_u64(inout r#out, wrapping_sub(error_at, line_start));
+    put_u64(inout r#out, error_at -% line_start);
 }
 
 fn hex(c: u8) -> u8 {
     if c < 10 {
-        wrapping_add(DIGIT_ZERO, c)
+        DIGIT_ZERO +% c
     } else {
-        wrapping_add(HEX_LETTER_BASE, c)
+        HEX_LETTER_BASE +% c
     }
 }
 
@@ -793,4 +833,68 @@ pub fn put_string(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
         }
     }
     r#out.push(QUOTE);
+}
+
+test {
+    fn test_nested_children_and_duplicate_keys() -> bool {
+        let text = "[[],{\"values\":[true,null,\"\\uD834\\uDD1E\"],\"n\":2,\"n\":37},[3,4],{}]";
+        let doc = parse(in text.as_bytes());
+        let id = root(in doc);
+        let obj = item(in doc, id, 1);
+        let values = unique_field(in doc, obj, in "values");
+        !failed(in doc)
+            && items(in doc, id) == 4
+            && items(in doc, item(in doc, id, 0)) == 0
+            && entries(in doc, obj) == 3
+            && unique_field(in doc, obj, in "n") == NONE
+            && u64_or_zero(in doc, field(in doc, obj, in "n")) == 37
+            && items(in doc, values) == 3
+            && is_true(in doc, item(in doc, values, 0))
+            && kind(in doc, item(in doc, values, 1)) == NULL
+            && str_is(in doc, item(in doc, values, 2), in "𝄞".as_bytes())
+            && u64_or_zero(in doc, item(in doc, item(in doc, id, 2), 1)) == 4
+            && kind(in doc, item(in doc, id, 3)) == OBJECT
+            && entries(in doc, item(in doc, id, 3)) == 0
+    }
+
+    fn error_is(in text: Str, in expected: Str) -> bool {
+        let doc = parse(in text.as_bytes());
+        let mut message = ChunkSeq::new[u8]();
+        put_error(inout message, in doc, in text.as_bytes());
+        failed(in doc) && message.as_slice().eq(in expected.as_bytes())
+    }
+
+    fn test_error_positions_and_numeric_limits() -> bool {
+        error_is(in "[1,\n  2,]", in "trailing comma at line 2 column 5")
+            && error_is(in "[1e309]", in "number out of range at line 1 column 6")
+            && error_is(in "\"\\u12xz\"", in "invalid escape at line 1 column 7")
+    }
+
+    fn test_signed_integer_limits() -> bool {
+        let text = "[-9223372036854775808,-1,0,9223372036854775807,9223372036854775808,18446744073709551615]";
+        let d = parse(in text.as_bytes());
+        let id = root(in d);
+        !failed(in d)
+            && i64_value(in d, item(in d, id, 0)).unwrap_or(0) == -9223372036854775808
+            && i64_value(in d, item(in d, id, 1)).unwrap_or(0) == -1
+            && i64_value(in d, item(in d, id, 2)).unwrap_or(-1) == 0
+            && i64_value(in d, item(in d, id, 3)).unwrap_or(0) == 9223372036854775807
+            && i64_value(in d, item(in d, id, 4)).is_none()
+            && i64_value(in d, item(in d, id, 5)).is_none()
+            && u64_value(in d, item(in d, id, 1)).is_none()
+            && u64_value(in d, item(in d, id, 5)).unwrap_or(0) == 18446744073709551615
+    }
+
+    fn test_exact_integers_exclude_floats_and_overflow() -> bool {
+        let text = "[-0,1.0,-1.25,1e1,-1e0,-9223372036854775809,-18446744073709551616,18446744073709551616,null,\"-1\"]";
+        let d = parse(in text.as_bytes());
+        let id = root(in d);
+        for i in 0..items(in d, id) {
+            let n = item(in d, id, i);
+            if i64_value(in d, n).is_some() || u64_value(in d, n).is_some() {
+                return false;
+            }
+        }
+        ! failed(in d)
+    }
 }
