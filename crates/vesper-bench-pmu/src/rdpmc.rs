@@ -163,8 +163,8 @@ fn map(fd: &OwnedFd) -> Result<Mapping, Unavailable> {
         .ok_or_else(|| Unavailable::new(UnavailableReason::OsError, "perf mmap"))
 }
 
-fn open(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
-    let attr = Attr {
+pub(super) fn rdpmc_attr(config: u64, leader: Option<RawFd>) -> Attr {
+    Attr {
         size: mem::size_of::<Attr>() as u32,
         config,
         // exclude_kernel, exclude_hv; the leader is pinned so the group stays
@@ -174,7 +174,11 @@ fn open(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
             | if leader.is_none() { ATTR_PINNED } else { 0 },
         bp_addr: USER_ACCESS_CONFIG1,
         ..Attr::default()
-    };
+    }
+}
+
+fn open(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
+    let attr = rdpmc_attr(config, leader);
     // SAFETY: as in the group-read provider: initialized v0 attr, current
     // task on any CPU, owned live leader FD, PERF_FLAG_FD_CLOEXEC.
     let fd = unsafe {

@@ -170,25 +170,29 @@ fn bad(what: &'static str) -> Unavailable {
 }
 
 #[cfg(vesper_port)]
-pub fn parse_format(text: &str) -> Result<FormatSpec, Unavailable> {
-    const PACKED_HI_SHIFT: u64 = 8;
-    const PACKED_MASK: u64 = 0xff;
+fn format_error(code: u32) -> Unavailable {
     const ERR_FORMAT_WORD: u32 = 2;
     const ERR_FORMAT_BIT: u32 = 3;
     const ERR_FORMAT_RANGE: u32 = 4;
     const ERR_FORMAT_RANGES: u32 = 5;
+    bad(match code {
+        ERR_FORMAT_WORD => "sysfs format word",
+        ERR_FORMAT_BIT => "sysfs format bit",
+        ERR_FORMAT_RANGE => "sysfs format range",
+        ERR_FORMAT_RANGES => "sysfs format ranges",
+        _ => "sysfs format",
+    })
+}
+
+#[cfg(vesper_port)]
+pub fn parse_format(text: &str) -> Result<FormatSpec, Unavailable> {
+    const PACKED_HI_SHIFT: u64 = 8;
+    const PACKED_MASK: u64 = 0xff;
 
     let mut raw = [0u64; MAX_FORMAT_RANGES];
     let r = crate::binding::pmu_parse_format(text.as_bytes(), &mut raw);
     if !r.ok.get() {
-        let msg = match r.err_code.get() {
-            ERR_FORMAT_WORD => "sysfs format word",
-            ERR_FORMAT_BIT => "sysfs format bit",
-            ERR_FORMAT_RANGE => "sysfs format range",
-            ERR_FORMAT_RANGES => "sysfs format ranges",
-            _ => "sysfs format",
-        };
-        return Err(bad(msg));
+        return Err(format_error(r.err_code.get()));
     }
     let count = r.count as usize;
     let ranges = raw[..count]
@@ -365,15 +369,11 @@ pub fn resolve_event(
     ))
 }
 
-#[cfg(vesper_port)]
+#[cfg(all(vesper_port, test))]
 fn encoded_words(
     text: &str,
     formats: &BTreeMap<String, FormatSpec>,
 ) -> Result<(u64, u64), Unavailable> {
-    const INVALID_TEXT: u32 = 1;
-    const INVALID_VALUE: u32 = 2;
-    const UNKNOWN_TERM: u32 = 3;
-    const EXCESS_BITS: u32 = 4;
     let mut names = Vec::new();
     let mut name_ends = Vec::new();
     let mut words = Vec::new();
@@ -400,6 +400,15 @@ fn encoded_words(
         &highs,
         false,
     );
+    event_words(result)
+}
+
+#[cfg(vesper_port)]
+fn event_words(result: crate::binding::repr::EventWords) -> Result<(u64, u64), Unavailable> {
+    const INVALID_TEXT: u32 = 1;
+    const INVALID_VALUE: u32 = 2;
+    const UNKNOWN_TERM: u32 = 3;
+    const EXCESS_BITS: u32 = 4;
     let actual = match result.status.get() {
         0 => Ok((result.config, result.config1)),
         INVALID_TEXT => Err(bad("sysfs event")),
@@ -457,7 +466,18 @@ pub fn resolve_event_vesper(
             continue;
         };
         let event_type = device.type_id().ok_or_else(|| bad("sysfs pmu type"))?;
-        let (config, config1) = encoded_words(&text, &formats_of(*device)?)?;
+        let mut table = crate::binding::pmu_table_new();
+        for term in device.format_terms().into_iter().take(MAX_FORMAT_TERMS) {
+            if let Some(spec) = device.format(&term) {
+                let status =
+                    crate::binding::pmu_table_add(&mut table, term.as_bytes(), spec.as_bytes());
+                if status != 0 {
+                    return Err(format_error(status));
+                }
+            }
+        }
+        let (config, config1) =
+            event_words(crate::binding::pmu_table_encode(&table, text.as_bytes()))?;
         return Ok(EventEncoding {
             event,
             event_type,
@@ -797,18 +817,61 @@ mod tests {
 
     #[cfg(vesper_port)]
     #[test]
+    fn table_replaces_duplicate_rows_only_after_successful_parse() {
+        use crate::binding::{pmu_table_add, pmu_table_encode, pmu_table_new};
+        let mut table = pmu_table_new();
+        assert_eq!(pmu_table_add(&mut table, b"event", b"config:1-4"), 0);
+        assert_eq!(pmu_table_add(&mut table, b"edge", b"config:5"), 0);
+        for invalid in [
+            "",
+            "word:1",
+            "config:x",
+            "config:64",
+            "config:0,1,2,3,4,5,6,7,8",
+        ] {
+            let error = pmu_table_add(&mut table, b"event", invalid.as_bytes());
+            assert_ne!(error, 0);
+            assert_eq!(format_error(error), parse_format(invalid).unwrap_err());
+            assert_eq!(
+                event_words(pmu_table_encode(&table, b"event=7,edge")),
+                Ok((46, 0))
+            );
+        }
+        assert_eq!(pmu_table_add(&mut table, b"event", b"config1:0,3-4"), 0);
+        assert_eq!(
+            event_words(pmu_table_encode(&table, b"event=7,edge")),
+            Ok((32, 25))
+        );
+        assert!(event_words(pmu_table_encode(&table, b"event=8")).is_err());
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
     fn sysfs_event_words_match_rust() {
-        let formats: BTreeMap<_, _> = [
+        let rows = [
             ("event", "config:0-7"),
             ("umask", "config:8-15"),
             ("edge", "config:18"),
             ("split", "config1:1-2,10-12,63"),
             ("full", "config1:0-63"),
-        ]
-        .into_iter()
-        .map(|(name, spec)| (name.to_owned(), parse_format_rust(spec).unwrap()))
-        .collect();
+        ];
+        let mut table = crate::binding::pmu_table_new();
+        for (name, spec) in rows {
+            assert_eq!(
+                crate::binding::pmu_table_add(&mut table, name.as_bytes(), spec.as_bytes()),
+                0
+            );
+        }
+        let formats: BTreeMap<_, _> = rows
+            .into_iter()
+            .map(|(name, spec)| (name.to_owned(), parse_format_rust(spec).unwrap()))
+            .collect();
         let check = |text: &str| {
+            assert_eq!(
+                event_words(crate::binding::pmu_table_encode(&table, text.as_bytes())),
+                encode_sysfs_event(text, &formats),
+                "{text:?}"
+            );
             assert_eq!(
                 encoded_words(text, &formats),
                 encode_sysfs_event(text, &formats),
@@ -893,6 +956,46 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    #[ignore = "manual release timing for the opt-in resolver"]
+    fn abba_sysfs_resolution() {
+        use std::hint::black_box;
+        const ROUNDS: usize = 9;
+        const LOOKUPS: usize = 4096;
+        type Resolver = fn(HardwareEvent, &[&dyn PmuDevice]) -> Result<EventEncoding, Unavailable>;
+        let cases: [(HardwareEvent, &dyn PmuDevice); 3] = [
+            (HardwareEvent::TmaSlots, &INTEL),
+            (HardwareEvent::TmaBackendBoundSlots, &ARM),
+            (HardwareEvent::SimdOperations, &ARM),
+        ];
+        for (event, device) in cases {
+            let devices = [device];
+            let expected = resolve_event(event, &devices).unwrap();
+            assert_eq!(resolve_event_vesper(event, &devices).unwrap(), expected);
+            let time = |resolve: Resolver| {
+                let start = std::time::Instant::now();
+                for _ in 0..LOOKUPS {
+                    black_box(resolve(black_box(event), black_box(&devices)).unwrap());
+                }
+                start.elapsed().as_secs_f64()
+            };
+            let mut ratios = [0.0; ROUNDS];
+            for ratio in &mut ratios {
+                let a = time(resolve_event);
+                let b = time(resolve_event_vesper);
+                let b2 = time(resolve_event_vesper);
+                let a2 = time(resolve_event);
+                *ratio = (b + b2) / (a + a2);
+            }
+            ratios.sort_by(f64::total_cmp);
+            eprintln!(
+                "{event:?} Vesper/default median {:.3}x {ratios:?}",
+                ratios[ROUNDS / 2]
+            );
         }
     }
 

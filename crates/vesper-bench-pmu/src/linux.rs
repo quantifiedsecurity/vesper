@@ -130,8 +130,8 @@ pub(crate) fn identity() -> (libc::pid_t, libc::pid_t) {
         )
     }
 }
-fn open_event(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
-    let attr = Attr {
+fn open_event_attr(config: u64, leader: Option<RawFd>) -> Attr {
+    Attr {
         size: mem::size_of::<Attr>() as u32,
         config,
         read_format: READ_FORMAT,
@@ -143,7 +143,11 @@ fn open_event(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable
                 0
             },
         ..Attr::default()
-    };
+    }
+}
+
+fn open_event(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
+    let attr = open_event_attr(config, leader);
     // SAFETY: attr is the fully initialized v0 ABI, alive for syscall; pid0,
     // cpu-1 select current task on any CPU; supplied group FD is owned/alive.
     let fd = unsafe {
@@ -435,8 +439,8 @@ impl Drop for PerfGroup {
 // Extended events (§41.1): L1D/LLC/branch/ref-cycles/SIMD/TMA where exposed.
 // ---------------------------------------------------------------------------
 
-fn open_encoded(encoding: &EventEncoding, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
-    let attr = Attr {
+fn open_encoded_attr(encoding: &EventEncoding, leader: Option<RawFd>) -> Attr {
+    Attr {
         event_type: encoding.event_type,
         size: mem::size_of::<Attr>() as u32,
         config: encoding.config,
@@ -450,7 +454,11 @@ fn open_encoded(encoding: &EventEncoding, leader: Option<RawFd>) -> Result<Owned
         // bp_addr is the config1 union member in perf_event_attr v0.
         bp_addr: encoding.config1,
         ..Attr::default()
-    };
+    }
+}
+
+fn open_encoded(encoding: &EventEncoding, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
+    let attr = open_encoded_attr(encoding, leader);
     // SAFETY: as open_event: initialized v0 attr alive for the call, current
     // task on any CPU, owned live leader FD, PERF_FLAG_FD_CLOEXEC.
     let fd = unsafe {
@@ -1165,6 +1173,71 @@ mod tests {
         assert_eq!(mem::offset_of!(Attr, flags), 40);
         assert_eq!(mem::offset_of!(Attr, bp_addr), 56);
         assert_eq!(READ_FORMAT, 15);
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn vesper_attributes_match_all_linux_providers() {
+        use crate::binding::{
+            pmu_event_attr, pmu_group_attr, pmu_rdpmc_attr, repr::PerfAttributes,
+        };
+
+        fn compare(actual: PerfAttributes, expected: Attr) {
+            // The export ABI widens u32 fields to words. Pack them back to
+            // v0 widths before comparing to the syscall's native record.
+            let bytes = [
+                actual.event_type.get().to_le_bytes().as_slice(),
+                &actual.size.get().to_le_bytes(),
+                &actual.config.to_le_bytes(),
+                &actual.sample_period.to_le_bytes(),
+                &actual.sample_type.to_le_bytes(),
+                &actual.read_format.to_le_bytes(),
+                &actual.flags.to_le_bytes(),
+                &actual.wakeup_events.get().to_le_bytes(),
+                &actual.bp_type.get().to_le_bytes(),
+                &actual.bp_addr.to_le_bytes(),
+            ]
+            .concat();
+            // SAFETY: Attr is repr(C), fully initialized and padding-free.
+            // The size assertion equals the sum of the ten integer widths.
+            const _: () = assert!(
+                mem::size_of::<Attr>() == 4 * mem::size_of::<u32>() + 6 * mem::size_of::<u64>()
+            );
+            let native = unsafe {
+                std::slice::from_raw_parts(
+                    std::ptr::from_ref(&expected).cast::<u8>(),
+                    mem::size_of::<Attr>(),
+                )
+            };
+            assert_eq!(bytes, native);
+        }
+
+        for leader in [None, Some(0), Some(17)] {
+            let first = leader.is_none();
+            for config in [0, 1, 1 << 63, u64::MAX] {
+                compare(
+                    pmu_group_attr(config, first),
+                    open_event_attr(config, leader),
+                );
+                let direct = crate::rdpmc::rdpmc_attr(config, leader);
+                compare(pmu_rdpmc_attr(config, direct.bp_addr, first), direct);
+                for event_type in [0, 4, u32::MAX] {
+                    for config1 in [0, 3, 1 << 63, u64::MAX] {
+                        let event = EventEncoding {
+                            event: HardwareEvent::RefCycles,
+                            event_type,
+                            config,
+                            config1,
+                            source: "fixture".into(),
+                        };
+                        compare(
+                            pmu_event_attr(event_type, config, config1, first),
+                            open_encoded_attr(&event, leader),
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

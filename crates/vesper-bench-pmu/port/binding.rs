@@ -81,6 +81,28 @@ impl Abi for ParseFormatResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PerfAttributes { pub event_type: u32, pub size: u32, pub config: u64, pub sample_period: u64, pub sample_type: u64, pub read_format: u64, pub flags: u64, pub wakeup_events: u32, pub bp_type: u32, pub bp_addr: u64 }
+
+impl Abi for PerfAttributes {
+    const WORDS: usize = 10;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.event_type, &mut out[0..]);
+        Abi::put(&self.size, &mut out[1..]);
+        Abi::put(&self.config, &mut out[2..]);
+        Abi::put(&self.sample_period, &mut out[3..]);
+        Abi::put(&self.sample_type, &mut out[4..]);
+        Abi::put(&self.read_format, &mut out[5..]);
+        Abi::put(&self.flags, &mut out[6..]);
+        Abi::put(&self.wakeup_events, &mut out[7..]);
+        Abi::put(&self.bp_type, &mut out[8..]);
+        Abi::put(&self.bp_addr, &mut out[9..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        PerfAttributes { event_type: Abi::get(&words[0..]), size: Abi::get(&words[1..]), config: Abi::get(&words[2..]), sample_period: Abi::get(&words[3..]), sample_type: Abi::get(&words[4..]), read_format: Abi::get(&words[5..]), flags: Abi::get(&words[6..]), wakeup_events: Abi::get(&words[7..]), bp_type: Abi::get(&words[8..]), bp_addr: Abi::get(&words[9..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlaceBitsResult { pub ok: bool, pub word: u64 }
 
 impl Abi for PlaceBitsResult {
@@ -144,6 +166,83 @@ impl Abi for WindowToken {
     }
 }
 
+/// Owned handle of a Vesper `EventTable` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_bench_pmu_EventTable_drop`.
+pub struct EventTable {
+    words: [u64; 7],
+}
+
+impl EventTable {
+    /// # Safety
+    /// `words` must hold a `EventTable` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 7];
+        owned.copy_from_slice(&words[..7]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> EventTableRef<'_> {
+        EventTableRef { words: &self.words }
+    }
+}
+
+impl Drop for EventTable {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_bench_pmu_EventTable_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for EventTable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("EventTable { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for EventTable {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for EventTable {}
+
+/// A borrowed view of a Vesper `EventTable` value, read in place.
+#[derive(Clone, Copy)]
+pub struct EventTableRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> EventTableRef<'a> {
+    pub fn names(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn name_ends(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+    pub fn words(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
+    }
+    pub fn range_ends(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[3]) }
+    }
+    pub fn lows(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[4]) }
+    }
+    pub fn highs(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[5]) }
+    }
+    pub fn scratch(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[6]) }
+    }
+}
+
 /// `#[repr(C)]` mirrors of the library's copy structs in the Vesper word
 /// layout (export ABI v3): `in`/`inout` parameters and slices of them are
 /// lent to Vesper in place.
@@ -191,6 +290,22 @@ pub mod repr {
         pub err_code: vesper_port_abi::Word<u32>,
         pub word: vesper_port_abi::Word<u32>,
         pub count: u64,
+    }
+
+    /// Mirror of the Vesper copy struct `PerfAttributes` (10 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PerfAttributes {
+        pub event_type: vesper_port_abi::Word<u32>,
+        pub size: vesper_port_abi::Word<u32>,
+        pub config: u64,
+        pub sample_period: u64,
+        pub sample_type: u64,
+        pub read_format: u64,
+        pub flags: u64,
+        pub wakeup_events: vesper_port_abi::Word<u32>,
+        pub bp_type: vesper_port_abi::Word<u32>,
+        pub bp_addr: u64,
     }
 
     /// Mirror of the Vesper copy struct `PlaceBitsResult` (2 words).
@@ -380,6 +495,42 @@ impl repr::ParseFormatResult {
     }
 }
 
+// The mirror of `PerfAttributes` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::PerfAttributes>() == 10 * 8);
+    assert!(core::mem::align_of::<repr::PerfAttributes>() == 8);
+    assert!(core::mem::offset_of!(repr::PerfAttributes, event_type) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::PerfAttributes, size) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::PerfAttributes, config) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::PerfAttributes, sample_period) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::PerfAttributes, sample_type) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::PerfAttributes, read_format) == 5 * 8);
+    assert!(core::mem::offset_of!(repr::PerfAttributes, flags) == 6 * 8);
+    assert!(core::mem::offset_of!(repr::PerfAttributes, wakeup_events) == 7 * 8);
+    assert!(core::mem::offset_of!(repr::PerfAttributes, bp_type) == 8 * 8);
+    assert!(core::mem::offset_of!(repr::PerfAttributes, bp_addr) == 9 * 8);
+};
+
+// SAFETY: `repr::PerfAttributes` is `#[repr(C)]`, 10 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::PerfAttributes {
+    const WORDS: usize = 10;
+}
+
+impl repr::PerfAttributes {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &PerfAttributes) -> Self {
+        let mut words = [0u64; 10];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> PerfAttributes {
+        <PerfAttributes as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 // The mirror of `PlaceBitsResult` has exactly the Vesper layout.
 const _: () = {
     assert!(core::mem::size_of::<repr::PlaceBitsResult>() == 2 * 8);
@@ -506,6 +657,7 @@ const _: () = assert!(<GenericEncodingResult as Abi>::WORDS == 3);
 const _: () = assert!(<GroupHeader as Abi>::WORDS == 3);
 const _: () = assert!(<Option<u32> as Abi>::WORDS == 2);
 const _: () = assert!(<ParseFormatResult as Abi>::WORDS == 4);
+const _: () = assert!(<PerfAttributes as Abi>::WORDS == 10);
 const _: () = assert!(<PlaceBitsResult as Abi>::WORDS == 2);
 const _: () = assert!(<WindowDelta as Abi>::WORDS == 4);
 const _: () = assert!(<WindowState as Abi>::WORDS == 4);
@@ -518,6 +670,7 @@ unsafe extern "C" {
     fn vesper_bench_pmu_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_bench_pmu_seq_free(seq: i64) -> i64;
     fn vesper_bench_pmu_live_allocations() -> i64;
+    fn vesper_bench_pmu_EventTable_drop(value: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_after(result: *mut u64, state: *mut u64, token: *mut u64, owner: i64, end: i64, readable: i64, scheduled: i64, cycles: i64, instructions: i64) -> i64;
     fn vesper_bench_pmu_pmu_alias(event: i64, index: i64, dst: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_alias_request(result: *mut u64, event: i64, devices: i64, ordinal: i64, dst: *mut u64) -> i64;
@@ -528,11 +681,17 @@ unsafe extern "C" {
     fn vesper_bench_pmu_pmu_decode_group(result: *mut u64, bytes: *mut u64, ids: *mut u64, values: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_encode_event(result: *mut u64, text: *mut u64, names: *mut u64, name_ends: *mut u64, words: *mut u64, range_ends: *mut u64, lows: *mut u64, highs: *mut u64, legacy_prefix: i64) -> i64;
     fn vesper_bench_pmu_pmu_end_status(state: *mut u64, token: *mut u64, owner: i64) -> i64;
+    fn vesper_bench_pmu_pmu_event_attr(result: *mut u64, event_type: i64, config: i64, config1: i64, leader: i64) -> i64;
     fn vesper_bench_pmu_pmu_generic_encoding(result: *mut u64, event_id: i64) -> i64;
+    fn vesper_bench_pmu_pmu_group_attr(result: *mut u64, config: i64, leader: i64) -> i64;
     fn vesper_bench_pmu_pmu_group_delta(enabled_before: i64, running_before: i64, before: *mut u64, enabled_after: i64, running_after: i64, after: *mut u64, delta: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_parse_event(result: *mut u64, name: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_parse_format(result: *mut u64, text: *mut u64, out_ranges: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_place_bits(result: *mut u64, ranges: *mut u64, value: i64) -> i64;
+    fn vesper_bench_pmu_pmu_rdpmc_attr(result: *mut u64, config: i64, config1: i64, leader: i64) -> i64;
+    fn vesper_bench_pmu_pmu_table_add(table: *mut u64, name: *mut u64, text: *mut u64) -> i64;
+    fn vesper_bench_pmu_pmu_table_encode(result: *mut u64, table: *mut u64, text: *mut u64) -> i64;
+    fn vesper_bench_pmu_pmu_table_new(result: *mut u64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `bench_pmu`.
@@ -643,6 +802,16 @@ pub fn pmu_end_status(state: &repr::WindowState, token: &repr::WindowToken, owne
     raw as u32
 }
 
+/// Calls `pmu_event_attr` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_event_attr`).
+pub fn pmu_event_attr(event_type: u32, config: u64, config1: u64, leader: bool) -> repr::PerfAttributes {
+    let mut result = [0u64; 10];
+    // SAFETY: `vesper_bench_pmu_pmu_event_attr` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_event_attr(result.as_mut_ptr(), event_type as i64, config as i64, config1 as i64, leader as i64) };
+    vesper_port_abi::mirror_from_words::<repr::PerfAttributes>(&result[0..])
+}
+
 /// Calls `pmu_generic_encoding` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_generic_encoding`).
 pub fn pmu_generic_encoding(event_id: u32) -> repr::GenericEncodingResult {
     let mut result = [0u64; 3];
@@ -651,6 +820,16 @@ pub fn pmu_generic_encoding(event_id: u32) -> repr::GenericEncodingResult {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_bench_pmu_pmu_generic_encoding(result.as_mut_ptr(), event_id as i64) };
     vesper_port_abi::mirror_from_words::<repr::GenericEncodingResult>(&result[0..])
+}
+
+/// Calls `pmu_group_attr` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_group_attr`).
+pub fn pmu_group_attr(config: u64, leader: bool) -> repr::PerfAttributes {
+    let mut result = [0u64; 10];
+    // SAFETY: `vesper_bench_pmu_pmu_group_attr` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_group_attr(result.as_mut_ptr(), config as i64, leader as i64) };
+    vesper_port_abi::mirror_from_words::<repr::PerfAttributes>(&result[0..])
 }
 
 /// Calls `pmu_group_delta` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_group_delta`).
@@ -690,4 +869,43 @@ pub fn pmu_place_bits(ranges: &[u64], value: u64) -> repr::PlaceBitsResult {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(ranges, |view_ranges| unsafe { vesper_bench_pmu_pmu_place_bits(result.as_mut_ptr(), view_ranges, value as i64) });
     vesper_port_abi::mirror_from_words::<repr::PlaceBitsResult>(&result[0..])
+}
+
+/// Calls `pmu_rdpmc_attr` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_rdpmc_attr`).
+pub fn pmu_rdpmc_attr(config: u64, config1: u64, leader: bool) -> repr::PerfAttributes {
+    let mut result = [0u64; 10];
+    // SAFETY: `vesper_bench_pmu_pmu_rdpmc_attr` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_rdpmc_attr(result.as_mut_ptr(), config as i64, config1 as i64, leader as i64) };
+    vesper_port_abi::mirror_from_words::<repr::PerfAttributes>(&result[0..])
+}
+
+/// Calls `pmu_table_add` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_table_add`).
+pub fn pmu_table_add(table: &mut EventTable, name: &[u8], text: &[u8]) -> u32 {
+    // SAFETY: `vesper_bench_pmu_pmu_table_add` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(name, |view_name| vesper_port_abi::with_slice(text, |view_text| unsafe { vesper_bench_pmu_pmu_table_add(table.words.as_mut_ptr(), view_name, view_text) }));
+    raw as u32
+}
+
+/// Calls `pmu_table_encode` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_table_encode`).
+pub fn pmu_table_encode(table: &EventTable, text: &[u8]) -> repr::EventWords {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_bench_pmu_pmu_table_encode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(text, |view_text| unsafe { vesper_bench_pmu_pmu_table_encode(result.as_mut_ptr(), table.words.as_ptr().cast_mut(), view_text) });
+    vesper_port_abi::mirror_from_words::<repr::EventWords>(&result[0..])
+}
+
+/// Calls `pmu_table_new` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_table_new`).
+pub fn pmu_table_new() -> EventTable {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_bench_pmu_pmu_table_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_table_new(result.as_mut_ptr()) };
+    unsafe { EventTable::from_words(&result[0..]) }
 }
