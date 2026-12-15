@@ -2,6 +2,7 @@
 // source; signature and aggregate bodies are ranges in the token table.
 use self::binary::{Cursor, MAX_BINARY, named};
 use self::module::{same};
+use self::wit_check::{validate as validate_package};
 
 pub const TOO_LARGE: u64 = 1;
 pub const PARSE: u64 = 2;
@@ -13,8 +14,8 @@ const MAX_TOKENS: u64 = 131072;
 const MAX_IDENT: u64 = 256;
 const MAX_SCOPES: u64 = 256;
 pub const IDENT: u8 = 1;
-const NUMBER: u8 = 2;
-const KEYWORD: u8 = 3;
+pub const NUMBER: u8 = 2;
+pub const KEYWORD: u8 = 3;
 const RESERVED: Str = "use type func u8 u16 u32 u64 s8 s16 s32 s64 f32 f64 char resource own borrow record flags variant enum bool string option result future stream error-context list map as from static interface tuple world import export package constructor include with async";
 const END: u8 = 0;
 pub const SPACE: u8 = 32;
@@ -62,6 +63,16 @@ pub const IMPORT_FUNC: u8 = 12;
 pub const EXPORT_FUNC: u8 = 13;
 pub const ALIAS: u8 = 14;
 const INCLUDE: u8 = 15;
+pub const DEPENDENCY: u8 = 16;
+pub const NORMAL: u8 = 0;
+pub const GETTER: u8 = 1;
+pub const SETTER: u8 = 2;
+pub const INLINE: u8 = 3;
+pub const FLAGS: u8 = 4;
+const ASYNC: u8 = 5;
+pub const INLINE_EXPORT: u8 = 6;
+const GET_WORD: Str = "get";
+const SET_WORD: Str = "set";
 pub const MAX_OUTPUT: u64 = 8388608;
 pub const NONE: u64 = 0xffffffffffffffff;
 
@@ -76,6 +87,7 @@ pub copy struct Member {
     // A package during parsing, then the resolved interface or world.
     target: u64,
     kind: u8,
+    extension: u8,
     name: Cursor,
     prefix: Cursor,
     docs: Cursor,
@@ -250,9 +262,6 @@ fn lex(in b: Slice[u8]) -> ChunkSeq[Token] eff [Fail[u64]] {
                     break;
                 }
                 pos = pos +% 1;
-            }
-            if pos -% start > MAX_IDENT {
-                return Fail::raise(TOO_LARGE);
             }
             if first != PERCENT && contains(in RESERVED, in b[start..pos]) {
                 kind = KEYWORD;
@@ -443,8 +452,14 @@ fn package_header(in b: Slice[u8], inout doc: Document, inout c: Cursor) -> u64 
 fn use_path(in b: Slice[u8], inout doc: Document, inout c: Cursor) -> Path eff [Fail[u64]] {
     let ns = ident(in doc, inout c);
     let mut after = c;
-    // A colon followed by the func keyword starts a root function.
+    // A getter or setter uses an ordinary identifier followed by '('.
+    // A package name in this position must instead be followed by '/'.
     if !eat(in doc, inout after, COLON) || token(in doc, after).kind != IDENT {
+        return Path { package: doc.current, name: ns };
+    }
+    let mut rest = after;
+    rest.pos = rest.pos +% 1;
+    if token(in doc, rest).kind == LPAREN {
         return Path { package: doc.current, name: ns };
     }
     c = after;
@@ -484,19 +499,66 @@ fn append_member(inout items: ChunkSeq[Member], member: Member) eff [Fail[u64]] 
     items.push(member);
 }
 
+fn operation_name(in b: Slice[u8], in doc: Document, inout c: Cursor) -> Cursor eff [Fail[u64]] {
+    let head = token(in doc, c);
+    if head.kind == IDENT
+        && (named(in b, head.text, in GET_WORD) || named(in b, head.text, in SET_WORD))
+    {
+        return ident(in doc, inout c);
+    }
+    keyword(in doc, inout c)
+}
+
 fn operation(in b: Slice[u8], inout doc: Document, inout c: Cursor, m: Member) eff [Fail[u64]] {
     let mut op = m;
     if op.kind != CONSTRUCTOR {
         expect(in doc, inout c, COLON);
-        let mut key = keyword(in doc, inout c);
+        let mut key = operation_name(in b, in doc, inout c);
         if op.kind == METHOD && named(in b, key, in "static") {
             op.kind = STATIC;
+            key = operation_name(in b, in doc, inout c);
+        }
+        if named(in b, key, in "interface") {
+            check(op.kind == IMPORT_FUNC || op.kind == EXPORT_FUNC);
+            expect(in doc, inout c, LBRACE);
+            let start = doc.items.len();
+            loop {
+                if eat(in doc, inout c, RBRACE) {
+                    break;
+                }
+                let docs = token(in doc, c).docs;
+                let _ = attributes(in b, in doc, inout c);
+                member(in b, inout doc, inout c, false, docs);
+            }
+            // Retain the interface's dependencies without bringing its
+            // private names into the surrounding world.
+            let mut retained = start;
+            for i in start..doc.items.len() {
+                let mut used = item(in doc, i);
+                if used.kind == USE || used.kind == DEPENDENCY {
+                    if op.kind == EXPORT_FUNC && used.kind == USE {
+                        used.extension = INLINE_EXPORT;
+                    }
+                    used.kind = DEPENDENCY;
+                    doc.items.try_set(retained, used);
+                    retained = retained +% 1;
+                }
+            }
+            discard(inout doc, retained);
+            op.extension = INLINE;
+            return add(inout doc, op);
+        }
+        if named(in b, key, in "async") {
+            op.extension = ASYNC;
             key = keyword(in doc, inout c);
         }
-        if named(in b, key, in "async") || named(in b, key, in "interface") {
-            Fail::raise(UNSUPPORTED);
+        if named(in b, key, in GET_WORD) {
+            op.extension = GETTER;
+        } else if named(in b, key, in SET_WORD) {
+            op.extension = SETTER;
+        } else {
+            check(named(in b, key, in "func"));
         }
-        check(named(in b, key, in "func"));
     }
     op.body = until(in doc, inout c, SEMI);
     add(inout doc, op);
@@ -528,7 +590,16 @@ fn resource(in b: Slice[u8], inout doc: Document, inout c: Cursor, m: Member) ef
             in b,
             inout doc,
             inout c,
-            Member { owner: m.owner, target: NONE, kind, name, prefix: m.name, docs, body: empty() }
+            Member {
+                owner: m.owner,
+                target: NONE,
+                kind,
+                extension: NORMAL,
+                name,
+                prefix: m.name,
+                docs,
+                body: empty()
+            }
         );
         if !keep {
             discard(inout doc, start);
@@ -549,6 +620,7 @@ fn member(
         owner: doc.scopes.len(),
         target: NONE,
         kind: FUNCTION,
+        extension: NORMAL,
         name: key,
         prefix: empty(),
         docs,
@@ -566,6 +638,10 @@ fn member(
         m.target = path.package;
         expect(in doc, inout c, DOT);
         expect(in doc, inout c, LBRACE);
+        if token(in doc, c).kind == RBRACE {
+            m.kind = DEPENDENCY;
+            add(inout doc, m);
+        }
         loop {
             if eat(in doc, inout c, RBRACE) {
                 break;
@@ -634,9 +710,36 @@ fn member(
         }
         add(inout doc, m);
     } else if named(in b, key, in "flags") {
-        Fail::raise(UNSUPPORTED);
+        m.kind = ALIAS;
+        m.extension = FLAGS;
+        m.name = ident(in doc, inout c);
+        expect(in doc, inout c, LBRACE);
+        m.body = until(in doc, inout c, RBRACE);
+        add(inout doc, m);
     } else {
         Fail::raise(PARSE);
+    }
+}
+
+// World resource operations are implicit imports. Explicit functions
+// come first even when they refer to a resource declared above them.
+fn finish_world(inout doc: Document, start: u64) eff [Fail[u64]] {
+    let mut methods = ChunkSeq::new[Member]();
+    let mut pos = start;
+    for i in start..doc.items.len() {
+        let m = item(in doc, i);
+        if m.kind >= CONSTRUCTOR && m.kind <= STATIC {
+            methods.push(m);
+            continue;
+        }
+        if i != pos {
+            doc.items.try_set(pos, m);
+        }
+        pos = pos +% 1;
+    }
+    for method in methods.as_slice() {
+        doc.items.try_set(pos, method);
+        pos = pos +% 1;
     }
 }
 
@@ -699,7 +802,7 @@ fn rename_body(
     m: Member,
     in rules: Slice[Rename]
 ) -> Cursor eff [Fail[u64]] {
-    if m.kind == USE || m.kind == ENUM {
+    if m.kind == USE || m.kind == DEPENDENCY || m.kind == ENUM || m.extension == FLAGS {
         return m.body;
     }
     let mut c = m.body;
@@ -789,20 +892,14 @@ fn merge_world(
             }
             m.body = rename_body(in b, inout doc, m, in rules.as_slice());
         }
-        // Identical named interface IDs merge. A second root function
-        // with the same name and direction would shadow the first one.
+        // Merge identical interfaces. Validate function names after expansion.
         let mut duplicate = false;
-        if m.kind == IMPORT || m.kind == EXPORT || m.kind == IMPORT_FUNC || m.kind == EXPORT_FUNC {
+        if m.kind == IMPORT || m.kind == EXPORT {
             for j in start..expansion.items.len() {
                 let prior = included(in expansion, j);
-                if m.kind == prior.kind && same(in b, m.name, prior.name) {
-                    if m.kind == IMPORT_FUNC || m.kind == EXPORT_FUNC {
-                        return Fail::raise(COLLISION);
-                    }
-                    if m.target == prior.target {
-                        duplicate = true;
-                        break;
-                    }
+                if m.kind == prior.kind && m.target == prior.target {
+                    duplicate = true;
+                    break;
                 }
             }
         }
@@ -1110,7 +1207,7 @@ const UNSEEN: u8 = 0;
 const VISITING: u8 = 1;
 const RESOLVED: u8 = 2;
 
-fn visit_package(id: u64, in edges: Slice[Edge], inout states: ChunkSeq[u8]) eff [Fail[u64]] {
+fn visit_dependency(id: u64, in edges: Slice[Edge], inout states: ChunkSeq[u8]) eff [Fail[u64]] {
     let state = states.try_get(id).unwrap_or(VISITING);
     check(state != VISITING);
     if state == RESOLVED {
@@ -1119,7 +1216,7 @@ fn visit_package(id: u64, in edges: Slice[Edge], inout states: ChunkSeq[u8]) eff
     states.try_set(id, VISITING);
     for edge in edges {
         if edge.source == id {
-            visit_package(edge.target, in edges, inout states);
+            visit_dependency(edge.target, in edges, inout states);
         }
     }
     states.try_set(id, RESOLVED);
@@ -1129,6 +1226,7 @@ fn visit_package(id: u64, in edges: Slice[Edge], inout states: ChunkSeq[u8]) eff
 // the original interface identity even if two packages use the same name.
 fn resolve_uses(in b: Slice[u8], inout doc: Document, in aliases: Slice[Alias]) eff [Fail[u64]] {
     let mut edges = ChunkSeq::new[Edge]();
+    let mut dependencies = ChunkSeq::new[Edge]();
     for a in aliases {
         for i in 0..doc.scopes.len() {
             let s = scope(in doc, i);
@@ -1144,11 +1242,12 @@ fn resolve_uses(in b: Slice[u8], inout doc: Document, in aliases: Slice[Alias]) 
     }
     for i in 0..doc.items.len() {
         let mut m = item(in doc, i);
-        if m.kind != USE && m.kind != IMPORT && m.kind != EXPORT && m.kind != INCLUDE {
+        let uses = m.kind == USE || m.kind == DEPENDENCY;
+        if !uses && m.kind != IMPORT && m.kind != EXPORT && m.kind != INCLUDE {
             continue;
         }
         let source = scope(in doc, m.owner).package;
-        let name = if m.kind == USE { m.prefix } else { m.name };
+        let name = if uses { m.prefix } else { m.name };
         let mut path = Path { package: m.target, name };
         if path.package == source {
             for a in aliases {
@@ -1164,7 +1263,8 @@ fn resolve_uses(in b: Slice[u8], inout doc: Document, in aliases: Slice[Alias]) 
         m.target = scope_id(in b, in doc, path);
         let s = scope(in doc, m.target);
         check(s.world == (m.kind == INCLUDE));
-        if m.kind == USE {
+        if uses {
+            dependencies.push(Edge { source: m.owner, target: m.target });
             m.prefix = s.name;
         } else {
             m.name = s.name;
@@ -1177,7 +1277,14 @@ fn resolve_uses(in b: Slice[u8], inout doc: Document, in aliases: Slice[Alias]) 
         states.push(UNSEEN);
     }
     for i in 0..doc.packages.len() {
-        visit_package(i, in edges.as_slice(), inout states);
+        visit_dependency(i, in edges.as_slice(), inout states);
+    }
+    let mut visited = ChunkSeq::new[u8]();
+    for i in 0..doc.scopes.len() {
+        visited.push(UNSEEN);
+    }
+    for i in 0..doc.scopes.len() {
+        visit_dependency(i, in dependencies.as_slice(), inout visited);
     }
 }
 
@@ -1246,12 +1353,28 @@ pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
             let start = doc.items.len();
             member(in b, inout doc, inout c, is_world, docs);
             if !keep {
+                // World type ids must be remapped before their stability
+                // annotations can be checked, even when gated out.
+                if is_world && enabled && doc.items.len() > start {
+                    let kind = item(in doc, start).kind;
+                    check(kind > USE && kind != ALIAS);
+                }
+                if doc.items.len() > start && item(in doc, start).kind == RESOURCE {
+                    check(doc.items.len() == start +% 1);
+                }
                 discard(inout doc, start);
             }
         }
         if !enabled {
+            for i in pos..doc.items.len() {
+                let kind = item(in doc, i).kind;
+                check(kind > VARIANT && kind != ALIAS);
+            }
             discard(inout doc, pos);
             continue;
+        }
+        if is_world {
+            finish_world(inout doc, pos);
         }
         doc.scopes.push(Scope {
             package: doc.current,
@@ -1262,24 +1385,32 @@ pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
         });
     }
     check(doc.current == ROOT_PACKAGE);
-    resolve_uses(in b, inout doc, in aliases.as_slice());
-    for i in 0..doc.scopes.len() {
-        let s = scope(in doc, i);
-        if s.world && matches(in b, in doc, s, in world) {
-            if doc.selected != NONE {
-                return Fail::raise(WORLD);
-            }
-            doc.selected = i;
+    for t in doc.tokens.as_slice() {
+        if t.kind == IDENT && t.text.end -% t.text.pos > MAX_IDENT {
+            return Fail::raise(TOO_LARGE);
         }
     }
-    if doc.selected == NONE {
-        return Fail::raise(WORLD);
-    }
+    resolve_uses(in b, inout doc, in aliases.as_slice());
     for i in 0..doc.items.len() {
         if item(in doc, i).kind == INCLUDE {
             expand_worlds(in b, inout doc);
             break;
         }
+    }
+    let mut ambiguous = false;
+    for i in 0..doc.scopes.len() {
+        let s = scope(in doc, i);
+        if s.world && matches(in b, in doc, s, in world) {
+            ambiguous = ambiguous || doc.selected != NONE;
+            doc.selected = i;
+        }
+    }
+    if ambiguous {
+        doc.selected = NONE;
+    }
+    validate_package(in b, in doc);
+    if doc.selected == NONE {
+        return Fail::raise(WORLD);
     }
     doc
 }

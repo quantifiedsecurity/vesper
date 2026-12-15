@@ -30,6 +30,157 @@ fn compare_port(wit: &str, world: &str, expected: &WitBindings) {
     assert_eq!(std::str::from_utf8(&actual).unwrap(), expected.rust);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_validates_the_package_before_world_selection() {
+    for declaration in [
+        "world alt { type id = u32; import id: func(); }",
+        "world alt { export get-name: func(); export GETNAME: func(); }",
+        "interface api { f: func(x: missing); }",
+        "interface api { record r { a: s } type s = option<r>; }",
+        "interface api { resource r; type h = own<r>; type b = borrow<h>; }",
+        "interface api { resource r; record data { x: borrow<r> } f: func() -> option<data>; }",
+        "interface api { resource r { constructor() -> u32; } }",
+        "interface api { type bad = map<tuple<u32, u32>, string>; }",
+        "interface api { type bad = tuple<>; }",
+        "interface api { use missing.{}; }",
+        "interface api { @unstable(feature = disabled) resource r { constructor(); } }",
+        "interface types { type item = string; }
+         interface mid { use types.{item}; }
+         interface leaf { use mid.{item}; }
+         world alt { export types; export leaf; }",
+    ] {
+        let source = format!("package ex:app; world main {{}} {declaration}");
+        assert!(
+            matches!(generate(&source, Some("main")), Err(WitGenError::Parse(_))),
+            "{source}"
+        );
+        assert_eq!(
+            wit_bindings(source.as_bytes(), "main").unwrap_err(),
+            WIT_PARSE,
+            "{source}"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_explicit_imports_precede_resource_methods_after_inclusion() {
+    const SOURCE: &str = "package ex:app;
+        world storage {
+            resource cursor { constructor(); next: func(); clear: static func(); }
+            import clone: func(input: cursor) -> option<cursor>;
+            export close: func(c: cursor);
+        }
+        world renamed { include storage with { cursor as position } }";
+    for selector in ["storage", "renamed"] {
+        compare_port(SOURCE, selector, &generate(SOURCE, Some(selector)).unwrap());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_emission_limits_apply_only_to_reachable_interfaces() {
+    const SOURCE: &str = "package ex:app;
+        interface extended { flags bits { on, off } record data { bytes: list<u8> } }
+        interface unused { resource item; type alias = item; type view = borrow<alias>; }
+        world inline { import local: interface { use extended.{bits}; } }
+        world flags-user { import extended; }
+        world main { export extended; export run: func(); }";
+    compare_port(SOURCE, "main", &generate(SOURCE, Some("main")).unwrap());
+    for selector in ["inline", "flags-user"] {
+        assert!(matches!(
+            generate(SOURCE, Some(selector)),
+            Err(WitGenError::Unsupported { .. })
+        ));
+        assert_eq!(
+            wit_bindings(SOURCE.as_bytes(), selector).unwrap_err(),
+            WIT_UNSUPPORTED
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_resources_resolve_through_plain_aliases() {
+    let source = "package ex:app;
+        interface store {
+            resource cursor;
+            type position = cursor;
+            fetch: func(read: borrow<position>) -> own<position>;
+        }
+        world main { import store; }";
+    compare_port(source, "", &generate(source, None).unwrap());
+}
+
+/// The upstream directory also contains multi-file packages. The Nexus
+/// entry points take one UTF-8 source, so exercise every standalone file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "set VESPER_WIT_UI to the wit-parser 0.261.0 tests/ui directory"]
+fn upstream_wit_single_sources() {
+    use std::{env, fs};
+    const FILES: usize = 222;
+    const EXPECTED: (usize, usize, usize, usize) = (44, 163, 38, 21);
+    let root = PathBuf::from(env::var_os("VESPER_WIT_UI").expect("wit-parser tests/ui"));
+    let mut files = Vec::new();
+    for dir in [root.clone(), root.join("parse-fail")] {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "wit") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    assert_eq!(files.len(), FILES);
+    let (mut accepted, mut parse, mut world, mut unsupported) = (0, 0, 0, 0);
+    for path in files {
+        let source = fs::read_to_string(&path).unwrap();
+        let mut resolve = wit_parser::Resolve::default();
+        let mut cases = vec![String::new()];
+        if let Ok(id) = resolve.push_source("input.wit", &source) {
+            cases.extend(resolve.packages[id].worlds.keys().cloned());
+        }
+        for selector in &cases {
+            let selected = (!selector.is_empty()).then_some(selector.as_str());
+            let status = match generate(&source, selected) {
+                Ok(expected) => {
+                    compare_port(&source, selector, &expected);
+                    accepted += 1;
+                    continue;
+                }
+                Err(WitGenError::Parse(_)) => {
+                    parse += 1;
+                    WIT_PARSE
+                }
+                Err(WitGenError::World(_)) => {
+                    world += 1;
+                    WIT_WORLD
+                }
+                Err(WitGenError::Unsupported { .. }) => {
+                    unsupported += 1;
+                    WIT_UNSUPPORTED
+                }
+                Err(error) => panic!("{path:?} {selector:?}: {error}"),
+            };
+            assert_eq!(
+                wit_bindings(source.as_bytes(), selector).unwrap_err(),
+                status,
+                "{path:?} {selector:?}"
+            );
+            for emit in [wit_vesper, wit_rust] {
+                assert_eq!(
+                    emit(source.as_bytes(), selector),
+                    Err(status),
+                    "{path:?} {selector:?}"
+                );
+            }
+        }
+    }
+    assert_eq!((accepted, parse, world, unsupported), EXPECTED);
+}
+
 fn golden(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")

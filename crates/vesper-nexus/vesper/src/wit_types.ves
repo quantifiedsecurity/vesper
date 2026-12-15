@@ -3,7 +3,7 @@
 use self::binary::{Cursor, named};
 use self::module::{same};
 use self::wit::{
-    Document, Member, check, item, scope, eat, expect, ident, PARSE, UNSUPPORTED, COLLISION,
+    Document, Member, check, item, scope, eat, expect, ident, PARSE, UNSUPPORTED, COLLISION, FLAGS,
     TOO_LARGE, NONE, RESOURCE, RECORD, VARIANT, USE, OPEN, CLOSE, COLON, COMMA, LPAREN, RPAREN,
     SPACE, LF, TAB, CR, DASH, UNDERSCORE, UPPER_A, UPPER_Z, LOWER_A, LOWER_Z, comment, ALIAS,
     MAX_OUTPUT, contains, type_name, token, IDENT, FUNCTION, type_reference
@@ -232,6 +232,22 @@ pub fn lookup(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u6
     Fail::raise(PARSE)
 }
 
+// An alias of a resource can be named inside a handle. An alias of
+// own<r> or borrow<r> denotes a handle, not the underlying resource.
+pub fn resource_type(in b: Slice[u8], in doc: Document, id: u64) -> Member eff [Fail[u64]] {
+    let mut m = item(in doc, id);
+    for i in 0..doc.items.len() {
+        if m.kind == RESOURCE {
+            return m;
+        }
+        let mut body = m.body;
+        check(m.kind == ALIAS && m.extension != FLAGS && body.end == body.pos +% 1);
+        let source = lookup(in b, in doc, m.owner, ident(in doc, inout body));
+        m = item(in doc, source);
+    }
+    Fail::raise(PARSE)
+}
+
 copy struct Dependent {
     member: u64,
     next: u64
@@ -249,6 +265,9 @@ fn dependencies(
 ) -> u64 eff [Fail[u64]] {
     let m = item(in doc, id);
     let start = edges.len();
+    if m.extension == FLAGS {
+        return 0;
+    }
     let mut depth: u64 = 0;
     let mut c = m.body;
     while c.pos < c.end {
@@ -286,6 +305,9 @@ fn expose(
     }
     seen.try_set(id, true);
     let m = item(in doc, id);
+    if m.extension == FLAGS {
+        return Fail::raise(UNSUPPORTED);
+    }
     let mut c = m.body;
     let mut nesting: u64 = 0;
     while c.pos < c.end {
@@ -321,6 +343,9 @@ pub fn visible(
     }
     for id in order {
         if seen.try_get(id).unwrap_or(false) {
+            if item(in doc, id).extension == FLAGS {
+                return Fail::raise(UNSUPPORTED);
+            }
             result.push(id);
         }
     }
@@ -453,8 +478,7 @@ fn type_arg(
     if borrow || named(in b, name, in "own") {
         expect(in doc, inout c, OPEN);
         let id = lookup(in b, in doc, owner, ident(in doc, inout c));
-        let res = item(in doc, id);
-        check(res.kind == RESOURCE);
+        let res = resource_type(in b, in doc, id);
         expect(in doc, inout c, CLOSE);
         path(in b, in doc, at, res, target, inout dst);
         return if borrow { BORROW } else { LINEAR };

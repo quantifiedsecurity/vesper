@@ -1,0 +1,323 @@
+// Validate names and signatures before selecting a world. A package
+// can contain several worlds or only interface declarations.
+use self::binary::{Cursor, named};
+use self::module::{same};
+use self::wit_emit::{plan};
+use self::wit_types::{lookup, resource_type, declaration_order};
+use self::wit::{
+    Document, Member, Scope, scope, item, token, eat, expect, ident, check, contains, MAX_ITEMS,
+    TOO_LARGE, NUMBER, ZERO, RADIX, INLINE_EXPORT, RESOURCE, RECORD, ENUM, VARIANT, USE, ALIAS,
+    FUNCTION, CONSTRUCTOR, METHOD, STATIC, IMPORT, EXPORT, IMPORT_FUNC, EXPORT_FUNC, GETTER, SETTER,
+    INLINE, FLAGS, DEPENDENCY, IDENT, KEYWORD, LOWER_A, UPPER_A, UPPER_Z, DASH, LPAREN, RPAREN,
+    OPEN, CLOSE, COLON, COMMA, UNDERSCORE
+};
+
+const MAX_FLAGS: u64 = 32;
+const MAX_TYPE_DEPTH: u64 = 100;
+const MAX_LIST_SIZE: u64 = 0xffffffff;
+const MAP_KEYS: Str = "bool u8 u16 u32 u64 s8 s16 s32 s64 char string";
+const PRIMITIVES: Str = "bool u8 u16 u32 u64 s8 s16 s32 s64 char string f32 f64 error-context";
+const ASYNC_TYPES: Str = "future stream";
+const OPTION: Str = "option";
+const LIST: Str = "list";
+const MAP: Str = "map";
+const TUPLE: Str = "tuple";
+const OWN: Str = "own";
+const BORROW: Str = "borrow";
+const RESULT: Str = "result";
+
+fn canonical(in b: Slice[u8], inout word: Cursor) -> u8 {
+    while word.pos < word.end {
+        let ch = b.try_get(word.pos).unwrap_or(0);
+        word.pos = word.pos +% 1;
+        if ch != DASH {
+            return if ch >= UPPER_A && ch <= UPPER_Z {
+                ch +% (LOWER_A -% UPPER_A)
+            } else {
+                ch
+            };
+        }
+    }
+    0
+}
+
+fn equivalent(in b: Slice[u8], first: Cursor, second: Cursor) -> bool {
+    let mut x = first;
+    let mut y = second;
+    while x.pos < x.end && y.pos < y.end {
+        let left = canonical(in b, inout x);
+        let right = canonical(in b, inout y);
+        if left != right {
+            return false;
+        }
+    }
+    x.pos == x.end && y.pos == y.end
+}
+
+fn method(m: Member) -> bool {
+    m.kind >= CONSTRUCTOR && m.kind <= STATIC
+}
+
+fn conflict(in b: Slice[u8], first: Member, second: Member) -> bool {
+    if first.kind == DEPENDENCY || second.kind == DEPENDENCY {
+        return false;
+    }
+    if first.kind == IMPORT
+        || first.kind == EXPORT
+        || second.kind == IMPORT
+        || second.kind == EXPORT
+    {
+        return first.kind == second.kind && first.target == second.target;
+    }
+    if method(first) != method(second)
+        || (first.kind == EXPORT_FUNC) != (second.kind == EXPORT_FUNC)
+        || !equivalent(in b, first.name, second.name)
+    {
+        return false;
+    }
+    if method(first) && !equivalent(in b, first.prefix, second.prefix) {
+        return false;
+    }
+    let pair = (first.extension == GETTER && second.extension == SETTER)
+        || (second.extension == GETTER && first.extension == SETTER);
+    !(pair && first.kind == second.kind && same(in b, first.name, second.name))
+}
+
+fn names(in b: Slice[u8], in doc: Document, s: Scope) eff [Fail[u64]] {
+    for i in s.members.pos..s.members.end {
+        let m = item(in doc, i);
+        if method(m) && m.kind != CONSTRUCTOR {
+            check(!equivalent(in b, m.name, m.prefix));
+        }
+        for j in s.members.pos..i {
+            check(!conflict(in b, item(in doc, j), m));
+        }
+        if m.extension == SETTER {
+            let mut found = false;
+            for j in s.members.pos..s.members.end {
+                let other = item(in doc, j);
+                if other.kind == m.kind
+                    && other.extension == GETTER
+                    && same(in b, m.name, other.name)
+                    && same(in b, m.prefix, other.prefix)
+                {
+                    found = true;
+                    break;
+                }
+            }
+            check(found);
+        }
+    }
+}
+
+// In declaration order every named dependency has already been
+// checked. Keep borrow containment for validating indirect results.
+fn read_type(
+    in b: Slice[u8],
+    in doc: Document,
+    inout c: Cursor,
+    owner: u64,
+    in borrowed: Slice[bool],
+    depth: u64
+) -> bool eff [Fail[u64]] {
+    check(depth < MAX_TYPE_DEPTH);
+    let t = token(in doc, c);
+    if eat(in doc, inout c, IDENT) {
+        let target = lookup(in b, in doc, owner, t.text);
+        return borrowed.try_get(target).unwrap_or(false);
+    }
+    expect(in doc, inout c, KEYWORD);
+    let word = t.text;
+    if contains(in PRIMITIVES, in b[word.pos..word.end]) {
+        return false;
+    }
+    let borrow = named(in b, word, in BORROW);
+    if borrow || named(in b, word, in OWN) {
+        expect(in doc, inout c, OPEN);
+        let id = lookup(in b, in doc, owner, ident(in doc, inout c));
+        let _ = resource_type(in b, in doc, id);
+        expect(in doc, inout c, CLOSE);
+        return borrow;
+    }
+    let result = named(in b, word, in RESULT);
+    let optional = result || contains(in ASYNC_TYPES, in b[word.pos..word.end]);
+    if !eat(in doc, inout c, OPEN) {
+        check(optional);
+        return false;
+    }
+    let nested = depth +% 1;
+    if named(in b, word, in TUPLE) {
+        let mut found = false;
+        loop {
+            if read_type(in b, in doc, inout c, owner, in borrowed, nested) {
+                found = true;
+            }
+            if !eat(in doc, inout c, COMMA) || token(in doc, c).kind == CLOSE {
+                break;
+            }
+        }
+        expect(in doc, inout c, CLOSE);
+        return found;
+    }
+    let map = named(in b, word, in MAP);
+    let list = named(in b, word, in LIST);
+    check(optional || map || list || named(in b, word, in OPTION));
+    let mut found = false;
+    let omitted = result && eat(in doc, inout c, UNDERSCORE);
+    if map {
+        let key = token(in doc, c);
+        check(key.kind == KEYWORD && contains(in MAP_KEYS, in b[key.text.pos..key.text.end]));
+        c.pos = c.pos +% 1;
+    } else if !omitted {
+        found = read_type(in b, in doc, inout c, owner, in borrowed, nested);
+    }
+    if map || omitted || (result && token(in doc, c).kind == COMMA) {
+        expect(in doc, inout c, COMMA);
+        if read_type(in b, in doc, inout c, owner, in borrowed, nested) {
+            found = true;
+        }
+    } else if list && eat(in doc, inout c, COMMA) {
+        let size = token(in doc, c).text;
+        expect(in doc, inout c, NUMBER);
+        let mut value: u64 = 0;
+        for i in size.pos..size.end {
+            value = value *% RADIX +% widen_u64(b.try_get(i).unwrap_or(ZERO) -% ZERO);
+            check(value <= MAX_LIST_SIZE);
+        }
+    }
+    expect(in doc, inout c, CLOSE);
+    found
+}
+
+copy struct Fields {
+    count: u64,
+    borrowed: bool
+}
+
+fn fields(
+    in b: Slice[u8],
+    in doc: Document,
+    inout body: Cursor,
+    m: Member,
+    params: bool,
+    in borrowed: Slice[bool]
+) -> Fields eff [Fail[u64]] {
+    let mut names = ChunkSeq::new[Cursor]();
+    let mut found = false;
+    while body.pos < body.end && (!params || token(in doc, body).kind != RPAREN) {
+        let name = ident(in doc, inout body);
+        for other in names.as_slice() {
+            check(!equivalent(in b, name, other));
+        }
+        if names.len() >= MAX_ITEMS {
+            return Fail::raise(TOO_LARGE);
+        }
+        names.push(name);
+        if params || m.kind == RECORD {
+            expect(in doc, inout body, COLON);
+            if read_type(in b, in doc, inout body, m.owner, in borrowed, 0) {
+                found = true;
+            }
+        } else if m.kind == VARIANT && eat(in doc, inout body, LPAREN) {
+            if read_type(in b, in doc, inout body, m.owner, in borrowed, 0) {
+                found = true;
+            }
+            expect(in doc, inout body, RPAREN);
+        }
+        if !eat(in doc, inout body, COMMA) {
+            break;
+        }
+    }
+    Fields { count: names.len(), borrowed: found }
+}
+
+fn signature(
+    in b: Slice[u8],
+    in doc: Document,
+    m: Member,
+    in borrowed: Slice[bool]
+) eff [Fail[u64]] {
+    if m.extension == INLINE {
+        return;
+    }
+    let mut c = m.body;
+    expect(in doc, inout c, LPAREN);
+    let args = fields(in b, in doc, inout c, m, true, in borrowed);
+    expect(in doc, inout c, RPAREN);
+    let returns = c.pos != c.end;
+    if m.extension == GETTER {
+        check(args.count == 0 && returns);
+    } else if m.extension == SETTER {
+        check(args.count == 1);
+    }
+    if !returns {
+        return;
+    }
+    expect(in doc, inout c, DASH);
+    expect(in doc, inout c, CLOSE);
+    if m.extension == SETTER || m.kind == CONSTRUCTOR {
+        let mut args = c;
+        check(named(in b, token(in doc, args).text, in RESULT));
+        expect(in doc, inout args, KEYWORD);
+        expect(in doc, inout args, OPEN);
+        if m.extension == SETTER {
+            expect(in doc, inout args, UNDERSCORE);
+            expect(in doc, inout args, COMMA);
+        } else {
+            check(same(in b, ident(in doc, inout args), m.prefix));
+        }
+    }
+    check(!read_type(in b, in doc, inout c, m.owner, in borrowed, 0));
+    check(c.pos == c.end);
+}
+
+pub fn validate(in b: Slice[u8], in doc: Document) eff [Fail[u64]] {
+    let mut members = ChunkSeq::new[u64]();
+    let mut borrowed = ChunkSeq::new[bool]();
+    for i in 0..doc.items.len() {
+        let m = item(in doc, i);
+        if m.kind == USE || m.kind == DEPENDENCY {
+            if m.body.pos != m.body.end {
+                let _ = lookup(in b, in doc, m.target, m.body);
+            }
+        } else if (m.kind >= RECORD && m.kind <= VARIANT) || m.kind == ALIAS {
+            members.push(i);
+        }
+        borrowed.push(false);
+    }
+    let order = declaration_order(in b, in doc, in members.as_slice());
+    for id in order.as_slice() {
+        let m = item(in doc, id);
+        let mut body = m.body;
+        if m.kind == ALIAS && m.extension != FLAGS {
+            let found = read_type(in b, in doc, inout body, m.owner, in borrowed.as_slice(), 0);
+            borrowed.try_set(id, found);
+        } else {
+            let info = fields(in b, in doc, inout body, m, false, in borrowed.as_slice());
+            if m.kind == ENUM || m.kind == VARIANT {
+                check(info.count > 0);
+            }
+            if m.extension == FLAGS {
+                check(info.count <= MAX_FLAGS);
+            }
+            borrowed.try_set(id, info.borrowed);
+        }
+        check(body.pos == body.end);
+    }
+    for id in 0..doc.scopes.len() {
+        let s = scope(in doc, id);
+        names(in b, in doc, s);
+        let mut exports = false;
+        for i in s.members.pos..s.members.end {
+            let m = item(in doc, i);
+            exports = exports || m.kind == EXPORT || m.extension == INLINE_EXPORT;
+            if m.kind == FUNCTION || method(m) || m.kind == IMPORT_FUNC || m.kind == EXPORT_FUNC {
+                signature(in b, in doc, m, in borrowed.as_slice());
+            }
+        }
+        // Preparing the selected world checks its own dependency graph.
+        if exports && id != doc.selected {
+            let _ = plan(in doc, id);
+        }
+    }
+}
