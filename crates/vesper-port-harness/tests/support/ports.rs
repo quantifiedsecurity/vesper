@@ -160,7 +160,6 @@ pub const PORTS: &[Port] = &[
     ),
     ("vesper-quarry", "quarry", VESPER, None, B),
     ("vesper-resonance", "resonance", VESPER, None, B),
-    ("vesper-semver", "semver", VESPER, None, B),
     (
         "vesper-serde",
         "serde",

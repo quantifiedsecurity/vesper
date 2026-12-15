@@ -705,13 +705,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-semver": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = ["//packages/vesper-std/core:package"],
-        ),
-    ],
     "crates/vesper-serde": [
         struct(
             name = "port_package",

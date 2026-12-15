@@ -1,12 +1,6 @@
-# Source interfaces and release-version policy
+# @vesper/semver: source interfaces and release-version policy
 
-> **Flipped (port wave P1 lane 15, [#912](https://github.com/robot-head/vesper/issues/912); default 2026-11-30, [#4279](https://github.com/robot-head/vesper/issues/4279)).**
-> `compare`, `Projection::is_subset_of` and `check_release` run the Vesper
-> port in `vesper/` (`@vesper/semver`); the package has no Rust
-> implementation. The port runs 1.5-2.3x the Rust code, and the owner waived
-> the 1.5x bar. The compiler links the frozen Rust seed copy `seed/` (package
-> `vesper-semver-seed`, which holds the Rust engine). See
-> [the lane report](../../docs/parallel-results/port-p1-semver.md).
+> **Vesper only (2026-12-15):** the Rust crate `vesper-semver` is deleted (#7820). This package is the implementation; `vesper semver` is `@vesper/tool-semver` over `@vesper/semver-core`. The Rust tests are replayed from `tests/goldens/semver` (recorded once at `rust-compiler-final`, see `docs/maintenance/record-and-replay.md`). The text below describes the behavior the functions keep; the Rust API names are historical.
 
 `compare(old, new)` conservatively classifies the supported source-interface fragment as patch, minor, major or unknown. Its compatibility result remains independent of package version numbers. See [package workflows](../../docs/package-workflows.md) for the interface fragment and its limits.
 
