@@ -1,0 +1,84 @@
+// KVM_INTERRUPT targets a userspace interrupt controller. Coalesce each
+// device's interrupts until the guest clears its MMIO InterruptStatus.
+use super::trace::{Driver, inject};
+
+pub const EXIT_IRQ_WINDOW_OPEN: u32 = 7;
+const KVM_INTERRUPT: u64 = 0x4004ae86;
+const BASE_VECTOR: u32 = 0x40;
+const DEVICE_COUNT: u32 = 4;
+// The first byte of kvm_run after exit_reason is ready_for_interrupt_injection.
+const READY_MASK: u32 = 0xff;
+const REQUEST_WINDOW_BYTES: u64 = 1;
+
+pub copy struct Irqs {
+    pub delivered: u32,
+    pub window: bool,
+}
+
+fn select_vector(inout irqs: Irqs, lines: u32, ready: bool) -> Option[u32] {
+    irqs.delivered = irqs.delivered & lines;
+    let pending = lines & ~irqs.delivered;
+    irqs.window = pending != 0;
+    if ready && irqs.window {
+        for i in 0..DEVICE_COUNT {
+            let line: u32 = 1 << i;
+            if (pending & line) != 0 {
+                irqs.delivered = irqs.delivered | line;
+                irqs.window = pending != line;
+                return Option::Some(BASE_VECTOR +% i);
+            }
+        }
+    }
+    Option::None
+}
+
+pub fn deliver(
+    inout host: Driver,
+    inout irqs: Irqs,
+    fd: i32,
+    area: u64,
+    flags: u32,
+    lines: u32
+) -> bool eff [Ffi[KvmHost]] {
+    match select_vector(inout irqs, lines, (flags & READY_MASK) != 0) {
+        Option::Some(vector) => {
+            let value = KvmInterrupt { irq: vector };
+            if !inject(inout host, fd, KVM_INTERRUPT, in value) {
+                return false;
+            }
+        },
+        Option::None => {},
+    }
+    // Update only request_interrupt_window, preserving immediate_exit.
+    let request: u64 = if irqs.window { 1 } else { 0 };
+    let _ = KvmHost::store(area, in request, REQUEST_WINDOW_BYTES);
+    true
+}
+
+test {
+    fn test_irq_window_coalesces_and_rearms_after_ack() -> bool {
+        let mut irqs = Irqs { delivered: 0, window: false };
+        if select_vector(inout irqs, 9, false) != Option::None || !irqs.window {
+            return false;
+        }
+        if select_vector(inout irqs, 9, true) != Option::Some(0x40) || !irqs.window {
+            return false;
+        }
+        if select_vector(inout irqs, 9, true) != Option::Some(0x43) || irqs.window {
+            return false;
+        }
+        if select_vector(inout irqs, 9, true) != Option::None || irqs.window {
+            return false;
+        }
+        if select_vector(inout irqs, 8, false) != Option::None || irqs.window {
+            return false;
+        }
+        if select_vector(inout irqs, 9, true) != Option::Some(0x40) || irqs.window {
+            return false;
+        }
+        if select_vector(inout irqs, 2, false) != Option::None || !irqs.window {
+            return false;
+        }
+        select_vector(inout irqs, 0, true) == Option::None && !irqs.window
+    }
+}

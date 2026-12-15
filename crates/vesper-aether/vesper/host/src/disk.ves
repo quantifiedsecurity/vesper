@@ -1,0 +1,67 @@
+// One ephemeral virtio-blk device. Requests and flushes affect private
+// memory only. No guest operation has a host file descriptor.
+use @vesper/aether-block::{
+    BlkState, blk_state_new, blk_activate, blk_device_features, blk_config_space, blk_request,
+    BLK_CONFIG_BYTES, BLK_SECTOR_BYTES
+};
+
+pub const SERIAL: Str = "Aether RAM disk";
+pub const DISK_LIMIT: u64 = 268435456;
+
+pub struct Disk {
+    pub r#state: BlkState,
+    pub data: ChunkSeq[u8],
+    pub durable: ChunkSeq[u8],
+    pub config: ChunkSeq[u8],
+    pub offered: u64,
+}
+
+pub fn valid_disk(size: u64) -> bool {
+    size > 0 && size <= DISK_LIMIT && size % BLK_SECTOR_BYTES == 0
+}
+
+pub fn disk_new(sink image: ChunkSeq[u8], read_only: bool, queues: u16, in id: Slice[u8]) -> Disk {
+    let state = blk_state_new(read_only, in id, queues);
+    let offered = blk_device_features(in state);
+    let mut durable = ChunkSeq::new[u8]();
+    durable.extend(in image.as_slice());
+    let mut config = ChunkSeq::new[u8]();
+    if valid_disk(image.len()) {
+        config.resize(BLK_CONFIG_BYTES, 0);
+        let _ = blk_config_space(image.len(), read_only, queues, inout config.as_slice_mut());
+    }
+    Disk { state, data: image, durable, config, offered }
+}
+
+pub fn activate(inout disk.{state}: Disk, features: u64) {
+    blk_activate(inout disk.state, features);
+}
+
+pub fn request(
+    inout disk.{state, data, durable}: Disk,
+    queue: u16,
+    in bytes: Slice[u8],
+    inout response: Slice[u8]
+) -> bool {
+    let size = response.len();
+    let count = blk_request(
+        inout disk.state,
+        inout disk.data.as_slice_mut(),
+        inout disk.durable.as_slice_mut(),
+        queue,
+        in bytes,
+        size,
+        inout response
+    );
+    count == size
+}
+
+test {
+    fn test_disk_requires_whole_sectors() -> bool {
+        valid_disk(BLK_SECTOR_BYTES)
+            && valid_disk(DISK_LIMIT)
+            && !valid_disk(0)
+            && !valid_disk(BLK_SECTOR_BYTES -% 1)
+            && !valid_disk(DISK_LIMIT +% BLK_SECTOR_BYTES)
+    }
+}

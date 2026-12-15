@@ -78,3 +78,108 @@ fn decode_matches_on_valid_and_mutated_encodings() {
         );
     }
 }
+
+#[cfg(feature = "vesper-port")]
+#[test]
+fn recording_construction_and_encoding_match() {
+    use crate::hotset::MAX_HOT_PAGES;
+
+    let mut rng = Rng(0x6972_b9a0_9e3c_30cb);
+    for case in 0..2000 {
+        let count = if case % 2 == 0 {
+            rng.below(512) as usize
+        } else {
+            u32::MAX as usize
+        };
+        let mut order: Vec<_> = (0..rng.below(320))
+            .map(|_| rng.below(count.max(1) as u64) as usize)
+            .collect();
+        if case % 5 == 0 {
+            order.push(count);
+        }
+        let limit = rng.below(128) as usize;
+        assert_eq!(
+            HotSet::new(count, &order),
+            HotSet::new_reference(count, &order)
+        );
+        let actual = HotSet::from_fault_order(count, &order, limit);
+        assert_eq!(
+            actual,
+            HotSet::from_fault_order_reference(count, &order, limit)
+        );
+        if let Ok(set) = actual {
+            assert_eq!(set.encode(), set.encode_reference());
+        }
+    }
+    // The reference checks the first fault after reaching the limit, and
+    // ignores the rest. An invalid count loses to an earlier invalid fault.
+    for count in [0, 8, u32::MAX as usize, usize::MAX] {
+        for limit in [0, 1, 2, usize::MAX] {
+            for order in [
+                &[3, 7, count][..],
+                &[3, 3, count],
+                &[3, count],
+                &[count],
+                &[],
+            ] {
+                assert_eq!(
+                    HotSet::from_fault_order(count, order, limit),
+                    HotSet::from_fault_order_reference(count, order, limit)
+                );
+            }
+        }
+    }
+    // A recording may span multiple bounded batches, even when the set
+    // itself is small. The raw constructor has a strict input limit.
+    let mut long = vec![7; MAX_HOT_PAGES];
+    long.extend([7, 3, 0, usize::MAX]);
+    for limit in [2, 3] {
+        assert_eq!(
+            HotSet::from_fault_order(8, &long, limit),
+            HotSet::from_fault_order_reference(8, &long, limit)
+        );
+    }
+    assert_eq!(HotSet::new(8, &long), HotSet::new_reference(8, &long));
+}
+
+#[cfg(all(feature = "vesper-port", target_pointer_width = "64"))]
+#[test]
+fn decoded_large_page_count_reencodes_without_narrowing() {
+    let mut bytes = b"AHS1".to_vec();
+    bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+    let set = HotSet::decode(&bytes, usize::MAX).unwrap();
+    assert_eq!(set.encode(), bytes);
+    assert_eq!(set.encode(), set.encode_reference());
+}
+
+#[cfg(feature = "vesper-port")]
+#[test]
+#[ignore = "benchmark, run in release with --ignored --nocapture"]
+fn abba_recording() {
+    use std::hint::black_box;
+    const PAGES: usize = 65_536;
+    const LIMIT: usize = 1024;
+
+    let mut rng = Rng(0xabc1_2345_df13_50d0);
+    let order: Vec<_> = (0..2048)
+        .map(|_| rng.below(PAGES as u64) as usize)
+        .collect();
+    let rust = || {
+        HotSet::from_fault_order_reference(PAGES, black_box(&order), LIMIT)
+            .unwrap()
+            .encode_reference()
+    };
+    let port = || {
+        HotSet::from_fault_order(PAGES, black_box(&order), LIMIT)
+            .unwrap()
+            .encode()
+    };
+    assert_eq!(rust(), port());
+    crate::port_abba::gate(
+        "recording",
+        || black_box(rust()).len() as u64,
+        || black_box(port()).len() as u64,
+    );
+}

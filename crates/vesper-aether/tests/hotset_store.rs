@@ -210,3 +210,47 @@ fn malformed_bundles_and_inputs_are_typed_errors() {
         Err(HotSetStoreError::ForeignSnapshot)
     ));
 }
+
+#[test]
+fn bundle_child_checks_precede_blob_decoding() {
+    use vesper_aether::hotset::MAX_HOT_PAGES;
+
+    let (_d, store) = store();
+    let slots = snapshot(&store, 1, 0x7000_0000);
+    let manifest = store
+        .put_blob(Domain::Artifact, &snapshot_manifest(&slots).unwrap())
+        .unwrap();
+    let tree = || {
+        let mut t = Tree::new(Domain::Artifact);
+        t.insert_file(MANIFEST_ENTRY, manifest.id, manifest.size, false)
+            .unwrap();
+        t
+    };
+    // One extra page exceeds the header allowance even at full capacity.
+    let too_many_bytes = MAX_HOT_PAGES * size_of::<u32>() + PAGE_BYTES;
+    let oversized = store
+        .put_blob(Domain::Artifact, &vec![0; too_many_bytes])
+        .unwrap();
+    let bundle = |name: &str| {
+        let mut t = tree();
+        t.insert_file(name, oversized.id, oversized.size, false)
+            .unwrap();
+        store.put_tree(&t).unwrap().id
+    };
+    assert!(matches!(
+        load_hot_sets(&store, &bundle("hotset-0"), &slots),
+        Err(HotSetStoreError::Oversized(name)) if name == "hotset-0"
+    ));
+    assert!(matches!(
+        load_hot_sets(&store, &bundle("hotset-5"), &slots),
+        Err(HotSetStoreError::UnknownSlot(5))
+    ));
+    let child = store.put_tree(&Tree::new(Domain::Artifact)).unwrap();
+    let mut nested = tree();
+    nested.insert_dir("hotset-0", child.id).unwrap();
+    let bundle = store.put_tree(&nested).unwrap();
+    assert!(matches!(
+        load_hot_sets(&store, &bundle.id, &slots),
+        Err(HotSetStoreError::UnexpectedEntry(name)) if name == "hotset-0"
+    ));
+}

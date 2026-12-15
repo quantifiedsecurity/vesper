@@ -1,5 +1,5 @@
 //! The Rust virtio-net device, kept only as the reference the Vesper
-//! device (`super::NetDevice`, `vesper/src/net.ves`) is checked against
+//! device (`super::NetDevice`, `vesper/net/src/lib.ves`) is checked against
 //! (src/port_reference_tests/net.rs).
 #![allow(dead_code)]
 

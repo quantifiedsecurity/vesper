@@ -137,6 +137,19 @@ pub struct KvmSlotPlan {
 }
 impl KvmSlotPlan {
     pub fn from_regions(vm_id: u64, regions: Vec<PlannedRegion>) -> Result<Self, PlanError> {
+        #[cfg(feature = "vesper-port")]
+        {
+            if let Some(error) = crate::binding::slot_plan_count(regions.len() as u64) {
+                return Err(error.into());
+            }
+            Ok(Self { vm_id, regions })
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        Self::from_regions_reference(vm_id, regions)
+    }
+
+    #[cfg(any(not(feature = "vesper-port"), test))]
+    fn from_regions_reference(vm_id: u64, regions: Vec<PlannedRegion>) -> Result<Self, PlanError> {
         if regions.is_empty() {
             return Err(PlanError::Empty);
         }
@@ -372,6 +385,44 @@ impl SnapshotMap {
         vm_id: u64,
         log_dirty_private: bool,
     ) -> Result<KvmSlotPlan, PlanError> {
+        #[cfg(feature = "vesper-port")]
+        {
+            use crate::port_types::SlotSource;
+            let slots: Vec<_> = self
+                .slots
+                .iter()
+                .map(|s| SlotSource {
+                    vm_id: s.slot.vm_id,
+                    slot: s.slot.slot_id,
+                    guest: s.guest.start(),
+                    host: s.host.start(),
+                    len: s.guest.byte_len(),
+                    shared: matches!(s.slot.permission, Permission::ReadOnlyCas { .. }),
+                })
+                .collect();
+            let empty = PlannedRegion {
+                slot: 0,
+                flags: 0,
+                guest_phys_addr: 0,
+                memory_size: 0,
+                userspace_addr: 0,
+            };
+            let mut regions = vec![empty; slots.len()];
+            let written =
+                crate::binding::slot_plan_restore(vm_id, log_dirty_private, &slots, &mut regions)?;
+            regions.truncate(written as usize);
+            Ok(KvmSlotPlan { vm_id, regions })
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        self.kvm_slot_plan_reference(vm_id, log_dirty_private)
+    }
+
+    #[cfg(any(not(feature = "vesper-port"), test))]
+    fn kvm_slot_plan_reference(
+        &self,
+        vm_id: u64,
+        log_dirty_private: bool,
+    ) -> Result<KvmSlotPlan, PlanError> {
         let regions: Vec<PlannedRegion> = self
             .slots
             .iter()
@@ -391,6 +442,105 @@ impl SnapshotMap {
         if regions.is_empty() {
             return Err(PlanError::UnknownVm { vm_id });
         }
-        KvmSlotPlan::from_regions(vm_id, regions)
+        KvmSlotPlan::from_regions_reference(vm_id, regions)
+    }
+}
+
+#[cfg(all(test, feature = "vesper-port"))]
+mod construction {
+    use super::*;
+    use crate::{CasPage, Limits, MemorySlot, PAGE_BYTES, PageMapping, SlotSnapshot};
+    use std::hint::black_box;
+    use vesper_loom_cas::{Domain, blob_id};
+
+    fn snapshot() -> SnapshotMap {
+        let object = blob_id(Domain::Artifact, &[7; PAGE_BYTES]);
+        let shared = Permission::ReadOnlyCas {
+            object,
+            object_len: PAGE_SIZE_4K,
+            offset: 0,
+        };
+        let page = PageMapping::ReadOnlyCas(CasPage {
+            object,
+            object_len: PAGE_SIZE_4K,
+            offset: 0,
+        });
+        let slots: Vec<_> = (0..128_u32)
+            .rev()
+            .map(|i| {
+                let vm_id = u64::from(i % 4);
+                let guest_start = u64::from(i / 4) * PAGE_SIZE_4K;
+                let private = i / 4 % 2 == 0;
+                SlotSnapshot {
+                    slot: MemorySlot {
+                        vm_id,
+                        slot_id: i,
+                        guest_start,
+                        host_virtual_start: (u64::from(i) + 1) * PAGE_SIZE_4K,
+                        byte_len: PAGE_SIZE_4K,
+                        permission: if private { Permission::Private } else { shared },
+                    },
+                    pages: vec![if private { PageMapping::Zero } else { page }],
+                }
+            })
+            .collect();
+        SnapshotMap::validate(&slots, Limits::default()).unwrap()
+    }
+
+    #[test]
+    fn selection_flags_and_plan_bounds_match_rust() {
+        let map = snapshot();
+        for vm in [0, 1, 2, 3, 4, u64::MAX] {
+            for dirty in [true, false] {
+                assert_eq!(
+                    map.kvm_slot_plan(vm, dirty),
+                    map.kvm_slot_plan_reference(vm, dirty)
+                );
+            }
+        }
+        let region = map.kvm_slot_plan(0, false).unwrap().regions[0];
+        for count in [0, 1, MAX_PLAN_REGIONS, MAX_PLAN_REGIONS + 1] {
+            assert_eq!(
+                KvmSlotPlan::from_regions(0, vec![region; count]),
+                KvmSlotPlan::from_regions_reference(0, vec![region; count])
+            );
+        }
+        let slot = crate::port_types::SlotSource {
+            vm_id: 1,
+            slot: 2,
+            guest: 0,
+            host: 4096,
+            len: 4096,
+            shared: false,
+        };
+        let mut short = [region];
+        assert_eq!(
+            crate::binding::slot_plan_restore(1, true, &[slot, slot], &mut short),
+            Err(crate::port_types::SlotError::TooManyRegions { count: 2, max: 1 })
+        );
+        assert_eq!(short, [region]);
+    }
+
+    #[test]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
+    fn abba_slot_construction() {
+        let map = snapshot();
+        let run = |port: bool| {
+            let mut total = 0;
+            for vm in 0..4 {
+                for dirty in [false, true] {
+                    let plan = if port {
+                        map.kvm_slot_plan(vm, dirty)
+                    } else {
+                        map.kvm_slot_plan_reference(vm, dirty)
+                    }
+                    .unwrap();
+                    total += black_box(plan).regions.len() as u64;
+                }
+            }
+            total
+        };
+        assert_eq!(run(false), run(true));
+        crate::port_abba::gate("slot_construction", || run(false), || run(true));
     }
 }

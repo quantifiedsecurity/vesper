@@ -391,3 +391,17 @@ mod actual_cas {
         assert_eq!(map(&[ro(1, 4096, p)]).unwrap_err(), Error::InvalidIdentity);
     }
 }
+
+#[test]
+fn touching_guest_and_host_ranges_are_distinct_in_both_input_orders() {
+    let a = private(1, 0, 0, PAGE_SIZE_4K, vec![PageMapping::Zero]);
+    let b = private(
+        1,
+        1,
+        PAGE_SIZE_4K,
+        2 * PAGE_SIZE_4K,
+        vec![PageMapping::Zero],
+    );
+    assert_eq!(map(&[a.clone(), b.clone()]).unwrap().slot_count(), 2);
+    assert_eq!(map(&[b, a]).unwrap().slot_count(), 2);
+}

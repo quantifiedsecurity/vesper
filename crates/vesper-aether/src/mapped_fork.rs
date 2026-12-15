@@ -187,17 +187,8 @@ impl SnapshotResumeTicket {
         clone: &mut MappedClone,
         entropy: CloneEntropy,
     ) -> Result<ReseededVaultEpoch, Box<(MappedForkError, SnapshotResumeTicket)>> {
-        if clone.epoch != self.fork_epoch_id() || clone.generation != self.generation() {
-            return Err(Box::new((
-                MappedForkError::Fork(ForkError::TicketMismatch),
-                self,
-            )));
-        }
-        if clone.reseeded {
-            return Err(Box::new((
-                MappedForkError::Fork(ForkError::AlreadyReseeded),
-                self,
-            )));
+        if let Err(error) = self.validate_clone(clone.epoch, clone.generation, clone.reseeded) {
+            return Err(Box::new((MappedForkError::Fork(error), self)));
         }
         let wire = self
             .wire(clone.host_tsc_khz, clone.virtio_mmio_count)

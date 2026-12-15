@@ -58,6 +58,19 @@ pub struct HotSet {
 
 impl HotSet {
     pub fn new(page_count: usize, indices: &[usize]) -> Result<Self, HotSetError> {
+        #[cfg(feature = "vesper-port")]
+        {
+            if indices.len() > MAX_HOT_PAGES || page_count > u32::MAX as usize {
+                return Err(HotSetError::TooMany);
+            }
+            Self::from_fault_order(page_count, indices, indices.len())
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        Self::new_reference(page_count, indices)
+    }
+
+    #[cfg(any(test, not(feature = "vesper-port")))]
+    pub(crate) fn new_reference(page_count: usize, indices: &[usize]) -> Result<Self, HotSetError> {
         if indices.len() > MAX_HOT_PAGES || page_count > u32::MAX as usize {
             return Err(HotSetError::TooMany);
         }
@@ -75,6 +88,57 @@ impl HotSet {
         order: &[usize],
         limit: usize,
     ) -> Result<Self, HotSetError> {
+        #[cfg(feature = "vesper-port")]
+        {
+            // A recording can be arbitrarily long. Seed each bounded batch
+            // with earlier distinct pages, which already won their places.
+            let limit = limit.min(MAX_HOT_PAGES);
+            let mut pages = vec![0u64; limit.min(order.len())];
+            let mut used = 0;
+            let mut words = Vec::new();
+            // Keep a short prefix cheap when the caller needs only a few
+            // pages. Grow the input window when faults keep repeating.
+            const WINDOW_GROWTH: usize = 2;
+            let mut window = (limit * WINDOW_GROWTH).clamp(1, MAX_HOT_PAGES);
+            let mut rest = order;
+            while !rest.is_empty() {
+                let (batch, tail) = rest.split_at(window.min(rest.len()));
+                rest = tail;
+                window = (window * WINDOW_GROWTH).min(MAX_HOT_PAGES);
+                words.clear();
+                words.extend_from_slice(&pages[..used]);
+                words.extend(batch.iter().map(|&index| index as u64));
+                let (count, done) = crate::binding::hotset_record(
+                    page_count as u64,
+                    limit as u64,
+                    &words,
+                    &mut pages,
+                )?;
+                used = count as usize;
+                if done {
+                    break;
+                }
+            }
+            // The reference validates the visited faults before checking
+            // that the page count fits the constructor's platform limit.
+            if page_count > u32::MAX as usize {
+                return Err(HotSetError::TooMany);
+            }
+            Ok(Self {
+                page_count,
+                pages: pages[..used].iter().map(|&p| p as usize).collect(),
+            })
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        Self::from_fault_order_reference(page_count, order, limit)
+    }
+
+    #[cfg(any(test, not(feature = "vesper-port")))]
+    pub(crate) fn from_fault_order_reference(
+        page_count: usize,
+        order: &[usize],
+        limit: usize,
+    ) -> Result<Self, HotSetError> {
         let mut seen = std::collections::BTreeSet::new();
         let mut first = Vec::new();
         for &i in order {
@@ -88,7 +152,7 @@ impl HotSet {
                 first.push(i);
             }
         }
-        Self::new(page_count, &first)
+        Self::new_reference(page_count, &first)
     }
     pub fn page_count(&self) -> usize {
         self.page_count
@@ -143,6 +207,21 @@ impl HotSet {
     /// `"AHS1" || page_count (LE u64) || count (LE u32) || count × index
     /// (LE u32)`, indices strictly increasing.
     pub fn encode(&self) -> Vec<u8> {
+        #[cfg(feature = "vesper-port")]
+        {
+            let pages: Vec<_> = self.pages.iter().map(|&index| index as u64).collect();
+            let mut out = vec![0u8; HEADER_BYTES + INDEX_BYTES * pages.len()];
+            let written = crate::binding::hotset_encode(self.page_count as u64, &pages, &mut out)
+                .expect("a constructed hot set is canonical");
+            assert_eq!(written as usize, out.len());
+            out
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        self.encode_reference()
+    }
+
+    #[cfg(any(test, not(feature = "vesper-port")))]
+    pub(crate) fn encode_reference(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(HEADER_BYTES + INDEX_BYTES * self.pages.len());
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&(self.page_count as u64).to_le_bytes());

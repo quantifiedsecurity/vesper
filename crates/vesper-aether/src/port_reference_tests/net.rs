@@ -1,4 +1,4 @@
-//! The Vesper virtio-net device (`vesper/src/net.ves`) against the Rust
+//! The Vesper virtio-net device (`vesper/net/src/lib.ves`) against the Rust
 //! reference device (`src/devices/net/reference.rs`), both behind the real
 //! MMIO transport and split/packed rings driven by `tests/common`'s driver:
 //! a randomized differential over host frames, guest receive buffers

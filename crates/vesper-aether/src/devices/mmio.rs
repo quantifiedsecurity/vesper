@@ -35,7 +35,7 @@
 //!
 //! The register file itself (every register's decode, the status state
 //! machine, feature negotiation and the counters) is Vesper
-//! (vesper/src/mmio.ves, SH6 lane 14, #1409); this side keeps the device
+//! (vesper/mmio/src/lib.ves, SH6 lane 14, #1409); this side keeps the device
 //! model, the live rings and guest memory. The Rust register file it
 //! replaced is kept only as the unit tests' reference
 //! (src/devices/mmio/reference.rs).
@@ -340,7 +340,7 @@ struct ActiveQueue {
 }
 
 /// Register-access results of the Vesper register file
-/// (vesper/src/mmio.ves): the kind in the low byte, a payload above it.
+/// (vesper/mmio/src/lib.ves): the kind in the low byte, a payload above it.
 mod access {
     pub const OK: u8 = 0;
     pub const DO_CONFIG: u8 = 1;
@@ -424,7 +424,7 @@ fn access_error(code: u64, offset: u64, len: usize, value: u32, from: u32) -> Mm
 ///
 /// The register file (selectors, feature negotiation, the status machine,
 /// per-queue registers, interrupt status, configuration generation and the
-/// counters) is the Vesper port's state (vesper/src/mmio.ves); this side
+/// counters) is the Vesper port's state (vesper/mmio/src/lib.ves); this side
 /// keeps the device model, the live rings and the guest memory accesses.
 #[derive(Debug)]
 pub struct MmioTransport<D: VirtioDevice> {

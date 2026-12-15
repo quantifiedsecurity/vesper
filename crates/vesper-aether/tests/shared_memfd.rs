@@ -269,6 +269,85 @@ fn hot_set_prefetch_removes_first_touch_faults() {
 }
 
 #[test]
+fn mixed_prefetch_retries_preserve_existing_pages_and_fill_gaps() {
+    if !available("mixed_prefetch") {
+        return;
+    }
+    const PAGES: usize = 16;
+    let src = source(PAGES);
+    let copy = LazyRegion::new(PAGES).unwrap();
+    let memfd = Arc::new(SealedMemfd::from_source(&src).unwrap());
+    let Some(minor) = minor_available("mixed_prefetch", &memfd) else {
+        return;
+    };
+    // Start with a present page so that the bulk operation encounters
+    // EEXIST before it can populate any portion of the requested range.
+    let first = HotSet::new(PAGES, &[0, 3, 6]).unwrap();
+    let all = HotSet::new(PAGES, &(0..PAGES).collect::<Vec<_>>()).unwrap();
+    for (hot, fresh, raced) in [(&first, 3, 0), (&all, 13, 3), (&all, 0, 16)] {
+        let c = copy.prefetch(&src, hot).unwrap();
+        let m = minor.prefetch(hot).unwrap();
+        assert_eq!((c.prefetched, c.copied, c.raced), (fresh, fresh, raced));
+        assert_eq!((m.prefetched, m.continued, m.raced), (fresh, fresh, raced));
+    }
+    let verify = |t: &Toucher<'_>| {
+        for i in 0..PAGES {
+            let expected = src.fill(i).unwrap();
+            assert_eq!(
+                t.read_page(i).unwrap().as_ref(),
+                expected.bytes().unwrap_or(&[0; PAGE_BYTES])
+            );
+        }
+    };
+    assert_eq!(copy.serve(&src, 0, verify).unwrap().1.faults, 0);
+    assert_eq!(minor.serve(0, verify).unwrap().1.faults, 0);
+}
+
+#[test]
+fn prefetch_source_failure_leaves_the_partial_batch_cold() {
+    if !available("prefetch_source_failure") {
+        return;
+    }
+    let source = source(3);
+    let region = LazyRegion::new(source.page_count()).unwrap();
+    let hot = HotSet::new(source.page_count(), &[0, 1, 2]).unwrap();
+    struct FailSecond<'a>(&'a Pages);
+    impl PageSource for FailSecond<'_> {
+        fn page_count(&self) -> usize {
+            self.0.page_count()
+        }
+        fn fill(&self, index: usize) -> Result<PageFill<'_>, Error> {
+            if index == 1 {
+                Err(Error::CorruptObject)
+            } else {
+                self.0.fill(index)
+            }
+        }
+    }
+    assert_eq!(
+        region.prefetch(&FailSecond(&source), &hot),
+        Err(UffdError::Source {
+            index: 1,
+            error: Error::CorruptObject
+        })
+    );
+    // A retry must have three fresh copies and no race with a partial flush.
+    let stats = region.prefetch(&source, &hot).unwrap();
+    assert_eq!((stats.copied, stats.raced), (3, 0));
+    let (_, stats) = region
+        .serve(&source, 0, |t| {
+            for index in 0..source.page_count() {
+                assert_eq!(
+                    t.read_page(index).unwrap().as_ref(),
+                    source.fill(index).unwrap().bytes().unwrap()
+                );
+            }
+        })
+        .unwrap();
+    assert_eq!(stats.faults, 0);
+}
+
+#[test]
 fn copy_path_prefetch_for_private_lazy_regions() {
     if !available("copy_prefetch") {
         return;
@@ -410,4 +489,97 @@ fn seal_preferring_huge_falls_back_for_images_below_two_mib() {
         "not a whole number of 2 MiB pages"
     );
     assert_eq!(&sealed.memfd().read_page(0).unwrap()[..], &patterned(1)[..]);
+}
+
+#[test]
+fn recorded_bundle_prefetches_a_relocated_snapshot() {
+    use std::collections::BTreeMap;
+    use vesper_aether::hotset_store::{load_hot_sets, persist_hot_sets};
+    use vesper_aether::{
+        CasPage, Limits, MemorySlot, PAGE_SIZE_4K, PageMapping, Permission, SlotSnapshot,
+        SnapshotMap,
+    };
+    use vesper_loom_cas::{Domain, Store};
+
+    const TEST: &str = "recorded_bundle";
+    if !available(TEST) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let data = patterned(7);
+    let blob = store.put_blob(Domain::Artifact, data.as_ref()).unwrap();
+    let page = PageMapping::PrivateCow(CasPage {
+        object: blob.id,
+        object_len: blob.size,
+        offset: 0,
+    });
+    let mut slots = [SlotSnapshot {
+        slot: MemorySlot {
+            vm_id: 1,
+            slot_id: 3,
+            guest_start: 0,
+            host_virtual_start: 0x7000_0000,
+            byte_len: 4 * PAGE_SIZE_4K,
+            permission: Permission::Private,
+        },
+        pages: vec![page, PageMapping::Zero, page, PageMapping::Zero],
+    }];
+    let id = slots[0].slot.slot_id;
+    let bundle = {
+        let map = SnapshotMap::validate(&slots, Limits::default()).unwrap();
+        let src = map.slot_source(&store, slots[0].slot.vm_id, id).unwrap();
+        let cold = LazyRegion::new(src.page_count()).unwrap();
+        let (_, stats, order) = cold
+            .serve_recording(&src, 2, |t| {
+                assert_eq!(t.read_u8(2 * PAGE_BYTES), Some(data[0]));
+                assert_eq!(t.read_u8(PAGE_BYTES), Some(0));
+                assert!(t.write_u8(2 * PAGE_BYTES, 0xff));
+            })
+            .unwrap();
+        assert_eq!((stats.faults, stats.copied, stats.zeroed), (2, 1, 1));
+        assert_eq!(order, [2, 1]);
+        let hot = HotSet::from_fault_order(src.page_count(), &order, order.len()).unwrap();
+        persist_hot_sets(&store, &slots, &BTreeMap::from([(id, hot)]))
+            .unwrap()
+            .bundle
+    };
+    drop(store);
+
+    // Reopen the store with a fresh VM and HVA. The private write above
+    // must not appear in the snapshot, including on a prefetched page.
+    slots[0].slot.vm_id = 2;
+    slots[0].slot.host_virtual_start = 0x9000_0000;
+    let store = Store::open(dir.path()).unwrap();
+    let sets = load_hot_sets(&store, &bundle, &slots).unwrap();
+    let hot = &sets[&id];
+    assert_eq!(hot.pages(), [1, 2]);
+    let map = SnapshotMap::validate(&slots, Limits::default()).unwrap();
+    let src = map.slot_source(&store, slots[0].slot.vm_id, id).unwrap();
+    let check = |t: &Toucher<'_>| {
+        for i in [2, 1, 3, 0] {
+            let expected = if i % 2 == 0 {
+                data.as_ref()
+            } else {
+                &[0; PAGE_BYTES]
+            };
+            assert_eq!(t.read_page(i).unwrap().as_ref(), expected);
+        }
+    };
+    let copy = LazyRegion::new(src.page_count()).unwrap();
+    let pre = copy.prefetch(&src, hot).unwrap();
+    assert_eq!((pre.copied, pre.prefetched), (2, 2));
+    let (_, stats, order) = copy.serve_recording(&src, 2, check).unwrap();
+    assert_eq!(order, [3, 0]);
+    assert_eq!((stats.faults, stats.copied, stats.zeroed), (2, 1, 1));
+
+    let memfd = Arc::new(SealedMemfd::from_source(&src).unwrap());
+    let Some(minor) = minor_available(TEST, &memfd) else {
+        return;
+    };
+    let pre = minor.prefetch(hot).unwrap();
+    assert_eq!((pre.continued, pre.prefetched), (2, 2));
+    let (_, stats, order) = minor.serve_recording(2, check).unwrap();
+    assert_eq!(order, [3, 0]);
+    assert_eq!((stats.faults, stats.continued), (2, 2));
 }

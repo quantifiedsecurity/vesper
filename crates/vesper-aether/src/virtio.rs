@@ -37,7 +37,7 @@ const ACCESS_READ: u64 = 0;
 const ACCESS_WRITE: u64 = 1;
 const ACCESS_READ_WRITE: u64 = 2;
 
-/// `packed_capture`'s output words (vesper/src/packed.ves): a header, then
+/// `packed_capture`'s output words (vesper/virtqueue/src/lib.ves): a header, then
 /// four words per descriptor.
 mod packed_walk {
     pub const BUFFER_ID: usize = 0;

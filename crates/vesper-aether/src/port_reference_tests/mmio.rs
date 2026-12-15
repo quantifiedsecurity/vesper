@@ -1,4 +1,4 @@
-//! The Vesper virtio-mmio register file (`vesper/src/mmio.ves`) against the
+//! The Vesper virtio-mmio register file (`vesper/mmio/src/lib.ves`) against the
 //! Rust reference transport (`src/devices/mmio/reference.rs`), both over the
 //! same Vesper block device and `tests/common`'s ring driver: a randomized
 //! differential of driver sessions (feature negotiation, queue setup, block

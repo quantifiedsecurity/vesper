@@ -1,4 +1,4 @@
-//! The Vesper vsock device (`vesper/src/vsock.ves`) against the Rust
+//! The Vesper vsock device (`vesper/vsock/src/lib.ves`) against the Rust
 //! reference device (`src/devices/vsock/reference.rs`): a randomized
 //! differential over guest packets, host socket calls, receive-queue steps
 //! and resets, and an ABBA timing of stream traffic that prints the flip

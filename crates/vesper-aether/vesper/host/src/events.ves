@@ -1,0 +1,239 @@
+// A KVM helper stops when its parent closes the pipe. A Rust-owned
+// service thread stops when its eventfd becomes readable. If both
+// descriptors signal, the host processes pending faults first.
+use super::trace::EINTR;
+use super::snapshot::{PAGE, HUGE_BYTES};
+
+pub const EAGAIN: u32 = 11;
+pub const READABLE: u16 = 1;
+pub const HANGUP: u16 = 0x10;
+const POLL_PAIR: u64 = 2;
+const PAGE_FAULT: u64 = 0x12;
+const EVENT_MASK: u64 = 0xff;
+const MINOR_FLAG: u64 = 4;
+const MESSAGE_BYTES: u64 = 32;
+
+pub copy enum FaultError {
+    BudgetExhausted,
+    OutsideRegion,
+    BadGranule
+}
+
+// A page source is indexed by 4 KiB frames even for a private hugetlb
+// mapping. CONTINUE uses the containing granule, which may be 2 MiB.
+pub fn fault_target(
+    base: u64,
+    capacity: u64,
+    granule: u64,
+    address: u64,
+    served: u64,
+    budget: u64
+) -> Result[(u64, u64), FaultError] {
+    if served >= budget {
+        return Result::Err(FaultError::BudgetExhausted);
+    }
+    page_target(base, capacity, granule, address)
+}
+
+pub fn page_target(
+    base: u64,
+    capacity: u64,
+    granule: u64,
+    address: u64
+) -> Result[(u64, u64), FaultError] {
+    let mask = granule -% 1;
+    if (granule != PAGE && granule != HUGE_BYTES) || (base & mask) != 0 || (capacity & mask) != 0 {
+        return Result::Err(FaultError::BadGranule);
+    }
+    let offset = address -% base;
+    if address < base || offset >= capacity {
+        return Result::Err(FaultError::OutsideRegion);
+    }
+    Result::Ok((offset / PAGE, address & ~mask))
+}
+
+pub copy enum FaultEvent {
+    RetryRead,
+    Address(u64),
+    ReadError(u32),
+    ShortRead,
+    UnexpectedEvent(u8)
+}
+
+// ppoll uses two adjacent pollfd records. A null timeout waits without
+// a deadline and a null signal mask preserves the current thread mask.
+pub fn wait_faults(fd: i32, stop: i32, pipe: bool) -> Result[(u16, u16), u32] eff [Ffi[KvmHost]] {
+    let mut items = FaultPoll {
+        fd,
+        events: READABLE,
+        revents: 0,
+        stop,
+        stop_events: if pipe { 0 } else { READABLE },
+        stop_revents: 0
+    };
+    loop {
+        let (ready, err) = KvmHost::ppoll(inout items, POLL_PAIR, 0, 0);
+        if ready < 0 && err == EINTR {
+            continue;
+        }
+        if ready < 0 {
+            return Result::Err(err);
+        }
+        return Result::Ok((items.revents, items.stop_revents));
+    }
+}
+
+fn decode(n: i64, err: u32, in message: UffdMessage, minor: bool) -> FaultEvent {
+    if n < 0 {
+        if err == EINTR || err == EAGAIN {
+            return FaultEvent::RetryRead;
+        }
+        return FaultEvent::ReadError(err);
+    }
+    if n != wrapping_i64(MESSAGE_BYTES) {
+        return FaultEvent::ShortRead;
+    }
+    // Only the low byte of the header contains the event kind.
+    let kind = message.event & EVENT_MASK;
+    if kind != PAGE_FAULT || ((message.flags & MINOR_FLAG) != 0) != minor {
+        return FaultEvent::UnexpectedEvent(wrapping_u8(kind));
+    }
+    FaultEvent::Address(message.address)
+}
+
+pub fn read_fault(fd: i32, minor: bool) -> FaultEvent eff [Ffi[KvmHost]] {
+    let mut message = UffdMessage { event: 0, flags: 0, address: 0, thread: 0 };
+    let (n, err) = KvmHost::next_fault(fd, inout message, MESSAGE_BYTES);
+    decode(n, err, in message, minor)
+}
+
+// A user-mode server waits once and then drains its nonblocking descriptor.
+// If both descriptors signal, deliver every pending fault before stopping.
+pub copy enum FaultPhase {
+    Waiting,
+    Draining,
+    Stopping
+}
+
+pub copy struct FaultSession {
+    pub fd: i32,
+    pub stop: i32,
+    pub minor: bool,
+    pub base: u64,
+    pub capacity: u64,
+    pub granule: u64,
+    pub budget: u64,
+}
+
+pub copy enum NextFault {
+    PendingPage(u64, u64, FaultPhase),
+    Stopped,
+    PollFailed(u32),
+    ReadFailed(u32),
+    TruncatedEvent,
+    WrongEvent(u8),
+    TargetError(FaultError, u64)
+}
+
+fn pending(session: FaultSession, phase: FaultPhase, address: u64, served: u64) -> NextFault {
+    match fault_target(
+        session.base,
+        session.capacity,
+        session.granule,
+        address,
+        served,
+        session.budget
+    ) {
+        Result::Ok((index, dst)) => NextFault::PendingPage(index, dst, phase),
+        Result::Err(err) => NextFault::TargetError(err, address),
+    }
+}
+
+pub fn next_fault(
+    session: FaultSession,
+    phase: FaultPhase,
+    served: u64
+) -> NextFault eff [Ffi[KvmHost]] {
+    let mut state = phase;
+    loop {
+        if state == FaultPhase::Waiting {
+            let (ready, stop) = match wait_faults(session.fd, session.stop, false) {
+                Result::Ok(pair) => pair,
+                Result::Err(err) => return NextFault::PollFailed(err),
+            };
+            if ready == 0 {
+                if stop != 0 {
+                    return NextFault::Stopped;
+                }
+                continue;
+            }
+            state = if stop != 0 {
+                FaultPhase::Stopping
+            } else {
+                FaultPhase::Draining
+            };
+        }
+        match read_fault(session.fd, session.minor) {
+            FaultEvent::Address(address) => return pending(session, state, address, served),
+            FaultEvent::ReadError(errno) => return NextFault::ReadFailed(errno),
+            FaultEvent::ShortRead => return NextFault::TruncatedEvent,
+            FaultEvent::UnexpectedEvent(kind) => return NextFault::WrongEvent(kind),
+            FaultEvent::RetryRead => {
+                if state == FaultPhase::Stopping {
+                    return NextFault::Stopped;
+                }
+                state = FaultPhase::Waiting;
+            },
+        }
+    }
+}
+
+test {
+    fn test_pending_fault_preserves_stop_and_original_error_address() -> bool {
+        let session = FaultSession {
+            fd: -1,
+            stop: -1,
+            minor: true,
+            base: PAGE,
+            capacity: PAGE,
+            granule: PAGE,
+            budget: 1
+        };
+        let addr = PAGE +% 1;
+        pending(session, FaultPhase::Stopping, addr, 0)
+            == NextFault::PendingPage(0, PAGE, FaultPhase::Stopping)
+            && pending(session, FaultPhase::Draining, addr, 1)
+                == NextFault::TargetError(FaultError::BudgetExhausted, addr)
+            && pending(session, FaultPhase::Draining, 1, 0)
+                == NextFault::TargetError(FaultError::OutsideRegion, 1)
+    }
+
+    fn test_fault_target_respects_budget_bounds_and_huge_granules() -> bool {
+        let base = HUGE_BYTES;
+        let size = HUGE_BYTES +% HUGE_BYTES;
+        let end = base +% size;
+        let last = size / PAGE -% 1;
+        fault_target(base, size, HUGE_BYTES, end -% 1, 0, 1)
+            == Result::Ok((last, end -% HUGE_BYTES))
+            && fault_target(base, size, PAGE, end -% 1, 0, 1) == Result::Ok((last, end -% PAGE))
+            && fault_target(base, size, PAGE, base -% 1, 0, 1)
+                == Result::Err(FaultError::OutsideRegion)
+            && fault_target(base, size, PAGE, end, 1, 1) == Result::Err(FaultError::BudgetExhausted)
+            && fault_target(base, size, PAGE, end, 0, 1) == Result::Err(FaultError::OutsideRegion)
+            && fault_target(base, size, 0, base, 0, 1) == Result::Err(FaultError::BadGranule)
+            && fault_target(base, PAGE, HUGE_BYTES, base, 0, 1)
+                == Result::Err(FaultError::BadGranule)
+    }
+
+    fn test_fault_messages_and_retries() -> bool {
+        let msg = UffdMessage { event: 0x112, flags: MINOR_FLAG, address: 0xabcd, thread: 0 };
+        let size = wrapping_i64(MESSAGE_BYTES);
+        decode(size, 0, in msg, true) == FaultEvent::Address(0xabcd)
+            && decode(size, 0, in msg, false) == FaultEvent::UnexpectedEvent(0x12)
+            && decode(0, 0, in msg, true) == FaultEvent::ShortRead
+            && decode(size -% 1, 0, in msg, true) == FaultEvent::ShortRead
+            && decode(-1, EINTR, in msg, true) == FaultEvent::RetryRead
+            && decode(-1, EAGAIN, in msg, true) == FaultEvent::RetryRead
+            && decode(-1, 9, in msg, true) == FaultEvent::ReadError(9)
+    }
+}

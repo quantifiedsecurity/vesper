@@ -1,0 +1,296 @@
+// Typed exports for the Rust host adapters. Only scalars, fixed-size
+// values and caller-owned slices cross the ABI. Dynamic buffers
+// returned by the host stay in the Vesper library.
+use @vesper/aether-kvm::{
+    CopyRun, BatchProgress, stage_copy_page, snapshot_preferred, snapshot_try_write, frame_number,
+    snapshot_copy_page, unmap_guest, FaultSession, FaultPhase, NextFault, next_fault,
+    PageResolution, resolve_page, cancel_faults, RegionError, register_memory, prefetch_minor,
+    prefetch_range, FaultError, fault_target, new_stop, notify_stop, snapshot_read_page,
+    snapshot_write_page, GuestMapping, map_guest, SnapshotError, snapshot_allocate, snapshot_seal,
+    snapshot_seals, FaultEvent, wait_faults, read_fault, UffdAction, uffd_register, uffd_range,
+    UffdProbe, UffdError, UffdRoute, probe_userfaultfd, free_huge_pages, ready_uffd, KvmError,
+    KvmHostLimits, PlannedRegion, capabilities, probe_kvm, replay_probe, run_pvh_guest,
+    replay_pvh_guest, run_port_write_guest, replay_port_write_guest
+};
+
+const PORT_SLOTS: u64 = 2;
+const PVH_BYTES: u64 = 2;
+
+pub copy struct HostReport {
+    pub limits: KvmHostLimits,
+    pub exits: u32,
+    pub port: u16,
+    pub region_count: u64,
+    pub byte_count: u64,
+}
+
+pub fn host_capabilities(api: i32, slots: i32, readonly: i32) -> Option[KvmHostLimits] {
+    capabilities(api, slots, readonly)
+}
+
+pub fn host_probe(replay: bool) -> Result[KvmHostLimits, KvmError] eff [Ffi[KvmHost]] {
+    if replay { replay_probe() } else { probe_kvm() }
+}
+
+pub fn host_guest(
+    pvh: bool,
+    value: u8,
+    replay: bool,
+    inout regions: Slice[PlannedRegion],
+    inout bytes: Slice[u8]
+) -> Result[HostReport, KvmError] eff [Ffi[KvmHost]] {
+    // Built-in guests need at most two KVM slots and two port bytes.
+    // Check capacities before running the guest.
+    let slots = if pvh { 1 } else { PORT_SLOTS };
+    let writes = if pvh { PVH_BYTES } else { 1 };
+    if regions.len() < slots || bytes.len() < writes {
+        return Result::Err(KvmError::LoadFailed);
+    }
+    let result = if pvh {
+        if replay {
+            replay_pvh_guest()
+        } else {
+            run_pvh_guest()
+        }
+    } else {
+        if replay {
+            replay_port_write_guest(value)
+        } else {
+            run_port_write_guest(value)
+        }
+    };
+    let run = match result {
+        Result::Ok(run) => run,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let region_count = run.regions.len();
+    let byte_count = run.port_bytes.len();
+    if region_count != slots || byte_count != writes {
+        return Result::Err(KvmError::ReplayMismatch);
+    }
+    let mut i: u64 = 0;
+    for region in run.regions.as_slice() {
+        regions.try_set(i, region);
+        i = i +% 1;
+    }
+    i = 0;
+    for byte in run.port_bytes.as_slice() {
+        bytes.try_set(i, byte);
+        i = i +% 1;
+    }
+    Result::Ok(HostReport {
+        limits: run.limits,
+        exits: run.exits,
+        port: run.port,
+        region_count,
+        byte_count
+    })
+}
+
+pub fn host_uffd_probe() -> UffdProbe eff [Ffi[KvmHost], Ffi[StdFs]] {
+    probe_userfaultfd()
+}
+
+// On success the caller owns the returned fd.
+pub fn host_uffd_open(features: u64) -> Result[(i32, UffdRoute), UffdError] eff [Ffi[KvmHost]] {
+    match ready_uffd(features, false) {
+        Result::Ok(file) => Result::Ok((file.fd, file.route)),
+        Result::Err(err) => Result::Err(err),
+    }
+}
+
+pub fn host_free_huge_pages() -> Option[u64] eff [Ffi[StdFs]] {
+    free_huge_pages()
+}
+
+pub fn host_uffd_register(
+    fd: i32,
+    start: u64,
+    length: u64,
+    minor: bool
+) -> Result[bool, u32] eff [Ffi[KvmHost]] {
+    uffd_register(fd, start, length, minor)
+}
+
+pub fn host_uffd_range(
+    fd: i32,
+    start: u64,
+    length: u64,
+    action: UffdAction
+) -> Result[bool, u32] eff [Ffi[KvmHost]] {
+    uffd_range(fd, start, length, action)
+}
+
+pub fn host_uffd_wait(fd: i32, stop: i32) -> Result[(bool, bool), u32] eff [Ffi[KvmHost]] {
+    match wait_faults(fd, stop, false) {
+        Result::Ok((ready, done)) => Result::Ok((ready != 0, done != 0)),
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+pub fn host_uffd_read(fd: i32, minor: bool) -> FaultEvent eff [Ffi[KvmHost]] {
+    read_fault(fd, minor)
+}
+
+// The successful allocation transfers a fresh descriptor to the caller.
+pub fn host_snapshot_allocate(
+    capacity: u64,
+    huge: bool
+) -> Result[i32, SnapshotError] eff [Ffi[KvmHost]] {
+    snapshot_allocate(capacity, huge)
+}
+
+pub fn host_snapshot_seals(fd: i32) -> Result[u32, SnapshotError] eff [Ffi[KvmHost]] {
+    snapshot_seals(fd)
+}
+
+pub fn host_snapshot_seal(fd: i32) -> Result[u32, SnapshotError] eff [Ffi[KvmHost]] {
+    snapshot_seal(fd)
+}
+
+// A returned mapping belongs to the host and outlives the call.
+pub fn host_map_guest(
+    fd: i32,
+    capacity: u64,
+    kind: GuestMapping
+) -> Result[u64, u32] eff [Ffi[KvmHost]] {
+    map_guest(fd, capacity, kind)
+}
+
+pub fn host_snapshot_read(
+    fd: i32,
+    index: u64,
+    inout page: Slice[u8]
+) -> Result[(), u32] eff [Ffi[KvmHost]] {
+    snapshot_read_page(fd, index, inout page)
+}
+
+pub fn host_snapshot_write(
+    fd: i32,
+    index: u64,
+    in page: Slice[u8]
+) -> Result[(), u32] eff [Ffi[KvmHost]] {
+    snapshot_write_page(fd, index, in page)
+}
+
+pub fn host_stop_new() -> Result[i32, u32] eff [Ffi[KvmHost]] {
+    new_stop()
+}
+
+pub fn host_stop_notify(fd: i32) -> bool eff [Ffi[KvmHost]] {
+    notify_stop(fd)
+}
+
+pub fn host_fault_target(
+    base: u64,
+    capacity: u64,
+    granule: u64,
+    address: u64,
+    served: u64,
+    budget: u64
+) -> Result[(u64, u64), FaultError] {
+    fault_target(base, capacity, granule, address, served, budget)
+}
+
+pub fn host_stage_copy_page(
+    run: CopyRun,
+    position: u64,
+    in page: Slice[u8],
+    inout batch: Slice[u8]
+) -> BatchProgress {
+    stage_copy_page(run, position, in page, inout batch)
+}
+
+pub fn host_prefetch_range(
+    fd: i32,
+    start: u64,
+    length: u64,
+    granule: u64,
+    action: UffdAction
+) -> Result[(u64, u64), u32] eff [Ffi[KvmHost]] {
+    prefetch_range(fd, start, length, granule, action)
+}
+
+pub fn host_prefetch_minor(
+    fd: i32,
+    base: u64,
+    capacity: u64,
+    granule: u64,
+    in pages: Slice[u64]
+) -> Result[(u64, u64), u32] eff [Ffi[KvmHost]] {
+    prefetch_minor(fd, base, capacity, granule, in pages)
+}
+
+// On success Rust adopts both the descriptor and the private mapping.
+pub copy struct HostRegion {
+    pub fd: i32,
+    pub base: u64,
+    pub route: UffdRoute,
+    pub granule: u64,
+    pub minor: bool,
+}
+
+pub fn host_region(
+    capacity: u64,
+    backing: i32,
+    kind: GuestMapping
+) -> Result[HostRegion, RegionError] eff [Ffi[KvmHost]] {
+    match register_memory(capacity, backing, kind) {
+        Result::Ok(region) => Result::Ok(HostRegion {
+            fd: region.fd,
+            base: region.base,
+            route: region.route,
+            granule: region.granule,
+            minor: region.minor,
+        }),
+        Result::Err(err) => Result::Err(err),
+    }
+}
+
+pub fn host_resolve_page(
+    fd: i32,
+    dst: u64,
+    granule: u64,
+    action: UffdAction
+) -> PageResolution eff [Ffi[KvmHost]] {
+    resolve_page(fd, dst, granule, action)
+}
+
+pub fn host_cancel_faults(fd: i32, base: u64, capacity: u64) -> bool eff [Ffi[KvmHost]] {
+    cancel_faults(fd, base, capacity)
+}
+
+pub fn host_next_fault(
+    session: FaultSession,
+    phase: FaultPhase,
+    served: u64
+) -> NextFault eff [Ffi[KvmHost]] {
+    next_fault(session, phase, served)
+}
+
+pub fn host_snapshot_copy(
+    base: u64,
+    capacity: u64,
+    index: u64,
+    in page: Slice[u8]
+) -> bool eff [Ffi[KvmHost]] {
+    snapshot_copy_page(base, capacity, index, in page)
+}
+
+pub fn host_unmap_guest(base: u64, capacity: u64) -> bool eff [Ffi[KvmHost]] {
+    unmap_guest(base, capacity)
+}
+
+pub fn host_frame_number(address: u64) -> Option[u64] eff [Ffi[KvmHost]] {
+    frame_number(address)
+}
+
+pub fn host_snapshot_preferred(
+    capacity: u64
+) -> Result[(i32, bool), SnapshotError] eff [Ffi[KvmHost]] {
+    snapshot_preferred(capacity)
+}
+
+pub fn host_snapshot_try_write(fd: i32) -> Option[u32] eff [Ffi[KvmHost]] {
+    snapshot_try_write(fd)
+}

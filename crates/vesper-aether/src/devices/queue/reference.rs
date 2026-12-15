@@ -1,4 +1,4 @@
-//! The Rust virtqueue walks that the Vesper port (`vesper/src/vq.ves`)
+//! The Rust virtqueue walks that the Vesper port (`vesper/virtqueue/src/lib.ves`)
 //! replaced (SH6 lane 14, #1409), kept as the tests' independent reference:
 //! `differential` runs both on the same random rings and `abba` times them.
 //! The Vesper walk is the only one the crate builds outside its tests.

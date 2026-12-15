@@ -1,0 +1,131 @@
+// Linux x86_64 userfaultfd(2), USERFAULTFD_IOC_NEW and UFFDIO_API.
+// The /dev descriptor is only used to obtain the new userfaultfd.
+use super::O_RDWR_CLOEXEC;
+
+const DEVICE: Str = "/dev/userfaultfd";
+const SYS_USERFAULTFD: i64 = 323;
+pub const CLOEXEC_NONBLOCK: i64 = 0x80800;
+const USER_MODE_ONLY: i64 = 1;
+const NEW: u64 = 0xaa00;
+const API: u64 = 0xaa;
+const NEGOTIATE: u64 = 0xc018aa3f;
+const API_OPS: u64 = 0x03; // REGISTER and UNREGISTER.
+pub const MINOR_SHMEM: u64 = 1 << 10;
+pub const MINOR_HUGETLBFS: u64 = 1 << 9;
+pub const EINVAL: u32 = 22;
+pub const ENOSYS: u32 = 38;
+
+pub copy enum UffdRoute {
+    Syscall,
+    SyscallUserModeOnly,
+    DevNode
+}
+
+pub copy enum UffdError {
+    NoSyscall,
+    Denied(u32),
+    ApiRefused(u32),
+    NoRegister,
+    NoMinorShmem,
+    NoMinorHugetlbfs
+}
+
+pub struct UffdFile {
+    pub fd: i32,
+    pub route: UffdRoute,
+}
+
+fn open_fd(kernel_faults: bool) -> Result[UffdFile, UffdError] eff [Ffi[KvmHost]] {
+    let (raw, first) = KvmHost::syscall(SYS_USERFAULTFD, CLOEXEC_NONBLOCK);
+    if raw >= 0 {
+        return Result::Ok(UffdFile { fd: wrapping_i32(raw), route: UffdRoute::Syscall });
+    }
+    if !kernel_faults {
+        let (user, _) = KvmHost::syscall(SYS_USERFAULTFD, CLOEXEC_NONBLOCK | USER_MODE_ONLY);
+        if user >= 0 {
+            return Result::Ok(UffdFile {
+                fd: wrapping_i32(user),
+                route: UffdRoute::SyscallUserModeOnly
+            });
+        }
+    }
+    let dev = match KvmHost::open(in DEVICE.as_bytes(), O_RDWR_CLOEXEC, 0) {
+        Result::Ok((dev, _)) => dev,
+        Result::Err(_) => -1,
+    };
+    if dev >= 0 {
+        let (fd, _) = KvmHost::ioctl(dev, NEW, wrapping_u64(CLOEXEC_NONBLOCK));
+        let _ = KvmHost::close(dev);
+        if fd >= 0 {
+            return Result::Ok(UffdFile { fd, route: UffdRoute::DevNode });
+        }
+    }
+    // Match Linux host diagnostics even if a later fallback failed differently.
+    Result::Err(
+        if first == ENOSYS {
+            UffdError::NoSyscall
+        } else {
+            UffdError::Denied(first)
+        }
+    )
+}
+
+fn missing(features: u64) -> UffdError {
+    if (features & MINOR_HUGETLBFS) != 0 {
+        UffdError::NoMinorHugetlbfs
+    } else {
+        UffdError::NoMinorShmem
+    }
+}
+
+fn validate(features: u64, rc: i32, err: u32, in api: UffdApi) -> Option[UffdError] {
+    if rc < 0 {
+        if err == EINVAL && features != 0 {
+            return Option::Some(missing(features));
+        }
+        return Option::Some(UffdError::ApiRefused(err));
+    }
+    if api.api != API || (api.ioctls & API_OPS) != API_OPS {
+        return Option::Some(UffdError::NoRegister);
+    }
+    if (api.features & features) != features {
+        return Option::Some(missing(features));
+    }
+    Option::None
+}
+
+// The caller owns the descriptor on success. A guest's kernel faults
+// require the full API and must never use UFFD_USER_MODE_ONLY.
+pub fn ready_uffd(
+    features: u64,
+    kernel_faults: bool
+) -> Result[UffdFile, UffdError] eff [Ffi[KvmHost]] {
+    let file = match open_fd(kernel_faults) {
+        Result::Err(error) => return Result::Err(error),
+        Result::Ok(file) => file,
+    };
+    let mut api = UffdApi { api: API, features, ioctls: 0 };
+    let (rc, err) = KvmHost::negotiate(file.fd, NEGOTIATE, inout api);
+    match validate(features, rc, err, in api) {
+        Option::Some(error) => {
+            let _ = KvmHost::close(file.fd);
+            Result::Err(error)
+        },
+        Option::None => Result::Ok(file),
+    }
+}
+
+test {
+    fn test_uffd_handshake_requires_requested_features() -> bool {
+        let mut api = UffdApi { api: API, features: MINOR_SHMEM, ioctls: API_OPS };
+        if validate(MINOR_SHMEM, 0, 0, in api) != Option::None
+            || validate(MINOR_HUGETLBFS, 0, 0, in api) != Option::Some(UffdError::NoMinorHugetlbfs)
+            || validate(MINOR_SHMEM, -1, EINVAL, in api) != Option::Some(UffdError::NoMinorShmem)
+            || validate(0, -1, EINVAL, in api) != Option::Some(UffdError::ApiRefused(EINVAL))
+        {
+            return false;
+        }
+        api.ioctls = 1;
+        validate(0, 0, 0, in api) == Option::Some(UffdError::NoRegister)
+    }
+}

@@ -25,9 +25,80 @@ LOOM_CRATES = {
             deps = ["//packages/vesper-std/cpu:package"],
         ),
         struct(
+            name = "artifact_package",
+            directory = "vesper/artifact",
+            deps = ["//crates/vesper-loom-cas:codec_package"],
+            vsys = ["stat-linux-x86_64.vsys"],
+        ),
+        struct(
+            name = "block_package",
+            directory = "vesper/block",
+        ),
+        struct(
+            name = "boot_package",
+            directory = "vesper/boot",
+        ),
+        struct(
+            name = "entropy_package",
+            directory = "vesper/entropy",
+            deps = [
+                "//crates/vesper-aether:rng_package_x86_64",
+                "//packages/vesper-std/fs:package",
+                "//packages/vesper-std/hash:package",
+            ],
+        ),
+        struct(
+            name = "host_package",
+            directory = "vesper/host",
+            deps = [
+                "//crates/vesper-aether:block_package",
+                "//crates/vesper-aether:boot_package",
+                "//crates/vesper-aether:hotset_package",
+                "//crates/vesper-aether:mmio_package",
+                "//crates/vesper-aether:net_package",
+                "//crates/vesper-aether:virtqueue_package",
+                "//crates/vesper-aether:vsock_package",
+                "//packages/vesper-std/fs:package",
+            ],
+            vsys = ["kvm-linux.vsys"],
+        ),
+        struct(
+            name = "hotset_package",
+            directory = "vesper/hotset",
+        ),
+        struct(
             name = "kvm_package",
             directory = "vesper/kvm",
-            vsys = ["kvm-linux.vsys"],
+            deps = [
+                "//crates/vesper-aether:host_package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
+            name = "kvm-abi_package",
+            directory = "vesper/kvm-abi",
+            deps = ["//crates/vesper-aether:host_package"],
+        ),
+        struct(
+            name = "mmio_package",
+            directory = "vesper/mmio",
+        ),
+        struct(
+            name = "net_package",
+            directory = "vesper/net",
+        ),
+        struct(
+            name = "snapshot_package",
+            directory = "vesper/snapshot",
+        ),
+        struct(
+            name = "virtqueue_package",
+            directory = "vesper/virtqueue",
+        ),
+        struct(
+            name = "vsock_package",
+            directory = "vesper/vsock",
         ),
     ],
     "crates/vesper-alloc": [

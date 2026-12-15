@@ -489,6 +489,32 @@ pub fn load_pvh(
     memory: &mut GuestMemory,
     cmdline: &str,
 ) -> Result<BootCpuState, PvhError> {
+    #[cfg(feature = "vesper-port")]
+    {
+        let mut ram = [0u64; crate::guest_mem::MAX_LAYOUT_WORDS];
+        let n = memory.layout_words(&mut ram);
+        crate::binding::pvh_load(
+            image.entry,
+            &image.segments,
+            elf,
+            cmdline.as_bytes(),
+            &ram[..n],
+            memory.boot_memory(),
+        )
+        .map_err(PvhError::from)
+    }
+    #[cfg(not(feature = "vesper-port"))]
+    load_pvh_reference(image, elf, memory, cmdline)
+}
+
+/// The Rust loader for differential tests.
+#[doc(hidden)]
+pub fn load_pvh_reference(
+    image: &PvhImage,
+    elf: &[u8],
+    memory: &mut GuestMemory,
+    cmdline: &str,
+) -> Result<BootCpuState, PvhError> {
     if cmdline.len() >= CMDLINE_MAX_BYTES {
         return Err(PvhError::CmdlineTooLong);
     }
@@ -499,10 +525,17 @@ pub fn load_pvh(
     if layout.len() > MAX_MEMMAP_ENTRIES {
         return Err(PvhError::TooManyMemmapEntries);
     }
-    if BOOT_AREAS
-        .iter()
-        .any(|&(gpa, len)| !memory.contains(gpa, len))
-    {
+    let missing = |&(gpa, len): &(u64, u64)| {
+        #[cfg(feature = "vesper-port")]
+        {
+            memory.locate_reference(gpa, len).is_err()
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            !memory.contains(gpa, len)
+        }
+    };
+    if BOOT_AREAS.iter().any(missing) {
         return Err(PvhError::BootDataOutsideRam);
     }
     for (i, s) in image.segments.iter().enumerate() {
@@ -517,8 +550,13 @@ pub fn load_pvh(
                     .ok_or(PvhError::SegmentFileRange { index: i })?,
             )
             .ok_or(PvhError::SegmentFileRange { index: i })?;
-        memory.write(s.paddr, bytes)?;
-        memory.fill_zero(s.paddr + s.file_bytes, s.mem_bytes - s.file_bytes)?;
+        // A caller may construct an image directly instead of parsing it.
+        let bss = s
+            .mem_bytes
+            .checked_sub(s.file_bytes)
+            .ok_or(PvhError::SegmentOverflow { index: i })?;
+        memory.write_reference(s.paddr, bytes)?;
+        memory.zero_reference(s.paddr + s.file_bytes, bss)?;
     }
     let gdt = [
         0,
@@ -527,21 +565,21 @@ pub fn load_pvh(
         gdt_entry(seg::TSS_FLAGS, 0, seg::TSS_LIMIT),
     ];
     for (i, e) in gdt.iter().enumerate() {
-        memory.write(
+        memory.write_reference(
             BOOT_GDT_GPA + (GDT_ENTRY_BYTES * i) as u64,
             &e.to_le_bytes(),
         )?;
     }
     let mut cmd = cmdline.as_bytes().to_vec();
     cmd.push(0);
-    memory.write(CMDLINE_GPA, &cmd)?;
+    memory.write_reference(CMDLINE_GPA, &cmd)?;
     for (i, (gpa, len)) in layout.iter().enumerate() {
         let mut e = [0u8; HVM_MEMMAP_ENTRY_BYTES];
         e[memmap_entry::ADDR..memmap_entry::SIZE].copy_from_slice(&gpa.to_le_bytes());
         e[memmap_entry::SIZE..memmap_entry::TYPE].copy_from_slice(&len.to_le_bytes());
         e[memmap_entry::TYPE..memmap_entry::TYPE + size_of::<u32>()]
             .copy_from_slice(&HVM_MEMMAP_TYPE_RAM.to_le_bytes());
-        memory.write(MEMMAP_GPA + (i * HVM_MEMMAP_ENTRY_BYTES) as u64, &e)?;
+        memory.write_reference(MEMMAP_GPA + (i * HVM_MEMMAP_ENTRY_BYTES) as u64, &e)?;
     }
     let mut info = [0u8; HVM_START_INFO_BYTES];
     info[start_info::MAGIC..start_info::VERSION].copy_from_slice(&HVM_START_MAGIC.to_le_bytes());
@@ -555,7 +593,7 @@ pub fn load_pvh(
         .copy_from_slice(&MEMMAP_GPA.to_le_bytes());
     info[start_info::MEMMAP_ENTRIES..start_info::MEMMAP_ENTRIES + size_of::<u32>()]
         .copy_from_slice(&(layout.len() as u32).to_le_bytes());
-    memory.write(START_INFO_GPA, &info)?;
+    memory.write_reference(START_INFO_GPA, &info)?;
     Ok(BootCpuState {
         rip: u64::from(image.entry),
         rbx: START_INFO_GPA,
@@ -575,6 +613,22 @@ pub fn load_pvh(
 /// `PT_LOAD` segment holding `code` at `paddr` and a `PT_NOTE` with the
 /// 32-bit entry `paddr` (4-byte descriptor).
 pub fn build_test_pvh_elf(paddr: u32, code: &[u8]) -> Vec<u8> {
+    #[cfg(feature = "vesper-port")]
+    {
+        let size = crate::binding::pvh_elf_size(code.len() as u64)
+            .and_then(|size| usize::try_from(size).ok())
+            .expect("PVH guest length fits in host memory");
+        let mut bytes = vec![0; size];
+        assert!(crate::binding::pvh_encode_elf(paddr, code, &mut bytes));
+        bytes
+    }
+    #[cfg(not(feature = "vesper-port"))]
+    build_test_pvh_elf_reference(paddr, code)
+}
+
+/// Rust guest encoder used by the differential and the default build.
+#[doc(hidden)]
+pub fn build_test_pvh_elf_reference(paddr: u32, code: &[u8]) -> Vec<u8> {
     /// The two program headers: the code segment and the note.
     const PHNUM: u16 = 2;
     /// `p_align` of both segments.
@@ -645,4 +699,159 @@ pub fn build_test_pvh_elf(paddr: u32, code: &[u8]) -> Vec<u8> {
     elf.extend(note);
     elf.extend_from_slice(code);
     elf
+}
+
+#[cfg(test)]
+mod loader_tests {
+    use super::*;
+
+    const ENTRY: u32 = 0x10_0000;
+    const LAYOUT: &[(u64, u64)] = &[
+        (0, 4096),
+        (START_INFO_GPA, START_INFO_AREA_BYTES),
+        (CMDLINE_GPA, CMDLINE_MAX_BYTES as u64),
+        (ENTRY as u64, 8192),
+        (0x1_0000_0000, 4096),
+    ];
+
+    #[test]
+    fn malformed_segment_is_rejected_before_writing() {
+        let elf = build_test_pvh_elf(ENTRY, &[1, 2]);
+        let mut guest = GuestMemory::new(LAYOUT).unwrap();
+        let mut image = parse_pvh_elf(&elf, &guest).unwrap();
+        image.segments[0].mem_bytes = 1;
+        assert_eq!(
+            load_pvh(&image, &elf, &mut guest, ""),
+            Err(PvhError::SegmentOverflow { index: 0 })
+        );
+        assert_eq!(guest.read_u16(u64::from(ENTRY)), Ok(0));
+    }
+
+    #[cfg(feature = "vesper-port")]
+    #[test]
+    fn guest_elf_fixture_matches_rust_and_preserves_short_output() {
+        let code: Vec<_> = (0..8192).map(|n| n as u8).collect();
+        for address in [0, 1, ENTRY, u32::MAX] {
+            for length in [0, 1, 10, 255, 256, 4095, 4096, code.len()] {
+                let input = &code[..length];
+                let expected = build_test_pvh_elf_reference(address, input);
+                assert_eq!(build_test_pvh_elf(address, input), expected);
+                let mut short = vec![0x5a; expected.len() - 1];
+                assert!(!crate::binding::pvh_encode_elf(address, input, &mut short));
+                assert!(short.iter().all(|&byte| byte == 0x5a));
+                let mut exact = vec![0x5a; expected.len()];
+                assert!(crate::binding::pvh_encode_elf(address, input, &mut exact));
+                assert_eq!(exact, expected);
+            }
+        }
+        assert_eq!(crate::binding::pvh_elf_size(u64::MAX), None);
+    }
+
+    #[cfg(feature = "vesper-port")]
+    #[test]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
+    fn abba_build_pvh() {
+        use std::hint::black_box;
+        let code = [0x5a; 4096];
+        let run = |build: fn(u32, &[u8]) -> Vec<u8>| {
+            let mut total = 0;
+            for _ in 0..256 {
+                total += black_box(build(ENTRY, black_box(&code))).len() as u64;
+            }
+            total
+        };
+        crate::port_abba::gate(
+            "build_pvh",
+            || run(build_test_pvh_elf_reference),
+            || run(build_test_pvh_elf),
+        );
+    }
+
+    #[cfg(feature = "vesper-port")]
+    fn compare(mut guest: GuestMemory, image: &PvhImage, elf: &[u8], cmdline: &str) {
+        guest.boot_memory().fill(0xa5);
+        let mut rust = guest.clone();
+        let result = load_pvh(image, elf, &mut guest, cmdline);
+        assert_eq!(result, load_pvh_reference(image, elf, &mut rust, cmdline));
+        assert_eq!(guest.port_view(), rust.port_view());
+    }
+
+    #[cfg(feature = "vesper-port")]
+    #[test]
+    fn discontiguous_guest_boot_matches_rust_including_partial_errors() {
+        let elf = build_test_pvh_elf(ENTRY, &[1, 2, 3]);
+        let memory = GuestMemory::new(LAYOUT).unwrap();
+        let mut image = parse_pvh_elf(&elf, &memory).unwrap();
+        image.segments[0].mem_bytes = 8192;
+        image.segments.push(LoadSegment {
+            paddr: 0x1_0000_0000,
+            file_offset: 0,
+            file_bytes: 0,
+            mem_bytes: 4096,
+            executable: false,
+        });
+        for cmdline in [
+            "",
+            "quiet",
+            "a\0b",
+            &"x".repeat(CMDLINE_MAX_BYTES - 1),
+            &"x".repeat(CMDLINE_MAX_BYTES),
+        ] {
+            compare(memory.clone(), &image, &elf, cmdline);
+        }
+        for omitted in 0..LAYOUT.len() {
+            let mut layout = LAYOUT.to_vec();
+            layout.remove(omitted);
+            compare(GuestMemory::new(&layout).unwrap(), &image, &elf, "");
+        }
+        for first in [0, 1] {
+            for (offset, bytes, len) in [
+                (0, 1, 0),
+                (0, 0, u64::MAX),
+                (u64::MAX, 1, 1),
+                (0, 1, 8193),
+                (0, elf.len() as u64 + 1, 4096),
+                (0, elf.len() as u64, 4096),
+            ] {
+                let mut changed = image.clone();
+                let segment = &mut changed.segments[first];
+                segment.file_offset = offset;
+                segment.file_bytes = bytes;
+                segment.mem_bytes = len;
+                compare(memory.clone(), &changed, &elf, "");
+            }
+        }
+        for len in 0..=elf.len() {
+            compare(memory.clone(), &image, &elf[..len], "");
+        }
+    }
+
+    #[cfg(feature = "vesper-port")]
+    #[test]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
+    fn abba_load_pvh() {
+        use std::hint::black_box;
+        let elf = build_test_pvh_elf(ENTRY, &[0x5a; 4096]);
+        let mut guest = GuestMemory::new(LAYOUT).unwrap();
+        let mut rust = guest.clone();
+        let mut image = parse_pvh_elf(&elf, &guest).unwrap();
+        image.segments[0].mem_bytes = 8192;
+        let run = |memory: &mut GuestMemory, port: bool| {
+            let mut total = 0;
+            for _ in 0..64 {
+                let loader = if port { load_pvh } else { load_pvh_reference };
+                let cpu = loader(&image, black_box(&elf), memory, "quiet").unwrap();
+                black_box(&*memory);
+                total += black_box(cpu).rip;
+            }
+            total
+        };
+        assert_eq!(run(&mut rust, false), run(&mut guest, true));
+        assert_eq!(guest.port_view(), rust.port_view());
+        crate::port_abba::gate(
+            "load_pvh",
+            || run(&mut rust, false),
+            || run(&mut guest, true),
+        );
+    }
 }

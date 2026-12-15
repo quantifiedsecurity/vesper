@@ -3,6 +3,10 @@
 
 const MAX_GUEST_RAM_BYTES: u64 = 1073741824;
 const MAX_GUEST_REGIONS: u64 = 16;
+const GUEST_PAGE_BYTES: u64 = 4096;
+const GUEST_LAYOUT_WORDS: u64 = 2;
+const GUEST_TABLE_WORDS: u64 = 3;
+const GUEST_REGION_LEN: u64 = 2;
 
 pub copy enum MemFault {
     NoRegions,
@@ -19,92 +23,72 @@ pub copy enum MemFault {
 }
 
 fn slice_u64_at(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 // `layout` is `(gpa, len)` pairs; writes sorted `(gpa, offset, len)` triples
 // into `out_table` and returns the total guest RAM byte length.
 pub fn guest_mem_plan(in layout: Slice[u64], inout out_table: Slice[u64]) -> Result[u64, MemFault] {
-    let count = layout.len() / 2;
+    let count = layout.len() / GUEST_LAYOUT_WORDS;
     if count == 0 {
         return Result::Err(MemFault::NoRegions);
     }
     if count > MAX_GUEST_REGIONS {
         return Result::Err(MemFault::TooManyRegions);
     }
-    if wrapping_mul(count, 3) > out_table.len() {
+    if count *% GUEST_TABLE_WORDS > out_table.len() {
         return Result::Err(MemFault::TooManyRegions);
     }
 
-    let mut gpas = ChunkSeq::new[u64]();
-    let mut lens = ChunkSeq::new[u64]();
-    for i in 0..count {
-        let base = wrapping_mul(i, 2);
-        gpas.push(slice_u64_at(in layout, base));
-        lens.push(slice_u64_at(in layout, wrapping_add(base, 1)));
-    }
-
-    let mut i: u64 = 1;
-    loop {
-        if i >= count {
-            break;
-        }
-        let kg = at(in gpas, i);
-        let kl = at(in lens, i);
-        let mut j = i;
-        loop {
-            if j == 0 {
-                break;
-            }
-            let prev = wrapping_sub(j, 1);
-            let pg = at(in gpas, prev);
-            if pg <= kg {
-                break;
-            }
-            gpas.try_set(j, pg);
-            lens.try_set(j, at(in lens, prev));
-            j = prev;
-        }
-        gpas.try_set(j, kg);
-        lens.try_set(j, kl);
-        i = wrapping_add(i, 1);
-    }
-
+    // Select in ascending GPA order. At most sixteen input slots fit
+    // in the visited mask, and equal GPAs keep their input order.
+    let mut visited: u64 = 0;
     let mut total: u64 = 0;
     let mut prev_end: u64 = 0;
     for r in 0..count {
-        let gpa = at(in gpas, r);
-        let len = at(in lens, r);
+        let mut slot: u64 = 0;
+        let mut gpa: u64 = 0;
+        let mut len: u64 = 0;
+        for i in 0..count {
+            let bit = wrapping_shl_u64(1, wrapping_u32(i));
+            if (visited & bit) == 0 {
+                let base = i *% GUEST_LAYOUT_WORDS;
+                let next = slice_u64_at(in layout, base);
+                if slot == 0 || next < gpa {
+                    slot = bit;
+                    gpa = next;
+                    len = slice_u64_at(in layout, base +% 1);
+                }
+            }
+        }
+        visited = visited | slot;
         if len == 0 {
             return Result::Err(MemFault::EmptyRegion);
         }
-        if !aligned_4k(gpa) || !aligned_4k(len) {
+        if gpa % GUEST_PAGE_BYTES != 0 || len % GUEST_PAGE_BYTES != 0 {
             return Result::Err(MemFault::Unaligned);
         }
-        if add_overflows(gpa, len) {
+        if gpa +% len < gpa {
             return Result::Err(MemFault::Overflow);
         }
-        let end = wrapping_add(gpa, len);
+        let end = gpa +% len;
         if r > 0 && gpa < prev_end {
             return Result::Err(MemFault::Overlap);
         }
-        if add_overflows(total, len) {
+        if total +% len < total {
             return Result::Err(MemFault::Overflow);
         }
         let offset = total;
-        total = wrapping_add(total, len);
+        total = total +% len;
         if total > MAX_GUEST_RAM_BYTES {
             return Result::Err(MemFault::TooLarge);
         }
         prev_end = end;
 
-        let dst = wrapping_mul(r, 3);
+        let dst = r *% GUEST_TABLE_WORDS;
         out_table.try_set(dst, gpa);
-        out_table.try_set(wrapping_add(dst, 1), offset);
-        out_table.try_set(wrapping_add(dst, 2), len);
+        out_table.try_set(dst +% 1, offset);
+        out_table.try_set(dst +% GUEST_REGION_LEN, len);
     }
     Result::Ok(total)
 }
@@ -112,20 +96,114 @@ pub fn guest_mem_plan(in layout: Slice[u64], inout out_table: Slice[u64]) -> Res
 // Resolves `[gpa, gpa + len)` in `table` (`(gpa, offset, len)` triples) to an
 // offset in the backing host byte buffer.
 pub fn guest_mem_locate(in table: Slice[u64], gpa: u64, len: u64) -> Result[u64, MemFault] {
-    if add_overflows(gpa, len) {
-        return Result::Err(MemFault::OutOfBounds { gpa: gpa, len: len });
+    if gpa +% len < gpa {
+        return Result::Err(MemFault::OutOfBounds { gpa, len });
     }
-    let end = wrapping_add(gpa, len);
-    let count = table.len() / 3;
+    let end = gpa +% len;
+    let count = table.len() / GUEST_TABLE_WORDS;
     for i in 0..count {
-        let base = wrapping_mul(i, 3);
+        let base = i *% GUEST_TABLE_WORDS;
         let r_gpa = slice_u64_at(in table, base);
-        let r_off = slice_u64_at(in table, wrapping_add(base, 1));
-        let r_len = slice_u64_at(in table, wrapping_add(base, 2));
-        let r_end = wrapping_add(r_gpa, r_len);
+        let r_off = slice_u64_at(in table, base +% 1);
+        let r_len = slice_u64_at(in table, base +% GUEST_REGION_LEN);
+        let r_end = r_gpa +% r_len;
         if r_gpa <= gpa && end <= r_end {
-            return Result::Ok(wrapping_add(r_off, wrapping_sub(gpa, r_gpa)));
+            let offset = r_off +% (gpa -% r_gpa);
+            if offset < r_off {
+                return Result::Err(MemFault::OutOfBounds { gpa, len });
+            }
+            return Result::Ok(offset);
         }
     }
-    Result::Err(MemFault::OutOfBounds { gpa: gpa, len: len })
+    Result::Err(MemFault::OutOfBounds { gpa, len })
+}
+
+// Resolve one whole access before touching caller-owned bytes. A native
+// caller supplies both its validated table and the backing byte length.
+fn guest_mem_span(
+    in table: Slice[u64],
+    capacity: u64,
+    gpa: u64,
+    len: u64
+) -> Result[u64, MemFault] {
+    let offset = match guest_mem_locate(in table, gpa, len) {
+        Result::Err(error) => return Result::Err(error),
+        Result::Ok(offset) => offset,
+    };
+    if offset > capacity || len > capacity -% offset {
+        return Result::Err(MemFault::OutOfBounds { gpa, len });
+    }
+    Result::Ok(offset)
+}
+
+pub fn guest_mem_read(
+    in table: Slice[u64],
+    gpa: u64,
+    in memory: Slice[u8],
+    inout bytes: Slice[u8]
+) -> Result[(), MemFault] {
+    let len = bytes.len();
+    let at = match guest_mem_span(in table, memory.len(), gpa, len) {
+        Result::Err(error) => return Result::Err(error),
+        Result::Ok(at) => at,
+    };
+    if !bytes.try_copy_from(0, in memory[at..at +% len]) {
+        return Result::Err(MemFault::OutOfBounds { gpa, len });
+    }
+    Result::Ok(())
+}
+
+pub fn guest_mem_write(
+    in table: Slice[u64],
+    gpa: u64,
+    in bytes: Slice[u8],
+    inout memory: Slice[u8]
+) -> Result[(), MemFault] {
+    let len = bytes.len();
+    let at = match guest_mem_span(in table, memory.len(), gpa, len) {
+        Result::Err(error) => return Result::Err(error),
+        Result::Ok(at) => at,
+    };
+    if !memory.try_copy_from(at, in bytes) {
+        return Result::Err(MemFault::OutOfBounds { gpa, len });
+    }
+    Result::Ok(())
+}
+
+pub fn guest_mem_zero(
+    in table: Slice[u64],
+    gpa: u64,
+    len: u64,
+    inout memory: Slice[u8]
+) -> Result[(), MemFault] {
+    let at = match guest_mem_span(in table, memory.len(), gpa, len) {
+        Result::Err(error) => return Result::Err(error),
+        Result::Ok(at) => at,
+    };
+    if !memory.try_fill(at, at +% len, 0) {
+        return Result::Err(MemFault::OutOfBounds { gpa, len });
+    }
+    Result::Ok(())
+}
+
+test {
+    fn test_guest_memory_keeps_short_backing_unchanged() -> bool {
+        let mut table = ChunkSeq::new[u64]();
+        table.push(4096);
+        table.push(0);
+        table.push(4096);
+        let mut memory = ChunkSeq::new[u8]();
+        memory.resize(8, 7);
+        let value = "ab";
+        match guest_mem_write(
+            in table.as_slice(),
+            4103,
+            in value.as_bytes(),
+            inout memory.as_slice_mut()
+        ) {
+            Result::Err(MemFault::OutOfBounds { gpa, len }) =>
+                gpa == 4103 && len == 2 && memory.try_get(7) == Option::Some(7),
+            _ => false,
+        }
+    }
 }

@@ -1,5 +1,5 @@
 //! The Rust virtio-vsock device, kept only as the reference the Vesper
-//! device (`super::VsockDevice`, `vesper/src/vsock.ves`) is checked against
+//! device (`super::VsockDevice`, `vesper/vsock/src/lib.ves`) is checked against
 //! (src/port_reference_tests/vsock.rs).
 #![allow(dead_code)]
 

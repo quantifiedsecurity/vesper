@@ -1,0 +1,178 @@
+// A single helper reports completed faults to its parent. Store one word
+// per distinct cold page in a shared mapping, read only after waitpid.
+use super::snapshot::{PAGE, RW};
+use super::hotset::RUN_WORDS;
+use super::trace::MAP_FAILED;
+
+const PENDING: u8 = 1;
+const CONSUMED: u8 = 2;
+const SHARED_ANON: i32 = 0x21;
+pub const WORD_BYTES: u64 = 8;
+pub const ZEROED: u64 = 1 << 63;
+pub const RACED: u64 = 1 << 62;
+pub const MAX_TOUCHES: u64 = 1048576;
+
+pub copy struct UffdStats {
+    pub faults: u64,
+    pub copied: u64,
+    pub zeroed: u64,
+    pub raced: u64,
+    pub continued: u64,
+    pub prefetched: u64
+}
+
+pub struct FaultRecord {
+    pub prefetch: UffdStats,
+    pub served: UffdStats,
+    pub order: ChunkSeq[u64]
+}
+
+fn empty() -> UffdStats {
+    UffdStats { faults: 0, copied: 0, zeroed: 0, raced: 0, continued: 0, prefetched: 0 }
+}
+
+pub fn empty_record() -> FaultRecord {
+    FaultRecord { prefetch: empty(), served: empty(), order: ChunkSeq::new[u64]() }
+}
+
+pub fn account(inout stats: UffdStats, minor: bool, count: u64, races: u64) {
+    stats.raced = stats.raced +% races;
+    stats.prefetched = stats.prefetched +% count;
+    if minor {
+        stats.continued = stats.continued +% count;
+    } else {
+        stats.copied = stats.copied +% count;
+    }
+}
+
+// The input may visit the same page multiple times. Only the first touch
+// of each cold page must produce a fault in the single-toucher session.
+pub fn expected(
+    capacity: u64,
+    in runs: Slice[u64],
+    in touches: Slice[u64]
+) -> Option[ChunkSeq[u64]] {
+    let pages = capacity / PAGE;
+    let mut seen = ChunkSeq::new[u8]();
+    seen.resize(pages, 0);
+    let mut i: u64 = 0;
+    while i < runs.len() {
+        let start = runs.try_get(i).unwrap_or(0);
+        let count = runs.try_get(i +% 1).unwrap_or(0);
+        if count == 0 || start >= pages || count > pages -% start {
+            return Option::None;
+        }
+        for page in start..start +% count {
+            seen.try_set(page, 1);
+        }
+        i = i +% RUN_WORDS;
+    }
+    let mut order = ChunkSeq::with_capacity[u64](touches.len());
+    for index in touches {
+        if index >= pages {
+            return Option::None;
+        }
+        if seen.try_get(index) == Option::Some(0) {
+            seen.try_set(index, 1);
+            order.push(index);
+        }
+    }
+    Option::Some(order)
+}
+
+pub fn allocate(count: u64) -> u64 eff [Ffi[KvmHost]] {
+    if count == 0 {
+        return MAP_FAILED;
+    }
+    KvmHost::mmap(0, count *% WORD_BYTES, RW, SHARED_ANON, -1, 0)
+}
+
+pub fn collect(
+    base: u64,
+    in expected_order: Slice[u64],
+    minor: bool,
+    slots: u64,
+    pages: u64,
+    inout record: FaultRecord
+) -> bool eff [Ffi[KvmHost]] {
+    // A page may be reported on more than one worker before resolution.
+    // The first event must resolve it, and every repeat must be a race.
+    let concurrent = slots > expected_order.len();
+    let mut wanted = ChunkSeq::new[u8]();
+    if concurrent {
+        wanted.resize(pages, 0);
+        for page in expected_order {
+            wanted.try_set(page, PENDING);
+        }
+    }
+    let mut i: u64 = 0;
+    let mut resolved: u64 = 0;
+    record.order.resize(slots, 0);
+    while i < slots {
+        let mut event: u64 = 0;
+        let _ = KvmHost::load(inout event, base +% i *% WORD_BYTES, WORD_BYTES);
+        if event == 0 {
+            break;
+        }
+        let index = (event & ~(ZEROED | RACED)) -% 1;
+        let race = (event & RACED) != 0;
+        if concurrent {
+            let required: u8 = if race { CONSUMED } else { PENDING };
+            if wanted.try_get(index) != Option::Some(required) {
+                return false;
+            }
+            wanted.try_set(index, CONSUMED);
+            if !race {
+                resolved = resolved +% 1;
+            }
+        } else if expected_order.try_get(i) != Option::Some(index) {
+            return false;
+        }
+        record.order.try_set(i, index);
+        if race {
+            record.served.raced = record.served.raced +% 1;
+        } else if minor {
+            record.served.continued = record.served.continued +% 1;
+        } else if (event & ZEROED) != 0 {
+            record.served.zeroed = record.served.zeroed +% 1;
+        } else {
+            record.served.copied = record.served.copied +% 1;
+        }
+        i = i +% 1;
+    }
+    if (concurrent && resolved != expected_order.len()) || (!concurrent && i != slots) {
+        return false;
+    }
+    record.order.truncate(i);
+    record.served.faults = i;
+    true
+}
+
+test {
+    fn test_first_fault_excludes_prefetch_and_repeats() -> bool {
+        let mut runs = ChunkSeq::new[u64]();
+        runs.push(1);
+        runs.push(2);
+        let mut touches = ChunkSeq::new[u64]();
+        touches.push(3);
+        touches.push(1);
+        touches.push(0);
+        touches.push(2);
+        touches.push(3);
+        let order = match expected(4 *% PAGE, in runs.as_slice(), in touches.as_slice()) {
+            Option::None => return false,
+            Option::Some(order) => order,
+        };
+        if order.len() != 2
+            || order.try_get(0) != Option::Some(3)
+            || order.try_get(1) != Option::Some(0)
+        {
+            return false;
+        }
+        touches.push(4);
+        match expected(4 *% PAGE, in runs.as_slice(), in touches.as_slice()) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+}

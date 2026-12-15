@@ -1,0 +1,365 @@
+// Local stream and sequenced-packet echo services. The shared vsock
+// model owns connection state, credit and packetization. This host keeps
+// only the bytes awaiting a reply, with the same per-connection limits.
+use @vesper/aether-vsock::{
+    VsockState, VSOCK_HOST_CID, VsockHeader, VSOCK_OP_REQUEST, VSOCK_OP_RST, VSOCK_OP_RESPONSE,
+    vsock_encode_hdr, vsock_state_new, vsock_listen, vsock_reset, vsock_transport_reset,
+    vsock_activate, vsock_outbox_len, vsock_guest_packet, vsock_decode_hdr, vsock_forwarded,
+    vsock_send, vsock_send_message, vsock_rx_fill, vsock_events, vsock_event_taken,
+    VSOCK_TYPE_STREAM, VSOCK_TYPE_SEQPACKET, VSOCK_MAX_CONNECTIONS, VSOCK_MAX_QUEUED_MESSAGES,
+    VSOCK_HOST_BUF_ALLOC, VSOCK_OUTBOX_LIMIT, VSOCK_HEADER_BYTES, VSOCK_ACT_FULL, VSOCK_ACT_STREAM,
+    VSOCK_ACT_MESSAGE, VSOCK_ACT_MESSAGE_EOR, VSOCK_ACT_REMOVED
+};
+
+const RESERVED_CID: u64 = 0xffffffff;
+
+pub copy struct SocketOptions {
+    pub guest_cid: u64,
+    pub stream_port: Option[u32],
+    pub packet_port: Option[u32]
+}
+
+pub fn default_socket() -> SocketOptions {
+    SocketOptions { guest_cid: 3, stream_port: Option::Some(7), packet_port: Option::Some(8) }
+}
+
+pub fn valid_socket(options: SocketOptions) -> bool {
+    options.guest_cid > VSOCK_HOST_CID
+        && options.guest_cid < RESERVED_CID
+        && (options.stream_port == Option::None || options.stream_port != options.packet_port)
+}
+
+const CID_BYTES: u64 = 8;
+const EVENT_BYTES: u64 = 4;
+const TRANSPORT_RESET: u32 = 0;
+const ACTION_MASK: u64 = 255;
+const SLOT_SHIFT: u32 = 8;
+const PAYLOAD_MASK: u64 = 0x7fffffffffffffff;
+const RECORD_BYTES: u64 = 4;
+const RECORD_EOR: u32 = 0x80000000;
+const RECORD_LENGTH: u32 = 0x7fffffff;
+
+copy struct Channel {
+    stream: bool,
+    guest: u32,
+    host: u32,
+    bytes: u64,
+    partial: u64,
+    messages: u64,
+}
+
+pub struct Socket {
+    pub r#state: VsockState,
+    channels: ChunkSeq[Channel],
+    storage: ChunkSeq[u8],
+    pub config: ChunkSeq[u8],
+}
+
+fn empty_channel() -> Channel {
+    Channel { stream: false, guest: 0, host: 0, bytes: 0, partial: 0, messages: 0 }
+}
+
+pub fn socket_new(options: SocketOptions) -> Socket {
+    let mut state = vsock_state_new(options.guest_cid);
+    // Validation rejects duplicate ports before the VM is created.
+    match options.stream_port {
+        Option::Some(port) => {
+            let _ = vsock_listen(inout state, port, VSOCK_TYPE_STREAM);
+        },
+        Option::None => {},
+    }
+    match options.packet_port {
+        Option::Some(port) => {
+            let _ = vsock_listen(inout state, port, VSOCK_TYPE_SEQPACKET);
+        },
+        Option::None => {},
+    }
+    let mut config = ChunkSeq::new[u8]();
+    config.resize(CID_BYTES, 0);
+    config.try_write_u64_le(0, options.guest_cid);
+    Socket { state, channels: ChunkSeq::new[Channel](), storage: ChunkSeq::new[u8](), config }
+}
+
+pub fn socket_activate(inout socket.{state}: Socket, features: u64) {
+    vsock_activate(inout socket.state, features);
+}
+
+pub fn socket_reset(inout socket.{state, channels, storage}: Socket, transport: bool) {
+    if transport {
+        vsock_transport_reset(inout socket.state);
+    } else {
+        vsock_reset(inout socket.state);
+    }
+    socket.channels.truncate(0);
+    socket.storage.truncate(0);
+}
+
+pub fn socket_full(in socket: Socket) -> bool {
+    vsock_outbox_len(in socket.state) >= VSOCK_OUTBOX_LIMIT
+}
+
+pub fn socket_pending(in socket: Socket, event: bool) -> bool {
+    if event {
+        vsock_events(in socket.state) > 0
+    } else {
+        vsock_outbox_len(in socket.state) > 0
+    }
+}
+
+// A slot contains the unacknowledged stream or message bytes followed by
+// the lengths and record markers of the complete sequenced packets.
+fn stride() -> u64 {
+    widen_u64(VSOCK_HOST_BUF_ALLOC) +% RECORD_BYTES *% VSOCK_MAX_QUEUED_MESSAGES
+}
+
+fn flush(inout socket: Socket, slot: u64, connection: Channel) {
+    let mut channel = connection;
+    let base = slot *% stride();
+    let table = base +% widen_u64(VSOCK_HOST_BUF_ALLOC);
+    let stream = channel.stream;
+    loop {
+        if socket_full(in socket) {
+            break;
+        }
+        let mut sent: u64 = 0;
+        if stream {
+            if channel.bytes == 0 {
+                break;
+            }
+            sent = vsock_send(
+                inout socket.state,
+                channel.guest,
+                channel.host,
+                in socket.storage[base..base +% channel.bytes]
+            );
+            if sent == 0 || (sent & VSOCK_ACT_FULL) != 0 {
+                break;
+            }
+        } else {
+            if channel.messages == 0 {
+                break;
+            }
+            let record = socket.storage.try_read_u32_le(table).unwrap_or(0);
+            sent = widen_u64(record & RECORD_LENGTH);
+            let result = vsock_send_message(
+                inout socket.state,
+                channel.guest,
+                channel.host,
+                in socket.storage[base..base +% sent],
+                (record & RECORD_EOR) != 0
+            );
+            if result != 0 {
+                break;
+            }
+            let _ = socket.storage.try_copy_within(
+                table +% RECORD_BYTES,
+                table +% RECORD_BYTES *% channel.messages,
+                table
+            );
+            channel.messages = channel.messages -% 1;
+        }
+        let _ = socket.storage.try_copy_within(base +% sent, base +% channel.bytes, base);
+        channel.bytes = channel.bytes -% sent;
+        vsock_forwarded(inout socket.state, channel.guest, channel.host, slot, sent, !stream);
+    }
+    socket.channels.try_set(slot, channel);
+}
+
+fn retry(inout socket: Socket) {
+    for index in 0..socket.channels.len() {
+        if socket_full(in socket) {
+            break;
+        }
+        let channel = socket.channels.try_get(index).unwrap_or(empty_channel());
+        if channel.messages > 0 || (channel.stream && channel.bytes != 0) {
+            flush(inout socket, index, channel);
+        }
+    }
+}
+
+pub fn socket_tx(inout socket: Socket, in bytes: Slice[u8]) -> bool {
+    let action = vsock_guest_packet(inout socket.state, in bytes);
+    let code = action & ACTION_MASK;
+    if code == 0 {
+        // Credit updates may make a blocked reply sendable.
+        retry(inout socket);
+        return true;
+    }
+    let slot = wrapping_shr_u64(action & PAYLOAD_MASK, SLOT_SHIFT);
+    if slot >= VSOCK_MAX_CONNECTIONS {
+        return false;
+    }
+    if code == VSOCK_ACT_REMOVED {
+        socket.channels.try_set(slot, empty_channel());
+        return true;
+    }
+    let header = match vsock_decode_hdr(in bytes) {
+        Option::Some(h) => h,
+        Option::None => return false,
+    };
+    let mut channel = socket.channels.try_get(slot).unwrap_or(empty_channel());
+    channel.stream = code == VSOCK_ACT_STREAM;
+    channel.guest = header.src_port;
+    channel.host = header.dst_port;
+    let length = widen_u64(header.len);
+    if length > widen_u64(VSOCK_HOST_BUF_ALLOC) -% channel.bytes {
+        return false;
+    }
+    let base = slot *% stride();
+    if slot >= socket.channels.len() {
+        socket.channels.resize(slot +% 1, empty_channel());
+        socket.storage.resize(base +% stride(), 0);
+    }
+    let payload = VSOCK_HEADER_BYTES;
+    let _ = socket.storage.try_copy_from(base +% channel.bytes, in bytes[payload..bytes.len()]);
+    channel.bytes = channel.bytes +% length;
+    if code != VSOCK_ACT_STREAM {
+        channel.partial = channel.partial +% length;
+        if code == VSOCK_ACT_MESSAGE || code == VSOCK_ACT_MESSAGE_EOR {
+            if channel.messages >= VSOCK_MAX_QUEUED_MESSAGES {
+                return false;
+            }
+            let flags = if code == VSOCK_ACT_MESSAGE_EOR {
+                RECORD_EOR
+            } else {
+                0
+            };
+            let record = base
+                +% widen_u64(VSOCK_HOST_BUF_ALLOC)
+                +% channel.messages *% RECORD_BYTES;
+            socket.storage.try_write_u32_le(record, wrapping_u32(channel.partial) | flags);
+            channel.messages = channel.messages +% 1;
+            channel.partial = 0;
+        }
+    }
+    flush(inout socket, slot, channel);
+    true
+}
+
+pub fn socket_rx(inout socket: Socket, event: bool, inout response: Slice[u8]) -> Option[u64] {
+    if event {
+        if response.len() < EVENT_BYTES {
+            return Option::None;
+        }
+        response.try_write_u32_le(0, TRANSPORT_RESET);
+        vsock_event_taken(inout socket.state);
+        return Option::Some(EVENT_BYTES);
+    }
+    let room = response.len();
+    if room < VSOCK_HEADER_BYTES {
+        return Option::None;
+    }
+    let result = vsock_rx_fill(inout socket.state, room, inout response);
+    retry(inout socket);
+    Option::Some(result & PAYLOAD_MASK)
+}
+
+test {
+    fn test_transport_cid_and_listener_validation() -> bool {
+        let mut options = default_socket();
+        if !valid_socket(options) {
+            return false;
+        }
+        options.stream_port = options.packet_port;
+        if valid_socket(options) {
+            return false;
+        }
+        options.stream_port = Option::None;
+        options.packet_port = Option::None;
+        if !valid_socket(options) {
+            return false;
+        }
+        for cid in 0..VSOCK_HOST_CID +% 1 {
+            options.guest_cid = cid;
+            if valid_socket(options) {
+                return false;
+            }
+        }
+        options.guest_cid = RESERVED_CID;
+        if valid_socket(options) {
+            return false;
+        }
+        options.guest_cid = RESERVED_CID +% 1;
+        if valid_socket(options) {
+            return false;
+        }
+        options.guest_cid = RESERVED_CID -% 1;
+        valid_socket(options)
+    }
+
+    fn test_transport_reset_preserves_only_configured_listeners() -> bool {
+        let options = SocketOptions {
+            guest_cid: 29,
+            stream_port: Option::Some(83),
+            packet_port: Option::None
+        };
+        let mut socket = socket_new(options);
+        let mut buffer = ChunkSeq::new[u8]();
+        buffer.resize(VSOCK_HEADER_BYTES, 0);
+        let mut request = VsockHeader {
+            src_cid: 29,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 99,
+            dst_port: 83,
+            len: 0,
+            kind: VSOCK_TYPE_STREAM,
+            op: VSOCK_OP_REQUEST,
+            flags: 0,
+            buf_alloc: 16,
+            fwd_cnt: 0
+        };
+        for i in 0..3 {
+            if i == 1 {
+                socket_reset(inout socket, false);
+            }
+            if i == 2 {
+                request.dst_port = 7;
+            }
+            if vsock_encode_hdr(request, inout buffer.as_slice_mut()) != VSOCK_HEADER_BYTES
+                || !socket_tx(inout socket, in buffer.as_slice())
+                || socket_rx(inout socket, false, inout buffer.as_slice_mut())
+                    != Option::Some(VSOCK_HEADER_BYTES)
+            {
+                return false;
+            }
+            let reply = match vsock_decode_hdr(in buffer.as_slice()) {
+                Option::Some(reply) => reply,
+                Option::None => return false,
+            };
+            let expected = if i == 2 {
+                VSOCK_OP_RST
+            } else {
+                VSOCK_OP_RESPONSE
+            };
+            if reply.op != expected
+                || reply.dst_cid != request.src_cid
+                || reply.src_port != request.dst_port
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_transport_reset_has_exactly_one_event() -> bool {
+        let mut socket = socket_new(default_socket());
+        let mut buffer = ChunkSeq::new[u8]();
+        buffer.resize(8, 0xff);
+        if socket_pending(in socket, true) {
+            return false;
+        }
+        socket_reset(inout socket, true);
+        if !socket_pending(in socket, true)
+            || socket_rx(inout socket, true, inout buffer[0..3]) != Option::None
+            || !socket_pending(in socket, true)
+            || socket_rx(inout socket, true, inout buffer.as_slice_mut()) != Option::Some(4)
+            || buffer.try_read_u64_le(0) != Option::Some(0xffffffff00000000)
+            || socket_pending(in socket, true)
+        {
+            return false;
+        }
+        socket_reset(inout socket, true);
+        socket_reset(inout socket, false);
+        !socket_pending(in socket, true) && !socket_pending(in socket, false)
+    }
+}

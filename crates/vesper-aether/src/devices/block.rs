@@ -95,7 +95,7 @@ pub struct BlockStats {
     pub per_queue: [u64; MAX_QUEUES as usize],
 }
 
-/// The virtio-blk device. The Vesper port (`vesper/src/block.ves`) parses
+/// The virtio-blk device. The Vesper port (`vesper/block/src/lib.ves`) parses
 /// and serves every request over the disk and its flushed copy, and owns
 /// the features, configuration and stats; this side keeps the disk bytes
 /// and the queue loop.

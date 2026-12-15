@@ -1,0 +1,148 @@
+// AHS1 lists sorted 4 KiB page indices. Match HotSet::runs and its
+// PREFETCH_BATCH_PAGES bound in the Linux host.
+use @vesper/aether-hotset::{HOTSET_HEADER_BYTES, HOTSET_INDEX_BYTES, hotset_decode, hotset_runs};
+
+use super::snapshot::PAGE;
+use super::uffd::valid_range;
+
+const BATCH_PAGES: u64 = 512;
+pub const RUN_WORDS: u64 = 2;
+
+pub fn first_page() -> ChunkSeq[u64] {
+    let mut runs = ChunkSeq::with_capacity[u64](RUN_WORDS);
+    runs.push(0);
+    runs.push(1);
+    runs
+}
+
+pub fn hotset_limit(pages: u64) -> u64 {
+    HOTSET_HEADER_BYTES +% pages *% HOTSET_INDEX_BYTES
+}
+
+pub fn decode_runs(in bytes: Slice[u8], pages: u64) -> Option[ChunkSeq[u64]] {
+    if bytes.len() < HOTSET_HEADER_BYTES || bytes.len() > hotset_limit(pages) {
+        return Option::None;
+    }
+    let mut indices = ChunkSeq::new[u64]();
+    let count = (bytes.len() -% HOTSET_HEADER_BYTES) / HOTSET_INDEX_BYTES;
+    indices.resize(count, 0);
+    match hotset_decode(in bytes, pages, inout indices.as_slice_mut()) {
+        Result::Err(_) => return Option::None,
+        Result::Ok(n) => if n != count {
+            return Option::None;
+        },
+    }
+    let mut runs = ChunkSeq::new[u64]();
+    runs.resize(count *% RUN_WORDS, 0);
+    match hotset_runs(in indices.as_slice(), BATCH_PAGES, inout runs.as_slice_mut()) {
+        Result::Err(_) => Option::None,
+        Result::Ok(n) => {
+            runs.truncate(n *% RUN_WORDS);
+            Option::Some(runs)
+        },
+    }
+}
+
+// Prepare one run in a reusable COPY buffer. The page source supplies
+// each page in order. Only the final page yields a range to submit.
+pub copy struct CopyRun {
+    pub base: u64,
+    pub capacity: u64,
+    pub start: u64,
+    pub pages: u64
+}
+
+pub copy enum BatchProgress {
+    InvalidBatch,
+    Staged,
+    Ready(u64, u64)
+}
+
+pub fn stage_copy_page(
+    run: CopyRun,
+    position: u64,
+    in page: Slice[u8],
+    inout batch: Slice[u8]
+) -> BatchProgress {
+    let limit = run.capacity / PAGE;
+    if !valid_range(run.base, run.capacity, PAGE)
+        || run.start >= limit
+        || run.pages > limit -% run.start
+        || run.pages > BATCH_PAGES
+        || position >= run.pages
+        || run.pages > batch.len() / PAGE
+    {
+        return BatchProgress::InvalidBatch;
+    }
+    let offset = position *% PAGE;
+    let stored = match page.len() {
+        0 => batch.try_fill(offset, offset +% PAGE, 0),
+        size => size == PAGE && batch.try_copy_from(offset, in page),
+    };
+    if !stored {
+        return BatchProgress::InvalidBatch;
+    }
+    if position +% 1 == run.pages {
+        BatchProgress::Ready(run.base +% run.start *% PAGE, run.pages *% PAGE)
+    } else {
+        BatchProgress::Staged
+    }
+}
+
+test {
+    fn test_partial_copy_run_is_not_submitted() -> bool {
+        let mut batch = ChunkSeq::new[u8]();
+        batch.resize(2 *% PAGE, 0x5a);
+        let run = CopyRun { base: PAGE, capacity: 4 *% PAGE, start: 2, pages: 2 };
+        let zero = "";
+        let short = "x";
+        if stage_copy_page(run, 1, in short.as_bytes(), inout batch.as_slice_mut())
+            != BatchProgress::InvalidBatch
+            || batch.try_get(PAGE) != Option::Some(0x5a)
+        {
+            return false;
+        }
+        if stage_copy_page(run, 0, in zero.as_bytes(), inout batch.as_slice_mut())
+            != BatchProgress::Staged
+            || batch.try_get(PAGE -% 1) != Option::Some(0)
+            || batch.try_get(PAGE) != Option::Some(0x5a)
+        {
+            return false;
+        }
+        stage_copy_page(run, 1, in zero.as_bytes(), inout batch.as_slice_mut())
+            == BatchProgress::Ready(3 *% PAGE, 2 *% PAGE)
+            && batch.try_get(PAGE) == Option::Some(0)
+    }
+
+    fn test_runs_are_canonical_and_match_the_memory_size() -> bool {
+        let mut data = ChunkSeq::new[u8]();
+        data.resize(28, 0);
+        data.try_write_u32_le(0, 0x31534841);
+        data.try_write_u64_le(4, 8);
+        data.try_write_u32_le(12, 3);
+        data.try_write_u32_le(16, 1);
+        data.try_write_u32_le(20, 2);
+        data.try_write_u32_le(24, 6);
+        let runs = match decode_runs(in data.as_slice(), 8) {
+            Option::None => return false,
+            Option::Some(runs) => runs,
+        };
+        if runs.len() != 4
+            || runs.try_get(0) != Option::Some(1)
+            || runs.try_get(1) != Option::Some(2)
+            || runs.try_get(2) != Option::Some(6)
+            || runs.try_get(3) != Option::Some(1)
+        {
+            return false;
+        }
+        match decode_runs(in data.as_slice(), 9) {
+            Option::Some(_) => return false,
+            Option::None => {},
+        }
+        data.try_write_u32_le(24, 2);
+        match decode_runs(in data.as_slice(), 8) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+}

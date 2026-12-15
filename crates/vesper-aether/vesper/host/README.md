@@ -1,0 +1,597 @@
+# Aether Linux KVM host
+
+`@vesper/aether-kvm` runs on Linux x86-64. It uses the `Ffi[KvmHost]`
+capability and the Linux ABI in `kvm-linux.vsys`. The procfs probes also
+use `Ffi[StdFs]`. Import it from a sibling package with this Loom dependency.
+
+```toml
+[dependencies]
+"@vesper/aether-kvm" = { version = "^0.1", path = "../host" }
+```
+
+## Guest lifecycle
+
+`probe_kvm()` returns `Result[KvmHostLimits, KvmError]`. A successful
+probe reports the number of memory slots, read-only memory support and
+the conservative guest physical address width. It creates no VM.
+An unsupported API version stops the probe before extension queries.
+The Vesper `capabilities` decoder matches `kvm-ioctls` for nonpositive
+extension results, including ioctl errors. A nonpositive slot count
+uses the 32-slot legacy limit. Read-only support requires a positive
+result, so the protected data guest still refuses to run without it.
+The ABI test issues extension queries against `/dev/null` to compare
+the actual negative results through both decoders without creating a VM.
+
+`run_port_write_guest(value: u8)` boots a one-vCPU real-mode guest with
+a read-only data page. `run_pvh_guest()` boots the built-in Xen PVH ELF
+in 2 MiB of guest RAM. Each returns `Result[GuestRun, KvmError]`.
+For example, this function runs the same guest as the Rust port test.
+
+```vesper
+use @vesper/aether-kvm::{GuestRun, KvmError, run_port_write_guest};
+
+pub fn write_byte(value: u8) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
+    run_port_write_guest(value)
+}
+```
+
+Each run checks its memory-slot plan before creating the VM. It closes
+the run mapping, vCPU, VM, guest mappings and KVM descriptor before
+returning. After creating the VM the host queries the run mapping size
+on the KVM descriptor. A failed ioctl or a mapping shorter than the
+48-byte exit header closes the VM before any memory registration.
+`GuestRun` contains `limits`, `regions`, `exits`, `port` and
+`port_bytes`. The regions describe the plan used for that run. Their
+userspace addresses are historical values and must never be dereferenced.
+The exit count includes interrupted calls and HLT.
+
+`KvmError::HostUnavailable` carries a `Refusal` for an absent device,
+open failure with errno, unsupported API, insufficient slots, missing
+read-only support or unavailable run mapping. Other failures include
+slot-plan errors, operations and their errno, unexpected exit reasons,
+exit-budget exhaustion, loading failures, unavailable snapshot support
+and replay mismatches. See [error.ves](src/error.ves) for the variants.
+
+The Rust adapter returns `PlanError::TooManyRegions` for a slot limit
+and preserves the `kvm-ioctls` operation names. That API reports a
+run-size query failure under `KVM_CREATE_VM` and a failed vCPU mapping
+under `KVM_CREATE_VCPU`. The Vesper API distinguishes those failures
+with `Operation::GetRunSize` and `Operation::MapCpu`.
+
+## Caller-supplied guests
+
+`run_image(options, in elf, in cmdline, in hotset, sink disk)` returns
+the same typed result. Pass a trusted PVH ELF, its command line and
+optional AHS1 hot set as byte slices and the initial disk contents as a
+`ChunkSeq[u8]`. Empty hot set and disk arguments use the default prefetch
+and omit the block device. Set these fields on `BootOptions`.
+
+| Field | Meaning |
+| --- | --- |
+| `capacity` | RAM bytes, aligned to 4 KiB, at most 1 GiB |
+| `shared` | Create a private mapping of a sealed memfd |
+| `irq` | Deliver userspace interrupts for VirtIO devices |
+| `huge` | Require 2 MiB huge pages on a shared direct mapping |
+| `fault_mode` | `Restore::Direct`, `Restore::Minor` or `Restore::Missing` |
+
+Minor and missing fault modes require a shared 4 KiB mapping.
+`run_image` finishes every user-mode fault before entering KVM.
+`run_demand_image` takes the same arguments and keeps the helper
+running from registration through KVM teardown. Choose `Restore::Minor`
+or `Restore::Missing`. The helper uses a userfaultfd capable of handling
+kernel-originated faults. The call returns `KvmError::RestoreUnavailable`
+if the host denies that capability. Both modes fork the helper before
+opening KVM. Call them from a single-threaded process. Closing a control
+pipe stops the helper, and the caller checks its status before returning
+the guest result.
+
+`replay_demand(mode)` exercises PVH boot, console, block and network
+ioctl replay with the same helper and live user-mode faults. It returns
+0 on success, 77 for unavailable restore support or 1 on failure.
+Use an external timeout for guest execution because the exit budget
+only counts returned calls.
+By default the disk, network and socket backends run in memory.
+The guest output combines writes to port 0x10 and VirtIO console data.
+
+Use `run_configured_image(options, devices, demand, in elf, in cmdline,
+in hotset, sink disk)` to set device options. Start with
+`let mut devices = default_devices();`. A mounted disk supports one
+through eight request queues (`devices.disk_queues`) with up to 256
+descriptors each. The typed API accepts an image up to 256 MiB. The CLI
+retains its 64 MiB input limit. Set `devices.disk_read_only` to reject
+writes. Use `devices.disk_id = disk_id(in name);` for an application ID.
+GET_ID returns the first 20 bytes, zero-padded for shorter names.
+The default remains one writable queue. A guest must negotiate
+`VIRTIO_BLK_F_MQ` before kicking a nonzero queue. Both split and packed
+completions update the selected queue's counter. Passing a nondefault
+disk configuration without an image returns `KvmError::LoadFailed`
+before KVM opens. Set `demand` to select the same restore behavior as
+`run_demand_image`.
+
+The `devices.network` field contains a `NetworkOptions` value. Set its
+six-byte `mac`, `mtu` from 68 through 9000, and `pairs` from 1 through 8.
+The default is 02:00:00:00:00:01, 1500 and one pair. Each pair has
+its own RX backlog. With multiple pairs the driver can negotiate
+`CTRL_VQ` and `MQ`, then send a control command to enable additional
+pairs. Shrinking the count discards queued frames on disabled pairs.
+A TX kick services only the associated RX queue. The default
+`NetworkBackend::Loopback` loops frames back within that pair.
+
+To exchange Ethernet frames with a local peer, set the backend before
+calling `run_configured_image`. For example, a single queue pair can use
+one end of a connected Linux `AF_UNIX`, `SOCK_DGRAM` socket pair.
+
+```vesper
+let mut devices = default_devices();
+devices.network.backend = NetworkBackend::LocalFrames([fd, -1, -1, -1, -1, -1, -1, -1]);
+```
+
+The first `pairs` entries identify the sockets in queue order. The host
+checks that each is connected and rejects repeated descriptor numbers,
+streams and nonlocal peers before loading the guest. The caller owns
+the descriptors, must keep them open and must reserve them for the
+host until the run returns. Each datagram carries one Ethernet frame
+without the VirtIO header. No interface or listener is created.
+
+The host polls active, ready receive queues before interrupt delivery
+at each console, MMIO or interrupt-window exit. A datagram cannot wake
+a running vCPU. Each poll reads at most 256 datagrams per pair and
+stops at a full backlog. The host discards truncated and undersized
+packets. A nonblocking send failure increments `network_delivery_errors`.
+A permanent socket failure takes the network device offline for the
+rest of the run and raises a configuration-change interrupt.
+
+Set `devices.vsock` to a `SocketOptions` value to select the guest CID
+and local echo listeners. The default CID is 3 and valid CIDs run from 3
+through 4,294,967,294. The `stream_port` and `packet_port` fields each
+take an `Option[u32]`. Port 7 handles streams and port 8 handles sequenced
+packets by default. Use `Option::None` to disable either listener. Two
+enabled listeners cannot share a port. The device rejects invalid
+options before the host allocates memory for the guest.
+
+On an orderly halt, all three entry points return `GuestRun.devices` as
+`Option::Some(DeviceReport)`. The built-in port and PVH probes return
+`Option::None` because they use no MMIO backends. The report owns the
+following values after guest RAM has been released.
+
+| Field | Contents |
+| --- | --- |
+| `disk` | Final working image including writes since the last FLUSH |
+| `flushed` | Contents at the last FLUSH, or the original image before the first FLUSH |
+| `block`, `network`, `vsock` | Device counters from the shared VirtIO models |
+| `network_delivery_errors` | Accepted transmissions that failed to reach the local socket |
+| `console_bus`, `block_bus`, `network_bus`, `vsock_bus` | MMIO notifications, captured and completed chains, interrupt and feature counters |
+
+Both images are empty when no disk was attached. The block backend
+takes ownership of the input buffer and makes one copy for the flush
+boundary. Pass either returned buffer into the next `run_image` call to
+reuse that state. A FLUSH never writes a host file.
+
+`dump_image(options, in elf, in cmdline, in hotset)` streams initialized
+RAM to stdout without opening KVM. Its process status is 0 on success,
+77 when the requested memory backend is unavailable and 1 on failure.
+
+## Userfaultfd recording
+
+Use `record_image(options, in elf, in cmdline, in hotset, in touches, repeat_prefetch)`
+to compare demand faults against expected page accesses before entering
+KVM. Set `shared` and choose `Restore::Minor` or `Restore::Missing`.
+Pass a slice of up to 1,048,576 page indices (`u64`). They may arrive
+out of order and repeat. An empty hot set argument starts cold here.
+An empty touch list performs only prefetch. To measure already-present
+pages, set `repeat_prefetch` to true. The host primes the mapping with
+the same hot set and reports counters from the second pass.
+
+The result is `Result[FaultRecord, KvmError]`. Its `prefetch` and `served`
+fields hold separate `UffdStats` for those phases. The `order` field
+contains the page index of each kernel fault as observed by the helper.
+It records one word per distinct cold page in a shared anonymous
+mapping. The parent checks each entry against the first-touch order
+after `waitpid` succeeds. An incomplete record or out-of-bounds page
+fails the call. A session with no cold accesses needs no fault helper.
+
+`record_concurrent(options, in elf, in cmdline, in hotset, in touches)`
+returns the same record type. Four pthread workers visit the same touch
+list with staggered starting indices. The parent creates them after
+forking the fault helper and opens an eventfd semaphore once the group
+is ready. All workers join before the parent releases their context or
+the guest mapping. Faults can arrive in any order. The parent checks
+that every requested cold page appears once plus any reported races.
+
+## Validation
+
+The [CLI](../kvm/README.md) uses these APIs for real hardware. Its
+`--replay-host` queries call `replay_probe`, `replay_port_write_guest`
+and `replay_pvh_guest` to exercise the same setup, exit handling and
+teardown on deterministic ioctl replies. `smoke()` also checks refusal
+paths, typed errors, device interactions and resource release order.
+Run `vesper test crates/vesper-aether/vesper/host` for the pure tests.
+
+## Linux memory probes
+
+`probe_userfaultfd()` reads the unprivileged-userfaultfd sysctl and
+effective CAP_SYS_PTRACE flag. It opens a userfaultfd, negotiates
+UFFDIO_API, checks REGISTER and UNREGISTER support and closes the file.
+The returned `UffdProbe` includes a typed route or the kernel refusal.
+`free_huge_pages()` reads HugePages_Free from /proc/meminfo. An
+unreadable field is distinct from a pool containing zero free pages.
+
+`frame_number(address)` reads the current process’s pagemap entry for the
+containing 4 KiB page. It returns `None` for absent pages, an unreadable
+pagemap or a kernel-masked frame number. The Rust adapter uses this
+observation to compare shared pages before and after a private write.
+
+`ready_uffd(features, kernel_faults)` returns an open descriptor on
+success. The caller must close it. It tries userfaultfd(2), retries
+with UFFD_USER_MODE_ONLY for user-mode sessions and finally tries
+USERFAULTFD_IOC_NEW on /dev/userfaultfd. Kernel-mode sessions skip the
+user-only route. Feature negotiation distinguishes missing minor-fault
+support for shmem and hugetlbfs.
+
+`register_memory(capacity, backing, kind)` sets up user-mode faults.
+Pass `LazyAnonymous` with descriptor -1 for MISSING, `LazyCopy` with
+a shmem snapshot for 4 KiB MINOR or `PrivateCopy` with a hugetlbfs
+snapshot for 2 MiB MINOR. It checks the capacity and mapping kind before
+opening a userfaultfd, then negotiates features, maps the memory and
+registers the range. Failed setup releases any new mapping and descriptor.
+The backing descriptor remains the caller’s. On success, finish all
+fault handling and touches before calling `release_memory(sink region)`.
+
+## Sealed snapshots
+
+`snapshot_allocate(capacity, huge)` creates a snapshot memfd,
+sizes it to the requested byte count and preallocates every page so
+first access can generate a MINOR fault. Capacity must be a multiple
+of 4 KiB, or 2 MiB for huge pages, up to 1 GiB. The caller owns the
+descriptor on success. After filling the file and removing writable
+shared mappings, call `snapshot_seal(fd)` to apply and verify the four
+seals, or `snapshot_seals(fd)` to query them. Errors identify the
+operation and errno. The `vesper-port,uffd` adapter uses these calls
+for `SealedMemfd`, with Rust retaining the page source.
+`snapshot_preferred` chooses huge pages only for an aligned capacity.
+A huge-page creation or allocation refusal retries on ordinary shmem
+before the first page-source callback. Truncation, population and sealing
+failures propagate. `snapshot_try_write` probes an already sealed file
+with a one-byte write and reports its errno.
+
+`snapshot_write_page` and `snapshot_read_page` use a whole 4 KiB
+slice and a page index. Both retry interrupted and short transfers at
+the next byte of the same page. The Rust adapter uses them for ordinary
+memfd population and sealed page reads. Huge-page snapshots use a shared
+writable mapping because hugetlbfs does not support write(2).
+`snapshot_copy_page` checks the source length and the destination slot
+before copying. The Rust writer calls `unmap_guest` on drop, including
+when the page source fails. Linux requires this mapping to be gone before
+the host can apply F_SEAL_WRITE.
+
+`map_guest(fd, capacity, kind)` creates a fresh read/write mapping.
+Use `GuestMapping::SharedWriter` before sealing and `PrivateCopy` for
+a private snapshot. `LazyAnonymous` and `LazyCopy` defer reservations
+for missing and minor faults on ordinary pages. The Rust adapter
+uses `PrivateCopy` for hugetlbfs to reserve copy-on-write pages
+up front. The caller must unmap the returned address after the last
+access. The Rust adapter does this on drop.
+
+## Rust consumers
+
+On Linux x86-64, selecting both Cargo features `kvm` and `vesper-port`
+routes the existing `host::probe_kvm`, `host::run_port_write_guest` and
+`host::run_pvh_guest` functions through the [native ABI](../kvm-abi/src/lib.ves).
+With only `kvm`, Cargo uses the original Rust implementation. The ABI
+is a separately built object. Bazel exposes it through
+`//crates/vesper-aether:aether_kvm` on Linux x86-64.
+
+The built-in guest functions accept caller-owned output slices.
+They check capacities before boot and return counts, limits and typed
+errors. The Rust adapter reconstructs a verified slot plan from the
+returned regions. As in the Rust implementation, the addresses describe
+the completed run and the mappings have already been released.
+
+Selecting `vesper-port,uffd` also routes `host::probe_userfaultfd`,
+`host::free_huge_pages` and `LazyRegion` and `MinorRegion` setup through
+Vesper. This path works without the `kvm` feature. Rust adopts the
+registered mapping and userfaultfd on success. On drop, it calls
+`unmap_guest` before closing the descriptor.
+The Vesper host checks that each range supports the required operations
+and issues COPY, ZEROPAGE, CONTINUE, WAKE and UNREGISTER. It checks
+the mapped byte count for each fault and prefetch run. COPY borrows the
+Rust page or batch until the synchronous ioctl returns.
+
+`resolve_page` serves one demand fault. The guest helper and Rust adapter
+use its result to distinguish copies, zero fills, continuations and races.
+When another resolver has already populated the page, the host wakes the
+blocked waiter and preserves the existing bytes. On cancellation or a
+panicking page source, the Rust session calls `cancel_faults` to unregister
+the range and explicitly wake any remaining MINOR waiters.
+
+`stage_copy_page` prepares a contiguous COPY run of up to 512 pages.
+Supply pages in order starting at position zero. An empty slice clears
+that page in the reusable buffer. Only the final call returns the destination
+and length to submit. Discard the incomplete batch if a page source fails.
+
+`prefetch_range` tries the entire range first. On EEXIST or EAGAIN,
+it retries one granule at a time, preserving already mapped pages.
+The result counts newly populated 4 KiB pages and already present
+granules. A repeated prefetch can therefore report zero new pages.
+Both the guest helper and the Rust adapter use this path.
+`prefetch_minor` accepts sorted page indices and validates the entire hot
+set before issuing any operation. It widens each requested page to the
+containing granule and coalesces adjacent or overlapping ranges. The
+Rust adapter supplies one batch of indices for the whole mapping.
+
+`wait_faults` uses ppoll for both the guest helper and the Rust-owned
+server thread. It waits for the helper’s pipe to close or the server’s
+eventfd to become readable. Both paths handle pending faults before
+stopping. `read_fault` checks the 32-byte Linux message, distinguishes
+retryable reads and rejects unexpected events or a mismatched fault
+mode. `fault_target` checks the serving budget before accepting an
+address, rejects addresses outside the registered mapping, and returns
+both the 4 KiB source index and the aligned 4 KiB or 2 MiB destination.
+
+`next_fault(session, phase, served)` combines these steps for a nonblocking
+userfaultfd and a stop eventfd. Begin with `FaultPhase::Waiting`. Each
+`PendingPage` returns the page index, destination and the phase to pass
+on the next call. A simultaneous stop moves the session to `Stopping`
+until the last queued fault is delivered. An empty queue at shutdown
+returns `Stopped` even when the budget has been exhausted.
+
+The Rust adapter owns the page source and serving thread. The
+Vesper host creates the nonblocking eventfd with `new_stop`. The Rust
+session guard calls `notify_stop` when dropped, including on unwind.
+That function writes a single event counter and retries on EINTR.
+With only `uffd`, Cargo uses the Rust implementation.
+
+Under `vesper-port`, `SnapshotMap::kvm_slot_plan` preserves input order for
+the selected VM. The constructor checks the 4,096-region limit and sets
+dirty logging only on private slots. A missing VM is distinct from an empty
+explicit region list. The resulting plan still needs host verification.
+
+The Vesper KVM runner and `build_test_pvh_elf` under `vesper-port` use the
+same ELF encoder, including the Xen entry note. The default Cargo build
+retains the Rust encoder for comparison.
+
+Under `vesper-port`, `load_pvh` initializes reusable guest RAM from a
+parsed ELF, clears segment BSS and returns the initial vCPU registers.
+The KVM host and portable loader share command-line validation, the GDT,
+Xen start info and memory map encoding. The portable loader also handles
+noncontiguous layouts. Both loaders reject a caller-supplied segment with
+more file bytes than memory bytes before writing that segment.
+
+`GuestMemory` with `vesper-port` resolves each whole guest access before
+copying or clearing any bytes. Reads, writes and zero fills cannot cross
+regions, even if adjacent. The VM generation device lends the resolved
+range to Vesper and queries its publication history in Rust. Only a
+successful restore publication raises a notification, after writing all
+16 bytes. A boot publication leaves the notification state unchanged.
+
+The portable `vesper-port` implementation also issues fork epochs and
+96-bit nonces and checks snapshot layout and resume tickets. The
+in-memory and mapped clones both validate the ticket before writing
+their generation block. An exhausted epoch or counter stays exhausted
+on retry. Vesper validates each clone read or write before copying any
+bytes. On a first write it keeps the untouched prefix and suffix of
+the frozen page. Later writes preserve the clone’s private bytes. Rust
+owns the page allocations, clone lifetimes and root-key derivation.
+
+[Snapshot metadata](../snapshot/README.md) validation, lookup and page
+address calculations also use Vesper under `vesper-port`, as do manifest
+encoding and hot-set bundle validation. On Linux x86-64 the
+[artifact reader](../artifact/README.md) opens and verifies the whole
+blob before it copies one page.
+
+The portable hot-set constructors and AHS1 encoder use
+[@vesper/aether-hotset](../hotset/src/lib.ves) with `vesper-port`.
+For each batch of faults, `hotset_record` keeps the first distinct
+pages up to the requested limit and emits them in ascending order.
+The caller can prepend that result to the next batch. A bitmap tracks
+dense ranges. For sparse ranges the recorder sorts fault positions by
+page and visit order, keeping scratch storage proportional to batch size
+even for a large guest. It checks the first fault after reaching the
+limit, as the Rust constructor does. `hotset_encode` validates the full
+set and output capacity before writing a byte. Decoded sets retain their
+64-bit page counts. Both builds already use Vesper for decoding and run
+coalescing.
+
+Run the ABI tests with a configured port compiler.
+
+```
+cargo +1.100.0 test -p vesper-aether --features vesper-port,kvm --lib kvm_port::
+cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --lib linux_host::uffd
+VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --test uffd --test shared_memfd
+```
+
+On Linux x86-64, the Bazel `:host_port_tests` suite builds the shipped
+Vesper runner and links the KVM, device, artifact, entropy and RNG objects into five
+integration tests. It supplies `VESPER_AETHER_KVM` and includes the
+runner tests normally ignored by Cargo. Its `:host_port` test library
+enables `vesper-port`, `kvm` and `uffd` without the Rust KVM crates.
+Both this suite and the `:port` library use the [clone entropy
+package](../entropy/README.md). The default crate keeps the Rust mixer.
+
+```
+bazel test --config=stage2-ports //crates/vesper-aether:host_port_tests
+```
+
+Add `--test_env=VESPER_REQUIRE_UFFD=1` to require live user-mode fault
+handling. Use `--test_env=VESPER_REQUIRE_KVM=1` to require a guest run
+and `--test_env=VESPER_REQUIRE_HUGEPAGES=1` for live huge-page checks.
+Without those options, the tests also accept supported refusal paths.
+
+The ignored `abba_uffd_resolution` test measures userfaultfd resolution
+only. Each timed window populates 256 anonymous pages with alternating
+4 KiB COPY and ZEROPAGE requests, then retries each page with the opposite
+action to exercise EEXIST and WAKE. Registration, cancellation, checking
+all page bytes and teardown occur outside the timed windows. This runs
+without a guest or a fault-serving thread.
+
+```
+VESPER_REQUIRE_UFFD=1 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_uffd_resolution -- --ignored --nocapture
+```
+
+The ABI tests compare the live result or refusal against the Rust host, exercise
+all 256 port values and the PVH boot through deterministic replay, check
+short-buffer rejection and verify unused output capacity is untouched.
+The separate CLI tests also work with the Rust host selected and compare
+the process boundary independently.
+
+## ABBA measurements
+
+On 2026-12-15 the release tests ran on logical CPU 6 of an AMD EPYC
+4344P under Linux 7.0.0-44-generic. Each row shows the upper median
+of 30 paired Vesper/Rust time ratios and the harness's 95% median
+interval. Smaller ratios are faster. The Vesper code was built with
+the shipped native Stage 2 compiler except for the second userfaultfd
+run, which used the Rust reference compiler. The Rust baseline used
+Rust 1.100.0 throughout.
+
+| Workload | Vesper/Rust | 95% interval |
+| --- | ---: | ---: |
+| Live userfaultfd resolution | 1.059 | 1.011–1.112 |
+| Live userfaultfd resolution, reference compiler | 1.046 | 1.037–1.049 |
+| Stage a 2 MiB COPY batch | 1.25 | 1.21–1.30 |
+| Clone entropy mixing | 20.61 | 19.18–29.05 |
+| Fork epochs and nonces | 10.92 | 10.15–11.37 |
+| Write and read a 16-page clone overlay | 1.00 | 0.99–1.00 |
+| Snapshot map validation and lookup table construction | 2.61 | 2.55–2.64 |
+| Snapshot manifest encoding | 8.58 | 8.20–8.80 |
+| Hot-set bundle validation | 2.27 | 2.25–2.29 |
+| Record and encode a hot set | 0.51 | 0.45–0.53 |
+| Read one page from a verified 64 KiB artifact | 0.99 | 0.98–1.00 |
+| PVH parse | 8.442 | 8.233–8.564 |
+| PVH load into reusable RAM | 1.66 | 1.64–1.69 |
+| Build a PVH ELF | 0.71 | 0.69–1.34 |
+| Slot plan | 11.316 | 10.492–11.588 |
+| Construct slot plans from a snapshot | 4.58 | 4.48–4.66 |
+| Guest memory lookup | 5.42 | 5.10–6.06 |
+| Guest memory transfers | 2.30 | 2.22–2.32 |
+| VMGenID wire format | 27.63 | 26.83–28.07 |
+| VMGenID publication | 2.11 | 2.06–2.17 |
+| Vsock wire format | 31.26 | 30.80–31.63 |
+| Virtqueue | 1.358 | 1.319–6.039 |
+| Hot set | 2.888 | 2.778–2.986 |
+| Packed capture | 2.595 | 2.528–2.694 |
+| Seccomp compile | 1.765 | 1.744–1.776 |
+| Seccomp evaluate | 5.080 | 3.255–5.233 |
+| Block device | 1.068 | 1.035–1.102 |
+| MMIO transport | 1.013 | 1.007–1.019 |
+| Net device | 0.969 | 0.268–1.284 |
+| Vsock device | 1.024 | 1.015–1.039 |
+
+The host was also running builds. The wide intervals for virtqueue,
+seccomp evaluation and net reflect timing variability. No guest ran
+during these benchmarks. The host refused access to `/dev/kvm`.
+The fork counter workload issues 256 epochs and 16 nonces per epoch.
+The overlay workload writes and reads a 16-page clone, preserving the
+first and last bytes. It starts each iteration without private pages.
+
+```
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_fork_ -- --ignored --nocapture --test-threads=1
+```
+
+The ELF benchmark builds 256 PVH guests with 4 KiB of code each. The
+construction benchmark selects each of four VMs from 128 mixed private
+and read-only slots, once with dirty logging and once without it.
+
+```
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib -- --ignored --nocapture --test-threads=1 abba_slot_construction abba_build_pvh
+```
+
+The PVH workload loads a parsed image 64 times into the same five RAM
+regions. Each load copies 4 KiB of code and clears 4 KiB of BSS.
+
+```
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_load_pvh -- --ignored --nocapture --test-threads=1
+```
+
+The transfer workload writes, reads and clears 256 KiB of guest memory
+in 1 KiB chunks. The publication workload regenerates 256 distinct IDs,
+taking the interrupt after each write.
+
+```
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_guest_transfer -- --ignored --nocapture --test-threads=1
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_vmgenid_publish -- --ignored --nocapture --test-threads=1
+```
+
+The COPY workload stages 512 alternating zero and borrowed pages into
+a reusable 2 MiB buffer without issuing an ioctl.
+
+```
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_copy_batch -- --ignored --nocapture --test-threads=1
+```
+
+The hot-set recording workload keeps the first 1,024 distinct pages
+from 2,048 faults over 65,536 pages, then encodes the set as AHS1.
+
+```
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_recording -- --ignored --nocapture --test-threads=1
+```
+
+Use the userfaultfd command above and the instructions for
+[entropy](../entropy/README.md), [snapshot metadata](../snapshot/README.md)
+and [verified artifact reads](../artifact/README.md). Run the remaining
+workloads with the same port compiler and CPU affinity.
+
+```
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_ --skip abba_snapshot_map --skip abba_snapshot_manifest --skip abba_artifact_page --skip abba_bundle_children --skip abba_recording --skip abba_copy_batch --skip abba_guest_transfer --skip abba_vmgenid_publish --skip abba_load_pvh --skip abba_slot_construction --skip abba_build_pvh
+```
+
+## Port coverage and remaining work
+
+| Surface | Current coverage | What still needs a host |
+| --- | --- | --- |
+| KVM probe and built-in guests | [kvm.rs](../../tests/kvm.rs) and the [ABI tests](../../src/port/kvm.rs) cover the probe, port bytes and PVH boot with replay. | Run the same two guests on accessible Linux x86-64 KVM. |
+| Caller-provided PVH images and VirtIO | [boot.rs](../../tests/boot.rs) compares initialized RAM and exercises user-mode demand replay. The host CLI replays MMIO, queue completion and interrupt paths. | Run the guest drivers with KVM and check their output and device reports. Guest kernel faults require an unrestricted userfaultfd. |
+| Lazy restore and snapshots | [uffd.rs](../../tests/uffd.rs) and [shared_memfd.rs](../../tests/shared_memfd.rs) cover user-mode faults, races, errors, concurrent touches and private writes. [huge_memfd.rs](../../tests/huge_memfd.rs) covers allocation refusals and fallback. | Successful 2 MiB faults require a populated huge-page pool and COW reservations. Proving frame sharing directly requires visible pagemap entries. |
+
+The [integration tests](../../tests/) compare the following APIs. A
+successful device-model comparison does not exercise the KVM run loop.
+`replay` below means the compiled Vesper runner's no-argument ioctl
+fixture, which runs before the live probe.
+
+| API or path | Test targets and replay | Remaining work |
+| --- | --- | --- |
+| Guest memory, PVH construction and slot plans | `guest_mem_port`, `pvh_port`, `slot_plan`, `slot_plan_port`, `boot`, `abba_pvh`, `abba_slot_plan` | Rust still supplies guest-memory views for Rust consumers. The standalone runner handles the x86-64 PVH layout. |
+| Probe, guest execution and shutdown | `kvm`, `boot`, replay setup and teardown failures | Live port, PVH, IRQ and demand-paged guest tests require access to KVM. |
+| MMIO and split and packed virtqueues | `mmio_port`, `virtqueue`, `virtio_packed`, `ring_reset`, `devices`, `device_features`, replay | Guest-driven checks on KVM remain. The Vesper runner bounds each notification to 1 MiB. |
+| Block | `block_port`, `device_features`, `boot`, replay queue 7 in both ring formats, read-only error and missing MQ negotiation | Validate the disk probe and per-queue completions with a real guest driver. |
+| Network | `net_port`, `device_features`, replay loopback, split-frame retry, invalid mergeable chains, multiqueue control and real local datagrams in both directions | Live guest-driver coverage remains. The host polls local frames at vCPU exits. |
+| Vsock and VM generation | `vsock_port`, `vmgenid_port`, replay stream and packet traffic with default and custom CIDs and ports | The runner uses an in-memory peer. Host-initiated connections and live transport reset have no guest-run callback. VM generation updates are tested separately from KVM boot. |
+| Snapshot, fork and restore | `fork`, `fork_wire_port`, `snapshot`, `hotset`, `hotset_store`, `shared_memfd`, `huge_memfd`, `uffd`, host unit tests | Rust owns the CAS and fork orchestration and shared atomic byte access. Hardware limits for restore are listed above. |
+| Sandbox and proof checks | `seccomp`, `lean_model` | The filter model and proof checks run separately from the Rust VMM thread's filter installation. |
+
+The existing [PVH benchmark](../../tests/abba_pvh.rs) parses the same
+ten-byte guest used by the replay and every truncated input. The
+[slot benchmark](../../tests/abba_slot_plan.rs) compares single-VM and
+cross-VM checks. Neither measures a running guest. The other existing
+ABBA workloads exercise device models, guest memory, codecs and seccomp
+independently of KVM.
+
+The generated bindings and Rust reference implementations support
+comparison during the transition. The Rust API still owns descriptors,
+the lifetime of mapped memory, thread scheduling, unwind guards, atomic
+touches, page sources and callback buffers. It translates results and
+reconstructs verified plans. These adapters remain necessary for current
+Rust callers. They do not establish a Vesper-only consumer path.
+
+`Toucher` accesses shared guest bytes through Rust `AtomicU8` with acquire
+loads and release stores. Both compilers reject `Slice[Atomic[u8]]` in
+the exported ABI because slice elements must be copyable. The byte-slice
+intrinsics checked in #7890 load 32 or 64 bits. They cannot implement
+a single-byte acquire load or release store. Borrowing the mapping as
+ordinary Rust bytes would also allow a concurrent mutation behind a
+shared byte reference.
+
+The default Linux implementation still uses `kvm-ioctls` and
+`kvm-bindings`. Linux AArch64 userfaultfd and the separate Windows
+WHPX backend remain Rust. The Vesper hardware RNG packages cover
+RDRAND and RNDR on their supported targets. The Linux x86-64 Vesper port
+also gathers OS entropy and mixes both sources. Other platforms still
+use Rust for that step. Fork and CAS orchestration, VMM thread setup
+and seccomp installation still involve Rust. These production paths need separate
+migration and qualification before their dependencies can be removed.
+
+The [crate flip gate](../../flip-gate.json) selects the queue and device
+reference suites for its differential run. Its ABBA list excludes the
+Linux host. Before switching the host default, add the host differential
+suites and runner to the gate, qualify the remaining hardware paths,
+link the host ABI in the default crate and check downstream builds.

@@ -1,0 +1,149 @@
+// The fault server is forked before any worker exists. All workers belong
+// to the parent, read the same mapping and finish before any unmap.
+use super::record::WORD_BYTES;
+use super::userfaultfd::CLOEXEC_NONBLOCK;
+use super::events::READABLE;
+use super::snapshot::{PAGE, PRIVATE_ANON, RW};
+use super::trace::{EINTR, MAP_FAILED};
+
+pub const WORKERS: u64 = 4;
+const SEMAPHORE_CLOEXEC: i32 = 0x80001;
+const GATE_TIMEOUT_MS: i32 = 3000;
+
+enum Job: _ {
+    Base = 0,
+    Indices = 8,
+    Count = 16,
+    Shift = 24,
+    Gate = 32,
+    Thread = 40,
+    Size = 48
+}
+
+fn word(address: u64) -> u64 eff [Ffi[KvmHost]] {
+    let mut value: u64 = 0;
+    let _ = KvmHost::load(inout value, address, WORD_BYTES);
+    value
+}
+
+fn put(address: u64, value: u64) eff [Ffi[KvmHost]] {
+    let _ = KvmHost::store(address, in value, WORD_BYTES);
+}
+
+// One semaphore token per thread prevents an early worker from touching
+// every page before the rest of the group has even been created.
+fn wait_for_start(gate: i32) -> bool eff [Ffi[KvmHost]] {
+    let mut item = PollFd { fd: gate, events: READABLE, revents: 0 };
+    let mut token: u64 = 0;
+    loop {
+        let (ready, err) = KvmHost::poll(inout item, 1, GATE_TIMEOUT_MS);
+        if ready < 0 && err == EINTR {
+            continue;
+        }
+        if ready != 1 || item.revents != READABLE {
+            return false;
+        }
+        let (n, error) = KvmHost::wait_gate(gate, inout token, WORD_BYTES);
+        if n < 0 && error == EINTR {
+            continue;
+        }
+        return n == wrapping_i64(WORD_BYTES) && token == 1;
+    }
+}
+
+fn worker(context: u64) -> u64 eff [Ffi[KvmHost]] {
+    let gate = wrapping_i32(wrapping_i64(word(context +% Job::Gate)));
+    if !wait_for_start(gate) {
+        return 0;
+    }
+    let base = word(context +% Job::Base);
+    let start = word(context +% Job::Indices);
+    let count = word(context +% Job::Count);
+    let mut index = word(context +% Job::Shift);
+    let mut value: u64 = 0;
+    for _ in 0..count {
+        let page = word(start +% index *% WORD_BYTES);
+        let _ = KvmHost::load(inout value, base +% page *% PAGE, 1);
+        index = index +% 1;
+        if index == count {
+            index = 0;
+        }
+    }
+    count +% 1
+}
+
+fn release(gate: i32, count: u64) -> bool eff [Ffi[KvmHost]] {
+    loop {
+        let (n, err) = KvmHost::open_gate(gate, in count, WORD_BYTES);
+        if n < 0 && err == EINTR {
+            continue;
+        }
+        return n == wrapping_i64(WORD_BYTES);
+    }
+}
+
+// A serving thread gets its own nonblocking eventfd. Drop of the
+// caller's session guard signals once, including during unwinding.
+pub fn new_stop() -> Result[i32, u32] eff [Ffi[KvmHost]] {
+    let (fd, err) = KvmHost::eventfd(0, wrapping_i32(CLOEXEC_NONBLOCK));
+    if fd < 0 {
+        Result::Err(err)
+    } else {
+        Result::Ok(fd)
+    }
+}
+
+pub fn notify_stop(fd: i32) -> bool eff [Ffi[KvmHost]] {
+    release(fd, 1)
+}
+
+fn launch(base: u64, jobs: u64, in touches: Slice[u64], gate: i32) -> bool eff [Ffi[KvmHost]] {
+    let indices = jobs +% WORKERS *% Job::Size;
+    let mut next = indices;
+    for page in touches {
+        put(next, page);
+        next = next +% WORD_BYTES;
+    }
+    // The parent owns the final word of each fixed-size job. Only join
+    // workers whose creation succeeded, even after a partial launch.
+    let mut started: u64 = 0;
+    for i in 0..WORKERS {
+        let context = jobs +% i *% Job::Size;
+        put(context +% Job::Base, base);
+        put(context +% Job::Indices, indices);
+        put(context +% Job::Count, touches.len());
+        put(context +% Job::Shift, i *% touches.len() / WORKERS);
+        put(context +% Job::Gate, wrapping_u64(widen_i64(gate)));
+        let mut tid: u64 = 0;
+        if KvmHost::pthread_create(inout tid, 0, worker, context) != 0 {
+            break;
+        }
+        put(context +% Job::Thread, tid);
+        started = started +% 1;
+    }
+    let mut ok = release(gate, started) && started == WORKERS;
+    for i in 0..started {
+        let tid = word(jobs +% i *% Job::Size +% Job::Thread);
+        let mut result: u64 = 0;
+        let rc = KvmHost::pthread_join(tid, inout result);
+        ok = ok && rc == 0 && result == touches.len() +% 1;
+    }
+    ok
+}
+
+pub fn concurrent_touch(base: u64, in touches: Slice[u64]) -> bool eff [Ffi[KvmHost]] {
+    let (gate, _) = KvmHost::eventfd(0, SEMAPHORE_CLOEXEC);
+    if gate < 0 {
+        return false;
+    }
+    let length = WORKERS *% Job::Size +% touches.len() *% WORD_BYTES;
+    let jobs = KvmHost::mmap(0, length, RW, PRIVATE_ANON, -1, 0);
+    if jobs == MAP_FAILED {
+        let _ = KvmHost::close(gate);
+        return false;
+    }
+    let ok = launch(base, jobs, in touches, gate);
+    let _ = KvmHost::close(gate);
+    let _ = KvmHost::munmap(jobs, length);
+    ok
+}

@@ -47,7 +47,7 @@ impl<F: FnMut() -> u64> BenchCase for Arm<F> {
 }
 
 /// Times `vesper` against `rust` and prints the gate line.
-fn gate(name: &str, rust: impl FnMut() -> u64, vesper: impl FnMut() -> u64) {
+pub(crate) fn gate(name: &str, rust: impl FnMut() -> u64, vesper: impl FnMut() -> u64) {
     let run = RunConfig {
         epochs: 30,
         warmup_epochs: 2,

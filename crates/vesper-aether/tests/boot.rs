@@ -277,3 +277,442 @@ fn vmgenid_publishes_before_notifying_and_never_reuses() {
     assert_eq!(wire[0], 0x08);
     assert_eq!(wire[15], 0x11);
 }
+
+/// A 32-bit PVH guest enables interrupts after posting one console TX
+/// descriptor. The only IDT gate reports InterruptStatus and acknowledges
+/// the interrupt. The resumed guest reports the cleared status before HLT.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn console_irq_guest(entry: u32) -> Vec<u8> {
+    const CONSOLE: u32 = 0xf0000000;
+    const STATUS: u32 = CONSOLE + 0x60;
+    const ACK: u32 = CONSOLE + 0x64;
+    const VECTOR: u32 = 0x40;
+    const GATE_BYTES: u32 = 8;
+    const INTERRUPT_GATE: u16 = 0x8e00;
+    const STACK_TOP: u32 = 0x10000;
+    const IDTR: u32 = 0x8000;
+    const IDT: u32 = 0x8100;
+    const GATE: u32 = IDT + VECTOR * GATE_BYTES;
+    const IDT_LIMIT: u32 = (VECTOR + 1) * GATE_BYTES - 1;
+    const DESC: u32 = 0x3000;
+    const AVAIL: u32 = 0x4000;
+    const USED: u32 = 0x5000;
+    const PAYLOAD: u32 = 0x9000;
+    const ONE_POSTED: u32 = 1 << 16;
+    const STORE_IMMEDIATE: [u8; 2] = [0xc7, 0x05];
+    const LOAD_EAX: u8 = 0xa1;
+    const REPORT_AL: [u8; 2] = [0xe6, 0x10];
+    const LOAD_ESP: u8 = 0xbc;
+    const LOAD_IDTR: [u8; 3] = [0x0f, 0x01, 0x1d];
+    const STI_NOP: [u8; 2] = [0xfb, 0x90];
+    const IRET: u8 = 0xcf;
+    const HLT: u8 = 0xf4;
+    const HANDLER_OFFSET: usize = 0x200;
+
+    let store = |code: &mut Vec<u8>, address: u32, value: u32| {
+        code.extend(STORE_IMMEDIATE);
+        code.extend(address.to_le_bytes());
+        code.extend(value.to_le_bytes());
+    };
+    let report_status = |code: &mut Vec<u8>| {
+        code.push(LOAD_EAX);
+        code.extend(STATUS.to_le_bytes());
+        code.extend(REPORT_AL);
+    };
+    let handler = entry + HANDLER_OFFSET as u32;
+    let mut code = vec![LOAD_ESP];
+    code.extend(STACK_TOP.to_le_bytes());
+    store(&mut code, IDTR, IDT_LIMIT);
+    store(&mut code, IDTR + 2, IDT);
+    store(
+        &mut code,
+        GATE,
+        (u32::from(CODE_SELECTOR) << 16) | (handler & 0xffff),
+    );
+    store(
+        &mut code,
+        GATE + 4,
+        (handler & 0xffff0000) | u32::from(INTERRUPT_GATE),
+    );
+    code.extend(LOAD_IDTR);
+    code.extend(IDTR.to_le_bytes());
+    store(&mut code, DESC, PAYLOAD);
+    store(&mut code, DESC + 8, 1);
+    store(&mut code, PAYLOAD, u32::from(b'!'));
+    store(&mut code, AVAIL, ONE_POSTED);
+    // Negotiate VERSION_1, enable queue one and kick it with IF clear.
+    for (offset, value) in [
+        (0x70, 1),
+        (0x70, 3),
+        (0x24, 1),
+        (0x20, 1),
+        (0x70, 11),
+        (0x30, 1),
+        (0x38, 4),
+        (0x80, DESC),
+        (0x90, AVAIL),
+        (0xa0, USED),
+        (0x44, 1),
+        (0x70, 15),
+        (0x50, 1),
+    ] {
+        store(&mut code, CONSOLE + offset, value);
+    }
+    code.extend(STI_NOP);
+    report_status(&mut code);
+    code.push(HLT);
+    assert!(code.len() <= HANDLER_OFFSET);
+    code.resize(HANDLER_OFFSET, 0);
+    report_status(&mut code);
+    store(&mut code, ACK, 1);
+    code.push(IRET);
+    build_test_pvh_elf(entry, &code)
+}
+
+// Invoke the separately linked host. The ordinary Rust tests above do not
+// require an installed Vesper compiler, a native CLI or access to KVM.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires VESPER_AETHER_KVM pointing to the Vesper runner"]
+fn vesper_pvh_matches_guest_memory() {
+    use std::{fs, process::Command};
+
+    const MIB: usize = 1 << 20;
+    const LOAD: &str = "--load-pvh";
+    const RUN: &str = "--pvh";
+    const IRQ: &str = "--pvh-irq";
+    const SHARED_LOAD: &str = "--load-shared-pvh";
+    const HUGE_LOAD: &str = "--load-huge-pvh";
+    const SHARED_RUN: &str = "--shared-pvh";
+    const SHARED_IRQ: &str = "--shared-pvh-irq";
+    const HOTSET: &str = "--hotset";
+    const UFFD_LOAD: &str = "--load-uffd-pvh";
+    const UFFD_RUN: &str = "--uffd-pvh";
+    const COPY_LOAD: &str = "--load-copy-pvh";
+    const COPY_RUN: &str = "--copy-pvh";
+    const DEMAND_UFFD: &str = "--demand-uffd-pvh";
+    const DEMAND_COPY: &str = "--demand-copy-pvh";
+    const REPLAY_UFFD: &str = "--replay-demand-uffd-pvh";
+    const REPLAY_COPY: &str = "--replay-demand-copy-pvh";
+    const UNAVAILABLE: i32 = 77;
+    const ENTRY: u32 = 0x18_0000;
+    const PHOFF: usize = 32;
+    const PHNUM: usize = 56;
+    const ELF_HEADER: usize = 64;
+    const PROGRAM: usize = 56;
+    const ORIGINAL_PROGRAMS: usize = 2;
+    const FLAGS: usize = 4;
+    const PADDR: usize = 24;
+    const FILESZ: usize = 32;
+    const MEMSZ: usize = 40;
+    const READ: u32 = 4;
+    const PAGE: u64 = 4096;
+
+    let runner = std::env::var_os("VESPER_AETHER_KVM").expect("missing Vesper KVM runner");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("guest.elf");
+    let invoke = |mode: &str, elf: &[u8], cmdline: &str, mib: &str| {
+        fs::write(&file, elf).unwrap();
+        Command::new(&runner)
+            .arg(mode)
+            .arg(&file)
+            .args([cmdline, mib])
+            .output()
+            .unwrap()
+    };
+    let verify = |elf: &[u8], cmdline: &str, mib: usize| {
+        let actual = invoke(LOAD, elf, cmdline, &mib.to_string());
+        let shared = invoke(SHARED_LOAD, elf, cmdline, &mib.to_string());
+        assert_eq!(
+            actual.status, shared.status,
+            "sealed PVH load returned a different status"
+        );
+        assert!(
+            actual.stdout == shared.stdout,
+            "sealed and anonymous mappings differ"
+        );
+        for mode in [UFFD_LOAD, COPY_LOAD] {
+            let restored = invoke(mode, elf, cmdline, &mib.to_string());
+            if actual.status.success()
+                && restored.status.code() == Some(UNAVAILABLE)
+                && std::env::var_os("VESPER_REQUIRE_UFFD").is_none()
+            {
+                assert!(restored.stdout.is_empty());
+                eprintln!("skipped {mode}, userfaultfd unavailable");
+                continue;
+            }
+            assert_eq!(
+                actual.status, restored.status,
+                "{mode} returned a different status"
+            );
+            assert!(
+                actual.stdout == restored.stdout,
+                "{mode} changed the RAM image"
+            );
+        }
+        let len = mib * MIB;
+        let mut memory = GuestMemory::new(&[(0, len as u64)]).unwrap();
+        let oracle = parse_pvh_elf(elf, &memory)
+            .and_then(|image| load_pvh(&image, elf, &mut memory, cmdline));
+        if oracle.is_err() {
+            assert_eq!(actual.status.code(), Some(1));
+            assert!(actual.stdout.is_empty());
+            return;
+        }
+        assert!(actual.status.success());
+        let mut reference = vec![0; len];
+        memory.read(0, &mut reference).unwrap();
+        assert_eq!(actual.stdout.len(), len);
+        if let Some(index) = actual
+            .stdout
+            .iter()
+            .zip(&reference)
+            .position(|(a, b)| a != b)
+        {
+            panic!("PVH RAM mismatch at {index:#x}");
+        }
+    };
+
+    let elf = build_test_pvh_elf(ENTRY, &CODE);
+    verify(&elf, "", 2);
+    verify(&elf, "", 3);
+
+    // The same canonical AHS1 bytes used by the Rust prefetcher. A run
+    // longer than 512 pages splits across two CONTINUE operations.
+    const PAGES: usize = 1024;
+    let hot_file = dir.path().join("test.ahs");
+    let prefetch = |mode: &str, encoded: &[u8]| {
+        fs::write(&hot_file, encoded).unwrap();
+        Command::new(&runner)
+            .arg(HOTSET)
+            .arg(&hot_file)
+            .arg(mode)
+            .arg(&file)
+            .args(["", "4"])
+            .output()
+            .unwrap()
+    };
+    let cold = invoke(LOAD, &elf, "", "4");
+    assert!(cold.status.success());
+    let encode = |indices: &[usize]| {
+        vesper_aether::hotset::HotSet::new(PAGES, indices)
+            .unwrap()
+            .encode()
+    };
+    let sparse: Vec<_> = (0..701).chain([712, 714, 1023]).collect();
+    let full: Vec<_> = (0..PAGES).collect();
+    for encoded in [encode(&[]), encode(&sparse), encode(&full)] {
+        for mode in [UFFD_LOAD, COPY_LOAD] {
+            let warm = prefetch(mode, &encoded);
+            if warm.status.code() == Some(UNAVAILABLE)
+                && std::env::var_os("VESPER_REQUIRE_UFFD").is_none()
+            {
+                assert!(warm.stdout.is_empty());
+                eprintln!("skipped {mode} prefetch, userfaultfd unavailable");
+                continue;
+            }
+            assert!(warm.status.success(), "{mode} prefetch failed");
+            assert!(
+                warm.stdout == cold.stdout,
+                "{mode} prefetch changed guest memory"
+            );
+        }
+    }
+    let wrong_size = vesper_aether::hotset::HotSet::new(PAGES - 1, &[])
+        .unwrap()
+        .encode();
+    let mut duplicate = encode(&[0, 1]);
+    duplicate.truncate(duplicate.len() - size_of::<u32>());
+    duplicate.extend(0_u32.to_le_bytes());
+    let mut extra = encode(&[]);
+    extra.push(0);
+    for malformed in [vec![], wrong_size, duplicate, extra] {
+        let invalid = prefetch(UFFD_LOAD, &malformed);
+        assert_eq!(invalid.status.code(), Some(1));
+        assert!(invalid.stdout.is_empty());
+    }
+    let misplaced = prefetch(LOAD, &encode(&[]));
+    assert_eq!(misplaced.status.code(), Some(1));
+    assert!(misplaced.stdout.is_empty());
+    let unaligned = invoke(HUGE_LOAD, &elf, "", "3");
+    assert_eq!(unaligned.status.code(), Some(1));
+    assert!(unaligned.stdout.is_empty());
+    let huge = invoke(HUGE_LOAD, &elf, "", "2");
+    if huge.status.code() == Some(UNAVAILABLE) {
+        assert!(huge.stdout.is_empty());
+        eprintln!("skipped huge PVH backing, 2 MiB pages unavailable");
+    } else {
+        assert!(huge.status.success());
+        assert!(huge.stdout == invoke(LOAD, &elf, "", "2").stdout);
+    }
+    verify(&elf, "console=hvc0 quiet", 1);
+    verify(&elf, &"a".repeat(CMDLINE_MAX_BYTES), 2);
+    verify(&elf[..elf.len() - 1], "", 2);
+
+    // Move the program table and add a non-executable data segment
+    // backed by the same file bytes, with a zeroed tail and then pure BSS.
+    let mut multi = elf.clone();
+    let table = multi.len();
+    multi.extend_from_slice(&elf[ELF_HEADER..ELF_HEADER + ORIGINAL_PROGRAMS * PROGRAM]);
+    let data = multi.len();
+    multi.extend_from_slice(&elf[ELF_HEADER..ELF_HEADER + PROGRAM]);
+    patch(&mut multi, PHOFF, &(table as u64).to_le_bytes());
+    patch(
+        &mut multi,
+        PHNUM,
+        &((ORIGINAL_PROGRAMS + 1) as u16).to_le_bytes(),
+    );
+    patch(&mut multi, data + FLAGS, &READ.to_le_bytes());
+    patch(&mut multi, data + PADDR, &0x30_0000u64.to_le_bytes());
+    patch(&mut multi, data + MEMSZ, &PAGE.to_le_bytes());
+    verify(&multi, "console=hvc0 quiet", 4);
+    patch(&mut multi, data + FILESZ, &0u64.to_le_bytes());
+    verify(&multi, &"x".repeat(CMDLINE_MAX_BYTES - 1), 4);
+    patch(&mut multi, data + PADDR, &u64::from(ENTRY).to_le_bytes());
+    verify(&multi, "", 4);
+    patch(&mut multi, data + PADDR, &START_INFO_GPA.to_le_bytes());
+    verify(&multi, "", 4);
+
+    for size in ["0", "-1", "4MB", "1025"] {
+        let invalid = invoke(LOAD, &elf, "", size);
+        assert_eq!(invalid.status.code(), Some(1));
+        assert!(invalid.stdout.is_empty());
+    }
+    let failed = invoke(RUN, &multi, "", "4");
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(failed.stdout.is_empty());
+    let check_live = |live: std::process::Output, expected: &[u8]| {
+        if live.status.code() == Some(UNAVAILABLE)
+            && std::env::var_os("VESPER_AETHER_REQUIRE_KVM").is_none()
+        {
+            assert!(live.stdout.is_empty());
+            eprintln!("skipped live PVH guest, KVM unavailable");
+        } else {
+            assert!(live.status.success());
+            assert_eq!(live.stdout, expected);
+        }
+    };
+    check_live(invoke(RUN, &elf, "", "2"), &[HVM_START_MAGIC as u8, 1]);
+    check_live(
+        invoke(SHARED_RUN, &elf, "", "2"),
+        &[HVM_START_MAGIC as u8, 1],
+    );
+    for mode in [UFFD_RUN, COPY_RUN] {
+        check_live(invoke(mode, &elf, "", "2"), &[HVM_START_MAGIC as u8, 1]);
+    }
+    for mode in [REPLAY_UFFD, REPLAY_COPY] {
+        let replay = Command::new(&runner).arg(mode).output().unwrap();
+        assert!(replay.stdout.is_empty());
+        if replay.status.code() == Some(UNAVAILABLE)
+            && std::env::var_os("VESPER_REQUIRE_UFFD").is_none()
+        {
+            eprintln!("skipped {mode}, userfaultfd unavailable");
+        } else {
+            assert!(replay.status.success(), "{mode} {:?}", replay.status);
+        }
+        let extra = Command::new(&runner)
+            .args([mode, "extra"])
+            .output()
+            .unwrap();
+        assert_eq!(extra.status.code(), Some(1));
+    }
+    for mode in [DEMAND_UFFD, DEMAND_COPY] {
+        let malformed = invoke(mode, &multi, "", "4");
+        assert_eq!(
+            malformed.status.code(),
+            Some(1),
+            "{mode} accepted malformed ELF"
+        );
+        let live = invoke(mode, &elf, "", "2");
+        if live.status.code() == Some(UNAVAILABLE)
+            && std::env::var_os("VESPER_AETHER_REQUIRE_DEMAND").is_none()
+        {
+            assert!(live.stdout.is_empty());
+            eprintln!("skipped {mode}, requires KVM and kernel-fault userfaultfd");
+        } else {
+            assert!(live.status.success(), "{mode} {:?}", live.status);
+            assert_eq!(live.stdout, [HVM_START_MAGIC as u8, 1]);
+        }
+    }
+    let irq_guest = console_irq_guest(ENTRY);
+    verify(&irq_guest, "", 2);
+    check_live(invoke(RUN, &irq_guest, "", "2"), &[b'!', 1]);
+    check_live(invoke(IRQ, &irq_guest, "", "2"), &[b'!', 1, 0]);
+    check_live(invoke(SHARED_IRQ, &irq_guest, "", "2"), &[b'!', 1, 0]);
+
+    // Read DeviceID and the first byte of device configuration.
+    // These are the MAC prefix, the guest CID and the disk's sector count.
+    const MOV_EAX: u8 = 0xa1;
+    const OUT_AL: [u8; 2] = [0xe6, 0x10];
+    const HALT: u8 = 0xf4;
+    let probe = |base: u32| {
+        const DEVICE_ID: u32 = 8;
+        const CONFIG: u32 = 0x100;
+        let mut code = Vec::new();
+        for offset in [DEVICE_ID, CONFIG] {
+            code.push(MOV_EAX);
+            code.extend((base + offset).to_le_bytes());
+            code.extend(OUT_AL);
+        }
+        code.push(HALT);
+        build_test_pvh_elf(ENTRY, &code)
+    };
+    const SOCKET_GPA: u32 = 0xf0003000;
+    const NET_GPA: u32 = 0xf0002000;
+    const DISK_GPA: u32 = 0xf0001000;
+    check_live(invoke(RUN, &probe(NET_GPA), "", "2"), &[1, 2]);
+    check_live(invoke(RUN, &probe(SOCKET_GPA), "", "2"), &[19, 3]);
+    let image = dir.path().join("disk.img");
+    fs::write(&file, probe(DISK_GPA)).unwrap();
+    let with_disk = |options: &[&str]| {
+        Command::new(&runner)
+            .arg(RUN)
+            .arg(&file)
+            .args(["", "2"])
+            .arg(&image)
+            .args(options)
+            .output()
+            .unwrap()
+    };
+    fs::write(&image, [0x5a; 511]).unwrap();
+    let invalid = with_disk(&[]);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stdout.is_empty());
+    const IMAGE: [u8; 1536] = [0x5a; 1536];
+    fs::write(&image, IMAGE).unwrap();
+    check_live(with_disk(&[]), &[2, 3]);
+    const READ_ONLY: &str = "--disk-read-only";
+    const QUEUES: &str = "--disk-queues";
+    let malformed: &[&[&str]] = &[
+        &[READ_ONLY, READ_ONLY],
+        &[QUEUES],
+        &[QUEUES, "0"],
+        &[QUEUES, "9"],
+        &[QUEUES, "1", QUEUES, "2"],
+        &[QUEUES, "1x"],
+        &[READ_ONLY, "unknown"],
+    ];
+    for options in malformed {
+        let invalid = with_disk(options);
+        assert_eq!(invalid.status.code(), Some(1), "{options:?}");
+        assert!(invalid.stdout.is_empty());
+    }
+
+    // Read the queue count as a halfword and the low features byte
+    // directly from the device. BLK_SIZE is always set.
+    const NUM_QUEUES: u32 = DISK_GPA + 0x122;
+    const FEATURES: u32 = DISK_GPA + 0x10;
+    const MOV_AX: [u8; 2] = [0x66, 0xa1];
+    let mut code = Vec::from(MOV_AX);
+    code.extend(NUM_QUEUES.to_le_bytes());
+    code.extend(OUT_AL);
+    code.push(MOV_EAX);
+    code.extend(FEATURES.to_le_bytes());
+    code.extend(OUT_AL);
+    code.push(HALT);
+    fs::write(&file, build_test_pvh_elf(ENTRY, &code)).unwrap();
+    check_live(with_disk(&[READ_ONLY, QUEUES, "8"]), &[8, 0x60]);
+    check_live(with_disk(&[QUEUES, "2", READ_ONLY]), &[2, 0x60]);
+    check_live(with_disk(&[QUEUES, "1"]), &[1, 0x40]);
+    assert_eq!(fs::read(&image).unwrap(), IMAGE);
+}

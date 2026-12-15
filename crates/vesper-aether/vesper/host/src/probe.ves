@@ -1,0 +1,191 @@
+// These Linux diagnostics describe a refusal. Only a real API handshake
+// determines whether a descriptor can be used.
+use @vesper-std/fs::{IoError, read_path_limit};
+use super::O_CLOEXEC;
+use super::snapshot::PAGE;
+use super::record::WORD_BYTES;
+use super::trace::EINTR;
+use super::userfaultfd::{UffdRoute, UffdError, ready_uffd};
+
+// One native-endian 64-bit pagemap entry per virtual 4 KiB page on
+// Linux x86-64. Missing pages and kernel-masked PFNs are unobservable.
+const PAGEMAP: Str = "/proc/self/pagemap";
+const PRESENT: u64 = 1 << 63;
+const FRAME_MASK: u64 = (1 << 55) -% 1;
+
+fn visible_frame(entry: u64) -> Option[u64] {
+    let number = entry & FRAME_MASK;
+    if (entry & PRESENT) != 0 && number != 0 {
+        Option::Some(number)
+    } else {
+        Option::None
+    }
+}
+
+pub fn frame_number(address: u64) -> Option[u64] eff [Ffi[KvmHost]] {
+    let fd = match KvmHost::open(in PAGEMAP.as_bytes(), O_CLOEXEC, 0) {
+        Result::Ok((fd, _)) => fd,
+        Result::Err(_) => return Option::None,
+    };
+    if fd < 0 {
+        return Option::None;
+    }
+    let offset = wrapping_i64(address / PAGE *% WORD_BYTES);
+    let mut entry: u64 = 0;
+    loop {
+        let (n, err) = KvmHost::pread_entry(fd, inout entry, WORD_BYTES, offset);
+        if n < 0 && err == EINTR {
+            continue;
+        }
+        let _ = KvmHost::close(fd);
+        return if n == wrapping_i64(WORD_BYTES) {
+            visible_frame(entry)
+        } else {
+            Option::None
+        };
+    }
+}
+
+const SYSCTL: Str = "/proc/sys/vm/unprivileged_userfaultfd";
+const STATUS: Str = "/proc/self/status";
+const MEMINFO: Str = "/proc/meminfo";
+const CAP_EFFECTIVE: Str = "CapEff:";
+const HUGE_FREE: Str = "HugePages_Free:";
+const CAP_SYS_PTRACE: u64 = 1 << 19;
+const PROC_LIMIT: u64 = 65536;
+const DECIMAL: u64 = 10;
+const HEX: u64 = 16;
+const MAX_VALUE: u64 = 18446744073709551615;
+const ZERO: u8 = 48;
+const NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const UPPER_A: u8 = 65;
+const UPPER_F: u8 = 70;
+const SYSCTL_MAX: u64 = 255;
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+
+pub copy struct UffdProbe {
+    pub unprivileged_userfaultfd: Option[u8],
+    pub cap_sys_ptrace: bool,
+    pub route: Result[UffdRoute, UffdError],
+}
+
+fn digit(byte: u8) -> u64 {
+    if byte >= ZERO && byte <= NINE {
+        wrapping_u64(byte -% ZERO)
+    } else if byte >= LOWER_A && byte <= LOWER_F {
+        DECIMAL +% wrapping_u64(byte -% LOWER_A)
+    } else if byte >= UPPER_A && byte <= UPPER_F {
+        DECIMAL +% wrapping_u64(byte -% UPPER_A)
+    } else {
+        HEX
+    }
+}
+
+fn field(in data: Slice[u8], in prefix: Slice[u8], radix: u64) -> Option[u64] {
+    let mut matched: u64 = 0;
+    let mut skip = false;
+    let mut value: u64 = 0;
+    let mut seen = false;
+    let mut trailing = false;
+    for byte in data {
+        if byte == NEWLINE {
+            if !skip && matched == prefix.len() {
+                break;
+            }
+            skip = false;
+            matched = 0;
+        } else if !skip {
+            if matched < prefix.len() {
+                skip = prefix.try_get(matched) != Option::Some(byte);
+                matched = matched +% 1;
+            } else if byte == SPACE || byte == TAB {
+                trailing = seen;
+            } else {
+                let d = digit(byte);
+                let limit = if radix == HEX {
+                    (MAX_VALUE -% d) / HEX
+                } else {
+                    (MAX_VALUE -% d) / DECIMAL
+                };
+                if trailing || d >= radix || value > limit {
+                    return Option::None;
+                }
+                value = value *% radix +% d;
+                seen = true;
+            }
+        }
+    }
+    if seen {
+        Option::Some(value)
+    } else {
+        Option::None
+    }
+}
+
+fn proc_value(in path: Str, in prefix: Str, radix: u64) -> Option[u64] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let bytes = read_path_limit(in path.as_bytes(), PROC_LIMIT);
+        if bytes.len() == PROC_LIMIT {
+            Option::None
+        } else {
+            field(in bytes.as_slice(), in prefix.as_bytes(), radix)
+        }
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+pub fn free_huge_pages() -> Option[u64] eff [Ffi[StdFs]] {
+    proc_value(in MEMINFO, in HUGE_FREE, DECIMAL)
+}
+
+pub fn probe_userfaultfd() -> UffdProbe eff [Ffi[StdFs], Ffi[KvmHost]] {
+    let sysctl = proc_value(in SYSCTL, in "", DECIMAL);
+    let unprivileged_userfaultfd = match sysctl {
+        Option::Some(n) => if n <= SYSCTL_MAX {
+            Option::Some(wrapping_u8(n))
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    };
+    let caps = proc_value(in STATUS, in CAP_EFFECTIVE, HEX).unwrap_or(0);
+    let route = match ready_uffd(0, false) {
+        Result::Ok(file) => {
+            let _ = KvmHost::close(file.fd);
+            Result::Ok(file.route)
+        },
+        Result::Err(error) => Result::Err(error),
+    };
+    UffdProbe { unprivileged_userfaultfd, cap_sys_ptrace: (caps & CAP_SYS_PTRACE) != 0, route }
+}
+
+test {
+    fn test_frame_requires_present_and_unmasked_number() -> bool {
+        let flags = ~FRAME_MASK;
+        visible_frame(0) == Option::None
+            && visible_frame(PRESENT) == Option::None
+            && visible_frame(FRAME_MASK) == Option::None
+            && visible_frame(PRESENT | 1) == Option::Some(1)
+            && visible_frame(flags | FRAME_MASK) == Option::Some(FRAME_MASK)
+    }
+
+    fn test_proc_fields_match_only_line_prefixes() -> bool {
+        let status = "Name:\tCapEff:123\nCapEff:\t0000000000080000\nCapPrm:\t0\n";
+        let pages = "HugePages_Total:   8\nHugePages_Free:  2\n";
+        field(in status.as_bytes(), in CAP_EFFECTIVE.as_bytes(), HEX)
+            == Option::Some(CAP_SYS_PTRACE)
+            && field(in pages.as_bytes(), in HUGE_FREE.as_bytes(), DECIMAL) == Option::Some(2)
+            && field(in "0\n".as_bytes(), in "".as_bytes(), DECIMAL) == Option::Some(0)
+            && field(in status.as_bytes(), in HUGE_FREE.as_bytes(), DECIMAL) == Option::None
+            && field(in "1 2".as_bytes(), in "".as_bytes(), DECIMAL) == Option::None
+            && field(in "18446744073709551616".as_bytes(), in "".as_bytes(), DECIMAL)
+                == Option::None
+            && field(in "ff".as_bytes(), in "".as_bytes(), DECIMAL) == Option::None
+    }
+}

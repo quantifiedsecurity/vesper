@@ -126,21 +126,68 @@ impl VmGenIdDevice {
             interrupt: self.interrupt,
         }
     }
-    fn write(&mut self, memory: &mut GuestMemory, id: VmGenId) -> Result<(), VmGenIdError> {
+    fn publish(
+        &mut self,
+        memory: &mut GuestMemory,
+        id: VmGenId,
+        notify: bool,
+    ) -> Result<(), VmGenIdError> {
+        #[cfg(feature = "vesper-port")]
+        {
+            use crate::port_types::VmGenIdFault;
+            crate::binding::vmgenid_publish(
+                id.lo,
+                id.hi,
+                self.published.contains(&id),
+                notify,
+                memory.device_range_mut(self.gpa, VMGENID_LEN),
+                &mut self.notify_pending,
+                &mut self.notifications,
+            )
+            .map_err(|fault| match fault {
+                VmGenIdFault::ZeroId => VmGenIdError::ZeroId,
+                VmGenIdFault::Reused => VmGenIdError::Reused,
+                VmGenIdFault::Unmapped => VmGenIdError::Memory(MemError::OutOfBounds {
+                    gpa: self.gpa,
+                    len: VMGENID_BYTES,
+                }),
+            })?;
+            self.published.insert(id);
+            self.current = Some(id);
+            Ok(())
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        self.publish_reference(memory, id, notify)
+    }
+
+    #[cfg(any(not(feature = "vesper-port"), test))]
+    fn publish_reference(
+        &mut self,
+        memory: &mut GuestMemory,
+        id: VmGenId,
+        notify: bool,
+    ) -> Result<(), VmGenIdError> {
         if id.lo == 0 && id.hi == 0 {
             return Err(VmGenIdError::ZeroId);
         }
         if self.published.contains(&id) {
             return Err(VmGenIdError::Reused);
         }
+        #[cfg(not(feature = "vesper-port"))]
         memory.write(self.gpa, &Self::encode(id))?;
+        #[cfg(feature = "vesper-port")]
+        memory.write_reference(self.gpa, &Self::encode_reference(id))?;
         self.published.insert(id);
         self.current = Some(id);
+        if notify {
+            self.notify_pending = true;
+            self.notifications += 1;
+        }
         Ok(())
     }
     /// Initial id at boot: written, no notification.
     pub fn boot(&mut self, memory: &mut GuestMemory, id: VmGenId) -> Result<(), VmGenIdError> {
-        self.write(memory, id)
+        self.publish(memory, id, false)
     }
     /// After a restore or fork: writes the new id, then raises the notification.
     pub fn regenerate(
@@ -148,15 +195,103 @@ impl VmGenIdDevice {
         memory: &mut GuestMemory,
         id: VmGenId,
     ) -> Result<(), VmGenIdError> {
-        self.write(memory, id)?;
-        self.notify_pending = true;
-        self.notifications += 1;
-        Ok(())
+        self.publish(memory, id, true)
     }
     /// What the guest reads at the id address.
     pub fn read_guest(&self, memory: &GuestMemory) -> Result<[u8; VMGENID_LEN], VmGenIdError> {
         let mut b = [0u8; VMGENID_LEN];
         memory.read(self.gpa, &mut b)?;
         Ok(b)
+    }
+}
+
+#[cfg(all(test, feature = "vesper-port"))]
+mod publication {
+    use super::*;
+    use std::hint::black_box;
+
+    const GPA: u64 = PAGE_SIZE_4K - VMGENID_BYTES;
+
+    #[test]
+    fn boot_restore_and_error_precedence_match_rust() {
+        let mut device = VmGenIdDevice::new(GPA, 5).unwrap();
+        let mut rust = VmGenIdDevice::new(GPA, 5).unwrap();
+        let mut mapped = GuestMemory::new(&[(0, PAGE_SIZE_4K)]).unwrap();
+        let mut reference = mapped.clone();
+        let mut missing = GuestMemory::new(&[(PAGE_SIZE_4K, PAGE_SIZE_4K)]).unwrap();
+        let mut hole = missing.clone();
+        let zero = VmGenId { lo: 0, hi: 0 };
+        let boot = VmGenId { lo: 1, hi: 0 };
+        let next = VmGenId {
+            lo: 0,
+            hi: u64::MAX,
+        };
+        let third = VmGenId { lo: 5, hi: 6 };
+        for (id, notify, unmapped, take) in [
+            (zero, false, true, false),
+            (boot, false, false, true),
+            (boot, true, true, true),
+            (next, true, true, false),
+            (next, true, false, false),
+            (boot, true, false, false),
+            (third, false, false, true),
+            (zero, true, false, true),
+            (third, true, false, true),
+        ] {
+            let (guest, expected) = if unmapped {
+                (&mut missing, &mut hole)
+            } else {
+                (&mut mapped, &mut reference)
+            };
+            let actual = if notify {
+                device.regenerate(guest, id)
+            } else {
+                device.boot(guest, id)
+            };
+            assert_eq!(actual, rust.publish_reference(expected, id, notify));
+            assert_eq!(device.current(), rust.current());
+            assert_eq!(device.notifications(), rust.notifications());
+            assert_eq!(device.published, rust.published);
+            assert_eq!(device.notify_pending, rust.notify_pending);
+            assert_eq!(mapped.port_view(), reference.port_view());
+            assert_eq!(missing.port_view(), hole.port_view());
+            if take {
+                assert_eq!(device.take_notification(), rust.take_notification());
+                assert!(!device.take_notification());
+            }
+        }
+        assert_eq!(device.notifications(), 1);
+        assert_eq!(
+            device.read_guest(&mapped).unwrap(),
+            VmGenIdDevice::encode_reference(third)
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
+    fn abba_vmgenid_publish() {
+        fn run(memory: &mut GuestMemory, port: bool) -> u64 {
+            let mut device = VmGenIdDevice::new(GPA, 5).unwrap();
+            for lo in 1..=256 {
+                let id = black_box(VmGenId { lo, hi: !lo });
+                if port {
+                    device.regenerate(memory, id).unwrap();
+                } else {
+                    device.publish_reference(memory, id, true).unwrap();
+                }
+                assert!(device.take_notification());
+            }
+            black_box(memory);
+            device.notifications()
+        }
+
+        let mut rust = GuestMemory::new_reference(&[(0, PAGE_SIZE_4K)]).unwrap();
+        let mut guest = rust.clone();
+        assert_eq!(run(&mut rust, false), run(&mut guest, true));
+        crate::port_abba::gate(
+            "vmgenid_publish",
+            || run(&mut rust, false),
+            || run(&mut guest, true),
+        );
     }
 }

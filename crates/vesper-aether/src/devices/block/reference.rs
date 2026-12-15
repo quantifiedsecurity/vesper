@@ -1,5 +1,5 @@
 //! The Rust virtio-blk device, kept only as the reference the Vesper
-//! device (`super::BlockDevice`, `vesper/src/block.ves`) is checked against
+//! device (`super::BlockDevice`, `vesper/block/src/lib.ves`) is checked against
 //! (src/port_reference_tests/block.rs).
 #![allow(dead_code)]
 

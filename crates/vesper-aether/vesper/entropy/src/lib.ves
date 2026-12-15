@@ -1,0 +1,151 @@
+// The wire order is a presence byte then the source bytes, first the
+// hardware generator and then the OS. Use both whenever both succeeded.
+use @vesper/aether-rng::rng_word;
+use @vesper-std/fs::{IoError, open_reader, read_chunk, close_reader};
+use @vesper-std/hash::blake3::{blake3_derive_key, digest_bytes};
+
+const CONTEXT: Str = "vesper.aether.clone-entropy/1";
+const OS_RANDOM: Str = "/dev/urandom";
+const SOURCE_BYTES: u64 = 32;
+const SOURCE_COUNT: u64 = 2;
+const WORD_BYTES: u64 = 8;
+const BITS_PER_BYTE: u32 = 8;
+
+fn clear(inout bytes: ChunkSeq[u8]) {
+    let length = bytes.len();
+    let _ = bytes.try_fill(0, length, 0);
+    bytes.truncate(0);
+}
+
+fn hardware(inout bytes: ChunkSeq[u8]) -> bool eff [Ffi[StdCpu]] {
+    for _ in 0..(SOURCE_BYTES / WORD_BYTES) {
+        let mut word: u64 = 0;
+        if !rng_word(inout word) {
+            return false;
+        }
+        for _ in 0..WORD_BYTES {
+            bytes.push(wrapping_u8(word));
+            word = wrapping_shr_u64(word, BITS_PER_BYTE);
+        }
+    }
+    true
+}
+
+fn operating_system(inout bytes: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let mut reader = open_reader(in OS_RANDOM.as_bytes());
+        let n = read_chunk(inout reader, inout bytes, SOURCE_BYTES);
+        close_reader(sink reader);
+        n == SOURCE_BYTES
+    } with {
+        return ok => ok,
+        raise(_error, _) => false,
+    }
+}
+
+fn presence(length: u64) -> Option[u8] {
+    if length == 0 {
+        Option::Some(0)
+    } else if length == SOURCE_BYTES {
+        Option::Some(1)
+    } else {
+        Option::None
+    }
+}
+
+// An absent source is an empty slice. Refuse partial inputs or a short
+// destination without changing any caller-owned bytes.
+pub fn mix_entropy(in hw: Slice[u8], in os: Slice[u8], inout output: Slice[u8]) -> bool {
+    let have_hw = match presence(hw.len()) {
+        Option::Some(tag) => tag,
+        Option::None => return false,
+    };
+    let have_os = match presence(os.len()) {
+        Option::Some(tag) => tag,
+        Option::None => return false,
+    };
+    if output.len() != SOURCE_BYTES || (have_hw == 0 && have_os == 0) {
+        return false;
+    }
+    let mut material = ChunkSeq::with_capacity[u8](SOURCE_COUNT *% (SOURCE_BYTES +% 1));
+    material.push(have_hw);
+    material.extend(in hw);
+    material.push(have_os);
+    material.extend(in os);
+    let digest = blake3_derive_key(in CONTEXT, in material.as_slice());
+    clear(inout material);
+    digest_bytes(digest, inout material);
+    let ok = output.try_copy_from(0, in material.as_slice());
+    clear(inout material);
+    ok
+}
+
+pub fn gather_entropy(
+    inout output: Slice[u8]
+) -> Option[(bool, bool)] eff [Ffi[StdCpu], Ffi[StdFs]] {
+    if output.len() != SOURCE_BYTES {
+        return Option::None;
+    }
+    let mut hw = ChunkSeq::with_capacity[u8](SOURCE_BYTES);
+    let mut os = ChunkSeq::with_capacity[u8](SOURCE_BYTES);
+    let have_hw = hardware(inout hw);
+    if !have_hw {
+        clear(inout hw);
+    }
+    let have_os = operating_system(inout os);
+    if !have_os {
+        clear(inout os);
+    }
+    let ok = mix_entropy(in hw.as_slice(), in os.as_slice(), inout output);
+    clear(inout os);
+    clear(inout hw);
+    if ok {
+        Option::Some((have_hw, have_os))
+    } else {
+        Option::None
+    }
+}
+
+test {
+    // Rust blake3::Hasher::new_derive_key(CONTEXT), with the same inputs
+    // as the seed-zero case in src/entropy.rs.
+    fn test_two_source_vector() -> bool {
+        let expected: [u8; 32] = [
+            108, 39, 175, 74, 41, 109, 247, 220, 236, 226, 217, 1, 189, 34, 211, 209, 218, 10, 39,
+            247, 126, 139, 186, 14, 79, 242, 63, 131, 11, 164, 94, 131
+        ];
+        let mut hw = ChunkSeq::with_capacity[u8](SOURCE_BYTES);
+        let mut os = ChunkSeq::with_capacity[u8](SOURCE_BYTES);
+        let mut output = ChunkSeq::with_capacity[u8](SOURCE_BYTES);
+        for i in 0..SOURCE_BYTES {
+            hw.push(wrapping_u8(i));
+            os.push(wrapping_u8(0 -% i));
+        }
+        output.resize(SOURCE_BYTES, 0);
+        if !mix_entropy(in hw.as_slice(), in os.as_slice(), inout output.as_slice_mut()) {
+            return false;
+        }
+        let mut index: u64 = 0;
+        for value in expected {
+            if output.try_get(index) != Option::Some(value) {
+                return false;
+            }
+            index = index +% 1;
+        }
+        true
+    }
+
+    fn test_no_or_incomplete_source_does_not_write() -> bool {
+        let mut output = ChunkSeq::with_capacity[u8](SOURCE_BYTES);
+        output.resize(SOURCE_BYTES, 0x5a);
+        let absent = "";
+        let partial = "x";
+        !mix_entropy(in absent.as_bytes(), in absent.as_bytes(), inout output.as_slice_mut())
+            && !mix_entropy(
+                in partial.as_bytes(),
+                in absent.as_bytes(),
+                inout output.as_slice_mut()
+            )
+            && output.try_get(0) == Option::Some(0x5a)
+    }
+}

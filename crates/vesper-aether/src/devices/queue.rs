@@ -390,7 +390,7 @@ impl VirtQueue {
         self.capture_port(memory, hint)
     }
 
-    /// [`Self::capture`] through the Vesper walks (`vesper/src/vq.ves`):
+    /// [`Self::capture`] through the Vesper walks (`vesper/virtqueue/src/lib.ves`):
     /// Vesper reads the rings and validates the chain, Rust copies the
     /// readable bytes out and commits.
     fn capture_port(

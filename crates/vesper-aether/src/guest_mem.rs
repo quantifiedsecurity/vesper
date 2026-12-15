@@ -160,6 +160,47 @@ impl GuestMemory {
         (&self.bytes, &self.table)
     }
 
+    /// The PVH loader resolves GPAs using the paired layout words.
+    #[cfg(feature = "vesper-port")]
+    pub(crate) fn boot_memory(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+
+    /// Return the whole device range or an empty slice for an unmapped range.
+    /// Callers must validate its size before writing any bytes.
+    #[cfg(feature = "vesper-port")]
+    pub(crate) fn device_range_mut(&mut self, gpa: u64, len: usize) -> &mut [u8] {
+        match self.locate(gpa, len as u64) {
+            Ok(at) => &mut self.bytes[at..at + len],
+            Err(_) => &mut [],
+        }
+    }
+
+    /// The Rust loader and device differentials must not call the candidate
+    /// memory operations when both implementations are linked.
+    pub(crate) fn write_reference(&mut self, gpa: u64, bytes: &[u8]) -> Result<(), MemError> {
+        #[cfg(feature = "vesper-port")]
+        {
+            let off = self.locate_reference(gpa, bytes.len() as u64)?;
+            self.bytes[off..off + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        self.write(gpa, bytes)
+    }
+
+    pub(crate) fn zero_reference(&mut self, gpa: u64, len: u64) -> Result<(), MemError> {
+        #[cfg(feature = "vesper-port")]
+        {
+            let off = self.locate_reference(gpa, len)?;
+            let n = usize::try_from(len).map_err(|_| MemError::TooLarge)?;
+            self.bytes[off..off + n].fill(0);
+            Ok(())
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        self.fill_zero(gpa, len)
+    }
+
     /// Read-write device authorizations covering exactly the guest RAM.
     pub fn ram_authorizations(&self) -> Vec<AuthorizedRange> {
         self.layout()
@@ -200,23 +241,47 @@ impl GuestMemory {
     }
 
     pub fn read(&self, gpa: u64, out: &mut [u8]) -> Result<(), MemError> {
-        let off = self.locate(gpa, out.len() as u64)?;
-        out.copy_from_slice(&self.bytes[off..off + out.len()]);
-        Ok(())
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::guest_mem_read(&self.table, gpa, &self.bytes, out)
+                .map_err(MemError::from)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            let off = self.locate(gpa, out.len() as u64)?;
+            out.copy_from_slice(&self.bytes[off..off + out.len()]);
+            Ok(())
+        }
     }
 
     pub fn write(&mut self, gpa: u64, bytes: &[u8]) -> Result<(), MemError> {
-        let off = self.locate(gpa, bytes.len() as u64)?;
-        self.bytes[off..off + bytes.len()].copy_from_slice(bytes);
-        Ok(())
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::guest_mem_write(&self.table, gpa, bytes, &mut self.bytes)
+                .map_err(MemError::from)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            let off = self.locate(gpa, bytes.len() as u64)?;
+            self.bytes[off..off + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
     }
 
     /// Zero-fills `[gpa, gpa + len)`.
     pub fn fill_zero(&mut self, gpa: u64, len: u64) -> Result<(), MemError> {
-        let off = self.locate(gpa, len)?;
-        let n = usize::try_from(len).map_err(|_| MemError::TooLarge)?;
-        self.bytes[off..off + n].fill(0);
-        Ok(())
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::guest_mem_zero(&self.table, gpa, len, &mut self.bytes)
+                .map_err(MemError::from)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            let off = self.locate(gpa, len)?;
+            let n = usize::try_from(len).map_err(|_| MemError::TooLarge)?;
+            self.bytes[off..off + n].fill(0);
+            Ok(())
+        }
     }
 
     pub fn read_u16(&self, gpa: u64) -> Result<u16, MemError> {
@@ -240,5 +305,109 @@ impl GuestMemory {
         self.regions
             .get(index)
             .map(|r| (r.gpa, &self.bytes[r.offset..r.offset + r.len]))
+    }
+}
+
+#[cfg(all(test, feature = "vesper-port"))]
+mod transfers {
+    use super::*;
+    use std::hint::black_box;
+
+    #[test]
+    fn transfers_match_single_region_access() {
+        let layout = [(0x4000, 4096), (0x2000, 4096), (0x1000, 4096)];
+        let mut guest = GuestMemory::new(&layout).unwrap();
+        let mut rust = GuestMemory::new_reference(&layout).unwrap();
+        let data = (0..=4096).map(|i| i as u8).collect::<Vec<_>>();
+        for boundary in [0x1000_u64, 0x2000, 0x3000, 0x4000, 0x5000, u64::MAX] {
+            for delta in -16..=1 {
+                let gpa = boundary.wrapping_add_signed(delta);
+                for size in [0, 1, 2, 7, 8, 16, 127, 4096, 4097] {
+                    let len = size as u64;
+                    let at = rust.locate_reference(gpa, len);
+                    let status = at.map(|_| ());
+                    let input = &data[..size];
+                    if let Ok(off) = at {
+                        rust.bytes[off..off + size].copy_from_slice(input);
+                    }
+                    assert_eq!(guest.write(gpa, input), status);
+                    assert_eq!(guest.bytes, rust.bytes);
+                    let mut output = vec![0x5a; size];
+                    let mut expected = output.clone();
+                    if let Ok(off) = at {
+                        expected.copy_from_slice(&rust.bytes[off..off + size]);
+                        rust.bytes[off..off + size].fill(0);
+                    }
+                    assert_eq!(guest.read(gpa, &mut output), status);
+                    assert_eq!(output, expected);
+                    assert_eq!(guest.fill_zero(gpa, len), status);
+                    assert_eq!(guest.bytes, rust.bytes);
+                }
+            }
+        }
+        let value = 0x1234_5678_9abc_def0_u64;
+        guest.write(0x1ff8, &value.to_le_bytes()).unwrap();
+        assert_eq!(
+            guest.fill_zero(0x1ff8, u64::MAX),
+            Err(MemError::OutOfBounds {
+                gpa: 0x1ff8,
+                len: u64::MAX
+            })
+        );
+        assert_eq!(guest.read_u64(0x1ff8), Ok(value));
+        assert_eq!(guest.read_u32(0x1ff8), Ok(value as u32));
+        assert_eq!(guest.read_u16(0x1ff8), Ok(value as u16));
+    }
+
+    #[test]
+    fn planner_visits_every_slot_in_reverse_layout() {
+        let layout = (0..MAX_GUEST_REGIONS)
+            .rev()
+            .map(|i| (i as u64 * PAGE_SIZE_4K, PAGE_SIZE_4K))
+            .collect::<Vec<_>>();
+        let guest = GuestMemory::new(&layout).unwrap();
+        let rust = GuestMemory::new_reference(&layout).unwrap();
+        assert_eq!(guest.table, rust.table);
+    }
+
+    #[test]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
+    fn abba_guest_transfer() {
+        const SIZE: usize = 1024;
+        const LEN: u64 = SIZE as u64;
+        const COUNT: u64 = 256;
+
+        fn run(guest: &mut GuestMemory, port: bool) -> u64 {
+            let input = black_box([0x5a; SIZE]);
+            let mut output = [0; SIZE];
+            let mut checksum = 0;
+            for i in 0..COUNT {
+                let gpa = black_box(i * LEN);
+                if port {
+                    guest.write(gpa, &input).unwrap();
+                    guest.read(gpa, &mut output).unwrap();
+                    guest.fill_zero(gpa, LEN).unwrap();
+                } else {
+                    let at = guest.locate_reference(gpa, LEN).unwrap();
+                    guest.bytes[at..at + SIZE].copy_from_slice(&input);
+                    let at = guest.locate_reference(gpa, LEN).unwrap();
+                    output.copy_from_slice(&guest.bytes[at..at + SIZE]);
+                    let at = guest.locate_reference(gpa, LEN).unwrap();
+                    guest.bytes[at..at + SIZE].fill(0);
+                }
+                checksum += u64::from(black_box(&output)[0]);
+            }
+            black_box(&guest.bytes);
+            checksum
+        }
+
+        let mut rust = GuestMemory::new_reference(&[(0, COUNT * LEN)]).unwrap();
+        let mut guest = rust.clone();
+        assert_eq!(run(&mut rust, false), run(&mut guest, true));
+        crate::port_abba::gate(
+            "guest_transfer",
+            || run(&mut rust, false),
+            || run(&mut guest, true),
+        );
     }
 }

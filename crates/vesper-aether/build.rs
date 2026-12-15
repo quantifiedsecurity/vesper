@@ -9,20 +9,18 @@
 
 /// The files of the port, in order.
 const PARTS: &[&str] = &[
-    "util",
-    "slot_plan",
-    "pvh",
-    "hotset",
-    "packed",
-    "vq",
-    "seccomp",
-    "guest_mem",
-    "block",
-    "net",
-    "vsock",
-    "vmgenid",
-    "mmio",
-    "fork",
+    "boot/src/lib",
+    "hotset/src/lib",
+    "virtqueue/src/lib",
+    "src/seccomp",
+    "src/guest_mem",
+    "block/src/lib",
+    "net/src/lib",
+    "vsock/src/lib",
+    "src/vmgenid",
+    "mmio/src/lib",
+    "src/fork",
+    "snapshot/src/lib",
 ];
 
 fn main() {
@@ -30,7 +28,7 @@ fn main() {
     {
         let mut source = String::new();
         for part in PARTS {
-            let path = format!("vesper/src/{part}.ves");
+            let path = format!("vesper/{part}.ves");
             println!("cargo:rerun-if-changed={path}");
             source.push_str(&std::fs::read_to_string(&path).expect("read a port file"));
             source.push('\n');
@@ -58,6 +56,26 @@ fn main() {
         ("aarch64", "macos") => Some("aarch64-macos"),
         _ => None,
     };
+    // Rust remains the default host. Only the explicit Linux x86-64
+    // Vesper port + KVM or userfaultfd needs the Linux syscall bindings.
+    if cfg!(all(
+        feature = "vesper-port",
+        any(feature = "kvm", feature = "uffd")
+    )) && arch == "x86_64"
+        && os == "linux"
+    {
+        vesper_port_harness::Port::new("aether_kvm", "vesper/kvm-abi")
+            .binding("port/kvm_binding.rs")
+            .build();
+    }
+    if cfg!(feature = "vesper-port") && arch == "x86_64" && os == "linux" {
+        vesper_port_harness::Port::new("aether_artifact", "vesper/artifact")
+            .binding("port/artifact_binding.rs")
+            .build();
+        vesper_port_harness::Port::new("aether_entropy", "vesper/entropy")
+            .binding("port/entropy_binding.rs")
+            .build();
+    }
     if let Some(dir) = rng {
         vesper_port_harness::Port::new("aether_rng", format!("vesper-rng/{dir}"))
             .binding("port/rng_binding.rs")
@@ -76,8 +94,8 @@ const DIVERGENT_EDITS: &[(&str, &str)] = &[
     ),
     // pvh: a segment may end one byte past the file.
     (
-        "        if add_overflows(offset, filesz) || wrapping_add(offset, filesz) > n {",
-        "        if add_overflows(offset, filesz) || wrapping_add(offset, filesz) > wrapping_add(n, 1) {",
+        "        if add_overflows(offset, filesz) || offset +% filesz > n {",
+        "        if add_overflows(offset, filesz) || offset +% filesz > n +% 1 {",
     ),
     // hotset: equal indices count as increasing.
     (
@@ -115,13 +133,18 @@ const DIVERGENT_EDITS: &[(&str, &str)] = &[
     ),
     // vmgenid: allows an ID that crosses a 4 KiB page boundary.
     (
-        "    wrapping_add(in_page, VMGENID_BYTES_LEN) <= VMGENID_PAGE_SIZE",
-        "    true || wrapping_add(in_page, VMGENID_BYTES_LEN) <= VMGENID_PAGE_SIZE",
+        "    in_page +% VMGENID_BYTES_LEN <= VMGENID_PAGE_SIZE",
+        "    true || in_page +% VMGENID_BYTES_LEN <= VMGENID_PAGE_SIZE",
     ),
     // mmio: accepts FEATURES_OK without VIRTIO_F_VERSION_1.
     (
         "|| (driver_features & MMIO_VIRTIO_F_VERSION_1) != MMIO_VIRTIO_F_VERSION_1",
         "|| false",
+    ),
+    // snapshot: touching ranges count as overlapping.
+    (
+        "start < prior +% prior_length",
+        "start <= prior +% prior_length",
     ),
     // fork: accepts trailing bytes in VmGenIdWire::decode.
     (

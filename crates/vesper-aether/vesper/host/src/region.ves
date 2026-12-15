@@ -1,0 +1,102 @@
+// One region owns a userfaultfd and a mapping. It borrows the backing
+// descriptor during setup and never closes it.
+use super::snapshot::{GuestMapping, map_guest, valid_capacity, PAGE, HUGE_BYTES};
+use super::userfaultfd::{UffdError, UffdRoute, MINOR_HUGETLBFS, MINOR_SHMEM, ready_uffd};
+use super::uffd::uffd_register;
+
+pub copy enum RegionError {
+    InvalidRegistration,
+    OpenFailed(UffdError),
+    MappingFailed(u32),
+    WatchFailed(u32),
+    MissingOps(bool)
+}
+
+pub struct RegisteredMemory {
+    pub fd: i32,
+    pub base: u64,
+    pub capacity: u64,
+    pub route: UffdRoute,
+    pub granule: u64,
+    pub minor: bool,
+}
+
+// Private hugetlbfs mappings reserve copy-on-write pages in advance.
+// Anonymous and shmem mappings allocate on demand.
+fn registration(capacity: u64, kind: GuestMapping) -> Option[(u64, u64)] {
+    if !valid_capacity(capacity, kind == GuestMapping::PrivateCopy) {
+        return Option::None;
+    }
+    match kind {
+        GuestMapping::LazyAnonymous => Option::Some((0, PAGE)),
+        GuestMapping::PrivateCopy => Option::Some((MINOR_HUGETLBFS, HUGE_BYTES)),
+        GuestMapping::LazyCopy => Option::Some((MINOR_SHMEM, PAGE)),
+        GuestMapping::SharedWriter => Option::None,
+    }
+}
+
+pub fn register_memory(
+    capacity: u64,
+    backing: i32,
+    kind: GuestMapping
+) -> Result[RegisteredMemory, RegionError] eff [Ffi[KvmHost]] {
+    let (features, granule) = match registration(capacity, kind) {
+        Option::Some(plan) => plan,
+        Option::None => return Result::Err(RegionError::InvalidRegistration),
+    };
+    let file = match ready_uffd(features, false) {
+        Result::Ok(file) => file,
+        Result::Err(err) => return Result::Err(RegionError::OpenFailed(err)),
+    };
+    let base = match map_guest(backing, capacity, kind) {
+        Result::Ok(base) => base,
+        Result::Err(errno) => {
+            let _ = KvmHost::close(file.fd);
+            return Result::Err(RegionError::MappingFailed(errno));
+        },
+    };
+    let minor = features != 0;
+    let region = RegisteredMemory {
+        fd: file.fd,
+        base,
+        capacity,
+        route: file.route,
+        granule,
+        minor
+    };
+    let error = match uffd_register(file.fd, base, capacity, minor) {
+        Result::Err(errno) => RegionError::WatchFailed(errno),
+        Result::Ok(false) => RegionError::MissingOps(minor),
+        Result::Ok(true) => {
+            if (base & (granule -% 1)) == 0 {
+                return Result::Ok(region);
+            }
+            RegionError::InvalidRegistration
+        },
+    };
+    let _ = release_memory(sink region);
+    Result::Err(error)
+}
+
+pub fn release_memory(sink region: RegisteredMemory) -> bool eff [Ffi[KvmHost]] {
+    let RegisteredMemory { fd, base, capacity, route: _, granule: _, minor: _ } = region;
+    let unmapped = KvmHost::munmap(base, capacity);
+    let closed = KvmHost::close(fd);
+    unmapped == 0 && closed == 0
+}
+
+test {
+    fn test_registration_selects_features_and_granule() -> bool {
+        registration(PAGE, GuestMapping::LazyAnonymous) == Option::Some((0, PAGE))
+            && registration(PAGE, GuestMapping::LazyCopy) == Option::Some((MINOR_SHMEM, PAGE))
+            && registration(HUGE_BYTES, GuestMapping::PrivateCopy)
+                == Option::Some((MINOR_HUGETLBFS, HUGE_BYTES))
+    }
+
+    fn test_registration_rejects_writers_and_partial_pages() -> bool {
+        registration(PAGE, GuestMapping::SharedWriter) == Option::None
+            && registration(PAGE, GuestMapping::PrivateCopy) == Option::None
+            && registration(PAGE -% 1, GuestMapping::LazyCopy) == Option::None
+            && registration(0, GuestMapping::LazyAnonymous) == Option::None
+    }
+}

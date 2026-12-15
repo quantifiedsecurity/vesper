@@ -1,28 +1,22 @@
-// ---------------------------------------------------------------------------
-// VM Generation ID address validation and 128-bit ID encoding
-// (src/devices/vmgenid.rs).
-
+// VM Generation ID address validation, publication and notification.
 const VMGENID_BYTES_LEN: u64 = 16;
 const VMGENID_PAGE_SIZE: u64 = 4096;
+const VMGENID_WORD_BYTES: u64 = 8;
+const VMGENID_BITS_PER_BYTE: u64 = 8;
 
-fn vmgenid_write_u32_le(inout r#out: Slice[u8], off: u64, val: u32) {
-    r#out.try_set(off, wrapping_u8(val));
-    r#out.try_set(wrapping_add(off, 1), wrapping_u8(val >> 8));
-    r#out.try_set(wrapping_add(off, 2), wrapping_u8(val >> 16));
-    r#out.try_set(wrapping_add(off, 3), wrapping_u8(val >> 24));
-}
-
-fn vmgenid_write_u64_le(inout r#out: Slice[u8], off: u64, val: u64) {
-    vmgenid_write_u32_le(inout r#out, off, wrapping_u32(val));
-    vmgenid_write_u32_le(inout r#out, wrapping_add(off, 4), wrapping_u32(val >> 32));
+fn vmgenid_write_u64_le(inout bytes: Slice[u8], at: u64, value: u64) {
+    for i in 0..VMGENID_WORD_BYTES {
+        let shift = wrapping_u32(i *% VMGENID_BITS_PER_BYTE);
+        bytes.try_set(at +% i, wrapping_u8(wrapping_shr_u64(value, shift)));
+    }
 }
 
 pub fn vmgenid_valid_addr(gpa: u64) -> bool {
-    if gpa % 8 != 0 {
+    if gpa % VMGENID_WORD_BYTES != 0 {
         return false;
     }
     let in_page = gpa % VMGENID_PAGE_SIZE;
-    wrapping_add(in_page, VMGENID_BYTES_LEN) <= VMGENID_PAGE_SIZE
+    in_page +% VMGENID_BYTES_LEN <= VMGENID_PAGE_SIZE
 }
 
 pub fn vmgenid_encode(lo: u64, hi: u64, inout r#out: Slice[u8]) -> u64 {
@@ -30,6 +24,62 @@ pub fn vmgenid_encode(lo: u64, hi: u64, inout r#out: Slice[u8]) -> u64 {
         return 0;
     }
     vmgenid_write_u64_le(inout r#out, 0, lo);
-    vmgenid_write_u64_le(inout r#out, 8, hi);
+    vmgenid_write_u64_le(inout r#out, VMGENID_WORD_BYTES, hi);
     VMGENID_BYTES_LEN
+}
+
+pub copy enum VmGenIdFault {
+    ZeroId,
+    Reused,
+    Unmapped,
+}
+
+// The device owner queries its publication history and lends the resolved
+// guest range, or an empty slice if unmapped. Validate the generation before
+// reporting a mapping failure. Never notify before the write completes.
+pub fn vmgenid_publish(
+    lo: u64,
+    hi: u64,
+    seen: bool,
+    notify: bool,
+    inout guest: Slice[u8],
+    inout pending: bool,
+    inout notifications: u64
+) -> Result[(), VmGenIdFault] {
+    if lo == 0 && hi == 0 {
+        return Result::Err(VmGenIdFault::ZeroId);
+    }
+    if seen {
+        return Result::Err(VmGenIdFault::Reused);
+    }
+    if vmgenid_encode(lo, hi, inout guest) != VMGENID_BYTES_LEN {
+        return Result::Err(VmGenIdFault::Unmapped);
+    }
+    if notify {
+        pending = true;
+        notifications = notifications +% 1;
+    }
+    Result::Ok(())
+}
+
+test {
+    fn test_vmgenid_truncated_range_keeps_notification_state() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(15, 9);
+        let mut pending = false;
+        let mut count: u64 = 1;
+        match vmgenid_publish(
+            1,
+            2,
+            false,
+            true,
+            inout bytes.as_slice_mut(),
+            inout pending,
+            inout count
+        ) {
+            Result::Err(VmGenIdFault::Unmapped) =>
+                !pending && count == 1 && bytes.try_get(0) == Option::Some(9),
+            _ => false,
+        }
+    }
 }

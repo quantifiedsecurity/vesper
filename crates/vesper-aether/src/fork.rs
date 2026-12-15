@@ -44,7 +44,38 @@ const CLONE_KEY_CONTEXT: &str = "vesper.aether.fork-epoch/2";
 const KEY_BYTES: usize = blake3::OUT_LEN;
 /// Bytes of an AEAD nonce: the epoch (LE u64), then the counter (LE u32).
 const NONCE_BYTES: usize = 12;
+#[cfg(any(test, not(feature = "vesper-port")))]
 const NONCE_COUNTER_OFFSET: usize = size_of::<u64>();
+
+#[cfg(feature = "vesper-port")]
+use crate::binding::{fork_issue_epoch, fork_next_nonce};
+#[cfg(not(feature = "vesper-port"))]
+use {rust_issue_epoch as fork_issue_epoch, rust_next_nonce as fork_next_nonce};
+
+#[cfg(any(test, not(feature = "vesper-port")))]
+fn rust_issue_epoch(next: &mut u64, limit: u64) -> Option<u64> {
+    let epoch = *next;
+    if epoch == 0 || epoch > limit {
+        return None;
+    }
+    // Only the final u64::MAX epoch wraps the cursor to the exhausted sentinel.
+    *next = epoch.wrapping_add(1);
+    Some(epoch)
+}
+
+#[cfg(any(test, not(feature = "vesper-port")))]
+fn rust_next_nonce(epoch: u64, next: &mut u64, nonce: &mut [u8]) -> bool {
+    let Ok(counter) = u32::try_from(*next) else {
+        return false;
+    };
+    if nonce.len() != NONCE_BYTES {
+        return false;
+    }
+    nonce[..NONCE_COUNTER_OFFSET].copy_from_slice(&epoch.to_le_bytes());
+    nonce[NONCE_COUNTER_OFFSET..].copy_from_slice(&counter.to_le_bytes());
+    *next += 1;
+    true
+}
 
 /// Field offsets of `AetherVmGenIdWire`.
 mod wire {
@@ -247,12 +278,10 @@ impl Sealer {
     }
     /// 96-bit nonce `epoch || counter`; 2^32 nonces per epoch, then an error.
     pub fn next_nonce(&mut self) -> Result<[u8; NONCE_BYTES], ForkError> {
-        let counter = u32::try_from(self.next).map_err(|_| ForkError::NonceExhausted)?;
-        self.next += 1;
         let mut nonce = [0u8; NONCE_BYTES];
-        nonce[..NONCE_COUNTER_OFFSET].copy_from_slice(&self.epoch.to_le_bytes());
-        nonce[NONCE_COUNTER_OFFSET..].copy_from_slice(&counter.to_le_bytes());
-        Ok(nonce)
+        fork_next_nonce(self.epoch, &mut self.next, &mut nonce)
+            .then_some(nonce)
+            .ok_or(ForkError::NonceExhausted)
     }
     /// Consumes the sealer without snapshotting (VM shutdown).
     pub fn retire(mut self) {
@@ -295,12 +324,8 @@ impl ForkAuthority {
         }
     }
     fn issue(&mut self) -> Result<(u64, VmGenId), ForkError> {
-        let epoch = self.next_epoch;
-        if epoch == 0 || epoch > self.last_epoch {
-            return Err(ForkError::EpochExhausted);
-        }
-        // Wraps to 0 only after issuing u64::MAX; 0 is then refused above.
-        self.next_epoch = epoch.wrapping_add(1);
+        let epoch = fork_issue_epoch(&mut self.next_epoch, self.last_epoch)
+            .ok_or(ForkError::EpochExhausted)?;
         Ok((
             epoch,
             VmGenId {
@@ -347,30 +372,45 @@ pub struct QuiescedMemory {
     pub virtio_mmio_count: u32,
 }
 
+#[cfg(any(test, not(feature = "vesper-port")))]
+fn rust_validate_layout(pages: usize, genid: VmGenIdLocation) -> Result<(), ForkError> {
+    if pages == 0 {
+        return Err(ForkError::EmptyImage);
+    }
+    if pages > MAX_SNAPSHOT_PAGES {
+        return Err(ForkError::Budget);
+    }
+    let end = genid
+        .offset
+        .checked_add(VMGENID_WIRE_BYTES)
+        .ok_or(ForkError::InvalidLayout)?;
+    if genid.page >= pages || end > PAGE_BYTES {
+        return Err(ForkError::InvalidLayout);
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "vesper-port"))]
+use rust_validate_layout as validate_layout;
+#[cfg(feature = "vesper-port")]
+fn validate_layout(pages: usize, genid: VmGenIdLocation) -> Result<(), ForkError> {
+    crate::binding::fork_validate_layout(
+        pages as u64,
+        genid.page as u64,
+        genid.offset as u64,
+        PAGE_BYTES as u64,
+        MAX_SNAPSHOT_PAGES as u64,
+    )
+    .map_err(Into::into)
+}
+
 /// `AetherVm::quiesce_and_fork_snapshot`: consumes the VM's sealer. On a
 /// malformed layout the sealer is handed back unconsumed with the error.
 pub fn quiesce_and_snapshot(
     old_sealer: Sealer,
     memory: QuiescedMemory,
 ) -> Result<SnapshotImage, Box<(ForkError, Sealer)>> {
-    let check = || {
-        if memory.pages.is_empty() {
-            return Err(ForkError::EmptyImage);
-        }
-        if memory.pages.len() > MAX_SNAPSHOT_PAGES {
-            return Err(ForkError::Budget);
-        }
-        let end = memory
-            .genid
-            .offset
-            .checked_add(VMGENID_WIRE_BYTES)
-            .ok_or(ForkError::InvalidLayout)?;
-        if memory.genid.page >= memory.pages.len() || end > PAGE_BYTES {
-            return Err(ForkError::InvalidLayout);
-        }
-        Ok(())
-    };
-    if let Err(e) = check() {
+    if let Err(e) = validate_layout(memory.pages.len(), memory.genid) {
         return Err(Box::new((e, old_sealer)));
     }
     let snapshot_generation = old_sealer.generation();
@@ -499,6 +539,7 @@ impl ForkClone {
             None => Err(ForkError::OutOfRange),
         }
     }
+    #[cfg(any(test, not(feature = "vesper-port")))]
     fn page_mut(&mut self, index: usize) -> Result<&mut Page, ForkError> {
         let base = match self.image.pages.get(index) {
             Some(p) => p,
@@ -509,6 +550,7 @@ impl ForkClone {
             None => Box::new([0; PAGE_BYTES]),
         }))
     }
+    #[cfg(any(test, not(feature = "vesper-port")))]
     fn check_span(&self, offset: usize, len: usize) -> Result<(), ForkError> {
         let end = offset.checked_add(len).ok_or(ForkError::OutOfRange)?;
         let total = self
@@ -522,6 +564,49 @@ impl ForkClone {
     }
     /// Copy-on-write store; the whole span is checked before any page copies.
     pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), ForkError> {
+        #[cfg(feature = "vesper-port")]
+        {
+            let (mut index, mut within) = self.span(offset, bytes.len())?;
+            let mut done = 0;
+            while done < bytes.len() {
+                use std::collections::btree_map::Entry;
+                let (base, page): (&[u8], &mut Page) = match self.private.entry(index) {
+                    Entry::Occupied(entry) => (&[], entry.into_mut()),
+                    Entry::Vacant(entry) => {
+                        let frozen = self.image.pages.get(index).ok_or(ForkError::OutOfRange)?;
+                        let base = frozen.as_deref().map_or(&[][..], |p| p.as_slice());
+                        (base, entry.insert(Box::new([0; PAGE_BYTES])))
+                    }
+                };
+                let copied = crate::binding::fork_write_page(base, within, &bytes[done..], page);
+                if copied == 0 {
+                    return Err(ForkError::OutOfRange);
+                }
+                done += copied as usize;
+                index += 1;
+                within = 0;
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        self.rust_write(offset, bytes)
+    }
+
+    #[cfg(feature = "vesper-port")]
+    fn span(&self, offset: usize, length: usize) -> Result<(usize, u64), ForkError> {
+        crate::binding::fork_span(
+            self.page_count() as u64,
+            PAGE_BYTES as u64,
+            offset as u64,
+            length as u64,
+            usize::MAX as u64,
+        )
+        .map(|(index, within)| (index as usize, within))
+        .ok_or(ForkError::OutOfRange)
+    }
+
+    #[cfg(any(test, not(feature = "vesper-port")))]
+    fn rust_write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), ForkError> {
         self.check_span(offset, bytes.len())?;
         let mut done = 0;
         while done < bytes.len() {
@@ -534,6 +619,27 @@ impl ForkClone {
         Ok(())
     }
     pub fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), ForkError> {
+        #[cfg(feature = "vesper-port")]
+        {
+            let (mut index, mut within) = self.span(offset, out.len())?;
+            let mut done = 0;
+            while done < out.len() {
+                let copied =
+                    crate::binding::fork_read_page(self.page(index)?, within, &mut out[done..]);
+                if copied == 0 {
+                    return Err(ForkError::OutOfRange);
+                }
+                done += copied as usize;
+                index += 1;
+                within = 0;
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        self.rust_read(offset, out)
+    }
+    #[cfg(any(test, not(feature = "vesper-port")))]
+    fn rust_read(&self, offset: usize, out: &mut [u8]) -> Result<(), ForkError> {
         self.check_span(offset, out.len())?;
         let mut done = 0;
         while done < out.len() {
@@ -593,6 +699,44 @@ pub struct ReseededVaultEpoch {
     pub entropy: EntropySources,
 }
 impl SnapshotResumeTicket {
+    /// Validate before either backend writes the generation block.
+    pub(crate) fn validate_clone(
+        &self,
+        epoch: u64,
+        generation: VmGenId,
+        reseeded: bool,
+    ) -> Result<(), ForkError> {
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::fork_validate_ticket(
+                self.epoch,
+                self.generation,
+                epoch,
+                generation,
+                reseeded,
+            )
+            .map_err(Into::into)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        self.rust_validate_clone(epoch, generation, reseeded)
+    }
+
+    #[cfg(any(test, not(feature = "vesper-port")))]
+    fn rust_validate_clone(
+        &self,
+        epoch: u64,
+        generation: VmGenId,
+        reseeded: bool,
+    ) -> Result<(), ForkError> {
+        if epoch != self.epoch || generation != self.generation {
+            return Err(ForkError::TicketMismatch);
+        }
+        if reseeded {
+            return Err(ForkError::AlreadyReseeded);
+        }
+        Ok(())
+    }
+
     pub fn generation(&self) -> VmGenId {
         self.generation
     }
@@ -609,11 +753,8 @@ impl SnapshotResumeTicket {
         clone: &mut ForkClone,
         entropy: CloneEntropy,
     ) -> Result<ReseededVaultEpoch, Box<(ForkError, SnapshotResumeTicket)>> {
-        if clone.epoch != self.epoch || clone.generation != self.generation {
-            return Err(Box::new((ForkError::TicketMismatch, self)));
-        }
-        if clone.reseeded {
-            return Err(Box::new((ForkError::AlreadyReseeded, self)));
+        if let Err(error) = self.validate_clone(clone.epoch, clone.generation, clone.reseeded) {
+            return Err(Box::new((error, self)));
         }
         let wire = self.wire(clone.image.host_tsc_khz, clone.image.virtio_mmio_count);
         let at = clone.image.genid.page * PAGE_BYTES + clone.image.genid.offset;
@@ -666,6 +807,151 @@ impl Drop for SnapshotResumeTicket {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "vesper-port")]
+    #[test]
+    #[ignore = "benchmark, run in release with --ignored --nocapture"]
+    fn abba_fork_counters() {
+        use std::hint::black_box;
+
+        const EPOCHS: u64 = 256;
+        const NONCES_PER_EPOCH: u64 = 16;
+        let run = |issue: fn(&mut u64, u64) -> Option<u64>,
+                   nonce: fn(u64, &mut u64, &mut [u8]) -> bool| {
+            let mut next = black_box(1);
+            let mut output = [0; NONCE_BYTES];
+            let mut sum = 0;
+            for _ in 0..EPOCHS {
+                let epoch = issue(&mut next, EPOCHS).unwrap();
+                let mut counter = 0;
+                for _ in 0..NONCES_PER_EPOCH {
+                    assert!(nonce(epoch, &mut counter, &mut output));
+                    let wire = black_box(&output);
+                    sum += u64::from(wire[0]) + u64::from(wire[NONCE_COUNTER_OFFSET]);
+                }
+            }
+            sum
+        };
+        let rust = || run(rust_issue_epoch, rust_next_nonce);
+        let port = || run(fork_issue_epoch, fork_next_nonce);
+        assert_eq!(rust(), port());
+        crate::port_abba::gate("fork_counters", rust, port);
+    }
+
+    #[cfg(feature = "vesper-port")]
+    #[test]
+    fn snapshot_layout_errors_and_precedence_match_without_allocating_guest_ram() {
+        let last_offset = PAGE_BYTES - VMGENID_WIRE_BYTES;
+        let counts = [
+            0,
+            1,
+            2,
+            MAX_SNAPSHOT_PAGES,
+            MAX_SNAPSHOT_PAGES + 1,
+            usize::MAX,
+        ];
+        for pages in counts {
+            for page in [0, 1, pages.wrapping_sub(1), pages, usize::MAX] {
+                for offset in [0, last_offset, last_offset + 1, PAGE_BYTES, usize::MAX] {
+                    let location = VmGenIdLocation { page, offset };
+                    assert_eq!(
+                        validate_layout(pages, location),
+                        rust_validate_layout(pages, location)
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "vesper-port")]
+    #[test]
+    fn ticket_checks_match_for_every_mismatch_and_reseed_state() {
+        let ticket = SnapshotResumeTicket {
+            epoch: u64::MAX,
+            generation: VmGenId {
+                lo: u64::MAX,
+                hi: 42,
+            },
+            armed: false,
+        };
+        for epoch in [0, ticket.epoch] {
+            for lo in [0, ticket.generation.lo] {
+                for hi in [0, ticket.generation.hi] {
+                    for reseeded in [false, true] {
+                        let id = VmGenId { lo, hi };
+                        assert_eq!(
+                            ticket.validate_clone(epoch, id, reseeded),
+                            ticket.rust_validate_clone(epoch, id, reseeded)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn issuing_the_last_epoch_cannot_restart_the_authority() {
+        let mut authority = ForkAuthority::new(17);
+        authority.next_epoch = u64::MAX;
+        assert_eq!(
+            authority.issue(),
+            Ok((
+                u64::MAX,
+                VmGenId {
+                    lo: u64::MAX,
+                    hi: 17
+                }
+            ))
+        );
+        assert_eq!(authority.issue(), Err(ForkError::EpochExhausted));
+        assert_eq!(authority.issue(), Err(ForkError::EpochExhausted));
+    }
+
+    #[cfg(feature = "vesper-port")]
+    #[test]
+    fn epoch_and_nonce_state_match_on_boundaries_and_retries() {
+        let max = u64::from(u32::MAX);
+        let cursors = [
+            0,
+            1,
+            2,
+            255,
+            256,
+            max - 1,
+            max,
+            max + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for epoch in cursors {
+            for cursor in cursors {
+                let (mut rust, mut port) = (cursor, cursor);
+                for _ in 0..3 {
+                    assert_eq!(
+                        fork_issue_epoch(&mut port, epoch),
+                        rust_issue_epoch(&mut rust, epoch)
+                    );
+                    assert_eq!(port, rust);
+                }
+                let (mut rust, mut port) = (cursor, cursor);
+                for len in [
+                    0,
+                    NONCE_BYTES - 1,
+                    NONCE_BYTES + 1,
+                    NONCE_BYTES,
+                    NONCE_BYTES,
+                ] {
+                    let mut expected = [0xa5; NONCE_BYTES + 1];
+                    let mut actual = expected;
+                    assert_eq!(
+                        fork_next_nonce(epoch, &mut port, &mut actual[..len]),
+                        rust_next_nonce(epoch, &mut rust, &mut expected[..len])
+                    );
+                    assert_eq!((port, actual), (rust, expected));
+                }
+            }
+        }
+    }
+
     #[test]
     fn nonce_counter_exhaustion_is_typed() {
         let mut auth = ForkAuthority::new(9);
@@ -673,8 +959,134 @@ mod tests {
         let mut s = auth.boot_sealer(&root).unwrap();
         s.set_counter_for_test(u64::from(u32::MAX));
         let last = s.next_nonce().unwrap();
-        assert_eq!(&last[8..], &u32::MAX.to_le_bytes());
+        assert_eq!(&last[NONCE_COUNTER_OFFSET..], &u32::MAX.to_le_bytes());
         assert_eq!(s.next_nonce(), Err(ForkError::NonceExhausted));
         s.retire();
+    }
+}
+
+#[cfg(all(test, feature = "vesper-port"))]
+mod overlay_tests {
+    use super::*;
+
+    // Separate clones of one frozen image, alternating data and zero pages.
+    fn clones(pages: usize) -> (ForkClone, ForkClone) {
+        let generation = VmGenId { lo: 1, hi: 0 };
+        let image = Arc::new(ImageInner {
+            pages: (0..pages)
+                .map(|n| (n % 2 == 0).then(|| Arc::new([n as u8 + 1; PAGE_BYTES])))
+                .collect(),
+            genid: VmGenIdLocation { page: 0, offset: 0 },
+            host_tsc_khz: 0,
+            virtio_mmio_count: 0,
+            snapshot_generation: generation,
+        });
+        let new = || ForkClone {
+            image: Arc::clone(&image),
+            private: BTreeMap::new(),
+            epoch: 2,
+            generation: VmGenId { lo: 2, hi: 0 },
+            reseeded: false,
+        };
+        (new(), new())
+    }
+
+    #[test]
+    fn checked_segments_reject_malformed_ranges_and_never_touch_output() {
+        use crate::binding::{fork_read_page, fork_span, fork_write_page};
+        let max = u64::MAX;
+        let size = PAGE_BYTES as u64;
+        for cap in [u64::from(u32::MAX), max] {
+            for pages in [0, 1, cap / size, cap / size + 1, max] {
+                for offset in [0, 1, size - 1, size, cap - 1, cap, max] {
+                    for length in [0, 1, size - 1, size, cap, max] {
+                        let rust = pages
+                            .checked_mul(size)
+                            .filter(|&total| total <= cap)
+                            .and_then(|total| {
+                                offset.checked_add(length).filter(|&end| end <= total)
+                            })
+                            .map(|_| (offset / size, offset % size));
+                        assert_eq!(fork_span(pages, size, offset, length, cap), rust);
+                    }
+                }
+            }
+        }
+        assert_eq!(fork_span(0, 0, 0, 0, max), None);
+        let initial = [42; PAGE_BYTES];
+        let mut output = initial;
+        assert_eq!(fork_write_page(&[1], 0, &[2], &mut output), 0);
+        assert_eq!(fork_write_page(&[1; PAGE_BYTES], 0, &[], &mut output), 0);
+        assert_eq!(fork_write_page(&[], size, &[2], &mut output), 0);
+        assert_eq!(fork_read_page(&initial, max, &mut output), 0);
+        assert_eq!(output, initial);
+    }
+
+    #[test]
+    fn partial_and_repeated_writes_match_the_original_overlay() {
+        const PAGES: usize = 5;
+        let total = PAGES * PAGE_BYTES;
+        let values = [
+            0,
+            1,
+            PAGE_BYTES - 1,
+            PAGE_BYTES,
+            PAGE_BYTES + 1,
+            2 * PAGE_BYTES - 1,
+            total - 1,
+            total,
+            total + 1,
+        ];
+        let mut data: Vec<_> = (0..=total).map(|i| (i ^ (i >> 8)) as u8).collect();
+        for offset in values.into_iter().chain([usize::MAX]) {
+            for length in values {
+                let (mut rust, mut port) = clones(PAGES);
+                for start in [offset, offset.saturating_sub(1), offset] {
+                    data.reverse();
+                    let expected = rust.rust_write(start, &data[..length]);
+                    let actual = port.write(start, &data[..length]);
+                    assert_eq!(expected, actual);
+                    assert_eq!(rust.private, port.private);
+                    let mut expected = vec![0x55; length];
+                    let mut actual = expected.clone();
+                    assert_eq!(
+                        rust.rust_read(start, &mut expected),
+                        port.read(start, &mut actual)
+                    );
+                    assert_eq!(expected, actual);
+                    let mut all = vec![0; total];
+                    port.read(0, &mut all).unwrap();
+                    for (i, page) in all.as_chunks::<PAGE_BYTES>().0.iter().enumerate() {
+                        assert_eq!(page, rust.page(i).unwrap());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark, run in release with --ignored --nocapture"]
+    fn abba_fork_overlay() {
+        use std::hint::black_box;
+        const PAGES: usize = 16;
+        let (mut rust, mut port) = clones(PAGES);
+        let bytes = vec![0x5a; PAGES * PAGE_BYTES - 2];
+        let mut left = vec![0; bytes.len()];
+        let mut right = left.clone();
+        let mut baseline = || {
+            rust.private.clear();
+            rust.rust_write(1, black_box(&bytes)).unwrap();
+            rust.rust_read(1, &mut left).unwrap();
+            u64::from(black_box(&left)[0])
+        };
+        let mut candidate = || {
+            port.private.clear();
+            port.write(1, black_box(&bytes)).unwrap();
+            port.read(1, &mut right).unwrap();
+            u64::from(black_box(&right)[0])
+        };
+        assert_eq!(baseline(), candidate());
+        crate::port_abba::gate("fork_overlay", baseline, candidate);
+        assert_eq!(left, right);
     }
 }

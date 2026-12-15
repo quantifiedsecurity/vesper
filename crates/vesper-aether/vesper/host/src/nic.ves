@@ -1,0 +1,434 @@
+// Pair-local loopback or one borrowed, connected local datagram endpoint per pair.
+// Frame ownership stays here while the shared model accounts for queue
+// depth, drops, header requirements and the negotiated features.
+use super::events::EAGAIN;
+use super::trace::EINTR;
+use @vesper/aether-net::{
+    NetState, net_state_new, net_config, net_device_features, net_activate, net_reset,
+    net_pair_pending, net_tx, net_control, net_set_link, net_take_config_change, NET_F_MQ,
+    NET_F_CTRL_VQ, NET_MAX_PAIRS, NET_MIN_MTU, NET_MAX_MTU, net_inject, net_rx_first,
+    NET_CONFIG_BYTES, NET_HDR_BYTES, NET_ETHERNET_HEADER_BYTES, NET_RX_BACKLOG, NET_TX_ACCEPT,
+    NET_RX_ONE, net_rx_merged
+};
+
+const SOL_SOCKET: i32 = 1;
+const SO_TYPE: i32 = 3;
+pub const AF_UNIX: i32 = 1;
+pub const SOCK_DGRAM: i32 = 2;
+const OPT_BYTES: u32 = 4;
+const FAMILY_BYTES: u32 = 2;
+pub const MSG_TRUNC: i32 = 0x20;
+pub const MSG_DONTWAIT: i32 = 0x40;
+const MSG_NOSIGNAL: i32 = 0x4000;
+
+// LocalFrames borrows one connected AF_UNIX/SOCK_DGRAM descriptor for
+// each configured pair. The caller owns the descriptors for the whole run.
+pub copy enum NetworkBackend {
+    Loopback,
+    LocalFrames([i32; 8]),
+}
+
+pub copy struct NetworkOptions {
+    pub backend: NetworkBackend,
+    pub mac: [u8; 6],
+    pub mtu: u16,
+    pub pairs: u16
+}
+
+pub fn default_network() -> NetworkOptions {
+    NetworkOptions {
+        backend: NetworkBackend::Loopback,
+        mac: [2, 0, 0, 0, 0, 1],
+        mtu: 1500,
+        pairs: 1
+    }
+}
+
+pub fn valid_network(options: NetworkOptions) -> bool {
+    options.pairs > 0
+        && options.pairs <= NET_MAX_PAIRS
+        && options.mtu >= NET_MIN_MTU
+        && options.mtu <= NET_MAX_MTU
+}
+
+// Only verify the family, without copying a potentially longer address.
+fn connected(fd: i32) -> bool eff [Ffi[KvmHost]] {
+    let mut kind: i32 = 0;
+    let mut length = OPT_BYTES;
+    let (rc, _) = KvmHost::getsockopt(fd, SOL_SOCKET, SO_TYPE, inout kind, inout length);
+    if rc != 0 || length != OPT_BYTES || kind != SOCK_DGRAM {
+        return false;
+    }
+    let mut family: u16 = 0;
+    length = FAMILY_BYTES;
+    let (result, _) = KvmHost::getpeername(fd, inout family, inout length);
+    result == 0
+        && length >= FAMILY_BYTES
+        && family == wrapping_u16(wrapping_u64(widen_i64(AF_UNIX)))
+}
+
+pub fn fd_at(fds: [i32; 8], index: u64) -> i32 {
+    for i in 0..fds.len() {
+        if i == index {
+            return fds[i];
+        }
+    }
+    - 1
+}
+
+pub fn valid_backend(options: NetworkOptions) -> bool eff [Ffi[KvmHost]] {
+    match options.backend {
+        NetworkBackend::Loopback => true,
+        NetworkBackend::LocalFrames(fds) => {
+            if !valid_network(options) {
+                return false;
+            }
+            for pair in 0..widen_u64(options.pairs) {
+                let fd = fd_at(fds, pair);
+                if !connected(fd) {
+                    return false;
+                }
+                for prior in 0..pair {
+                    if fd == fd_at(fds, prior) {
+                        return false;
+                    }
+                }
+            }
+            true
+        },
+    }
+}
+
+pub const QUEUES_PER_PAIR: u64 = 2;
+
+pub fn network_pair(index: u16) -> u16 {
+    wrapping_u16(widen_u64(index) / QUEUES_PER_PAIR)
+}
+
+const LENGTH_BYTES: u64 = 2;
+const NUM_BUFFERS_OFFSET: u64 = 10;
+const MAC_BYTES: u64 = 6;
+
+pub struct Nic {
+    pub r#state: NetState,
+    pub backend: NetworkBackend,
+    pub delivery_errors: u64,
+    detached: bool,
+    scratch: ChunkSeq[u8],
+    frames: ChunkSeq[u8],
+    front: ChunkSeq[u64],
+    pairs: u64,
+    stride: u64,
+    pub config: ChunkSeq[u8],
+    pub offered: u64,
+}
+
+pub fn nic_new(options: NetworkOptions) -> Nic {
+    let mut config = ChunkSeq::with_capacity[u8](NET_CONFIG_BYTES);
+    for i in 0..MAC_BYTES {
+        config.push(options.mac[i]);
+    }
+    let state = net_state_new(in config.as_slice(), options.mtu, options.pairs);
+    let pairs = widen_u64(options.pairs);
+    let stride = LENGTH_BYTES +% NET_ETHERNET_HEADER_BYTES +% widen_u64(options.mtu);
+    let mut front = ChunkSeq::new[u64]();
+    front.resize(pairs, 0);
+    config.resize(NET_CONFIG_BYTES, 0);
+    let _ = net_config(in state, inout config.as_slice_mut());
+    let offered = net_device_features(in state);
+    Nic {
+        state,
+        backend: options.backend,
+        delivery_errors: 0,
+        detached: false,
+        scratch: ChunkSeq::new[u8](),
+        frames: ChunkSeq::new[u8](),
+        front,
+        pairs,
+        stride,
+        config,
+        offered
+    }
+}
+
+pub fn nic_activate(inout nic.{state}: Nic, features: u64) {
+    net_activate(inout nic.state, features);
+}
+
+pub fn nic_reset(inout nic.{state, front, pairs}: Nic) {
+    net_reset(inout nic.state);
+    for i in 0..nic.pairs {
+        nic.front.try_set(i, 0);
+    }
+}
+
+pub fn pending(in nic: Nic, pair: u16) -> u64 {
+    net_pair_pending(in nic.state, pair)
+}
+
+pub fn control(inout nic.{state}: Nic, in bytes: Slice[u8]) -> u8 {
+    wrapping_u8(net_control(inout nic.state, in bytes))
+}
+
+// Interleave pair slots. The first frame on the last pair only needs
+// one row, even for a jumbo-MTU device.
+fn frame_offset(in nic: Nic, pair: u16, ahead: u64) -> u64 {
+    let p = widen_u64(pair);
+    let front = nic.front.try_get(p).unwrap_or(0);
+    let row = (front +% ahead) % NET_RX_BACKLOG;
+    (row *% nic.pairs +% p) *% nic.stride
+}
+
+pub fn loopback(inout nic: Nic, pair: u16, in readable: Slice[u8]) {
+    let queued = pending(in nic, pair);
+    if net_tx(inout nic.state, in readable, queued) != NET_TX_ACCEPT {
+        return;
+    }
+    let header = NET_HDR_BYTES;
+    if net_inject(inout nic.state, pair, readable.len() -% header) {
+        let offset = frame_offset(in nic, pair, queued);
+        store_frame(inout nic.frames, offset, in readable[header..readable.len()]);
+    }
+}
+
+fn store_frame(inout frames: ChunkSeq[u8], offset: u64, in frame: Slice[u8]) {
+    let length = frame.len();
+    let end = offset +% LENGTH_BYTES +% length;
+    if end > frames.len() {
+        frames.resize(end, 0);
+    }
+    frames.try_write_u16_le(offset, wrapping_u16(length));
+    let _ = frames.try_copy_from(offset +% LENGTH_BYTES, in frame);
+}
+
+pub fn send_frame(fd: i32, in frame: Slice[u8]) -> Result[(), u32] eff [Ffi[KvmHost]] {
+    let (sent, error) = KvmHost::send(fd, in frame, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if sent == wrapping_i64(frame.len()) {
+        Result::Ok(())
+    } else {
+        Result::Err(error)
+    }
+}
+
+// A temporary refusal drops the frame without changing the link state.
+// On a permanent error report link loss through the VirtIO config interrupt.
+fn failed(inout nic.{detached, state}: Nic, err: u32) {
+    if err != EAGAIN && err != EINTR {
+        nic.detached = true;
+        net_set_link(inout nic.state, false);
+    }
+}
+
+pub fn config_changed(inout nic.{state, config}: Nic) -> bool {
+    if !net_take_config_change(inout nic.state) {
+        return false;
+    }
+    let _ = net_config(in nic.state, inout nic.config.as_slice_mut());
+    true
+}
+
+pub fn submit(inout nic: Nic, pair: u16, in readable: Slice[u8]) eff [Ffi[KvmHost]] {
+    match nic.backend {
+        NetworkBackend::Loopback => loopback(inout nic, pair, in readable),
+        NetworkBackend::LocalFrames(fds) => {
+            let header = NET_HDR_BYTES;
+            if net_tx(inout nic.state, in readable, 0) != NET_TX_ACCEPT {
+                return;
+            }
+            let fd = fd_at(fds, widen_u64(pair));
+            match send_frame(fd, in readable[header..readable.len()]) {
+                Result::Ok(()) => (),
+                Result::Err(err) => {
+                    nic.delivery_errors = nic.delivery_errors +% 1;
+                    failed(inout nic, err);
+                },
+            }
+        },
+    }
+}
+
+// Bound each polling pass even if every incoming frame is invalid.
+// MSG_TRUNC reports the original datagram length on Linux.
+pub fn pull(inout nic: Nic, pair: u16, fd: i32) eff [Ffi[KvmHost]] {
+    if nic.detached {
+        return;
+    }
+    nic.scratch.resize(nic.stride -% LENGTH_BYTES, 0);
+    for _i in 0..NET_RX_BACKLOG {
+        let queued = pending(in nic, pair);
+        if queued == NET_RX_BACKLOG {
+            break;
+        }
+        let (read, err) = KvmHost::recv(
+            fd,
+            inout nic.scratch.as_slice_mut(),
+            MSG_DONTWAIT | MSG_TRUNC
+        );
+        if read < 0 {
+            failed(inout nic, err);
+            return;
+        }
+        let n = wrapping_u64(read);
+        if net_inject(inout nic.state, pair, n) {
+            let offset = frame_offset(in nic, pair, queued);
+            store_frame(inout nic.frames, offset, in nic.scratch[0..n]);
+        }
+    }
+}
+
+// The caller has checked that a frame is queued. The shared model
+// counts single-chain deliveries here. A merge waits for all buffers.
+pub fn first_buffer(inout nic: Nic, pair: u16, readable_empty: bool, writable: u64) -> (u8, u64) {
+    let slot = frame_offset(in nic, pair, 0);
+    let length = widen_u64(nic.frames.try_read_u16_le(slot).unwrap_or(0));
+    let plan = net_rx_first(inout nic.state, pair, length, readable_empty, writable);
+    (plan, NET_HDR_BYTES +% length)
+}
+
+// The transport lays the response ranges of consecutive chains next to
+// each other in the staging buffer. Only the first receives a header.
+pub fn receive(inout nic: Nic, pair: u16, chains: u64, inout response: Slice[u8]) {
+    let frame = frame_offset(in nic, pair, 0) +% LENGTH_BYTES;
+    let length = response.len() -% NET_HDR_BYTES;
+    response.try_write_u16_le(NUM_BUFFERS_OFFSET, wrapping_u16(chains));
+    let _ = response.try_copy_from(NET_HDR_BYTES, in nic.frames[frame..frame +% length]);
+    if chains > 1 {
+        net_rx_merged(inout nic.state, pair, chains);
+    }
+    let p = widen_u64(pair);
+    let front = nic.front.try_get(p).unwrap_or(0);
+    nic.front.try_set(p, (front +% 1) % NET_RX_BACKLOG);
+}
+
+test {
+    fn test_frame_carrier_changes_once_after_permanent_loss() -> bool {
+        let mut nic = nic_new(default_network());
+        failed(inout nic, EAGAIN);
+        failed(inout nic, EINTR);
+        if config_changed(inout nic)
+            || nic.detached
+            || nic.config.try_read_u16_le(MAC_BYTES) != Option::Some(1)
+        {
+            return false;
+        }
+        let refused: u32 = 111;
+        failed(inout nic, refused);
+        if !config_changed(inout nic)
+            || !nic.detached
+            || nic.config.try_read_u16_le(MAC_BYTES) != Option::Some(0)
+        {
+            return false;
+        }
+        failed(inout nic, refused);
+        !config_changed(inout nic)
+    }
+
+    fn test_frame_port_lookup_covers_every_pair() -> bool {
+        let ports: [i32; 8] = [3, 4, 5, 6, 7, 8, 9, 10];
+        for pair in 0..ports.len() {
+            if fd_at(ports, pair) != ports[pair] {
+                return false;
+            }
+        }
+        fd_at(ports, ports.len()) == -1
+    }
+
+    fn test_frame_network_limits() -> bool {
+        let mut options = default_network();
+        options.pairs = 0;
+        if valid_network(options) {
+            return false;
+        }
+        options.pairs = NET_MAX_PAIRS +% 1;
+        if valid_network(options) {
+            return false;
+        }
+        options.pairs = NET_MAX_PAIRS;
+        options.mtu = NET_MIN_MTU -% 1;
+        if valid_network(options) {
+            return false;
+        }
+        options.mtu = NET_MAX_MTU +% 1;
+        if valid_network(options) {
+            return false;
+        }
+        options.mtu = NET_MIN_MTU;
+        if !valid_network(options) {
+            return false;
+        }
+        options.mtu = NET_MAX_MTU;
+        valid_network(options)
+    }
+
+    fn test_frame_control_drops_disabled_backlogs_only() -> bool {
+        let mut options = default_network();
+        options.pairs = 2;
+        let mut nic = nic_new(options);
+        nic_activate(inout nic, NET_F_MQ | NET_F_CTRL_VQ);
+        let mut packet = ChunkSeq::new[u8]();
+        packet.resize(32, 0);
+        let mut cmd = ChunkSeq::new[u8]();
+        cmd.resize(4, 0);
+        cmd.try_write_u32_le(0, 0x20004);
+        loopback(inout nic, 1, in packet.as_slice());
+        if pending(in nic, 1) != 0 || control(inout nic, in cmd.as_slice()) != 0 {
+            return false;
+        }
+        packet.try_set(12, 55);
+        loopback(inout nic, 0, in packet.as_slice());
+        packet.try_set(12, 88);
+        loopback(inout nic, 1, in packet.as_slice());
+        if pending(in nic, 0) != 1 || pending(in nic, 1) != 1 {
+            return false;
+        }
+        cmd.try_write_u32_le(0, 0x10004);
+        if control(inout nic, in cmd.as_slice()) != 0
+            || pending(in nic, 0) != 1
+            || pending(in nic, 1) != 0
+        {
+            return false;
+        }
+        let mut reply = ChunkSeq::new[u8]();
+        reply.resize(32, 0);
+        let (plan, length) = first_buffer(inout nic, 0, true, 32);
+        if plan != NET_RX_ONE || length != 32 {
+            return false;
+        }
+        receive(inout nic, 0, 1, inout reply.as_slice_mut());
+        reply.try_get(12) == Option::Some(55) && pending(in nic, 0) == 0
+    }
+
+    fn test_frame_lifetime_and_backpressure() -> bool {
+        let mut nic = nic_new(default_network());
+        let mut packet = ChunkSeq::new[u8]();
+        packet.resize(32, 0);
+        let mut reply = ChunkSeq::new[u8]();
+        reply.resize(64, 0);
+        packet.try_set(1, 1);
+        loopback(inout nic, 0, in packet.as_slice());
+        if pending(in nic, 0) != 0 {
+            return false;
+        }
+        packet.try_set(1, 0);
+        packet.try_set(NET_HDR_BYTES, 123);
+        loopback(inout nic, 0, in packet.as_slice());
+        let (short, _) = first_buffer(inout nic, 0, true, 31);
+        if short == NET_RX_ONE || pending(in nic, 0) != 1 {
+            return false;
+        }
+        let (plan, length) = first_buffer(inout nic, 0, true, reply.len());
+        if plan != NET_RX_ONE || length != 32 {
+            return false;
+        }
+        receive(inout nic, 0, 1, inout reply[0..length]);
+        if reply.try_get(NET_HDR_BYTES) != Option::Some(123)
+            || reply.try_read_u16_le(NUM_BUFFERS_OFFSET) != Option::Some(1)
+            || pending(in nic, 0) != 0
+        {
+            return false;
+        }
+        loopback(inout nic, 0, in packet.as_slice());
+        nic_reset(inout nic);
+        pending(in nic, 0) == 0 && nic.front.try_get(0) == Option::Some(0)
+    }
+}

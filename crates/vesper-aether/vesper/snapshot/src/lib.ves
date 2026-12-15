@@ -1,0 +1,680 @@
+// Bounded validation of a snapshot's slots and page identities. Check one
+// slot, then its mappings, in input order. Only compare slots after every
+// mapping passed. The adapter copies no page vectors until both passes end.
+const SNAPSHOT_PAGE_BYTES: u64 = 4096;
+const SNAPSHOT_PAIR_DIVISOR: u64 = 2;
+
+pub copy enum SnapshotFault {
+    Budget,
+    EmptyLayout,
+    EmptyRange,
+    Unaligned,
+    Overflow,
+    DuplicateSlot,
+    GuestOverlap,
+    HostOverlap,
+    IncompleteMappings,
+    InvalidIdentity,
+    InvalidPageRange,
+    PermissionMismatch,
+    UnknownFault
+}
+
+pub copy struct SnapshotLimits {
+    pub slots: u64,
+    pub pages: u64,
+    pub guest_bytes: u64,
+    pub blob_bytes: u64,
+    pub pair_checks: u64
+}
+
+// The four words contain every bit of the BLAKE3 object ID. A digest
+// alone never permits sharing a writable, partial or differently sized span.
+pub copy struct SnapshotBlob {
+    pub artifact_blob: bool,
+    pub length: u64,
+    pub offset: u64,
+    pub digest0: u64,
+    pub digest1: u64,
+    pub digest2: u64,
+    pub digest3: u64
+}
+
+pub copy struct SnapshotSlot {
+    pub vm_id: u64,
+    pub slot_id: u32,
+    pub guest: u64,
+    pub host: u64,
+    pub length: u64,
+    pub pages: u64,
+    pub shared: Option[SnapshotBlob]
+}
+
+pub copy enum SnapshotPage {
+    Zero,
+    PrivateCow(SnapshotBlob),
+    ReadOnly(SnapshotBlob)
+}
+
+pub fn snapshot_limits(
+    count: u64,
+    limits: SnapshotLimits,
+    ceiling: SnapshotLimits
+) -> Option[SnapshotFault] {
+    if limits.slots == 0
+        || limits.slots > ceiling.slots
+        || limits.pages == 0
+        || limits.pages > ceiling.pages
+        || limits.guest_bytes == 0
+        || limits.guest_bytes > ceiling.guest_bytes
+        || limits.blob_bytes < SNAPSHOT_PAGE_BYTES
+        || limits.blob_bytes > ceiling.blob_bytes
+        || limits.pair_checks > ceiling.pair_checks
+    {
+        return Option::Some(SnapshotFault::Budget);
+    }
+    if count == 0 {
+        return Option::Some(SnapshotFault::EmptyLayout);
+    }
+    if count > limits.slots {
+        return Option::Some(SnapshotFault::Budget);
+    }
+    let pairs = count *% (count -% 1);
+    if pairs / count != count -% 1 {
+        return Option::Some(SnapshotFault::Overflow);
+    }
+    if pairs / SNAPSHOT_PAIR_DIVISOR > limits.pair_checks {
+        return Option::Some(SnapshotFault::Budget);
+    }
+    Option::None
+}
+
+pub fn snapshot_end(start: u64, length: u64) -> Result[u64, SnapshotFault] {
+    if length == 0 {
+        return Result::Err(SnapshotFault::EmptyRange);
+    }
+    if start % SNAPSHOT_PAGE_BYTES != 0 || length % SNAPSHOT_PAGE_BYTES != 0 {
+        return Result::Err(SnapshotFault::Unaligned);
+    }
+    let end = start +% length;
+    if end < start {
+        return Result::Err(SnapshotFault::Overflow);
+    }
+    Result::Ok(end)
+}
+
+fn snapshot_blob(blob: SnapshotBlob, length: u64, max_bytes: u64) -> Option[SnapshotFault] {
+    if !blob.artifact_blob {
+        return Option::Some(SnapshotFault::InvalidIdentity);
+    }
+    if blob.length == 0 || blob.length % SNAPSHOT_PAGE_BYTES != 0 {
+        return Option::Some(SnapshotFault::InvalidPageRange);
+    }
+    if blob.length > max_bytes {
+        return Option::Some(SnapshotFault::Budget);
+    }
+    match snapshot_end(blob.offset, length) {
+        Result::Err(error) => Option::Some(error),
+        Result::Ok(end) => {
+            if end > blob.length {
+                Option::Some(SnapshotFault::InvalidPageRange)
+            } else {
+                Option::None
+            }
+        },
+    }
+}
+
+pub fn snapshot_slot(
+    slot: SnapshotSlot,
+    limits: SnapshotLimits,
+    total: u64
+) -> Result[u64, SnapshotFault] {
+    match snapshot_end(slot.guest, slot.length) {
+        Result::Err(error) => return Result::Err(error),
+        Result::Ok(_) => (),
+    }
+    match snapshot_end(slot.host, slot.length) {
+        Result::Err(error) => return Result::Err(error),
+        Result::Ok(_) => (),
+    }
+    let next = total +% slot.length;
+    if next < total {
+        return Result::Err(SnapshotFault::Overflow);
+    }
+    if next > limits.guest_bytes || next / SNAPSHOT_PAGE_BYTES > limits.pages {
+        return Result::Err(SnapshotFault::Budget);
+    }
+    if slot.pages != slot.length / SNAPSHOT_PAGE_BYTES {
+        return Result::Err(SnapshotFault::IncompleteMappings);
+    }
+    match slot.shared {
+        Option::Some(blob) => {
+            match snapshot_blob(blob, slot.length, limits.blob_bytes) {
+                Option::Some(error) => return Result::Err(error),
+                Option::None => (),
+            }
+        },
+        Option::None => (),
+    }
+    Result::Ok(next)
+}
+
+// Compare complete object identity and length. Page offsets are local to
+// a mapping and play no role when authenticating a bundle manifest.
+pub fn snapshot_same_object(a: SnapshotBlob, b: SnapshotBlob) -> bool {
+    a.artifact_blob
+        && b.artifact_blob
+        && a.length == b.length
+        && a.digest0 == b.digest0
+        && a.digest1 == b.digest1
+        && a.digest2 == b.digest2
+        && a.digest3 == b.digest3
+}
+
+// Resolve a CAS slot's page index without allowing a wrap to another slot.
+pub fn snapshot_gpa(start: u64, count: u64, index: u64) -> Result[u64, SnapshotFault] {
+    if index >= count {
+        return Result::Err(SnapshotFault::UnknownFault);
+    }
+    let delta = index *% SNAPSHOT_PAGE_BYTES;
+    let gpa = start +% delta;
+    if delta / SNAPSHOT_PAGE_BYTES != index || gpa < start {
+        return Result::Err(SnapshotFault::Overflow);
+    }
+    Result::Ok(gpa)
+}
+
+fn snapshot_mapping(
+    slot: SnapshotSlot,
+    index: u64,
+    page: SnapshotPage,
+    max_bytes: u64
+) -> Option[SnapshotFault] {
+    let blob = match page {
+        SnapshotPage::Zero => {
+            return match slot.shared {
+                Option::None => Option::None,
+                Option::Some(_) => Option::Some(SnapshotFault::PermissionMismatch),
+            };
+        },
+        SnapshotPage::PrivateCow(value) => value,
+        SnapshotPage::ReadOnly(value) => value,
+    };
+    match snapshot_blob(blob, SNAPSHOT_PAGE_BYTES, max_bytes) {
+        Option::Some(error) => return Option::Some(error),
+        Option::None => (),
+    }
+    match slot.shared {
+        Option::None => {
+            match page {
+                SnapshotPage::PrivateCow(_) => return Option::None,
+                _ => (),
+            }
+        },
+        Option::Some(expected) => {
+            match page {
+                SnapshotPage::ReadOnly(_) => {
+                    let offset = match snapshot_gpa(expected.offset, slot.pages, index) {
+                        Result::Ok(value) => value,
+                        Result::Err(error) => return Option::Some(error),
+                    };
+                    if offset == blob.offset && snapshot_same_object(expected, blob) {
+                        return Option::None;
+                    }
+                },
+                _ => (),
+            }
+        },
+    }
+    Option::Some(SnapshotFault::PermissionMismatch)
+}
+
+// The caller streams one slot's mappings in contiguous batches bounded by
+// the remaining page count. The first page in the batch has index first.
+pub fn snapshot_pages(
+    slot: SnapshotSlot,
+    first: u64,
+    in pages: Slice[SnapshotPage],
+    max_bytes: u64
+) -> Option[SnapshotFault] {
+    if first > slot.pages || pages.len() > slot.pages -% first {
+        return Option::Some(SnapshotFault::IncompleteMappings);
+    }
+    let mut index = first;
+    for page in pages {
+        match snapshot_mapping(slot, index, page, max_bytes) {
+            Option::Some(error) => return Option::Some(error),
+            Option::None => (),
+        }
+        index = index +% 1;
+    }
+    Option::None
+}
+
+fn snapshot_shareable(a: SnapshotSlot, b: SnapshotSlot) -> bool {
+    if a.host != b.host || a.length != b.length {
+        return false;
+    }
+    let left = match a.shared {
+        Option::Some(blob) => blob,
+        Option::None => return false,
+    };
+    let right = match b.shared {
+        Option::Some(blob) => blob,
+        Option::None => return false,
+    };
+    left.offset == right.offset && snapshot_same_object(left, right)
+}
+
+fn snapshot_overlap(start: u64, length: u64, prior: u64, prior_length: u64) -> bool {
+    start < prior +% prior_length && prior < start +% length
+}
+
+fn snapshot_pair(a: SnapshotSlot, b: SnapshotSlot) -> Option[SnapshotFault] {
+    let same_vm = a.vm_id == b.vm_id;
+    if same_vm && a.slot_id == b.slot_id {
+        return Option::Some(SnapshotFault::DuplicateSlot);
+    }
+    if same_vm && snapshot_overlap(a.guest, a.length, b.guest, b.length) {
+        return Option::Some(SnapshotFault::GuestOverlap);
+    }
+    if snapshot_overlap(a.host, a.length, b.host, b.length) && !snapshot_shareable(a, b) {
+        return Option::Some(SnapshotFault::HostOverlap);
+    }
+    Option::None
+}
+
+fn snapshot_previous(
+    slot: SnapshotSlot,
+    in slots: Slice[SnapshotSlot],
+    count: u64
+) -> Option[SnapshotFault] {
+    for i in 0..count {
+        let prior = match slots.try_get(i) {
+            Option::Some(other) => other,
+            Option::None => return Option::Some(SnapshotFault::IncompleteMappings),
+        };
+        match snapshot_pair(slot, prior) {
+            Option::Some(error) => return Option::Some(error),
+            Option::None => (),
+        }
+    }
+    Option::None
+}
+
+// All slot endpoints and the total pair count have been checked above.
+pub fn snapshot_overlaps(in slots: Slice[SnapshotSlot]) -> Option[SnapshotFault] {
+    let mut count: u64 = 0;
+    for slot in slots {
+        match snapshot_previous(slot, in slots, count) {
+            Option::Some(error) => return Option::Some(error),
+            Option::None => (),
+        }
+        count = count +% 1;
+    }
+    Option::None
+}
+
+// Immutable four-word entries let page-fault resolution borrow the table
+// directly without re-encoding every slot and digest for every fault.
+const SNAPSHOT_ROW_WORDS: u64 = 4;
+const SNAPSHOT_SLOT_ID: u64 = 1;
+const SNAPSHOT_START: u64 = 2;
+const SNAPSHOT_END: u64 = 3;
+
+pub copy enum SnapshotQuery {
+    SlotId(u32),
+    Fault(u64)
+}
+
+// Return the slot index, page index and aligned guest address. A slot ID
+// query selects its first page. The input table contains validated slots.
+pub fn snapshot_locate(
+    in table: Slice[u64],
+    vm: u64,
+    query: SnapshotQuery
+) -> Option[(u64, u64, u64)] {
+    if table.len() % SNAPSHOT_ROW_WORDS != 0 {
+        return Option::None;
+    }
+    for index in 0..(table.len() / SNAPSHOT_ROW_WORDS) {
+        let base = index *% SNAPSHOT_ROW_WORDS;
+        if table.try_get(base) != Option::Some(vm) {
+            continue;
+        }
+        let start = table.try_get(base +% SNAPSHOT_START).unwrap_or(0);
+        let end = table.try_get(base +% SNAPSHOT_END).unwrap_or(0);
+        if start >= end || start % SNAPSHOT_PAGE_BYTES != 0 || end % SNAPSHOT_PAGE_BYTES != 0 {
+            return Option::None;
+        }
+        match query {
+            SnapshotQuery::SlotId(id) => {
+                if table.try_get(base +% SNAPSHOT_SLOT_ID) == Option::Some(widen_u64(id)) {
+                    return Option::Some((index, 0, start));
+                }
+            },
+            SnapshotQuery::Fault(address) => {
+                if start <= address && address < end {
+                    let page = (address -% start) / SNAPSHOT_PAGE_BYTES;
+                    let aligned = address -% (address % SNAPSHOT_PAGE_BYTES);
+                    return Option::Some((index, page, aligned));
+                }
+            },
+        }
+    }
+    Option::None
+}
+
+// Canonical AMF1 records. Slots are already validated. VM IDs and host
+// addresses never appear in the manifest so the bundle survives relocation.
+const MANIFEST_MAGIC: Str = "AMF1";
+const MANIFEST_DOMAIN: Str = "artifact";
+const MANIFEST_KIND: Str = "blob";
+const MANIFEST_PRIVATE: u8 = 0;
+const MANIFEST_SHARED: u8 = 1;
+const MANIFEST_ZERO: u8 = 0;
+const MANIFEST_READONLY: u8 = 1;
+const MANIFEST_COW: u8 = 2;
+const MANIFEST_U32_BYTES: u64 = 4;
+const MANIFEST_U64_BYTES: u64 = 8;
+const MANIFEST_U32_MAX: u64 = 0xffffffff;
+// A tagged CAS mapping has two length-prefixed strings, a digest,
+// the whole object length and the page offset. Keep chunks bounded.
+const MANIFEST_MAX_PAGE_BYTES: u64 = 63;
+const MANIFEST_MAX_SLOT_BYTES: u64 = 87;
+
+fn manifest_u32(inout bytes: ChunkSeq[u8], value: u32) {
+    let start = bytes.len();
+    bytes.resize(start +% MANIFEST_U32_BYTES, 0);
+    let _ = bytes.try_write_u32_le(start, value);
+}
+
+fn manifest_u64(inout bytes: ChunkSeq[u8], value: u64) {
+    let start = bytes.len();
+    bytes.resize(start +% MANIFEST_U64_BYTES, 0);
+    let _ = bytes.try_write_u64_le(start, value);
+}
+
+fn manifest_label(inout bytes: ChunkSeq[u8], in label: Slice[u8]) {
+    bytes.push(wrapping_u8(label.len()));
+    bytes.extend(in label);
+}
+
+fn manifest_object(inout bytes: ChunkSeq[u8], blob: SnapshotBlob) {
+    manifest_label(inout bytes, in MANIFEST_DOMAIN.as_bytes());
+    manifest_label(inout bytes, in MANIFEST_KIND.as_bytes());
+    manifest_u64(inout bytes, blob.digest0);
+    manifest_u64(inout bytes, blob.digest1);
+    manifest_u64(inout bytes, blob.digest2);
+    manifest_u64(inout bytes, blob.digest3);
+    manifest_u64(inout bytes, blob.length);
+    manifest_u64(inout bytes, blob.offset);
+}
+
+fn manifest_commit(in bytes: ChunkSeq[u8], inout output: Slice[u8]) -> Option[u64] {
+    if output.try_copy_from(0, in bytes.as_slice()) {
+        Option::Some(bytes.len())
+    } else {
+        Option::None
+    }
+}
+
+pub fn snapshot_manifest_header(count: u32, inout output: Slice[u8]) -> Option[u64] {
+    if count == 0 {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in MANIFEST_MAGIC.as_bytes());
+    manifest_u32(inout bytes, count);
+    manifest_commit(in bytes, inout output)
+}
+
+pub fn snapshot_manifest_slot(slot: SnapshotSlot, inout output: Slice[u8]) -> Option[u64] {
+    if slot.pages > MANIFEST_U32_MAX || slot.pages == 0 {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::with_capacity[u8](MANIFEST_MAX_SLOT_BYTES);
+    manifest_u32(inout bytes, slot.slot_id);
+    manifest_u64(inout bytes, slot.guest);
+    manifest_u64(inout bytes, slot.length);
+    match slot.shared {
+        Option::None => bytes.push(MANIFEST_PRIVATE),
+        Option::Some(blob) => {
+            if !blob.artifact_blob {
+                return Option::None;
+            }
+            bytes.push(MANIFEST_SHARED);
+            manifest_object(inout bytes, blob);
+        },
+    }
+    manifest_u32(inout bytes, wrapping_u32(slot.pages));
+    manifest_commit(in bytes, inout output)
+}
+
+pub fn snapshot_manifest_capacity(room: u64) -> u64 {
+    room / MANIFEST_MAX_PAGE_BYTES
+}
+
+pub fn snapshot_manifest_pages(
+    in pages: Slice[SnapshotPage],
+    inout output: Slice[u8]
+) -> Option[u64] {
+    if pages.len() > snapshot_manifest_capacity(output.len()) {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::with_capacity[u8](pages.len() *% MANIFEST_MAX_PAGE_BYTES);
+    for page in pages {
+        match page {
+            SnapshotPage::Zero => bytes.push(MANIFEST_ZERO),
+            SnapshotPage::PrivateCow(blob) => {
+                if !blob.artifact_blob {
+                    return Option::None;
+                }
+                bytes.push(MANIFEST_COW);
+                manifest_object(inout bytes, blob);
+            },
+            SnapshotPage::ReadOnly(blob) => {
+                if !blob.artifact_blob {
+                    return Option::None;
+                }
+                bytes.push(MANIFEST_READONLY);
+                manifest_object(inout bytes, blob);
+            },
+        }
+    }
+    manifest_commit(in bytes, inout output)
+}
+
+const HOTSET_ENTRY_PREFIX: Str = "hotset-";
+const HOTSET_ZERO_DIGIT: u8 = 48;
+const HOTSET_LAST_DIGIT: u8 = 57;
+const HOTSET_RADIX: u64 = 10;
+const HOTSET_MAX_DIGITS: u64 = 10;
+
+// Accept canonical decimal slot IDs only. Even the longest accepted
+// decimal string fits the u64 accumulator before the final u32 check.
+pub fn snapshot_hotset_entry(in name: Slice[u8]) -> Option[u32] {
+    snapshot_entry_index(in name, in HOTSET_ENTRY_PREFIX.as_bytes())
+}
+
+fn snapshot_entry_index(in name: Slice[u8], in head: Slice[u8]) -> Option[u32] {
+    let prefix = head.len();
+    if name.len() <= prefix || name.len() > prefix +% HOTSET_MAX_DIGITS {
+        return Option::None;
+    }
+    for i in 0..prefix {
+        if name.try_get(i) != head.try_get(i) {
+            return Option::None;
+        }
+    }
+    if name.len() > prefix +% 1 && name.try_get(prefix) == Option::Some(HOTSET_ZERO_DIGIT) {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for i in prefix..name.len() {
+        let byte = name.try_get(i).unwrap_or(0);
+        if byte < HOTSET_ZERO_DIGIT || byte > HOTSET_LAST_DIGIT {
+            return Option::None;
+        }
+        value = value *% HOTSET_RADIX +% (widen_u64(byte) -% widen_u64(HOTSET_ZERO_DIGIT));
+    }
+    if value > MANIFEST_U32_MAX {
+        Option::None
+    } else {
+        Option::Some(wrapping_u32(value))
+    }
+}
+
+// Persist and restore both use the first matching slot ID in snapshot
+// order, even if another VM has a slot with the same ID. Build the table
+// once from validated slots, as pairs of slot ID and page count.
+const HOTSET_SLOT_WORDS: u64 = 2;
+
+pub copy enum BundleFault {
+    UnexpectedEntry,
+    UnknownSlot(u32),
+    PageCount(u32),
+    Oversized
+}
+
+fn hotset_slot_pages(in slots: Slice[u64], id: u32) -> Option[u64] {
+    if slots.len() % HOTSET_SLOT_WORDS != 0 {
+        return Option::None;
+    }
+    for row in 0..(slots.len() / HOTSET_SLOT_WORDS) {
+        let start = row *% HOTSET_SLOT_WORDS;
+        if slots.try_get(start) == Option::Some(widen_u64(id)) {
+            return slots.try_get(start +% 1);
+        }
+    }
+    Option::None
+}
+
+// Reject invalid slot references before creating the manifest blob.
+pub fn snapshot_hotset_record(in slots: Slice[u64], id: u32, count: u64) -> Option[BundleFault] {
+    match hotset_slot_pages(in slots, id) {
+        Option::None => Option::Some(BundleFault::UnknownSlot(id)),
+        Option::Some(pages) => {
+            if pages == count {
+                Option::None
+            } else {
+                Option::Some(BundleFault::PageCount(id))
+            }
+        },
+    }
+}
+
+// Check one tree child before the store opens it. A malformed name or
+// non-blob takes precedence over slot lookup and the size limit.
+pub fn snapshot_hotset_child(
+    in slots: Slice[u64],
+    in name: Slice[u8],
+    blob: bool,
+    length: u64,
+    limit: u64
+) -> Result[(u32, u64), BundleFault] {
+    if !blob {
+        return Result::Err(BundleFault::UnexpectedEntry);
+    }
+    let id = match snapshot_hotset_entry(in name) {
+        Option::None => return Result::Err(BundleFault::UnexpectedEntry),
+        Option::Some(id) => id,
+    };
+    let pages = match hotset_slot_pages(in slots, id) {
+        Option::None => return Result::Err(BundleFault::UnknownSlot(id)),
+        Option::Some(count) => count,
+    };
+    if length > limit {
+        return Result::Err(BundleFault::Oversized);
+    }
+    Result::Ok((id, pages))
+}
+
+test {
+    fn test_bundle_child_precedence_and_slot_order() -> bool {
+        let mut slots = ChunkSeq::new[u64]();
+        slots.push(7);
+        slots.push(3);
+        slots.push(7);
+        slots.push(8);
+        let known = "hotset-7";
+        let unknown = "hotset-8";
+        match snapshot_hotset_child(in slots.as_slice(), in known.as_bytes(), true, 64, 64) {
+            Result::Ok((7, 3)) => (),
+            _ => return false,
+        }
+        match snapshot_hotset_child(in slots.as_slice(), in unknown.as_bytes(), true, 65, 64) {
+            Result::Err(BundleFault::UnknownSlot(8)) => (),
+            _ => return false,
+        }
+        match snapshot_hotset_record(in slots.as_slice(), 7, 8) {
+            Option::Some(BundleFault::PageCount(7)) => (),
+            _ => return false,
+        }
+        slots.push(9);
+        match snapshot_hotset_record(in slots.as_slice(), 7, 3) {
+            Option::Some(BundleFault::UnknownSlot(7)) => true,
+            _ => false,
+        }
+    }
+
+    fn test_canonical_hotset_entry() -> bool {
+        snapshot_hotset_entry(in "hotset-0".as_bytes()) == Option::Some(0)
+            && snapshot_hotset_entry(in "hotset-4294967295".as_bytes()) == Option::Some(4294967295)
+            && snapshot_hotset_entry(in "hotset-4294967296".as_bytes()) == Option::None
+            && snapshot_hotset_entry(in "hotset-01".as_bytes()) == Option::None
+    }
+
+    fn test_short_manifest_buffer_unchanged() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(MANIFEST_U32_BYTES, 0xaa);
+        snapshot_manifest_header(1, inout bytes.as_slice_mut()) == Option::None
+            && bytes.try_get(0) == Option::Some(0xaa)
+    }
+
+    fn test_snapshot_rejects_overflow_and_exclusive_end() -> bool {
+        let max_page_start: u64 = 0xfffffffffffff000;
+        match snapshot_end(max_page_start, SNAPSHOT_PAGE_BYTES) {
+            Result::Err(SnapshotFault::Overflow) => (),
+            _ => return false,
+        }
+        match snapshot_gpa(0, 1, 1) {
+            Result::Err(SnapshotFault::UnknownFault) => true,
+            _ => false,
+        }
+    }
+
+    fn test_snapshot_overlap_is_half_open() -> bool {
+        let mut slots = ChunkSeq::new[SnapshotSlot]();
+        for i in 0..2 {
+            let addr = i *% SNAPSHOT_PAGE_BYTES;
+            slots.push(SnapshotSlot {
+                vm_id: 1,
+                slot_id: wrapping_u32(i),
+                guest: addr,
+                host: addr,
+                length: SNAPSHOT_PAGE_BYTES,
+                pages: 1,
+                shared: Option::None,
+            });
+        }
+        match snapshot_overlaps(in slots.as_slice()) {
+            Option::Some(_) => return false,
+            Option::None => (),
+        }
+        slots.push(SnapshotSlot {
+            vm_id: 2,
+            slot_id: 0,
+            guest: 0,
+            host: 0,
+            length: SNAPSHOT_PAGE_BYTES,
+            pages: 1,
+            shared: Option::None,
+        });
+        match snapshot_overlaps(in slots.as_slice()) {
+            Option::Some(SnapshotFault::HostOverlap) => true,
+            _ => false,
+        }
+    }
+}

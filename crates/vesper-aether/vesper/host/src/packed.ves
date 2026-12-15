@@ -1,0 +1,129 @@
+// Packed positions advance modulo twice the ring size. The first lap
+// has wrap set, the second has wrap clear. This also handles queue
+// sizes that are not powers of two.
+use @vesper/aether-mmio::MmioQueue;
+use @vesper/aether-virtqueue::{
+    VQ_DESCRIPTOR_BYTES, VQ_TAIL_OFFSET, VQ_FLAG_AVAIL, VQ_FLAG_USED, VQ_FLAG_WRITE, VQ_LOW_SHIFT,
+    VQ_WRAP_BIT
+};
+
+pub const PACKED_EVENT_BYTES: u64 = 4;
+pub const PACKED_EVENT_ALIGN: u64 = 4;
+const OFFSET_MASK: u64 = 0x7fff;
+const OFFSET_WRAP: u64 = 0x8000;
+const EVENT_DISABLE: u16 = 1;
+const EVENT_DESCRIPTOR: u16 = 2;
+const FLAGS_BYTES: u64 = 2;
+const FLAGS_OFFSET: u64 = VQ_DESCRIPTOR_BYTES -% FLAGS_BYTES;
+const RESULT_BYTES: u64 = FLAGS_OFFSET -% VQ_TAIL_OFFSET;
+
+pub fn packed_hint(raw: u64, n: u64) -> Option[u64] {
+    let index = raw & OFFSET_MASK;
+    if index >= n {
+        return Option::None;
+    }
+    let wrap = if (raw & OFFSET_WRAP) != 0 {
+        VQ_WRAP_BIT
+    } else {
+        0
+    };
+    Option::Some((index | wrap) +% 1)
+}
+
+pub fn packed_index(position: u64, n: u64) -> u64 {
+    if position < n {
+        position
+    } else {
+        position -% n
+    }
+}
+
+// A pass occupies at most one ring's worth of slots, so a single
+// subtraction suffices to normalize its final position.
+pub fn packed_advance(position: u64, slots: u64, n: u64) -> u64 {
+    let next = position +% slots;
+    if next < n +% n { next } else { next -% n -% n }
+}
+
+// Invalid flags or offsets default to ENABLE. DESC selects the half-open
+// interval traversed by the used cursor, including a wrap at the end.
+pub fn packed_interrupt(
+    position: u64,
+    slots: u64,
+    n: u64,
+    off_wrap: u16,
+    flags: u16,
+    event_idx: bool
+) -> bool {
+    if slots == 0 || flags == EVENT_DISABLE {
+        return false;
+    }
+    let raw = widen_u64(off_wrap);
+    let offset = raw & OFFSET_MASK;
+    if flags != EVENT_DESCRIPTOR || !event_idx || offset >= n {
+        return true;
+    }
+    let event = if (raw & OFFSET_WRAP) == 0 {
+        n +% offset
+    } else {
+        offset
+    };
+    let distance = if event >= position {
+        event -% position
+    } else {
+        event +% n +% n -% position
+    };
+    distance < slots
+}
+
+// Publish the last buffer's result at the first slot of the batch.
+// The flags transfer ownership to the guest and must be written last.
+pub fn packed_publish(
+    base: u64,
+    q: MmioQueue,
+    position: u64,
+    id: u64,
+    written: u64
+) eff [Ffi[KvmHost]] {
+    let n = widen_u64(q.num);
+    let at = base +% q.desc +% packed_index(position, n) *% VQ_DESCRIPTOR_BYTES;
+    let ownership = if position < n {
+        VQ_FLAG_AVAIL | VQ_FLAG_USED
+    } else {
+        0
+    };
+    let flags = if written > 0 {
+        ownership | VQ_FLAG_WRITE
+    } else {
+        ownership
+    };
+    let result = written | wrapping_shl_u64(id, VQ_LOW_SHIFT);
+    let zero: u64 = 0;
+    let _ = KvmHost::store(at, in zero, VQ_TAIL_OFFSET);
+    let _ = KvmHost::store(at +% VQ_TAIL_OFFSET, in result, RESULT_BYTES);
+    let _ = KvmHost::store(at +% FLAGS_OFFSET, in flags, FLAGS_BYTES);
+}
+
+test {
+    fn test_packed_notifications_require_a_valid_ring_offset() -> bool {
+        packed_hint(0, 3) == Option::Some(1)
+            && packed_hint(0x8002, 3) == Option::Some(65539)
+            && packed_hint(3, 3) == Option::None
+            && packed_hint(0x8003, 3) == Option::None
+            && packed_advance(2, 2, 3) == 4
+            && packed_advance(5, 2, 3) == 1
+    }
+
+    fn test_packed_events_cross_both_wrap_boundaries() -> bool {
+        packed_interrupt(2, 2, 3, 0x8002, 2, true)
+            && packed_interrupt(2, 2, 3, 0, 2, true)
+            && !packed_interrupt(2, 2, 3, 1, 2, true)
+            && !packed_interrupt(2, 2, 3, 0x8001, 2, true)
+            && packed_interrupt(5, 2, 3, 0x8000, 2, true)
+            && !packed_interrupt(5, 2, 3, 0x8001, 2, true)
+            && packed_interrupt(5, 2, 3, 0x8001, 2, false)
+            && packed_interrupt(5, 2, 3, 0x8003, 2, true)
+            && !packed_interrupt(5, 2, 3, 0, 1, true)
+            && !packed_interrupt(5, 0, 3, 0, 0, true)
+    }
+}

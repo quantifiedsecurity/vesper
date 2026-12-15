@@ -3,8 +3,51 @@
 
 pub(crate) use crate::devices::net::NetStats;
 pub(crate) use crate::devices::vsock::{VsockHeader, VsockStats};
-pub(crate) use crate::fork::VmGenIdWire;
+pub(crate) use crate::fork::{VmGenId, VmGenIdWire};
+pub(crate) use crate::pvh::{BootCpuState, LoadSegment as ImageSegment, SegmentState};
 pub(crate) use crate::slot_plan::{KvmHostLimits, PlannedRegion};
+
+/// Rejected VM generation publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VmGenIdFault {
+    ZeroId,
+    Reused,
+    Unmapped,
+}
+
+/// Errors returned before a snapshot consumes a sealer or writes guest RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForkFault {
+    EmptyImage,
+    Budget,
+    InvalidLayout,
+    TicketMismatch,
+    AlreadyReseeded,
+}
+
+#[cfg(feature = "vesper-port")]
+impl From<ForkFault> for crate::fork::ForkError {
+    fn from(error: ForkFault) -> Self {
+        match error {
+            ForkFault::EmptyImage => Self::EmptyImage,
+            ForkFault::Budget => Self::Budget,
+            ForkFault::InvalidLayout => Self::InvalidLayout,
+            ForkFault::TicketMismatch => Self::TicketMismatch,
+            ForkFault::AlreadyReseeded => Self::AlreadyReseeded,
+        }
+    }
+}
+
+/// Validated snapshot address ranges used to construct a KVM slot plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotSource {
+    pub vm_id: u64,
+    pub slot: u32,
+    pub guest: u64,
+    pub host: u64,
+    pub len: u64,
+    pub shared: bool,
+}
 
 /// `PlanError` as the Vesper verifier returns it (counts as u64).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +63,7 @@ pub(crate) enum SlotError {
     Unaligned {
         slot: u32,
     },
-    Overflow {
+    AddressOverflow {
         slot: u32,
     },
     NullHost {
@@ -64,6 +107,10 @@ pub(crate) enum SlotError {
         vm_b: u64,
         slot_b: u32,
     },
+    Empty,
+    UnknownVm {
+        vm_id: u64,
+    },
 }
 
 impl From<SlotError> for crate::slot_plan::PlanError {
@@ -71,6 +118,8 @@ impl From<SlotError> for crate::slot_plan::PlanError {
         use crate::slot_plan::PlanError as P;
         let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
         match e {
+            SlotError::Empty => P::Empty,
+            SlotError::UnknownVm { vm_id } => P::UnknownVm { vm_id },
             SlotError::InvalidLimits => P::InvalidLimits,
             SlotError::TooManyRegions { count: c, max } => P::TooManyRegions {
                 count: count(c),
@@ -78,7 +127,7 @@ impl From<SlotError> for crate::slot_plan::PlanError {
             },
             SlotError::ZeroSized { slot } => P::ZeroSized { slot },
             SlotError::Unaligned { slot } => P::Unaligned { slot },
-            SlotError::Overflow { slot } => P::Overflow { slot },
+            SlotError::AddressOverflow { slot } => P::Overflow { slot },
             SlotError::NullHost { slot } => P::NullHost { slot },
             SlotError::UnknownFlags { slot, flags } => P::UnknownFlags { slot, flags },
             SlotError::ReadOnlyUnsupported { slot } => P::ReadOnlyUnsupported { slot },
@@ -104,8 +153,7 @@ impl From<SlotError> for crate::slot_plan::PlanError {
     }
 }
 
-/// `PvhError` as the Vesper parser returns it (indices as u64, no
-/// `Memory`: parsing never touches guest memory).
+/// PVH parser and loader errors. Segment indices cross the ABI as u64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PvhFault {
     Truncated,
@@ -124,12 +172,18 @@ pub(crate) enum PvhFault {
     DuplicatePvhNote,
     EntryAbove4G,
     EntryNotExecutable { entry: u32 },
+    CmdlineTooLong,
+    CmdlineNul,
+    TooManyMemmapEntries,
+    BootDataOutsideRam,
+    Memory { gpa: u64, len: u64 },
 }
 
 impl From<PvhFault> for crate::pvh::PvhError {
     fn from(e: PvhFault) -> Self {
         use crate::pvh::PvhError as P;
-        // Indices are below MAX_PHDRS (64).
+        // The parser bounds indices by MAX_PHDRS. The loader also accepts
+        // segments from a caller-provided Vec.
         let ix = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
         match e {
             PvhFault::Truncated => P::Truncated,
@@ -148,6 +202,13 @@ impl From<PvhFault> for crate::pvh::PvhError {
             PvhFault::DuplicatePvhNote => P::DuplicatePvhNote,
             PvhFault::EntryAbove4G => P::EntryAbove4G,
             PvhFault::EntryNotExecutable { entry } => P::EntryNotExecutable { entry },
+            PvhFault::CmdlineTooLong => P::CmdlineTooLong,
+            PvhFault::CmdlineNul => P::CmdlineNul,
+            PvhFault::TooManyMemmapEntries => P::TooManyMemmapEntries,
+            PvhFault::BootDataOutsideRam => P::BootDataOutsideRam,
+            PvhFault::Memory { gpa, len } => {
+                P::Memory(crate::guest_mem::MemError::OutOfBounds { gpa, len })
+            }
         }
     }
 }
@@ -158,8 +219,8 @@ pub(crate) enum HotFault {
     OutOfRange { index: u64 },
     TooMany,
     BadBatch,
-    Truncated,
-    BadMagic,
+    TruncatedHotSet,
+    BadHotSetMagic,
     TrailingBytes,
     NotCanonical,
 }
@@ -173,8 +234,8 @@ impl From<HotFault> for crate::hotset::HotSetError {
             },
             HotFault::TooMany => H::TooMany,
             HotFault::BadBatch => H::BadBatch,
-            HotFault::Truncated => H::Truncated,
-            HotFault::BadMagic => H::BadMagic,
+            HotFault::TruncatedHotSet => H::Truncated,
+            HotFault::BadHotSetMagic => H::BadMagic,
             HotFault::TrailingBytes => H::TrailingBytes,
             HotFault::NotCanonical => H::NotCanonical,
         }
@@ -370,4 +431,96 @@ pub(crate) struct BlkStats {
     pub q5: u64,
     pub q6: u64,
     pub q7: u64,
+}
+
+// Bounded snapshot metadata. Every digest word crosses the ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotFault {
+    Budget,
+    EmptyLayout,
+    EmptyRange,
+    Unaligned,
+    Overflow,
+    DuplicateSlot,
+    GuestOverlap,
+    HostOverlap,
+    IncompleteMappings,
+    InvalidIdentity,
+    InvalidPageRange,
+    PermissionMismatch,
+    UnknownFault,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotBlob {
+    pub(crate) artifact_blob: bool,
+    pub(crate) length: u64,
+    pub(crate) offset: u64,
+    pub(crate) digest0: u64,
+    pub(crate) digest1: u64,
+    pub(crate) digest2: u64,
+    pub(crate) digest3: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotLimits {
+    pub(crate) slots: u64,
+    pub(crate) pages: u64,
+    pub(crate) guest_bytes: u64,
+    pub(crate) blob_bytes: u64,
+    pub(crate) pair_checks: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotSlot {
+    pub(crate) vm_id: u64,
+    pub(crate) slot_id: u32,
+    pub(crate) guest: u64,
+    pub(crate) host: u64,
+    pub(crate) length: u64,
+    pub(crate) pages: u64,
+    pub(crate) shared: Option<SnapshotBlob>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotPage {
+    Zero,
+    PrivateCow(SnapshotBlob),
+    ReadOnly(SnapshotBlob),
+}
+
+#[cfg(feature = "vesper-port")]
+impl From<SnapshotFault> for crate::Error {
+    fn from(fault: SnapshotFault) -> Self {
+        match fault {
+            SnapshotFault::Budget => Self::Budget,
+            SnapshotFault::EmptyLayout => Self::EmptyLayout,
+            SnapshotFault::EmptyRange => Self::EmptyRange,
+            SnapshotFault::Unaligned => Self::Unaligned,
+            SnapshotFault::Overflow => Self::Overflow,
+            SnapshotFault::DuplicateSlot => Self::DuplicateSlot,
+            SnapshotFault::GuestOverlap => Self::GuestOverlap,
+            SnapshotFault::HostOverlap => Self::HostOverlap,
+            SnapshotFault::IncompleteMappings => Self::IncompleteMappings,
+            SnapshotFault::InvalidIdentity => Self::InvalidIdentity,
+            SnapshotFault::InvalidPageRange => Self::InvalidPageRange,
+            SnapshotFault::PermissionMismatch => Self::PermissionMismatch,
+            SnapshotFault::UnknownFault => Self::UnknownFault,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotQuery {
+    SlotId(u32),
+    Fault(u64),
+}
+
+/// Errors when validating a snapshot hot-set tree child or recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BundleFault {
+    UnexpectedEntry,
+    UnknownSlot(u32),
+    PageCount(u32),
+    Oversized,
 }

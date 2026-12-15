@@ -1,4 +1,4 @@
-//! The Vesper virtio-blk device (`vesper/src/block.ves`) against the Rust
+//! The Vesper virtio-blk device (`vesper/block/src/lib.ves`) against the Rust
 //! reference device (`src/devices/block/reference.rs`), both behind the
 //! real MMIO transport and split/packed rings driven by `tests/common`'s
 //! driver: a randomized differential over every request type (valid and

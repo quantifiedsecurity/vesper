@@ -1,0 +1,773 @@
+// Shared split and packed descriptor geometry and walk results.
+pub const VQ_DESCRIPTOR_BYTES: u64 = 16;
+pub const VQ_BUFFER_WORDS: u64 = 4;
+pub const VQ_INDEX_MASK: u64 = 65535;
+pub const VQ_TAIL_OFFSET: u64 = 8;
+pub const VQ_LENGTH_MASK: u64 = 4294967295;
+pub const VQ_WRAP_BIT: u64 = 65536;
+pub const VQ_LOW_SHIFT: u32 = 32;
+pub const VQ_HIGH_SHIFT: u32 = 48;
+
+// ---------------------------------------------------------------------------
+// The packed-ring chain walk of src/virtio.rs (`PackedQueue::capture`).
+//
+// Rust keeps the queue state and the checks before and after the walk
+// (ring length, `Full`, identity, buffer id). This walks one chain from
+// the next available cursor and validates every descriptor before
+// anything is committed.
+
+const VQ_FLAG_NEXT: u64 = 1;
+pub const VQ_FLAG_WRITE: u64 = 2;
+pub const VQ_FLAG_AVAIL: u64 = 128;
+pub const VQ_FLAG_USED: u64 = 32768;
+// Every u16 flag bit outside NEXT | WRITE | AVAIL | USED.
+const PACKED_UNSUPPORTED: u64 = 32636;
+// Words of `out` before the first descriptor.
+const PACKED_HEADER_WORDS: u64 = 5;
+
+// The `QueueError`s the walk can raise.
+copy enum PackedFault {
+    Limit,
+    Overflow,
+    Full,
+    NotAvailable,
+    IncompleteChain,
+    UnsupportedFlags,
+    EmptyBuffer,
+    ReadAfterWrite,
+    UnauthorizedRange
+}
+
+fn word(in s: Slice[u64], i: u64) -> u64 {
+    s.try_get(i).unwrap_or(0)
+}
+
+// `Work::charge`: false once the budget is spent.
+fn charge(inout work: u64) -> bool {
+    if work == 0 {
+        return false;
+    }
+    work = work -% 1;
+    true
+}
+
+// `GuestAuthorization::permits` over `(start, end, access)` triples sorted
+// by start, access 0 = read, 1 = write, 2 = read-write. Returns 0 when
+// permitted, 1 for `Limit` and 2 for `UnauthorizedRange`.
+fn packed_permits(
+    in regions: Slice[u64],
+    start: u64,
+    end: u64,
+    write: bool,
+    inout work: u64
+) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = regions.len() / 3;
+    loop {
+        if lo >= hi {
+            break;
+        }
+        if !charge(inout work) {
+            return 1;
+        }
+        let mid = lo +% (hi -% lo) / 2;
+        if word(in regions, mid *% 3) <= start {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return 2;
+    }
+    let base = (lo -% 1) *% 3;
+    let access = word(in regions, base +% 2);
+    let denied = if write { access == 0 } else { access == 1 };
+    if end > word(in regions, base +% 1) || denied {
+        return 2;
+    }
+    0
+}
+
+fn permit_fault(code: u64) -> PackedFault {
+    if code == 1 {
+        PackedFault::Limit
+    } else {
+        PackedFault::UnauthorizedRange
+    }
+}
+
+// Walks one chain starting at `(index, wrap)`. `free` is `size - occupied`.
+// On success returns the descriptor count and fills `out`:
+// `[buffer_id, readable, writable, next_index, next_wrap]`, then four words
+// per descriptor: `index | wrap << 16`, address, length,
+// `buffer_id | flags << 16`. `out` holds at least
+// `5 + 4 * min(free, max_desc)` words.
+pub fn packed_capture(
+    in ring: Slice[u8],
+    in regions: Slice[u64],
+    size: u64,
+    free: u64,
+    index: u64,
+    wrap: u64,
+    max_desc: u64,
+    max_bytes: u64,
+    max_work: u64,
+    inout r#out: Slice[u64]
+) -> Result[u64, PackedFault] {
+    let mut work = max_work;
+    let mut n: u64 = 0;
+    let mut readable: u64 = 0;
+    let mut writable: u64 = 0;
+    let mut saw_write = false;
+    let mut ci = index;
+    let mut cw = wrap != 0;
+    let mut buffer_id: u64 = 0;
+    loop {
+        if !charge(inout work) {
+            return Result::Err(PackedFault::Limit);
+        }
+        if n >= free {
+            return Result::Err(PackedFault::Full);
+        }
+        if n >= max_desc {
+            return Result::Err(PackedFault::Limit);
+        }
+        let off = ci *% VQ_DESCRIPTOR_BYTES;
+        let addr = ring.try_read_u64_le(off).unwrap_or(0);
+        // `len: u32, buffer_id: u16, flags: u16` in one little-endian word.
+        let tail = ring.try_read_u64_le(off +% VQ_TAIL_OFFSET).unwrap_or(0);
+        let len = tail & VQ_LENGTH_MASK;
+        let id = wrapping_shr_u64(tail, VQ_LOW_SHIFT) & VQ_INDEX_MASK;
+        let flags = wrapping_shr_u64(tail, VQ_HIGH_SHIFT);
+        if (flags & PACKED_UNSUPPORTED) != 0 {
+            return Result::Err(PackedFault::UnsupportedFlags);
+        }
+        let avail = ((flags & VQ_FLAG_AVAIL) != 0) == cw;
+        let used = ((flags & VQ_FLAG_USED) != 0) == cw;
+        if !avail || used {
+            if n == 0 {
+                return Result::Err(PackedFault::NotAvailable);
+            }
+            return Result::Err(PackedFault::IncompleteChain);
+        }
+        if len == 0 {
+            return Result::Err(PackedFault::EmptyBuffer);
+        }
+        if addr +% len < addr {
+            return Result::Err(PackedFault::Overflow);
+        }
+        let end = addr +% len;
+        let write = (flags & VQ_FLAG_WRITE) != 0;
+        if saw_write && !write {
+            return Result::Err(PackedFault::ReadAfterWrite);
+        }
+        if write {
+            saw_write = true;
+        }
+        let code = packed_permits(in regions, addr, end, write, inout work);
+        if code != 0 {
+            return Result::Err(permit_fault(code));
+        }
+        if readable +% writable < readable {
+            return Result::Err(PackedFault::Overflow);
+        }
+        let held = readable +% writable;
+        if held +% len < held {
+            return Result::Err(PackedFault::Overflow);
+        }
+        if held +% len > max_bytes {
+            return Result::Err(PackedFault::Limit);
+        }
+        if write {
+            writable = writable +% len;
+        } else {
+            readable = readable +% len;
+        }
+        let slot = PACKED_HEADER_WORDS +% (n *% VQ_BUFFER_WORDS);
+        let wrap_bit: u64 = if cw { VQ_WRAP_BIT } else { 0 };
+        r#out.try_set(slot, ci | wrap_bit);
+        r#out.try_set(slot +% 1, addr);
+        r#out.try_set(slot +% 2, len);
+        r#out.try_set(slot +% 3, id | (flags << 16));
+        n = n +% 1;
+        let next = ci +% 1;
+        if next >= size {
+            ci = next -% size;
+            cw = !cw;
+        } else {
+            ci = next;
+        }
+        if (flags & VQ_FLAG_NEXT) == 0 {
+            buffer_id = id;
+            break;
+        }
+        if n == size {
+            return Result::Err(PackedFault::IncompleteChain);
+        }
+    }
+    r#out.try_set(0, buffer_id);
+    r#out.try_set(1, readable);
+    r#out.try_set(2, writable);
+    r#out.try_set(3, ci);
+    r#out.try_set(4, if cw { 1 } else { 0 });
+    Result::Ok(n)
+}
+
+// ---------------------------------------------------------------------------
+// The virtqueue engine's chain walks (src/devices/queue.rs,
+// `VirtQueue::capture`): split and packed rings over guest RAM, with
+// indirect tables.
+//
+// Guest RAM is one slice, `mem`, with a region table of
+// `(gpa, offset, len)` words (GuestMemory's layout). Rust keeps the queue
+// state and commits the walked chain; these functions read the rings and
+// validate the whole chain first, changing nothing.
+
+pub const VQ_FLAG_INDIRECT: u64 = 4;
+// Words of `out` before the buffers.
+pub const VQ_HEADER: u64 = 8;
+
+// The `QueueError`s the walks raise.
+pub copy enum VqFault {
+    Limit,
+    Overflow,
+    Full,
+    IncompleteChain,
+    UnsupportedFlags,
+    EmptyBuffer,
+    ReadAfterWrite,
+    UnauthorizedRange,
+    InvalidBufferId,
+    BufferIdInUse,
+    IndirectNotNegotiated,
+    IndirectPlacement,
+    IndirectNested,
+    IndirectTableLength,
+    AvailOverrun,
+    InvalidNext,
+    ChainLoop,
+    DescriptorInUse
+}
+
+// The offset in `mem` of `[gpa, gpa + len)`, which must lie inside one
+// region (`GuestMemory::locate`).
+fn vq_locate(in regions: Slice[u64], gpa: u64, len: u64) -> Option[u64] {
+    if gpa +% len < gpa {
+        return Option::None;
+    }
+    let end = gpa +% len;
+    let n = regions.len() / 3;
+    for i in 0..n {
+        let base = i *% 3;
+        let r0 = word(in regions, base);
+        let rl = word(in regions, base +% 2);
+        if r0 <= gpa && end <= r0 +% rl {
+            return Option::Some(word(in regions, base +% 1) +% (gpa -% r0));
+        }
+    }
+    Option::None
+}
+
+fn vq_u16(in mem: Slice[u8], in regions: Slice[u64], gpa: u64) -> Option[u64] {
+    match vq_locate(in regions, gpa, 2) {
+        Option::Some(off) => match mem.try_read_u16_le(off) {
+            Option::Some(v) => Option::Some(widen_u64(v)),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn byte_at(in s: Slice[u8], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+// `ChainBuilder::push`'s checks of one buffer against the running totals
+// of the chain (`count` buffers, `total` bytes, `saw` whether a writable
+// buffer came already). Returns 0 when it fits, else a `vq_fault` code.
+fn vq_check(
+    in regions: Slice[u64],
+    max_desc: u64,
+    max_bytes: u64,
+    gpa: u64,
+    len: u64,
+    writable: bool,
+    count: u64,
+    total: u64,
+    saw: bool
+) -> u64 {
+    if count >= max_desc {
+        return 1;
+    }
+    if len == 0 {
+        return 2;
+    }
+    if gpa +% len < gpa {
+        return 3;
+    }
+    if saw && !writable {
+        return 4;
+    }
+    match vq_locate(in regions, gpa, len) {
+        Option::Some(_) => {},
+        Option::None => {
+            return 5;
+        },
+    }
+    if total +% len < total {
+        return 3;
+    }
+    if total +% len > max_bytes {
+        return 1;
+    }
+    0
+}
+
+fn vq_fault(code: u64) -> VqFault {
+    if code == 1 {
+        VqFault::Limit
+    } else if code == 2 {
+        VqFault::EmptyBuffer
+    } else if code == 3 {
+        VqFault::Overflow
+    } else if code == 4 {
+        VqFault::ReadAfterWrite
+    } else {
+        VqFault::UnauthorizedRange
+    }
+}
+
+// Stores buffer `count` in `out` as four words from word 8: `gpa`, `len`,
+// `writable`, `tag`.
+fn vq_store(inout r#out: Slice[u64], count: u64, gpa: u64, len: u64, writable: bool, tag: u64) {
+    let at = VQ_HEADER +% (count *% VQ_BUFFER_WORDS);
+    r#out.try_set(at, gpa);
+    r#out.try_set(at +% 1, len);
+    r#out.try_set(at +% 2, if writable { 1 } else { 0 });
+    r#out.try_set(at +% 3, tag);
+}
+
+// Stores a walked chain's totals in `out` words 2..4.
+fn vq_totals(inout r#out: Slice[u64], count: u64, total: u64, wlen: u64) {
+    r#out.try_set(2, count);
+    r#out.try_set(3, total);
+    r#out.try_set(4, wlen);
+}
+
+// One 16-byte descriptor at `off` in `mem`: address, length, and the
+// `(flags, next)` (split) or `(id, flags)` (packed) halfwords as one word.
+fn vq_desc_addr(in mem: Slice[u8], off: u64) -> u64 {
+    mem.try_read_u64_le(off).unwrap_or(0)
+}
+
+fn vq_desc_tail(in mem: Slice[u8], off: u64) -> u64 {
+    mem.try_read_u64_le(off +% VQ_TAIL_OFFSET).unwrap_or(0)
+}
+
+// Reads an indirect table's placement (`read_table`): its offset in
+// `mem`, or the fault.
+fn vq_table(in regions: Slice[u64], max_desc: u64, addr: u64, len: u64) -> Result[u64, VqFault] {
+    if len == 0 || (len & (VQ_DESCRIPTOR_BYTES -% 1)) != 0 {
+        return Result::Err(VqFault::IndirectTableLength);
+    }
+    if len / VQ_DESCRIPTOR_BYTES > max_desc {
+        return Result::Err(VqFault::Limit);
+    }
+    match vq_locate(in regions, addr, len) {
+        Option::Some(off) => Result::Ok(off),
+        Option::None => Result::Err(VqFault::UnauthorizedRange),
+    }
+}
+
+// Whether entry `i` was already pushed from this indirect table (tags of
+// the `count` buffers so far).
+fn vq_seen(in r#out: Slice[u64], count: u64, i: u64) -> bool {
+    let mut k: u64 = 0;
+    loop {
+        if k >= count {
+            return false;
+        }
+        if word(in r#out, (VQ_HEADER +% (k *% VQ_BUFFER_WORDS)) +% 3) == i {
+            return true;
+        }
+        k = k +% 1;
+    }
+}
+
+// The split walk (`capture_split`). `busy` holds `id_busy` then
+// `desc_busy`, one byte per entry. Returns 0 when nothing is available,
+// 1 when the ring holds more than the notification announced, and 2 for
+// a chain: `out` then holds `[head, indirect, buffers, total, writable,
+// 0, descriptors, 0]`, the buffers (four words each, at most
+// `max_desc`), then the descriptor indices from word `8 + 4 * max_desc`.
+pub fn vq_split_walk(
+    in mem: Slice[u8],
+    in regions: Slice[u64],
+    in busy: Slice[u8],
+    desc: u64,
+    driver: u64,
+    size: u64,
+    last_avail: u64,
+    hint: u64,
+    indirect_ok: u64,
+    max_desc: u64,
+    max_bytes: u64,
+    max_work: u64,
+    inout r#out: Slice[u64]
+) -> Result[u64, VqFault] {
+    for k in 0..VQ_HEADER {
+        r#out.try_set(k, 0);
+    }
+    let pending = match vq_u16(in mem, in regions, driver +% 2) {
+        Option::Some(index) => (index -% last_avail) & VQ_INDEX_MASK,
+        Option::None => return Result::Err(VqFault::UnauthorizedRange),
+    };
+    if pending > size {
+        return Result::Err(VqFault::AvailOverrun);
+    }
+    if pending == 0 {
+        return Result::Ok(0);
+    }
+    // `hint` is `next_idx + 1`, or 0 without a split hint.
+    if hint != 0 && hint -% 1 == last_avail {
+        return Result::Ok(1);
+    }
+    // Split sizes are powers of two (RingLayout::validate).
+    let slot = last_avail & (size -% 1);
+    let head = match vq_u16(in mem, in regions, (driver +% 4) +% (slot +% slot)) {
+        Option::Some(v) => {
+            if v >= size {
+                return Result::Err(VqFault::InvalidBufferId);
+            }
+            v
+        },
+        Option::None => return Result::Err(VqFault::UnauthorizedRange),
+    };
+    if byte_at(in busy, head) != 0 {
+        return Result::Err(VqFault::BufferIdInUse);
+    }
+    r#out.try_set(0, head);
+    let descs = VQ_HEADER +% (max_desc *% VQ_BUFFER_WORDS);
+    let mut work = max_work;
+    let mut count: u64 = 0;
+    let mut total: u64 = 0;
+    let mut wlen: u64 = 0;
+    let mut saw = false;
+    let mut n: u64 = 0;
+    let mut index = head;
+    loop {
+        if !charge(inout work) {
+            return Result::Err(VqFault::Limit);
+        }
+        if n >= size {
+            return Result::Err(VqFault::ChainLoop);
+        }
+        for k in 0..n {
+            if word(in r#out, descs +% k) == index {
+                return Result::Err(VqFault::ChainLoop);
+            }
+        }
+        if byte_at(in busy, size +% index) != 0 {
+            return Result::Err(VqFault::DescriptorInUse);
+        }
+        let (addr, tail) = match vq_locate(
+            in regions,
+            desc +% (index *% VQ_DESCRIPTOR_BYTES),
+            VQ_DESCRIPTOR_BYTES
+        ) {
+            Option::Some(off) => (vq_desc_addr(in mem, off), vq_desc_tail(in mem, off)),
+            Option::None => return Result::Err(VqFault::UnauthorizedRange),
+        };
+        let len = tail & VQ_LENGTH_MASK;
+        let flags = wrapping_shr_u64(tail, VQ_LOW_SHIFT) & VQ_INDEX_MASK;
+        let next = wrapping_shr_u64(tail, VQ_HIGH_SHIFT);
+        r#out.try_set(descs +% n, index);
+        n = n +% 1;
+        r#out.try_set(6, n);
+        if flags & (VQ_INDEX_MASK ^ (VQ_FLAG_NEXT | VQ_FLAG_WRITE | VQ_FLAG_INDIRECT)) != 0 {
+            return Result::Err(VqFault::UnsupportedFlags);
+        }
+        if (flags & VQ_FLAG_INDIRECT) != 0 {
+            if indirect_ok == 0 {
+                return Result::Err(VqFault::IndirectNotNegotiated);
+            }
+            if index != head || (flags & VQ_FLAG_NEXT) != 0 {
+                return Result::Err(VqFault::IndirectPlacement);
+            }
+            r#out.try_set(1, 1);
+            let table = match vq_table(in regions, max_desc, addr, len) {
+                Result::Ok(v) => v,
+                Result::Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            let entries = len / VQ_DESCRIPTOR_BYTES;
+            let mut i: u64 = 0;
+            loop {
+                if !charge(inout work) {
+                    return Result::Err(VqFault::Limit);
+                }
+                if vq_seen(in r#out, count, i) {
+                    return Result::Err(VqFault::ChainLoop);
+                }
+                let at = table +% (i *% VQ_DESCRIPTOR_BYTES);
+                let e_addr = vq_desc_addr(in mem, at);
+                let e_tail = vq_desc_tail(in mem, at);
+                let e_flags = wrapping_shr_u64(e_tail, VQ_LOW_SHIFT) & VQ_INDEX_MASK;
+                if (e_flags & VQ_FLAG_INDIRECT) != 0 {
+                    return Result::Err(VqFault::IndirectNested);
+                }
+                if e_flags & (VQ_INDEX_MASK ^ (VQ_FLAG_NEXT | VQ_FLAG_WRITE)) != 0 {
+                    return Result::Err(VqFault::UnsupportedFlags);
+                }
+                let b_len = e_tail & VQ_LENGTH_MASK;
+                let b_write = (e_flags & VQ_FLAG_WRITE) != 0;
+                let code = vq_check(
+                    in regions,
+                    max_desc,
+                    max_bytes,
+                    e_addr,
+                    b_len,
+                    b_write,
+                    count,
+                    total,
+                    saw
+                );
+                if code != 0 {
+                    return Result::Err(vq_fault(code));
+                }
+                vq_store(inout r#out, count, e_addr, b_len, b_write, i);
+                count = count +% 1;
+                total = total +% b_len;
+                if b_write {
+                    wlen = wlen +% b_len;
+                    saw = true;
+                }
+                if (e_flags & VQ_FLAG_NEXT) == 0 {
+                    vq_totals(inout r#out, count, total, wlen);
+                    return Result::Ok(2);
+                }
+                i = wrapping_shr_u64(e_tail, VQ_HIGH_SHIFT);
+                if i >= entries {
+                    return Result::Err(VqFault::InvalidNext);
+                }
+            }
+        }
+        let b_len = len;
+        let b_write = (flags & VQ_FLAG_WRITE) != 0;
+        let code = vq_check(
+            in regions,
+            max_desc,
+            max_bytes,
+            addr,
+            b_len,
+            b_write,
+            count,
+            total,
+            saw
+        );
+        if code != 0 {
+            return Result::Err(vq_fault(code));
+        }
+        vq_store(inout r#out, count, addr, b_len, b_write, index);
+        count = count +% 1;
+        total = total +% b_len;
+        if b_write {
+            wlen = wlen +% b_len;
+            saw = true;
+        }
+        if (flags & VQ_FLAG_NEXT) == 0 {
+            vq_totals(inout r#out, count, total, wlen);
+            return Result::Ok(2);
+        }
+        if next >= size {
+            return Result::Err(VqFault::InvalidNext);
+        }
+        index = next;
+    }
+}
+
+// The packed walk (`capture_packed`), from `(index, wrap)` with `occupied`
+// slots in use; `busy` holds `id_busy`. `hint` is
+// `1 + next_off + (next_wrap << 16)`, or 0 without a packed hint.
+// Returns 0 when nothing is available and 2 for a chain: `out` then holds
+// `[id, indirect, buffers, total, writable, 0, slots,
+// next_index | next_wrap << 16]` and the buffers.
+pub fn vq_packed_walk(
+    in mem: Slice[u8],
+    in regions: Slice[u64],
+    in busy: Slice[u8],
+    desc: u64,
+    size: u64,
+    index: u64,
+    wrap: u64,
+    occupied: u64,
+    hint: u64,
+    indirect_ok: u64,
+    max_desc: u64,
+    max_bytes: u64,
+    max_work: u64,
+    inout r#out: Slice[u64]
+) -> Result[u64, VqFault] {
+    for k in 0..VQ_HEADER {
+        r#out.try_set(k, 0);
+    }
+    if hint != 0 && hint -% 1 == (index | wrap *% VQ_WRAP_BIT) {
+        return Result::Ok(0);
+    }
+    if occupied == size {
+        return Result::Ok(0);
+    }
+    let mut work = max_work;
+    let mut count: u64 = 0;
+    let mut total: u64 = 0;
+    let mut wlen: u64 = 0;
+    let mut saw = false;
+    let mut ci = index;
+    let mut cw = wrap != 0;
+    let mut slots: u64 = 0;
+    let mut id: u64 = 0;
+    loop {
+        if !charge(inout work) {
+            return Result::Err(VqFault::Limit);
+        }
+        if occupied +% slots >= size {
+            if slots == 0 {
+                return Result::Err(VqFault::Full);
+            }
+            return Result::Err(VqFault::IncompleteChain);
+        }
+        let (addr, tail) = match vq_locate(
+            in regions,
+            desc +% (ci *% VQ_DESCRIPTOR_BYTES),
+            VQ_DESCRIPTOR_BYTES
+        ) {
+            Option::Some(off) => (vq_desc_addr(in mem, off), vq_desc_tail(in mem, off)),
+            Option::None => return Result::Err(VqFault::UnauthorizedRange),
+        };
+        let len = tail & VQ_LENGTH_MASK;
+        let tag = wrapping_shr_u64(tail, VQ_LOW_SHIFT) & VQ_INDEX_MASK;
+        let flags = wrapping_shr_u64(tail, VQ_HIGH_SHIFT);
+        let avail = ((flags & VQ_FLAG_AVAIL) != 0) == cw;
+        let used = ((flags & VQ_FLAG_USED) != 0) == cw;
+        if used || !avail {
+            if slots == 0 {
+                return Result::Ok(0);
+            }
+            return Result::Err(VqFault::IncompleteChain);
+        }
+        if flags
+            & (VQ_INDEX_MASK
+                ^ (VQ_FLAG_NEXT | VQ_FLAG_WRITE | VQ_FLAG_INDIRECT | VQ_FLAG_AVAIL | VQ_FLAG_USED))
+            != 0
+        {
+            return Result::Err(VqFault::UnsupportedFlags);
+        }
+        slots = slots +% 1;
+        let next = ci +% 1;
+        if next >= size {
+            ci = next -% size;
+            cw = !cw;
+        } else {
+            ci = next;
+        }
+        if (flags & VQ_FLAG_INDIRECT) != 0 {
+            if indirect_ok == 0 {
+                return Result::Err(VqFault::IndirectNotNegotiated);
+            }
+            if slots != 1 || (flags & VQ_FLAG_NEXT) != 0 {
+                return Result::Err(VqFault::IndirectPlacement);
+            }
+            r#out.try_set(1, 1);
+            let table = match vq_table(in regions, max_desc, addr, len) {
+                Result::Ok(v) => v,
+                Result::Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            for i in 0..len / VQ_DESCRIPTOR_BYTES {
+                if !charge(inout work) {
+                    return Result::Err(VqFault::Limit);
+                }
+                let at = table +% (i *% VQ_DESCRIPTOR_BYTES);
+                let e_addr = vq_desc_addr(in mem, at);
+                let e_tail = vq_desc_tail(in mem, at);
+                let e_flags = wrapping_shr_u64(e_tail, VQ_HIGH_SHIFT);
+                if (e_flags & VQ_FLAG_INDIRECT) != 0 {
+                    return Result::Err(VqFault::IndirectNested);
+                }
+                if e_flags & (VQ_INDEX_MASK ^ (VQ_FLAG_WRITE | VQ_FLAG_NEXT)) != 0 {
+                    return Result::Err(VqFault::UnsupportedFlags);
+                }
+                let b_len = e_tail & VQ_LENGTH_MASK;
+                let b_write = (e_flags & VQ_FLAG_WRITE) != 0;
+                let code = vq_check(
+                    in regions,
+                    max_desc,
+                    max_bytes,
+                    e_addr,
+                    b_len,
+                    b_write,
+                    count,
+                    total,
+                    saw
+                );
+                if code != 0 {
+                    return Result::Err(vq_fault(code));
+                }
+                vq_store(inout r#out, count, e_addr, b_len, b_write, i);
+                count = count +% 1;
+                total = total +% b_len;
+                if b_write {
+                    wlen = wlen +% b_len;
+                    saw = true;
+                }
+            }
+            id = tag;
+            break;
+        }
+        let b_len = len;
+        let b_write = (flags & VQ_FLAG_WRITE) != 0;
+        let code = vq_check(
+            in regions,
+            max_desc,
+            max_bytes,
+            addr,
+            b_len,
+            b_write,
+            count,
+            total,
+            saw
+        );
+        if code != 0 {
+            return Result::Err(vq_fault(code));
+        }
+        vq_store(inout r#out, count, addr, b_len, b_write, 0);
+        count = count +% 1;
+        total = total +% b_len;
+        if b_write {
+            wlen = wlen +% b_len;
+            saw = true;
+        }
+        if (flags & VQ_FLAG_NEXT) == 0 {
+            id = tag;
+            break;
+        }
+    }
+    if id >= size {
+        return Result::Err(VqFault::InvalidBufferId);
+    }
+    if byte_at(in busy, id) != 0 {
+        return Result::Err(VqFault::BufferIdInUse);
+    }
+    r#out.try_set(0, id);
+    vq_totals(inout r#out, count, total, wlen);
+    r#out.try_set(6, slots);
+    let wrap_bit: u64 = if cw { VQ_WRAP_BIT } else { 0 };
+    r#out.try_set(7, ci | wrap_bit);
+    Result::Ok(2)
+}

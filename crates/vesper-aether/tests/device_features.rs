@@ -378,6 +378,9 @@ fn net_multiqueue_pairs_are_enabled_by_the_control_queue() {
         // A frame steered to pair 3 arrives on receiveq3 (queue 4).
         let g = frame(80, 0x33);
         assert!(t.with_device(|d| d.inject_rx_on(2, &g)));
+        assert_eq!(t.device().rx_backlog_on(2), 1);
+        assert_eq!(t.device().rx_backlog_on(0), 0);
+        assert_eq!(t.device().rx_backlog_on(u16::MAX), 0);
         let rxq = &mut left[4];
         let id = rxq.post(&mut m, &[(0x2_0000, 1526, true)]);
         w32(&mut t, &mut m, reg::QUEUE_NOTIFY, 4);
@@ -385,6 +388,7 @@ fn net_multiqueue_pairs_are_enabled_by_the_control_queue() {
         let mut got = vec![0u8; 80];
         m.read(0x2_0000 + NET_HDR_BYTES as u64, &mut got).unwrap();
         assert_eq!(got, g);
+        assert_eq!(t.device().rx_backlog_on(2), 0);
         // Transmit on transmitq3 (queue 5).
         let txq = &mut left[5];
         m.write(0x3_0000, &[0u8; NET_HDR_BYTES]).unwrap();
@@ -396,7 +400,9 @@ fn net_multiqueue_pairs_are_enabled_by_the_control_queue() {
         assert_eq!(t.with_device(|d| d.take_tx()), Some(frame(60, 0x44)));
         // Shrinking to one pair drops the backlog of the disabled pairs.
         assert!(t.with_device(|d| d.inject_rx_on(1, &frame(60, 5))));
+        assert_eq!(t.device().rx_backlog_on(1), 1);
         assert_eq!(ctrl(&mut t, &mut m, cq, &set(1)), VIRTIO_NET_OK);
+        assert_eq!(t.device().rx_backlog_on(1), 0);
         assert_eq!(t.device().rx_backlog(), 0);
         assert_eq!(t.device().stats().rx_dropped_inactive, 2);
         assert_eq!(t.device().stats().ctrl_ok, 2);

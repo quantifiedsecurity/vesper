@@ -30,7 +30,7 @@
 //! `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET`, which a restored snapshot clone must
 //! send so that the guest forgets connections that belonged to its parent.
 //!
-//! The device runs in Vesper (`vesper/src/vsock.ves`): one call per guest
+//! The device runs in Vesper (`vesper/vsock/src/lib.ves`): one call per guest
 //! packet, receive buffer or host socket call. This side keeps the queue
 //! loops and the bytes each connection received until the host takes them.
 //! The Rust device it replaced is the test reference
@@ -255,7 +255,7 @@ impl SlotBytes {
     }
 }
 
-/// The virtio-vsock device. The Vesper port (`vesper/src/vsock.ves`) owns the
+/// The virtio-vsock device. The Vesper port (`vesper/vsock/src/lib.ves`) owns the
 /// listeners, the connection table, credit, the outbox and the event queue;
 /// this side keeps the bytes each connection received until the host takes
 /// them.
