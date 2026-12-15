@@ -286,8 +286,8 @@ def _native_cli_links_staged_sh7_inputs(h):
             _absent("--crate-type staticlib", _command_steps(steps))
             link = _unique([step for step in steps if "/in/inputs" in step.get("run", "")])
             if host == "macos":
-                _contains("--stage2-link ", link["run"])
-                _equal(link["env"]["VESPER_STAGE2_BACKEND"], "sh7")
+                _contains("aspect ci link-stage2-cli -- ", link["run"])
+                _absent("vesper-port-build", link["run"])
             else:
                 _contains("link-vesper-exe.ps1", link["run"])
                 _contains("-Workspace ", link["run"])
@@ -313,6 +313,21 @@ def _native_cli_links_staged_sh7_inputs(h):
     for path in files[:-1]:
         _equal(fs.read_to_string(root + "/out/inputs/" + path), "staged " + path)
     _require(not fs.exists(root + "/out/inputs/pkg/lib.ves"))
+
+    # The link task links an object with a plan's C package object, and
+    # refuses a plan that names Cranelift or is malformed.
+    link_root = scratch_dir(h.ctx, "vesper-stage2-link-")
+    fs.create_dir_all(link_root + "/in/pkg")
+    fs.write(link_root + "/in/pkg/host.c", "int host(void) { return 7; }\n")
+    fs.write(link_root + "/main.c", "int host(void);\nint main(void) { return host(); }\n")
+    check(h.ctx, "cc", ["-c", "main.c", "-o", "main.o"], link_root)
+    link_args = ["aspect", "ci", "link-stage2-cli", "--", link_root + "/in", link_root + "/main.o", link_root + "/plan", link_root + "/exe"]
+    for invalid in ["obj pkg/host.c\nlib vesper_cranelift_sys s\n", "obj pkg/host.c\nlib m x\n", "other\n"]:
+        fs.write(link_root + "/plan", invalid)
+        _require(h.run(link_args, {}) != 0, "Linked an invalid plan: " + invalid)
+    fs.write(link_root + "/plan", "obj pkg/host.c\n")
+    _equal(h.run(link_args, {}), 0)
+    _equal(exit_code(command(h.ctx, link_root + "/exe", [], link_root).status()), 7)
 
 def _port_harness_runs_once_on_linux(h):
     # macOS and Windows run only the export ABI tier; the ported crates

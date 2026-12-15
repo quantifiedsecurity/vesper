@@ -33,7 +33,7 @@ no machine of that kind, so `Stage 2 vesper object (Linux for macOS)` and
 and `windows-vesper-cli.yml`, which upload the linked binaries as the
 `macos-vesper-cli` and `windows-vesper-cli` artifacts). Each native job
 downloads its object, builds the Cranelift C-ABI static library and links
-`target/stage2/vesper` (`vesper-port-build --stage2-link`) or
+`target/stage2/vesper` (`aspect ci link-stage2-cli`) or
 `target/stage2/vesper.exe` (`scripts/windows/link-vesper-exe.ps1`, static
 CRT). Every step after the link sees it as `VESPER_PORT_COMPILER`, so the
 port-backed crates (`vesper-pulse`, `vesper-fiber-abi`) compile their Vesper
