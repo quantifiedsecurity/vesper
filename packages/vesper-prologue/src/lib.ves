@@ -52,6 +52,18 @@ const OP_MOVDQU_STORE: u64 = 0x7f;
 const MODRM_RM_MASK: u64 = 7;
 const MODRM_RM_SIB: u64 = 4;
 const SIB_RSP: u64 = 0x24;
+// The looped stack probe SH7's x86-64 encoder emits before `sub rsp, size`
+// when a frame needs more than eight guard-page probes
+// (`probe_stack_loop` in @vesper/native-backend): `mov r11, rsp`,
+// `mov r10d, <probes>`, then `sub r11, 4096; mov [r11], rax; sub r10, 1;
+// jne top`. RSP is untouched, so the loop adds nothing to the frame.
+const X64_PROBE_HEAD_LEN: u64 = 5;
+const X64_PROBE_BODY_LEN: u64 = 16;
+const X64_PROBE_HEAD: [u64; 5] = [0x49, 0x89, 0xe3, 0x41, 0xba];
+const X64_PROBE_COUNT_BYTES: u64 = 4;
+const X64_PROBE_BODY: [u64; 16] = [
+    0x49, 0x81, 0xeb, 0x00, 0x10, 0x00, 0x00, 0x49, 0x89, 0x03, 0x49, 0x83, 0xea, 0x01, 0x75, 0xf0,
+];
 const SIGN_BIT_8: u64 = 128;
 const SIGN_BIT_32: u64 = 2147483648;
 // ModRM's mod field: no displacement, disp8, disp32; and the length of
@@ -198,6 +210,22 @@ fn clobber_store_len(in code: Slice[u64], at: u64, len: u64, i: u64) -> u64 {
     NO_LEN
 }
 
+// The length of the looped stack probe at byte `i`, or NO_LEN.
+fn probe_loop_len(in code: Slice[u64], at: u64, len: u64, i: u64) -> u64 {
+    let body_at = wrapping_add(i, wrapping_add(X64_PROBE_HEAD_LEN, X64_PROBE_COUNT_BYTES));
+    for k in 0..X64_PROBE_HEAD_LEN {
+        if byte(in code, at, len, wrapping_add(i, k)) != X64_PROBE_HEAD[k] {
+            return NO_LEN;
+        }
+    }
+    for k in 0..X64_PROBE_BODY_LEN {
+        if byte(in code, at, len, wrapping_add(body_at, k)) != X64_PROBE_BODY[k] {
+            return NO_LEN;
+        }
+    }
+    wrapping_add(wrapping_sub(body_at, i), X64_PROBE_BODY_LEN)
+}
+
 pub fn measure_x86_64(in code: Slice[u64], at: u64, len: u64) -> Measured {
     let mut measured = Measured {
         call_push: X64_RETURN_ADDRESS_BYTES,
@@ -244,6 +272,11 @@ pub fn measure_x86_64(in code: Slice[u64], at: u64, len: u64) -> Measured {
             measured.sp_sub = sat32(measured.sp_sub, imm);
             i = wrapping_add(i, SUB_RSP_IMM32_LEN);
         } else {
+            let probe_len = probe_loop_len(in code, at, len, i);
+            if probe_len != NO_LEN {
+                i = wrapping_add(i, probe_len);
+                continue;
+            }
             let store_len = clobber_store_len(in code, at, len, i);
             if store_len == NO_LEN {
                 break;

@@ -1,0 +1,771 @@
+// The x86-64 and AArch64 cases of `crates/vesper-silicon/tests/stack.rs`
+// (frames measured from machine code, call graph, worst path and budget,
+// recursion, indirect and external calls, clobbers, outgoing arguments),
+// ported to the Vesper stack verifier (#7987). The Rust tests built
+// Cranelift functions with `func`; here the same shapes are built with the
+// Vesper Cranelift builder, emitted, measured by `measure_emitted` and
+// analysed by `analyze_stack`. Function `n` is named `u0:n`, and so is the
+// external a call to an id that is not defined reaches.
+//
+// Not ported: the riscv64 cases (`isas_split_frames_differently` for riscv64,
+// `riscv64_frames_match_the_layout_with_and_without_compressed_encodings`
+// and the riscv64 rows of the others). The Vesper encoder has no riscv64
+// target and `measure_emitted` refuses riscv64, so they wait for that
+// backend; `crates/vesper-silicon` must keep them until it exists. The
+// duplicate-function and unknown-ISA-flag errors are Rust API shapes with no
+// Vesper counterpart (ids are positions, flags come from a target constant).
+test {
+    use @vesper/backend-checks::input::{
+        Cx, F_CODE_AT, F_CODE_LEN, F_FRAME_SIZE, R_FUNCTION, R_HAS_INST, R_INST, R_MSG_AT,
+        R_MSG_LEN, R_RULE_AT, R_RULE_LEN, RW, SRW, SR_HAS_WORST, SR_PATH_AT, SR_PATH_LEN, SR_WITHIN,
+        SR_WORST, V_STACK, fw
+    };
+    use @vesper/backend-checks::stack::{measure_aarch64, measure_emitted, measure_x86_64};
+    use @vesper/backend-checks::stack_bound::{
+        EXTERNAL_HAS_INST, EXTERNAL_SYMBOL, EXTERNAL_WORDS, RULE_BUDGET, RULE_EXTERNAL,
+        RULE_INDIRECT, RULE_RECURSION, RULE_UNKNOWN_ROOT, StackGraph, StackPol, analyze_stack,
+        pol_new
+    };
+    use @vesper/backend-checks::util::{g};
+    use @vesper/cranelift-native::builder::{Builder, new_builder};
+    use @vesper/cranelift-native::clif_codes::{BIN_IADD};
+    use @vesper/cranelift-native::func::{AbiParam, SigData, w};
+    use @vesper/cranelift-native::machine::{CC_SYSTEM_V, Decls};
+    use @vesper/cranelift-native::machine_cfg::{TARGET_AARCH64, TARGET_X86, target_flags};
+    use @vesper/cranelift-native::types::{TY_I64};
+    use self::build::{Emitted, begin, emit};
+
+    const DECIMAL: u32 = 10;
+    const ASCII_ZERO: u8 = 48;
+    const NAME_PREFIX: Str = "u0:";
+    // `Decls::functions`: more than the ids used here.
+    const DECLARED_FUNCTIONS: u64 = 128;
+    const STACK_ALIGNMENT: u64 = 16;
+    // An id no function has: calls to it are external calls.
+    const EXTERNAL_ID: u32 = 90;
+    const SLOT_ALIGN_SHIFT: u32 = 3;
+    const WORD_BYTES: u32 = 8;
+    const BIG_FRAME: u32 = 70000;
+    const BIG_FRAME_SLACK: u64 = 100;
+    // The AArch64 encoder rounds allocations above the 12-bit immediate range
+    // up to whole pages (`allocation_size` in vesper-native-backend).
+    const PAGE_BYTES: u64 = 4096;
+    const ONE_MEBIBYTE: u64 = 1048576;
+    const CLOBBER_VALUES: u64 = 12;
+    const MANY_ARGS: u64 = 16;
+    const FEW_ARGS: u64 = 4;
+    const ARG_WORDS_BYTES: u64 = 64;
+    const EXTERNAL_BOUND: u64 = 128;
+    const DEFAULT_BOUND: u64 = 256;
+    const SHORT_BUDGET: u64 = 4096;
+    const X86_CALL_PUSH: u64 = 8;
+    // Arbitrary addresses and length for the memmove.
+    const MOVE_DST: u64 = 4096;
+    const MOVE_SRC: u64 = 8192;
+    const MOVE_COUNT: u64 = 64;
+    const MEMMOVE_SYMBOL: Str = "libcall:Memmove";
+    // The sizes of the slots of the tree.
+    const TASK_SLOT: u32 = 32;
+    const PARSE_SLOT: u32 = 256;
+    const LOG_SLOT: u32 = 64;
+    const LEAF_SLOT: u32 = 16;
+    const DISPATCH_TARGET_SLOT: u32 = 512;
+
+    // Function ids of the tree: task calls parse and log, both call leaf.
+    const TASK: u32 = 0;
+    const PARSE: u32 = 1;
+    const LOG: u32 = 2;
+    const LEAF: u32 = 3;
+
+    fn i64_abi() -> ChunkSeq[AbiParam] {
+        let mut abi = ChunkSeq::new[AbiParam]();
+        abi.push(AbiParam { ty: TY_I64, ext: 0 });
+        abi
+    }
+
+    fn digit(value: u32) -> u8 {
+        let mut ch = ASCII_ZERO;
+        for _ in 0..value {
+            ch = wrapping_add(ch, 1);
+        }
+        ch
+    }
+
+    // The symbol of the name `u0:id` (ids below 100).
+    fn name_of(inout ctx: Cx, id: u32) -> u64 {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in NAME_PREFIX.as_bytes());
+        let mut tens: u32 = 0;
+        let mut units = id;
+        for _ in 0..DECIMAL {
+            if units >= DECIMAL {
+                units = wrapping_sub(units, DECIMAL);
+                tens = wrapping_add(tens, 1);
+            }
+        }
+        if tens > 0 {
+            text.push(digit(tens));
+        }
+        text.push(digit(units));
+        w(ctx.names.intern(in text.as_slice()))
+    }
+
+    fn meta_of(id: u32) -> Emitted {
+        Emitted {
+            key: 0,
+            source: 0,
+            symbol: 0,
+            id: id,
+            optimized: false,
+            inlined: ChunkSeq::new[u64](),
+            callees: ChunkSeq::new[u64](),
+            bound: ChunkSeq::new[u64](),
+            instance_error: Option::None,
+            sret: 0,
+            sret_message: 0,
+            params: ChunkSeq::new[u64]()
+        }
+    }
+
+    fn finish(inout ctx: Cx, flags: u64, id: u32, inout b: Builder) -> bool {
+        let none = ChunkSeq::new[u32]();
+        b.return_(in none.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let f = b.into_func();
+        let decls = Decls {
+            present: true,
+            functions: DECLARED_FUNCTIONS,
+            data_local: ChunkSeq::new[u8]()
+        };
+        let meta = meta_of(id);
+        emit(inout ctx, in meta, in f, target_flags(flags), in decls)
+    }
+
+    // `fn id(x) -> x'`: stores `x` in a `slot` byte slot (when `slot` is not
+    // zero), calls each of `callees` with the running value, then calls
+    // through `x` when `indirect` is set, and returns the value.
+    fn emit_i64_fn(
+        inout ctx: Cx,
+        flags: u64,
+        id: u32,
+        slot: u32,
+        in callees: Slice[u32],
+        indirect: bool
+    ) -> bool {
+        let one = i64_abi();
+        let mut abi = ChunkSeq::new[AbiParam]();
+        abi.push(AbiParam { ty: TY_I64, ext: 0 });
+        abi.push(AbiParam { ty: TY_I64, ext: 0 });
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 1, r0: 1, rn: 1 };
+        let mut b = new_builder(sig, in abi.as_slice());
+        b.set_func_name(0, id);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let x = b.block_param(entry, 0);
+        let mut v = x;
+        if slot > 0 {
+            let ss = b.stack_slot(slot, SLOT_ALIGN_SHIFT);
+            let last = widen_u64(wrapping_sub(slot, WORD_BYTES));
+            b.stack_store(v, ss, 0);
+            b.stack_store(v, ss, last);
+            let loaded = b.stack_load(TY_I64, ss, last);
+            v = b.binary(BIN_IADD, v, loaded);
+        }
+        for target in callees {
+            let callee = b.import_function(
+                target,
+                CC_SYSTEM_V,
+                in one.as_slice(),
+                in one.as_slice(),
+                true
+            );
+            let mut args = ChunkSeq::new[u32]();
+            args.push(v);
+            if b.call(callee, in args.as_slice()) != 1 {
+                return false;
+            }
+            v = b.inst_result(0);
+        }
+        if indirect {
+            let sigref = b.import_signature(CC_SYSTEM_V, in one.as_slice(), in one.as_slice());
+            let mut args = ChunkSeq::new[u32]();
+            args.push(v);
+            if b.call_indirect(sigref, x, in args.as_slice()) != 1 {
+                return false;
+            }
+            v = b.inst_result(0);
+        }
+        let mut results = ChunkSeq::new[u32]();
+        results.push(v);
+        b.return_(in results.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let f = b.into_func();
+        let decls = Decls {
+            present: true,
+            functions: DECLARED_FUNCTIONS,
+            data_local: ChunkSeq::new[u8]()
+        };
+        let meta = meta_of(id);
+        emit(inout ctx, in meta, in f, target_flags(flags), in decls)
+    }
+
+    fn call_one(inout ctx: Cx, flags: u64, id: u32, slot: u32, callee: u32) -> bool {
+        let mut callees = ChunkSeq::new[u32]();
+        callees.push(callee);
+        emit_i64_fn(inout ctx, flags, id, slot, in callees.as_slice(), false)
+    }
+
+    fn call_two(inout ctx: Cx, flags: u64, id: u32, slot: u32, first: u32, second: u32) -> bool {
+        let mut callees = ChunkSeq::new[u32]();
+        callees.push(first);
+        callees.push(second);
+        emit_i64_fn(inout ctx, flags, id, slot, in callees.as_slice(), false)
+    }
+
+    fn leaf_fn(inout ctx: Cx, flags: u64, id: u32, slot: u32) -> bool {
+        let none = ChunkSeq::new[u32]();
+        emit_i64_fn(inout ctx, flags, id, slot, in none.as_slice(), false)
+    }
+
+    // task(32) -> parse(256) -> leaf(16), task -> log(64) -> leaf.
+    fn emit_tree(inout ctx: Cx, flags: u64) -> bool {
+        call_two(inout ctx, flags, TASK, TASK_SLOT, PARSE, LOG)
+            && call_one(inout ctx, flags, PARSE, PARSE_SLOT, LEAF)
+            && call_one(inout ctx, flags, LOG, LOG_SLOT, LEAF)
+            && leaf_fn(inout ctx, flags, LEAF, LEAF_SLOT)
+    }
+
+    fn fresh(flags: u64) -> Cx {
+        begin(target_flags(flags), "stack.ves", "", V_STACK, false)
+    }
+
+    fn root_pol(root: u64, budget: u64) -> StackPol {
+        let mut p = pol_new();
+        p.roots.push(root);
+        p.roots.push(budget);
+        p
+    }
+
+    // Runs the analysis, replacing the rows of an earlier run.
+    fn analyse(inout ctx: Cx, in graph: StackGraph, in p: StackPol) {
+        ctx.report.sr.truncate(0);
+        ctx.report.spool.truncate(0);
+        ctx.report.sf.truncate(0);
+        analyze_stack(in ctx.names, in graph, in p, inout ctx.report);
+    }
+
+    fn frame(in graph: StackGraph, id: u32) -> u64 {
+        g(in graph.frames, w(id))
+    }
+
+    fn sr_word(in ctx: Cx, row: u64, col: u64) -> u64 {
+        g(in ctx.report.sr, wrapping_add(wrapping_mul(row, SRW), col))
+    }
+
+    // Root row `row` has `id` as the `k`-th function of its worst path.
+    fn path_has(inout ctx: Cx, row: u64, k: u64, id: u32) -> bool {
+        let at = sr_word(in ctx, row, SR_PATH_AT);
+        g(in ctx.report.spool, wrapping_add(at, k)) == name_of(inout ctx, id)
+    }
+
+    fn finding_count(in ctx: Cx) -> u64 {
+        ctx.report.sf.len() / RW
+    }
+
+    fn sf_col(in ctx: Cx, row: u64, col: u64) -> u64 {
+        g(in ctx.report.sf, wrapping_add(wrapping_mul(row, RW), col))
+    }
+
+    fn has_text(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
+        let n = needle.len();
+        if n > hay.len() {
+            return false;
+        }
+        let starts = wrapping_add(wrapping_sub(hay.len(), n), 1);
+        for start in 0..starts {
+            let mut all = true;
+            for k in 0..n {
+                if hay.try_get(wrapping_add(start, k)).unwrap_or(0)
+                    != needle.try_get(k).unwrap_or(1)
+                {
+                    all = false;
+                    break;
+                }
+            }
+            if all {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn rule_is(inout ctx: Cx, row: u64, in rule: Str) -> bool {
+        let first = sf_col(in ctx, row, R_RULE_AT);
+        let end = wrapping_add(first, sf_col(in ctx, row, R_RULE_LEN));
+        let sym = ctx.names.intern(in ctx.report.text[first..end]);
+        ctx.names.spells(sym, in rule.as_bytes())
+    }
+
+    fn message_has(in ctx: Cx, row: u64, in needle: Str) -> bool {
+        let first = sf_col(in ctx, row, R_MSG_AT);
+        let end = wrapping_add(first, sf_col(in ctx, row, R_MSG_LEN));
+        has_text(in ctx.report.text[first..end], in needle.as_bytes())
+    }
+
+    // How many findings have rule `rule`.
+    fn count_rule(inout ctx: Cx, in rule: Str) -> u64 {
+        let mut n: u64 = 0;
+        for row in 0..finding_count(in ctx) {
+            if rule_is(inout ctx, row, in rule) {
+                n = wrapping_add(n, 1);
+            }
+        }
+        n
+    }
+
+    fn measure(inout ctx: Cx) -> StackGraph {
+        measure_emitted(inout ctx)
+    }
+
+    fn frames_are_measured_from_machine_code(flags: u64) -> bool {
+        let mut ctx = fresh(flags);
+        if !emit_tree(inout ctx, flags) {
+            return false;
+        }
+        let graph = measure(inout ctx);
+        if ctx.failed || graph.frames.len() != 4 {
+            return false;
+        }
+        let slots: [u32; 4] = [TASK_SLOT, PARSE_SLOT, LOG_SLOT, LEAF_SLOT];
+        let mut i: u64 = 0;
+        for slot in slots {
+            let total = g(in graph.frames, i);
+            let code_at = fw(in ctx, i, F_CODE_AT);
+            let code_len = fw(in ctx, i, F_CODE_LEN);
+            let mut sp_sub: u64 = 0;
+            if flags == TARGET_X86 {
+                sp_sub = measure_x86_64(in ctx, code_at, code_len).sp_sub;
+            } else {
+                sp_sub = measure_aarch64(in ctx, code_at, code_len).sp_sub;
+            }
+            // Every function reserves at least its explicit slot, the frame
+            // is 16-byte aligned and covers Cranelift's own layout.
+            if total == 0
+                || total % STACK_ALIGNMENT != 0
+                || sp_sub < widen_u64(slot)
+                || total < fw(in ctx, i, F_FRAME_SIZE)
+            {
+                return false;
+            }
+            i = wrapping_add(i, 1);
+        }
+        true
+    }
+
+    fn test_frames_are_measured_from_machine_code_and_match_the_layout() -> bool {
+        frames_are_measured_from_machine_code(TARGET_X86)
+            && frames_are_measured_from_machine_code(TARGET_AARCH64)
+    }
+
+    fn test_call_graph_comes_from_call_instructions() -> bool {
+        let mut ctx = fresh(TARGET_X86);
+        if !emit_tree(inout ctx, TARGET_X86) {
+            return false;
+        }
+        let graph = measure(inout ctx);
+        // Pairs, in the order of the call instructions: task -> parse,
+        // task -> log, parse -> leaf, log -> leaf.
+        let want: [u64; 8] = [0, 1, 0, 2, 1, 3, 2, 3];
+        let mut k: u64 = 0;
+        let mut ok = graph.calls.len() == 8;
+        for id in want {
+            if g(in graph.calls, k) != id {
+                ok = false;
+            }
+            k = wrapping_add(k, 1);
+        }
+        ok && !ctx.failed && graph.indirect.len() == 0 && graph.external.len() == 0
+    }
+
+    fn worst_path_and_budget(flags: u64) -> bool {
+        let mut ctx = fresh(flags);
+        if !emit_tree(inout ctx, flags) {
+            return false;
+        }
+        let graph = measure(inout ctx);
+        if ctx.failed || frame(in graph, PARSE) <= frame(in graph, LOG) {
+            return false;
+        }
+        let expect = wrapping_add(
+            wrapping_add(frame(in graph, TASK), frame(in graph, PARSE)),
+            frame(in graph, LEAF)
+        );
+        let root = name_of(inout ctx, TASK);
+        let within_budget = root_pol(root, expect);
+        analyse(inout ctx, in graph, in within_budget);
+        let within = finding_count(in ctx) == 0
+            && sr_word(in ctx, 0, SR_HAS_WORST) == 1
+            && sr_word(in ctx, 0, SR_WORST) == expect
+            && sr_word(in ctx, 0, SR_WITHIN) == 1
+            && sr_word(in ctx, 0, SR_PATH_LEN) == 3
+            && path_has(inout ctx, 0, 0, TASK)
+            && path_has(inout ctx, 0, 1, PARSE)
+            && path_has(inout ctx, 0, 2, LEAF);
+        let over_budget = root_pol(root, wrapping_sub(expect, 1));
+        analyse(inout ctx, in graph, in over_budget);
+        within
+            && sr_word(in ctx, 0, SR_WITHIN) == 0
+            && finding_count(in ctx) == 1
+            && rule_is(inout ctx, 0, in RULE_BUDGET)
+            && message_has(in ctx, 0, in "u0:0 -> u0:1 -> u0:3")
+    }
+
+    fn test_worst_path_and_budget_on_both_isas() -> bool {
+        worst_path_and_budget(TARGET_X86) && worst_path_and_budget(TARGET_AARCH64)
+    }
+
+    // x86-64 pays an 8-byte return address per activation; AArch64 pushes the
+    // 16-byte frame record itself and nothing for the call.
+    fn test_isas_split_frames_differently() -> bool {
+        let mut x = fresh(TARGET_X86);
+        let mut a = fresh(TARGET_AARCH64);
+        if !emit_tree(inout x, TARGET_X86) || !emit_tree(inout a, TARGET_AARCH64) {
+            return false;
+        }
+        let mut ok = true;
+        for i in 0..4 {
+            let mx = measure_x86_64(in x, fw(in x, i, F_CODE_AT), fw(in x, i, F_CODE_LEN));
+            let ma = measure_aarch64(in a, fw(in a, i, F_CODE_AT), fw(in a, i, F_CODE_LEN));
+            if mx.call_push != X86_CALL_PUSH || ma.call_push != 0 {
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    fn large_frames_use_wide_immediates(flags: u64) -> bool {
+        let mut ctx = fresh(flags);
+        if !leaf_fn(inout ctx, flags, 0, BIG_FRAME) {
+            return false;
+        }
+        let graph = measure(inout ctx);
+        let size = g(in graph.frames, 0);
+        !ctx.failed
+            && size >= widen_u64(BIG_FRAME)
+            && size < wrapping_add(wrapping_add(widen_u64(BIG_FRAME), PAGE_BYTES), BIG_FRAME_SLACK)
+    }
+
+    fn test_large_frames_use_wide_immediates() -> bool {
+        large_frames_use_wide_immediates(TARGET_X86)
+            && large_frames_use_wide_immediates(TARGET_AARCH64)
+    }
+
+    fn recursion_is_rejected(flags: u64) -> bool {
+        let mut ctx = fresh(flags);
+        // root(0) -> a(1) <-> b(2); self_rec(3) calls itself.
+        if !call_one(inout ctx, flags, 0, 0, 1)
+            || !call_one(inout ctx, flags, 1, LEAF_SLOT, 2)
+            || !call_one(inout ctx, flags, 2, LEAF_SLOT, 1)
+            || !call_one(inout ctx, flags, 3, LEAF_SLOT, 3)
+        {
+            return false;
+        }
+        let graph = measure(inout ctx);
+        if ctx.failed {
+            return false;
+        }
+        let root = name_of(inout ctx, 0);
+        let roomy = root_pol(root, ONE_MEBIBYTE);
+        analyse(inout ctx, in graph, in roomy);
+        let mut cycles: u64 = 0;
+        let mut pair = false;
+        let mut itself = false;
+        let mut budget_for_root = false;
+        for row in 0..finding_count(in ctx) {
+            if rule_is(inout ctx, row, in RULE_RECURSION) {
+                cycles = wrapping_add(cycles, 1);
+                if message_has(in ctx, row, in "u0:1, u0:2") {
+                    pair = true;
+                }
+                if message_has(in ctx, row, in "{u0:3}") {
+                    itself = true;
+                }
+            }
+            if rule_is(inout ctx, row, in RULE_BUDGET) && sf_col(in ctx, row, R_FUNCTION) == root {
+                budget_for_root = true;
+            }
+        }
+        cycles == 2
+            && pair
+            && itself
+            && budget_for_root
+            && sr_word(in ctx, 0, SR_HAS_WORST) == 0
+            && sr_word(in ctx, 0, SR_WITHIN) == 0
+    }
+
+    fn test_recursion_is_rejected() -> bool {
+        recursion_is_rejected(TARGET_X86) && recursion_is_rejected(TARGET_AARCH64)
+    }
+
+    fn test_indirect_calls_need_policy_targets() -> bool {
+        let mut ctx = fresh(TARGET_AARCH64);
+        let none = ChunkSeq::new[u32]();
+        // dispatch(0) calls through its argument; h1(1) has the larger frame.
+        if !emit_i64_fn(inout ctx, TARGET_AARCH64, 0, 0, in none.as_slice(), true)
+            || !leaf_fn(inout ctx, TARGET_AARCH64, 1, DISPATCH_TARGET_SLOT)
+            || !leaf_fn(inout ctx, TARGET_AARCH64, 2, LEAF_SLOT)
+        {
+            return false;
+        }
+        let graph = measure(inout ctx);
+        if ctx.failed || graph.indirect.len() != 2 {
+            return false;
+        }
+        let dispatch = name_of(inout ctx, 0);
+        let roomy = root_pol(dispatch, ONE_MEBIBYTE);
+        analyse(inout ctx, in graph, in roomy);
+        let unresolved = finding_count(in ctx) >= 1
+            && rule_is(inout ctx, 0, in RULE_INDIRECT)
+            && sf_col(in ctx, 0, R_INST) == g(in graph.indirect, 1)
+            && sf_col(in ctx, 0, R_HAS_INST) == 1
+            && sr_word(in ctx, 0, SR_HAS_WORST) == 0;
+        // With a target set the worst path goes through the larger frame.
+        let mut pol = root_pol(dispatch, ONE_MEBIBYTE);
+        pol.indirect_targets.push(dispatch);
+        pol.indirect_targets.push(0);
+        pol.indirect_targets.push(2);
+        pol.targets.push(name_of(inout ctx, 1));
+        pol.targets.push(name_of(inout ctx, 2));
+        analyse(inout ctx, in graph, in pol);
+        unresolved
+            && finding_count(in ctx) == 0
+            && sr_word(in ctx, 0, SR_PATH_LEN) == 2
+            && path_has(inout ctx, 0, 0, 0)
+            && path_has(inout ctx, 0, 1, 1)
+    }
+
+    // `fn mover() { memmove(dst, src, n) }`: a call of the Memmove libcall,
+    // which the encoder emits as a relocation.
+    fn emit_memmove(inout ctx: Cx, flags: u64, id: u32) -> bool {
+        let none = ChunkSeq::new[AbiParam]();
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: 0 };
+        let mut b = new_builder(sig, in none.as_slice());
+        b.set_func_name(0, id);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let dst = b.iconst(TY_I64, MOVE_DST);
+        let src = b.iconst(TY_I64, MOVE_SRC);
+        let count = b.iconst(TY_I64, MOVE_COUNT);
+        b.call_memmove(TY_I64, CC_SYSTEM_V, dst, src, count);
+        finish(inout ctx, flags, id, inout b)
+    }
+
+    fn test_external_calls_and_lowering_libcalls_need_bounds() -> bool {
+        let mut ctx = fresh(TARGET_X86);
+        // caller(0) calls the undefined function EXTERNAL_ID; mover(1) calls the Memmove libcall.
+        if !call_one(inout ctx, TARGET_X86, 0, 0, EXTERNAL_ID)
+            || !emit_memmove(inout ctx, TARGET_X86, 1)
+        {
+            return false;
+        }
+        let graph = measure(inout ctx);
+        if ctx.failed {
+            return false;
+        }
+        let external = name_of(inout ctx, EXTERNAL_ID);
+        let memmove = w(ctx.names.intern(in MEMMOVE_SYMBOL.as_bytes()));
+        // The external call to the undefined function has an instruction, and
+        // the libcall shows up as an external too.
+        let mut direct = false;
+        let mut libcall = false;
+        for e in 0..graph.external.len() / EXTERNAL_WORDS {
+            let base = wrapping_mul(e, EXTERNAL_WORDS);
+            let has_inst = g(in graph.external, wrapping_add(base, EXTERNAL_HAS_INST)) == 1;
+            let symbol = g(in graph.external, wrapping_add(base, EXTERNAL_SYMBOL));
+            if symbol == external && has_inst {
+                direct = true;
+            }
+            if symbol == memmove {
+                libcall = true;
+            }
+        }
+        let caller = name_of(inout ctx, 0);
+        let mover = name_of(inout ctx, 1);
+        let mut pol = pol_new();
+        pol.roots.push(caller);
+        pol.roots.push(SHORT_BUDGET);
+        pol.roots.push(mover);
+        pol.roots.push(SHORT_BUDGET);
+        analyse(inout ctx, in graph, in pol);
+        let unbounded = count_rule(inout ctx, in RULE_EXTERNAL) >= 2
+            && sr_word(in ctx, 0, SR_HAS_WORST) == 0
+            && sr_word(in ctx, 1, SR_HAS_WORST) == 0;
+        // Bound every external: the undefined function at 128 bytes, the rest at 256.
+        for e in 0..graph.external.len() / EXTERNAL_WORDS {
+            let symbol = g(
+                in graph.external,
+                wrapping_add(wrapping_mul(e, EXTERNAL_WORDS), EXTERNAL_SYMBOL)
+            );
+            pol.external_bounds.push(symbol);
+            if symbol == external {
+                pol.external_bounds.push(EXTERNAL_BOUND);
+            } else {
+                pol.external_bounds.push(DEFAULT_BOUND);
+            }
+        }
+        analyse(inout ctx, in graph, in pol);
+        direct
+            && libcall
+            && unbounded
+            && finding_count(in ctx) == 0
+            && sr_word(in ctx, 0, SR_PATH_LEN) == 2
+            && path_has(inout ctx, 0, 0, 0)
+            && path_has(inout ctx, 0, 1, EXTERNAL_ID)
+            && sr_word(in ctx, 0, SR_WORST) == wrapping_add(g(in graph.frames, 0), EXTERNAL_BOUND)
+    }
+
+    fn test_unknown_root_is_a_typed_finding() -> bool {
+        let mut ctx = fresh(TARGET_X86);
+        if !emit_tree(inout ctx, TARGET_X86) {
+            return false;
+        }
+        let graph = measure(inout ctx);
+        let nope = name_of(inout ctx, EXTERNAL_ID);
+        let tiny = root_pol(nope, 1);
+        analyse(inout ctx, in graph, in tiny);
+        !ctx.failed && finding_count(in ctx) >= 1 && rule_is(inout ctx, 0, in RULE_UNKNOWN_ROOT)
+    }
+
+    // `hot(x)`: twelve values live across a call to `leaf`.
+    fn emit_clobbering(inout ctx: Cx, flags: u64, id: u32, callee: u32) -> bool {
+        let one = i64_abi();
+        let mut abi = ChunkSeq::new[AbiParam]();
+        abi.push(AbiParam { ty: TY_I64, ext: 0 });
+        abi.push(AbiParam { ty: TY_I64, ext: 0 });
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 1, r0: 1, rn: 1 };
+        let mut b = new_builder(sig, in abi.as_slice());
+        b.set_func_name(0, id);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let x = b.block_param(entry, 0);
+        let mut live = ChunkSeq::new[u32]();
+        for k in 1..wrapping_add(CLOBBER_VALUES, 1) {
+            let c = b.iconst(TY_I64, k);
+            live.push(b.binary(BIN_IADD, x, c));
+        }
+        let fref = b.import_function(
+            callee,
+            CC_SYSTEM_V,
+            in one.as_slice(),
+            in one.as_slice(),
+            true
+        );
+        let mut args = ChunkSeq::new[u32]();
+        args.push(x);
+        if b.call(fref, in args.as_slice()) != 1 {
+            return false;
+        }
+        let mut acc = b.inst_result(0);
+        for v in live.as_slice() {
+            acc = b.binary(BIN_IADD, acc, v);
+        }
+        let mut results = ChunkSeq::new[u32]();
+        results.push(acc);
+        b.return_(in results.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let f = b.into_func();
+        let decls = Decls {
+            present: true,
+            functions: DECLARED_FUNCTIONS,
+            data_local: ChunkSeq::new[u8]()
+        };
+        let meta = meta_of(id);
+        emit(inout ctx, in meta, in f, target_flags(flags), in decls)
+    }
+
+    fn callee_saved_clobbers_are_counted(flags: u64) -> bool {
+        let mut ctx = fresh(flags);
+        if !emit_clobbering(inout ctx, flags, 0, 1) || !leaf_fn(inout ctx, flags, 1, 0) {
+            return false;
+        }
+        let graph = measure(inout ctx);
+        if ctx.failed {
+            return false;
+        }
+        // Twelve live values exceed the callee-saved registers, so SH7 spills
+        // them into the frame it allocates: the frame is larger than the
+        // frame of a function that holds nothing across its call, and covers
+        // the layout the encoder reports (`F_FRAME_SIZE` is the whole
+        // allocation, so no record or clobber is added to it).
+        fw(in ctx, 0, F_FRAME_SIZE) > 0
+            && g(in graph.frames, 0) > g(in graph.frames, 1)
+            && g(in graph.frames, 0) >= fw(in ctx, 0, F_FRAME_SIZE)
+    }
+
+    fn test_callee_saved_clobbers_are_counted() -> bool {
+        callee_saved_clobbers_are_counted(TARGET_X86)
+            && callee_saved_clobbers_are_counted(TARGET_AARCH64)
+    }
+
+    // `fn c() { ext(0, 1, .., n - 1) }` with `n` integer arguments.
+    fn emit_many_args(inout ctx: Cx, flags: u64, id: u32, n: u64) -> bool {
+        let mut params = ChunkSeq::new[AbiParam]();
+        for _ in 0..n {
+            params.push(AbiParam { ty: TY_I64, ext: 0 });
+        }
+        let none = ChunkSeq::new[AbiParam]();
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: 0 };
+        let mut b = new_builder(sig, in none.as_slice());
+        b.set_func_name(0, id);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let fref = b.import_function(
+            EXTERNAL_ID,
+            CC_SYSTEM_V,
+            in params.as_slice(),
+            in none.as_slice(),
+            true
+        );
+        let mut args = ChunkSeq::new[u32]();
+        for k in 0..n {
+            args.push(b.iconst(TY_I64, k));
+        }
+        if b.call(fref, in args.as_slice()) != 0 {
+            return false;
+        }
+        finish(inout ctx, flags, id, inout b)
+    }
+
+    // 16 integer arguments: 8 (AArch64) or 6 (x86-64) in registers, the rest in
+    // the caller's outgoing area, which the layout's frame size excludes.
+    fn outgoing_stack_arguments_are_part_of_the_frame(flags: u64) -> bool {
+        let mut few = fresh(flags);
+        let mut many = fresh(flags);
+        if !emit_many_args(inout few, flags, 0, FEW_ARGS)
+            || !emit_many_args(inout many, flags, 0, MANY_ARGS)
+        {
+            return false;
+        }
+        let gf = measure(inout few);
+        let gm = measure(inout many);
+        !few.failed
+            && !many.failed
+            && g(in gm.frames, 0) >= wrapping_add(g(in gf.frames, 0), ARG_WORDS_BYTES)
+    }
+
+    fn test_outgoing_stack_arguments_are_part_of_the_frame() -> bool {
+        outgoing_stack_arguments_are_part_of_the_frame(TARGET_X86)
+            && outgoing_stack_arguments_are_part_of_the_frame(TARGET_AARCH64)
+    }
+}

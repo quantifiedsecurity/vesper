@@ -1,0 +1,60 @@
+// The looped stack probe SH7's x86-64 encoder emits ahead of `sub rsp, size`
+// for frames of more than eight guard pages (#7987): the measurer must skip
+// it and still read the frame size. The bytes are `probe_stack_loop` in
+// @vesper/native-backend/src/x86_64.ves followed by `adjust_stack`'s
+// `sub rsp, imm32`.
+test {
+    use self::{measure_x86_64, pack};
+
+    const PROBE_COUNT: u8 = 17;
+    // 70,000 = 0x11170, little endian.
+    const SUB_RSP_70000: [u8; 7] = [0x48, 0x81, 0xec, 0x70, 0x11, 0x01, 0x00];
+    const FRAME_70000: u64 = 70000;
+    const CALL_PUSH: u64 = 8;
+    const PROBE_HEAD: [u8; 5] = [0x49, 0x89, 0xe3, 0x41, 0xba];
+    const PROBE_BODY: [u8; 16] = [
+        0x49, 0x81, 0xeb, 0x00, 0x10, 0x00, 0x00, 0x49, 0x89, 0x03, 0x49, 0x83, 0xea, 0x01, 0x75,
+        0xf0,
+    ];
+    // Byte 3 of the probe body, the `sub r11, 4096` immediate's second byte.
+    const BODY_IMMEDIATE_BYTE: u64 = 4;
+    const CORRUPTED: u8 = 0x20;
+
+    fn frame_with_probe_loop(corrupt: bool) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        for b in PROBE_HEAD {
+            bytes.push(b);
+        }
+        bytes.push(PROBE_COUNT);
+        bytes.push(0);
+        bytes.push(0);
+        bytes.push(0);
+        let mut k: u64 = 0;
+        for b in PROBE_BODY {
+            if corrupt && k == BODY_IMMEDIATE_BYTE {
+                bytes.push(CORRUPTED);
+            } else {
+                bytes.push(b);
+            }
+            k = wrapping_add(k, 1);
+        }
+        for b in SUB_RSP_70000 {
+            bytes.push(b);
+        }
+        bytes
+    }
+
+    fn test_looped_probe_is_skipped_before_the_frame_subtraction() -> bool {
+        let bytes = frame_with_probe_loop(false);
+        let words = pack(in bytes.as_slice());
+        let m = measure_x86_64(in words.as_slice(), 0, bytes.len());
+        m.sp_sub == FRAME_70000 && m.call_push == CALL_PUSH
+    }
+
+    fn test_a_probe_loop_that_differs_is_not_recognised() -> bool {
+        let bytes = frame_with_probe_loop(true);
+        let words = pack(in bytes.as_slice());
+        let m = measure_x86_64(in words.as_slice(), 0, bytes.len());
+        m.sp_sub == 0
+    }
+}
