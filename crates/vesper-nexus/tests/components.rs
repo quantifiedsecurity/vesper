@@ -117,6 +117,112 @@ mod reusable {
     }
 
     #[test]
+    fn isolated_component_teardown_matches_the_live_host() {
+        use vesper_nexus::interpreter::{PluginCall, wasm_run_isolated};
+        const ARG: u64 = 30;
+        const QUANTUM: u64 = 7;
+        let binary = wat::parse_str(BLOB_PLUGIN).unwrap();
+        for (scenario, status) in [
+            (scenario::HAPPY, OK),
+            (scenario::SPIN, OK),
+            (scenario::LEAK_RAW, OK),
+            (scenario::LEAK_LEND, OK),
+            (scenario::DOUBLE_DROP, RESOURCE),
+            (scenario::DROP_WHILE_LENT, BORROWED),
+        ] {
+            let mut hosts = Hosts::new(BLOB_PLUGIN, 2);
+            let mut guest = hosts.instantiate(A, FUEL);
+            let value = hosts.run(&mut guest, scenario, ARG);
+            let state = wasm_state(&hosts.port, guest.instance_id()).unwrap();
+            hosts.destroy(guest);
+            let call = PluginCall {
+                tenant: A,
+                scenario: scenario.into(),
+                arg: ARG,
+                budget: FUEL,
+                quantum: QUANTUM,
+                deadline: u64::MAX,
+            };
+            let result = wasm_run_isolated(&binary, 2, &call, u64::MAX);
+            assert_eq!(
+                result,
+                wasm_run_isolated(BLOB_PLUGIN.as_bytes(), 2, &call, u64::MAX)
+            );
+            assert_eq!((result.status, result.value), (status, value));
+            assert_eq!(result.consumed, state.consumed);
+            assert_eq!(result.poisoned, state.poisoned);
+            assert_eq!(result.resources, state.resources);
+            assert_eq!(result.lends, state.lends);
+            assert!(result.slices > 0);
+        }
+    }
+
+    #[test]
+    fn isolated_guest_reports_startup_and_fuel_failures() {
+        use vesper_nexus::interpreter::{PluginCall, wasm_run_isolated};
+        let call = PluginCall {
+            tenant: A,
+            scenario: scenario::FOREVER.into(),
+            arg: 0,
+            budget: 200,
+            quantum: 20,
+            deadline: u64::MAX,
+        };
+        for (guest, status) in [(CTOR_THEN_TRAP, UNREACHABLE), (CTOR_NO_RUN, LINK_ERROR)] {
+            let result = wasm_run_isolated(guest.as_bytes(), 1, &call, u64::MAX);
+            assert_eq!((result.status, result.slices), (status, 0));
+            assert_eq!((result.resources, result.lends), (0, 0));
+        }
+        let mut hosts = Hosts::new(BLOB_PLUGIN, 1);
+        let mut guest = hosts.instantiate(A, call.budget);
+        hosts.run(&mut guest, scenario::FOREVER, 0);
+        let result = wasm_run_isolated(BLOB_PLUGIN.as_bytes(), 1, &call, u64::MAX);
+        assert_eq!(result.status, OUT_OF_FUEL);
+        assert_eq!(result.consumed, guest.fuel_consumed());
+        assert!(result.poisoned.get() && result.slices > 1);
+        hosts.destroy(guest);
+    }
+
+    #[test]
+    fn isolated_cancellation_returns_partial_fuel_and_reclaims_live_lends() {
+        use vesper_nexus::interpreter::{EPOCH_DEADLINE, PluginCall, wasm_run_isolated};
+        const RETURN_LEND: &str = "(return (call $lend (local.get $h)))";
+        const SPIN_WITH_LEND: &str =
+            "(drop (call $lend (local.get $h))) (loop $forever (br $forever))";
+        const QUANTUM: u64 = 100;
+        let text = BLOB_PLUGIN.replace(RETURN_LEND, SPIN_WITH_LEND);
+        let run = |quantum, deadline, limit| {
+            let call = PluginCall {
+                tenant: A,
+                scenario: scenario::LEAK_LEND.into(),
+                arg: 0,
+                budget: FUEL,
+                quantum,
+                deadline,
+            };
+            wasm_run_isolated(text.as_bytes(), 2, &call, limit)
+        };
+        let invalid = run(0, u64::MAX, 1);
+        assert_eq!(
+            (invalid.status, invalid.consumed, invalid.slices),
+            (CONFIG, 0, 0)
+        );
+        let idle = run(QUANTUM, u64::MAX, 0);
+        assert_eq!((idle.status, idle.consumed, idle.slices), (PREEMPTED, 0, 0));
+        assert!(!idle.poisoned.get());
+        let cancelled = run(QUANTUM, u64::MAX, 1);
+        assert_eq!((cancelled.status, cancelled.slices), (PREEMPTED, 1));
+        assert_eq!((cancelled.resources, cancelled.lends), (1, 1));
+        assert!(cancelled.consumed > 0 && cancelled.consumed < FUEL);
+        assert!(cancelled.poisoned.get());
+        let expired = run(QUANTUM, 1, 2);
+        assert_eq!((expired.status, expired.slices), (EPOCH_DEADLINE, 2));
+        assert_eq!(expired.consumed, cancelled.consumed);
+        assert_eq!((expired.resources, expired.lends), (1, 1));
+        assert!(expired.poisoned.get());
+    }
+
+    #[test]
     fn component_text_registers_and_executes_the_plugin_world() {
         for text in [BLOB_PLUGIN, &split_blob_adapters()] {
             let mut hosts = Hosts::new(text, 4);

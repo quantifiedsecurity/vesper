@@ -128,6 +128,11 @@
 //! `PluginCall::deadline` to disable the epoch limit.
 //! It returns the event count. A short trace buffer yields `BOUNDS`.
 //!
+//! `wasm_run_isolated` runs one scheduled request in a fresh host. It
+//! cancels when `max_slices` is reached, destroys the instance and returns
+//! the execution outcome with the counts of reclaimed resources and
+//! outstanding lends. `PREEMPTED` here means a terminal cancellation.
+//!
 //! The plugin-kv and handles worlds accept binary or UTF-8 component text.
 //! `wasm_kv` takes the plugin-kv component, either `run` or
 //! `set-level`, a single argument, call fuel, the host's low and high
@@ -150,7 +155,8 @@ pub use crate::binding::{
     TenantRings,
     repr::{
         BatchState, BlobSlot, FilterMetrics, HandleRun, JournalRun, KvRun, PluginCall, PluginEvent,
-        PluginRejection, PluginRequest, PluginState, RingLease, ScheduleResult, WasmRun,
+        PluginExit, PluginRejection, PluginRequest, PluginState, RingLease, ScheduleResult,
+        WasmRun,
     },
     wasm_add_filter, wasm_admit, wasm_apply_filter, wasm_attach_core, wasm_attach_member,
     wasm_attach_pair, wasm_call, wasm_call_handles, wasm_call_kv, wasm_cancel, wasm_component_text,
@@ -160,11 +166,11 @@ pub use crate::binding::{
     wasm_kv, wasm_kv_capacity, wasm_lease_slot, wasm_link_core, wasm_link_libraries,
     wasm_open_core, wasm_open_handles, wasm_open_kv, wasm_play_journal, wasm_plugin, wasm_poll,
     wasm_progress, wasm_read_global, wasm_read_member, wasm_record_journal,
-    wasm_register_component, wasm_release_slot, wasm_replay, wasm_schedule, wasm_share_memory,
-    wasm_share_table, wasm_start_kv, wasm_state, wasm_take_rejections, wasm_tenant_add,
-    wasm_tenant_apply, wasm_tenant_free, wasm_tenant_id, wasm_tenant_lease, wasm_tenant_metrics,
-    wasm_tenant_read, wasm_tenant_release, wasm_tenant_remove, wasm_tenant_rings,
-    wasm_tenant_write, wasm_validate_core, wasm_values,
+    wasm_register_component, wasm_release_slot, wasm_replay, wasm_run_isolated, wasm_schedule,
+    wasm_share_memory, wasm_share_table, wasm_start_kv, wasm_state, wasm_take_rejections,
+    wasm_tenant_add, wasm_tenant_apply, wasm_tenant_free, wasm_tenant_id, wasm_tenant_lease,
+    wasm_tenant_metrics, wasm_tenant_read, wasm_tenant_release, wasm_tenant_remove,
+    wasm_tenant_rings, wasm_tenant_write, wasm_validate_core, wasm_values,
 };
 
 /// Blob host operations that can report table rejections.

@@ -1,0 +1,274 @@
+// A raw RingLease can cross the port ABI. A Vesper caller keeps this
+// obligation and borrows it for each access until the slot is released.
+use self::{
+    FilterRing, TenantRings, RingLease, WasmRun, GRANT_BYTES, wasm_lease_slot, wasm_release_slot,
+    wasm_apply_filter, wasm_tenant_lease, wasm_tenant_release, wasm_tenant_apply, wasm_tenant_write,
+    wasm_tenant_read, wasm_filter_ring, wasm_tenant_rings, wasm_tenant_add, wasm_tenant_remove
+};
+use self::binary::{TENANT_BUSY};
+use self::ring::{FOREIGN_LEASE, tenant_index, verify_slot};
+
+pub copy struct Image {}
+pub copy struct Private {}
+
+pub linear struct Lease[Kind] {
+    tenant: u64,
+    token: RingLease
+}
+
+pub linear struct Refused[Kind] {
+    pub status: u64,
+    pub lease: Lease[Kind]
+}
+
+pub fn tenant[Kind](in lease: Lease[Kind]) -> u64 {
+    lease.tenant
+}
+
+pub fn slot[Kind](in lease: Lease[Kind]) -> u64 {
+    lease.token.slot
+}
+
+pub fn grant_offset(in lease: Lease[Image]) -> u64 {
+    lease.token.payload -% GRANT_BYTES
+}
+
+pub fn capacity[Kind](in lease: Lease[Kind]) -> u64 {
+    lease.token.capacity
+}
+
+pub fn payload(in lease: Lease[Image]) -> u64 {
+    lease.token.payload
+}
+
+pub fn acquire(inout ring: FilterRing, tenant: u64) -> Lease[Image] eff [Fail[u64]] {
+    let token = wasm_lease_slot(inout ring, tenant);
+    Lease { tenant, token }
+}
+
+pub fn acquire_private(inout rings: TenantRings, tenant: u64) -> Lease[Private] eff [Fail[u64]] {
+    let token = wasm_tenant_lease(inout rings, tenant);
+    Lease { tenant, token }
+}
+
+pub fn apply(
+    inout ring: FilterRing,
+    in lease: Lease[Image],
+    inout image: Slice[u8],
+    length: u64,
+    schema: u32,
+    timestamp: u64
+) -> WasmRun eff [Fail[u64]] {
+    wasm_apply_filter(inout ring, lease.tenant, lease.token, inout image, length, schema, timestamp)
+}
+
+pub fn apply_private(
+    inout rings: TenantRings,
+    in lease: Lease[Private],
+    length: u64,
+    schema: u32,
+    timestamp: u64
+) -> WasmRun eff [Fail[u64]] {
+    wasm_tenant_apply(inout rings, lease.tenant, lease.token, length, schema, timestamp)
+}
+
+pub fn write(
+    inout rings: TenantRings,
+    in lease: Lease[Private],
+    in bytes: Slice[u8]
+) eff [Fail[u64]] {
+    wasm_tenant_write(inout rings, lease.tenant, lease.token, in bytes)
+}
+
+pub fn read(
+    in rings: TenantRings,
+    in lease: Lease[Private],
+    grant: bool,
+    inout bytes: Slice[u8]
+) eff [Fail[u64]] {
+    wasm_tenant_read(in rings, lease.tenant, lease.token, grant, inout bytes)
+}
+
+fn discharge[Kind](sink lease: Lease[Kind]) {
+    let Lease { tenant: _, token: _ } = lease;
+}
+
+fn finish[Kind](sink lease: Lease[Kind], result: Result[u64, u64]) -> Result[u64, Refused[Kind]] {
+    match result {
+        Result::Ok(count) => {
+            discharge(sink lease);
+            Result::Ok(count)
+        },
+        Result::Err(status) => Result::Err(Refused { status, lease }),
+    }
+}
+
+pub fn release(inout ring: FilterRing, sink lease: Lease[Image]) -> Result[u64, Refused[Image]] {
+    let result: Result[u64, u64] = handle Fail[u64] in {
+        wasm_release_slot(inout ring, lease.tenant, lease.token)
+    } with {
+        return count => Result::Ok(count),
+        raise(status, _) => Result::Err(status),
+    };
+    finish(sink lease, result)
+}
+
+pub fn release_private(
+    inout rings: TenantRings,
+    sink lease: Lease[Private]
+) -> Result[u64, Refused[Private]] {
+    let result: Result[u64, u64] = handle Fail[u64] in {
+        wasm_tenant_release(inout rings, lease.tenant, lease.token)
+    } with {
+        return count => Result::Ok(count),
+        raise(status, _) => Result::Err(status),
+    };
+    finish(sink lease, result)
+}
+
+// Removing a tenant revokes its slots. Re-registering that tenant cannot
+// revive the old lease because serials are unique across the collection.
+pub fn forget_revoked(
+    in rings: TenantRings,
+    sink lease: Lease[Private]
+) -> Result[(), Refused[Private]] {
+    if rings.issuer != lease.token.issuer {
+        return Result::Err(Refused { status: FOREIGN_LEASE, lease });
+    }
+    let index = tenant_index(in rings.images.as_slice(), lease.tenant);
+    if let Option::Some(image) = rings.images.try_get(index) {
+        let status = handle Fail[u64] in {
+            verify_slot(in image.ring, lease.tenant, lease.token);
+            TENANT_BUSY
+        } with {
+            return live => live,
+            raise(code, _) => code,
+        };
+        if status != FOREIGN_LEASE {
+            return Result::Err(Refused { status, lease });
+        }
+    }
+    discharge(sink lease);
+    Result::Ok(())
+}
+
+test {
+    fn shared() -> bool eff [Fail[u64]] {
+        let mut a = wasm_filter_ring(1, 1, 64, true);
+        let mut b = wasm_filter_ring(2, 1, 64, true);
+        let item = acquire(inout a, 7);
+        let rejected = match release(inout b, sink item) {
+            Result::Ok(_) => return false,
+            Result::Err(err) => err,
+        };
+        let Refused { status, lease } = rejected;
+        let intact = capacity(in lease) +% payload(in lease) == 64
+            && tenant(in lease) == 7
+            && slot(in lease) == 0
+            && grant_offset(in lease) == 0;
+        match release(inout a, sink lease) {
+            Result::Ok(count) => count == 1 && intact && status == FOREIGN_LEASE,
+            Result::Err(err) => failed(sink err),
+        }
+    }
+
+    fn failed[T](sink rejection: Refused[T]) -> bool {
+        let Refused { status: _, lease } = rejection;
+        discharge(sink lease);
+        false
+    }
+
+    fn test_wrong_ring_preserves_the_slot_for_release() -> bool {
+        handle Fail[u64] in {
+            shared()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn add(inout rings: TenantRings) eff [Fail[u64]] {
+        let text = "(module (import \"nexus\" \"ring\" (memory 1)) (func (export \"filter\") (param i32) (result i32) i32.const 0))";
+        let _ = wasm_tenant_add(inout rings, 7, 1, 64, in text.as_bytes(), 100);
+    }
+
+    fn exchange(inout rings: TenantRings, in lease: Lease[Private]) -> bool {
+        handle Fail[u64] in {
+            let mut bytes = ChunkSeq::new[u8]();
+            bytes.push(42);
+            write(inout rings, in lease, in bytes.as_slice());
+            bytes.try_set(0, 0);
+            read(in rings, in lease, false, inout bytes.as_slice_mut());
+            let applied = apply_private(inout rings, in lease, 0, 0, 0);
+            applied.status == 0 && bytes.try_get(0).unwrap_or(0) == 42
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn replace(inout rings: TenantRings) -> Result[Lease[Private], u64] {
+        handle Fail[u64] in {
+            if wasm_tenant_remove(inout rings, 7) != 1 {
+                Fail::raise(TENANT_BUSY);
+            }
+            add(inout rings);
+            acquire_private(inout rings, 7)
+        } with {
+            return lease => Result::Ok(lease),
+            raise(status, _) => Result::Err(status),
+        }
+    }
+
+    fn retire(inout rings: TenantRings, sink old: Lease[Private]) -> bool {
+        let rejected = match release_private(inout rings, sink old) {
+            Result::Ok(_) => return false,
+            Result::Err(err) => err,
+        };
+        let Refused { status, lease } = rejected;
+        match forget_revoked(in rings, sink lease) {
+            Result::Ok(_) => status == FOREIGN_LEASE,
+            Result::Err(err) => failed(sink err),
+        }
+    }
+
+    fn private() -> bool eff [Fail[u64]] {
+        let mut rings = wasm_tenant_rings(1);
+        let other = wasm_tenant_rings(2);
+        add(inout rings);
+        let item = acquire_private(inout rings, 7);
+        let first = match forget_revoked(in other, sink item) {
+            Result::Ok(_) => return false,
+            Result::Err(err) => err,
+        };
+        let Refused { status: foreign, lease: original } = first;
+        let second = match forget_revoked(in rings, sink original) {
+            Result::Ok(_) => return false,
+            Result::Err(err) => err,
+        };
+        let Refused { status, lease } = second;
+        let applied = exchange(inout rings, in lease);
+        let next = match replace(inout rings) {
+            Result::Ok(item) => item,
+            Result::Err(_) => {
+                discharge(sink lease);
+                return false;
+            },
+        };
+        let retired = retire(inout rings, sink lease);
+        let free = match release_private(inout rings, sink next) {
+            Result::Ok(count) => count == 1,
+            Result::Err(err) => failed(sink err),
+        };
+        foreign == FOREIGN_LEASE && status == TENANT_BUSY && applied && retired && free
+    }
+
+    fn test_teardown_revokes_only_leases_of_that_collection() -> bool {
+        handle Fail[u64] in {
+            private()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+}

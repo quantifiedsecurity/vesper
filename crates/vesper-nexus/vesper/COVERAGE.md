@@ -31,6 +31,10 @@ The counts are for the original suites. A row describes every original case in t
 
 ## Additional differential coverage
 
+The [checked instance lifecycle](src/lifecycle.ves) tests colliding live IDs in different hosts, rejection before admission, destruction while scheduled, cancellation, retry and stale requests. `wasm_run_isolated` uses that API in the native candidate. The component tests compare output, fuel, poison state and reclamation against the Wasmtime host and check cancellation while a lend is outstanding.
+
+The [linear lease tests](src/leases.ves) check a wrong-ring release, read and write through a borrowed private lease, filter execution, refusal to discard a live or foreign lease, and teardown followed by tenant and slot reuse. The Rust ABI still passes raw lease tokens.
+
 [Core interpreter tests](../tests/interpreter.rs) run the pinned core scripts, including SIMD, GC, exceptions, typed references, linking, multi-memory and memory64. They compare results, memory, traps and fuel against Wasmtime under the bounds in the guide. Every validation-only module and each stack-exhaustion fuel exception is accounted for separately.
 
 The original component texts are `BLOB_PLUGIN`, `KV_GUEST`, `CTOR_THEN_TRAP` and `CTOR_NO_RUN`. A new guest exercises all three exports of the handles world against its generated host bindings. A stateful component with memory, a table, an active data segment and a start function runs directly from text, from the Vesper binary and from the Rust binary. The test compares one-shot results, fuel, resumable jobs and the full scheduling trace. The suite also checks persistent guest state, startup rollback, private tables, resource transfer, the full KV store fixture with cursors, and resumable batches of different compiled guests. Acceptance of these worlds does not imply support for arbitrary nested components or all canonical ABI options.

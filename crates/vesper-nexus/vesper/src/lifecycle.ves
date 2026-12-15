@@ -1,0 +1,301 @@
+// Checked lifetime for a component in a shared plugin registry. A live
+// instance is consumed only by successful destruction. The host chooses
+// a distinct issuer for each registry whose instances may overlap.
+use self::{
+    PluginHost, PluginState, PluginEvent, PluginRequest, PluginCall, PluginExit, BatchState,
+    WasmRun, wasm_host, wasm_register_component, wasm_instantiate_component, wasm_state,
+    wasm_destroy, wasm_admit, wasm_progress, wasm_dispatch, wasm_cancel, wasm_call
+};
+use self::binary::{CONFIG, PREEMPTED, BATCH_ACTIVE, FINISHED};
+use self::schedule::{MAX_JOBS};
+
+pub const FOREIGN_INSTANCE: u64 = 36;
+pub const PRIMARY: u64 = 0;
+
+pub struct Registry {
+    issuer: u64,
+    host: PluginHost
+}
+
+pub linear struct Live {
+    issuer: u64,
+    id: u64
+}
+
+pub linear struct DestroyRefused {
+    pub status: u64,
+    pub live: Live
+}
+
+pub copy struct Request {
+    issuer: u64,
+    call: PluginRequest
+}
+
+pub fn open(issuer: u64, in bytes: Slice[u8], capacity: u64) -> Registry eff [Fail[u64]] {
+    Registry { issuer, host: wasm_host(in bytes, capacity) }
+}
+
+pub fn register(inout registry: Registry, in bytes: Slice[u8]) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        wasm_register_component(inout registry.host, in bytes)
+    } with {
+        return component => Result::Ok(component),
+        raise(status, _) => Result::Err(status),
+    }
+}
+
+pub fn instantiate(
+    inout registry: Registry,
+    component: u64,
+    tenant: u64,
+    budget: u64
+) -> Result[Live, u64] {
+    let issuer = registry.issuer;
+    handle Fail[u64] in {
+        wasm_instantiate_component(inout registry.host, component, tenant, budget)
+    } with {
+        return id => Result::Ok(Live { issuer, id }),
+        raise(status, _) => Result::Err(status),
+    }
+}
+
+pub fn call(inout registry: Registry, in live: Live, scenario: u32, arg: u64) -> WasmRun {
+    if registry.issuer != live.issuer {
+        return WasmRun { status: FOREIGN_INSTANCE, value: 0, consumed: 0 };
+    }
+    wasm_call(inout registry.host, live.id, scenario, arg)
+}
+
+pub fn inspect(in registry: Registry, in live: Live) -> Result[PluginState, u64] {
+    if registry.issuer != live.issuer {
+        return Result::Err(FOREIGN_INSTANCE);
+    }
+    handle Fail[u64] in {
+        wasm_state(in registry.host, live.id)
+    } with {
+        return state => Result::Ok(state),
+        raise(status, _) => Result::Err(status),
+    }
+}
+
+pub fn destroy(inout registry: Registry, sink live: Live) -> Result[PluginState, DestroyRefused] {
+    if registry.issuer != live.issuer {
+        return Result::Err(DestroyRefused { status: FOREIGN_INSTANCE, live });
+    }
+    let result: Result[PluginState, u64] = handle Fail[u64] in {
+        wasm_destroy(inout registry.host, live.id)
+    } with {
+        return state => Result::Ok(state),
+        raise(status, _) => Result::Err(status),
+    };
+    match result {
+        Result::Ok(state) => {
+            let Live { issuer: _, id: _ } = live;
+            Result::Ok(state)
+        },
+        Result::Err(status) => Result::Err(DestroyRefused { status, live }),
+    }
+}
+
+pub fn request(in live: Live, scenario: u64, arg: u64, quantum: u64, deadline: u64) -> Request {
+    Request {
+        issuer: live.issuer,
+        call: PluginRequest { id: live.id, scenario, arg, quantum, deadline }
+    }
+}
+
+pub fn admit(inout registry: Registry, in requests: Slice[Request]) -> Result[u64, u64] {
+    if requests.len() > MAX_JOBS {
+        return Result::Err(CONFIG);
+    }
+    let mut calls = ChunkSeq::with_capacity[PluginRequest](requests.len());
+    for i in 0..requests.len() {
+        if let Option::Some(entry) = requests.try_get(i) {
+            if entry.issuer != registry.issuer {
+                return Result::Err(FOREIGN_INSTANCE);
+            }
+            calls.push(entry.call);
+        }
+    }
+    handle Fail[u64] in {
+        wasm_admit(inout registry.host, in calls.as_slice())
+    } with {
+        return count => Result::Ok(count),
+        raise(status, _) => Result::Err(status),
+    }
+}
+
+pub fn dispatch(inout registry: Registry, job: u64) -> Result[PluginEvent, u64] {
+    handle Fail[u64] in {
+        wasm_dispatch(inout registry.host, job)
+    } with {
+        return event => Result::Ok(event),
+        raise(status, _) => Result::Err(status),
+    }
+}
+
+pub fn progress(in registry: Registry) -> BatchState {
+    wasm_progress(in registry.host)
+}
+
+pub fn cancel(inout registry: Registry) -> u64 {
+    wasm_cancel(inout registry.host)
+}
+
+fn empty(status: u64) -> PluginExit {
+    PluginExit { status, value: 0, slices: 0, consumed: 0, poisoned: false, resources: 0, lends: 0 }
+}
+
+// The registry and all tickets stay inside this call. A slice limit
+// cancels a partially run guest and still reclaims every host resource.
+const LOCAL_ISSUER: u64 = 1;
+const ONLY_JOB: u64 = 0;
+
+pub fn run(in bytes: Slice[u8], capacity: u64, job: PluginCall, max_slices: u64) -> PluginExit {
+    let opened: Result[Registry, u64] = handle Fail[u64] in {
+        open(LOCAL_ISSUER, in bytes, capacity)
+    } with {
+        return host => Result::Ok(host),
+        raise(status, _) => Result::Err(status),
+    };
+    let mut registry = match opened {
+        Result::Ok(host) => host,
+        Result::Err(status) => return empty(status),
+    };
+    let live = match instantiate(inout registry, PRIMARY, job.tenant, job.budget) {
+        Result::Ok(item) => item,
+        Result::Err(status) => return empty(status),
+    };
+    let mut calls = ChunkSeq::new[Request]();
+    calls.push(request(in live, job.scenario, job.arg, job.quantum, job.deadline));
+    let mut result = empty(PREEMPTED);
+    match admit(inout registry, in calls.as_slice()) {
+        Result::Err(status) => result.status = status,
+        Result::Ok(_) => {
+            while result.slices < max_slices && result.status == PREEMPTED {
+                match dispatch(inout registry, ONLY_JOB) {
+                    Result::Ok(event) => {
+                        result.slices = event.slice;
+                        result.status = event.status;
+                        result.value = event.value;
+                    },
+                    Result::Err(status) => result.status = status,
+                }
+            }
+            let _ = cancel(inout registry);
+        },
+    }
+    match destroy(inout registry, sink live) {
+        Result::Ok(state) => {
+            result.consumed = state.consumed;
+            result.poisoned = state.poisoned;
+            result.resources = state.resources;
+            result.lends = state.lends;
+        },
+        Result::Err(rejected) => {
+            // The registry itself goes out of scope on this error. No
+            // caller retains access to its instance or backing tables.
+            let DestroyRefused { status, live: orphan } = rejected;
+            let Live { issuer: _, id: _ } = orphan;
+            result = empty(status);
+        },
+    }
+    result
+}
+
+test {
+    fn failed(sink refusal: DestroyRefused) -> bool {
+        let DestroyRefused { status: _, live } = refusal;
+        let Live { issuer: _, id: _ } = live;
+        false
+    }
+
+    fn cancel_active(inout host: Registry, sink running: Live) -> bool {
+        let mut calls = ChunkSeq::new[Request]();
+        calls.push(request(in running, 1, 0, 1, 5));
+        let started = match admit(inout host, in calls.as_slice()) {
+            Result::Ok(count) => count == 1 && progress(in host).remaining == 1,
+            Result::Err(_) => false,
+        };
+        let rejected = match destroy(inout host, sink running) {
+            Result::Ok(_) => return false,
+            Result::Err(err) => err,
+        };
+        let DestroyRefused { status, live } = rejected;
+        let preempted = match dispatch(inout host, 0) {
+            Result::Ok(event) => event.status == PREEMPTED,
+            Result::Err(_) => false,
+        };
+        let cancelled = cancel(inout host) == 1;
+        let poisoned = match inspect(in host, in live) {
+            Result::Ok(state) => state.poisoned,
+            Result::Err(_) => false,
+        };
+        let released = match destroy(inout host, sink live) {
+            Result::Ok(state) => state.poisoned && state.consumed > 0,
+            Result::Err(err) => failed(sink err),
+        };
+        let stale = match admit(inout host, in calls.as_slice()) {
+            Result::Ok(_) => false,
+            Result::Err(code) => code == FINISHED,
+        };
+        started && status == BATCH_ACTIVE && preempted && cancelled && poisoned && released && stale
+    }
+
+    fn collision(inout a: Registry, inout b: Registry, sink item: Live) -> bool {
+        let foreign = call(inout b, in item, 0, 42);
+        let mut calls = ChunkSeq::new[Request]();
+        calls.push(request(in item, 0, 42, 5, 5));
+        let blocked = match admit(inout b, in calls.as_slice()) {
+            Result::Ok(_) => false,
+            Result::Err(status) => status == FOREIGN_INSTANCE && progress(in b).remaining == 0,
+        };
+        let rejected = match destroy(inout b, sink item) {
+            Result::Ok(_) => return false,
+            Result::Err(err) => err,
+        };
+        let DestroyRefused { status, live } = rejected;
+        let released = cancel_active(inout a, sink live);
+        foreign.status == FOREIGN_INSTANCE && blocked && status == FOREIGN_INSTANCE && released
+    }
+
+    fn exercise() -> bool eff [Fail[u64]] {
+        let text = "(component (core module $m (func (export \"run\") (param i32 i64) (result i64) (if (local.get 0) (then (loop $l (br $l)))) (local.get 1))) (core instance $i (instantiate $m)) (func (export \"run\") (param \"scenario\" u32) (param \"arg\" u64) (result s64) (canon lift (core func $i \"run\"))))";
+        let mut a = open(1, in text.as_bytes(), 1);
+        let mut b = open(2, in text.as_bytes(), 1);
+        let component = match register(inout b, in text.as_bytes()) {
+            Result::Ok(index) => index,
+            Result::Err(_) => return false,
+        };
+        let one = match instantiate(inout a, PRIMARY, 7, 100) {
+            Result::Ok(item) => item,
+            Result::Err(_) => return false,
+        };
+        let two = match instantiate(inout b, component, 7, 100) {
+            Result::Ok(item) => item,
+            Result::Err(_) => {
+                let Live { issuer: _, id: _ } = one;
+                return false;
+            },
+        };
+        let same = one.id == two.id;
+        let isolated = collision(inout a, inout b, sink one);
+        let outcome = call(inout b, in two, 0, 42);
+        match destroy(inout b, sink two) {
+            Result::Ok(state) => {
+                same && isolated && !state.poisoned && outcome.status == 0 && outcome.value == 42
+            },
+            Result::Err(err) => failed(sink err),
+        }
+    }
+
+    fn test_live_ids_are_scoped_and_survive_refused_teardown() -> bool {
+        handle Fail[u64] in {
+            exercise()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+}
