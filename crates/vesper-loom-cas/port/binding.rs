@@ -7,10 +7,10 @@ use vesper_port_abi::Abi;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum vesper__loom_2cas_2codec__DrvErr {
-    BadMagic,
+    DrvBadMagic,
     UnsupportedSchema,
-    Truncated,
-    TrailingBytes,
+    DrvTruncated,
+    DrvTrailingBytes,
     SourceOutputDomain,
     UnknownDomain,
     InvalidLabel,
@@ -26,16 +26,16 @@ impl Abi for vesper__loom_2cas_2codec__DrvErr {
     const WORDS: usize = 1;
     fn put(&self, out: &mut [u64]) {
         match self {
-            vesper__loom_2cas_2codec__DrvErr::BadMagic => {
+            vesper__loom_2cas_2codec__DrvErr::DrvBadMagic => {
                 out[0] = 0;
             }
             vesper__loom_2cas_2codec__DrvErr::UnsupportedSchema => {
                 out[0] = 1;
             }
-            vesper__loom_2cas_2codec__DrvErr::Truncated => {
+            vesper__loom_2cas_2codec__DrvErr::DrvTruncated => {
                 out[0] = 2;
             }
-            vesper__loom_2cas_2codec__DrvErr::TrailingBytes => {
+            vesper__loom_2cas_2codec__DrvErr::DrvTrailingBytes => {
                 out[0] = 3;
             }
             vesper__loom_2cas_2codec__DrvErr::SourceOutputDomain => {
@@ -69,10 +69,10 @@ impl Abi for vesper__loom_2cas_2codec__DrvErr {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => vesper__loom_2cas_2codec__DrvErr::BadMagic,
+            0 => vesper__loom_2cas_2codec__DrvErr::DrvBadMagic,
             1 => vesper__loom_2cas_2codec__DrvErr::UnsupportedSchema,
-            2 => vesper__loom_2cas_2codec__DrvErr::Truncated,
-            3 => vesper__loom_2cas_2codec__DrvErr::TrailingBytes,
+            2 => vesper__loom_2cas_2codec__DrvErr::DrvTruncated,
+            3 => vesper__loom_2cas_2codec__DrvErr::DrvTrailingBytes,
             4 => vesper__loom_2cas_2codec__DrvErr::SourceOutputDomain,
             5 => vesper__loom_2cas_2codec__DrvErr::UnknownDomain,
             6 => vesper__loom_2cas_2codec__DrvErr::InvalidLabel,

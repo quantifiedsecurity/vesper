@@ -252,10 +252,10 @@ fn drv_error(e: DrvErr, info: u64, label: impl FnOnce() -> String) -> Derivation
     use DrvErr as E;
     let field = || FIELDS[(info >> 32) as usize];
     match e {
-        E::BadMagic => DerivationError::BadMagic,
+        E::DrvBadMagic => DerivationError::BadMagic,
         E::UnsupportedSchema => DerivationError::UnsupportedSchema(info as u32),
-        E::Truncated => DerivationError::Truncated,
-        E::TrailingBytes => DerivationError::TrailingBytes,
+        E::DrvTruncated => DerivationError::Truncated,
+        E::DrvTrailingBytes => DerivationError::TrailingBytes,
         E::SourceOutputDomain => DerivationError::SourceOutputDomain,
         E::UnknownDomain => DerivationError::UnknownDomain(info as u8),
         E::InvalidLabel => {
