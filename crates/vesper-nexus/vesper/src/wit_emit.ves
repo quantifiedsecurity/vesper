@@ -1,0 +1,500 @@
+// Lower selected interfaces to capability rows and the guest's export
+// traits. Operations sharing a resource synthesize one destructor.
+use self::wit::{
+    Document, Scope, Member, parse, item, scope, find_scope, check, ident, expect, eat, UNSUPPORTED,
+    TOO_LARGE, COLLISION, USE, IMPORT, EXPORT, IMPORT_FUNC, EXPORT_FUNC, RESOURCE, FUNCTION, STATIC,
+    CONSTRUCTOR, METHOD, DASH, CLOSE, UNDERSCORE, COMMA, COLON, LPAREN, RPAREN, ALIAS, MAX_OUTPUT,
+    full_name
+};
+use self::wit_types::{
+    Names, names, claim, raw, text, docs, camel, snake, definition, value_type, COPY, LINEAR,
+    BORROW, UNDEFINED, TYPE_SPACE, EXPORT_SPACE, lookup, declaration_order, visible
+};
+
+const INDENT: Str = "    ";
+
+pub struct Plan {
+    imports: ChunkSeq[u64],
+    exports: ChunkSeq[u64],
+    modes: ChunkSeq[u8],
+    declarations: ChunkSeq[u64],
+    claims: Names,
+    row: ChunkSeq[u8],
+    output: ChunkSeq[u8]
+}
+
+// A world can both import and export an interface. A use in an
+// exported interface must consistently resolve to one side of that pair.
+copy struct Dependency {
+    import_requested: bool,
+    export_requested: bool,
+    imported: bool,
+    exported: bool,
+    required: bool,
+    visiting: bool
+}
+
+fn dependency(in graph: ChunkSeq[Dependency], id: u64) -> Dependency eff [Fail[u64]] {
+    match graph.try_get(id) {
+        Option::Some(d) => d,
+        Option::None => Fail::raise(COLLISION),
+    }
+}
+
+fn visit(
+    in b: Slice[u8],
+    in doc: Document,
+    id: u64,
+    exporting: bool,
+    from_export: bool,
+    inout graph: ChunkSeq[Dependency],
+    inout p.{imports, exports}: Plan
+) eff [Fail[u64]] {
+    let mut d = dependency(in graph, id);
+    check(!d.visiting);
+    let expose = exporting && d.export_requested;
+    let require = from_export && !expose;
+    check(!(expose && d.required) && !(require && d.exported));
+    if (expose && d.exported) || (require && d.required) || (!from_export && d.imported) {
+        return;
+    }
+    d.visiting = true;
+    graph.try_set(id, d);
+    let s = scope(in doc, id);
+    for i in s.members.pos..s.members.end {
+        let m = item(in doc, i);
+        if m.kind == USE {
+            let target = find_scope(in b, in doc, m.prefix);
+            visit(in b, in doc, target, expose, from_export, inout graph, inout p);
+        }
+    }
+    d.visiting = false;
+    d.required = d.required || require;
+    if expose {
+        d.exported = true;
+        p.exports.push(id);
+    } else if !d.imported {
+        d.imported = true;
+        p.imports.push(id);
+    }
+    graph.try_set(id, d);
+}
+
+fn plan(in b: Slice[u8], in doc: Document) -> Plan eff [Fail[u64]] {
+    let mut p = Plan {
+        imports: ChunkSeq::new[u64](),
+        exports: ChunkSeq::new[u64](),
+        modes: ChunkSeq::new[u8](),
+        declarations: ChunkSeq::new[u64](),
+        claims: names(),
+        row: ChunkSeq::new[u8](),
+        output: ChunkSeq::new[u8]()
+    };
+    let mut graph = ChunkSeq::new[Dependency]();
+    for i in 0..doc.scopes.len() {
+        graph.push(Dependency {
+            import_requested: false,
+            export_requested: false,
+            imported: false,
+            exported: false,
+            required: false,
+            visiting: false
+        });
+    }
+    for i in 0..doc.items.len() {
+        p.modes.push(UNDEFINED);
+    }
+    let world = scope(in doc, doc.selected);
+    let mut imports = ChunkSeq::new[u64]();
+    let mut exports = ChunkSeq::new[u64]();
+    let mut root_exports = false;
+    for i in world.members.pos..world.members.end {
+        let m = item(in doc, i);
+        if m.kind == IMPORT || m.kind == EXPORT {
+            let id = find_scope(in b, in doc, m.name);
+            let mut d = dependency(in graph, id);
+            if m.kind == IMPORT {
+                if d.import_requested {
+                    return Fail::raise(COLLISION);
+                }
+                d.import_requested = true;
+                imports.push(id);
+            } else {
+                if d.export_requested {
+                    return Fail::raise(COLLISION);
+                }
+                d.export_requested = true;
+                exports.push(id);
+            }
+            graph.try_set(id, d);
+        }
+        root_exports = root_exports || m.kind == EXPORT_FUNC;
+    }
+    if root_exports {
+        p.exports.push(doc.selected);
+    }
+    // Named imports precede world types, then dependencies introduced
+    // only by exports. Types-only imports do not create a capability.
+    for id in imports.as_slice() {
+        visit(in b, in doc, id, false, false, inout graph, inout p);
+    }
+    for i in world.members.pos..world.members.end {
+        let m = item(in doc, i);
+        if m.kind == USE {
+            let target = find_scope(in b, in doc, m.prefix);
+            visit(in b, in doc, target, false, false, inout graph, inout p);
+        }
+    }
+    for id in exports.as_slice() {
+        visit(in b, in doc, id, true, true, inout graph, inout p);
+    }
+    p.imports.push(doc.selected);
+    p
+}
+
+fn ordered_members(in doc: Document, in p: Plan) -> ChunkSeq[u64] eff [Fail[u64]] {
+    let mut members = ChunkSeq::new[u64]();
+    let mut seen = ChunkSeq::new[bool]();
+    for i in 0..doc.scopes.len() {
+        seen.push(false);
+    }
+    for i in 0..(p.imports.len() +% p.exports.len()) {
+        let id = if i < p.imports.len() {
+            p.imports.try_get(i).unwrap_or(doc.selected)
+        } else {
+            p.exports.try_get(i -% p.imports.len()).unwrap_or(doc.selected)
+        };
+        if !seen.try_get(id).unwrap_or(true) {
+            seen.try_set(id, true);
+            let s = scope(in doc, id);
+            for j in s.members.pos..s.members.end {
+                members.push(j);
+            }
+        }
+    }
+    members
+}
+
+pub fn qualified(in b: Slice[u8], in doc: Document, s: Scope, inout dst: ChunkSeq[u8]) {
+    full_name(in b, in doc, s.name, inout dst);
+}
+
+pub fn label(in b: Slice[u8], in doc: Document, s: Scope, inout dst: ChunkSeq[u8]) {
+    if s.world {
+        text(inout dst, in "world `");
+        raw(in b, s.name, inout dst);
+    } else {
+        text(inout dst, in "interface `");
+        qualified(in b, in doc, s, inout dst);
+    }
+    text(inout dst, in "`");
+}
+
+fn resources(
+    in b: Slice[u8],
+    in doc: Document,
+    in members: Slice[u64],
+    inout p: Plan
+) eff [Fail[u64]] {
+    for i in members {
+        let m = item(in doc, i);
+        if m.kind != RESOURCE {
+            continue;
+        }
+        for j in 0..p.exports.len() {
+            if m.owner != doc.selected && p.exports.try_get(j).unwrap_or(doc.selected) == m.owner {
+                Fail::raise(UNSUPPORTED);
+            }
+        }
+        text(inout p.output, in "\n// Resource `");
+        raw(in b, m.name, inout p.output);
+        text(inout p.output, in "` of ");
+        label(in b, in doc, scope(in doc, m.owner), inout p.output);
+        text(inout p.output, in ".\n");
+        docs(in b, m.docs, in "", inout p.output);
+        text(inout p.output, in "linear struct ");
+        let start = p.output.len();
+        camel(in b, m.name, inout p.output);
+        claim(inout p.claims, TYPE_SPACE, in p.output[start..p.output.len()]);
+        text(inout p.output, in " {\n    rep_idx: u32,\n    generation: u32\n}\n");
+        p.modes.try_set(i, LINEAR);
+    }
+}
+
+fn op_name(in b: Slice[u8], m: Member, inout dst: ChunkSeq[u8]) {
+    if m.kind == METHOD || m.kind == STATIC || m.kind == CONSTRUCTOR {
+        snake(in b, m.prefix, false, inout dst);
+        dst.push(UNDERSCORE);
+        if m.kind == CONSTRUCTOR {
+            text(inout dst, in "new");
+        } else {
+            snake(in b, m.name, false, inout dst);
+        }
+    } else {
+        snake(in b, m.name, true, inout dst);
+    }
+}
+
+fn operation(
+    in b: Slice[u8],
+    in doc: Document,
+    m: Member,
+    s: Scope,
+    guest: bool,
+    inout p: Plan
+) eff [Fail[u64]] {
+    docs(in b, m.docs, in INDENT, inout p.output);
+    text(inout p.output, in "    fn ");
+    let start = p.output.len();
+    op_name(in b, m, inout p.output);
+    if guest {
+        let mut field = ChunkSeq::new[u8]();
+        if !s.world {
+            snake(in b, s.name, false, inout field);
+            field.push(UNDERSCORE);
+        }
+        field.extend(in p.output[start..p.output.len()]);
+        claim(inout p.claims, EXPORT_SPACE, in field.as_slice());
+    } else {
+        claim(inout p.claims, m.owner, in p.output[start..p.output.len()]);
+    }
+    let mut c = m.body;
+    expect(in doc, inout c, LPAREN);
+    p.output.push(LPAREN);
+    if guest {
+        text(inout p.output, in "in self");
+    }
+    let mut separator = guest;
+    let mut params = names();
+    if m.kind == METHOD {
+        if separator {
+            text(inout p.output, in ", ");
+        }
+        text(inout p.output, in "in ");
+        let pos = p.output.len();
+        snake(in b, m.prefix, true, inout p.output);
+        claim(inout params, TYPE_SPACE, in p.output[pos..p.output.len()]);
+        text(inout p.output, in ": ");
+        camel(in b, m.prefix, inout p.output);
+        separator = true;
+    }
+    let mut ty = ChunkSeq::new[u8]();
+    loop {
+        if eat(in doc, inout c, RPAREN) {
+            break;
+        }
+        let param = ident(in doc, inout c);
+        expect(in doc, inout c, COLON);
+        ty.clear();
+        let mode = value_type(in b, in doc, m.owner, in p.modes.as_slice(), inout c, inout ty);
+        if separator {
+            text(inout p.output, in ", ");
+        }
+        if mode == BORROW {
+            text(inout p.output, in "in ");
+        } else if mode != COPY {
+            text(inout p.output, in "sink ");
+        }
+        let pos = p.output.len();
+        snake(in b, param, true, inout p.output);
+        claim(inout params, TYPE_SPACE, in p.output[pos..p.output.len()]);
+        text(inout p.output, in ": ");
+        p.output.extend(in ty.as_slice());
+        separator = true;
+        if !eat(in doc, inout c, COMMA) {
+            expect(in doc, inout c, RPAREN);
+            break;
+        }
+    }
+    p.output.push(RPAREN);
+    if m.kind == CONSTRUCTOR {
+        text(inout p.output, in " -> ");
+        camel(in b, m.prefix, inout p.output);
+    } else if eat(in doc, inout c, DASH) {
+        expect(in doc, inout c, CLOSE);
+        text(inout p.output, in " -> ");
+        let mode = value_type(
+            in b,
+            in doc,
+            m.owner,
+            in p.modes.as_slice(),
+            inout c,
+            inout p.output
+        );
+        if mode == BORROW {
+            Fail::raise(UNSUPPORTED);
+        }
+    }
+    check(c.pos == c.end);
+    if guest {
+        p.output.extend(in p.row.as_slice());
+    }
+    text(inout p.output, in ";\n");
+}
+
+fn destructor(in b: Slice[u8], m: Member, inout p: Plan) eff [Fail[u64]] {
+    text(inout p.output, in "    // Drops the handle; rejected while a borrow is live.\n    fn ");
+    let start = p.output.len();
+    snake(in b, m.name, false, inout p.output);
+    text(inout p.output, in "_drop");
+    claim(inout p.claims, m.owner, in p.output[start..p.output.len()]);
+    text(inout p.output, in "(sink ");
+    snake(in b, m.name, true, inout p.output);
+    text(inout p.output, in ": ");
+    camel(in b, m.name, inout p.output);
+    text(inout p.output, in ");\n");
+}
+
+fn block(in b: Slice[u8], in doc: Document, id: u64, guest: bool, inout p: Plan) eff [Fail[u64]] {
+    let s = scope(in doc, id);
+    if guest {
+        text(
+            inout p.output,
+            in if s.world {
+                "\n// Exports of "
+            } else {
+                "\n// Exported "
+            }
+        );
+        label(in b, in doc, s, inout p.output);
+        text(inout p.output, in ", implemented by the guest.\ntrait ");
+    } else {
+        text(inout p.output, in "\n// Capabilities imported from ");
+        label(in b, in doc, s, inout p.output);
+        text(inout p.output, in ".\n");
+        if !s.world {
+            docs(in b, s.docs, in "", inout p.output);
+        }
+        text(inout p.output, in "linear effect ");
+    }
+    let start = p.output.len();
+    camel(in b, s.name, inout p.output);
+    if s.world && !guest {
+        text(inout p.output, in "Imports");
+    }
+    if !s.world && guest {
+        text(inout p.output, in "Export");
+    }
+    claim(inout p.claims, TYPE_SPACE, in p.output[start..p.output.len()]);
+    if !guest {
+        if p.row.len() > 0 {
+            text(inout p.row, in ", ");
+        } else {
+            text(inout p.row, in " eff [");
+        }
+        p.row.extend(in p.output[start..p.output.len()]);
+    }
+    text(inout p.output, in " {\n");
+    for i in s.members.pos..s.members.end {
+        let m = item(in doc, i);
+        if m.kind == FUNCTION
+            || (!guest && m.kind >= CONSTRUCTOR && m.kind <= STATIC)
+            || (guest && m.kind == EXPORT_FUNC)
+            || (!guest && m.kind == IMPORT_FUNC)
+        {
+            operation(in b, in doc, m, s, guest, inout p);
+            if p.output.len() > MAX_OUTPUT {
+                Fail::raise(TOO_LARGE);
+            }
+        }
+    }
+    if !guest {
+        for i in s.members.pos..s.members.end {
+            let m = item(in doc, i);
+            if m.kind == RESOURCE {
+                destructor(in b, m, inout p);
+            }
+        }
+    }
+    text(inout p.output, in "}\n");
+}
+
+pub fn generate(in b: Slice[u8], in world: Str) -> ChunkSeq[u8] eff [Fail[u64]] {
+    let doc = parse(in b, in world);
+    let p = prepare(in b, in doc);
+    p.output
+}
+
+fn lower_declaration(
+    in b: Slice[u8],
+    in doc: Document,
+    i: u64,
+    inout modes: ChunkSeq[u8],
+    inout claims: Names,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let m = item(in doc, i);
+    if m.kind == ALIAS {
+        let mut c = m.body;
+        let mut alias = ChunkSeq::new[u8]();
+        let mode = value_type(in b, in doc, m.owner, in modes.as_slice(), inout c, inout alias);
+        check(c.pos == c.end);
+        modes.try_set(i, mode);
+    } else {
+        let mode = definition(in b, in doc, m, in modes.as_slice(), inout claims, inout dst);
+        modes.try_set(i, mode);
+    }
+}
+
+pub fn prepare(in b: Slice[u8], in doc: Document) -> Plan eff [Fail[u64]] {
+    let selected = scope(in doc, doc.selected);
+    let mut p = plan(in b, in doc);
+    text(inout p.output, in "// Generated by vesper-nexus from WIT world `");
+    qualified(in b, in doc, selected, inout p.output);
+    text(
+        inout p.output,
+        in "`. Do not edit.\n// WIT own<T> is a linear handle passed `sink`; borrow<T> is an `in` projection.\n"
+    );
+    docs(in b, selected.docs, in "", inout p.output);
+    let members = ordered_members(in doc, in p);
+    resources(in b, in doc, in members.as_slice(), inout p);
+    for i in members.as_slice() {
+        let m = item(in doc, i);
+        if m.kind == USE {
+            let id = lookup(in b, in doc, m.owner, m.name);
+            check(id < doc.items.len());
+        }
+    }
+    let order = declaration_order(in b, in doc, in members.as_slice());
+    p.declarations = visible(
+        in b,
+        in doc,
+        in order.as_slice(),
+        in p.imports.as_slice(),
+        in p.exports.as_slice()
+    );
+    for i in p.declarations.as_slice() {
+        lower_declaration(in b, in doc, i, inout p.modes, inout p.claims, inout p.output);
+    }
+    // Keep the validation of unreferenced declarations separate from
+    // the names and bytes visible in the generated API.
+    for i in order.as_slice() {
+        if p.modes.try_get(i).unwrap_or(UNDEFINED) == UNDEFINED {
+            let mut hidden = names();
+            let mut scratch = ChunkSeq::new[u8]();
+            lower_declaration(in b, in doc, i, inout p.modes, inout hidden, inout scratch);
+        }
+    }
+    for i in 0..p.imports.len() {
+        let id = p.imports.try_get(i).unwrap_or(doc.selected);
+        let s = scope(in doc, id);
+        for j in s.members.pos..s.members.end {
+            let kind = item(in doc, j).kind;
+            if kind == RESOURCE || kind == IMPORT_FUNC || kind == FUNCTION {
+                block(in b, in doc, id, false, inout p);
+                break;
+            }
+        }
+    }
+    if p.row.len() > 0 {
+        text(inout p.row, in "]");
+    }
+    for i in 0..p.exports.len() {
+        let id = p.exports.try_get(i).unwrap_or(doc.selected);
+        block(in b, in doc, id, true, inout p);
+    }
+    if p.output.len() > MAX_OUTPUT {
+        return Fail::raise(TOO_LARGE);
+    }
+    p
+}

@@ -64,6 +64,275 @@ const OUT_OF_BOUNDS_WAT: &str = r#"
 )
 "#;
 
+#[cfg(all(feature = "component-host", not(target_arch = "wasm32")))]
+#[test]
+fn interpreter_matches_tenant_filters_across_full_images() {
+    use vesper_nexus::interpreter::{BOUNDS, OK, wasm_core};
+    use wasmtime::{Config, Engine, Instance, Memory, MemoryType, Module, Store, Trap};
+    let engine = Engine::new(Config::new().consume_fuel(true)).unwrap();
+    for text in [SPY_WAT, SCRIBBLE_WAT, OUT_OF_BOUNDS_WAT] {
+        let bytes = wat::parse_str(text).unwrap();
+        let module = Module::new(&engine, &bytes).unwrap();
+        for secret in [0_u64, SECRET] {
+            let mut store = Store::new(&engine, ());
+            store.set_fuel(FUEL).unwrap();
+            let memory = Memory::new(&mut store, MemoryType::new(1, None).unwrap()).unwrap();
+            let last = memory.data(&store).len() - size_of::<u64>();
+            memory
+                .write(&mut store, last, &secret.to_le_bytes())
+                .unwrap();
+            let mut image = memory.data(&store).to_vec();
+            let reference = Instance::new(&mut store, &module, &[memory.into()])
+                .unwrap()
+                .get_typed_func::<u32, u32>(&mut store, "filter")
+                .unwrap()
+                .call(&mut store, 0);
+            let actual = wasm_core(&bytes, "filter", &[0], &mut image, FUEL);
+            match reference {
+                Ok(value) => {
+                    assert_eq!(actual.status, OK);
+                    assert_eq!(actual.value, u64::from(value));
+                }
+                Err(error) => {
+                    assert_eq!(error.downcast_ref::<Trap>(), Some(&Trap::MemoryOutOfBounds));
+                    assert_eq!(actual.status, BOUNDS);
+                }
+            }
+            assert_eq!(actual.consumed, FUEL - store.get_fuel().unwrap());
+            assert!(memory.data(&store) == image);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod owned_images {
+    use super::*;
+    use vesper_nexus::interpreter as port;
+    use vesper_nexus::ring::GRANT_BYTES;
+
+    const ISSUER: u64 = 41;
+    const OTHER: u64 = 42;
+    const C: u64 = 3;
+
+    fn register(h: &mut port::TenantRings, tenant: u64, wat: &str) -> Result<u64, u64> {
+        port::wasm_tenant_add(
+            h,
+            tenant,
+            SLOTS.into(),
+            SLOT_BYTES.into(),
+            wat.as_bytes(),
+            FUEL,
+        )
+    }
+
+    #[test]
+    fn private_text_filters_match_the_binary_program() {
+        for source in [SPY_WAT, SCRIBBLE_WAT, OUT_OF_BOUNDS_WAT] {
+            let binary = wat::parse_str(source).unwrap();
+            let actual = port::wasm_filter_text(source.as_bytes()).unwrap();
+            assert!(binary.starts_with(&actual));
+            let mut h = port::wasm_tenant_rings(ISSUER);
+            assert_eq!(
+                port::wasm_tenant_add(&mut h, A, SLOTS.into(), SLOT_BYTES.into(), &binary, FUEL),
+                Ok(1)
+            );
+            assert_eq!(register(&mut h, B, source), Ok(2));
+            for tenant in [A, B] {
+                let lease = port::wasm_tenant_lease(&mut h, tenant).unwrap();
+                let _ = port::wasm_tenant_apply(&mut h, tenant, &lease, 0, 0, 0).unwrap();
+                port::wasm_tenant_release(&mut h, tenant, &lease).unwrap();
+            }
+            assert_eq!(
+                port::wasm_tenant_metrics(&h, A),
+                port::wasm_tenant_metrics(&h, B)
+            );
+        }
+    }
+
+    fn broker(issuer: u64, a: &str, b: &str) -> port::TenantRings {
+        let mut h = port::wasm_tenant_rings(issuer);
+        assert_eq!(register(&mut h, A, a), Ok(1));
+        assert_eq!(register(&mut h, B, b), Ok(2));
+        h
+    }
+
+    #[test]
+    fn private_filters_match_payload_grant_metrics_and_fuel() {
+        let mut rust = rings(FILTER_THRESHOLD_WAT, FILTER_EVEN_DOUBLE_WAT);
+        let mut h = broker(ISSUER, FILTER_THRESHOLD_WAT, FILTER_EVEN_DOUBLE_WAT);
+        let input = records(&[(1, 50), (2, 150), (3, 300), (4, 7)]);
+        let len = u32::try_from(input.len()).unwrap();
+        for tenant in [A, B, A, B] {
+            let token = port::wasm_tenant_lease(&mut h, tenant).unwrap();
+            let lease = rust.lease(tenant).unwrap();
+            port::wasm_tenant_write(&mut h, tenant, &token, &input).unwrap();
+            rust.payload_mut(tenant, &lease).unwrap()[..input.len()].copy_from_slice(&input);
+            let expected = rust.apply(tenant, &lease, len, 0x0201, 99).unwrap();
+            let actual =
+                port::wasm_tenant_apply(&mut h, tenant, &token, len.into(), 0x0201, 99).unwrap();
+            assert_eq!(
+                (actual.status, actual.value),
+                (port::OK, u64::from(expected))
+            );
+            let mut payload = vec![0; expected as usize];
+            port::wasm_tenant_read(&h, tenant, &token, false, &mut payload).unwrap();
+            assert_eq!(payload, rust.payload(tenant, &lease, expected).unwrap());
+            let mut grant = [0; GRANT_BYTES as usize];
+            port::wasm_tenant_read(&h, tenant, &token, true, &mut grant).unwrap();
+            let g = rust.read_grant(tenant, &lease).unwrap();
+            let mut expected_grant = Vec::new();
+            for word in [g.ring_offset, g.byte_len, g.schema_id, g.tenant_flags] {
+                expected_grant.extend(word.to_le_bytes());
+            }
+            expected_grant.extend(g.record_timestamp_ns.to_le_bytes());
+            assert_eq!(grant.as_slice(), expected_grant);
+            let metrics = port::wasm_tenant_metrics(&h, tenant).unwrap();
+            let reference = rust.metrics(tenant).unwrap();
+            assert_eq!(
+                (
+                    metrics.bytes_in,
+                    metrics.bytes_out,
+                    metrics.udf_invocations,
+                    metrics.udf_traps
+                ),
+                (
+                    reference.bytes_in,
+                    reference.bytes_out,
+                    reference.udf_invocations,
+                    reference.udf_traps
+                )
+            );
+            if cfg!(feature = "ring-host") {
+                // With both features enabled the ring engine is still Wasmi.
+                let limit = reference.udf_invocations * FUEL;
+                assert!((1..=limit).contains(&reference.fuel_consumed));
+                assert!((1..=limit).contains(&metrics.fuel_consumed));
+            } else {
+                assert_eq!(metrics.fuel_consumed, reference.fuel_consumed);
+            }
+            rust.release(tenant, lease).unwrap();
+            let free = port::wasm_tenant_release(&mut h, tenant, &token).unwrap();
+            assert_eq!(free as usize, rust.free_slots(tenant).unwrap());
+        }
+        assert_eq!(port::wasm_tenant_remove(&mut h, A), Ok(0));
+        assert_eq!(port::wasm_tenant_remove(&mut h, B), Ok(0));
+    }
+
+    #[test]
+    fn tenants_keep_independent_images_and_trap_counters() {
+        let payload = records(&[(SECRET, 123)]);
+        for (filter, code) in [
+            (SPY_WAT, port::OK),
+            (SCRIBBLE_WAT, port::OK),
+            (OUT_OF_BOUNDS_WAT, port::BOUNDS),
+        ] {
+            let mut h = broker(ISSUER, filter, FILTER_THRESHOLD_WAT);
+            let a = port::wasm_tenant_lease(&mut h, A).unwrap();
+            let b = port::wasm_tenant_lease(&mut h, B).unwrap();
+            port::wasm_tenant_write(&mut h, B, &b, &payload).unwrap();
+            let outcome =
+                port::wasm_tenant_apply(&mut h, A, &a, RECORD_BYTES.into(), 1, 0).unwrap();
+            assert_eq!(outcome.status, code);
+            if code == port::OK {
+                assert_eq!(outcome.value, 0);
+            }
+            let mut snapshot = vec![0; payload.len()];
+            port::wasm_tenant_read(&h, B, &b, false, &mut snapshot).unwrap();
+            assert_eq!(snapshot, payload);
+            assert_eq!(port::wasm_tenant_metrics(&h, B).unwrap().udf_invocations, 0);
+            assert_eq!(
+                port::wasm_tenant_metrics(&h, A).unwrap().udf_traps,
+                u64::from(code != port::OK)
+            );
+            assert_eq!(port::wasm_tenant_remove(&mut h, A), Ok(1));
+            assert_eq!(port::wasm_tenant_release(&mut h, B, &b), Ok(SLOTS.into()));
+        }
+    }
+
+    #[test]
+    fn cleanup_revokes_live_leases_and_preserves_other_guests() {
+        let mut h = broker(ISSUER, FILTER_THRESHOLD_WAT, FILTER_THRESHOLD_WAT);
+        let mut other = broker(OTHER, FILTER_THRESHOLD_WAT, FILTER_THRESHOLD_WAT);
+        let foreign = port::wasm_tenant_lease(&mut other, A).unwrap();
+        assert_eq!(
+            register(&mut h, A, FILTER_THRESHOLD_WAT),
+            Err(port::TENANT_BUSY)
+        );
+        assert!(register(&mut h, C, "(module)").is_err());
+        assert_eq!(port::wasm_tenant_id(&h, 2), Err(port::UNKNOWN_TENANT));
+        assert_eq!(register(&mut h, C, FILTER_THRESHOLD_WAT), Ok(3));
+        let a = port::wasm_tenant_lease(&mut h, A).unwrap();
+        let b = port::wasm_tenant_lease(&mut h, B).unwrap();
+        let c = port::wasm_tenant_lease(&mut h, C).unwrap();
+        assert_eq!(
+            port::wasm_tenant_release(&mut h, A, &foreign),
+            Err(port::FOREIGN_LEASE)
+        );
+        assert_eq!(
+            port::wasm_tenant_release(&mut h, A, &b),
+            Err(port::FOREIGN_LEASE)
+        );
+        assert_eq!(
+            port::wasm_tenant_read(&h, A, &b, false, &mut []),
+            Err(port::FOREIGN_LEASE)
+        );
+        assert_eq!(
+            port::wasm_tenant_write(&mut h, A, &b, &[]),
+            Err(port::FOREIGN_LEASE)
+        );
+        assert_eq!(
+            port::wasm_tenant_apply(&mut h, A, &b, 0, 0, 0).unwrap_err(),
+            port::FOREIGN_LEASE
+        );
+        assert_eq!(
+            port::wasm_tenant_read(&h, A, &a, true, &mut []),
+            Err(port::BOUNDS)
+        );
+        let large = vec![0; SLOT_BYTES as usize];
+        assert_eq!(
+            port::wasm_tenant_write(&mut h, A, &a, &large),
+            Err(port::BOUNDS)
+        );
+        port::wasm_tenant_write(&mut h, B, &b, b"old").unwrap();
+        for _ in 1..SLOTS {
+            port::wasm_tenant_lease(&mut h, B).unwrap();
+        }
+        assert_eq!(port::wasm_tenant_free(&h, B), Ok(0));
+        assert_eq!(
+            port::wasm_tenant_lease(&mut h, B).unwrap_err(),
+            port::RING_FULL
+        );
+        assert_eq!(port::wasm_tenant_remove(&mut h, B), Ok(SLOTS.into()));
+        assert_eq!(
+            port::wasm_tenant_remove(&mut h, B),
+            Err(port::UNKNOWN_TENANT)
+        );
+        assert_eq!(port::wasm_tenant_id(&h, 0), Ok(A));
+        assert_eq!(port::wasm_tenant_id(&h, 1), Ok(C));
+        assert_eq!(register(&mut h, B, FILTER_THRESHOLD_WAT), Ok(3));
+        let fresh = port::wasm_tenant_lease(&mut h, B).unwrap();
+        assert_eq!(
+            port::wasm_tenant_release(&mut h, B, &b),
+            Err(port::FOREIGN_LEASE)
+        );
+        let mut bytes = [1; 3];
+        port::wasm_tenant_read(&h, B, &fresh, false, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 3]);
+        for (tenant, lease) in [(A, a), (B, fresh), (C, c)] {
+            assert_eq!(
+                port::wasm_tenant_release(&mut h, tenant, &lease),
+                Ok(SLOTS.into())
+            );
+            assert_eq!(
+                port::wasm_tenant_release(&mut h, tenant, &lease),
+                Err(port::FOREIGN_LEASE)
+            );
+            assert_eq!(port::wasm_tenant_remove(&mut h, tenant), Ok(0));
+        }
+        assert_eq!(port::wasm_tenant_remove(&mut other, A), Ok(1));
+    }
+}
+
 fn records(pairs: &[(u64, u64)]) -> Vec<u8> {
     pairs
         .iter()

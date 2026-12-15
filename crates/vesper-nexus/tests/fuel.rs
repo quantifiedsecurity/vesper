@@ -7,6 +7,202 @@ use vesper_nexus::{NexusConfig, NexusEngine, PluginError, ScheduledCall, TenantU
 
 const QUANTUM: u64 = 2_000;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod hosted {
+    use super::*;
+    use vesper_nexus::interpreter::{
+        BATCH_ACTIVE, CONFIG, EPOCH_DEADLINE, FINISHED, OK, POISONED, PREEMPTED, PluginHost,
+        PluginRequest, REPLAY_MISMATCH, wasm_admit, wasm_call, wasm_cancel, wasm_destroy,
+        wasm_dispatch, wasm_host, wasm_instantiate, wasm_progress, wasm_replay, wasm_state,
+    };
+
+    const BUDGET: u64 = 10_000_000;
+    const SLOTS: u64 = 4;
+    const IDLE: u64 = u64::MAX;
+    const NO_DEADLINE: u64 = u64::MAX;
+    const TENANTS: [u64; 2] = [1, 2];
+    const SPINS: [u64; 2] = [3_000, 30_000];
+
+    fn prepared() -> (PluginHost, [PluginRequest; 2]) {
+        let bytes = wat::parse_str(BLOB_PLUGIN).unwrap();
+        let mut host = wasm_host(&bytes, SLOTS).unwrap();
+        let requests = std::array::from_fn(|i| PluginRequest {
+            id: wasm_instantiate(&mut host, TENANTS[i], BUDGET).unwrap(),
+            scenario: u64::from(scenario::SPIN),
+            arg: SPINS[i],
+            quantum: QUANTUM,
+            deadline: NO_DEADLINE,
+        });
+        (host, requests)
+    }
+
+    fn compare<S: QuantumScheduler>(make: impl Fn() -> S) {
+        let mut engine = NexusEngine::new(NexusConfig::default()).unwrap();
+        let component = engine.compile(BLOB_PLUGIN.as_bytes()).unwrap();
+        let calls = TENANTS
+            .into_iter()
+            .zip(SPINS)
+            .map(|(tenant, arg)| ScheduledCall {
+                instance: engine
+                    .instantiate_with_fuel(&component, tenant, BUDGET)
+                    .unwrap(),
+                scenario: scenario::SPIN,
+                arg,
+                quantum: QUANTUM,
+            })
+            .collect();
+        let expected = engine.run_scheduled(calls, &mut make()).unwrap();
+
+        let (mut host, requests) = prepared();
+        assert_eq!(wasm_admit(&mut host, &requests), Ok(requests.len() as u64));
+        let mut scheduler = make();
+        for (i, tenant) in TENANTS.into_iter().enumerate() {
+            scheduler.admit(i, tenant);
+        }
+        let mut choices = Vec::new();
+        let mut events = Vec::new();
+        for original in expected.trace {
+            let pick = scheduler.next_job();
+            let choice = pick.as_ref().map_or(IDLE, |(_, index)| *index as u64);
+            let prev = wasm_progress(&host);
+            let event = wasm_dispatch(&mut host, choice).unwrap();
+            let progress = wasm_progress(&host);
+            assert_eq!(progress.epoch, prev.epoch + 1);
+            if let Some((token, _)) = pick {
+                if progress.violations == prev.violations && event.status == PREEMPTED {
+                    scheduler.preempted(token);
+                } else {
+                    scheduler.finished(token);
+                }
+            }
+            let slice = event.slice.try_into().unwrap();
+            let tenant = event.tenant;
+            let actual = match event.status {
+                PREEMPTED => SliceEvent::Preempted { tenant, slice },
+                OK => SliceEvent::Completed { tenant, slice },
+                _ => SliceEvent::Trapped { tenant, slice },
+            };
+            assert_eq!(actual, original);
+            assert_eq!(event.tenant, TENANTS[event.job as usize]);
+            if event.status == OK {
+                assert_eq!(event.value, SPINS[event.job as usize]);
+            }
+            choices.push(choice);
+            events.push(event);
+        }
+        let progress = wasm_progress(&host);
+        assert_eq!(progress.remaining, 0);
+        assert_eq!(
+            progress.violations,
+            u64::from(expected.scheduler_violations)
+        );
+        assert_eq!(wasm_dispatch(&mut host, IDLE), Err(FINISHED));
+        let (mut replay, next) = prepared();
+        wasm_admit(&mut replay, &next).unwrap();
+        assert_eq!(
+            wasm_replay(&mut replay, &choices, &events),
+            Ok(progress.epoch)
+        );
+        assert_eq!(wasm_progress(&replay), progress);
+        for (outcome, request) in expected.outcomes.into_iter().zip(requests) {
+            assert_eq!(outcome.result, Ok(request.arg as i64));
+            let state = wasm_state(&host, request.id).unwrap();
+            assert_eq!(state.consumed, outcome.usage.fuel_consumed);
+            assert_eq!(wasm_destroy(&mut replay, request.id).unwrap(), state);
+            assert_eq!(wasm_destroy(&mut host, request.id).unwrap(), state);
+            engine.destroy_instance(outcome.instance);
+        }
+    }
+
+    #[test]
+    fn custom_and_invalid_schedulers_match_wasmtime_and_replay() {
+        compare(|| Priority { queue: Vec::new() });
+        compare(|| RoundRobin::with_capacity(TENANTS.len()));
+        compare(|| Broken { calls: 0 });
+    }
+
+    #[test]
+    fn admission_and_cancellation_preserve_live_instances() {
+        let (mut host, [a, b]) = prepared();
+        let raw = wasm_call(&mut host, a.id, scenario::LEAK_RAW, 61).value;
+        let before = wasm_state(&host, a.id).unwrap();
+        assert_eq!(wasm_admit(&mut host, &[a, a]), Err(CONFIG));
+        assert_eq!(
+            wasm_admit(&mut host, &[a, PluginRequest { quantum: 0, ..b }]),
+            Err(CONFIG)
+        );
+        assert_eq!(
+            wasm_admit(&mut host, &[a, PluginRequest { id: u64::MAX, ..b }]),
+            Err(FINISHED)
+        );
+        assert_eq!(wasm_state(&host, a.id).unwrap(), before);
+        assert_eq!(wasm_progress(&host).remaining, 0);
+        wasm_admit(&mut host, &[a, b]).unwrap();
+        assert_eq!(wasm_destroy(&mut host, b.id), Err(BATCH_ACTIVE));
+        assert_eq!(wasm_instantiate(&mut host, 3, BUDGET), Err(BATCH_ACTIVE));
+        assert_eq!(wasm_admit(&mut host, &[]), Err(BATCH_ACTIVE));
+        assert_eq!(
+            wasm_call(&mut host, a.id, scenario::HAPPY, 0).status,
+            BATCH_ACTIVE
+        );
+        assert_eq!(wasm_dispatch(&mut host, 1).unwrap().status, PREEMPTED);
+        assert_eq!(wasm_cancel(&mut host), 2);
+        assert_eq!(wasm_cancel(&mut host), 0);
+        assert_eq!(wasm_admit(&mut host, &[b]), Err(POISONED));
+        assert_eq!(wasm_state(&host, a.id).unwrap(), before);
+        let read = PluginRequest {
+            scenario: u64::from(scenario::PEEK_RAW),
+            arg: raw,
+            ..a
+        };
+        wasm_admit(&mut host, &[read]).unwrap();
+        let result = wasm_dispatch(&mut host, 0).unwrap();
+        assert_eq!((result.status, result.value), (OK, 61));
+        assert!(result.consumed > before.consumed);
+        assert_eq!(wasm_destroy(&mut host, a.id).unwrap().resources, 1);
+        assert!(wasm_destroy(&mut host, b.id).unwrap().poisoned.get());
+    }
+
+    #[test]
+    fn replay_rejects_wrong_choices_truncation_and_event_divergence() {
+        let fresh = || {
+            let (mut host, requests) = prepared();
+            let calls = requests.map(|request| PluginRequest {
+                deadline: 1,
+                ..request
+            });
+            wasm_admit(&mut host, &calls).unwrap();
+            host
+        };
+        let mut host = fresh();
+        let choices = [0, 1, 0];
+        let events = choices.map(|choice| wasm_dispatch(&mut host, choice).unwrap());
+        assert_eq!(
+            events.map(|e| e.status),
+            [PREEMPTED, EPOCH_DEADLINE, EPOCH_DEADLINE]
+        );
+        assert_eq!(wasm_replay(&mut fresh(), &choices, &events), Ok(3));
+        assert_eq!(
+            wasm_replay(&mut fresh(), &[1, 0, 1], &events),
+            Err(REPLAY_MISMATCH)
+        );
+        assert_eq!(
+            wasm_replay(&mut fresh(), &choices[..1], &events[..1]),
+            Err(REPLAY_MISMATCH)
+        );
+        assert_eq!(
+            wasm_replay(&mut fresh(), &choices, &events[..1]),
+            Err(REPLAY_MISMATCH)
+        );
+        let mut bad = events;
+        bad[0].consumed += 1;
+        assert_eq!(
+            wasm_replay(&mut fresh(), &choices, &bad),
+            Err(REPLAY_MISMATCH)
+        );
+    }
+}
+
 struct Run {
     results: Vec<Result<i64, PluginError>>,
     usage: Vec<TenantUsage>,
@@ -145,6 +341,152 @@ fn epoch_deadline_aborts_a_runaway_guest_without_starving_siblings() {
         run_once(config, &jobs).trace,
         run.trace,
         "epoch ticks are virtual"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use vesper_nexus::interpreter::{
+            EPOCH_DEADLINE, OK, PREEMPTED, PluginCall, PluginEvent, wasm_schedule,
+        };
+        let bytes = wat::parse_str(BLOB_PLUGIN).unwrap();
+        let calls = jobs.map(|(tenant, scenario, arg, budget)| PluginCall {
+            tenant,
+            scenario: u64::from(scenario),
+            arg,
+            budget,
+            quantum: QUANTUM,
+            deadline: config.epoch_deadline_slices.unwrap(),
+        });
+        let empty = PluginEvent {
+            job: 0,
+            tenant: 0,
+            slice: 0,
+            status: 0,
+            consumed: 0,
+            value: 0,
+        };
+        let mut events = vec![empty; run.trace.len()];
+        let result = wasm_schedule(&bytes, &calls, 0, false, 0, &mut events);
+        assert_eq!(result.status, OK);
+        assert_eq!(result.count as usize, run.trace.len());
+        for (event, expected) in events.iter().zip(&run.trace) {
+            let (tenant, slice, status) = match *expected {
+                SliceEvent::Preempted { tenant, slice } => (tenant, slice, PREEMPTED),
+                SliceEvent::Completed { tenant, slice } => (tenant, slice, OK),
+                SliceEvent::Trapped { tenant, slice } => (tenant, slice, EPOCH_DEADLINE),
+            };
+            assert_eq!(
+                (event.tenant, event.slice, event.status),
+                (tenant, u64::from(slice), status)
+            );
+            if status != PREEMPTED {
+                assert_eq!(event.consumed, run.usage[event.job as usize].fuel_consumed);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn suspended_job_resumes_with_the_same_guest_handle_and_host_resource() {
+    use vesper_nexus::interpreter::{
+        BlobSlot, CONFIG, FINISHED, OK, PREEMPTED, wasm_job, wasm_poll,
+    };
+    const TENANT: u64 = 31;
+    const BUDGET: u64 = 100_000;
+    const TAG: u64 = 77;
+    let guest = BLOB_PLUGIN
+        .replace(
+            "(block $done",
+            "(local.set $h (call $ctor (i32.const 77))) (block $done",
+        )
+        .replace(
+            "(return (local.get $i))",
+            "(return (i64.extend_i32_u (call $consume (local.get $h))))",
+        );
+    let bytes = wat::parse_str(guest).unwrap();
+    let args = [u64::from(scenario::SPIN), 5000];
+    assert_eq!(
+        wasm_job(&bytes, &args, BUDGET, TENANT, 0).unwrap_err(),
+        CONFIG
+    );
+    let mut job = wasm_job(&bytes, &args, BUDGET, TENANT, QUANTUM).unwrap();
+    let mut slots = [BlobSlot::vacant()];
+    let mut prior = 0;
+    loop {
+        let run = wasm_poll(&mut job, &mut slots, &mut []);
+        assert!(run.consumed > prior && run.consumed <= BUDGET);
+        if run.status != PREEMPTED {
+            assert_eq!(run.status, OK);
+            assert_eq!(run.value, TAG);
+            assert!(!slots[0].live.get());
+            assert!(prior >= QUANTUM);
+            assert_eq!(wasm_poll(&mut job, &mut slots, &mut []).status, FINISHED);
+            break;
+        }
+        prior = run.consumed;
+        assert!(slots[0].live.get());
+        assert_eq!((slots[0].tenant, slots[0].value), (TENANT, TAG));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "ABBA prepared plugin execution, run explicitly with --ignored --nocapture"]
+fn abba_plugin_execution() {
+    use std::hint::black_box;
+    use std::time::{Duration, Instant};
+    use vesper_nexus::interpreter::{OK, wasm_job, wasm_poll};
+
+    const ROUNDS: usize = 7;
+    const SAMPLES: usize = 16;
+    const SPINS: u64 = 4096;
+    const BUDGET: u64 = 1_000_000;
+    const TENANT: u64 = 1;
+    let bytes = wat::parse_str(BLOB_PLUGIN).unwrap();
+    let mut engine = NexusEngine::new(NexusConfig::default()).unwrap();
+    let component = engine.compile(&bytes).unwrap();
+    let mut reference = || {
+        let mut elapsed = Duration::ZERO;
+        for _ in 0..SAMPLES {
+            let mut instance = engine
+                .instantiate_with_fuel(&component, TENANT, BUDGET)
+                .unwrap();
+            let start = Instant::now();
+            let result = engine.call_run(&mut instance, scenario::SPIN, black_box(SPINS));
+            elapsed += start.elapsed();
+            assert_eq!(result.unwrap(), SPINS as i64);
+            engine.destroy_instance(instance);
+        }
+        elapsed
+    };
+    let port = || {
+        let mut elapsed = Duration::ZERO;
+        for _ in 0..SAMPLES {
+            let args = [u64::from(scenario::SPIN), black_box(SPINS)];
+            let mut job = wasm_job(&bytes, &args, BUDGET, TENANT, BUDGET).unwrap();
+            let start = Instant::now();
+            let result = wasm_poll(&mut job, &mut [], &mut []);
+            elapsed += start.elapsed();
+            assert_eq!(result.status, OK);
+            assert_eq!(result.value, SPINS);
+        }
+        elapsed
+    };
+    black_box(reference());
+    black_box(port());
+    let mut ratios = Vec::with_capacity(ROUNDS);
+    for _ in 0..ROUNDS {
+        let first = port();
+        let wasmtime = reference() + reference();
+        let vesper = first + port();
+        ratios.push(vesper.as_secs_f64() / wasmtime.as_secs_f64());
+    }
+    ratios.sort_by(f64::total_cmp);
+    println!(
+        "abba_plugin_execution median={:.3}x range=[{:.3}, {:.3}]",
+        ratios[ROUNDS / 2],
+        ratios[0],
+        ratios[ROUNDS - 1]
     );
 }
 

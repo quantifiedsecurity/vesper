@@ -2,6 +2,8 @@
 //! reference model, plus targeted linear-owner tests.
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use vesper_nexus::table as port;
 use vesper_nexus::table::{
     TenantId, WitBorrow, WitHandle, WitOwn, WitResourceTable, WitTableError,
 };
@@ -29,6 +31,29 @@ struct Model {
 
 const CAP: u32 = 16;
 const TENANTS: u64 = 3;
+
+#[cfg(not(target_arch = "wasm32"))]
+const ISSUER: u64 = 17;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn token(h: WitHandle) -> port::TableToken {
+    port::TableToken {
+        issuer: ISSUER,
+        raw: h.to_bits(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn status(error: &WitTableError) -> u32 {
+    match error {
+        WitTableError::InvalidOrStaleHandle(_) => port::TABLE_STATUS_INVALID_HANDLE,
+        WitTableError::UnauthorizedTenant { .. } => port::TABLE_STATUS_UNAUTHORIZED,
+        WitTableError::ResourceHasActiveBorrows { .. } => port::TABLE_STATUS_ACTIVE_BORROWS,
+        WitTableError::NoActiveBorrow(_) => port::TABLE_STATUS_NO_ACTIVE_BORROW,
+        WitTableError::TableFull { .. } => port::TABLE_STATUS_FULL,
+        other => panic!("unexpected random operation failure: {other:?}"),
+    }
+}
 
 fn expect_lookup(model: &Model, tenant: TenantId, h: WitHandle) -> Result<u64, WitTableError> {
     match model.live.get(&h) {
@@ -65,6 +90,8 @@ fn random_sequences_agree_with_the_reference_model() {
     for seed in 1..=64u64 {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ seed);
         let mut table = WitResourceTable::<u64>::with_capacity(CAP);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut native = port::wit_table(ISSUER, CAP.into(), u32::MAX).unwrap();
         let mut model = Model::default();
         let mut owners: Vec<WitOwn> = Vec::new();
         let mut borrows: Vec<WitBorrow> = Vec::new();
@@ -73,6 +100,13 @@ fn random_sequences_agree_with_the_reference_model() {
             match rng.below(9) {
                 0 | 1 => {
                     let r = table.insert_own(tenant, step);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    assert_eq!(
+                        port::wit_table_insert(&mut native, tenant, step),
+                        r.as_ref()
+                            .map(|o| token(o.handle()))
+                            .map_err(|(_, e)| status(e))
+                    );
                     if model.live.len() as u32 == CAP {
                         let (v, e) = r.unwrap_err();
                         assert_eq!((v, e), (step, WitTableError::TableFull { capacity: CAP }));
@@ -89,6 +123,11 @@ fn random_sequences_agree_with_the_reference_model() {
                 }
                 2 => {
                     let h = candidate(&mut rng, &model);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    assert_eq!(
+                        port::wit_table_lookup(&native, tenant, &token(h)),
+                        expect_lookup(&model, tenant, h).map_err(|e| status(&e))
+                    );
                     assert_eq!(
                         table.lookup(tenant, h).copied(),
                         expect_lookup(&model, tenant, h)
@@ -99,7 +138,13 @@ fn random_sequences_agree_with_the_reference_model() {
                     let h = own.handle();
                     let (owner, v, lends) = model.live[&h];
                     assert_eq!(owner, own.tenant());
-                    match table.drop_own(own) {
+                    let dropped = table.drop_own(own);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    assert_eq!(
+                        port::wit_table_drop(&mut native, owner, &token(h)),
+                        dropped.as_ref().copied().map_err(|(_, e)| status(e))
+                    );
+                    match dropped {
                         Ok(got) => {
                             assert_eq!((got, lends), (v, 0));
                             model.live.remove(&h);
@@ -132,6 +177,11 @@ fn random_sequences_agree_with_the_reference_model() {
                         (tenant, candidate(&mut rng, &model))
                     };
                     let want = expect_lookup(&model, t, h);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    assert_eq!(
+                        port::wit_table_begin(&mut native, t, &token(h)),
+                        want.as_ref().map(|_| ()).map_err(status)
+                    );
                     match table.begin_borrow(t, h) {
                         Ok(b) => {
                             assert!(want.is_ok());
@@ -153,6 +203,8 @@ fn random_sequences_agree_with_the_reference_model() {
                 6 if !borrows.is_empty() => {
                     let b = borrows.swap_remove(rng.below(borrows.len() as u64) as usize);
                     let h = b.handle();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    port::wit_table_end(&mut native, b.tenant(), &token(h)).unwrap();
                     table.end_borrow(b).unwrap();
                     model.live.get_mut(&h).unwrap().2 -= 1;
                 }
@@ -162,7 +214,18 @@ fn random_sequences_agree_with_the_reference_model() {
                     let h = own.handle();
                     let to = rng.below(TENANTS);
                     let (_, v, lends) = model.live[&h];
-                    match table.transfer(own, to) {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let moved = port::wit_table_transfer(&mut native, own.tenant(), &token(h), to);
+                    let transfer = table.transfer(own, to);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    assert_eq!(
+                        moved,
+                        transfer
+                            .as_ref()
+                            .map(|o| token(o.handle()))
+                            .map_err(|(_, e)| status(e))
+                    );
+                    match transfer {
                         Ok(moved) => {
                             assert_eq!(lends, 0);
                             let nh = moved.handle();
@@ -185,6 +248,11 @@ fn random_sequences_agree_with_the_reference_model() {
                     // Raw end_borrow on a candidate without a matching lend.
                     let h = candidate(&mut rng, &model);
                     let r = table.end_borrow_raw(tenant, h);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    assert_eq!(
+                        port::wit_table_end(&mut native, tenant, &token(h)),
+                        r.as_ref().copied().map_err(status)
+                    );
                     match expect_lookup(&model, tenant, h) {
                         Err(e) => assert_eq!(r, Err(e)),
                         Ok(_) if model.live[&h].2 == 0 => {
@@ -194,14 +262,35 @@ fn random_sequences_agree_with_the_reference_model() {
                             // A real lend is outstanding; restore it.
                             r.unwrap();
                             table.begin_borrow_raw(tenant, h).unwrap();
+                            #[cfg(not(target_arch = "wasm32"))]
+                            port::wit_table_begin(&mut native, tenant, &token(h)).unwrap();
                         }
                     }
                 }
             }
             // Global invariants against the model.
             assert_eq!(table.live_count(), model.live.len());
+            #[cfg(not(target_arch = "wasm32"))]
+            assert_eq!(
+                port::wit_table_counts(&native).live,
+                model.live.len() as u64
+            );
             for (h, (owner, _, lends)) in &model.live {
                 let s = table.slot_state(h.idx).unwrap();
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let slot = port::wit_table_slot(&native, h.idx.into()).unwrap();
+                    assert_eq!(
+                        (
+                            slot.generation.get(),
+                            slot.tenant,
+                            slot.borrows.get(),
+                            slot.live.get(),
+                            slot.value
+                        ),
+                        (h.generation, *owner, *lends, true, model.live[h].1),
+                    );
+                }
                 assert_eq!(
                     (s.generation, s.owner_tenant, s.active_borrows, s.live),
                     (h.generation, *owner, *lends, true)
@@ -210,16 +299,149 @@ fn random_sequences_agree_with_the_reference_model() {
             checked += 1;
         }
         for b in borrows {
+            #[cfg(not(target_arch = "wasm32"))]
+            port::wit_table_end(&mut native, b.tenant(), &token(b.handle())).unwrap();
             table.end_borrow(b).unwrap();
         }
         for o in owners {
+            #[cfg(not(target_arch = "wasm32"))]
+            port::wit_table_drop(&mut native, o.tenant(), &token(o.handle())).unwrap();
             table.drop_own(o).unwrap();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(port::wit_table_counts(&native).live, 0);
         assert_eq!(table.live_count(), 0);
         assert_eq!(table.leaked_obligations(), 0);
     }
     assert_eq!(checked, 64 * 2_000);
     assert!(seen.iter().all(|n| *n > 100), "outcome coverage {seen:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_table_generations_retire_without_wrapping() {
+    let tenant = 7;
+    let mut table = port::wit_table(ISSUER, 1, 2).unwrap();
+    let first = port::wit_table_insert(&mut table, tenant, u64::MAX).unwrap();
+    let final_owner = port::wit_table_transfer(&mut table, tenant, &first, tenant).unwrap();
+    assert_eq!(WitHandle::from_bits(final_owner.raw).generation, 2);
+    assert_eq!(
+        port::wit_table_lookup(&table, tenant, &first),
+        Err(port::TABLE_STATUS_INVALID_HANDLE)
+    );
+    assert_eq!(
+        port::wit_table_transfer(&mut table, tenant, &final_owner, 8),
+        Err(port::TABLE_STATUS_GENERATION_EXHAUSTED)
+    );
+    assert_eq!(
+        port::wit_table_drop(&mut table, tenant, &final_owner),
+        Ok(u64::MAX)
+    );
+    assert_eq!(
+        port::wit_table_insert(&mut table, tenant, 3),
+        Err(port::TABLE_STATUS_FULL)
+    );
+    let counts = port::wit_table_counts(&table);
+    assert_eq!((counts.capacity, counts.retired, counts.live), (1, 1, 0));
+    let mut empty = port::wit_table(ISSUER + 1, 0, u32::MAX).unwrap();
+    assert_eq!(
+        port::wit_table_insert(&mut empty, tenant, 0),
+        Err(port::TABLE_STATUS_FULL)
+    );
+    assert!(matches!(
+        port::wit_table(ISSUER + 2, u64::MAX, u32::MAX),
+        Err(port::TABLE_STATUS_FULL)
+    ));
+    let mut clamped = port::wit_table(ISSUER + 3, 1, 0).unwrap();
+    let _ = port::wit_table_insert(&mut clamped, tenant, 123).unwrap();
+    assert_eq!(
+        port::wit_table_reclaim(&mut clamped, tenant).unwrap(),
+        [123]
+    );
+    assert_eq!(port::wit_table_counts(&clamped).retired, 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_table_reclaim_matches_rust_slot_order_and_revokes_lends() {
+    let mut native = port::wit_table(ISSUER, 4, u32::MAX).unwrap();
+    let mut rust = WitResourceTable::with_capacity(4);
+    let mut tokens = Vec::new();
+    for (tenant, value) in [(1, 10), (2, 20), (1, 30), (1, 40)] {
+        let owner = rust.insert_own(tenant, value).unwrap();
+        let h = token(rust.lower_to_guest(owner));
+        assert_eq!(port::wit_table_insert(&mut native, tenant, value), Ok(h));
+        tokens.push(h);
+    }
+    let a = tokens[0];
+    rust.begin_borrow_raw(1, WitHandle::from_bits(a.raw))
+        .unwrap();
+    port::wit_table_begin(&mut native, 1, &a).unwrap();
+    assert_eq!(
+        port::wit_table_drop(&mut native, 1, &a),
+        Err(port::TABLE_STATUS_ACTIVE_BORROWS)
+    );
+    let mut released = Vec::new();
+    assert_eq!(rust.reclaim_tenant(1, |v| released.push(v)), 3);
+    assert_eq!(port::wit_table_reclaim(&mut native, 1).unwrap(), released);
+    assert_eq!(
+        port::wit_table_end(&mut native, 1, &a),
+        Err(port::TABLE_STATUS_INVALID_HANDLE)
+    );
+    assert_eq!(port::wit_table_lookup(&native, 2, &tokens[1]), Ok(20));
+    assert!(port::wit_table_reclaim(&mut native, 1).unwrap().is_empty());
+    for value in [50, 60, 70] {
+        let owner = rust.insert_own(1, value).unwrap();
+        assert_eq!(
+            port::wit_table_insert(&mut native, 1, value),
+            Ok(token(rust.lower_to_guest(owner)))
+        );
+    }
+    assert_eq!(port::wit_table_counts(&native).live, 4);
+    assert_eq!(
+        port::wit_table_lookup(&native, 1, &a),
+        Err(port::TABLE_STATUS_INVALID_HANDLE)
+    );
+    for tenant in [1, 2] {
+        let mut values = Vec::new();
+        rust.reclaim_tenant(tenant, |v| values.push(v));
+        assert_eq!(
+            port::wit_table_reclaim(&mut native, tenant).unwrap(),
+            values
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_table_checks_issuer_before_using_equal_guest_bits() {
+    let mut left = port::wit_table(ISSUER, 1, u32::MAX).unwrap();
+    let mut right = port::wit_table(ISSUER + 1, 1, u32::MAX).unwrap();
+    let a = port::wit_table_insert(&mut left, 1, 10).unwrap();
+    let b = port::wit_table_insert(&mut right, 1, 20).unwrap();
+    assert_eq!(a.raw, b.raw);
+    assert_eq!(
+        port::wit_table_begin(&mut left, 1, &b),
+        Err(port::TABLE_STATUS_FOREIGN_OWNER)
+    );
+    assert_eq!(
+        port::wit_table_lookup(&right, 1, &a),
+        Err(port::TABLE_STATUS_FOREIGN_OWNER)
+    );
+    assert_eq!(
+        port::wit_table_drop(&mut right, 1, &a),
+        Err(port::TABLE_STATUS_FOREIGN_OWNER)
+    );
+    assert_eq!(
+        port::wit_table_transfer(&mut right, 1, &a, 3),
+        Err(port::TABLE_STATUS_FOREIGN_OWNER)
+    );
+    assert_eq!(
+        port::wit_table_drop(&mut right, 2, &b),
+        Err(port::TABLE_STATUS_UNAUTHORIZED)
+    );
+    assert_eq!(port::wit_table_drop(&mut left, 1, &a), Ok(10));
+    assert_eq!(port::wit_table_drop(&mut right, 1, &b), Ok(20));
 }
 
 #[test]

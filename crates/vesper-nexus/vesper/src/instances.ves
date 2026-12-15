@@ -1,0 +1,258 @@
+// Shared compiled plugin and tenant-scoped resources. Each invocation
+// gets a fresh stack. A trap poisons just the calling instance.
+use self::{BlobSlot, WasmRun, PluginState};
+use self::binary::{CONFIG, FINISHED, LINK_ERROR, POISONED, TENANT_BUSY, OUT_OF_FUEL};
+use self::blob::{reclaim, table, Handles, handles, Audit, audit};
+use self::component::{link_host, RUN_PARAMS};
+use self::machine::{check_entry, START_ONLY, CALL_ONLY, ENTRY_COST, Storage, empty_storage};
+use self::module::{Module, NO_START};
+use self::schedule::{Task, task, poll, MAX_JOBS, MAX_SLOTS, initialize_guest};
+use self::validate::{Program, validate};
+
+pub copy struct Instance {
+    id: u64,
+    component: u64,
+    tenant: u64,
+    budget: u64,
+    consumed: u64,
+    poisoned: bool
+}
+
+// The registry is append-only. An index stays valid while its host lives.
+const MAX_COMPONENTS: u64 = 16;
+
+struct Compiled {
+    exported: bool,
+    source: ChunkSeq[u8],
+    module: Module,
+    program: Program,
+}
+
+struct Local {
+    handles: Handles,
+    storage: Storage,
+    memory: ChunkSeq[u8]
+}
+
+pub struct Runtime {
+    audit: Audit,
+    components: ChunkSeq[Compiled],
+    local: ChunkSeq[Local],
+    live: ChunkSeq[Instance],
+    next: u64,
+    slots: ChunkSeq[BlobSlot],
+    tickets: ChunkSeq[BlobSlot]
+}
+
+pub fn register(inout h: Runtime, in bytes: Slice[u8]) -> u64 eff [Fail[u64]] {
+    let id = h.components.len();
+    if id >= MAX_COMPONENTS {
+        return Fail::raise(CONFIG);
+    }
+    let mut exported = false;
+    let module = link_host(in bytes, inout exported);
+    if exported {
+        check_entry(in module, RUN_PARAMS, true);
+    }
+    let program = validate(in bytes, in module);
+    // Active segments refer to offsets in the original component. Keep
+    // one shared source per compiled guest and copy data on activation.
+    let mut source = ChunkSeq::new[u8]();
+    if module.segments.len() > 0 {
+        source.extend(in bytes);
+    }
+    h.components.push(Compiled { exported, source, module, program });
+    id
+}
+
+pub fn compile(in bytes: Slice[u8], capacity: u64) -> Runtime eff [Fail[u64]] {
+    if capacity > MAX_SLOTS {
+        return Fail::raise(CONFIG);
+    }
+    let mut host = Runtime {
+        audit: audit(true),
+        components: ChunkSeq::new[Compiled](),
+        local: ChunkSeq::new[Local](),
+        live: ChunkSeq::new[Instance](),
+        next: 1,
+        slots: table(capacity),
+        tickets: table(capacity)
+    };
+    let _ = register(inout host, in bytes);
+    host
+}
+
+pub fn run_task(inout h: Runtime, component: u64, position: u64, inout job: Task) -> WasmRun {
+    swap(inout h.audit, inout job.pool.host.audit);
+    let outcome = run_instance(inout h, component, position, inout job);
+    swap(inout h.audit, inout job.pool.host.audit);
+    outcome
+}
+
+fn run_instance(inout h: Runtime, component: u64, position: u64, inout job: Task) -> WasmRun {
+    if let Option::Some(guest) = h.components.try_get(component) {
+        if let Option::Some(local) = h.local.try_get_mut(position) {
+            swap(inout local.handles, inout job.pool.host.local);
+            swap(inout local.storage, inout job.pool.storage);
+            swap(inout local.memory, inout job.memory);
+            let outcome = poll(
+                in guest.module,
+                in guest.program,
+                inout job,
+                inout h.slots.as_slice_mut(),
+                inout h.tickets.as_slice_mut()
+            );
+            swap(inout local.memory, inout job.memory);
+            swap(inout local.storage, inout job.pool.storage);
+            swap(inout local.handles, inout job.pool.host.local);
+            return outcome;
+        }
+    }
+    WasmRun { status: LINK_ERROR, value: 0, consumed: job.consumed }
+}
+
+fn summary(inst: Instance, slots: u64, tickets: u64) -> PluginState {
+    PluginState {
+        id: inst.id,
+        tenant: inst.tenant,
+        consumed: inst.consumed,
+        remaining: inst.budget -% inst.consumed,
+        poisoned: inst.poisoned,
+        resources: slots,
+        lends: tickets
+    }
+}
+
+fn release(inout h.{slots, tickets, local}: Runtime, inst: Instance, position: u64) -> PluginState {
+    // Keep all guest state paired with its live ID on swap removal.
+    if let Option::Some(mut last) = h.local.pop() {
+        if let Option::Some(current) = h.local.try_get_mut(position) {
+            swap(inout current, inout last);
+        }
+    }
+    let lends = reclaim(inout h.tickets.as_slice_mut(), inst.tenant);
+    let resources = reclaim(inout h.slots.as_slice_mut(), inst.tenant);
+    summary(inst, resources, lends)
+}
+
+pub fn instantiate(
+    inout h: Runtime,
+    component: u64,
+    tenant: u64,
+    budget: u64
+) -> u64 eff [Fail[u64]] {
+    for i in 0..h.live.len() {
+        if let Option::Some(other) = h.live.try_get(i) {
+            if other.tenant == tenant {
+                return Fail::raise(TENANT_BUSY);
+            }
+        }
+    }
+    if h.live.len() >= MAX_JOBS || h.next == 0 {
+        return Fail::raise(CONFIG);
+    }
+    let mut inst = Instance { id: h.next, component, tenant, budget, consumed: 0, poisoned: false };
+    let mut startup = false;
+    let mut exported = false;
+    let mut storage = empty_storage();
+    let mut memory = ChunkSeq::new[u8]();
+    if let Option::Some(guest) = h.components.try_get(component) {
+        startup = guest.module.start != NO_START;
+        exported = guest.exported;
+        memory = initialize_guest(in guest.source.as_slice(), in guest.module, inout storage);
+    } else {
+        return Fail::raise(LINK_ERROR);
+    }
+    if startup && budget < ENTRY_COST {
+        return Fail::raise(OUT_OF_FUEL);
+    }
+    let position = h.live.len();
+    h.local.push(Local { handles: handles(true), storage, memory });
+    if startup {
+        let mut job = task(tenant, 0, 0, budget, 0);
+        job.pool.timer.phase = START_ONLY;
+        // The host budget includes Wasmtime's module initializer entry.
+        // The interpreter charges the call and the guest's own entry.
+        job.consumed = ENTRY_COST;
+        let outcome = run_task(inout h, component, position, inout job);
+        let status = outcome.status;
+        if status != 0 {
+            let _ = release(inout h, inst, position);
+            return Fail::raise(status);
+        }
+        inst.consumed = outcome.consumed;
+    }
+    if !exported {
+        let _ = release(inout h, inst, position);
+        return Fail::raise(LINK_ERROR);
+    }
+    h.live.push(inst);
+    h.next = h.next +% 1;
+    inst.id
+}
+
+pub fn call(inout h: Runtime, id: u64, scenario: u32, arg: u64) -> WasmRun {
+    for i in 0..h.live.len() {
+        if let Option::Some(mut inst) = h.live.try_get(i) {
+            if inst.id != id {
+                continue;
+            }
+            if inst.poisoned {
+                return WasmRun { status: POISONED, value: 0, consumed: inst.consumed };
+            }
+            let mut job = task(inst.tenant, widen_u64(scenario), arg, inst.budget, 0);
+            job.pool.timer.phase = CALL_ONLY;
+            job.consumed = inst.consumed;
+            let outcome = run_task(inout h, inst.component, i, inout job);
+            inst.poisoned = outcome.status != 0;
+            inst.consumed = outcome.consumed;
+            h.live.try_set(i, inst);
+            return outcome;
+        }
+    }
+    WasmRun { status: FINISHED, value: 0, consumed: 0 }
+}
+
+fn count(in values: Slice[BlobSlot], tenant: u64) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..values.len() {
+        if let Option::Some(v) = values.try_get(i) {
+            if v.live && v.tenant == tenant {
+                n = n +% 1;
+            }
+        }
+    }
+    n
+}
+
+pub fn inspect(in h: Runtime, id: u64) -> PluginState eff [Fail[u64]] {
+    for i in 0..h.live.len() {
+        if let Option::Some(inst) = h.live.try_get(i) {
+            if inst.id == id {
+                return summary(
+                    inst,
+                    count(in h.slots.as_slice(), inst.tenant),
+                    count(in h.tickets.as_slice(), inst.tenant)
+                );
+            }
+        }
+    }
+    Fail::raise(FINISHED)
+}
+
+pub fn destroy(inout h: Runtime, id: u64) -> PluginState eff [Fail[u64]] {
+    for i in 0..h.live.len() {
+        if let Option::Some(inst) = h.live.try_get(i) {
+            if inst.id != id {
+                continue;
+            }
+            if let Option::Some(last) = h.live.pop() {
+                if i < h.live.len() {
+                    h.live.try_set(i, last);
+                }
+            }
+            return release(inout h, inst, i);
+        }
+    }
+    Fail::raise(FINISHED)
+}

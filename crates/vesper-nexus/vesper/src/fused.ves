@@ -1,0 +1,185 @@
+// A relaxed multiply-add can round once or twice. Match Wasmtime's
+// deterministic choice even on backends without fused instructions.
+// As in @vesper/run's softfloat, align the exact product and addend,
+// keeping a sticky bit. Two u64 words hold the 106-bit product with
+// space for a carry and all bits needed for a single rounding.
+use self::binary::{LONG_BITS, WORD_BITS};
+use self::float::{
+    SIGN32, SIGN64, F32_INFINITY, F64_INFINITY, F32_BIAS, F64_BIAS, F32_FRACTION, F64_FRACTION
+};
+use self::{U32_MAX_U64};
+
+const DOUBLE_BITS: u64 = 128;
+const TOP: u64 = 62;
+const HIDDEN: u64 = 0x4000000000000000;
+// Keep even the product of two minimal subnormals at a positive scale.
+const OFFSET: u64 = 4096;
+
+copy struct Number {
+    high: u64,
+    low: u64,
+    scale: u64,
+    sign: u64
+}
+
+// Nonzero finite magnitudes enter with the leading bit at position 63.
+fn unpack(magnitude: u64, sign: u64, fraction: u64) -> Number {
+    let field = wrapping_shr_u64(magnitude, wrapping_u32(fraction));
+    let mut high = wrapping_shl_u64(magnitude, wrapping_u32(LONG_BITS -% 1 -% fraction));
+    let mut scale = OFFSET +% field;
+    if field == 0 {
+        scale = scale +% 1;
+        while high < SIGN64 {
+            high = wrapping_shl_u64(high, 1);
+            scale = scale -% 1;
+        }
+    } else {
+        high = high | SIGN64;
+    }
+    Number { high, low: 0, scale, sign }
+}
+
+fn shift(inout n: Number, gap: u64) {
+    if gap >= DOUBLE_BITS {
+        n.high = 0;
+        n.low = 1;
+        return;
+    }
+    let mut sticky = false;
+    if gap >= LONG_BITS {
+        sticky = n.low != 0;
+        n.low = n.high;
+        n.high = 0;
+    }
+    let distance = gap % LONG_BITS;
+    if distance > 0 {
+        let left = wrapping_u32(LONG_BITS -% distance);
+        let right = wrapping_u32(distance);
+        sticky = sticky || wrapping_shl_u64(n.low, left) != 0;
+        n.low = wrapping_shr_u64(n.low, right) | wrapping_shl_u64(n.high, left);
+        n.high = wrapping_shr_u64(n.high, right);
+    }
+    if sticky {
+        n.low = n.low | 1;
+    }
+}
+
+fn multiply(a: Number, b: Number, bias: u64) -> Number {
+    let x = wrapping_shr_u64(a.high, wrapping_u32(WORD_BITS));
+    let y = wrapping_shr_u64(b.high, wrapping_u32(WORD_BITS));
+    let u = a.high & U32_MAX_U64;
+    let v = b.high & U32_MAX_U64;
+    let p = x *% v;
+    let q = y *% u;
+    let middle = wrapping_shr_u64(u *% v, wrapping_u32(WORD_BITS))
+        +% (p & U32_MAX_U64)
+        +% (q & U32_MAX_U64);
+    let top = x *% y
+        +% wrapping_shr_u64(p, wrapping_u32(WORD_BITS))
+        +% wrapping_shr_u64(q, wrapping_u32(WORD_BITS))
+        +% wrapping_shr_u64(middle, wrapping_u32(WORD_BITS));
+    let mut n = Number {
+        high: top,
+        low: a.high *% b.high,
+        scale: a.scale +% b.scale -% OFFSET -% bias,
+        sign: a.sign ^ b.sign
+    };
+    if top >= SIGN64 {
+        shift(inout n, 1);
+        n.scale = n.scale +% 1;
+    }
+    n
+}
+
+fn combine(product: Number, addend: Number) -> Number {
+    let mut n = product;
+    let mut m = addend;
+    m.high = wrapping_shr_u64(m.high, 1);
+    if m.scale > n.scale || (m.scale == n.scale && m.high > n.high) {
+        swap(inout n, inout m);
+    }
+    let gap = n.scale -% m.scale;
+    shift(inout m, gap);
+    if n.sign == m.sign {
+        n.low = n.low +% m.low;
+        n.high = n.high +% m.high +% (if n.low < m.low { 1 } else { 0 });
+        if n.high >= SIGN64 {
+            shift(inout n, 1);
+            n.scale = n.scale +% 1;
+        }
+    } else {
+        let borrow = if n.low < m.low { 1 } else { 0 };
+        n.high = n.high -% m.high -% borrow;
+        n.low = n.low -% m.low;
+        if n.high == 0 && n.low == 0 {
+            return n;
+        }
+        while n.high < HIDDEN {
+            n.high = wrapping_shl_u64(n.high, 1) | (if n.low >= SIGN64 { 1 } else { 0 });
+            n.low = wrapping_shl_u64(n.low, 1);
+            n.scale = n.scale -% 1;
+        }
+    }
+    n
+}
+
+fn round_once(value: Number, infinity: u64, fraction: u64) -> u64 {
+    let mut n = value;
+    if n.high == 0 {
+        return 0;
+    }
+    if n.scale <= OFFSET {
+        let gap = OFFSET +% 1 -% n.scale;
+        shift(inout n, gap);
+        n.scale = OFFSET +% 1;
+    }
+    let discard = TOP -% fraction;
+    let half = wrapping_shl_u64(1, wrapping_u32(discard -% 1));
+    let rest = n.high & (half +% half -% 1);
+    let mut significand = wrapping_shr_u64(n.high, wrapping_u32(discard));
+    if rest > half || (rest == half && (n.low != 0 || (significand & 1) != 0)) {
+        significand = significand +% 1;
+    }
+    // Adding the hidden bit to the previous binade also handles carry
+    // into a normal exponent when rounding a subnormal.
+    let field = n.scale -% OFFSET -% 1;
+    if field >= wrapping_shr_u64(infinity, wrapping_u32(fraction)) {
+        return n.sign | infinity;
+    }
+    let bits = wrapping_shl_u64(field, wrapping_u32(fraction)) +% significand;
+    n.sign | (if bits > infinity { infinity } else { bits })
+}
+
+pub fn fused(a: u64, b: u64, c: u64, wide: bool) -> u64 {
+    let sign = if wide { SIGN64 } else { SIGN32 };
+    let infinity = if wide { F64_INFINITY } else { F32_INFINITY };
+    let fraction = if wide { F64_FRACTION } else { F32_FRACTION };
+    let bias = if wide { F64_BIAS } else { F32_BIAS };
+    let nan = infinity | wrapping_shl_u64(1, wrapping_u32(fraction -% 1));
+    let x = a & (sign -% 1);
+    let y = b & (sign -% 1);
+    let z = c & (sign -% 1);
+    let negative = (a ^ b) & sign;
+    if x > infinity || y > infinity || z > infinity {
+        return nan;
+    }
+    if x == infinity || y == infinity {
+        if x == 0 || y == 0 || (z == infinity && (c & sign) != negative) {
+            return nan;
+        }
+        return negative | infinity;
+    }
+    if z == infinity {
+        return c;
+    }
+    if x == 0 || y == 0 {
+        return if z == 0 { negative & c } else { c };
+    }
+    let product = multiply(unpack(x, a & sign, fraction), unpack(y, b & sign, fraction), bias);
+    let sum = if z == 0 {
+        product
+    } else {
+        combine(product, unpack(z, c & sign, fraction))
+    };
+    round_once(sum, infinity, fraction)
+}

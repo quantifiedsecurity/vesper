@@ -1,0 +1,274 @@
+// The caller can supply the fixed image or let TenantRings keep a
+// private image for each tenant. Both paths run the filter in place.
+use self::{
+    FilterRing, RingLease, GRANT_BYTES, CoreInstance, FilterMetrics, WasmRun, wasm_invoke,
+    wasm_filter_ring, wasm_add_filter, PAGE_BYTES
+};
+use self::binary::{I32, CONFIG, LINK_ERROR, TENANT_BUSY, BOUNDS};
+use self::module::{function_at, lookup};
+use self::ops::{memory, STORE32, STORE64};
+use self::schedule::{MAX_JOBS};
+
+const RING_FULL: u64 = 30;
+const FOREIGN_LEASE: u64 = 31;
+pub const UNKNOWN_TENANT: u64 = 32;
+const UNALIGNED_INPUT: u64 = 33;
+const FILTER_CONTRACT: u64 = 34;
+const FILTER_EXPORT: Str = "filter";
+const RECORD_BYTES: u64 = 16;
+const I32_MAX: u64 = 2147483647;
+const APPLY_TENANT_FLAGS: u64 = 1;
+const PAYLOAD_OFFSET: u64 = 0;
+const LENGTH_OFFSET: u64 = 4;
+const SCHEMA_OFFSET: u64 = 8;
+const FLAGS_OFFSET: u64 = 12;
+const TIMESTAMP_OFFSET: u64 = 16;
+
+pub copy struct Slot {
+    tenant: u64,
+    serial: u64
+}
+
+pub struct Filter {
+    tenant: u64,
+    guest: CoreInstance,
+    budget: u64,
+    stats: FilterMetrics,
+    args: ChunkSeq[u64],
+    results: ChunkSeq[u64]
+}
+
+pub struct TenantImage {
+    tenant: u64,
+    ring: FilterRing,
+    memory: ChunkSeq[u8]
+}
+
+pub fn tenant_index(in images: Slice[TenantImage], tenant: u64) -> u64 {
+    for i in 0..images.len() {
+        if let Option::Some(image) = images.try_get(i) {
+            if image.tenant == tenant {
+                return i;
+            }
+        }
+    }
+    images.len()
+}
+
+pub fn add_private(
+    inout images: ChunkSeq[TenantImage],
+    issuer: u64,
+    tenant: u64,
+    slots: u64,
+    slot_bytes: u64,
+    in bytes: Slice[u8],
+    budget: u64
+) -> u64 eff [Fail[u64]] {
+    if tenant_index(in images.as_slice(), tenant) < images.len() {
+        return Fail::raise(TENANT_BUSY);
+    }
+    if images.len() >= MAX_JOBS {
+        return Fail::raise(CONFIG);
+    }
+    let mut ring = wasm_filter_ring(issuer, slots, slot_bytes, false);
+    let mut remaining = MAX_JOBS *% PAGE_BYTES;
+    for i in 0..images.len() {
+        if let Option::Some(image) = images.try_get(i) {
+            remaining = remaining -% image.memory.len();
+        }
+    }
+    if ring.image_size > remaining {
+        return Fail::raise(CONFIG);
+    }
+    let mut memory = ChunkSeq::with_capacity[u8](ring.image_size);
+    for i in 0..ring.image_size {
+        memory.push(0);
+    }
+    let _ = wasm_add_filter(inout ring, tenant, in bytes, inout memory.as_slice_mut(), budget);
+    // Install only after decoding, startup and export checks succeed.
+    let image = TenantImage { tenant, ring, memory };
+    images.push(sink image);
+    images.len()
+}
+
+pub fn private_range(
+    in image: TenantImage,
+    lease: RingLease,
+    grant: bool,
+    length: u64
+) -> u64 eff [Fail[u64]] {
+    verify_slot(in image.ring, image.tenant, lease);
+    if grant {
+        if length != GRANT_BYTES {
+            return Fail::raise(BOUNDS);
+        }
+        return lease.payload -% GRANT_BYTES;
+    }
+    if length > lease.capacity {
+        return Fail::raise(BOUNDS);
+    }
+    lease.payload
+}
+
+fn position(in h: FilterRing, tenant: u64) -> u64 {
+    for i in 0..h.filters.len() {
+        if let Option::Some(f) = h.filters.try_get(i) {
+            if f.tenant == tenant {
+                return i;
+            }
+        }
+    }
+    h.filters.len()
+}
+
+pub fn check_registration(in h: FilterRing, tenant: u64, size: u64) eff [Fail[u64]] {
+    if (!h.shared && h.filters.len() > 0) || position(in h, tenant) < h.filters.len() {
+        return Fail::raise(TENANT_BUSY);
+    }
+    if size != h.image_size || h.filters.len() >= MAX_JOBS {
+        Fail::raise(CONFIG);
+    }
+}
+
+pub fn filter(sink guest: CoreInstance, tenant: u64, budget: u64) -> Filter eff [Fail[u64]] {
+    let id = lookup(in guest.source.as_slice(), in guest.module, in FILTER_EXPORT);
+    let entry = function_at(in guest.module, id);
+    if entry.signature.arity != 1
+        || entry.signature.result != I32
+        || guest.module.locals.try_get(entry.base).unwrap_or(0) != I32
+    {
+        return Fail::raise(LINK_ERROR);
+    }
+    let mut args = ChunkSeq::new[u64]();
+    let mut results = ChunkSeq::new[u64]();
+    args.push(0);
+    results.push(0);
+    let stats = FilterMetrics {
+        udf_invocations: 0,
+        udf_traps: 0,
+        fuel_consumed: 0,
+        bytes_in: 0,
+        bytes_out: 0
+    };
+    Filter { tenant, guest, budget, stats, args, results }
+}
+
+pub fn metrics(in h: FilterRing, tenant: u64) -> FilterMetrics eff [Fail[u64]] {
+    let index = position(in h, tenant);
+    match h.filters.try_get(index) {
+        Option::Some(f) => f.stats,
+        Option::None => Fail::raise(UNKNOWN_TENANT),
+    }
+}
+
+pub fn lease_slot(inout h: FilterRing, tenant: u64) -> RingLease eff [Fail[u64]] {
+    if !h.shared && position(in h, tenant) == h.filters.len() {
+        return Fail::raise(UNKNOWN_TENANT);
+    }
+    // Never reuse a token after wrap, even if the old slot is free.
+    if h.serial == 0 {
+        return Fail::raise(CONFIG);
+    }
+    let slot = match h.free.pop() {
+        Option::Some(i) => i,
+        Option::None => return Fail::raise(RING_FULL),
+    };
+    let serial = h.serial;
+    h.serial = serial +% 1;
+    h.slots.try_set(slot, Slot { tenant, serial });
+    RingLease {
+        issuer: h.issuer,
+        serial,
+        slot,
+        payload: slot *% h.stride +% GRANT_BYTES,
+        capacity: h.stride -% GRANT_BYTES
+    }
+}
+
+pub fn verify_slot(in h: FilterRing, tenant: u64, lease: RingLease) eff [Fail[u64]] {
+    if let Option::Some(slot) = h.slots.try_get(lease.slot) {
+        if slot.tenant == tenant
+            && slot.serial != 0
+            && slot.serial == lease.serial
+            && h.issuer == lease.issuer
+            && lease.payload == lease.slot *% h.stride +% GRANT_BYTES
+            && lease.capacity == h.stride -% GRANT_BYTES
+        {
+            return;
+        }
+    }
+    Fail::raise(FOREIGN_LEASE)
+}
+
+fn publish(
+    inout mem: Slice[u8],
+    lease: RingLease,
+    length: u64,
+    schema: u64,
+    timestamp: u64
+) -> u64 eff [Fail[u64]] {
+    let at = lease.payload -% GRANT_BYTES;
+    let end = at +% GRANT_BYTES;
+    let _ = memory(inout mem, end, STORE32, at, PAYLOAD_OFFSET, lease.payload);
+    let _ = memory(inout mem, end, STORE32, at, LENGTH_OFFSET, length);
+    let _ = memory(inout mem, end, STORE32, at, SCHEMA_OFFSET, schema);
+    let _ = memory(inout mem, end, STORE32, at, FLAGS_OFFSET, APPLY_TENANT_FLAGS);
+    let _ = memory(inout mem, end, STORE64, at, TIMESTAMP_OFFSET, timestamp);
+    at
+}
+
+fn invoke_filter(inout f: Filter, inout mem: Slice[u8], at: u64, length: u64) -> WasmRun {
+    f.args.try_set(0, at);
+    let mut run = wasm_invoke(
+        inout f.guest,
+        in FILTER_EXPORT,
+        in f.args.as_slice(),
+        inout mem,
+        f.budget,
+        inout f.results.as_slice_mut()
+    );
+    f.stats.fuel_consumed = f.stats.fuel_consumed +% run.consumed;
+    f.stats.bytes_in = f.stats.bytes_in +% length;
+    if run.status == 0 {
+        let written = f.results.try_get(0).unwrap_or(0);
+        run.value = written;
+        if written <= I32_MAX && written <= length && written % RECORD_BYTES == 0 {
+            f.stats.udf_invocations = f.stats.udf_invocations +% 1;
+            f.stats.bytes_out = f.stats.bytes_out +% written;
+            return run;
+        }
+        run.status = FILTER_CONTRACT;
+    }
+    f.stats.udf_traps = f.stats.udf_traps +% 1;
+    run
+}
+
+pub fn apply_filter(
+    inout h: FilterRing,
+    tenant: u64,
+    lease: RingLease,
+    inout mem: Slice[u8],
+    length: u64,
+    schema: u64,
+    timestamp: u64
+) -> WasmRun eff [Fail[u64]] {
+    verify_slot(in h, tenant, lease);
+    let index = position(in h, tenant);
+    if index == h.filters.len() {
+        return Fail::raise(UNKNOWN_TENANT);
+    }
+    if mem.len() != h.image_size {
+        return Fail::raise(CONFIG);
+    }
+    if length % RECORD_BYTES != 0 {
+        return Fail::raise(UNALIGNED_INPUT);
+    }
+    if length > lease.capacity {
+        return Fail::raise(BOUNDS);
+    }
+    let at = publish(inout mem, lease, length, schema, timestamp);
+    if let Option::Some(f) = h.filters.try_get_mut(index) {
+        return invoke_filter(inout f, inout mem, at, length);
+    }
+    Fail::raise(UNKNOWN_TENANT)
+}

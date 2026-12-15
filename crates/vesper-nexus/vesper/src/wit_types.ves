@@ -1,0 +1,666 @@
+// WIT value lowering. Each declared type's ownership mode is cached
+// once, including records with shared subtrees of affine values.
+use self::binary::{Cursor, named};
+use self::module::{same};
+use self::wit::{
+    Document, Member, check, item, scope, find_scope, eat, expect, ident, PARSE, UNSUPPORTED,
+    COLLISION, TOO_LARGE, NONE, RESOURCE, RECORD, VARIANT, USE, OPEN, CLOSE, COLON, COMMA, LPAREN,
+    RPAREN, SPACE, LF, TAB, CR, DASH, UNDERSCORE, UPPER_A, UPPER_Z, LOWER_A, LOWER_Z, comment,
+    ALIAS, MAX_OUTPUT, contains, type_name, token, IDENT, FUNCTION, type_reference
+};
+
+pub const COPY: u8 = 0;
+pub const AFFINE: u8 = 1;
+pub const LINEAR: u8 = 2;
+pub const BORROW: u8 = 3;
+pub const UNDEFINED: u8 = 4;
+pub const TYPE_SPACE: u64 = NONE;
+pub const EXPORT_SPACE: u64 = NONE -% 1;
+const MAX_DEPTH: u64 = 64;
+const CASE_OFFSET: u8 = LOWER_A -% UPPER_A;
+const KEYWORDS: Str = "as async await box break const continue crate do dyn else enum extern false final fn for gen if impl in let loop macro match mod move mut override priv pub ref return self static struct super trait true try type typeof unsafe unsized use virtual where while yield";
+const VESPER_KEYWORDS: Str = "copy eff effect handle inout linear model out resume sink state with";
+const VESPER: u8 = 0;
+pub const RUST_MODULE: u8 = 1;
+pub const RUST_ROOT: u8 = 2;
+const RESULT_ARITY: u64 = 2;
+const SCALARS: Str = "bool u8 u16 u32 u64 f32 f64 char";
+
+pub copy struct Claim {
+    space: u64,
+    name: Cursor
+}
+
+pub struct Names {
+    claims: ChunkSeq[Claim],
+    text: ChunkSeq[u8]
+}
+
+pub fn names() -> Names {
+    Names { claims: ChunkSeq::new[Claim](), text: ChunkSeq::new[u8]() }
+}
+
+pub fn claim(inout names: Names, space: u64, in text: Slice[u8]) eff [Fail[u64]] {
+    let pos = names.text.len();
+    names.text.extend(in text);
+    let name = Cursor { pos, end: names.text.len() };
+    for i in 0..names.claims.len() {
+        if let Option::Some(old) = names.claims.try_get(i) {
+            if old.space == space && same(in names.text.as_slice(), old.name, name) {
+                Fail::raise(COLLISION);
+            }
+        }
+    }
+    names.claims.push(Claim { space, name });
+}
+
+pub fn text(inout dst: ChunkSeq[u8], in s: Str) {
+    dst.extend(in s.as_bytes());
+}
+
+pub fn raw(in b: Slice[u8], name: Cursor, inout dst: ChunkSeq[u8]) {
+    dst.extend(in b[name.pos..name.end]);
+}
+
+fn trimmed(in b: Slice[u8], range: Cursor) -> Cursor {
+    let mut end = range.end;
+    while end > range.pos {
+        let x = b.try_get(end -% 1).unwrap_or(0);
+        if x != SPACE && x != TAB && x != CR && x != LF {
+            break;
+        }
+        end = end -% 1;
+    }
+    Cursor { pos: range.pos, end }
+}
+
+pub fn docs(
+    in b: Slice[u8],
+    range: Cursor,
+    in indent: Str,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    comments(in b, range, in indent, in "//", inout dst);
+}
+
+pub fn comments(
+    in b: Slice[u8],
+    range: Cursor,
+    in indent: Str,
+    in marker: Str,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let mut i = range.pos;
+    let mut margin = NONE;
+    let mut last = range.pos;
+    while i < range.end {
+        let line = trimmed(in b, comment(in b, inout i));
+        if line.pos >= line.end {
+            continue;
+        }
+        let mut head = line.pos;
+        while head < line.end && b.try_get(head).unwrap_or(0) == SPACE {
+            head = head +% 1;
+        }
+        if head -% line.pos < margin {
+            margin = head -% line.pos;
+        }
+        last = i;
+    }
+    i = range.pos;
+    while i < last {
+        let group = trimmed(in b, comment(in b, inout i));
+        let mut start = group.pos;
+        if group.end > group.pos {
+            start = start +% margin;
+        }
+        loop {
+            let mut end = start;
+            while end < group.end && b.try_get(end).unwrap_or(0) != LF {
+                end = end +% 1;
+            }
+            let line = trimmed(in b, Cursor { pos: start, end });
+            text(inout dst, in indent);
+            text(inout dst, in marker);
+            if start < line.end {
+                dst.push(SPACE);
+                raw(in b, line, inout dst);
+            }
+            dst.push(LF);
+            if end >= group.end {
+                break;
+            }
+            start = end +% 1;
+        }
+    }
+}
+
+pub fn camel(in b: Slice[u8], range: Cursor, inout dst: ChunkSeq[u8]) {
+    let mut head = true;
+    for i in range.pos..range.end {
+        let x = b.try_get(i).unwrap_or(0);
+        if x == DASH {
+            head = true;
+        } else {
+            dst.push(
+                if head && x >= LOWER_A && x <= LOWER_Z {
+                    x -% CASE_OFFSET
+                } else if !head && x >= UPPER_A && x <= UPPER_Z {
+                    x +% CASE_OFFSET
+                } else {
+                    x
+                }
+            );
+            head = false;
+        }
+    }
+}
+
+pub fn snake(in b: Slice[u8], range: Cursor, escape: bool, inout dst: ChunkSeq[u8]) {
+    for i in range.pos..range.end {
+        let x = b.try_get(i).unwrap_or(0);
+        dst.push(if x == DASH { UNDERSCORE } else { x });
+    }
+    if escape
+        && (contains(in KEYWORDS, in b[range.pos..range.end])
+            || contains(in VESPER_KEYWORDS, in b[range.pos..range.end]))
+    {
+        dst.push(UNDERSCORE);
+    }
+}
+
+pub fn rust_ident(in b: Slice[u8], range: Cursor, inout dst: ChunkSeq[u8]) {
+    snake(in b, range, false, inout dst);
+    if contains(in KEYWORDS, in b[range.pos..range.end]) {
+        dst.push(UNDERSCORE);
+    }
+}
+
+fn path(
+    in b: Slice[u8],
+    in doc: Document,
+    owner: u64,
+    m: Member,
+    target: u8,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    if target != VESPER {
+        if m.kind == RESOURCE {
+            text(
+                inout dst,
+                in if target == RUST_ROOT {
+                    "wasmtime::component::Resource<"
+                } else {
+                    "Resource<"
+                }
+            );
+        }
+        if target == RUST_ROOT || owner != m.owner {
+            if target != RUST_ROOT {
+                text(inout dst, in "super::");
+            }
+            rust_ident(in b, scope(in doc, m.owner).name, inout dst);
+            text(inout dst, in "::");
+        }
+    }
+    camel(in b, m.name, inout dst);
+    if m.kind == RESOURCE && target != VESPER {
+        dst.push(CLOSE);
+    }
+}
+
+pub fn lookup(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u64 eff [Fail[u64]] {
+    let mut current = owner;
+    let mut wanted = name;
+    for depth in 0..doc.scopes.len() {
+        let members = scope(in doc, current).members;
+        let mut target = NONE;
+        for i in members.pos..members.end {
+            let m = item(in doc, i);
+            if (m.kind <= USE || m.kind == ALIAS) && same(in b, wanted, m.name) {
+                if m.kind == USE {
+                    target = find_scope(in b, in doc, m.prefix);
+                    wanted = m.body;
+                    break;
+                }
+                return i;
+            }
+        }
+        check(target != NONE);
+        current = target;
+    }
+    Fail::raise(PARSE)
+}
+
+copy struct Dependent {
+    member: u64,
+    next: u64
+}
+
+// Every named reference contributes one edge. Escaped keywords are
+// identifiers too. Field and case names at the start of each top-level
+// comma-separated entry do not name types.
+fn dependencies(
+    in b: Slice[u8],
+    in doc: Document,
+    id: u64,
+    inout heads: ChunkSeq[u64],
+    inout edges: ChunkSeq[Dependent]
+) -> u64 eff [Fail[u64]] {
+    let m = item(in doc, id);
+    let start = edges.len();
+    let mut depth: u64 = 0;
+    let mut c = m.body;
+    while c.pos < c.end {
+        let t = token(in doc, c);
+        c.pos = c.pos +% 1;
+        if type_reference(in doc, m.kind, t, c, inout depth) {
+            let target = lookup(in b, in doc, m.owner, t.text);
+            // Handles are emitted before any aggregate definitions.
+            if item(in doc, target).kind != RESOURCE {
+                let next = heads.try_get(target).unwrap_or(NONE);
+                heads.try_set(target, edges.len());
+                edges.push(Dependent { member: id, next });
+            }
+        }
+    }
+    edges.len() -% start
+}
+
+// Check all declarations for cycles first. Imported interfaces contribute
+// every type. Exported interfaces contribute just the types reachable from
+// their function signatures, in first-use order with dependencies first.
+fn expose(
+    in b: Slice[u8],
+    in doc: Document,
+    id: u64,
+    inout seen: ChunkSeq[bool],
+    inout result: ChunkSeq[u64],
+    depth: u64
+) eff [Fail[u64]] {
+    if seen.try_get(id).unwrap_or(true) {
+        return;
+    }
+    if depth > MAX_DEPTH {
+        Fail::raise(TOO_LARGE);
+    }
+    seen.try_set(id, true);
+    let m = item(in doc, id);
+    let mut c = m.body;
+    let mut nesting: u64 = 0;
+    while c.pos < c.end {
+        let t = token(in doc, c);
+        c.pos = c.pos +% 1;
+        if type_reference(in doc, m.kind, t, c, inout nesting) {
+            let target = lookup(in b, in doc, m.owner, t.text);
+            expose(in b, in doc, target, inout seen, inout result, depth +% 1);
+        }
+    }
+    if m.kind != FUNCTION {
+        result.push(id);
+    }
+}
+
+pub fn visible(
+    in b: Slice[u8],
+    in doc: Document,
+    in order: Slice[u64],
+    in imports: Slice[u64],
+    in exports: Slice[u64]
+) -> ChunkSeq[u64] eff [Fail[u64]] {
+    let mut seen = ChunkSeq::new[bool]();
+    let mut result = ChunkSeq::new[u64]();
+    for i in 0..doc.items.len() {
+        seen.push(false);
+    }
+    for owner in imports {
+        let range = scope(in doc, owner).members;
+        for i in range.pos..range.end {
+            seen.try_set(i, true);
+        }
+    }
+    for id in order {
+        if seen.try_get(id).unwrap_or(false) {
+            result.push(id);
+        }
+    }
+    for owner in exports {
+        let range = scope(in doc, owner).members;
+        for i in range.pos..range.end {
+            let m = item(in doc, i);
+            if m.kind == FUNCTION {
+                expose(in b, in doc, i, inout seen, inout result, 0);
+            } else if m.kind == USE && owner != doc.selected {
+                let dep = lookup(in b, in doc, owner, m.name);
+                if item(in doc, dep).kind == RESOURCE {
+                    return Fail::raise(UNSUPPORTED);
+                }
+            }
+        }
+    }
+    result
+}
+
+// Match wit-parser's stable topological order. A newly ready declaration
+// can precede the current cursor, so resume at the earliest such index.
+pub fn declaration_order(
+    in b: Slice[u8],
+    in doc: Document,
+    in members: Slice[u64]
+) -> ChunkSeq[u64] eff [Fail[u64]] {
+    let mut heads = ChunkSeq::new[u64]();
+    let mut edges = ChunkSeq::new[Dependent]();
+    let mut counts = ChunkSeq::new[u64]();
+    let mut positions = ChunkSeq::new[u64]();
+    let mut order = ChunkSeq::new[u64]();
+    let mut pending: u64 = 0;
+    for i in 0..doc.items.len() {
+        heads.push(NONE);
+        positions.push(NONE);
+    }
+    for pos in 0..members.len() {
+        let i = members.try_get(pos).unwrap_or(NONE);
+        positions.try_set(i, pos);
+        let m = item(in doc, i);
+        if (m.kind >= RECORD && m.kind <= VARIANT) || m.kind == ALIAS {
+            let n = dependencies(in b, in doc, i, inout heads, inout edges);
+            counts.push(n);
+            pending = pending +% 1;
+        } else {
+            counts.push(NONE);
+        }
+    }
+    let mut cursor: u64 = 0;
+    while order.len() < pending {
+        while cursor < counts.len() && counts.try_get(cursor).unwrap_or(NONE) != 0 {
+            cursor = cursor +% 1;
+        }
+        check(cursor < counts.len());
+        let id = members.try_get(cursor).unwrap_or(NONE);
+        order.push(id);
+        counts.try_set(cursor, NONE);
+        let mut index = heads.try_get(id).unwrap_or(NONE);
+        cursor = cursor +% 1;
+        while index != NONE {
+            let edge = match edges.try_get(index) {
+                Option::Some(value) => value,
+                Option::None => return Fail::raise(PARSE),
+            };
+            let pos = positions.try_get(edge.member).unwrap_or(NONE);
+            let left = counts.try_get(pos).unwrap_or(NONE) -% 1;
+            counts.try_set(pos, left);
+            if left == 0 && pos < cursor {
+                cursor = pos;
+            }
+            index = edge.next;
+        }
+    }
+    order
+}
+
+fn combine(a: u8, b: u8) -> u8 eff [Fail[u64]] {
+    if a == BORROW || b == BORROW {
+        return Fail::raise(UNSUPPORTED);
+    }
+    if a > b { a } else { b }
+}
+
+fn type_arg(
+    in b: Slice[u8],
+    in doc: Document,
+    owner: u64,
+    in modes: Slice[u8],
+    inout c: Cursor,
+    inout dst: ChunkSeq[u8],
+    depth: u64,
+    target: u8,
+    at: u64
+) -> u8 eff [Fail[u64]] {
+    if depth >= MAX_DEPTH || dst.len() > MAX_OUTPUT {
+        return Fail::raise(TOO_LARGE);
+    }
+    let local = token(in doc, c).kind == IDENT;
+    let name = type_name(in doc, inout c);
+    if local {
+        return named_type(in b, in doc, owner, in modes, name, target, at, depth, inout dst);
+    }
+    if contains(in SCALARS, in b[name.pos..name.end]) {
+        raw(in b, name, inout dst);
+        return COPY;
+    }
+    if named(in b, name, in "s8")
+        || named(in b, name, in "s16")
+        || named(in b, name, in "s32")
+        || named(in b, name, in "s64")
+    {
+        text(inout dst, in "i");
+        dst.extend(in b[name.pos +% 1..name.end]);
+        return COPY;
+    }
+    if named(in b, name, in "string") {
+        text(inout dst, in "String");
+        return AFFINE;
+    }
+    if named(in b, name, in "list")
+        || named(in b, name, in "map")
+        || named(in b, name, in "error-context")
+        || named(in b, name, in "stream")
+        || named(in b, name, in "future")
+    {
+        return Fail::raise(UNSUPPORTED);
+    }
+    let borrow = named(in b, name, in "borrow");
+    if borrow || named(in b, name, in "own") {
+        expect(in doc, inout c, OPEN);
+        let id = lookup(in b, in doc, owner, ident(in doc, inout c));
+        let res = item(in doc, id);
+        check(res.kind == RESOURCE);
+        expect(in doc, inout c, CLOSE);
+        path(in b, in doc, at, res, target, inout dst);
+        return if borrow { BORROW } else { LINEAR };
+    }
+    let tuple = named(in b, name, in "tuple");
+    let result = named(in b, name, in "result");
+    if tuple || result || named(in b, name, in "option") {
+        text(
+            inout dst,
+            in if tuple {
+                "("
+            } else if result && target != VESPER {
+                "Result<"
+            } else if target != VESPER {
+                "Option<"
+            } else if result {
+                "Result["
+            } else {
+                "Option["
+            }
+        );
+        let mut mode = COPY;
+        if !eat(in doc, inout c, OPEN) {
+            check(result);
+            text(
+                inout dst,
+                in if target == VESPER {
+                    "Unit, Unit"
+                } else {
+                    "(), ()"
+                }
+            );
+        } else {
+            let mut count: u64 = 0;
+            loop {
+                if count > 0 {
+                    text(inout dst, in ", ");
+                }
+                if result && eat(in doc, inout c, UNDERSCORE) {
+                    check(count == 0);
+                    text(inout dst, in if target == VESPER { "Unit" } else { "()" });
+                } else {
+                    let nested = type_arg(
+                        in b,
+                        in doc,
+                        owner,
+                        in modes,
+                        inout c,
+                        inout dst,
+                        depth +% 1,
+                        target,
+                        at
+                    );
+                    mode = combine(mode, nested);
+                }
+                count = count +% 1;
+                if !eat(in doc, inout c, COMMA) {
+                    break;
+                }
+            }
+            expect(in doc, inout c, CLOSE);
+            if result && count == 1 {
+                text(inout dst, in if target == VESPER { ", Unit" } else { ", ()" });
+            }
+            if tuple && count == 1 && target != VESPER {
+                dst.push(COMMA);
+            }
+            check(tuple || count == 1 || (result && count == RESULT_ARITY));
+        }
+        text(
+            inout dst,
+            in if tuple {
+                ")"
+            } else if target != VESPER {
+                ">"
+            } else {
+                "]"
+            }
+        );
+        return mode;
+    }
+    Fail::raise(PARSE)
+}
+
+fn named_type(
+    in b: Slice[u8],
+    in doc: Document,
+    owner: u64,
+    in modes: Slice[u8],
+    name: Cursor,
+    target: u8,
+    at: u64,
+    depth: u64,
+    inout dst: ChunkSeq[u8]
+) -> u8 eff [Fail[u64]] {
+    let id = lookup(in b, in doc, owner, name);
+    let mode = modes.try_get(id).unwrap_or(UNDEFINED);
+    check(mode != UNDEFINED);
+    let m = item(in doc, id);
+    if m.kind == ALIAS {
+        // Resolve names in the defining scope, then qualify paths relative
+        // to the target module. Aliases disappear from both source outputs.
+        let mut c = m.body;
+        let actual = type_arg(
+            in b,
+            in doc,
+            m.owner,
+            in modes,
+            inout c,
+            inout dst,
+            depth +% 1,
+            target,
+            at
+        );
+        check(c.pos == c.end && actual == mode);
+    } else {
+        path(in b, in doc, at, m, target, inout dst);
+    }
+    mode
+}
+
+pub fn value_type(
+    in b: Slice[u8],
+    in doc: Document,
+    owner: u64,
+    in modes: Slice[u8],
+    inout c: Cursor,
+    inout dst: ChunkSeq[u8]
+) -> u8 eff [Fail[u64]] {
+    type_arg(in b, in doc, owner, in modes, inout c, inout dst, 0, VESPER, owner)
+}
+
+pub fn rust_type(
+    in b: Slice[u8],
+    in doc: Document,
+    owner: u64,
+    in modes: Slice[u8],
+    inout c: Cursor,
+    target: u8,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let mode = type_arg(in b, in doc, owner, in modes, inout c, inout dst, 0, target, owner);
+    check(mode != UNDEFINED);
+}
+
+pub fn definition(
+    in b: Slice[u8],
+    in doc: Document,
+    m: Member,
+    in modes: Slice[u8],
+    inout claims: Names,
+    inout dst: ChunkSeq[u8]
+) -> u8 eff [Fail[u64]] {
+    let mut c = m.body;
+    let mut mode = COPY;
+    let mut body = ChunkSeq::new[u8]();
+    let mut fields = names();
+    while c.pos < c.end {
+        if c.pos != m.body.pos {
+            text(inout body, in ",");
+        }
+        text(inout body, in "\n    ");
+        let field = ident(in doc, inout c);
+        let pos = body.len();
+        if m.kind == RECORD {
+            snake(in b, field, true, inout body);
+        } else {
+            camel(in b, field, inout body);
+        }
+        claim(inout fields, TYPE_SPACE, in body[pos..body.len()]);
+        if m.kind == RECORD || (m.kind == VARIANT && eat(in doc, inout c, LPAREN)) {
+            if m.kind == RECORD {
+                expect(in doc, inout c, COLON);
+                text(inout body, in ": ");
+            } else {
+                body.push(LPAREN);
+            }
+            let nested = value_type(in b, in doc, m.owner, in modes, inout c, inout body);
+            mode = combine(mode, nested);
+            if m.kind == VARIANT {
+                expect(in doc, inout c, RPAREN);
+                body.push(RPAREN);
+            }
+        }
+        if !eat(in doc, inout c, COMMA) {
+            break;
+        }
+    }
+    check(c.pos == c.end);
+    dst.push(LF);
+    docs(in b, m.docs, in "", inout dst);
+    if mode == COPY {
+        text(inout dst, in "copy ");
+    }
+    if mode == LINEAR {
+        text(inout dst, in "linear ");
+    }
+    text(inout dst, in if m.kind == RECORD { "struct " } else { "enum " });
+    let pos = dst.len();
+    camel(in b, m.name, inout dst);
+    claim(inout claims, TYPE_SPACE, in dst[pos..dst.len()]);
+    text(inout dst, in " {");
+    if body.len() > 0 {
+        dst.extend(in body.as_slice());
+        dst.push(LF);
+    }
+    text(inout dst, in "}\n");
+    mode
+}

@@ -1,36 +1,165 @@
-// Integer operator encodings (WebAssembly core, binary instructions).
+// Scalar operator encodings (WebAssembly core, binary instructions).
 use self::{PAGE_BYTES, U32_MAX_U64};
-use self::binary::{I32, I64, INVALID, BOUNDS, OVERFLOW, DIV_ZERO, WORD_BITS, LONG_BITS};
+use self::float::{
+    SIGN32, SIGN64, MASK64, F32_CEIL, F32_SQRT, F64_CEIL, F64_SQRT, F32_ADD, F64_ADD, float_binary,
+    float_unary
+};
+use self::binary::{
+    Cursor, leb, require, I32, I64, F32, F64, INVALID, BOUNDS, OVERFLOW, DIV_ZERO, WORD_BITS,
+    LONG_BITS
+};
 
 pub const TRAP: u8 = 0;
 pub const NOP: u8 = 1;
 pub const BLOCK: u8 = 2;
 pub const LOOP: u8 = 3;
+pub const THROW: u8 = 0x08;
+pub const THROW_REF: u8 = 0x0a;
+pub const TRY_TABLE: u8 = 0x1f;
 pub const IF: u8 = 4;
 pub const ELSE: u8 = 5;
 pub const END: u8 = 11;
 pub const BR: u8 = 12;
 pub const BR_IF: u8 = 13;
+pub const BR_TABLE: u8 = 14;
 pub const RETURN: u8 = 15;
 pub const CALL: u8 = 16;
+pub const CALL_INDIRECT: u8 = 17;
+pub const RETURN_CALL: u8 = 18;
+pub const RETURN_CALL_INDIRECT: u8 = 19;
+pub const CALL_REF: u8 = 20;
+pub const RETURN_CALL_REF: u8 = 21;
 pub const DROP: u8 = 26;
 pub const SELECT: u8 = 27;
+pub const SELECT_TYPED: u8 = 28;
 pub const GET: u8 = 32;
 pub const SET: u8 = 33;
 pub const TEE: u8 = 34;
+pub const GLOBAL_GET: u8 = 35;
+pub const GLOBAL_SET: u8 = 36;
+pub const TABLE_GET: u8 = 37;
+pub const TABLE_SET: u8 = 38;
 pub const LOAD32: u8 = 40;
 pub const LOAD64: u8 = 41;
+const F32_LOAD: u8 = 42;
+const F64_LOAD: u8 = 43;
 pub const LOAD8_S: u8 = 44;
 pub const LOAD8_U: u8 = 45;
 pub const LOAD16_S: u8 = 46;
 pub const LOAD16_U: u8 = 47;
+const I64_LOAD8_S: u8 = 48;
+const I64_LOAD16_S: u8 = 50;
+const I64_LOAD16_U: u8 = 51;
+const I64_LOAD32_S: u8 = 52;
+const I64_LOAD32_U: u8 = 53;
 pub const STORE32: u8 = 54;
 pub const STORE64: u8 = 55;
+const F32_STORE: u8 = 56;
+const F64_STORE: u8 = 57;
 pub const STORE8: u8 = 58;
 pub const STORE16: u8 = 59;
+const I64_STORE8: u8 = 60;
+const I64_STORE16: u8 = 61;
+const I64_STORE32: u8 = 62;
 pub const MEM_SIZE: u8 = 63;
+pub const MEM_GROW: u8 = 64;
+pub const MISC_PREFIX: u8 = 0xfc;
+pub const MEM_INIT: u64 = 8;
+pub const DATA_DROP: u64 = 9;
+pub const MEM_COPY: u64 = 10;
+pub const MEM_FILL: u64 = 11;
+pub const TABLE_INIT: u64 = 12;
+pub const ELEM_DROP: u64 = 13;
+pub const TABLE_COPY: u64 = 14;
+pub const TABLE_GROW: u64 = 15;
+pub const TABLE_SIZE: u64 = 16;
+pub const TABLE_FILL: u64 = 17;
 pub const CONST32: u8 = 65;
 pub const CONST64: u8 = 66;
+pub const F32_CONST: u8 = 67;
+pub const F64_CONST: u8 = 68;
+const F32_BYTES: u64 = 4;
+const F64_BYTES: u64 = 8;
+pub const REF_NULL: u8 = 0xd0;
+pub const REF_IS_NULL: u8 = 0xd1;
+pub const REF_FUNC: u8 = 0xd2;
+pub const REF_AS_NON_NULL: u8 = 0xd4;
+pub const BR_ON_NULL: u8 = 0xd5;
+pub const BR_ON_NON_NULL: u8 = 0xd6;
+pub const REF_EQ: u8 = 0xd3;
+pub const GC_PREFIX: u8 = 0xfb;
+pub const STRUCT_NEW: u64 = 0;
+pub const STRUCT_NEW_DEFAULT: u64 = 1;
+pub const STRUCT_GET: u64 = 2;
+pub const STRUCT_GET_S: u64 = 3;
+pub const STRUCT_GET_U: u64 = 4;
+pub const STRUCT_SET: u64 = 5;
+pub const ARRAY_NEW: u64 = 0x06;
+pub const ARRAY_NEW_DEFAULT: u64 = 0x07;
+pub const ARRAY_NEW_FIXED: u64 = 0x08;
+pub const ARRAY_NEW_DATA: u64 = 0x09;
+pub const ARRAY_NEW_ELEM: u64 = 0x0a;
+pub const ARRAY_GET: u64 = 0x0b;
+pub const ARRAY_GET_S: u64 = 0x0c;
+pub const ARRAY_GET_U: u64 = 0x0d;
+pub const ARRAY_SET: u64 = 0x0e;
+pub const ARRAY_LEN: u64 = 0x0f;
+pub const ARRAY_FILL: u64 = 0x10;
+pub const ARRAY_COPY: u64 = 0x11;
+pub const ARRAY_INIT_DATA: u64 = 0x12;
+pub const ARRAY_INIT_ELEM: u64 = 0x13;
+pub const REF_TEST: u64 = 0x14;
+pub const REF_TEST_NULL: u64 = 0x15;
+pub const REF_CAST: u64 = 0x16;
+pub const REF_CAST_NULL: u64 = 0x17;
+pub const BR_ON_CAST: u64 = 0x18;
+pub const BR_ON_CAST_FAIL: u64 = 0x19;
+pub const ANY_CONVERT_EXTERN: u64 = 0x1a;
+pub const EXTERN_CONVERT_ANY: u64 = 0x1b;
+pub const REF_I31: u64 = 0x1c;
+pub const I31_GET_S: u64 = 0x1d;
+pub const I31_GET_U: u64 = 0x1e;
+const SIGN31: u64 = 0x40000000;
+
+// Top bit of a 32-bit word distinguishes an immediate i31 from
+// null. Heap objects use nonzero bits in the upper word.
+pub fn i31_ref(value: u64) -> u64 {
+    SIGN32 | (value & (SIGN32 -% 1))
+}
+
+pub fn is_i31(value: u64) -> bool {
+    value >= SIGN32 && value <= U32_MAX_U64
+}
+
+pub fn i31_value(value: u64, signed: bool) -> u64 {
+    if signed && (value & SIGN31) != 0 {
+        value
+    } else {
+        value & (SIGN32 -% 1)
+    }
+}
+
+pub fn unpack_field(value: u64, byte: bool, signed: bool) -> u64 {
+    let sign = if byte { SIGN8 } else { SIGN16 };
+    let bits = value & (sign +% sign -% 1);
+    if signed {
+        ((bits ^ sign) -% sign) & U32_MAX_U64
+    } else {
+        bits
+    }
+}
+
+pub const CONT_NEW: u8 = 0xe0;
+pub const SUSPEND: u8 = 0xe2;
+pub const RESUME: u8 = 0xe3;
+pub const SIMD: u8 = 0xfd;
+pub const V128_LOAD: u64 = 0;
+pub const V128_STORE: u64 = 0x0b;
+pub const V128_CONST: u64 = 0x0c;
+pub const I64X2_ADD: u64 = 0xce;
+pub const LANE_BYTES: u64 = 8;
+pub const VECTOR_BYTES: u64 = 16;
+pub const LOG2_VECTOR: u64 = 4;
 pub const EQZ32: u8 = 69;
 pub const EQZ64: u8 = 80;
 const CLZ32: u8 = 103;
@@ -39,6 +168,16 @@ const POPCNT32: u8 = 105;
 const CLZ64: u8 = 121;
 const CTZ64: u8 = 122;
 const POPCNT64: u8 = 123;
+pub const F32_ABS: u8 = 139;
+const F32_NEG: u8 = 140;
+const F32_COPYSIGN: u8 = 152;
+pub const F64_ABS: u8 = 153;
+const F64_NEG: u8 = 154;
+const F64_COPYSIGN: u8 = 166;
+const I32_REINTERPRET_F32: u8 = 188;
+const I64_REINTERPRET_F64: u8 = 189;
+const F32_REINTERPRET_I32: u8 = 190;
+const F64_REINTERPRET_I64: u8 = 191;
 const EXTEND8_I32: u8 = 192;
 const EXTEND16_I32: u8 = 193;
 const EXTEND8_I64: u8 = 194;
@@ -84,6 +223,15 @@ pub const LE_S64: u8 = 87;
 pub const LE_U64: u8 = 88;
 pub const GE_S64: u8 = 89;
 pub const GE_U64: u8 = 90;
+pub const F32_EQ: u8 = 91;
+const F32_NE: u8 = 92;
+pub const F32_LT: u8 = 93;
+const F32_GT: u8 = 94;
+const F32_LE: u8 = 95;
+const F32_GE: u8 = 96;
+pub const F64_EQ: u8 = 97;
+pub const F64_LT: u8 = 99;
+const F64_GE: u8 = 102;
 pub const ADD64: u8 = 124;
 pub const SUB64: u8 = 125;
 pub const MUL64: u8 = 126;
@@ -99,13 +247,42 @@ pub const SHR_S64: u8 = 135;
 pub const SHR_U64: u8 = 136;
 pub const ROTL64: u8 = 137;
 pub const ROTR64: u8 = 138;
-const SIGN32: u64 = 0x80000000;
-const SIGN64: u64 = 0x8000000000000000;
-const MASK64: u64 = 18446744073709551615;
 const BYTE_MASK: u64 = 255;
 const OCTET_BITS: u32 = 8;
-const LOG2_WORD: u64 = 2;
-const LOG2_LONG: u64 = 3;
+pub const LOG2_WORD: u64 = 2;
+pub const LOG2_LONG: u64 = 3;
+
+pub fn constant_type(op: u8) -> u8 eff [Fail[u64]] {
+    require(op >= CONST32 && op <= F64_CONST);
+    if op == CONST32 {
+        I32
+    } else if op == CONST64 {
+        I64
+    } else if op == F32_CONST {
+        F32
+    } else {
+        F64
+    }
+}
+
+pub fn constant(in bytes: Slice[u8], inout c: Cursor, op: u8) -> u64 eff [Fail[u64]] {
+    if op == CONST32 || op == CONST64 {
+        return leb(in bytes, inout c, if op == CONST32 { WORD_BITS } else { LONG_BITS }, true);
+    }
+    let width = if op == F32_CONST {
+        F32_BYTES
+    } else {
+        F64_BYTES
+    };
+    require(c.end -% c.pos >= width);
+    let value = if op == F32_CONST {
+        widen_u64(bytes.try_read_u32_le(c.pos).unwrap_or(0))
+    } else {
+        bytes.try_read_u64_le(c.pos).unwrap_or(0)
+    };
+    c.pos = c.pos +% width;
+    value
+}
 
 pub fn cost(op: u8) -> u64 {
     if op == NOP
@@ -124,44 +301,72 @@ pub fn cost(op: u8) -> u64 {
 }
 
 pub fn is_memory(op: u8) -> bool {
-    op == LOAD32
-        || op == LOAD64
-        || (op >= LOAD8_S && op <= LOAD16_U)
-        || op == STORE32
+    op >= LOAD32 && op <= I64_STORE32
+}
+
+pub fn memory_type(op: u8) -> u8 {
+    if op == F32_LOAD || op == F32_STORE {
+        F32
+    } else if op == F64_LOAD || op == F64_STORE {
+        F64
+    } else if op == LOAD64
         || op == STORE64
-        || op == STORE8
-        || op == STORE16
+        || (op >= I64_LOAD8_S && op <= I64_LOAD32_U)
+        || op >= I64_STORE8
+    {
+        I64
+    } else {
+        I32
+    }
 }
 
 pub fn alignment(op: u8) -> u64 {
-    if op == LOAD64 || op == STORE64 {
+    if op == LOAD64 || op == STORE64 || op == F64_LOAD || op == F64_STORE {
         LOG2_LONG
-    } else if op == LOAD32 || op == STORE32 {
+    } else if op == LOAD32
+        || op == STORE32
+        || op == F32_LOAD
+        || op == F32_STORE
+        || op == I64_LOAD32_S
+        || op == I64_LOAD32_U
+        || op == I64_STORE32
+    {
         LOG2_WORD
-    } else if op == LOAD16_S || op == LOAD16_U || op == STORE16 {
+    } else if op == LOAD16_S
+        || op == LOAD16_U
+        || op == STORE16
+        || op == I64_LOAD16_S
+        || op == I64_LOAD16_U
+        || op == I64_STORE16
+    {
         1
     } else {
         0
     }
 }
 
+// A memory64 address, offset and access width can require 65 bits.
+// Check each term against the remaining extent before adding.
+pub fn effective_address(base: u64, offset: u64, size: u64, visible: u64) -> u64 eff [Fail[u64]] {
+    if base > visible || offset > visible -% base || size > visible -% base -% offset {
+        return Fail::raise(BOUNDS);
+    }
+    base +% offset
+}
+
 pub fn memory(
     inout mem: Slice[u8],
+    visible: u64,
     op: u8,
     base: u64,
     offset: u64,
     value: u64
 ) -> u64 eff [Fail[u64]] {
     if op == MEM_SIZE {
-        return mem.len() / PAGE_BYTES;
+        return visible / PAGE_BYTES;
     }
     let size = wrapping_shl_u64(1, wrapping_u32(alignment(op)));
-    // Both operands are zero-extended u32. The effective address must
-    // be checked before truncation and before the first store.
-    let at = base +% offset;
-    if at +% size > mem.len() {
-        return Fail::raise(BOUNDS);
-    }
+    let at = effective_address(base, offset, size, visible);
     let mut data: u64 = 0;
     for i in 0..size {
         let shift = wrapping_u32(i) *% OCTET_BITS;
@@ -171,15 +376,25 @@ pub fn memory(
             data = data | wrapping_shl_u64(widen_u64(mem.try_get(at +% i).unwrap_or(0)), shift);
         }
     }
-    if op == LOAD8_S || op == LOAD16_S {
+    if op == LOAD8_S
+        || op == LOAD16_S
+        || op == I64_LOAD8_S
+        || op == I64_LOAD16_S
+        || op == I64_LOAD32_S
+    {
         let high = wrapping_shl_u64(1, wrapping_u32(size) *% OCTET_BITS -% 1);
-        return ((data ^ high) -% high) & U32_MAX_U64;
+        let extended = (data ^ high) -% high;
+        return if memory_type(op) == I32 {
+            extended & U32_MAX_U64
+        } else {
+            extended
+        };
     }
     data
 }
 
 pub fn comparison(op: u8) -> bool {
-    op >= EQ32 && op <= GE_U64 && op != EQZ64
+    op >= EQ32 && op <= F64_GE && op != EQZ64
 }
 
 pub fn binary_type(op: u8) -> u8 eff [Fail[u64]] {
@@ -188,6 +403,12 @@ pub fn binary_type(op: u8) -> u8 eff [Fail[u64]] {
     }
     if (op >= EQ64 && op <= GE_U64) || (op >= ADD64 && op <= ROTR64) {
         return I64;
+    }
+    if (op >= F32_EQ && op <= F32_GE) || (op >= F32_ADD && op <= F32_COPYSIGN) {
+        return F32;
+    }
+    if (op >= F64_EQ && op <= F64_GE) || (op >= F64_ADD && op <= F64_COPYSIGN) {
+        return F64;
     }
     Fail::raise(INVALID)
 }
@@ -200,11 +421,22 @@ pub fn is_unary(op: u8) -> bool {
         || op == EXTEND_U
         || (op >= CLZ32 && op <= POPCNT32)
         || (op >= CLZ64 && op <= POPCNT64)
-        || (op >= EXTEND8_I32 && op <= EXTEND32_I64)
+        || (op >= F32_ABS && op <= F32_SQRT)
+        || (op >= F64_ABS && op <= F64_SQRT)
+        || (op >= I32_REINTERPRET_F32 && op <= EXTEND32_I64)
 }
 
 pub fn unary_input(op: u8) -> u8 {
-    if op == WRAP || op == EQZ64 || (op >= CLZ64 && op <= POPCNT64) || op >= EXTEND8_I64 {
+    if op == I32_REINTERPRET_F32 || (op >= F32_ABS && op <= F32_SQRT) {
+        F32
+    } else if op == I64_REINTERPRET_F64 || (op >= F64_ABS && op <= F64_SQRT) {
+        F64
+    } else if op == WRAP
+        || op == EQZ64
+        || (op >= CLZ64 && op <= POPCNT64)
+        || op == F64_REINTERPRET_I64
+        || op >= EXTEND8_I64
+    {
         I64
     } else {
         I32
@@ -212,7 +444,16 @@ pub fn unary_input(op: u8) -> u8 {
 }
 
 pub fn unary_output(op: u8) -> u8 {
-    if op == EXTEND_S || op == EXTEND_U || (op >= CLZ64 && op <= POPCNT64) || op >= EXTEND8_I64 {
+    if op == F32_REINTERPRET_I32 || (op >= F32_ABS && op <= F32_SQRT) {
+        F32
+    } else if op == F64_REINTERPRET_I64 || (op >= F64_ABS && op <= F64_SQRT) {
+        F64
+    } else if op == EXTEND_S
+        || op == EXTEND_U
+        || (op >= CLZ64 && op <= POPCNT64)
+        || op == I64_REINTERPRET_F64
+        || op >= EXTEND8_I64
+    {
         I64
     } else {
         I32
@@ -220,6 +461,19 @@ pub fn unary_output(op: u8) -> u8 {
 }
 
 pub fn unary(op: u8, arg: u64) -> u64 {
+    if (op >= F32_CEIL && op <= F32_SQRT) || (op >= F64_CEIL && op <= F64_SQRT) {
+        return float_unary(op, arg);
+    }
+    if op >= I32_REINTERPRET_F32 && op <= F64_REINTERPRET_I64 {
+        return arg;
+    }
+    if op == F32_ABS || op == F64_ABS {
+        let sign = if op == F32_ABS { SIGN32 } else { SIGN64 };
+        return arg & (sign -% 1);
+    }
+    if op == F32_NEG || op == F64_NEG {
+        return arg ^ (if op == F32_NEG { SIGN32 } else { SIGN64 });
+    }
     if op == CLZ32 {
         return widen_u64(leading_zeros_u32(wrapping_u32(arg)));
     }
@@ -264,7 +518,7 @@ pub fn unary(op: u8, arg: u64) -> u64 {
     }
 }
 
-fn compare(op: u8, a: u64, b: u64, sign: u64) -> bool {
+pub fn compare(op: u8, a: u64, b: u64, sign: u64) -> bool {
     let code = if op >= EQ64 { op -% (EQ64 -% EQ32) } else { op };
     if code == EQ32 {
         a == b
@@ -322,9 +576,45 @@ fn quotient(code: u8, a: u64, b: u64, sign: u64, mask: u64) -> u64 eff [Fail[u64
     }
 }
 
+fn float_compare(op: u8, a: f64, b: f64) -> bool {
+    if op == F32_EQ || op == F32_NE {
+        // Wasm equality is exact, treats signed zeros as equal and
+        // returns false for every unordered pair, including two NaNs.
+        let equal = a <= b && a >= b;
+        if op == F32_EQ { equal } else { !equal }
+    } else if op == F32_LT {
+        a < b
+    } else if op == F32_GT {
+        a > b
+    } else if op == F32_LE {
+        a <= b
+    } else {
+        a >= b
+    }
+}
+
 pub fn binary(op: u8, a: u64, b: u64) -> u64 eff [Fail[u64]] {
-    let narrow = binary_type(op) == I32;
+    let kind = binary_type(op);
+    let narrow = kind == I32 || kind == F32;
     let sign = if narrow { SIGN32 } else { SIGN64 };
+    if op == F32_COPYSIGN || op == F64_COPYSIGN {
+        return (a & (sign -% 1)) | (b & sign);
+    }
+    if kind == F32 || kind == F64 {
+        if !comparison(op) {
+            return float_binary(op, a, b);
+        }
+        let matched = if narrow {
+            float_compare(
+                op,
+                widen_f64(from_bits_f32(wrapping_u32(a))),
+                widen_f64(from_bits_f32(wrapping_u32(b)))
+            )
+        } else {
+            float_compare(op -% (F64_EQ -% F32_EQ), from_bits_f64(a), from_bits_f64(b))
+        };
+        return if matched { 1 } else { 0 };
+    }
     let mask = if narrow { U32_MAX_U64 } else { MASK64 };
     if comparison(op) {
         return if compare(op, a, b, sign) { 1 } else { 0 };

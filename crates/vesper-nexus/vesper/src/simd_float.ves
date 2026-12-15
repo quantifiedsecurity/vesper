@@ -1,0 +1,179 @@
+// Reuse the scalar floating-point operations for each SIMD lane.
+use self::binary::{WORD_BITS};
+use self::ops::{binary, unary, F32_EQ, F32_LT, F64_EQ, F64_LT, F32_ABS, F64_ABS};
+use self::float::{
+    F32_CEIL, F32_SQRT, F32_ADD, F64_TRUNC, F64_NEAREST, F64_CEIL, F64_SQRT, F64_ADD,
+    F32_FROM_I32_S, F64_FROM_I32_S, F32_DEMOTE, F64_PROMOTE, convert, saturating_opcode
+};
+use self::simd_int::{BINARY_INPUTS};
+use self::vectors::{Words, replace, lane, lane_mask};
+
+const CMP32: u64 = 0x41;
+const CMP64: u64 = 0x47;
+const GE64: u64 = 0x4c;
+const DEMOTE: u64 = 0x5e;
+const PROMOTE: u64 = 0x5f;
+const CEIL32: u64 = 0x67;
+const NEAREST32: u64 = 0x6a;
+const CEIL64: u64 = 0x74;
+const FLOOR64: u64 = 0x75;
+const TRUNC64: u64 = 0x7a;
+const NEAREST64: u64 = 0x94;
+const ABS32: u64 = 0xe0;
+const NEG32: u64 = 0xe1;
+const SQRT32: u64 = 0xe3;
+const ADD32: u64 = 0xe4;
+pub const MIN32: u64 = 0xe8;
+const PMIN32: u64 = 0xea;
+const PMAX32: u64 = 0xeb;
+const ABS64: u64 = 0xec;
+const NEG64: u64 = 0xed;
+const SQRT64: u64 = 0xef;
+const ADD64: u64 = 0xf0;
+pub const MIN64: u64 = 0xf4;
+const PMIN64: u64 = 0xf6;
+const PMAX64: u64 = 0xf7;
+pub const SAT32: u64 = 0xf8;
+const FROM_I32: u64 = 0xfa;
+pub const SAT64: u64 = 0xfc;
+const FROM_LOW_I32: u64 = 0xfe;
+const FROM_LOW_U32: u64 = 0xff;
+const SATURATE_F64: u64 = 2;
+const PAIR: u64 = 2;
+
+pub fn float_inputs(sub: u64) -> u64 {
+    if (sub >= CMP32 && sub <= GE64)
+        || (sub >= ADD32 && sub <= PMAX32)
+        || (sub >= ADD64 && sub <= PMAX64)
+    {
+        return BINARY_INPUTS;
+    }
+    if sub == DEMOTE
+        || sub == PROMOTE
+        || (sub >= CEIL32 && sub <= NEAREST32)
+        || sub == CEIL64
+        || sub == FLOOR64
+        || sub == TRUNC64
+        || sub == NEAREST64
+        || sub == ABS32
+        || sub == NEG32
+        || sub == SQRT32
+        || sub == ABS64
+        || sub == NEG64
+        || sub == SQRT64
+        || (sub >= SAT32 && sub <= FROM_LOW_U32)
+    {
+        return 1;
+    }
+    0
+}
+
+fn wide(sub: u64) -> bool {
+    (sub >= CMP64 && sub <= GE64)
+        || sub == CEIL64
+        || sub == FLOOR64
+        || sub == TRUNC64
+        || sub == NEAREST64
+        || sub >= ABS64
+}
+
+fn calculate(sub: u64, x: u64, y: u64) -> u64 eff [Fail[u64]] {
+    if sub >= SAT32 {
+        let op = if sub < FROM_I32 {
+            saturating_opcode(sub -% SAT32)
+        } else if sub < SAT64 {
+            F32_FROM_I32_S +% wrapping_u8(sub -% FROM_I32)
+        } else if sub < FROM_LOW_I32 {
+            saturating_opcode(SATURATE_F64 +% sub -% SAT64)
+        } else {
+            F64_FROM_I32_S +% wrapping_u8(sub -% FROM_LOW_I32)
+        };
+        return convert(op, x, true);
+    }
+    if sub == DEMOTE || sub == PROMOTE {
+        return convert(
+            if sub == DEMOTE {
+                F32_DEMOTE
+            } else {
+                F64_PROMOTE
+            },
+            x,
+            false
+        );
+    }
+    let long = wide(sub);
+    if sub <= GE64 {
+        let op = if long {
+            F64_EQ +% wrapping_u8(sub -% CMP64)
+        } else {
+            F32_EQ +% wrapping_u8(sub -% CMP32)
+        };
+        return 0 -% binary(op, x, y);
+    }
+    if sub < ABS32 {
+        let op = if sub <= NEAREST32 {
+            F32_CEIL +% wrapping_u8(sub -% CEIL32)
+        } else if sub <= FLOOR64 {
+            F64_CEIL +% wrapping_u8(sub -% CEIL64)
+        } else if sub == TRUNC64 {
+            F64_TRUNC
+        } else {
+            F64_NEAREST
+        };
+        return unary(op, x);
+    }
+    if sub == SQRT32 || sub == SQRT64 {
+        return unary(if long { F64_SQRT } else { F32_SQRT }, x);
+    }
+    if sub == ABS32 || sub == NEG32 || sub == ABS64 || sub == NEG64 {
+        let op = if long {
+            F64_ABS +% wrapping_u8(sub -% ABS64)
+        } else {
+            F32_ABS +% wrapping_u8(sub -% ABS32)
+        };
+        return unary(op, x);
+    }
+    // Pseudo-min/max retain the first operand when unordered or equal.
+    if sub == PMIN32 || sub == PMIN64 || sub == PMAX32 || sub == PMAX64 {
+        let lt = if long { F64_LT } else { F32_LT };
+        let second = if sub == PMIN32 || sub == PMIN64 {
+            binary(lt, y, x)
+        } else {
+            binary(lt, x, y)
+        };
+        return if second != 0 { y } else { x };
+    }
+    let op = if long {
+        F64_ADD +% wrapping_u8(sub -% ADD64)
+    } else {
+        F32_ADD +% wrapping_u8(sub -% ADD32)
+    };
+    binary(op, x, y)
+}
+
+fn pair(sub: u64, a: u64, b: u64) -> u64 eff [Fail[u64]] {
+    let mut word: u64 = 0;
+    for i in 0..PAIR {
+        let value = calculate(sub, lane(a, i, WORD_BITS), lane(b, i, WORD_BITS));
+        word = replace(word, i, WORD_BITS, value);
+    }
+    word
+}
+
+pub fn float_op(sub: u64, a: Words, b: Words) -> Words eff [Fail[u64]] {
+    if sub == DEMOTE || (sub >= SAT64 && sub < FROM_LOW_I32) {
+        let first = calculate(sub, a.low, 0) & lane_mask(WORD_BITS);
+        let second = calculate(sub, a.high, 0);
+        return Words { low: replace(first, 1, WORD_BITS, second), high: 0 };
+    }
+    if sub == PROMOTE || sub >= FROM_LOW_I32 {
+        return Words {
+            low: calculate(sub, lane(a.low, 0, WORD_BITS), 0),
+            high: calculate(sub, lane(a.low, 1, WORD_BITS), 0)
+        };
+    }
+    if wide(sub) && sub < SAT32 {
+        return Words { low: calculate(sub, a.low, b.low), high: calculate(sub, a.high, b.high) };
+    }
+    Words { low: pair(sub, a.low, b.low), high: pair(sub, a.high, b.high) }
+}

@@ -1,33 +1,206 @@
 // Every executable loop edge includes a charged branch. Metering follows
 // Wasmtime's default integer operator schedule, including function entry.
 use self::{BlobSlot, fuel_charge, PAGE_BYTES, U32_MAX_U64};
-use self::binary::{I32, I64, EMPTY, LINK_ERROR, UNREACHABLE, OUT_OF_FUEL, INVALID};
-use self::module::{Module};
-use self::validate::{validate};
+use self::binary::{
+    I32, I64, F32, EMPTY, LINK_ERROR, UNREACHABLE, OUT_OF_FUEL, INVALID, STACK_OVERFLOW,
+    NULL_REFERENCE, INVALID_CONTINUATION, UNHANDLED_TAG, BOUNDS, TABLE_BOUNDS, NULL_ELEMENT,
+    BAD_SIGNATURE, BAD_CAST, EXNREF
+};
+use self::module::{
+    Module, function_at, NO_START, MULTI_RESULT, Table, table_at, MAX_ELEMENTS, ref_kind, non_null,
+    STRUCT_TYPE, PACKED8
+};
+use self::component::{RUN_PARAMS};
+use self::simd_float::{float_inputs, float_op};
+use self::simd_relaxed::{relaxed_op, relaxed_inputs};
+use self::vectors::{SHUFFLE, SWIZZLE, permute, splat, splat_word, replace_lane, insert_lane};
+use self::simd_int::{scalar_result, shift_input, operate, reduce, BINARY_INPUTS, TERNARY_INPUTS};
+use self::vectors::{
+    Words, vector_memory, vector_store, lane_memory, transfer, extract_lane, extract
+};
+use self::images::{Bank, empty_bank, initialize, image_at, visible_size, grow_image};
+use self::float::{conversion, convert, MASK64};
+use self::arrays::{allocation_size, array_op};
+use self::casts::{test_cast, host_kind, needs_wrapper, wrap, host_word, derives};
+use self::heap::{Heap, Marks, empty_heap, marks, roots, compact, full, allocate, object};
+use self::host::{
+    Store, store, floor, log, LOG, FLOOR, KV_GET, KV_PUT, KV_SPAN, KV_RENAME, kv_get, kv_put,
+    kv_span, check_string, CURSOR_NEW, CURSOR_NEXT, CURSOR_SKIP, CURSOR_DROP, cursor_new,
+    cursor_next, cursor_skip, cursor_drop
+};
+use self::validate::{Instruction, Program, validate};
 use self::blob::{invoke, result_type};
 use self::ops::{
-    TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR, BR_IF, RETURN, CALL, DROP, SELECT, GET, SET, TEE,
-    STORE32, MEM_SIZE, CONST32, CONST64, is_unary, is_memory, cost, unary, binary, memory
+    MISC_PREFIX, MEM_INIT, DATA_DROP, MEM_COPY, MEM_FILL, TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR,
+    BR_IF, BR_TABLE, RETURN, CALL, DROP, SELECT, GET, SET, TEE, STORE32, MEM_SIZE, CONST32, CONST64,
+    F32_CONST, F64_CONST, is_unary, is_memory, cost, unary, binary, memory, effective_address,
+    REF_FUNC, CONT_NEW, SUSPEND, RESUME, SIMD, V128_CONST, CALL_INDIRECT, MEM_GROW, GLOBAL_GET,
+    GLOBAL_SET, REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET, TABLE_GROW, TABLE_SIZE, TABLE_FILL,
+    TABLE_INIT, ELEM_DROP, REF_EQ, GC_PREFIX, RETURN_CALL, RETURN_CALL_INDIRECT, CALL_REF,
+    RETURN_CALL_REF, REF_AS_NON_NULL, BR_ON_NULL, BR_ON_NON_NULL, TRY_TABLE, THROW, THROW_REF,
+    REF_I31, I31_GET_S, I31_GET_U, REF_TEST, REF_TEST_NULL, REF_CAST_NULL, BR_ON_CAST,
+    ANY_CONVERT_EXTERN, EXTERN_CONVERT_ANY, i31_ref, i31_value, STRUCT_NEW_DEFAULT, STRUCT_NEW,
+    ARRAY_NEW, ARRAY_NEW_ELEM, ARRAY_INIT_ELEM, STRUCT_GET, STRUCT_GET_S, STRUCT_SET, unpack_field
 };
 
-const ENTRY_COST: u64 = 1;
-const RUN_ARITY: u64 = 2;
+pub const ENTRY_COST: u64 = 1;
+const GROW_COST_PER_PAGE: u64 = 1;
+const SMALL_BULK_OP_COST: u64 = 128;
+const BULK_COST_PER_BYTE: u64 = 1;
+pub const COST_PER_ELEMENT: u64 = 1;
+const TABLE_GROWTH_FACTOR: u64 = 2;
+const MAX_CALL_DEPTH: u64 = 1024;
+const MAX_VALUES: u64 = 131072;
+const MAX_FIBERS: u64 = 256;
+
+copy struct Activation {
+    pc: u64,
+    end: u64,
+    base: u64,
+    height: u64,
+    results: u64
+}
 
 struct Machine {
     locals: ChunkSeq[u64],
-    stack: ChunkSeq[u64],
-    charged: u64
+    stack: ChunkSeq[u64]
 }
 
-fn machine(local_count: u64) -> Machine {
-    Machine {
-        locals: ChunkSeq::with_capacity[u64](local_count),
-        stack: ChunkSeq::new[u64](),
-        charged: 0
+struct Fiber {
+    active: Activation,
+    vm: Machine,
+    callers: ChunkSeq[Activation]
+}
+
+struct Continuation {
+    token: u64,
+    fiber: Fiber,
+    started: bool
+}
+
+struct Handler {
+    resume: Instruction,
+    fiber: Fiber
+}
+
+struct Collector {
+    tokens: ChunkSeq[u64],
+    marks: ChunkSeq[bool],
+    scratch: ChunkSeq[Continuation]
+}
+
+fn restore(inout dormant: ChunkSeq[Continuation], inout skipped: ChunkSeq[Continuation]) {
+    while skipped.len() > 0 {
+        if let Option::Some(other) = skipped.pop() {
+            dormant.push(sink other);
+        }
     }
 }
 
-fn charge(inout consumed: u64, budget: u64, amount: u64, inout visible: u64) eff [Fail[u64]] {
+// Moving the complete fiber out of this arena consumes the one-shot
+// reference. Any aliases left on a guest stack become stale immediately.
+fn claim(
+    inout dormant: ChunkSeq[Continuation],
+    token: u64,
+    inout skipped: ChunkSeq[Continuation]
+) -> Continuation eff [Fail[u64]] {
+    if token == 0 {
+        return Fail::raise(NULL_REFERENCE);
+    }
+    loop {
+        let next = match dormant.pop() {
+            Option::Some(next) => next,
+            Option::None => {
+                restore(inout dormant, inout skipped);
+                return Fail::raise(INVALID_CONTINUATION);
+            },
+        };
+        if next.token == token {
+            restore(inout dormant, inout skipped);
+            return next;
+        }
+        skipped.push(sink next);
+    }
+}
+
+fn weight(in fiber: Fiber) -> u64 {
+    fiber.vm.locals.len() +% fiber.vm.stack.len() +% fiber.callers.len()
+}
+
+// Tokens are issued in ascending order. Only previously issued tokens
+// can occur inside a newly suspended fiber. A reverse pass thus visits
+// all reachable stacks, including continuations held by continuations.
+// Conservatively retain any i64 whose bits match a live reference.
+fn mark(in values: Slice[u64], in tokens: Slice[u64], inout marks: ChunkSeq[bool]) {
+    for i in 0..values.len() {
+        let v = values.try_get(i).unwrap_or(0);
+        if v <= U32_MAX_U64 {
+            continue;
+        }
+        let mut low: u64 = 0;
+        let mut high = tokens.len();
+        while low < high {
+            let mid = low +% (high -% low) / 2;
+            let current = tokens.try_get(mid).unwrap_or(0);
+            if current == v {
+                marks.try_set(mid, true);
+                break;
+            }
+            if current < v {
+                low = mid +% 1;
+            } else {
+                high = mid;
+            }
+        }
+    }
+}
+
+fn mark_machine(in vm: Machine, in tokens: Slice[u64], inout marks: ChunkSeq[bool]) {
+    mark(in vm.locals.as_slice(), in tokens, inout marks);
+    mark(in vm.stack.as_slice(), in tokens, inout marks);
+}
+
+fn collect(
+    in vm: Machine,
+    in handlers: Slice[Handler],
+    inout dormant: ChunkSeq[Continuation],
+    inout gc: Collector,
+    inout retained: u64
+) {
+    gc.tokens.clear();
+    gc.marks.clear();
+    for i in 0..dormant.len() {
+        match dormant.try_get(i) {
+            Option::Some(k) => gc.tokens.push(k.token),
+            Option::None => return,
+        }
+        gc.marks.push(false);
+    }
+    mark_machine(in vm, in gc.tokens.as_slice(), inout gc.marks);
+    for i in 0..handlers.len() {
+        match handlers.try_get(i) {
+            Option::Some(h) => mark_machine(in h.fiber.vm, in gc.tokens.as_slice(), inout gc.marks),
+            Option::None => return,
+        }
+    }
+    while dormant.len() > 0 {
+        if let Option::Some(k) = dormant.pop() {
+            if gc.marks.try_get(dormant.len()).unwrap_or(false) {
+                mark_machine(in k.fiber.vm, in gc.tokens.as_slice(), inout gc.marks);
+                gc.scratch.push(sink k);
+            } else {
+                retained = retained -% weight(in k.fiber);
+            }
+        }
+    }
+    restore(inout dormant, inout gc.scratch);
+}
+
+fn machine() -> Machine {
+    Machine { locals: ChunkSeq::new[u64](), stack: ChunkSeq::new[u64]() }
+}
+
+pub fn charge(inout consumed: u64, budget: u64, amount: u64, inout visible: u64) eff [Fail[u64]] {
     let next = fuel_charge(budget -% consumed, consumed, amount);
     consumed = next.consumed;
     if !next.ok {
@@ -36,10 +209,570 @@ fn charge(inout consumed: u64, budget: u64, amount: u64, inout visible: u64) eff
     }
 }
 
-fn pop(inout stack: ChunkSeq[u64]) -> u64 eff [Fail[u64]] {
+pub fn pop(inout stack: ChunkSeq[u64]) -> u64 eff [Fail[u64]] {
     match stack.pop() {
         Option::Some(v) => v,
         Option::None => Fail::raise(INVALID),
+    }
+}
+
+fn unwind(inout stack: ChunkSeq[u64], height: u64, carry: u64) eff [Fail[u64]] {
+    let end = height +% carry;
+    if stack.len() < end {
+        Fail::raise(INVALID);
+    }
+    if end == stack.len() {
+        return;
+    }
+    // Move the tuple down in declaration order before discarding the
+    // intervening operands. The source and destination can overlap.
+    let from = stack.len() -% carry;
+    for i in 0..carry {
+        let value = stack.try_get(from +% i).unwrap_or(0);
+        stack.try_set(height +% i, value);
+    }
+    while stack.len() > end {
+        let _ = stack.pop();
+    }
+}
+
+fn pop_vector(inout stack: ChunkSeq[u64]) -> Words eff [Fail[u64]] {
+    let high = pop(inout stack);
+    let low = pop(inout stack);
+    Words { low, high }
+}
+
+fn vector(
+    inst: Instruction,
+    inout stack: ChunkSeq[u64],
+    inout mem: Slice[u8],
+    visible: u64
+) eff [Fail[u64]] {
+    if inst.height == V128_CONST {
+        stack.push(inst.arg);
+        stack.push(inst.end);
+    } else if extract_lane(inst.height) {
+        let input = pop_vector(inout stack);
+        stack.push(extract(inst.height, inst.arg, input));
+    } else if splat(inst.height) {
+        let word = splat_word(inst.height, pop(inout stack));
+        stack.push(word);
+        stack.push(word);
+    } else if replace_lane(inst.height) {
+        let value = pop(inout stack);
+        let input = pop_vector(inout stack);
+        let output = insert_lane(input, inst.height, inst.arg, value);
+        stack.push(output.low);
+        stack.push(output.high);
+    } else if scalar_result(inst.height) {
+        let input = pop_vector(inout stack);
+        stack.push(reduce(inst.height, input));
+    } else if !vector_memory(inst.height) {
+        let shift = if shift_input(inst.height) {
+            pop(inout stack)
+        } else {
+            0
+        };
+        let empty = Words { low: 0, high: 0 };
+        let mask = if inst.carry == TERNARY_INPUTS {
+            pop_vector(inout stack)
+        } else {
+            empty
+        };
+        let right = if inst.carry >= BINARY_INPUTS {
+            pop_vector(inout stack)
+        } else {
+            empty
+        };
+        let left = pop_vector(inout stack);
+        let output = if inst.height == SHUFFLE || inst.height == SWIZZLE {
+            let indices = if inst.height == SHUFFLE {
+                Words { low: inst.arg, high: inst.end }
+            } else {
+                right
+            };
+            permute(left, right, indices, inst.height == SHUFFLE)
+        } else if float_inputs(inst.height) != 0 {
+            float_op(inst.height, left, right)
+        } else if relaxed_inputs(inst.height) != 0 {
+            relaxed_op(inst.height, left, right, mask)
+        } else {
+            operate(inst.height, left, right, mask, shift)
+        };
+        stack.push(output.low);
+        stack.push(output.high);
+    } else {
+        let with_input = vector_store(inst.height) || lane_memory(inst.height);
+        let high = if with_input { pop(inout stack) } else { 0 };
+        let low = if with_input { pop(inout stack) } else { 0 };
+        let output = transfer(
+            inout mem,
+            visible,
+            pop(inout stack),
+            inst.arg,
+            inst.height,
+            inst.carry,
+            Words { low, high }
+        );
+        if !vector_store(inst.height) {
+            stack.push(output.low);
+            stack.push(output.high);
+        }
+    }
+}
+
+// A call consumes just its arguments. The caller's operands and locals
+// stay below the two frame bases until the callee returns.
+fn enter(
+    in module: Module,
+    in program: Program,
+    index: u64,
+    inout vm: Machine
+) -> Activation eff [Fail[u64]] {
+    let f = function_at(in module, index);
+    let base = vm.locals.len();
+    if base +% f.count > MAX_VALUES {
+        return Fail::raise(STACK_OVERFLOW);
+    }
+    let height = vm.stack.len() -% f.signature.arity;
+    for i in 0..f.count {
+        let value = vm.stack.try_get(height +% i).unwrap_or(0);
+        let kind = module.locals.try_get(f.base +% i).unwrap_or(EMPTY);
+        vm.locals.push(
+            if kind == I32 || kind == F32 {
+                value & U32_MAX_U64
+            } else {
+                value
+            }
+        );
+    }
+    unwind(inout vm.stack, height, 0);
+    let start = program.starts.try_get(index).unwrap_or(program.code.len());
+    let end = match program.code.try_get(start) {
+        Option::Some(root) => root.end,
+        Option::None => return Fail::raise(INVALID),
+    };
+    let results = f.signature.returns.end -% f.signature.returns.pos;
+    Activation { pc: start +% 1, end, base, height, results }
+}
+
+pub fn check_entry(in module: Module, arity: u64, component: bool) eff [Fail[u64]] {
+    let entry = function_at(in module, module.entry);
+    let sig = entry.signature;
+    if arity != sig.arity
+        || (component
+            && (sig.arity != RUN_PARAMS
+                || module.locals.try_get(entry.base).unwrap_or(EMPTY) != I32
+                || module.locals.try_get(entry.base +% 1).unwrap_or(EMPTY) != I64
+                || sig.result != I64))
+    {
+        Fail::raise(LINK_ERROR);
+    }
+}
+
+pub struct Arena {
+    storage: Storage,
+    host: Store,
+    dormant: ChunkSeq[Continuation],
+    handlers: ChunkSeq[Handler],
+    timer: Timer
+}
+
+pub struct Tables {
+    slots: ChunkSeq[Table],
+    elements: ChunkSeq[u64],
+    live: u64
+}
+
+pub fn empty_tables() -> Tables {
+    Tables { slots: ChunkSeq::new[Table](), elements: ChunkSeq::new[u64](), live: 0 }
+}
+
+pub struct Storage {
+    ready: bool,
+    idle: Machine,
+    heap: Heap,
+    bank: Bank,
+    tables: Tables,
+    element_sizes: ChunkSeq[u64],
+    globals: ChunkSeq[u64],
+    upper: ChunkSeq[u64],
+    dropped: ChunkSeq[bool],
+    visible: u64
+}
+
+pub fn empty_storage() -> Storage {
+    Storage {
+        ready: false,
+        idle: machine(),
+        heap: empty_heap(),
+        bank: empty_bank(),
+        tables: empty_tables(),
+        element_sizes: ChunkSeq::new[u64](),
+        globals: ChunkSeq::new[u64](),
+        upper: ChunkSeq::new[u64](),
+        dropped: ChunkSeq::new[bool](),
+        visible: 0
+    }
+}
+
+fn machine_roots(in heap: Heap, in vm: Machine, inout seen: Marks) {
+    roots(in heap, in vm.locals.as_slice(), inout seen);
+    roots(in heap, in vm.stack.as_slice(), inout seen);
+}
+
+fn compact_objects(
+    in vm: Machine,
+    in passive: Slice[u64],
+    in handlers: Slice[Handler],
+    in dormant: Slice[Continuation],
+    inout storage.{heap, globals, tables}: Storage
+) {
+    let mut seen = marks(in storage.heap);
+    machine_roots(in storage.heap, in vm, inout seen);
+    roots(in storage.heap, in passive, inout seen);
+    roots(in storage.heap, in storage.globals.as_slice(), inout seen);
+    roots(in storage.heap, in storage.tables.elements.as_slice(), inout seen);
+    for i in 0..handlers.len() {
+        if let Option::Some(h) = handlers.try_get(i) {
+            machine_roots(in storage.heap, in h.fiber.vm, inout seen);
+        }
+    }
+    for i in 0..dormant.len() {
+        if let Option::Some(k) = dormant.try_get(i) {
+            machine_roots(in storage.heap, in k.fiber.vm, inout seen);
+        }
+    }
+    compact(inout storage.heap, inout seen);
+}
+
+// Exception objects retain their original tag and payload across
+// throw_ref, including after a handler stores the reference for later.
+fn exception(
+    inst: Instruction,
+    inout stack: ChunkSeq[u64],
+    inout heap: Heap
+) -> u64 eff [Fail[u64]] {
+    if inst.op == THROW_REF {
+        return pop(inout stack);
+    }
+    let item = allocate(inout heap, EXNREF, EXNREF, inst.carry +% 1);
+    heap.cells.try_set(item.base, inst.arg);
+    for i in 0..inst.carry {
+        let value = pop(inout stack);
+        heap.cells.try_set(item.base +% inst.carry -% i, value);
+    }
+    item.token
+}
+
+fn dispatch_exception(
+    in program: Program,
+    in heap: Heap,
+    token: u64,
+    first: u64,
+    current: Activation,
+    inout vm: Machine,
+    inout callers: ChunkSeq[Activation]
+) -> Activation eff [Fail[u64]] {
+    let item = object(in heap, token);
+    if item.kind != EXNREF {
+        return Fail::raise(INVALID);
+    }
+    let tag = heap.cells.try_get(item.base).unwrap_or(NO_START);
+    let mut active = current;
+    let mut head = first;
+    loop {
+        while head > 0 {
+            let arm = match program.handlers.try_get(head -% 1) {
+                Option::Some(a) => a,
+                Option::None => return Fail::raise(INVALID),
+            };
+            head = arm.next;
+            if arm.identity != NO_START && arm.identity != tag {
+                continue;
+            }
+            unwind(inout vm.stack, active.height +% arm.base, 0);
+            if arm.identity == tag {
+                for i in 1..item.count {
+                    vm.stack.push(heap.cells.try_get(item.base +% i).unwrap_or(0));
+                }
+            }
+            if arm.refer {
+                vm.stack.push(token);
+            }
+            let opening = match program.code.try_get(arm.opener) {
+                Option::Some(op) => op,
+                Option::None => return Fail::raise(INVALID),
+            };
+            active.pc = if opening.op == LOOP {
+                arm.opener +% 1
+            } else {
+                opening.end
+            };
+            return active;
+        }
+        // A tail call has already discarded its activation, so its
+        // surrounding try_table cannot catch a callee's exception.
+        unwind(inout vm.stack, active.height, 0);
+        unwind(inout vm.locals, active.base, 0);
+        active = match callers.pop() {
+            Option::Some(caller) => caller,
+            Option::None => return Fail::raise(UNHANDLED_TAG),
+        };
+        head = match program.code.try_get(active.pc -% 1) {
+            Option::Some(call) => call.end,
+            Option::None => return Fail::raise(INVALID),
+        };
+    }
+}
+
+// Check source and destination first, including one-past-the-end zero
+// length operations. Failed bounds checks must not write a partial range.
+fn bulk_memory(
+    in module: Module,
+    inout storage.{bank, dropped, visible}: Storage,
+    inout mem: Slice[u8],
+    inst: Instruction,
+    dst: u64,
+    src: u64,
+    count: u64,
+    inout charged: u64,
+    budget: u64,
+    inout consumed: u64
+) eff [Fail[u64]] {
+    let target = inst.memory;
+    let source = inst.end;
+    let _ = effective_address(
+        dst,
+        0,
+        count,
+        visible_size(in storage.bank, target, storage.visible)
+    );
+    if inst.arg == MEM_COPY {
+        let _ = effective_address(
+            src,
+            0,
+            count,
+            visible_size(in storage.bank, source, storage.visible)
+        );
+    }
+    let mut payload: u64 = 0;
+    if inst.arg == MEM_INIT {
+        let segment = match module.segments.try_get(inst.height) {
+            Option::Some(s) => s,
+            Option::None => return Fail::raise(INVALID),
+        };
+        let size = if storage.dropped.try_get(inst.height).unwrap_or(true) {
+            0
+        } else {
+            segment.data.end -% segment.data.pos
+        };
+        if src +% count > size {
+            Fail::raise(BOUNDS);
+        }
+        payload = segment.data.pos +% src;
+    }
+    charge(inout charged, budget, count *% BULK_COST_PER_BYTE, inout consumed);
+    let start = if source == 0 {
+        src
+    } else {
+        src +% image_at(in storage.bank.images.as_slice(), source -% 1).base
+    };
+    let dest = if target == 0 {
+        dst
+    } else {
+        dst +% image_at(in storage.bank.images.as_slice(), target -% 1).base
+    };
+    let backwards = inst.arg == MEM_COPY && source == target && dst > src && dst < src +% count;
+    for i in 0..count {
+        let at = if backwards { count -% i -% 1 } else { i };
+        let byte = if inst.arg == MEM_FILL {
+            wrapping_u8(src)
+        } else if inst.arg == MEM_INIT {
+            module.passive_bytes.try_get(payload +% at).unwrap_or(0)
+        } else if source == 0 {
+            mem.try_get(start +% at).unwrap_or(0)
+        } else {
+            storage.bank.bytes.try_get(start +% at).unwrap_or(0)
+        };
+        if target == 0 {
+            mem.try_set(dest +% at, byte);
+        } else {
+            storage.bank.bytes.try_set(dest +% at, byte);
+        }
+    }
+}
+
+fn grow(inout mem: Slice[u8], inout visible: u64, limit: u64, delta: u64) -> u64 {
+    let old = visible / PAGE_BYTES;
+    if delta > (limit -% visible) / PAGE_BYTES || delta > (mem.len() -% visible) / PAGE_BYTES {
+        return U32_MAX_U64;
+    }
+    let end = visible +% delta *% PAGE_BYTES;
+    for i in visible..end {
+        mem.try_set(i, 0);
+    }
+    visible = end;
+    old
+}
+
+fn table_position(t: Table, start: u64, count: u64) -> u64 eff [Fail[u64]] {
+    if start > t.size || count > t.size -% start {
+        return Fail::raise(TABLE_BOUNDS);
+    }
+    t.pos +% start
+}
+
+// Relocate only the table being grown. At least doubling its reservation
+// bounds every table's total allocated space by four times its live size.
+fn grow_table(inout storage: Tables, id: u64, current: Table, delta: u64, value: u64) {
+    let mut t = current;
+    let needed = current.size +% delta;
+    if needed > current.capacity {
+        t.pos = storage.elements.len();
+        t.capacity = current.capacity *% TABLE_GROWTH_FACTOR;
+        if t.capacity < needed {
+            t.capacity = needed;
+        }
+        for i in 0..current.size {
+            let item = storage.elements.try_get(current.pos +% i).unwrap_or(0);
+            storage.elements.push(item);
+        }
+        for i in current.size..t.capacity {
+            storage.elements.push(0);
+        }
+    }
+    for i in current.size..needed {
+        storage.elements.try_set(t.pos +% i, value);
+    }
+    t.size = needed;
+    storage.live = storage.live +% delta;
+    storage.slots.try_set(id, t);
+}
+
+fn bulk_table(
+    in module: Module,
+    inout storage: Storage,
+    inout stack: ChunkSeq[u64],
+    inst: Instruction,
+    inout charged: u64,
+    budget: u64,
+    inout consumed: u64
+) eff [Fail[u64]] {
+    let t = table_at(in storage.tables.slots.as_slice(), inst.height);
+    if inst.arg == TABLE_SIZE {
+        stack.push(t.size);
+        return;
+    }
+    let count = pop(inout stack);
+    let value = pop(inout stack);
+    if inst.arg == TABLE_GROW {
+        let failed = count > t.limit -% t.size || count > MAX_ELEMENTS -% storage.tables.live;
+        let amount = count *% COST_PER_ELEMENT;
+        if !failed || (count == inst.carry && amount <= SMALL_BULK_OP_COST) {
+            charge(inout charged, budget, amount, inout consumed);
+        }
+        if failed {
+            stack.push(
+                if t.index_kind == I64 {
+                    MASK64
+                } else {
+                    U32_MAX_U64
+                }
+            );
+        } else {
+            grow_table(inout storage.tables, inst.height, t, count, value);
+            stack.push(t.size);
+        }
+        return;
+    }
+    let dst = table_position(t, pop(inout stack), count);
+    if inst.arg == TABLE_INIT {
+        let segment = match module.element_segments.try_get(inst.end) {
+            Option::Some(s) => s,
+            Option::None => return Fail::raise(INVALID),
+        };
+        if value +% count > storage.element_sizes.try_get(inst.end).unwrap_or(0) {
+            return Fail::raise(TABLE_BOUNDS);
+        }
+        charge(inout charged, budget, count *% COST_PER_ELEMENT, inout consumed);
+        let start = segment.offset +% value;
+        for i in 0..count {
+            let item = module.passive_elements.try_get(start +% i).unwrap_or(0);
+            storage.tables.elements.try_set(dst +% i, item);
+        }
+    } else if inst.arg == TABLE_FILL {
+        charge(inout charged, budget, count *% COST_PER_ELEMENT, inout consumed);
+        for i in 0..count {
+            storage.tables.elements.try_set(dst +% i, value);
+        }
+    } else {
+        let source = table_at(in storage.tables.slots.as_slice(), inst.end);
+        let src = table_position(source, value, count);
+        charge(inout charged, budget, count *% COST_PER_ELEMENT, inout consumed);
+        let backwards = dst > src && dst < src +% count;
+        for i in 0..count {
+            let at = if backwards { count -% i -% 1 } else { i };
+            let item = storage.tables.elements.try_get(src +% at).unwrap_or(0);
+            storage.tables.elements.try_set(dst +% at, item);
+        }
+    }
+}
+
+fn indirect(
+    in module: Module,
+    in storage: Storage,
+    inst: Instruction,
+    selector: u64
+) -> u64 eff [Fail[u64]] {
+    let t = table_at(in storage.tables.slots.as_slice(), inst.height);
+    let position = table_position(t, selector, 1);
+    let element = storage.tables.elements.try_get(position).unwrap_or(0);
+    if element == 0 {
+        return Fail::raise(NULL_ELEMENT);
+    }
+    let slot = element -% 1;
+    let f = function_at(in module, slot -% module.imports.len());
+    if !derives(in module.types.as_slice(), f.signature.canonical, inst.arg) {
+        return Fail::raise(BAD_SIGNATURE);
+    }
+    slot
+}
+
+pub struct Timer {
+    quantum: u64,
+    paused: bool,
+    initializing: bool,
+    phase: u8,
+    token: u64,
+    retained: u64,
+    saved: Fiber
+}
+
+// A reusable instance executes start once, before admitting calls.
+pub const START_AND_CALL: u8 = 0;
+pub const START_ONLY: u8 = 1;
+pub const CALL_ONLY: u8 = 2;
+
+pub fn arena() -> Arena {
+    Arena {
+        storage: empty_storage(),
+        host: store(0, 0, 0),
+        dormant: ChunkSeq::new[Continuation](),
+        handlers: ChunkSeq::new[Handler](),
+        timer: Timer {
+            quantum: 0,
+            paused: false,
+            initializing: false,
+            phase: START_AND_CALL,
+            token: U32_MAX_U64,
+            retained: 0,
+            saved: Fiber {
+                active: Activation { pc: 0, end: 0, base: 0, height: 0, results: 0 },
+                vm: machine(),
+                callers: ChunkSeq::new[Activation]()
+            }
+        }
     }
 }
 
@@ -53,102 +786,731 @@ pub fn execute(
     component: bool,
     tenant: u64,
     inout slots: Slice[BlobSlot],
-    inout tickets: Slice[BlobSlot]
+    inout tickets: Slice[BlobSlot],
+    inout pool: Arena
 ) -> u64 eff [Fail[u64]] {
-    let sig = module.signature;
-    if args.len() != sig.arity
-        || (component
-            && (sig.arity != RUN_ARITY
-                || sig.first != I32
-                || sig.second != I64
-                || sig.result != I64))
-    {
-        return Fail::raise(LINK_ERROR);
-    }
-    let code = validate(in bytes, in module);
-    let mut vm = machine(module.locals.len());
-    for i in 0..module.locals.len() {
-        let bits = args.try_get(i).unwrap_or(0);
-        vm.locals.push(
-            if module.locals.try_get(i).unwrap_or(EMPTY) == I32 {
-                bits & U32_MAX_U64
-            } else {
-                bits
+    check_entry(in module, args.len(), component);
+    let program = validate(in bytes, in module);
+    initialize(in bytes, in module, inout mem, inout pool.storage.bank);
+    resume_guest(
+        in module,
+        in program,
+        in args,
+        inout mem,
+        budget,
+        inout consumed,
+        tenant,
+        inout slots,
+        inout tickets,
+        inout pool
+    )
+}
+
+pub fn prepare_storage(in module: Module, inout storage: Storage) {
+    if !storage.ready {
+        storage.heap.objects.extend(in module.seed.objects.as_slice());
+        storage.heap.cells.extend(in module.seed.cells.as_slice());
+        storage.heap.generation = module.seed.generation;
+        storage.visible = module.storage_exports.initial;
+        storage.tables.slots.extend(in module.tables.as_slice());
+        storage.tables.elements.extend(in module.elements.as_slice());
+        storage.tables.live = module.elements.len();
+        for i in 0..module.element_segments.len() {
+            if let Option::Some(segment) = module.element_segments.try_get(i) {
+                storage.element_sizes.push(segment.size);
             }
-        );
+        }
+        for i in 0..module.segments.len() {
+            if let Option::Some(s) = module.segments.try_get(i) {
+                storage.dropped.push(!s.passive);
+            }
+        }
+        for i in 0..module.globals.len() {
+            if let Option::Some(g) = module.globals.try_get(i) {
+                storage.globals.push(g.value);
+                storage.upper.push(g.upper);
+            }
+        }
+        storage.ready = true;
     }
-    let mut pc: u64 = 1;
-    charge(inout vm.charged, budget, ENTRY_COST, inout consumed);
-    while pc < code.len() {
-        let inst = match code.try_get(pc) {
+}
+
+pub fn resume_guest(
+    in module: Module,
+    in program: Program,
+    in args: Slice[u64],
+    inout mem: Slice[u8],
+    budget: u64,
+    inout consumed: u64,
+    tenant: u64,
+    inout slots: Slice[BlobSlot],
+    inout tickets: Slice[BlobSlot],
+    inout pool: Arena
+) -> u64 eff [Fail[u64]] {
+    prepare_storage(in module, inout pool.storage);
+    run(
+        in module,
+        in program,
+        in args,
+        inout mem,
+        budget,
+        inout consumed,
+        tenant,
+        inout slots,
+        inout tickets,
+        inout pool.host,
+        inout pool.dormant,
+        inout pool.handlers,
+        inout pool.storage,
+        inout pool.timer
+    )
+}
+
+pub fn drain(inout pool.{dormant, handlers}: Arena) {
+    // Sequences of affine elements require explicit draining, even
+    // after a guest trap interrupts a suspended set of calls.
+    while pool.dormant.len() > 0 {
+        let _ = pool.dormant.pop();
+    }
+    while pool.handlers.len() > 0 {
+        let _ = pool.handlers.pop();
+    }
+}
+
+fn host_args(
+    in module: Module,
+    in args: Slice[u64],
+    in handlers: Slice[Handler],
+    in dormant: Slice[Continuation],
+    inout vm: Machine,
+    inout storage: Storage
+) eff [Fail[u64]] {
+    let entry = function_at(in module, module.entry);
+    for i in 0..args.len() {
+        let kind = module.locals.try_get(entry.base +% i).unwrap_or(EMPTY);
+        let raw = args.try_get(i).unwrap_or(0);
+        if needs_wrapper(kind, raw) {
+            if full(in storage.heap, 1) {
+                compact_objects(
+                    in vm,
+                    in module.passive_elements.as_slice(),
+                    in handlers,
+                    in dormant,
+                    inout storage
+                );
+            }
+            let token = wrap(inout storage.heap, raw);
+            vm.stack.push(token);
+        } else {
+            vm.stack.push(raw);
+        }
+    }
+}
+
+fn run(
+    in module: Module,
+    in program: Program,
+    in args: Slice[u64],
+    inout mem: Slice[u8],
+    budget: u64,
+    inout consumed: u64,
+    tenant: u64,
+    inout slots: Slice[BlobSlot],
+    inout tickets: Slice[BlobSlot],
+    inout host: Store,
+    inout dormant: ChunkSeq[Continuation],
+    inout handlers: ChunkSeq[Handler],
+    inout storage: Storage,
+    inout timer: Timer
+) -> u64 eff [Fail[u64]] {
+    let entry = function_at(in module, module.entry);
+    let sig = entry.signature;
+    // Host words can represent external identities, never guest objects.
+    if !timer.paused && timer.phase != START_ONLY {
+        for i in 0..sig.arity {
+            let kind = module.locals.try_get(entry.base +% i).unwrap_or(EMPTY);
+            if ref_kind(kind) {
+                let raw = args.try_get(i).unwrap_or(0);
+                if (raw == 0 && non_null(kind) == kind) || (raw != 0 && !host_kind(kind)) {
+                    return Fail::raise(LINK_ERROR);
+                }
+            }
+        }
+    }
+    let mut vm = machine();
+    let mut callers = ChunkSeq::new[Activation]();
+    let mut initializing = if timer.paused {
+        timer.initializing
+    } else {
+        timer.phase != CALL_ONLY && module.start != NO_START
+    };
+    let slice_start = consumed;
+    let mut charged = consumed;
+    let mut active = if timer.paused {
+        timer.paused = false;
+        swap(inout vm, inout timer.saved.vm);
+        swap(inout callers, inout timer.saved.callers);
+        timer.saved.active
+    } else {
+        // Successful scalar calls leave no live frame or operands.
+        // Retain their capacity for subsequent calls on this instance.
+        // A trap drops the active stack, never partial guest state.
+        swap(inout vm, inout storage.idle);
+        let first = if initializing {
+            // Module startup calls the guest's start function. Wasmtime
+            // meters that call separately from the guest's entry cost.
+            charge(inout charged, budget, cost(CALL), inout consumed);
+            consumed = charged;
+            module.start
+        } else {
+            host_args(
+                in module,
+                in args,
+                in handlers.as_slice(),
+                in dormant.as_slice(),
+                inout vm,
+                inout storage
+            );
+            module.entry
+        };
+        charge(inout charged, budget, ENTRY_COST, inout consumed);
+        enter(in module, in program, first, inout vm)
+    };
+    let mut token = timer.token;
+    let mut retained = timer.retained;
+    let mut gc = Collector {
+        tokens: ChunkSeq::new[u64](),
+        marks: ChunkSeq::new[bool](),
+        scratch: ChunkSeq::new[Continuation]()
+    };
+    loop {
+        if active.pc == active.end {
+            consumed = charged;
+            unwind(inout vm.stack, active.height, active.results);
+            unwind(inout vm.locals, active.base, 0);
+            match callers.pop() {
+                Option::Some(caller) => active = caller,
+                Option::None => {
+                    let handler = match handlers.pop() {
+                        Option::Some(h) => h,
+                        Option::None => {
+                            if !initializing {
+                                break;
+                            }
+                            if timer.phase == START_ONLY {
+                                return 0;
+                            }
+                            initializing = false;
+                            host_args(
+                                in module,
+                                in args,
+                                in handlers.as_slice(),
+                                in dormant.as_slice(),
+                                inout vm,
+                                inout storage
+                            );
+                            active = enter(in module, in program, module.entry, inout vm);
+                            charge(inout charged, budget, ENTRY_COST, inout consumed);
+                            continue;
+                        },
+                    };
+                    let value = pop(inout vm.stack);
+                    retained = retained -% weight(in handler.fiber);
+                    vm = handler.fiber.vm;
+                    active = handler.fiber.active;
+                    callers = handler.fiber.callers;
+                    vm.stack.push(value);
+                },
+            }
+            continue;
+        }
+        if vm.stack.len() +% vm.locals.len() +% retained > MAX_VALUES {
+            collect(in vm, in handlers.as_slice(), inout dormant, inout gc, inout retained);
+            if vm.stack.len() +% vm.locals.len() +% retained > MAX_VALUES {
+                return Fail::raise(STACK_OVERFLOW);
+            }
+        }
+        let mut inst = match program.code.try_get(active.pc) {
             Option::Some(v) => v,
             Option::None => return Fail::raise(INVALID),
         };
         let op = inst.op;
-        pc = pc +% 1;
-        charge(inout vm.charged, budget, cost(op), inout consumed);
+        let mut checkpoint = op == LOOP;
+        active.pc = active.pc +% 1;
+        charge(inout charged, budget, cost(op), inout consumed);
         // Calls and explicit traps publish pending fuel. Hardware traps
         // expose the last published counter in Wasmtime's Store.
-        if op == CALL || op == TRAP {
-            consumed = vm.charged;
+        let tail = op == RETURN_CALL || op == RETURN_CALL_INDIRECT || op == RETURN_CALL_REF;
+        let call = tail || op == CALL || op == CALL_INDIRECT || op == CALL_REF;
+        if call || op == TRAP || op == THROW || op == THROW_REF || op == RESUME || op == SUSPEND {
+            consumed = charged;
+        }
+        // An offset that cannot fit even at address zero in the largest
+        // declared memory becomes an explicit trap in Wasmtime. Publish
+        // the pending fuel here just as for an explicit unreachable.
+        if (is_memory(op) || (op == SIMD && vector_memory(inst.height))) && inst.end == NO_START {
+            consumed = charged;
+            return Fail::raise(BOUNDS);
         }
         if op == TRAP {
             return Fail::raise(UNREACHABLE);
         } else if op == RETURN {
-            break;
+            active.pc = active.end;
         } else if op == IF {
             if pop(inout vm.stack) == 0 {
-                pc = inst.arg;
+                active.pc = inst.arg;
             }
         } else if op == ELSE {
-            pc = inst.end;
-        } else if op == BR || op == BR_IF {
-            if op == BR || pop(inout vm.stack) != 0 {
-                let target = match code.try_get(inst.arg) {
+            active.pc = inst.end;
+        } else if op == THROW || op == THROW_REF {
+            if op == THROW && full(in storage.heap, inst.carry +% 1) {
+                compact_objects(
+                    in vm,
+                    in module.passive_elements.as_slice(),
+                    in handlers.as_slice(),
+                    in dormant.as_slice(),
+                    inout storage
+                );
+            }
+            let exn = exception(inst, inout vm.stack, inout storage.heap);
+            active = dispatch_exception(
+                in program,
+                in storage.heap,
+                exn,
+                inst.end,
+                active,
+                inout vm,
+                inout callers
+            );
+        } else if op == BR
+            || op == BR_IF
+            || op == BR_TABLE
+            || op == BR_ON_NULL
+            || op == BR_ON_NON_NULL
+        {
+            if op == BR_TABLE {
+                let selector = pop(inout vm.stack);
+                let offset = if selector < inst.arg {
+                    selector
+                } else {
+                    inst.arg
+                };
+                inst = match program.code.try_get(active.pc +% offset) {
                     Option::Some(v) => v,
                     Option::None => return Fail::raise(INVALID),
                 };
-                let value = if inst.carry { pop(inout vm.stack) } else { 0 };
-                while vm.stack.len() > inst.height {
-                    let _ = vm.stack.pop();
-                }
-                if inst.carry {
+            }
+            let take_branch = if op == BR_IF && inst.reference != EMPTY {
+                let value = vm.stack.try_get(vm.stack.len() -% 1).unwrap_or(0);
+                test_cast(in module, in storage.heap, value, inst.reference)
+                    == (inst.end == BR_ON_CAST)
+            } else if op == BR_ON_NULL || op == BR_ON_NON_NULL {
+                let value = pop(inout vm.stack);
+                if value != 0 {
                     vm.stack.push(value);
                 }
-                pc = if target.op == LOOP {
+                (value == 0) == (op == BR_ON_NULL)
+            } else {
+                op != BR_IF || pop(inout vm.stack) != 0
+            };
+            if take_branch {
+                let target = match program.code.try_get(inst.arg) {
+                    Option::Some(v) => v,
+                    Option::None => return Fail::raise(INVALID),
+                };
+                unwind(inout vm.stack, active.height +% inst.height, inst.carry);
+                active.pc = if target.op == LOOP {
+                    checkpoint = true;
                     inst.arg +% 1
                 } else {
                     target.end
                 };
             }
-        } else if op == CONST32 || op == CONST64 {
+        } else if op == CONST32
+            || op == CONST64
+            || op == F32_CONST
+            || op == F64_CONST
+            || op == REF_FUNC
+            || op == REF_NULL
+        {
             vm.stack.push(inst.arg);
-        } else if op == GET {
-            vm.stack.push(vm.locals.try_get(inst.arg).unwrap_or(0));
-        } else if op == SET || op == TEE {
+        } else if op == REF_EQ {
+            let right = pop(inout vm.stack);
+            let left = pop(inout vm.stack);
+            vm.stack.push(if left == right { 1 } else { 0 });
+        } else if op == GC_PREFIX && inst.arg >= ARRAY_NEW && inst.arg <= ARRAY_INIT_ELEM {
+            if inst.arg <= ARRAY_NEW_ELEM
+                && full(in storage.heap, allocation_size(inst, in vm.stack.as_slice()))
+            {
+                compact_objects(
+                    in vm,
+                    in module.passive_elements.as_slice(),
+                    in handlers.as_slice(),
+                    in dormant.as_slice(),
+                    inout storage
+                );
+            }
+            array_op(
+                in module,
+                inst,
+                inout vm.stack,
+                inout storage,
+                inout charged,
+                budget,
+                inout consumed
+            );
+        } else if op == GC_PREFIX && (inst.arg == STRUCT_NEW_DEFAULT || inst.arg == STRUCT_NEW) {
+            let count = inst.carry;
+            if full(in storage.heap, count) {
+                compact_objects(
+                    in vm,
+                    in module.passive_elements.as_slice(),
+                    in handlers.as_slice(),
+                    in dormant.as_slice(),
+                    inout storage
+                );
+            }
+            let item = allocate(inout storage.heap, STRUCT_TYPE, inst.reference, count);
+            if inst.arg == STRUCT_NEW {
+                for i in 0..count {
+                    let value = pop(inout vm.stack);
+                    storage.heap.cells.try_set(item.base +% count -% i -% 1, value);
+                }
+            }
+            vm.stack.push(item.token);
+        } else if op == GC_PREFIX && inst.arg >= STRUCT_GET && inst.arg <= STRUCT_SET {
+            let value = if inst.arg == STRUCT_SET {
+                pop(inout vm.stack)
+            } else {
+                0
+            };
+            let item = object(in storage.heap, pop(inout vm.stack));
+            if item.kind != STRUCT_TYPE || inst.height >= item.count {
+                return Fail::raise(INVALID);
+            }
+            let pos = item.base +% inst.height;
+            if inst.arg == STRUCT_SET {
+                storage.heap.cells.try_set(pos, value);
+            } else {
+                let raw = storage.heap.cells.try_get(pos).unwrap_or(0);
+                vm.stack.push(
+                    if inst.arg == STRUCT_GET {
+                        raw
+                    } else {
+                        unpack_field(raw, inst.end == widen_u64(PACKED8), inst.arg == STRUCT_GET_S)
+                    }
+                );
+            }
+        } else if op == GC_PREFIX {
             let value = pop(inout vm.stack);
-            vm.locals.try_set(inst.arg, value);
+            let sub = inst.arg;
+            if sub == REF_I31 {
+                vm.stack.push(i31_ref(value));
+            } else if sub >= REF_TEST && sub <= REF_CAST_NULL {
+                let ok = test_cast(in module, in storage.heap, value, inst.reference);
+                if sub == REF_TEST || sub == REF_TEST_NULL {
+                    vm.stack.push(if ok { 1 } else { 0 });
+                } else if ok {
+                    vm.stack.push(value);
+                } else {
+                    return Fail::raise(BAD_CAST);
+                }
+            } else if sub == ANY_CONVERT_EXTERN || sub == EXTERN_CONVERT_ANY {
+                vm.stack.push(value);
+            } else if value == 0 {
+                return Fail::raise(NULL_REFERENCE);
+            } else if sub == I31_GET_S || sub == I31_GET_U {
+                vm.stack.push(i31_value(value, sub == I31_GET_S));
+            } else {
+                return Fail::raise(INVALID);
+            }
+        } else if op == REF_AS_NON_NULL {
+            if vm.stack.try_get(vm.stack.len() -% 1).unwrap_or(0) == 0 {
+                return Fail::raise(NULL_REFERENCE);
+            }
+        } else if op == REF_IS_NULL {
+            let value = pop(inout vm.stack);
+            vm.stack.push(if value == 0 { 1 } else { 0 });
+        } else if op == TABLE_GET || op == TABLE_SET {
+            let t = table_at(in storage.tables.slots.as_slice(), inst.height);
+            let value = if op == TABLE_SET {
+                pop(inout vm.stack)
+            } else {
+                0
+            };
+            let pos = table_position(t, pop(inout vm.stack), 1);
+            if op == TABLE_SET {
+                storage.tables.elements.try_set(pos, value);
+            } else {
+                vm.stack.push(storage.tables.elements.try_get(pos).unwrap_or(0));
+            }
+        } else if op == GLOBAL_GET {
+            vm.stack.push(storage.globals.try_get(inst.arg).unwrap_or(0));
+            if inst.carry != 0 {
+                vm.stack.push(storage.upper.try_get(inst.arg).unwrap_or(0));
+            }
+        } else if op == GLOBAL_SET {
+            if inst.carry != 0 {
+                storage.upper.try_set(inst.arg, pop(inout vm.stack));
+            }
+            storage.globals.try_set(inst.arg, pop(inout vm.stack));
+        } else if op == GET {
+            vm.stack.push(vm.locals.try_get(active.base +% inst.arg).unwrap_or(0));
+            if inst.carry != 0 {
+                vm.stack.push(vm.locals.try_get(active.base +% inst.arg +% 1).unwrap_or(0));
+            }
+        } else if op == SET || op == TEE {
+            let high = if inst.carry != 0 {
+                pop(inout vm.stack)
+            } else {
+                0
+            };
+            let value = pop(inout vm.stack);
+            vm.locals.try_set(active.base +% inst.arg, value);
+            if inst.carry != 0 {
+                vm.locals.try_set(active.base +% inst.arg +% 1, high);
+            }
             if op == TEE {
                 vm.stack.push(value);
+                if inst.carry != 0 {
+                    vm.stack.push(high);
+                }
             }
-        } else if op == CALL {
-            let arg = pop(inout vm.stack);
-            let value = invoke(inst.arg, arg, tenant, inout slots, inout tickets);
-            if result_type(inst.arg) != EMPTY {
-                vm.stack.push(value);
+        } else if op == CONT_NEW {
+            if dormant.len() +% handlers.len() >= MAX_FIBERS {
+                collect(in vm, in handlers.as_slice(), inout dormant, inout gc, inout retained);
+                if dormant.len() +% handlers.len() >= MAX_FIBERS {
+                    return Fail::raise(STACK_OVERFLOW);
+                }
+            }
+            let producer = pop(inout vm.stack) -% 1 -% module.imports.len();
+            let mut fresh = machine();
+            let first = enter(in module, in program, producer, inout fresh);
+            let fiber = Fiber { active: first, vm: fresh, callers: ChunkSeq::new[Activation]() };
+            token = token +% 1;
+            retained = retained +% weight(in fiber);
+            dormant.push(Continuation { token, fiber, started: false });
+            vm.stack.push(token);
+        } else if op == RESUME {
+            let mut next = claim(inout dormant, pop(inout vm.stack), inout gc.scratch);
+            if !next.started {
+                charge(inout charged, budget, ENTRY_COST, inout consumed);
+            }
+            retained = retained -% weight(in next.fiber);
+            swap(inout active, inout next.fiber.active);
+            swap(inout vm, inout next.fiber.vm);
+            swap(inout callers, inout next.fiber.callers);
+            retained = retained +% weight(in next.fiber);
+            handlers.push(Handler { resume: inst, fiber: next.fiber });
+        } else if op == SUSPEND {
+            let mut handler = match handlers.pop() {
+                Option::Some(h) => h,
+                Option::None => return Fail::raise(UNHANDLED_TAG),
+            };
+            let arm = handler.resume;
+            if arm.carry == 0 || arm.arg != inst.arg {
+                return Fail::raise(UNHANDLED_TAG);
+            }
+            let value = pop(inout vm.stack);
+            retained = retained -% weight(in handler.fiber);
+            swap(inout active, inout handler.fiber.active);
+            swap(inout vm, inout handler.fiber.vm);
+            swap(inout callers, inout handler.fiber.callers);
+            retained = retained +% weight(in handler.fiber);
+            token = token +% 1;
+            dormant.push(Continuation { token, fiber: handler.fiber, started: true });
+            active.pc = match program.code.try_get(arm.end) {
+                Option::Some(target) => target.end,
+                Option::None => return Fail::raise(INVALID),
+            };
+            unwind(inout vm.stack, active.height +% arm.height, 0);
+            vm.stack.push(value);
+            vm.stack.push(token);
+        } else if call {
+            if op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT {
+                inst.arg = indirect(in module, in storage, inst, pop(inout vm.stack));
+            } else if op == CALL_REF || op == RETURN_CALL_REF {
+                // The validator proved the static signature. A nullable
+                // function reference can still trap at the call site.
+                let reference = pop(inout vm.stack);
+                if reference == 0 {
+                    return Fail::raise(NULL_REFERENCE);
+                }
+                inst.arg = reference -% 1;
+            }
+            match module.imports.try_get(inst.arg) {
+                Option::Some(symbol) => {
+                    if tail {
+                        active.pc = active.end;
+                    }
+                    let arg = pop(inout vm.stack);
+                    if symbol == LOG {
+                        let ptr = pop(inout vm.stack);
+                        log(inout host, in mem, ptr, arg);
+                    } else if symbol == FLOOR {
+                        vm.stack.push(floor(inout host, arg));
+                    } else if symbol == CURSOR_NEW {
+                        vm.stack.push(cursor_new(inout host.data, arg));
+                    } else if symbol == CURSOR_NEXT {
+                        let cursor = pop(inout vm.stack);
+                        cursor_next(inout host.data, cursor, inout mem, arg);
+                    } else if symbol == CURSOR_SKIP {
+                        let cursor = pop(inout vm.stack);
+                        vm.stack.push(cursor_skip(inout host.data, cursor, arg));
+                    } else if symbol == CURSOR_DROP {
+                        cursor_drop(inout host.data, arg);
+                    } else if symbol == KV_GET {
+                        let key = pop(inout vm.stack);
+                        kv_get(in host.data, key, inout mem, arg);
+                    } else if symbol == KV_PUT {
+                        let tag = pop(inout vm.stack);
+                        let level = pop(inout vm.stack);
+                        let value = pop(inout vm.stack);
+                        let key = pop(inout vm.stack);
+                        kv_put(inout host.data, key, value, level, tag, inout mem, arg);
+                    } else if symbol == KV_SPAN {
+                        let hi = pop(inout vm.stack);
+                        let lo = pop(inout vm.stack);
+                        kv_span(lo, hi, inout mem, arg);
+                    } else if symbol == KV_RENAME {
+                        let replacement = pop(inout vm.stack);
+                        let len = pop(inout vm.stack);
+                        let original = pop(inout vm.stack);
+                        check_string(in mem, original, len);
+                        check_string(in mem, replacement, arg);
+                        // This numeric-key host has no named entries.
+                        vm.stack.push(0);
+                    } else {
+                        let value = invoke(
+                            symbol,
+                            arg,
+                            tenant,
+                            inout host.local,
+                            inout host.audit,
+                            inout slots,
+                            inout tickets
+                        );
+                        if result_type(symbol) != EMPTY {
+                            vm.stack.push(value);
+                        }
+                    }
+                },
+                Option::None => {
+                    if tail {
+                        // Retain just the new arguments above the caller's
+                        // stack base, then replace this activation in place.
+                        unwind(inout vm.stack, active.height, inst.carry);
+                        unwind(inout vm.locals, active.base, 0);
+                    } else {
+                        if callers.len() >= MAX_CALL_DEPTH {
+                            return Fail::raise(STACK_OVERFLOW);
+                        }
+                        callers.push(active);
+                    }
+                    checkpoint = true;
+                    let callee = inst.arg -% module.imports.len();
+                    active = enter(in module, in program, callee, inout vm);
+                    charge(inout charged, budget, ENTRY_COST, inout consumed);
+                },
+            }
+        } else if op == SIMD {
+            if inst.memory == 0 {
+                vector(inst, inout vm.stack, inout mem, storage.visible);
+            } else {
+                let image = image_at(in storage.bank.images.as_slice(), inst.memory -% 1);
+                if inst.arg > image.limits.initial {
+                    return Fail::raise(BOUNDS);
+                }
+                inst.arg = inst.arg +% image.base;
+                vector(
+                    inst,
+                    inout vm.stack,
+                    inout storage.bank.bytes.as_slice_mut(),
+                    image.base +% image.limits.initial
+                );
             }
         } else if op == DROP {
             let _ = pop(inout vm.stack);
+            if inst.carry != 0 {
+                let _ = pop(inout vm.stack);
+            }
         } else if op == SELECT {
             let cond = pop(inout vm.stack);
+            let right_high = if inst.carry != 0 {
+                pop(inout vm.stack)
+            } else {
+                0
+            };
             let right = pop(inout vm.stack);
+            let left_high = if inst.carry != 0 {
+                pop(inout vm.stack)
+            } else {
+                0
+            };
             let left = pop(inout vm.stack);
             vm.stack.push(if cond != 0 { left } else { right });
+            if inst.carry != 0 {
+                vm.stack.push(if cond != 0 { left_high } else { right_high });
+            }
+        } else if op == MISC_PREFIX {
+            if inst.arg == ELEM_DROP {
+                storage.element_sizes.try_set(inst.end, 0);
+            } else if inst.arg >= TABLE_INIT {
+                bulk_table(
+                    in module,
+                    inout storage,
+                    inout vm.stack,
+                    inst,
+                    inout charged,
+                    budget,
+                    inout consumed
+                );
+            } else if inst.arg == DATA_DROP {
+                storage.dropped.try_set(inst.height, true);
+            } else {
+                let count = pop(inout vm.stack);
+                let src = pop(inout vm.stack);
+                let dst = pop(inout vm.stack);
+                bulk_memory(
+                    in module,
+                    inout storage,
+                    inout mem,
+                    inst,
+                    dst,
+                    src,
+                    count,
+                    inout charged,
+                    budget,
+                    inout consumed
+                );
+            }
+        } else if conversion(op) {
+            let value = pop(inout vm.stack);
+            vm.stack.push(convert(op, value, inst.arg != 0));
         } else if is_unary(op) {
             let value = pop(inout vm.stack);
             vm.stack.push(unary(op, value));
         } else if op == MEM_SIZE {
-            vm.stack.push(mem.len() / PAGE_BYTES);
+            let size = visible_size(in storage.bank, inst.memory, storage.visible);
+            vm.stack.push(size / PAGE_BYTES);
+        } else if op == MEM_GROW {
+            let delta = pop(inout vm.stack);
+            let previous = if inst.memory == 0 {
+                grow(inout mem, inout storage.visible, module.storage_exports.limit, delta)
+            } else {
+                grow_image(inout storage.bank, inst.memory, delta)
+            };
+            let amount = delta *% GROW_COST_PER_PAGE;
+            if previous != U32_MAX_U64 || (delta == inst.carry && amount <= SMALL_BULK_OP_COST) {
+                charge(inout charged, budget, amount, inout consumed);
+            }
+            vm.stack.push(
+                if previous == U32_MAX_U64 && inst.index_kind == I64 {
+                    MASK64
+                } else {
+                    previous
+                }
+            );
         } else if is_memory(op) {
             let value = if op >= STORE32 {
                 pop(inout vm.stack)
@@ -156,20 +1518,70 @@ pub fn execute(
                 0
             };
             let address = pop(inout vm.stack);
-            let loaded = memory(inout mem, op, address, inst.arg, value);
+            let loaded = if inst.memory == 0 {
+                memory(inout mem, storage.visible, op, address, inst.arg, value)
+            } else {
+                let image = image_at(in storage.bank.images.as_slice(), inst.memory -% 1);
+                if inst.arg > image.limits.initial {
+                    return Fail::raise(BOUNDS);
+                }
+                memory(
+                    inout storage.bank.bytes.as_slice_mut(),
+                    image.base +% image.limits.initial,
+                    op,
+                    address,
+                    image.base +% inst.arg,
+                    value
+                )
+            };
             if op < STORE32 {
                 vm.stack.push(loaded);
             }
-        } else if op != NOP && op != BLOCK && op != LOOP && op != END {
+        } else if op != NOP && op != BLOCK && op != TRY_TABLE && op != LOOP && op != END {
             let b = pop(inout vm.stack);
             let a = pop(inout vm.stack);
             vm.stack.push(binary(op, a, b));
         }
+        // Wasmtime checks the current fuel interval at loop headers
+        // and guest function entries. A slice can therefore finish a
+        // straight-line block after crossing the quantum.
+        if timer.quantum > 0
+            && checkpoint
+            && charged -% slice_start >= timer.quantum
+            && charged < budget
+        {
+            timer.paused = true;
+            timer.initializing = initializing;
+            timer.token = token;
+            timer.retained = retained;
+            timer.saved.active = active;
+            swap(inout vm, inout timer.saved.vm);
+            swap(inout callers, inout timer.saved.callers);
+            consumed = charged;
+            return 0;
+        }
     }
-    consumed = vm.charged;
-    if sig.result == EMPTY {
-        0
+    if sig.result == MULTI_RESULT {
+        for i in 0..vm.stack.len() {
+            let kind = module
+                .type_values
+                .try_get(sig.returns.pos -% sig.base +% i)
+                .unwrap_or(EMPTY);
+            let raw = vm.stack.try_get(i).unwrap_or(0);
+            vm.stack.try_set(i, host_word(in storage.heap, kind, raw));
+        }
+        // Retain the result tuple in the now idle fiber until the ABI
+        // caller copies it. Components always lift a single value.
+        swap(inout vm.stack, inout timer.saved.vm.stack);
+        timer.saved.vm.stack.len()
     } else {
-        pop(inout vm.stack)
+        let value = if sig.result == EMPTY {
+            0
+        } else {
+            let raw = pop(inout vm.stack);
+            host_word(in storage.heap, sig.result, raw)
+        };
+        swap(inout vm, inout storage.idle);
+        value
     }
 }

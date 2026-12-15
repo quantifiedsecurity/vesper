@@ -1,0 +1,230 @@
+// Hosted scheduler protocol. Reserve the live instance indices only
+// after checking the entire batch. While a batch is running, no host
+// operation may reorder that table or start a second invocation.
+use self::{BatchState, PluginEvent, PluginRequest, WasmRun, U32_MAX_U64};
+use self::binary::{
+    CONFIG, FINISHED, POISONED, BATCH_ACTIVE, REPLAY_MISMATCH, EPOCH_DEADLINE, PREEMPTED
+};
+use self::schedule::{Task, task, MAX_JOBS};
+use self::machine::{drain, CALL_ONLY};
+use self::instances::{Instance, Runtime, run_task};
+
+pub struct Invocation {
+    position: u64,
+    guest: Instance,
+    job: Task,
+    deadline: u64,
+    slices: u64
+}
+
+pub struct Queue {
+    work: ChunkSeq[Invocation],
+    cursor: u64,
+    progress: BatchState
+}
+
+pub fn queue() -> Queue {
+    Queue {
+        work: ChunkSeq::new[Invocation](),
+        cursor: 0,
+        progress: BatchState { admitted: 0, remaining: 0, epoch: 0, violations: 0 }
+    }
+}
+
+fn locate(in h: Runtime, id: u64) -> u64 eff [Fail[u64]] {
+    for i in 0..h.live.len() {
+        if let Option::Some(guest) = h.live.try_get(i) {
+            if guest.id == id {
+                if guest.poisoned {
+                    return Fail::raise(POISONED);
+                }
+                return i;
+            }
+        }
+    }
+    Fail::raise(FINISHED)
+}
+
+pub fn admit(
+    in h: Runtime,
+    inout q: Queue,
+    in requests: Slice[PluginRequest]
+) -> u64 eff [Fail[u64]] {
+    if q.progress.remaining > 0 {
+        return Fail::raise(BATCH_ACTIVE);
+    }
+    let n = requests.len();
+    if n > MAX_JOBS {
+        return Fail::raise(CONFIG);
+    }
+    let mut positions = ChunkSeq::with_capacity[u64](n);
+    for i in 0..n {
+        if let Option::Some(request) = requests.try_get(i) {
+            if request.quantum == 0 || request.scenario > U32_MAX_U64 {
+                return Fail::raise(CONFIG);
+            }
+            let pos = locate(in h, request.id);
+            for j in 0..positions.len() {
+                if positions.try_get(j).unwrap_or(pos) == pos {
+                    return Fail::raise(CONFIG);
+                }
+            }
+            positions.push(pos);
+        }
+    }
+    q.work.reserve(n);
+    for i in 0..n {
+        if let Option::Some(request) = requests.try_get(i) {
+            let position = positions.try_get(i).unwrap_or(h.live.len());
+            if let Option::Some(guest) = h.live.try_get(position) {
+                let mut job = task(
+                    guest.tenant,
+                    request.scenario,
+                    request.arg,
+                    guest.budget,
+                    request.quantum
+                );
+                job.pool.timer.phase = CALL_ONLY;
+                job.consumed = guest.consumed;
+                q.work.push(Invocation {
+                    position,
+                    guest,
+                    job,
+                    deadline: request.deadline,
+                    slices: 0
+                });
+            }
+        }
+    }
+    q.cursor = 0;
+    q.progress = BatchState { admitted: n, remaining: n, epoch: 0, violations: 0 };
+    n
+}
+
+fn ready(in q: Queue, id: u64) -> bool {
+    match q.work.try_get(id) {
+        Option::Some(v) => !v.job.done,
+        Option::None => false,
+    }
+}
+
+// A duplicate, missing or stale scheduler choice counts once and
+// advances an independent round-robin fallback cursor.
+fn choose(inout q: Queue, candidate: u64) -> u64 eff [Fail[u64]] {
+    if q.progress.remaining == 0 {
+        return Fail::raise(FINISHED);
+    }
+    if ready(in q, candidate) {
+        return candidate;
+    }
+    q.progress.violations = q.progress.violations +% 1;
+    for i in 0..q.work.len() {
+        if q.cursor >= q.work.len() {
+            q.cursor = 0;
+        }
+        let pos = q.cursor;
+        q.cursor = q.cursor +% 1;
+        if ready(in q, pos) {
+            return pos;
+        }
+    }
+    Fail::raise(FINISHED)
+}
+
+fn run_slice(inout h: Runtime, inout v: Invocation, job: u64, epoch: u64) -> PluginEvent {
+    let outcome = if epoch >= v.deadline {
+        v.job.done = true;
+        WasmRun { status: EPOCH_DEADLINE, value: 0, consumed: v.job.consumed }
+    } else {
+        run_task(inout h, v.guest.component, v.position, inout v.job)
+    };
+    v.guest.consumed = outcome.consumed;
+    v.guest.poisoned = outcome.status != 0 && outcome.status != PREEMPTED;
+    h.live.try_set(v.position, v.guest);
+    v.slices = v.slices +% 1;
+    PluginEvent {
+        job,
+        tenant: v.guest.tenant,
+        slice: v.slices,
+        status: outcome.status,
+        consumed: outcome.consumed,
+        value: outcome.value
+    }
+}
+
+pub fn cancel(inout h.{live}: Runtime, inout q: Queue) -> u64 {
+    let n = q.progress.remaining;
+    while q.work.len() > 0 {
+        if let Option::Some(v) = q.work.pop() {
+            // Cancelling after a preemption abandons a stack that may
+            // hold owned guest handles. Require explicit destruction.
+            if !v.job.done && v.slices > 0 {
+                let mut guest = v.guest;
+                guest.poisoned = true;
+                h.live.try_set(v.position, guest);
+            }
+            let mut pool = v.job.pool;
+            drain(inout pool);
+        }
+    }
+    q.progress.remaining = 0;
+    n
+}
+
+pub fn step(inout h: Runtime, inout q: Queue, candidate: u64) -> PluginEvent eff [Fail[u64]] {
+    let job = choose(inout q, candidate);
+    let epoch = q.progress.epoch;
+    let event = match q.work.try_get_mut(job) {
+        Option::Some(v) => run_slice(inout h, inout v, job, epoch),
+        Option::None => return Fail::raise(FINISHED),
+    };
+    q.progress.epoch = epoch +% 1;
+    if event.status != PREEMPTED {
+        q.progress.remaining = q.progress.remaining -% 1;
+        if q.progress.remaining == 0 {
+            let _ = cancel(inout h, inout q);
+        }
+    }
+    event
+}
+
+fn equal(a: PluginEvent, b: PluginEvent) -> bool {
+    a.job == b.job
+        && a.tenant == b.tenant
+        && a.slice == b.slice
+        && a.status == b.status
+        && a.value == b.value
+        && a.consumed == b.consumed
+}
+
+// Verify a full trace. A mismatching event stops the replay immediately.
+// Already published guest effects remain visible, so replay into a fresh
+// host and discard it on divergence.
+pub fn replay(
+    inout h: Runtime,
+    inout q: Queue,
+    in choices: Slice[u64],
+    in events: Slice[PluginEvent]
+) -> u64 eff [Fail[u64]] {
+    if choices.len() != events.len() {
+        let _ = cancel(inout h, inout q);
+        return Fail::raise(REPLAY_MISMATCH);
+    }
+    for i in 0..choices.len() {
+        if q.progress.remaining == 0 {
+            return Fail::raise(REPLAY_MISMATCH);
+        }
+        let actual = step(inout h, inout q, choices.try_get(i).unwrap_or(MAX_JOBS));
+        if let Option::Some(expected) = events.try_get(i) {
+            if !equal(actual, expected) {
+                let _ = cancel(inout h, inout q);
+                return Fail::raise(REPLAY_MISMATCH);
+            }
+        }
+    }
+    if q.progress.remaining > 0 {
+        let _ = cancel(inout h, inout q);
+        return Fail::raise(REPLAY_MISMATCH);
+    }
+    choices.len()
+}

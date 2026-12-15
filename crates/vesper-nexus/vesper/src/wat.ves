@@ -1,0 +1,1117 @@
+// Bounded WAT reader for Nexus filters and the WasmFX Yield profile. Folded operands are lowered
+// before their instruction. The existing binary validator checks types,
+// control flow and memory access before startup.
+use self::{U32_MAX_U64};
+use self::binary::{
+    Cursor, MAX_BINARY, INVALID, LINK_ERROR, WORD_BITS, LONG_BITS, OCTET_BITS, I32, I64, EMPTY,
+    CORE, MAGIC, MAGIC_BYTES, LEB_MASK, LEB_SIGN, LEB_MORE, LEB_BITS, require, named
+};
+use self::module::{
+    same, IMPORTS, TYPES, GLOBALS, FUNCTIONS, EXPORTS, START, CODE, FUNCTION, FUNCTION_IMPORT,
+    MEMORY_IMPORT, MAX_TYPES, CONTINUATION, NULLABLE_REF_TYPE, REF, TAGS, ELEMENTS, DECLARATIVE,
+    EXCEPTION_TAG, FUNCTION_ELEMENT
+};
+use self::validate::{ON_LABEL};
+use self::ops::{
+    CALL, REF_FUNC, CONT_NEW, RESUME, SUSPEND, TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR, BR_IF,
+    RETURN, DROP, SELECT, GET, GLOBAL_GET, LOAD32, alignment, MEM_SIZE, CONST32, CONST64, EQZ32,
+    EQZ64, ADD32, ADD64, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD, LOG2_VECTOR, LANE_BYTES
+};
+use self::float::{SIGN32, SIGN64, MASK64};
+use self::wit::{
+    SPACE, TAB, LF, CR, SEMI, LPAREN, RPAREN, ZERO, NINE, LOWER_A, UPPER_A, DASH, PLUS, UNDERSCORE,
+    RADIX, COMMENT_PAIR, letter, digit as decimal_digit
+};
+
+pub const UNSUPPORTED_WAT: u64 = 35;
+const MAX_DEPTH: u64 = 64;
+const MAX_BINDINGS: u64 = 256;
+const QUOTE: u8 = 34;
+const ESCAPE: u8 = 92;
+const NAME: u8 = 36;
+const LOWER_F: u8 = 102;
+const UPPER_F: u8 = 70;
+const HEX_MARKER: u8 = 120;
+const HEX: u64 = 16;
+const I64_LANES: u64 = 2;
+const MAX_ID_BYTES: u64 = 256;
+const ID_SYMBOLS: Str = "!#$%&'*+-./:<=>?@\\^_`|~";
+
+const WAT_OPEN: Str = "(";
+const WAT_CONST: Str = "const";
+const WAT_BR: Str = "br";
+const WAT_BR_IF: Str = "br_if";
+const WAT_MEMORY_SIZE: Str = "memory.size";
+const WAT_UNREACHABLE: Str = "unreachable";
+const WAT_NOP: Str = "nop";
+const WAT_RETURN: Str = "return";
+const WAT_DROP: Str = "drop";
+const WAT_SELECT: Str = "select";
+const WAT_V128_LOAD: Str = "v128.load";
+const WAT_V128_STORE: Str = "v128.store";
+const WAT_V128_CONST: Str = "v128.const";
+const WAT_I64X2: Str = "i64x2";
+const WAT_I64X2_ADD: Str = "i64x2.add";
+const WAT_I32: Str = "i32";
+const WAT_I64: Str = "i64";
+const WAT_BLOCK: Str = "block";
+const WAT_IF: Str = "if";
+const WAT_LOOP: Str = "loop";
+const WAT_RESULT: Str = "result";
+const WAT_CLOSE: Str = ")";
+const WAT_THEN: Str = "then";
+const WAT_ELSE: Str = "else";
+const WAT_MEMORY: Str = "memory";
+const WAT_MUT: Str = "mut";
+const WAT_I32_CONST: Str = "i32.const";
+const WAT_I64_CONST: Str = "i64.const";
+const WAT_EXPORT: Str = "export";
+const WAT_PARAM: Str = "param";
+const WAT_LOCAL: Str = "local";
+const WAT_MODULE: Str = "module";
+const WAT_IMPORT: Str = "import";
+const WAT_GLOBAL: Str = "global";
+const WAT_FUNC: Str = "func";
+const WAT_START: Str = "start";
+
+fn at(in b: Slice[u8], pos: u64) -> u8 {
+    b.try_get(pos).unwrap_or(0)
+}
+
+fn is_space(x: u8) -> bool {
+    x == SPACE || x == LF || x == CR || x == TAB
+}
+
+fn skip(in b: Slice[u8], inout c: Cursor) eff [Fail[u64]] {
+    while c.pos < c.end {
+        let x = at(in b, c.pos);
+        let y = at(in b, c.pos +% 1);
+        if is_space(x) {
+            c.pos = c.pos +% 1;
+        } else if x == SEMI && y == SEMI {
+            c.pos = c.pos +% COMMENT_PAIR;
+            while c.pos < c.end && at(in b, c.pos) != LF {
+                c.pos = c.pos +% 1;
+            }
+        } else if x == LPAREN && y == SEMI {
+            c.pos = c.pos +% COMMENT_PAIR;
+            let mut depth: u64 = 1;
+            while depth > 0 {
+                require(c.pos < c.end);
+                let head = at(in b, c.pos);
+                c.pos = c.pos +% 1;
+                if head == LPAREN && at(in b, c.pos) == SEMI {
+                    depth = depth +% 1;
+                    c.pos = c.pos +% 1;
+                } else if head == SEMI && at(in b, c.pos) == RPAREN {
+                    depth = depth -% 1;
+                    c.pos = c.pos +% 1;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn take(in b: Slice[u8], inout c: Cursor) -> Cursor eff [Fail[u64]] {
+    let pos = c.pos;
+    require(pos < c.end);
+    let x = at(in b, pos);
+    c.pos = c.pos +% 1;
+    if x == QUOTE {
+        while at(in b, c.pos) != QUOTE {
+            let ch = at(in b, c.pos);
+            require(ch >= SPACE);
+            if ch == ESCAPE {
+                return Fail::raise(UNSUPPORTED_WAT);
+            }
+            c.pos = c.pos +% 1;
+        }
+        c.pos = c.pos +% 1;
+    } else if x != LPAREN && x != RPAREN {
+        require(x > SPACE && x != SEMI);
+        while c.pos < c.end {
+            let ch = at(in b, c.pos);
+            if is_space(ch) || ch == LPAREN || ch == RPAREN || ch == SEMI || ch == QUOTE {
+                break;
+            }
+            require(ch > SPACE);
+            c.pos = c.pos +% 1;
+        }
+    }
+    let end = c.pos;
+    skip(in b, inout c);
+    Cursor { pos, end }
+}
+
+fn expect(in b: Slice[u8], inout c: Cursor, in key: Str) eff [Fail[u64]] {
+    require(named(in b, take(in b, inout c), in key));
+}
+
+fn eat(in b: Slice[u8], inout c: Cursor, in key: Str) -> bool eff [Fail[u64]] {
+    let mut next = c;
+    if c.pos == c.end || !named(in b, take(in b, inout next), in key) {
+        return false;
+    }
+    c = next;
+    true
+}
+
+fn head(in b: Slice[u8], inout c: Cursor, in key: Str) -> bool eff [Fail[u64]] {
+    let mut next = c;
+    if !eat(in b, inout next, in WAT_OPEN) || !eat(in b, inout next, in key) {
+        return false;
+    }
+    c = next;
+    true
+}
+
+fn number(in b: Slice[u8], range: Cursor, bits: u64, signed: bool) -> u64 eff [Fail[u64]] {
+    let mut pos = range.pos;
+    let negative = at(in b, pos) == DASH;
+    if negative || at(in b, pos) == PLUS {
+        require(signed);
+        pos = pos +% 1;
+    }
+    let mut radix = RADIX;
+    if at(in b, pos) == ZERO && at(in b, pos +% 1) == HEX_MARKER {
+        radix = HEX;
+        pos = pos +% COMMENT_PAIR;
+    }
+    let mut limit = if bits == WORD_BITS {
+        U32_MAX_U64
+    } else {
+        MASK64
+    };
+    if negative {
+        limit = if bits == WORD_BITS { SIGN32 } else { SIGN64 };
+    }
+    let mut value: u64 = 0;
+    let mut digit = false;
+    while pos < range.end {
+        let x = at(in b, pos);
+        pos = pos +% 1;
+        if x == UNDERSCORE {
+            require(digit);
+            digit = false;
+            continue;
+        }
+        let d = if x >= ZERO && x <= NINE {
+            widen_u64(x -% ZERO)
+        } else if x >= LOWER_A && x <= LOWER_F {
+            RADIX +% widen_u64(x -% LOWER_A)
+        } else if x >= UPPER_A && x <= UPPER_F {
+            RADIX +% widen_u64(x -% UPPER_A)
+        } else {
+            return Fail::raise(INVALID);
+        };
+        require(d < radix && value <= (limit -% d) / radix);
+        value = value *% radix +% d;
+        digit = true;
+    }
+    require(digit);
+    if negative {
+        return 0 -% value;
+    }
+    if signed && bits == WORD_BITS && value >= SIGN32 {
+        return value | (MASK64 ^ U32_MAX_U64);
+    }
+    value
+}
+
+fn leb(inout dst: ChunkSeq[u8], value: u64, signed: bool) {
+    let extension = if signed && (value & SIGN64) != 0 {
+        MASK64
+    } else {
+        0
+    };
+    let mut rest = value;
+    loop {
+        let byte = wrapping_u8(rest) & LEB_MASK;
+        rest = wrapping_shr_u64(rest, wrapping_u32(LEB_BITS))
+            | wrapping_shl_u64(extension, wrapping_u32(LONG_BITS -% LEB_BITS));
+        if rest == extension && (!signed || ((byte & LEB_SIGN) != 0) == (extension != 0)) {
+            dst.push(byte);
+            break;
+        }
+        dst.push(byte | LEB_MORE);
+    }
+}
+
+fn fixed(inout dst: ChunkSeq[u8], value: u64, n: u64) {
+    for i in 0..n {
+        dst.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(i *% OCTET_BITS))));
+    }
+}
+
+fn sized(inout dst: ChunkSeq[u8], in bytes: Slice[u8]) {
+    leb(inout dst, bytes.len(), false);
+    dst.extend(in bytes);
+}
+
+fn section(inout dst: ChunkSeq[u8], id: u8, count: u64, in payload: Slice[u8]) {
+    if count > 0 {
+        dst.push(id);
+        let mut prefix = ChunkSeq::new[u8]();
+        leb(inout prefix, count, false);
+        leb(inout dst, prefix.len() +% payload.len(), false);
+        dst.extend(in prefix.as_slice());
+        dst.extend(in payload);
+    }
+}
+
+fn id_char(x: u8, in symbols: Str) -> bool {
+    if decimal_digit(x) || letter(x) {
+        return true;
+    }
+    for ch in symbols.as_bytes() {
+        if ch == x {
+            return true;
+        }
+    }
+    false
+}
+
+fn identifier(in b: Slice[u8], inout c: Cursor) -> Cursor eff [Fail[u64]] {
+    if at(in b, c.pos) != NAME {
+        return Cursor { pos: 0, end: 0 };
+    }
+    let id = take(in b, inout c);
+    require(id.end > id.pos +% 1 && id.end -% id.pos <= MAX_ID_BYTES);
+    for i in (id.pos +% 1)..id.end {
+        require(id_char(at(in b, i), in ID_SYMBOLS));
+    }
+    id
+}
+
+fn bind(in b: Slice[u8], name: Cursor, inout names: ChunkSeq[Cursor]) eff [Fail[u64]] {
+    require(names.len() < MAX_BINDINGS);
+    if name.end > name.pos {
+        for other in names.as_slice() {
+            require(!same(in b, name, other));
+        }
+    }
+    names.push(name);
+}
+
+fn resolve(
+    in b: Slice[u8],
+    name: Cursor,
+    in names: Slice[Cursor],
+    label: bool
+) -> u64 eff [Fail[u64]] {
+    if at(in b, name.pos) != NAME {
+        return number(in b, name, WORD_BITS, false);
+    }
+    for i in 0..names.len() {
+        let pos = if label { names.len() -% i -% 1 } else { i };
+        if let Option::Some(id) = names.try_get(pos) {
+            if same(in b, name, id) {
+                return i;
+            }
+        }
+    }
+    Fail::raise(INVALID)
+}
+
+// Each group uses the contiguous opcode order in the binary format.
+const LOCALS: Str = "local.get local.set local.tee global.get global.set";
+const TESTS: Str = "eqz eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u";
+const ARITHMETIC: Str = "add sub mul div_s div_u rem_s rem_u and or xor shl shr_s shr_u rotl rotr";
+const MEMORY: Str = "i32.load i64.load f32.load f64.load i32.load8_s i32.load8_u i32.load16_s i32.load16_u i64.load8_s i64.load8_u i64.load16_s i64.load16_u i64.load32_s i64.load32_u i32.store i64.store f32.store f64.store i32.store8 i32.store16 i64.store8 i64.store16 i64.store32";
+const NO_OP: u8 = 255;
+const I32_PREFIX: Str = "i32.";
+const I64_PREFIX: Str = "i64.";
+const OFFSET: Str = "offset=";
+const ALIGN: Str = "align=";
+
+fn group(in b: Slice[u8], name: Cursor, in words: Str, start: u8) -> u8 {
+    let bytes = words.as_bytes();
+    let mut left: u64 = 0;
+    let mut op = start;
+    for i in 0..(bytes.len() +% 1) {
+        if i == bytes.len() || at(in bytes, i) == SPACE {
+            if i -% left == name.end -% name.pos {
+                let mut equal = true;
+                for p in left..i {
+                    if at(in bytes, p) != at(in b, name.pos +% (p -% left)) {
+                        equal = false;
+                        break;
+                    }
+                }
+                if equal {
+                    return op;
+                }
+            }
+            left = i +% 1;
+            op = op +% 1;
+        }
+    }
+    NO_OP
+}
+
+fn width(in text: Str) -> u64 {
+    text.as_bytes().len()
+}
+
+fn prefix(in b: Slice[u8], name: Cursor, in text: Str) -> bool {
+    let end = name.pos +% text.as_bytes().len();
+    end <= name.end && named(in b, Cursor { pos: name.pos, end }, in text)
+}
+
+fn scalar_op(in b: Slice[u8], name: Cursor) -> u8 eff [Fail[u64]] {
+    let wide = prefix(in b, name, in I64_PREFIX);
+    if wide || prefix(in b, name, in I32_PREFIX) {
+        let part = Cursor { pos: name.pos +% width(in I32_PREFIX), end: name.end };
+        if named(in b, part, in WAT_CONST) {
+            return if wide { CONST64 } else { CONST32 };
+        }
+        let test = group(in b, part, in TESTS, if wide { EQZ64 } else { EQZ32 });
+        if test != NO_OP {
+            return test;
+        }
+        let arithmetic = group(in b, part, in ARITHMETIC, if wide { ADD64 } else { ADD32 });
+        if arithmetic != NO_OP {
+            return arithmetic;
+        }
+    }
+    if named(in b, name, in WAT_BR) {
+        return BR;
+    }
+    if named(in b, name, in WAT_BR_IF) {
+        return BR_IF;
+    }
+    if named(in b, name, in WAT_MEMORY_SIZE) {
+        return MEM_SIZE;
+    }
+    if named(in b, name, in WAT_UNREACHABLE) {
+        return TRAP;
+    }
+    if named(in b, name, in WAT_NOP) {
+        return NOP;
+    }
+    if named(in b, name, in WAT_RETURN) {
+        return RETURN;
+    }
+    if named(in b, name, in WAT_DROP) {
+        return DROP;
+    }
+    if named(in b, name, in WAT_SELECT) {
+        return SELECT;
+    }
+    Fail::raise(UNSUPPORTED_WAT)
+}
+
+fn memarg(in b: Slice[u8], inout c: Cursor, natural: u64, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
+    let mut offset: u64 = 0;
+    let mut align = natural;
+    if prefix(in b, c, in OFFSET) {
+        let mut value = take(in b, inout c);
+        value.pos = value.pos +% width(in OFFSET);
+        offset = number(in b, value, WORD_BITS, false);
+    }
+    if prefix(in b, c, in ALIGN) {
+        let mut value = take(in b, inout c);
+        value.pos = value.pos +% width(in ALIGN);
+        let n = number(in b, value, WORD_BITS, false);
+        align = 0;
+        while align < natural && wrapping_shl_u64(1, wrapping_u32(align)) < n {
+            align = align +% 1;
+        }
+        require(wrapping_shl_u64(1, wrapping_u32(align)) == n);
+    }
+    leb(inout dst, align, false);
+    leb(inout dst, offset, false);
+}
+
+const WAT_TYPE: Str = "type";
+const WAT_TAG: Str = "tag";
+const WAT_CONT: Str = "cont";
+const WAT_RESUME: Str = "resume";
+const WAT_SUSPEND: Str = "suspend";
+const WAT_CALL: Str = "call";
+const WAT_CONT_NEW: Str = "cont.new";
+const WAT_REF_FUNC: Str = "ref.func";
+const WAT_REF: Str = "ref";
+const WAT_NULL: Str = "null";
+const WAT_ON: Str = "on";
+const WAT_ELEM: Str = "elem";
+const WAT_DECLARE: Str = "declare";
+const WAT_END: Str = "end";
+
+struct Symbols {
+    ring: bool,
+    functions: ChunkSeq[Cursor],
+    globals: ChunkSeq[Cursor],
+    types: ChunkSeq[Cursor],
+    tags: ChunkSeq[Cursor]
+}
+
+// Reserve module-level names before lowering the first body, so a
+// suspended function can call a later declaration.
+fn symbols(in b: Slice[u8], source: Cursor, ring: bool) -> Symbols eff [Fail[u64]] {
+    let mut s = Symbols {
+        ring,
+        functions: ChunkSeq::new[Cursor](),
+        globals: ChunkSeq::new[Cursor](),
+        types: ChunkSeq::new[Cursor](),
+        tags: ChunkSeq::new[Cursor]()
+    };
+    let mut c = source;
+    while at(in b, c.pos) != RPAREN {
+        expect(in b, inout c, in WAT_OPEN);
+        let kind = take(in b, inout c);
+        if named(in b, kind, in WAT_FUNC) {
+            bind(in b, identifier(in b, inout c), inout s.functions);
+        } else if named(in b, kind, in WAT_GLOBAL) {
+            bind(in b, identifier(in b, inout c), inout s.globals);
+        } else if !ring && named(in b, kind, in WAT_TYPE) {
+            bind(in b, identifier(in b, inout c), inout s.types);
+        } else if !ring && named(in b, kind, in WAT_TAG) {
+            bind(in b, identifier(in b, inout c), inout s.tags);
+        }
+        let mut depth: u64 = 1;
+        while depth > 0 {
+            let t = take(in b, inout c);
+            if at(in b, t.pos) == LPAREN {
+                depth = depth +% 1;
+            } else if at(in b, t.pos) == RPAREN {
+                depth = depth -% 1;
+            }
+        }
+    }
+    s
+}
+
+copy struct Val {
+    kind: u8,
+    id: u64
+}
+
+fn value(in b: Slice[u8], inout c: Cursor, in s: Symbols) -> Val eff [Fail[u64]] {
+    if !s.ring && head(in b, inout c, in WAT_REF) {
+        let nullable = eat(in b, inout c, in WAT_NULL);
+        let id = resolve(in b, take(in b, inout c), in s.types.as_slice(), false);
+        expect(in b, inout c, in WAT_CLOSE);
+        return Val { kind: if nullable { NULLABLE_REF_TYPE } else { REF }, id };
+    }
+    Val { kind: value_type(in b, inout c), id: 0 }
+}
+
+fn put_value(inout dst: ChunkSeq[u8], val: Val) {
+    dst.push(val.kind);
+    if val.kind == REF || val.kind == NULLABLE_REF_TYPE {
+        leb(inout dst, val.id, true);
+    }
+}
+
+fn values(inout dst: ChunkSeq[u8], in items: Slice[Val]) {
+    leb(inout dst, items.len(), false);
+    for v in items {
+        put_value(inout dst, v);
+    }
+}
+
+// Explicit types keep their declaration indices. Reuse the first
+// identical function type for implicit signatures and block results.
+struct TypePool {
+    bytes: ChunkSeq[u8],
+    ranges: ChunkSeq[Cursor]
+}
+
+fn intern(inout p: TypePool, in encoding: Slice[u8], explicit: bool) -> u64 eff [Fail[u64]] {
+    if !explicit {
+        for i in 0..p.ranges.len() {
+            if let Option::Some(range) = p.ranges.try_get(i) {
+                if range.end -% range.pos == encoding.len() {
+                    let mut equal = true;
+                    for j in 0..encoding.len() {
+                        if p.bytes.try_get(range.pos +% j) != encoding.try_get(j) {
+                            equal = false;
+                            break;
+                        }
+                    }
+                    if equal {
+                        return i;
+                    }
+                }
+            }
+        }
+    }
+    let index = p.ranges.len();
+    require(index < MAX_TYPES);
+    let pos = p.bytes.len();
+    p.bytes.extend(in encoding);
+    p.ranges.push(Cursor { pos, end: p.bytes.len() });
+    index
+}
+
+fn signature(
+    in b: Slice[u8],
+    inout c: Cursor,
+    in s: Symbols,
+    inout names: ChunkSeq[Cursor],
+    inout p: TypePool,
+    explicit: bool
+) -> u64 eff [Fail[u64]] {
+    let params = bindings(in b, inout c, in WAT_PARAM, in s, inout names);
+    let results = result_types(in b, inout c, in s);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(FUNCTION);
+    values(inout bytes, in params.as_slice());
+    values(inout bytes, in results.as_slice());
+    intern(inout p, in bytes.as_slice(), explicit)
+}
+
+fn result_types(in b: Slice[u8], inout c: Cursor, in s: Symbols) -> ChunkSeq[Val] eff [Fail[u64]] {
+    let mut results = ChunkSeq::new[Val]();
+    while head(in b, inout c, in WAT_RESULT) {
+        loop {
+            if eat(in b, inout c, in WAT_CLOSE) {
+                break;
+            }
+            require(results.len() < MAX_BINDINGS);
+            results.push(value(in b, inout c, in s));
+        }
+    }
+    results
+}
+
+fn block_type(in results: Slice[Val], inout p: TypePool, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
+    if results.len() < 1 {
+        dst.push(EMPTY);
+    } else if results.len() == 1 {
+        if let Option::Some(v) = results.try_get(0) {
+            put_value(inout dst, v);
+        }
+    } else {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(FUNCTION);
+        bytes.push(0);
+        values(inout bytes, in results);
+        leb(inout dst, intern(inout p, in bytes.as_slice(), false), true);
+    }
+}
+
+fn typed_instruction(
+    in b: Slice[u8],
+    inout c: Cursor,
+    name: Cursor,
+    in s: Symbols,
+    in labels: Slice[Cursor],
+    inout dst: ChunkSeq[u8]
+) -> bool eff [Fail[u64]] {
+    let call = named(in b, name, in WAT_CALL);
+    if call || named(in b, name, in WAT_REF_FUNC) {
+        dst.push(if call { CALL } else { REF_FUNC });
+        leb(inout dst, resolve(in b, take(in b, inout c), in s.functions.as_slice(), false), false);
+        return true;
+    }
+    if named(in b, name, in WAT_SUSPEND) {
+        dst.push(SUSPEND);
+        leb(inout dst, resolve(in b, take(in b, inout c), in s.tags.as_slice(), false), false);
+        return true;
+    }
+    let resume_op = named(in b, name, in WAT_RESUME);
+    if !resume_op && !named(in b, name, in WAT_CONT_NEW) {
+        return false;
+    }
+    dst.push(if resume_op { RESUME } else { CONT_NEW });
+    leb(inout dst, resolve(in b, take(in b, inout c), in s.types.as_slice(), false), false);
+    if resume_op {
+        if head(in b, inout c, in WAT_ON) {
+            dst.push(1);
+            dst.push(ON_LABEL);
+            leb(inout dst, resolve(in b, take(in b, inout c), in s.tags.as_slice(), false), false);
+            leb(inout dst, resolve(in b, take(in b, inout c), in labels, true), false);
+            expect(in b, inout c, in WAT_CLOSE);
+        } else {
+            dst.push(0);
+        }
+    }
+    true
+}
+
+fn immediate(
+    in b: Slice[u8],
+    inout c: Cursor,
+    name: Cursor,
+    in locals: Slice[Cursor],
+    in space: Symbols,
+    in labels: Slice[Cursor],
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    if !space.ring && typed_instruction(in b, inout c, name, in space, in labels, inout dst) {
+        return;
+    }
+    let local = group(in b, name, in LOCALS, GET);
+    if local != NO_OP {
+        let index = take(in b, inout c);
+        dst.push(local);
+        if local >= GLOBAL_GET {
+            leb(inout dst, resolve(in b, index, in space.globals.as_slice(), false), false);
+        } else {
+            leb(inout dst, resolve(in b, index, in locals, false), false);
+        }
+        return;
+    }
+    let op = group(in b, name, in MEMORY, LOAD32);
+    if op != NO_OP {
+        dst.push(op);
+        memarg(in b, inout c, alignment(op), inout dst);
+        return;
+    }
+    let load = named(in b, name, in WAT_V128_LOAD);
+    if load || named(in b, name, in WAT_V128_STORE) {
+        dst.push(SIMD);
+        leb(inout dst, if load { V128_LOAD } else { V128_STORE }, false);
+        memarg(in b, inout c, LOG2_VECTOR, inout dst);
+        return;
+    }
+    if named(in b, name, in WAT_V128_CONST) {
+        dst.push(SIMD);
+        leb(inout dst, V128_CONST, false);
+        if !eat(in b, inout c, in WAT_I64X2) {
+            Fail::raise(UNSUPPORTED_WAT);
+        }
+        for i in 0..I64_LANES {
+            fixed(inout dst, number(in b, take(in b, inout c), LONG_BITS, true), LANE_BYTES);
+        }
+        return;
+    }
+    if named(in b, name, in WAT_I64X2_ADD) {
+        dst.push(SIMD);
+        leb(inout dst, I64X2_ADD, false);
+        return;
+    }
+    let code = scalar_op(in b, name);
+    dst.push(code);
+    if code == CONST32 || code == CONST64 {
+        let bits = if code == CONST32 {
+            WORD_BITS
+        } else {
+            LONG_BITS
+        };
+        leb(inout dst, number(in b, take(in b, inout c), bits, true), true);
+    } else if code == MEM_SIZE {
+        dst.push(0);
+    } else if code == BR || code == BR_IF {
+        let index = resolve(in b, take(in b, inout c), in labels, true);
+        leb(inout dst, index, false);
+    }
+}
+
+fn value_type(in b: Slice[u8], inout c: Cursor) -> u8 eff [Fail[u64]] {
+    let kind = take(in b, inout c);
+    if named(in b, kind, in WAT_I32) {
+        return I32;
+    }
+    if named(in b, kind, in WAT_I64) {
+        return I64;
+    }
+    Fail::raise(UNSUPPORTED_WAT)
+}
+
+fn instruction(
+    in b: Slice[u8],
+    inout c: Cursor,
+    in locals: Slice[Cursor],
+    in space: Symbols,
+    inout pool: TypePool,
+    inout labels: ChunkSeq[Cursor],
+    inout dst: ChunkSeq[u8],
+    depth: u64
+) eff [Fail[u64]] {
+    require(depth < MAX_DEPTH);
+    let folded = eat(in b, inout c, in WAT_OPEN);
+    let op = take(in b, inout c);
+    let block = named(in b, op, in WAT_BLOCK);
+    let conditional = named(in b, op, in WAT_IF);
+    if block || conditional || named(in b, op, in WAT_LOOP) {
+        if !folded && (space.ring || conditional) {
+            Fail::raise(UNSUPPORTED_WAT);
+        }
+        let label = identifier(in b, inout c);
+        let results = result_types(in b, inout c, in space);
+        if space.ring && results.len() > 1 {
+            Fail::raise(UNSUPPORTED_WAT);
+        }
+        if conditional {
+            loop {
+                if head(in b, inout c, in WAT_THEN) {
+                    break;
+                }
+                require(at(in b, c.pos) == LPAREN);
+                instruction(
+                    in b,
+                    inout c,
+                    in locals,
+                    in space,
+                    inout pool,
+                    inout labels,
+                    inout dst,
+                    depth +% 1
+                );
+            }
+            dst.push(IF);
+        } else {
+            dst.push(if block { BLOCK } else { LOOP });
+        }
+        block_type(in results.as_slice(), inout pool, inout dst);
+        labels.push(label);
+        loop {
+            if (folded && eat(in b, inout c, in WAT_CLOSE))
+                || (!folded && eat(in b, inout c, in WAT_END))
+            {
+                break;
+            }
+            instruction(
+                in b,
+                inout c,
+                in locals,
+                in space,
+                inout pool,
+                inout labels,
+                inout dst,
+                depth +% 1
+            );
+        }
+        if conditional {
+            if head(in b, inout c, in WAT_ELSE) {
+                dst.push(ELSE);
+                loop {
+                    if eat(in b, inout c, in WAT_CLOSE) {
+                        break;
+                    }
+                    instruction(
+                        in b,
+                        inout c,
+                        in locals,
+                        in space,
+                        inout pool,
+                        inout labels,
+                        inout dst,
+                        depth +% 1
+                    );
+                }
+            }
+            expect(in b, inout c, in WAT_CLOSE);
+        }
+        let _ = labels.pop();
+        dst.push(END);
+        return;
+    }
+    let mut operation = ChunkSeq::new[u8]();
+    immediate(in b, inout c, op, in locals, in space, in labels.as_slice(), inout operation);
+    if folded {
+        while at(in b, c.pos) == LPAREN {
+            instruction(
+                in b,
+                inout c,
+                in locals,
+                in space,
+                inout pool,
+                inout labels,
+                inout dst,
+                depth +% 1
+            );
+        }
+        expect(in b, inout c, in WAT_CLOSE);
+    }
+    dst.extend(in operation.as_slice());
+}
+
+struct Sections {
+    imports: ChunkSeq[u8],
+    init: ChunkSeq[u8],
+    function_types: ChunkSeq[u8],
+    functions: u64,
+    tags: ChunkSeq[u8],
+    entries: ChunkSeq[u8],
+    segments: u64,
+    types: TypePool,
+    exports: ChunkSeq[u8],
+    exported: u64,
+    code: ChunkSeq[u8]
+}
+
+fn type_decl(
+    in b: Slice[u8],
+    inout c: Cursor,
+    in space: Symbols,
+    inout p: TypePool
+) eff [Fail[u64]] {
+    let _ = identifier(in b, inout c);
+    if head(in b, inout c, in WAT_FUNC) {
+        let mut params = ChunkSeq::new[Cursor]();
+        let _ = signature(in b, inout c, in space, inout params, inout p, true);
+    } else if head(in b, inout c, in WAT_CONT) {
+        let mut encoding = ChunkSeq::new[u8]();
+        encoding.push(CONTINUATION);
+        let t = resolve(in b, take(in b, inout c), in space.types.as_slice(), false);
+        leb(inout encoding, t, true);
+        let _ = intern(inout p, in encoding.as_slice(), true);
+    } else {
+        Fail::raise(UNSUPPORTED_WAT);
+    }
+    expect(in b, inout c, in WAT_CLOSE);
+}
+
+fn declarations_segment(
+    in b: Slice[u8],
+    inout c: Cursor,
+    in space: Symbols,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    if !eat(in b, inout c, in WAT_DECLARE) {
+        Fail::raise(UNSUPPORTED_WAT);
+    }
+    expect(in b, inout c, in WAT_FUNC);
+    leb(inout dst, DECLARATIVE, false);
+    dst.push(FUNCTION_ELEMENT);
+    let mut count: u64 = 0;
+    let mut refs = ChunkSeq::new[u8]();
+    while at(in b, c.pos) != RPAREN {
+        let t = resolve(in b, take(in b, inout c), in space.functions.as_slice(), false);
+        leb(inout refs, t, false);
+        count = count +% 1;
+    }
+    leb(inout dst, count, false);
+    dst.extend(in refs.as_slice());
+}
+
+fn string(in b: Slice[u8], inout c: Cursor, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
+    require(at(in b, c.pos) == QUOTE);
+    let value = take(in b, inout c);
+    let start = value.pos +% 1;
+    let end = value.end -% 1;
+    sized(inout dst, in b[start..end]);
+}
+
+fn memory_import(in b: Slice[u8], inout c: Cursor, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
+    require(dst.len() < 1);
+    string(in b, inout c, inout dst);
+    string(in b, inout c, inout dst);
+    if !head(in b, inout c, in WAT_MEMORY) {
+        Fail::raise(UNSUPPORTED_WAT);
+    }
+    let _ = identifier(in b, inout c);
+    let min = number(in b, take(in b, inout c), WORD_BITS, false);
+    dst.push(MEMORY_IMPORT);
+    let maximum = at(in b, c.pos) != RPAREN;
+    dst.push(if maximum { 1 } else { 0 });
+    leb(inout dst, min, false);
+    if maximum {
+        leb(inout dst, number(in b, take(in b, inout c), WORD_BITS, false), false);
+    }
+    expect(in b, inout c, in WAT_CLOSE);
+}
+
+fn global(in b: Slice[u8], inout c: Cursor, inout init: ChunkSeq[u8]) eff [Fail[u64]] {
+    let _ = identifier(in b, inout c);
+    let mutable = head(in b, inout c, in WAT_MUT);
+    let ty = value_type(in b, inout c);
+    if mutable {
+        expect(in b, inout c, in WAT_CLOSE);
+    }
+    init.push(ty);
+    init.push(if mutable { 1 } else { 0 });
+    expect(in b, inout c, in WAT_OPEN);
+    let bits = if ty == I32 { WORD_BITS } else { LONG_BITS };
+    if ty == I32 {
+        expect(in b, inout c, in WAT_I32_CONST);
+        init.push(CONST32);
+    } else {
+        expect(in b, inout c, in WAT_I64_CONST);
+        init.push(CONST64);
+    }
+    leb(inout init, number(in b, take(in b, inout c), bits, true), true);
+    expect(in b, inout c, in WAT_CLOSE);
+    init.push(END);
+}
+
+fn bindings(
+    in b: Slice[u8],
+    inout c: Cursor,
+    in key: Str,
+    in space: Symbols,
+    inout names: ChunkSeq[Cursor]
+) -> ChunkSeq[Val] eff [Fail[u64]] {
+    let mut types = ChunkSeq::new[Val]();
+    while head(in b, inout c, in key) {
+        let id = identifier(in b, inout c);
+        if id.pos < id.end {
+            bind(in b, id, inout names);
+            types.push(value(in b, inout c, in space));
+            expect(in b, inout c, in WAT_CLOSE);
+        } else {
+            loop {
+                if eat(in b, inout c, in WAT_CLOSE) {
+                    break;
+                }
+                bind(in b, id, inout names);
+                types.push(value(in b, inout c, in space));
+            }
+        }
+    }
+    types
+}
+
+fn declarations(in types: Slice[Val], inout dst: ChunkSeq[u8]) {
+    let mut groups = ChunkSeq::new[u8]();
+    let mut count: u64 = 0;
+    let mut pos: u64 = 0;
+    while pos < types.len() {
+        if let Option::Some(ty) = types.try_get(pos) {
+            let begin = pos;
+            pos = pos +% 1;
+            while pos < types.len() {
+                if let Option::Some(next) = types.try_get(pos) {
+                    if next.kind != ty.kind || next.id != ty.id {
+                        break;
+                    }
+                }
+                pos = pos +% 1;
+            }
+            leb(inout groups, pos -% begin, false);
+            put_value(inout groups, ty);
+            count = count +% 1;
+        }
+    }
+    leb(inout dst, count, false);
+    dst.extend(in groups.as_slice());
+}
+
+fn function(
+    in b: Slice[u8],
+    inout c: Cursor,
+    in space: Symbols,
+    inout s.{function_types, functions, types, exports, exported, code}: Sections
+) eff [Fail[u64]] {
+    let index = s.functions;
+    s.functions = s.functions +% 1;
+    require(index < MAX_TYPES);
+    let _ = identifier(in b, inout c);
+    while head(in b, inout c, in WAT_EXPORT) {
+        string(in b, inout c, inout s.exports);
+        s.exports.push(FUNCTION_IMPORT);
+        leb(inout s.exports, index, false);
+        s.exported = s.exported +% 1;
+        expect(in b, inout c, in WAT_CLOSE);
+    }
+    let mut names = ChunkSeq::new[Cursor]();
+    let sig = signature(in b, inout c, in space, inout names, inout s.types, false);
+    leb(inout s.function_types, sig, false);
+    let locals = bindings(in b, inout c, in WAT_LOCAL, in space, inout names);
+    let mut code = ChunkSeq::new[u8]();
+    declarations(in locals.as_slice(), inout code);
+    let mut labels = ChunkSeq::new[Cursor]();
+    while at(in b, c.pos) != RPAREN {
+        instruction(
+            in b,
+            inout c,
+            in names.as_slice(),
+            in space,
+            inout s.types,
+            inout labels,
+            inout code,
+            0
+        );
+    }
+    code.push(END);
+    sized(inout s.code, in code.as_slice());
+}
+
+pub fn compile(in b: Slice[u8], ring: bool) -> ChunkSeq[u8] eff [Fail[u64]] {
+    require(b.len() <= MAX_BINARY);
+    match String::from_utf8(in b) {
+        Option::Some(_) => (),
+        Option::None => return Fail::raise(INVALID),
+    }
+    let mut s = Sections {
+        imports: ChunkSeq::new[u8](),
+        init: ChunkSeq::new[u8](),
+        function_types: ChunkSeq::new[u8](),
+        functions: 0,
+        tags: ChunkSeq::new[u8](),
+        entries: ChunkSeq::new[u8](),
+        segments: 0,
+        types: TypePool { bytes: ChunkSeq::new[u8](), ranges: ChunkSeq::new[Cursor]() },
+        exports: ChunkSeq::new[u8](),
+        exported: 0,
+        code: ChunkSeq::new[u8]()
+    };
+    let mut c = Cursor { pos: 0, end: b.len() };
+    skip(in b, inout c);
+    require(head(in b, inout c, in WAT_MODULE));
+    let _ = identifier(in b, inout c);
+    let space = symbols(in b, c, ring);
+    let mut explicit: u64 = 0;
+    let mut defined = false;
+    let mut start = Cursor { pos: 0, end: 0 };
+    loop {
+        if eat(in b, inout c, in WAT_CLOSE) {
+            break;
+        }
+        expect(in b, inout c, in WAT_OPEN);
+        let field = take(in b, inout c);
+        if named(in b, field, in WAT_IMPORT) {
+            require(!defined);
+            memory_import(in b, inout c, inout s.imports);
+        } else if named(in b, field, in WAT_MEMORY) {
+            return Fail::raise(LINK_ERROR);
+        } else if named(in b, field, in WAT_GLOBAL) {
+            defined = true;
+            global(in b, inout c, inout s.init);
+        } else if !ring && named(in b, field, in WAT_TYPE) {
+            require(explicit == s.types.ranges.len());
+            type_decl(in b, inout c, in space, inout s.types);
+            explicit = explicit +% 1;
+        } else if !ring && named(in b, field, in WAT_TAG) {
+            defined = true;
+            let _ = identifier(in b, inout c);
+            let mut params = ChunkSeq::new[Cursor]();
+            let sig = signature(in b, inout c, in space, inout params, inout s.types, false);
+            s.tags.push(EXCEPTION_TAG);
+            leb(inout s.tags, sig, false);
+        } else if !ring && named(in b, field, in WAT_ELEM) {
+            declarations_segment(in b, inout c, in space, inout s.entries);
+            s.segments = s.segments +% 1;
+        } else if named(in b, field, in WAT_FUNC) {
+            defined = true;
+            function(in b, inout c, in space, inout s);
+        } else if named(in b, field, in WAT_START) {
+            require(start.end == start.pos);
+            start = take(in b, inout c);
+        } else {
+            return Fail::raise(UNSUPPORTED_WAT);
+        }
+        expect(in b, inout c, in WAT_CLOSE);
+    }
+    require(c.pos == c.end);
+    if ring && s.imports.len() < 1 {
+        return Fail::raise(LINK_ERROR);
+    }
+    let mut dst = ChunkSeq::new[u8]();
+    fixed(inout dst, MAGIC, MAGIC_BYTES);
+    fixed(inout dst, CORE, MAGIC_BYTES);
+    section(inout dst, TYPES, s.types.ranges.len(), in s.types.bytes.as_slice());
+    if s.imports.len() > 0 {
+        section(inout dst, IMPORTS, 1, in s.imports.as_slice());
+    }
+    section(inout dst, FUNCTIONS, s.functions, in s.function_types.as_slice());
+    section(inout dst, TAGS, space.tags.len(), in s.tags.as_slice());
+    section(inout dst, GLOBALS, space.globals.len(), in s.init.as_slice());
+    section(inout dst, EXPORTS, s.exported, in s.exports.as_slice());
+    if start.pos < start.end {
+        let mut entry = ChunkSeq::new[u8]();
+        leb(inout entry, resolve(in b, start, in space.functions.as_slice(), false), false);
+        dst.push(START);
+        sized(inout dst, in entry.as_slice());
+    }
+    section(inout dst, ELEMENTS, s.segments, in s.entries.as_slice());
+    section(inout dst, CODE, s.functions, in s.code.as_slice());
+    require(dst.len() <= MAX_BINARY);
+    dst
+}

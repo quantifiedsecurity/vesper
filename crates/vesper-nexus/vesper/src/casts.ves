@@ -1,0 +1,100 @@
+// Object handles retain the canonical type of the allocation. A cast
+// can follow only the explicitly declared chain of supertypes.
+use self::binary::{ANYREF, EXTERNREF, EXNREF, FUNCREF, I31REF, INVALID};
+use self::module::{
+    Module, Signature, type_at, function_at, NO_START, non_null, subtype, indexed_kind, function_ref
+};
+use self::heap::{Heap, allocate, object};
+use self::float::{SIGN64};
+use self::ops::{is_i31};
+
+pub fn hierarchy(kind: u8) -> u8 {
+    if subtype(kind, FUNCREF) {
+        FUNCREF
+    } else if subtype(kind, EXTERNREF) {
+        EXTERNREF
+    } else if subtype(kind, EXNREF) {
+        EXNREF
+    } else {
+        ANYREF
+    }
+}
+
+pub fn inherits(in types: Slice[Signature], source: u8, target: u8) -> bool eff [Fail[u64]] {
+    if subtype(source, target) {
+        return true;
+    }
+    if non_null(target) == target && non_null(source) != source {
+        return false;
+    }
+    return derives(in types, indexed_kind(source), indexed_kind(target));
+}
+
+pub fn derives(in types: Slice[Signature], source: u64, target: u64) -> bool eff [Fail[u64]] {
+    if target == NO_START {
+        return false;
+    }
+    let mut index = source;
+    while index != NO_START {
+        if index == target {
+            return true;
+        }
+        let current = type_at(in types, index);
+        if current.parent != NO_START && current.parent >= index {
+            return Fail::raise(INVALID);
+        }
+        index = current.parent;
+    }
+    false
+}
+
+pub fn test_cast(in module: Module, in heap: Heap, value: u64, target: u8) -> bool eff [Fail[u64]] {
+    if value == 0 {
+        return non_null(target) != target;
+    }
+    let top = hierarchy(target);
+    if non_null(target) == non_null(top) {
+        return true;
+    }
+    if top == EXTERNREF || top == EXNREF {
+        return false;
+    }
+    let actual = if top == FUNCREF {
+        function_ref(function_at(in module, value -% 1).signature)
+    } else if is_i31(value) {
+        non_null(I31REF)
+    } else if value >= SIGN64 {
+        non_null(object(in heap, value).reference)
+    } else {
+        // The remaining low words are external host identities.
+        non_null(ANYREF)
+    };
+    inherits(in module.types.as_slice(), actual, target)
+}
+
+// Protect the entire external word space. A host identifier that
+// resembles a guest pointer or i31 immediate is stored in a wrapper.
+// Inside the VM the two conversion opcodes are identity operations.
+pub fn host_kind(kind: u8) -> bool {
+    non_null(kind) == non_null(ANYREF) || non_null(kind) == non_null(EXTERNREF)
+}
+
+pub fn needs_wrapper(kind: u8, raw: u64) -> bool {
+    host_kind(kind) && (is_i31(raw) || raw >= SIGN64)
+}
+
+pub fn wrap(inout heap: Heap, raw: u64) -> u64 eff [Fail[u64]] {
+    let item = allocate(inout heap, EXTERNREF, ANYREF, 1);
+    heap.cells.try_set(item.base, raw);
+    item.token
+}
+
+pub fn host_word(in heap: Heap, kind: u8, value: u64) -> u64 eff [Fail[u64]] {
+    if value >= SIGN64 && host_kind(kind) {
+        let item = object(in heap, value);
+        if item.kind == EXTERNREF {
+            return heap.cells.try_get(item.base).unwrap_or(0);
+        }
+    }
+    value
+}

@@ -2,7 +2,8 @@
 // one-based i32 handles. Raw blob identifiers and lend tickets carry
 // the generation in their upper word and never cross tenant boundaries.
 use self::{
-    BlobSlot, U32_MAX_U64, U32_MAX_U32, TABLE_STATUS_OK, TABLE_STATUS_ACTIVE_BORROWS,
+    BlobSlot, PluginRejection, U32_MAX_U64, U32_MAX_U32, TABLE_STATUS_OK,
+    TABLE_STATUS_ACTIVE_BORROWS, TABLE_STATUS_INVALID_HANDLE, TABLE_STATUS_UNAUTHORIZED,
     table_begin_borrow, table_end_borrow, table_drop_check
 };
 use self::binary::{RESOURCE, BORROWED, I32, I64, EMPTY};
@@ -15,8 +16,60 @@ pub const UNLEND: u64 = 5;
 pub const CONSUME: u64 = 6;
 pub const PEEK: u64 = 7;
 pub const DROP: u64 = 8;
-const GEN_SHIFT: u32 = 32;
-const INITIAL_GENERATION: u32 = 1;
+pub const GEN_SHIFT: u32 = 32;
+pub const INITIAL_GENERATION: u32 = 1;
+const MAX_REJECTIONS: u64 = 4096;
+
+pub struct Audit {
+    enabled: bool,
+    count: u64,
+    entries: ChunkSeq[PluginRejection]
+}
+
+pub fn audit(enabled: bool) -> Audit {
+    Audit { enabled, count: 0, entries: ChunkSeq::new[PluginRejection]() }
+}
+
+fn reject(
+    inout log: Audit,
+    tenant: u64,
+    operation: u64,
+    handle: u64,
+    status: u32,
+    active_borrows: u32
+) {
+    if log.enabled {
+        log.count = log.count +% 1;
+        if log.entries.len() < MAX_REJECTIONS {
+            log.entries.push(PluginRejection { tenant, operation, handle, status, active_borrows });
+        }
+    }
+}
+
+// Canonical own handles are local to one guest. A hosted instance can
+// hold guest handle 1 even if another tenant already owns host slot 0.
+// Private single-guest tables use their own one-based slot indices.
+pub struct Handles {
+    shared: bool,
+    entries: ChunkSeq[u64],
+    free: ChunkSeq[u64]
+}
+
+pub fn handles(shared: bool) -> Handles {
+    Handles { shared, entries: ChunkSeq::new[u64](), free: ChunkSeq::new[u64]() }
+}
+
+fn lower(inout local: Handles, raw: u64) -> u64 {
+    if !local.shared {
+        return (raw & U32_MAX_U64) +% 1;
+    }
+    if let Option::Some(index) = local.free.pop() {
+        local.entries.try_set(index, raw);
+        return index +% 1;
+    }
+    local.entries.push(raw);
+    local.entries.len()
+}
 
 pub fn parameter(kind: u64) -> u8 {
     if kind == PEEK || kind == UNLEND {
@@ -36,54 +89,107 @@ pub fn result_type(kind: u64) -> u8 {
     }
 }
 
-fn raw_id(index: u64, generation: u32) -> u64 {
+pub fn raw_id(index: u64, generation: u32) -> u64 {
     wrapping_shl_u64(widen_u64(generation), GEN_SHIFT) | index
 }
 
-fn insert(inout slots: Slice[BlobSlot], tenant: u64, value: u64) -> u64 eff [Fail[u64]] {
-    for i in 0..slots.len() {
-        match slots.try_get(i) {
-            Option::Some(slot) => {
-                if !slot.live && !slot.retired {
-                    let generation = if slot.generation == 0 {
-                        INITIAL_GENERATION
-                    } else {
-                        slot.generation
-                    };
-                    slots.try_set(
-                        i,
-                        BlobSlot {
-                            tenant,
-                            value,
-                            generation,
-                            borrows: 0,
-                            live: true,
-                            retired: false
-                        }
-                    );
-                    return raw_id(i, generation);
-                }
-            },
-            Option::None => return Fail::raise(RESOURCE),
-        }
+pub fn table(capacity: u64) -> ChunkSeq[BlobSlot] {
+    let mut slots = ChunkSeq::with_capacity[BlobSlot](capacity);
+    for i in 0..capacity {
+        slots.push(vacant(0, 0, false));
     }
-    Fail::raise(RESOURCE)
+    slots
 }
 
-fn lookup(in slots: Slice[BlobSlot], tenant: u64, raw: u64) -> Option[BlobSlot] {
-    match slots.try_get(raw & U32_MAX_U64) {
-        Option::Some(slot) => {
-            if slot.live
-                && slot.tenant == tenant
-                && widen_u64(slot.generation) == wrapping_shr_u64(raw, GEN_SHIFT)
+// The canonical Rust table reuses released indices newest first, then
+// issues unused slots in index order. Store that order in the payload
+// of a vacant slot so the caller-owned slice needs no extra allocation.
+fn vacant(order: u64, generation: u32, retired: bool) -> BlobSlot {
+    BlobSlot { tenant: 0, value: order, generation, borrows: 0, live: false, retired }
+}
+
+copy struct Free {
+    index: u64,
+    order: u64
+}
+
+fn newest(in slots: Slice[BlobSlot]) -> Free {
+    let mut free = Free { index: slots.len(), order: 0 };
+    for i in 0..slots.len() {
+        if let Option::Some(slot) = slots.try_get(i) {
+            if !slot.live
+                && !slot.retired
+                && (free.index == slots.len() || slot.value > free.order)
             {
-                Option::Some(slot)
-            } else {
-                Option::None
+                free = Free { index: i, order: slot.value };
             }
-        },
-        Option::None => Option::None,
+        }
     }
+    free
+}
+
+fn insert(inout slots: Slice[BlobSlot], tenant: u64, value: u64) -> u64 eff [Fail[u64]] {
+    let i = newest(in slots).index;
+    let slot = match slots.try_get(i) {
+        Option::Some(s) => s,
+        Option::None => return Fail::raise(RESOURCE),
+    };
+    let generation = if slot.generation == 0 {
+        INITIAL_GENERATION
+    } else {
+        slot.generation
+    };
+    slots.try_set(
+        i,
+        BlobSlot { tenant, value, generation, borrows: 0, live: true, retired: false }
+    );
+    raw_id(i, generation)
+}
+
+// The complete guest has stopped, so its lends and owned values all
+// expire together. Preserve generations even if the same tenant returns.
+pub fn reclaim(inout slots: Slice[BlobSlot], tenant: u64) -> u64 {
+    let mut order = newest(in slots).order;
+    let mut count: u64 = 0;
+    for i in 0..slots.len() {
+        if let Option::Some(s) = slots.try_get(i) {
+            if s.live && s.tenant == tenant {
+                let next = table_drop_check(
+                    true,
+                    s.generation,
+                    s.generation,
+                    tenant,
+                    tenant,
+                    0,
+                    U32_MAX_U32
+                );
+                order = order +% 1;
+                slots.try_set(i, vacant(order, next.next_generation, next.retired));
+                count = count +% 1;
+            }
+        }
+    }
+    count
+}
+
+fn lookup(
+    in slots: Slice[BlobSlot],
+    tenant: u64,
+    raw: u64,
+    kind: u64,
+    inout log: Audit
+) -> Option[BlobSlot] {
+    let mut status = TABLE_STATUS_INVALID_HANDLE;
+    if let Option::Some(slot) = slots.try_get(raw & U32_MAX_U64) {
+        if slot.live && widen_u64(slot.generation) == wrapping_shr_u64(raw, GEN_SHIFT) {
+            if slot.tenant == tenant {
+                return Option::Some(slot);
+            }
+            status = TABLE_STATUS_UNAUTHORIZED;
+        }
+    }
+    reject(inout log, tenant, kind, raw, status, 0);
+    Option::None
 }
 
 fn remove(inout slots: Slice[BlobSlot], index: u64, slot: BlobSlot, tenant: u64) eff [Fail[u64]] {
@@ -102,43 +208,41 @@ fn remove(inout slots: Slice[BlobSlot], index: u64, slot: BlobSlot, tenant: u64)
     if check.status != TABLE_STATUS_OK {
         Fail::raise(RESOURCE);
     }
-    slots.try_set(
-        index,
-        BlobSlot {
-            tenant: 0,
-            value: 0,
-            generation: check.next_generation,
-            borrows: 0,
-            live: false,
-            retired: check.retired
-        }
-    );
+    let order = newest(in slots).order +% 1;
+    slots.try_set(index, vacant(order, check.next_generation, check.retired));
 }
 
 pub fn invoke(
     kind: u64,
     arg: u64,
     tenant: u64,
+    inout local: Handles,
+    inout log: Audit,
     inout slots: Slice[BlobSlot],
     inout tickets: Slice[BlobSlot]
 ) -> u64 eff [Fail[u64]] {
     if kind == CTOR {
-        return (insert(inout slots, tenant, arg) & U32_MAX_U64) +% 1;
+        let raw = insert(inout slots, tenant, arg);
+        return lower(inout local, raw);
     }
     if kind == PEEK {
-        return match lookup(in slots, tenant, arg) {
+        let entry = lookup(in slots, tenant, arg, kind, inout log);
+        return match entry {
             Option::Some(slot) => slot.value,
             Option::None => U32_MAX_U64,
         };
     }
     if kind == UNLEND {
-        let ticket = match lookup(in tickets, tenant, arg) {
+        let record = lookup(in tickets, tenant, arg, kind, inout log);
+        let ticket = match record {
             Option::Some(t) => t,
             Option::None => return 0,
         };
-        let mut slot = match lookup(in slots, tenant, ticket.value) {
+        remove(inout tickets, arg & U32_MAX_U64, ticket, tenant);
+        let borrowed = lookup(in slots, tenant, ticket.value, kind, inout log);
+        let mut slot = match borrowed {
             Option::Some(s) => s,
-            Option::None => return Fail::raise(RESOURCE),
+            Option::None => return 0,
         };
         let end = table_end_borrow(
             slot.live,
@@ -149,14 +253,20 @@ pub fn invoke(
             slot.borrows
         );
         if end.status != TABLE_STATUS_OK {
-            return Fail::raise(RESOURCE);
+            reject(inout log, tenant, kind, ticket.value, end.status, slot.borrows);
+            return 0;
         }
-        remove(inout tickets, arg & U32_MAX_U64, ticket, tenant);
         slot.borrows = end.active_borrows;
         slots.try_set(ticket.value & U32_MAX_U64, slot);
         return 1;
     }
-    let index = arg -% 1;
+    let handle = arg -% 1;
+    let mapped = if local.shared {
+        local.entries.try_get(handle).unwrap_or(0)
+    } else {
+        handle
+    };
+    let index = mapped & U32_MAX_U64;
     let mut slot = match slots.try_get(index) {
         Option::Some(v) => v,
         Option::None => return Fail::raise(RESOURCE),
@@ -164,11 +274,21 @@ pub fn invoke(
     if !slot.live || slot.tenant != tenant {
         return Fail::raise(RESOURCE);
     }
+    let raw = raw_id(index, slot.generation);
+    if local.shared && raw != mapped {
+        return Fail::raise(RESOURCE);
+    }
     if kind == DROP || kind == CONSUME {
+        if slot.borrows != 0 {
+            reject(inout log, tenant, kind, raw, TABLE_STATUS_ACTIVE_BORROWS, slot.borrows);
+        }
         remove(inout slots, index, slot, tenant);
+        if local.shared {
+            local.entries.try_set(handle, 0);
+            local.free.push(handle);
+        }
         return slot.value;
     }
-    let raw = raw_id(index, slot.generation);
     if kind == TAG {
         return slot.value;
     }

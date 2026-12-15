@@ -1,0 +1,284 @@
+// Wasm scalar arithmetic and conversions. Keep the original lane width
+// through each arithmetic operation. Rounding and truncation inspect the
+// exponent and fraction before any conversion to a machine integer.
+use self::{U32_MAX_U64};
+use self::binary::{F32, F64, I32, I64, LONG_BITS, OVERFLOW, BAD_CONVERSION, require};
+
+pub const F32_CEIL: u8 = 141;
+const F32_FLOOR: u8 = 142;
+const F32_NEAREST: u8 = 144;
+pub const F32_SQRT: u8 = 145;
+pub const F32_ADD: u8 = 146;
+const F32_SUB: u8 = 147;
+const F32_MUL: u8 = 148;
+const F32_MIN: u8 = 150;
+pub const F32_MAX: u8 = 151;
+pub const F64_CEIL: u8 = 155;
+pub const F64_SQRT: u8 = 159;
+pub const F64_ADD: u8 = 160;
+pub const F64_MAX: u8 = 165;
+const I32_TRUNC_F32_S: u8 = 168;
+const I32_TRUNC_F32_U: u8 = 169;
+const I32_TRUNC_F64_U: u8 = 171;
+const I64_TRUNC_F32_S: u8 = 174;
+const I64_TRUNC_F32_U: u8 = 175;
+const I64_TRUNC_F64_U: u8 = 177;
+pub const F32_FROM_I32_S: u8 = 178;
+pub const F64_TRUNC: u8 = 157;
+pub const F64_NEAREST: u8 = 158;
+const F32_FROM_I32_U: u8 = 179;
+pub const F32_DEMOTE: u8 = 182;
+pub const F64_FROM_I32_S: u8 = 183;
+const F64_FROM_I32_U: u8 = 184;
+pub const F64_PROMOTE: u8 = 187;
+const SAT_I64_FIRST: u64 = 4;
+const SAT_COUNT: u64 = 8;
+pub const SIGN32: u64 = 0x80000000;
+pub const SIGN64: u64 = 0x8000000000000000;
+pub const MASK64: u64 = 18446744073709551615;
+pub const F32_INFINITY: u64 = 0x7f800000;
+pub const F64_INFINITY: u64 = 0x7ff0000000000000;
+pub const F32_FRACTION: u64 = 23;
+pub const F64_FRACTION: u64 = 52;
+pub const F32_BIAS: u64 = 127;
+pub const F64_BIAS: u64 = 1023;
+
+fn bit(index: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(index))
+}
+
+fn rounded(op: u8, arg: u64, narrow: bool) -> u64 {
+    let fraction = if narrow { F32_FRACTION } else { F64_FRACTION };
+    let bias = if narrow { F32_BIAS } else { F64_BIAS };
+    let sign = if narrow { SIGN32 } else { SIGN64 };
+    let magnitude = arg & (sign -% 1);
+    let negative = arg & sign;
+    let infinity = if narrow { F32_INFINITY } else { F64_INFINITY };
+    if magnitude > infinity {
+        return arg | bit(fraction -% 1);
+    }
+    let exponent = wrapping_shr_u64(magnitude, wrapping_u32(fraction));
+    if magnitude == 0 || exponent >= bias +% fraction {
+        return arg;
+    }
+    let up = (op == F32_CEIL && negative == 0) || (op == F32_FLOOR && negative != 0);
+    if exponent < bias {
+        let one = wrapping_shl_u64(bias, wrapping_u32(fraction));
+        let half = one -% bit(fraction);
+        return if up || (op == F32_NEAREST && magnitude > half) {
+            negative | one
+        } else {
+            negative
+        };
+    }
+    let unit = bit(bias +% fraction -% exponent);
+    let remainder = magnitude & (unit -% 1);
+    let integral = arg -% remainder;
+    let half = unit / 2;
+    let odd = (integral & unit) != 0;
+    let round_up = remainder > half || (remainder == half && odd);
+    if remainder != 0 && (up || (op == F32_NEAREST && round_up)) {
+        integral +% unit
+    } else {
+        integral
+    }
+}
+
+pub fn float_unary(op: u8, arg: u64) -> u64 {
+    if op == F32_SQRT {
+        return widen_u64(to_bits_f32(sqrt(from_bits_f32(wrapping_u32(arg)))));
+    }
+    if op == F64_SQRT {
+        return to_bits_f64(sqrt(from_bits_f64(arg)));
+    }
+    if op < F64_CEIL {
+        rounded(op, arg, true)
+    } else {
+        rounded(op -% (F64_CEIL -% F32_CEIL), arg, false)
+    }
+}
+
+fn extremum(a: u64, b: u64, minimum: bool, narrow: bool) -> u64 {
+    let sign = if narrow { SIGN32 } else { SIGN64 };
+    let infinity = if narrow { F32_INFINITY } else { F64_INFINITY };
+    let quiet = bit((if narrow { F32_FRACTION } else { F64_FRACTION }) -% 1);
+    if (a & (sign -% 1)) > infinity {
+        return a | quiet;
+    }
+    if (b & (sign -% 1)) > infinity {
+        return b | quiet;
+    }
+    // Compare magnitudes in reverse for two negatives. Opposite signs
+    // order -0 below +0, which matters for min and max.
+    let less = if (a & sign) != (b & sign) {
+        (a & sign) != 0
+    } else if (a & sign) != 0 {
+        a > b
+    } else {
+        a < b
+    };
+    if less == minimum { a } else { b }
+}
+
+pub fn float_binary(op: u8, a: u64, b: u64) -> u64 {
+    let narrow = op < F64_ADD;
+    let code = if narrow {
+        op
+    } else {
+        op -% (F64_ADD -% F32_ADD)
+    };
+    if code == F32_MIN || code == F32_MAX {
+        return extremum(a, b, code == F32_MIN, narrow);
+    }
+    if narrow {
+        let x = from_bits_f32(wrapping_u32(a));
+        let y = from_bits_f32(wrapping_u32(b));
+        let result = if code == F32_ADD {
+            x + y
+        } else if code == F32_SUB {
+            x - y
+        } else if code == F32_MUL {
+            x * y
+        } else {
+            x / y
+        };
+        widen_u64(to_bits_f32(result))
+    } else {
+        let x = from_bits_f64(a);
+        let y = from_bits_f64(b);
+        let result = if code == F32_ADD {
+            x + y
+        } else if code == F32_SUB {
+            x - y
+        } else if code == F32_MUL {
+            x * y
+        } else {
+            x / y
+        };
+        to_bits_f64(result)
+    }
+}
+
+pub fn saturating_opcode(sub: u64) -> u8 eff [Fail[u64]] {
+    require(sub < SAT_COUNT);
+    if sub < SAT_I64_FIRST {
+        I32_TRUNC_F32_S +% wrapping_u8(sub)
+    } else {
+        I64_TRUNC_F32_S +% wrapping_u8(sub -% SAT_I64_FIRST)
+    }
+}
+
+pub fn conversion(op: u8) -> bool {
+    (op >= I32_TRUNC_F32_S && op <= I32_TRUNC_F64_U) || (op >= I64_TRUNC_F32_S && op <= F64_PROMOTE)
+}
+
+pub fn convert_from(op: u8) -> u8 {
+    if op == F32_DEMOTE {
+        F64
+    } else if op == F64_PROMOTE {
+        F32
+    } else if op <= I64_TRUNC_F64_U {
+        if op <= I32_TRUNC_F32_U || (op >= I64_TRUNC_F32_S && op <= I64_TRUNC_F32_U) {
+            F32
+        } else {
+            F64
+        }
+    } else if op <= F32_FROM_I32_U || (op >= F64_FROM_I32_S && op <= F64_FROM_I32_U) {
+        I32
+    } else {
+        I64
+    }
+}
+
+pub fn convert_to(op: u8) -> u8 {
+    if op <= I32_TRUNC_F64_U {
+        I32
+    } else if op <= I64_TRUNC_F64_U {
+        I64
+    } else if op <= F32_DEMOTE {
+        F32
+    } else {
+        F64
+    }
+}
+
+fn truncate_integer(bits: u64, narrow: bool, signed: bool, saturate: bool) -> u64 eff [Fail[u64]] {
+    let magnitude = bits & (SIGN64 -% 1);
+    if magnitude > F64_INFINITY {
+        if saturate {
+            return 0;
+        }
+        return Fail::raise(BAD_CONVERSION);
+    }
+    let exponent = wrapping_shr_u64(magnitude, wrapping_u32(F64_FRACTION));
+    if exponent < F64_BIAS {
+        return 0;
+    }
+    let negative = (bits & SIGN64) != 0;
+    let sign = if narrow { SIGN32 } else { SIGN64 };
+    let mask = if narrow { U32_MAX_U64 } else { MASK64 };
+    let limit = if signed {
+        if negative { sign } else { sign -% 1 }
+    } else {
+        if negative { 0 } else { mask }
+    };
+    let power = exponent -% F64_BIAS;
+    let top = bit(F64_FRACTION);
+    let significand = top | (magnitude & (top -% 1));
+    let value = if power > F64_FRACTION {
+        wrapping_shl_u64(significand, wrapping_u32(power -% F64_FRACTION))
+    } else {
+        wrapping_shr_u64(significand, wrapping_u32(F64_FRACTION -% power))
+    };
+    if power >= LONG_BITS || value > limit {
+        if saturate {
+            return limit;
+        }
+        return Fail::raise(OVERFLOW);
+    }
+    if negative { (0 -% value) & mask } else { value }
+}
+
+pub fn convert(op: u8, arg: u64, saturate: bool) -> u64 eff [Fail[u64]] {
+    let input = convert_from(op);
+    let output = convert_to(op);
+    if op == F32_DEMOTE {
+        return widen_u64(to_bits_f32(nearest_f32(from_bits_f64(arg))));
+    }
+    if op == F64_PROMOTE {
+        return to_bits_f64(widen_f64(from_bits_f32(wrapping_u32(arg))));
+    }
+    if op <= I64_TRUNC_F64_U {
+        let bits = if input == F32 {
+            to_bits_f64(widen_f64(from_bits_f32(wrapping_u32(arg))))
+        } else {
+            arg
+        };
+        return truncate_integer(bits, output == I32, (op & 1) == 0, saturate);
+    }
+    let base = if output == F32 {
+        F32_FROM_I32_S
+    } else {
+        F64_FROM_I32_S
+    };
+    if ((op -% base) & 1) == 0 {
+        let value = wrapping_i64(
+            if input == I32 {
+                (arg ^ SIGN32) -% SIGN32
+            } else {
+                arg
+            }
+        );
+        if output == F32 {
+            widen_u64(to_bits_f32(nearest_f32(value)))
+        } else {
+            to_bits_f64(nearest_f64(value))
+        }
+    } else {
+        if output == F32 {
+            widen_u64(to_bits_f32(nearest_f32(arg)))
+        } else {
+            to_bits_f64(nearest_f64(arg))
+        }
+    }
+}

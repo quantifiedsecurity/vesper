@@ -1,0 +1,182 @@
+// Bind a typed export once and retain its instance index.
+use self::wit::{
+    Document, Scope, Member, item, scope, FUNCTION, EXPORT_FUNC, UNDERSCORE, LF, TOO_LARGE,
+    MAX_OUTPUT
+};
+use self::wit_emit::{Plan, qualified};
+use self::wit_types::{rust_ident, snake, raw, text, RUST_ROOT};
+use self::wit_host::{Signature, signature, tuple, width, WIDTH, BODY, INNER};
+
+const LITERAL_WIDTH: u64 = 18;
+const TYPED_FUNC: Str = "wasmtime::component::TypedFunc<";
+const MISSING: Str = "wasmtime::format_err!(\"missing export ";
+
+fn missing(in name: Slice[u8], inout dst: ChunkSeq[u8]) {
+    let mut error = ChunkSeq::new[u8]();
+    text(inout error, in MISSING);
+    error.extend(in name);
+    text(inout error, in "\")");
+    let wrapped = width(in "            .ok_or_else(|| )?;") +% error.len() > WIDTH;
+    text(inout dst, in "            .ok_or_else(|| ");
+    if wrapped {
+        text(inout dst, in "{\n                ");
+    }
+    dst.extend(in error.as_slice());
+    if wrapped {
+        text(inout dst, in "\n            }");
+    }
+    text(inout dst, in ")?;\n");
+}
+
+fn interface(in b: Slice[u8], in doc: Document, s: Scope, inout dst: ChunkSeq[u8]) {
+    let mut name = ChunkSeq::new[u8]();
+    qualified(in b, in doc, s, inout name);
+    text(inout dst, in "        let ");
+    rust_ident(in b, s.name, inout dst);
+    text(inout dst, in " = instance\n            .get_export_index(&mut store, None, \"");
+    dst.extend(in name.as_slice());
+    text(inout dst, in "\")\n");
+    missing(in name.as_slice(), inout dst);
+}
+
+fn field_type(in sig: Signature, in field: Slice[u8], inout dst: ChunkSeq[u8]) {
+    let mut args = ChunkSeq::new[u8]();
+    let mut result = ChunkSeq::new[u8]();
+    tuple(in sig.types.as_slice(), sig.lines.len(), inout args);
+    tuple(in sig.result.as_slice(), if sig.result.len() > 0 { 1 } else { 0 }, inout result);
+    let start = dst.len();
+    text(inout dst, in "    pub ");
+    dst.extend(in field);
+    text(inout dst, in ":");
+    let length = width(in TYPED_FUNC) +% args.len() +% result.len() +% width(in ", >,");
+    let split = width(in BODY) +% length > WIDTH;
+    if dst.len() -% start +% 1 +% length > WIDTH && !split {
+        text(inout dst, in "\n        ");
+    } else {
+        text(inout dst, in " ");
+    }
+    text(inout dst, in TYPED_FUNC);
+    if split {
+        text(inout dst, in "\n        ");
+    }
+    dst.extend(in args.as_slice());
+    text(inout dst, in if split { ",\n        " } else { ", " });
+    dst.extend(in result.as_slice());
+    text(inout dst, in if split { ",\n    >,\n" } else { ">,\n" });
+}
+
+struct Fields {
+    index: ChunkSeq[u8],
+    short: ChunkSeq[u8],
+    long: ChunkSeq[u8]
+}
+
+fn export_field(
+    in b: Slice[u8],
+    in doc: Document,
+    s: Scope,
+    m: Member,
+    in sig: Signature,
+    inout f: Fields,
+    inout dst: ChunkSeq[u8]
+) {
+    let mut field = ChunkSeq::new[u8]();
+    let mut name = ChunkSeq::new[u8]();
+    if s.world {
+        rust_ident(in b, m.name, inout field);
+    } else {
+        qualified(in b, in doc, s, inout name);
+        text(inout name, in "#");
+        rust_ident(in b, s.name, inout field);
+        field.push(UNDERSCORE);
+        snake(in b, m.name, false, inout field);
+    }
+    raw(in b, m.name, inout name);
+    text(inout dst, in "    /// WIT export `");
+    dst.extend(in name.as_slice());
+    text(inout dst, in "`.\n");
+    field_type(in sig, in field.as_slice(), inout dst);
+    if !s.world {
+        text(inout f.index, in "        let ");
+        f.index.extend(in field.as_slice());
+        text(
+            inout f.index,
+            in "_index = instance\n            .get_export_index(&mut store, Some(&"
+        );
+        rust_ident(in b, s.name, inout f.index);
+        text(inout f.index, in "), \"");
+        raw(in b, m.name, inout f.index);
+        text(inout f.index, in "\")\n");
+        missing(in name.as_slice(), inout f.index);
+    }
+    text(inout f.index, in "        let ");
+    f.index.extend(in field.as_slice());
+    text(inout f.index, in " = instance.get_typed_func(&mut store, ");
+    if s.world {
+        text(inout f.index, in "\"");
+        raw(in b, m.name, inout f.index);
+        text(inout f.index, in "\"");
+    } else {
+        f.index.extend(in field.as_slice());
+        text(inout f.index, in "_index");
+    }
+    text(inout f.index, in ")?;\n");
+    if f.short.len() > 0 {
+        text(inout f.short, in ", ");
+    }
+    f.short.extend(in field.as_slice());
+    text(inout f.long, in INNER);
+    f.long.extend(in field.as_slice());
+    text(inout f.long, in ",\n");
+}
+
+pub fn exports(
+    in b: Slice[u8],
+    in doc: Document,
+    in p: Plan,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let mut f = Fields {
+        index: ChunkSeq::new[u8](),
+        short: ChunkSeq::new[u8](),
+        long: ChunkSeq::new[u8]()
+    };
+    text(inout dst, in "\n/// Typed exports of world `");
+    raw(in b, scope(in doc, doc.selected).name, inout dst);
+    text(inout dst, in "`, looked up once per instance.\npub struct Exports {\n");
+    for i in 0..p.exports.len() {
+        let s = scope(in doc, p.exports.try_get(i).unwrap_or(doc.selected));
+        for j in s.members.pos..s.members.end {
+            let m = item(in doc, j);
+            if m.kind == FUNCTION || m.kind == EXPORT_FUNC {
+                let sig = signature(in b, in doc, in p, m, RUST_ROOT);
+                export_field(in b, in doc, s, m, in sig, inout f, inout dst);
+                if dst.len() +% f.index.len() > MAX_OUTPUT {
+                    Fail::raise(TOO_LARGE);
+                }
+            }
+        }
+    }
+    text(
+        inout dst,
+        in "}\n\nimpl Exports {\n    /// Look up every export of `instance` with its expected type.\n    pub fn new(\n        mut store: impl wasmtime::AsContextMut,\n        instance: &wasmtime::component::Instance,\n    ) -> wasmtime::Result<Self> {\n"
+    );
+    for i in 0..p.exports.len() {
+        let s = scope(in doc, p.exports.try_get(i).unwrap_or(doc.selected));
+        if !s.world {
+            interface(in b, in doc, s, inout dst);
+        }
+    }
+    dst.extend(in f.index.as_slice());
+    text(inout dst, in "        Ok(Self {");
+    if f.short.len() <= LITERAL_WIDTH {
+        text(inout dst, in " ");
+        dst.extend(in f.short.as_slice());
+        text(inout dst, in " ");
+    } else {
+        dst.push(LF);
+        dst.extend(in f.long.as_slice());
+        text(inout dst, in BODY);
+    }
+    text(inout dst, in "})\n    }\n}\n");
+}

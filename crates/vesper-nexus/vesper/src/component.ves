@@ -4,52 +4,56 @@
 // guest code runs until the complete graph has been checked.
 use self::binary::{
     Cursor, COMPONENT, CUSTOM, LINK_ERROR, MAX_IMPORTS, header, read, span, index, named, custom,
-    require
+    require, read_name
 };
 use self::blob::{CTOR, TAG, LEND, RAW, UNLEND, CONSUME, PEEK, DROP};
-use self::module::{Link, Module, decode};
+use self::module::{Link, Module, lookup, same, read_module};
+use self::{PAGE_BYTES};
 
-const CORE_MODULE: u8 = 1;
-const CORE_INSTANCES: u8 = 2;
-const ALIASES: u8 = 6;
-const TYPES: u8 = 7;
-const CANON: u8 = 8;
-const IMPORTS: u8 = 10;
-const EXPORTS: u8 = 11;
-const TYPE_FUNC: u8 = 0x40;
-const TYPE_INSTANCE: u8 = 0x42;
-const OWN: u8 = 0x69;
-const BORROW: u8 = 0x68;
+pub const CORE_MODULE: u8 = 1;
+pub const CORE_INSTANCES: u8 = 2;
+pub const ALIASES: u8 = 6;
+pub const TYPES: u8 = 7;
+pub const CANON: u8 = 8;
+pub const IMPORTS: u8 = 10;
+pub const EXPORTS: u8 = 11;
+pub const TYPE_FUNC: u8 = 0x40;
+pub const TYPE_INSTANCE: u8 = 0x42;
+pub const OWN: u8 = 0x69;
+pub const BORROW: u8 = 0x68;
 const BOOL: u8 = 0x7f;
 const S32: u8 = 0x7a;
-const U32: u8 = 0x79;
+pub const U32: u8 = 0x79;
 const S64: u8 = 0x78;
-const U64: u8 = 0x77;
-const DECL_TYPE: u8 = 1;
-const DECL_EXPORT: u8 = 4;
-const CORE_KIND: u8 = 0;
-const FUNCTION_KIND: u8 = 1;
-const TYPE_KIND: u8 = 3;
-const INSTANCE_KIND: u8 = 5;
-const SUB_RESOURCE: u8 = 1;
-const IMPORT_NAME: u8 = 0;
-const SINGLE_RESULT: u8 = 0;
-const INSTANCE_EXPORT: u8 = 0;
-const CORE_EXPORT: u8 = 1;
-const LIFT: u8 = 0;
-const LOWER: u8 = 1;
-const RESOURCE_DROP: u8 = 3;
-const SYNC: u8 = 0;
-const INSTANTIATE: u8 = 0;
-const FROM_EXPORTS: u8 = 1;
-const CORE_INSTANCE: u8 = 0x12;
-const NO_TYPE: u64 = 0xffffffffffffffff;
-const NO_BINDING: u64 = 0;
-const RUN_BINDING: u64 = 9;
-const RUN_PARAMS: u64 = 2;
+pub const U64: u8 = 0x77;
+pub const DECL_TYPE: u8 = 1;
+pub const DECL_EXPORT: u8 = 4;
+pub const CORE_KIND: u8 = 0;
+pub const FUNCTION_KIND: u8 = 1;
+pub const TYPE_KIND: u8 = 3;
+pub const INSTANCE_KIND: u8 = 5;
+pub const SUB_RESOURCE: u8 = 1;
+pub const IMPORT_NAME: u8 = 0;
+pub const SINGLE_RESULT: u8 = 0;
+pub const INSTANCE_EXPORT: u8 = 0;
+pub const CORE_EXPORT: u8 = 1;
+pub const LIFT: u8 = 0;
+pub const LOWER: u8 = 1;
+pub const RESOURCE_DROP: u8 = 3;
+pub const SYNC: u8 = 0;
+pub const INSTANTIATE: u8 = 0;
+pub const FROM_EXPORTS: u8 = 1;
+pub const CORE_INSTANCE: u8 = 0x12;
+pub const NO_TYPE: u64 = 0xffffffffffffffff;
+pub const NO_BINDING: u64 = 0;
+pub const RUN_BINDING: u64 = 9;
+pub const RUN_PARAMS: u64 = 2;
 const INTERFACE: Str = "vesper:nexus/host@0.1.0";
 const BLOB: Str = "blob";
-const RUN: Str = "run";
+pub const RUN: Str = "run";
+// The blob world admits up to 256 concurrent guests. Bound each primary
+// image, including spare pages reserved for memory.grow.
+const MAX_GUEST_PAGES: u64 = 4;
 
 copy struct Type {
     kind: u8,
@@ -68,6 +72,7 @@ struct Graph {
     host_instance: bool,
     instantiated: bool,
     run_aliased: bool,
+    core_export: Cursor,
     exported: bool,
     symbols: ChunkSeq[u64],
     aliases: ChunkSeq[u64],
@@ -88,6 +93,7 @@ fn graph() -> Graph {
         host_instance: false,
         instantiated: false,
         run_aliased: false,
+        core_export: none,
         exported: false,
         symbols: ChunkSeq::new[u64](),
         aliases: ChunkSeq::new[u64](),
@@ -96,7 +102,7 @@ fn graph() -> Graph {
     }
 }
 
-fn expect(in bytes: Slice[u8], inout c: Cursor, tag: u8) eff [Fail[u64]] {
+pub fn expect(in bytes: Slice[u8], inout c: Cursor, tag: u8) eff [Fail[u64]] {
     require(read(in bytes, inout c) == tag);
 }
 
@@ -241,14 +247,26 @@ fn declare(
 fn alias(
     in bytes: Slice[u8],
     inout c: Cursor,
-    inout g.{aliases, resource_type, run_aliased, types, imported, instantiated, symbols}: Graph
+    inout g.{
+        aliases,
+        resource_type,
+        run_aliased,
+        core_export,
+        types,
+        imported,
+        instantiated,
+        symbols,
+        host_instance
+    }: Graph
 ) eff [Fail[u64]] {
     let kind = read(in bytes, inout c);
     if kind == CORE_KIND {
         expect(in bytes, inout c, CORE_KIND);
         expect(in bytes, inout c, CORE_EXPORT);
-        require(g.instantiated && !g.run_aliased && index(in bytes, inout c) == 1);
-        require(named(in bytes, span(in bytes, inout c), in RUN));
+        // The optional host adapter occupies core instance zero.
+        let target: u64 = if g.host_instance { 1 } else { 0 };
+        require(g.instantiated && !g.run_aliased && index(in bytes, inout c) == target);
+        g.core_export = read_name(in bytes, inout c);
         g.run_aliased = true;
     } else {
         expect(in bytes, inout c, INSTANCE_EXPORT);
@@ -296,6 +314,21 @@ fn canonical(
     require(g.aliases.len() <= MAX_IMPORTS && g.lowered.len() <= MAX_IMPORTS);
 }
 
+pub fn bind(
+    in bytes: Slice[u8],
+    inout links: ChunkSeq[Link],
+    name: Cursor,
+    kind: u64
+) eff [Fail[u64]] {
+    require(kind != NO_BINDING);
+    for j in 0..links.len() {
+        if let Option::Some(other) = links.try_get(j) {
+            require(!same(in bytes, name, other.name));
+        }
+    }
+    links.push(Link { name, kind });
+}
+
 fn instance(
     in bytes: Slice[u8],
     inout c: Cursor,
@@ -303,29 +336,44 @@ fn instance(
 ) eff [Fail[u64]] {
     let form = read(in bytes, inout c);
     if form == FROM_EXPORTS {
-        require(!g.host_instance);
+        require(!g.host_instance && !g.instantiated);
         let count = index(in bytes, inout c);
         require(count <= MAX_IMPORTS);
         for i in 0..count {
-            let name = span(in bytes, inout c);
+            let name = read_name(in bytes, inout c);
             expect(in bytes, inout c, CORE_KIND);
             let kind = g.lowered.try_get(index(in bytes, inout c)).unwrap_or(NO_BINDING);
-            require(kind != NO_BINDING);
-            g.links.push(Link { name, kind });
+            bind(in bytes, inout g.links, name, kind);
         }
         g.host_instance = true;
     } else {
-        require(form == INSTANTIATE && g.host_instance && !g.instantiated && g.module.end != 0);
+        require(form == INSTANTIATE && !g.instantiated && g.module.end != 0);
         require(index(in bytes, inout c) == 0);
-        require(index(in bytes, inout c) == 1);
-        g.namespace = span(in bytes, inout c);
-        expect(in bytes, inout c, CORE_INSTANCE);
-        require(index(in bytes, inout c) == 0);
+        let arguments = index(in bytes, inout c);
+        if arguments > 0 {
+            require(g.host_instance && arguments == 1);
+            g.namespace = read_name(in bytes, inout c);
+            expect(in bytes, inout c, CORE_INSTANCE);
+            require(index(in bytes, inout c) == 0);
+        } else {
+            require(!g.host_instance);
+        }
         g.instantiated = true;
     }
 }
 
 pub fn link(in bytes: Slice[u8]) -> Module eff [Fail[u64]] {
+    let mut exported = false;
+    let module = link_host(in bytes, inout exported);
+    if !exported {
+        return Fail::raise(LINK_ERROR);
+    }
+    module
+}
+
+// A valid component may instantiate a core module without lifting run.
+// The reusable host checks that export after the start function returns.
+pub fn link_host(in bytes: Slice[u8], inout exported: bool) -> Module eff [Fail[u64]] {
     let mut file = Cursor { pos: 0, end: bytes.len() };
     header(in bytes, inout file, COMPONENT);
     let mut g = graph();
@@ -374,8 +422,44 @@ pub fn link(in bytes: Slice[u8]) -> Module eff [Fail[u64]] {
         }
         require(c.pos == c.end);
     }
-    if !g.exported {
+    exported = g.exported;
+    if !g.instantiated {
         return Fail::raise(LINK_ERROR);
     }
-    decode(in bytes, g.module, in RUN, 0, g.namespace, in g.links.as_slice())
+    let mut module = read_module(
+        in bytes,
+        g.module,
+        MAX_GUEST_PAGES *% PAGE_BYTES,
+        g.namespace,
+        in g.links.as_slice()
+    );
+    if module.imported_memory {
+        return Fail::raise(LINK_ERROR);
+    }
+    module.entry = if g.exported {
+        // Only the lifted component function needs to be named run.
+        let name = g.core_export;
+        match String::from_utf8(in bytes[name.pos..name.end]) {
+            Option::Some(text) => lookup(in bytes, in module, in text.as_str()),
+            Option::None => return Fail::raise(LINK_ERROR),
+        }
+    } else {
+        module.start
+    };
+    module
+}
+
+pub fn plugin_memory(in module: Module) -> ChunkSeq[u8] {
+    let mut image = ChunkSeq::new[u8]();
+    if module.memory {
+        let mut capacity = MAX_GUEST_PAGES *% PAGE_BYTES;
+        if module.storage_exports.limit < capacity {
+            capacity = module.storage_exports.limit;
+        }
+        image.reserve(capacity);
+        for i in 0..capacity {
+            image.push(0);
+        }
+    }
+    image
 }

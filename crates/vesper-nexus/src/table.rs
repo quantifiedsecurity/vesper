@@ -41,15 +41,33 @@ const GENERATION_SHIFT: u32 = u32::BITS;
 #[cfg(vesper_port)]
 const TABLE_STATUS_OK: u32 = 0;
 #[cfg(vesper_port)]
-const TABLE_STATUS_UNAUTHORIZED: u32 = 2;
+pub const TABLE_STATUS_INVALID_HANDLE: u32 = 1;
 #[cfg(vesper_port)]
-const TABLE_STATUS_BORROW_OVERFLOW: u32 = 3;
+pub const TABLE_STATUS_UNAUTHORIZED: u32 = 2;
 #[cfg(vesper_port)]
-const TABLE_STATUS_NO_ACTIVE_BORROW: u32 = 4;
+pub const TABLE_STATUS_BORROW_OVERFLOW: u32 = 3;
 #[cfg(vesper_port)]
-const TABLE_STATUS_ACTIVE_BORROWS: u32 = 5;
+pub const TABLE_STATUS_NO_ACTIVE_BORROW: u32 = 4;
 #[cfg(vesper_port)]
-const TABLE_STATUS_GENERATION_EXHAUSTED: u32 = 6;
+pub const TABLE_STATUS_ACTIVE_BORROWS: u32 = 5;
+#[cfg(vesper_port)]
+pub const TABLE_STATUS_GENERATION_EXHAUSTED: u32 = 6;
+#[cfg(vesper_port)]
+pub const TABLE_STATUS_FULL: u32 = 7;
+#[cfg(vesper_port)]
+pub const TABLE_STATUS_FOREIGN_OWNER: u32 = 8;
+
+/// Bounded Vesper table for word payloads or host-owned payload indices.
+/// Assign each table a distinct issuer. Only pass the raw field of a
+/// token to a guest. Rebuild tokens using the local issuer when lifting
+/// guest integers. The slot diagnostic is for the host alone.
+#[cfg(vesper_port)]
+pub use crate::binding::{
+    WitTable,
+    repr::{TableCounts, TableToken},
+    wit_table, wit_table_begin, wit_table_counts, wit_table_drop, wit_table_end, wit_table_insert,
+    wit_table_lookup, wit_table_reclaim, wit_table_slot, wit_table_transfer,
+};
 
 /// A guest-visible resource handle: slot index plus generation.
 ///

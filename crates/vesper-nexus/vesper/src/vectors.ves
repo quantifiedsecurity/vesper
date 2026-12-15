@@ -1,0 +1,314 @@
+// SIMD loads and stores operate on little-endian guest bytes.
+use self::binary::{OCTET_BITS, LONG_BITS, WORD_BITS, I32, I64, F32, F64};
+use self::{U32_MAX_U64};
+use self::float::{MASK64};
+use self::ops::{
+    V128_LOAD, V128_STORE, LOG2_VECTOR, LOG2_LONG, LOG2_WORD, LANE_BYTES, VECTOR_BYTES,
+    effective_address
+};
+
+const LOAD8X8_S: u64 = 0x01;
+const LOAD32X2_U: u64 = 0x06;
+const LOAD8_SPLAT: u64 = 0x07;
+const LOAD64_SPLAT: u64 = 0x0a;
+const LOAD8_LANE: u64 = 0x54;
+const STORE8_LANE: u64 = 0x58;
+const STORE64_LANE: u64 = 0x5b;
+const LOAD32_ZERO: u64 = 0x5c;
+const LOAD64_ZERO: u64 = 0x5d;
+const WIDTH_VARIANTS: u64 = 4;
+const SIGN_VARIANTS: u64 = 2;
+const EXTRACT8_S: u64 = 0x15;
+const EXTRACT8_U: u64 = 0x16;
+const EXTRACT16_S: u64 = 0x18;
+const EXTRACT16_U: u64 = 0x19;
+const EXTRACT32: u64 = 0x1b;
+const EXTRACT64: u64 = 0x1d;
+const EXTRACT_F32: u64 = 0x1f;
+const EXTRACT_F64: u64 = 0x21;
+pub const HALF_BITS: u64 = 16;
+pub const SHUFFLE: u64 = 0x0d;
+pub const SWIZZLE: u64 = 0x0e;
+const SPLAT8: u64 = 0x0f;
+const SPLAT16: u64 = 0x10;
+const SPLAT32: u64 = 0x11;
+const SPLAT64: u64 = 0x12;
+const SPLAT_F32: u64 = 0x13;
+const SPLAT_F64: u64 = 0x14;
+const REPLACE8: u64 = 0x17;
+const REPLACE16: u64 = 0x1a;
+const REPLACE32: u64 = 0x1c;
+const REPLACE64: u64 = 0x1e;
+const REPLACE_F32: u64 = 0x20;
+const REPLACE_F64: u64 = 0x22;
+
+pub copy struct Words {
+    low: u64,
+    high: u64
+}
+
+pub fn vector_memory(sub: u64) -> bool {
+    sub <= V128_STORE || (sub >= LOAD8_LANE && sub <= LOAD64_ZERO)
+}
+
+pub fn vector_store(sub: u64) -> bool {
+    sub == V128_STORE || (sub >= STORE8_LANE && sub <= STORE64_LANE)
+}
+
+pub fn lane_memory(sub: u64) -> bool {
+    sub >= LOAD8_LANE && sub <= STORE64_LANE
+}
+
+pub fn vector_alignment(sub: u64) -> u64 {
+    if sub == V128_LOAD || sub == V128_STORE {
+        LOG2_VECTOR
+    } else if sub >= LOAD8_SPLAT && sub <= LOAD64_SPLAT {
+        sub -% LOAD8_SPLAT
+    } else if lane_memory(sub) {
+        (sub -% LOAD8_LANE) % WIDTH_VARIANTS
+    } else if sub == LOAD32_ZERO {
+        LOG2_WORD
+    } else {
+        LOG2_LONG
+    }
+}
+
+pub fn splat(sub: u64) -> bool {
+    sub >= SPLAT8 && sub <= SPLAT_F64
+}
+
+pub fn replace_lane(sub: u64) -> bool {
+    sub == REPLACE8
+        || sub == REPLACE16
+        || sub == REPLACE32
+        || sub == REPLACE64
+        || sub == REPLACE_F32
+        || sub == REPLACE_F64
+}
+
+pub fn lane_type(sub: u64) -> u8 {
+    if sub == SPLAT_F64 || sub == REPLACE_F64 {
+        F64
+    } else if sub == SPLAT_F32 || sub == REPLACE_F32 {
+        F32
+    } else if sub == SPLAT64 || sub == REPLACE64 {
+        I64
+    } else {
+        I32
+    }
+}
+
+pub fn insert_lane(input: Words, sub: u64, index: u64, value: u64) -> Words {
+    // Each replacement follows the extraction of the same lane width.
+    let bits = extract_bits(sub -% 1);
+    if index *% bits < LONG_BITS {
+        Words { low: replace(input.low, index, bits, value), high: input.high }
+    } else {
+        Words { low: input.low, high: replace(input.high, index, bits, value) }
+    }
+}
+
+pub fn splat_word(sub: u64, value: u64) -> u64 {
+    let bits = if sub == SPLAT8 {
+        OCTET_BITS
+    } else if sub == SPLAT16 {
+        HALF_BITS
+    } else if sub == SPLAT32 || sub == SPLAT_F32 {
+        WORD_BITS
+    } else {
+        LONG_BITS
+    };
+    broadcast(value, bits)
+}
+
+fn byte_at(input: Words, index: u64) -> u64 {
+    let word = if index < LANE_BYTES {
+        input.low
+    } else {
+        input.high
+    };
+    lane(word, index, OCTET_BITS)
+}
+
+// A swizzle selects bytes in one vector or zero. A shuffle selects
+// from both vectors using the immediate validated alongside the body.
+pub fn permute(left: Words, right: Words, indices: Words, shuffle: bool) -> Words {
+    let mut result = Words { low: 0, high: 0 };
+    for i in 0..VECTOR_BYTES {
+        let index = byte_at(indices, i);
+        let value = if index < VECTOR_BYTES {
+            byte_at(left, index)
+        } else if shuffle {
+            byte_at(right, index -% VECTOR_BYTES)
+        } else {
+            0
+        };
+        if i < LANE_BYTES {
+            result.low = replace(result.low, i, OCTET_BITS, value);
+        } else {
+            result.high = replace(result.high, i, OCTET_BITS, value);
+        }
+    }
+    result
+}
+
+pub fn extract_lane(sub: u64) -> bool {
+    sub == EXTRACT8_S
+        || sub == EXTRACT8_U
+        || sub == EXTRACT16_S
+        || sub == EXTRACT16_U
+        || sub == EXTRACT32
+        || sub == EXTRACT64
+        || sub == EXTRACT_F32
+        || sub == EXTRACT_F64
+}
+
+pub fn extract_type(sub: u64) -> u8 {
+    if sub == EXTRACT64 {
+        I64
+    } else if sub == EXTRACT_F32 {
+        F32
+    } else if sub == EXTRACT_F64 {
+        F64
+    } else {
+        I32
+    }
+}
+
+fn extract_bits(sub: u64) -> u64 {
+    if sub <= EXTRACT8_U {
+        OCTET_BITS
+    } else if sub <= EXTRACT16_U {
+        HALF_BITS
+    } else if sub == EXTRACT32 || sub == EXTRACT_F32 {
+        WORD_BITS
+    } else {
+        LONG_BITS
+    }
+}
+
+pub fn valid_lane(sub: u64, index: u64) -> bool {
+    index *% extract_bits(sub) < VECTOR_BYTES *% OCTET_BITS
+}
+
+pub fn extract(sub: u64, index: u64, input: Words) -> u64 {
+    let bits = extract_bits(sub);
+    let word = if index *% bits < LONG_BITS {
+        input.low
+    } else {
+        input.high
+    };
+    let value = lane(word, index, bits);
+    if sub == EXTRACT8_S || sub == EXTRACT16_S {
+        let sign = wrapping_shl_u64(1, wrapping_u32(bits -% 1));
+        ((value ^ sign) -% sign) & U32_MAX_U64
+    } else {
+        value
+    }
+}
+
+pub fn lane_mask(bits: u64) -> u64 {
+    wrapping_shr_u64(MASK64, wrapping_u32(LONG_BITS -% bits))
+}
+
+pub fn lane(word: u64, index: u64, bits: u64) -> u64 {
+    let shift = wrapping_u32((index *% bits) % LONG_BITS);
+    wrapping_shr_u64(word, shift) & lane_mask(bits)
+}
+
+pub fn replace(word: u64, index: u64, bits: u64, value: u64) -> u64 {
+    let shift = wrapping_u32((index *% bits) % LONG_BITS);
+    let mask = lane_mask(bits);
+    let keep = MASK64 ^ wrapping_shl_u64(mask, shift);
+    (word & keep) | wrapping_shl_u64(value & mask, shift)
+}
+
+fn broadcast(value: u64, bits: u64) -> u64 {
+    let mut word: u64 = 0;
+    for i in 0..LANE_BYTES {
+        if i *% bits >= LONG_BITS {
+            break;
+        }
+        word = replace(word, i, bits, value);
+    }
+    word
+}
+
+fn widen_lanes(input: u64, bits: u64, signed: bool) -> u64 {
+    let mut word: u64 = 0;
+    let sign = if signed {
+        wrapping_shl_u64(1, wrapping_u32(bits -% 1))
+    } else {
+        0
+    };
+    let width = bits +% bits;
+    for i in 0..LANE_BYTES {
+        if i *% width >= LONG_BITS {
+            break;
+        }
+        let value = (lane(input, i, bits) ^ sign) -% sign;
+        word = replace(word, i, width, value);
+    }
+    word
+}
+
+pub fn transfer(
+    inout mem: Slice[u8],
+    visible: u64,
+    base: u64,
+    offset: u64,
+    sub: u64,
+    index: u64,
+    input: Words
+) -> Words eff [Fail[u64]] {
+    let width = wrapping_shl_u64(1, wrapping_u32(vector_alignment(sub)));
+    let at = effective_address(base, offset, width, visible);
+    if width == VECTOR_BYTES {
+        if sub == V128_STORE {
+            mem.try_write_u64_le(at, input.low);
+            mem.try_write_u64_le(at +% LANE_BYTES, input.high);
+            return input;
+        }
+        return Words {
+            low: mem.try_read_u64_le(at).unwrap_or(0),
+            high: mem.try_read_u64_le(at +% LANE_BYTES).unwrap_or(0)
+        };
+    }
+    let bits = width *% OCTET_BITS;
+    let upper = index *% bits >= LONG_BITS;
+    if vector_store(sub) {
+        let value = lane(if upper { input.high } else { input.low }, index, bits);
+        for i in 0..width {
+            mem.try_set(
+                at +% i,
+                wrapping_u8(wrapping_shr_u64(value, wrapping_u32(i *% OCTET_BITS)))
+            );
+        }
+        return input;
+    }
+    let mut value: u64 = 0;
+    for i in 0..width {
+        let byte = widen_u64(mem.try_get(at +% i).unwrap_or(0));
+        value = value | wrapping_shl_u64(byte, wrapping_u32(i *% OCTET_BITS));
+    }
+    if sub <= LOAD32X2_U {
+        let variant = sub -% LOAD8X8_S;
+        let signed = variant % SIGN_VARIANTS == 0;
+        let narrow = wrapping_shl_u64(OCTET_BITS, wrapping_u32(variant / SIGN_VARIANTS));
+        return Words {
+            low: widen_lanes(value, narrow, signed),
+            high: widen_lanes(wrapping_shr_u64(value, wrapping_u32(WORD_BITS)), narrow, signed)
+        };
+    }
+    if sub <= LOAD64_SPLAT {
+        let word = broadcast(value, bits);
+        return Words { low: word, high: word };
+    }
+    if lane_memory(sub) {
+        if upper {
+            return Words { low: input.low, high: replace(input.high, index, bits, value) };
+        }
+        return Words { low: replace(input.low, index, bits, value), high: input.high };
+    }
+    Words { low: value, high: 0 }
+}

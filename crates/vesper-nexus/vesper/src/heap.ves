@@ -1,0 +1,135 @@
+// Typed Wasm objects use stable handles into a bounded, compacting arena.
+// A handle carries a generation so reusing a free slot never aliases an
+// earlier allocation. Scalar words that happen to equal a live handle can
+// conservatively retain an object but cannot manufacture a guest reference.
+use self::{U32_MAX_U64};
+use self::binary::{RESOURCE, INVALID, NULL_REFERENCE, WORD_BITS};
+use self::float::{SIGN64, SIGN32};
+
+const MAX_OBJECTS: u64 = 4096;
+const MAX_CELLS: u64 = 131072;
+
+pub copy struct Object {
+    token: u64,
+    base: u64,
+    count: u64,
+    kind: u8,
+    reference: u8
+}
+
+pub struct Heap {
+    objects: ChunkSeq[Object],
+    cells: ChunkSeq[u64],
+    free: ChunkSeq[u64],
+    generation: u64
+}
+
+pub struct Marks {
+    live: ChunkSeq[bool],
+    queue: ChunkSeq[u64]
+}
+
+pub fn empty_heap() -> Heap {
+    Heap {
+        objects: ChunkSeq::new[Object](),
+        cells: ChunkSeq::new[u64](),
+        free: ChunkSeq::new[u64](),
+        generation: 0
+    }
+}
+
+pub fn full(in heap: Heap, count: u64) -> bool {
+    let available = heap.free.len();
+    (heap.objects.len() >= MAX_OBJECTS && available == 0) || count > MAX_CELLS -% heap.cells.len()
+}
+
+pub fn object(in heap: Heap, token: u64) -> Object eff [Fail[u64]] {
+    if token == 0 {
+        return Fail::raise(NULL_REFERENCE);
+    }
+    if let Option::Some(item) = heap.objects.try_get(token & U32_MAX_U64) {
+        if item.token == token {
+            return item;
+        }
+    }
+    Fail::raise(INVALID)
+}
+
+pub fn allocate(inout heap: Heap, kind: u8, reference: u8, count: u64) -> Object eff [Fail[u64]] {
+    if heap.generation >= SIGN32 || full(in heap, count) {
+        return Fail::raise(RESOURCE);
+    }
+    let slot = heap.free.pop().unwrap_or(heap.objects.len());
+    let token = SIGN64 | wrapping_shl_u64(heap.generation, wrapping_u32(WORD_BITS)) | slot;
+    heap.generation = heap.generation +% 1;
+    let item = Object { token, base: heap.cells.len(), count, kind, reference };
+    if slot == heap.objects.len() {
+        heap.objects.push(item);
+    } else {
+        heap.objects.try_set(slot, item);
+    }
+    for i in 0..count {
+        heap.cells.push(0);
+    }
+    item
+}
+
+pub fn marks(in heap: Heap) -> Marks {
+    let mut live = ChunkSeq::with_capacity[bool](heap.objects.len());
+    for i in 0..heap.objects.len() {
+        live.push(false);
+    }
+    Marks { live, queue: ChunkSeq::new[u64]() }
+}
+
+fn trace(in objects: Slice[Object], token: u64, inout seen: Marks) {
+    if token < SIGN64 {
+        return;
+    }
+    let slot = token & U32_MAX_U64;
+    if seen.live.try_get(slot).unwrap_or(true) {
+        return;
+    }
+    if let Option::Some(item) = objects.try_get(slot) {
+        if item.token == token {
+            seen.live.try_set(slot, true);
+            seen.queue.push(slot);
+        }
+    }
+}
+
+pub fn roots(in heap: Heap, in values: Slice[u64], inout seen: Marks) {
+    for i in 0..values.len() {
+        trace(in heap.objects.as_slice(), values.try_get(i).unwrap_or(0), inout seen);
+    }
+}
+
+pub fn compact(inout heap.{objects, cells, free}: Heap, inout seen: Marks) {
+    while seen.queue.len() > 0 {
+        let slot = seen.queue.pop().unwrap_or(MAX_OBJECTS);
+        if let Option::Some(item) = heap.objects.try_get(slot) {
+            for i in 0..item.count {
+                let token = heap.cells.try_get(item.base +% i).unwrap_or(0);
+                trace(in heap.objects.as_slice(), token, inout seen);
+            }
+        }
+    }
+    let mut cells = ChunkSeq::new[u64]();
+    heap.free.clear();
+    for slot in 0..heap.objects.len() {
+        if let Option::Some(mut item) = heap.objects.try_get(slot) {
+            if seen.live.try_get(slot).unwrap_or(false) {
+                let base = cells.len();
+                for i in 0..item.count {
+                    cells.push(heap.cells.try_get(item.base +% i).unwrap_or(0));
+                }
+                item.base = base;
+            } else {
+                item.token = 0;
+                heap.free.push(slot);
+            }
+            heap.objects.try_set(slot, item);
+        }
+    }
+    swap(inout heap.cells, inout cells);
+}

@@ -1,0 +1,244 @@
+// Compile the guest once, then dispatch private execution stacks and
+// resource tables through either round robin or the SimPulse kernel.
+use @vesper/simpulse::{
+    kernel_new, kernel_spawn, kernel_next_task, kernel_yield_task, kernel_finish
+};
+use self::{BlobSlot, WasmRun, PluginCall, PluginEvent};
+use self::binary::{BOUNDS, LINK_ERROR, INVALID, PREEMPTED, FINISHED, CONFIG, EPOCH_DEADLINE};
+use self::component::{link, RUN_PARAMS, plugin_memory};
+use self::images::{initialize};
+use self::blob::{table};
+use self::machine::{Arena, Storage, arena, drain, resume_guest, check_entry};
+use self::module::{Module};
+use self::validate::{Program, validate};
+
+pub const MAX_JOBS: u64 = 256;
+pub const MAX_SLOTS: u64 = 4096;
+const MAX_TOTAL_SLOTS: u64 = 65536;
+
+pub struct Task {
+    args: ChunkSeq[u64],
+    memory: ChunkSeq[u8],
+    pool: Arena,
+    tenant: u64,
+    budget: u64,
+    consumed: u64,
+    done: bool
+}
+
+pub fn task(tenant: u64, scenario: u64, arg: u64, budget: u64, quantum: u64) -> Task {
+    let mut pool = arena();
+    pool.timer.quantum = quantum;
+    let mut args = ChunkSeq::new[u64]();
+    args.push(scenario);
+    args.push(arg);
+    Task { args, memory: ChunkSeq::new[u8](), pool, tenant, budget, consumed: 0, done: false }
+}
+
+pub fn initialize_guest(
+    in bytes: Slice[u8],
+    in module: Module,
+    inout storage.{bank}: Storage
+) -> ChunkSeq[u8] eff [Fail[u64]] {
+    let mut memory = plugin_memory(in module);
+    initialize(in bytes, in module, inout memory.as_slice_mut(), inout storage.bank);
+    memory
+}
+
+pub fn poll(
+    in module: Module,
+    in program: Program,
+    inout job: Task,
+    inout slots: Slice[BlobSlot],
+    inout tickets: Slice[BlobSlot]
+) -> WasmRun {
+    if job.done {
+        return WasmRun { status: FINISHED, value: 0, consumed: job.consumed };
+    }
+    let mut result = handle Fail[u64] in {
+        resume_guest(
+            in module,
+            in program,
+            in job.args.as_slice(),
+            inout job.memory.as_slice_mut(),
+            job.budget,
+            inout job.consumed,
+            job.tenant,
+            inout slots,
+            inout tickets,
+            inout job.pool
+        )
+    } with {
+        return value => WasmRun { status: 0, value, consumed: 0 },
+        raise(status, _) => WasmRun { status, value: 0, consumed: 0 },
+    };
+    result.consumed = job.consumed;
+    if result.status == 0 && job.pool.timer.paused {
+        result.status = PREEMPTED;
+    } else {
+        drain(inout job.pool);
+        job.done = true;
+    }
+    result
+}
+
+pub struct Guest {
+    job: Task,
+    deadline: u64,
+    slices: u64,
+    slots: ChunkSeq[BlobSlot],
+    tickets: ChunkSeq[BlobSlot]
+}
+
+fn admit(call: PluginCall, capacity: u64) -> Guest {
+    let slots = table(capacity);
+    let tickets = table(capacity);
+    let job = task(call.tenant, call.scenario, call.arg, call.budget, call.quantum);
+    Guest { job, deadline: call.deadline, slices: 0, slots, tickets }
+}
+
+fn next_ready(in guests: Slice[Guest], cursor: u64) -> u64 eff [Fail[u64]] {
+    for i in 0..guests.len() {
+        let at = cursor +% i;
+        let pos = if at >= guests.len() {
+            at -% guests.len()
+        } else {
+            at
+        };
+        match guests.try_get(pos) {
+            Option::Some(g) => {
+                if !g.job.done {
+                    return pos;
+                }
+            },
+            Option::None => break,
+        }
+    }
+    Fail::raise(INVALID)
+}
+
+fn dispatch(
+    in module: Module,
+    in program: Program,
+    inout guests: ChunkSeq[Guest],
+    seeded: bool,
+    seed: u64,
+    inout trace: Slice[PluginEvent]
+) -> u64 eff [Fail[u64]] {
+    let mut sim = kernel_new(seed);
+    let mut remaining = guests.len();
+    if seeded {
+        for i in 0..remaining {
+            let spawn = kernel_spawn(inout sim);
+            if spawn.code != 0 || spawn.value != i +% 1 {
+                return Fail::raise(INVALID);
+            }
+        }
+    }
+    let mut steps: u64 = 0;
+    let mut cursor: u64 = 0;
+    while remaining > 0 {
+        if steps >= trace.len() {
+            return Fail::raise(BOUNDS);
+        }
+        let id = if seeded {
+            let next = kernel_next_task(inout sim);
+            if next.code != 0 || next.task == 0 {
+                return Fail::raise(INVALID);
+            }
+            next.task -% 1
+        } else {
+            next_ready(in guests.as_slice(), cursor)
+        };
+        let event = match guests.try_get_mut(id) {
+            Option::Some(g) => {
+                let result = if steps >= g.deadline {
+                    g.job.done = true;
+                    WasmRun { status: EPOCH_DEADLINE, value: 0, consumed: g.job.consumed }
+                } else {
+                    poll(
+                        in module,
+                        in program,
+                        inout g.job,
+                        inout g.slots.as_slice_mut(),
+                        inout g.tickets.as_slice_mut()
+                    )
+                };
+                g.slices = g.slices +% 1;
+                PluginEvent {
+                    job: id,
+                    tenant: g.job.tenant,
+                    slice: g.slices,
+                    status: result.status,
+                    consumed: result.consumed,
+                    value: result.value
+                }
+            },
+            Option::None => return Fail::raise(INVALID),
+        };
+        trace.try_set(steps, event);
+        steps = steps +% 1;
+        cursor = id +% 1;
+        if event.status != PREEMPTED {
+            remaining = remaining -% 1;
+        }
+        if seeded {
+            let settled = if event.status == PREEMPTED {
+                kernel_yield_task(inout sim, cursor, true)
+            } else {
+                kernel_finish(inout sim, cursor, true)
+            };
+            if settled.code != 0 {
+                return Fail::raise(INVALID);
+            }
+        }
+    }
+    steps
+}
+
+pub fn schedule(
+    in bytes: Slice[u8],
+    in calls: Slice[PluginCall],
+    slots: u64,
+    seeded: bool,
+    seed: u64,
+    inout trace: Slice[PluginEvent],
+    inout guests: ChunkSeq[Guest]
+) -> u64 eff [Fail[u64]] {
+    if calls.len() > MAX_JOBS || slots > MAX_SLOTS || slots *% calls.len() > MAX_TOTAL_SLOTS {
+        return Fail::raise(CONFIG);
+    }
+    let module = link(in bytes);
+    check_entry(in module, RUN_PARAMS, true);
+    let program = validate(in bytes, in module);
+    for i in 0..calls.len() {
+        if let Option::Some(call) = calls.try_get(i) {
+            if call.quantum == 0 {
+                return Fail::raise(CONFIG);
+            }
+            for j in 0..i {
+                if calls.try_get(j).unwrap_or(call).tenant == call.tenant {
+                    return Fail::raise(CONFIG);
+                }
+            }
+        }
+    }
+    guests.reserve(calls.len());
+    for i in 0..calls.len() {
+        if let Option::Some(call) = calls.try_get(i) {
+            let mut guest = admit(call, slots);
+            guest.job.memory = initialize_guest(in bytes, in module, inout guest.job.pool.storage);
+            guests.push(sink guest);
+        }
+    }
+    dispatch(in module, in program, inout guests, seeded, seed, inout trace)
+}
+
+pub fn release(inout guests: ChunkSeq[Guest]) {
+    while guests.len() > 0 {
+        if let Option::Some(g) = guests.pop() {
+            let mut pool = g.job.pool;
+            drain(inout pool);
+        }
+    }
+}

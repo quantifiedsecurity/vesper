@@ -1,0 +1,150 @@
+// The host supplies the first image. Other memories are packed in a
+// bounded arena. Instructions hold stable slot numbers so moving the
+// tail on growth also updates every importing member's view.
+use self::{PAGE_BYTES, U32_MAX_U64};
+use self::binary::{INVALID, LINK_ERROR, BOUNDS};
+use self::module::{Module, Image, NO_START, MAX_MEMORIES};
+
+pub const MAX_PRIVATE_BYTES: u64 = 4194304;
+
+pub struct Bank {
+    images: ChunkSeq[Image],
+    bytes: ChunkSeq[u8]
+}
+
+pub fn empty_bank() -> Bank {
+    Bank { images: ChunkSeq::new[Image](), bytes: ChunkSeq::new[u8]() }
+}
+
+pub fn image_at(in images: Slice[Image], index: u64) -> Image eff [Fail[u64]] {
+    match images.try_get(index) {
+        Option::Some(image) => image,
+        Option::None => Fail::raise(INVALID),
+    }
+}
+
+pub fn area(image: Image) -> u64 {
+    if image.base == NO_START {
+        0
+    } else {
+        image.slot +% 1
+    }
+}
+
+pub fn check_space(in bank: Bank, in module: Module) eff [Fail[u64]] {
+    let mut slots = bank.images.len();
+    let mut left = MAX_PRIVATE_BYTES -% bank.bytes.len();
+    for i in 0..module.storage_exports.images.len() {
+        let image = image_at(in module.storage_exports.images.as_slice(), i);
+        if image.slot < slots {
+            continue;
+        }
+        if image.slot != slots || slots >= MAX_MEMORIES {
+            return Fail::raise(LINK_ERROR);
+        }
+        if image.base != NO_START {
+            if image.limits.initial > left {
+                return Fail::raise(LINK_ERROR);
+            }
+            left = left -% image.limits.initial;
+        }
+        slots = slots +% 1;
+    }
+}
+
+pub fn install(in module: Module, inout bank: Bank) eff [Fail[u64]] {
+    check_space(in bank, in module);
+    for i in 0..module.storage_exports.images.len() {
+        let mut image = image_at(in module.storage_exports.images.as_slice(), i);
+        if image.slot == bank.images.len() {
+            if image.base != NO_START {
+                image.base = bank.bytes.len();
+                for j in 0..image.limits.initial {
+                    bank.bytes.push(0);
+                }
+            }
+            bank.images.push(image);
+        }
+    }
+}
+
+pub fn write_data(
+    in bytes: Slice[u8],
+    in module: Module,
+    inout mem: Slice[u8],
+    inout bank: Bank
+) eff [Fail[u64]] {
+    for i in 0..module.segments.len() {
+        if let Option::Some(s) = module.segments.try_get(i) {
+            if s.passive {
+                continue;
+            }
+            let image = image_at(in module.storage_exports.images.as_slice(), s.memory);
+            let count = s.data.end -% s.data.pos;
+            if s.offset > image.limits.initial || count > image.limits.initial -% s.offset {
+                return Fail::raise(BOUNDS);
+            }
+            if image.base == NO_START {
+                for j in 0..count {
+                    mem.try_set(s.offset +% j, bytes.try_get(s.data.pos +% j).unwrap_or(0));
+                }
+            } else {
+                let start = image_at(in bank.images.as_slice(), image.slot).base +% s.offset;
+                for j in 0..count {
+                    bank.bytes.try_set(start +% j, bytes.try_get(s.data.pos +% j).unwrap_or(0));
+                }
+            }
+        }
+    }
+}
+
+pub fn initialize(
+    in bytes: Slice[u8],
+    in module: Module,
+    inout mem: Slice[u8],
+    inout bank: Bank
+) eff [Fail[u64]] {
+    install(in module, inout bank);
+    write_data(in bytes, in module, inout mem, inout bank);
+}
+
+pub fn visible_size(in bank: Bank, id: u64, host: u64) -> u64 eff [Fail[u64]] {
+    if id == 0 {
+        return host;
+    }
+    image_at(in bank.images.as_slice(), id -% 1).limits.initial
+}
+
+pub fn grow_image(inout bank: Bank, id: u64, delta: u64) -> u64 eff [Fail[u64]] {
+    let mut image = image_at(in bank.images.as_slice(), id -% 1);
+    let old = image.limits.initial;
+    let pages = old / PAGE_BYTES;
+    if delta == 0 {
+        return pages;
+    }
+    let size = bank.bytes.len();
+    if delta > (image.limits.limit -% old) / PAGE_BYTES
+        || delta > (MAX_PRIVATE_BYTES -% size) / PAGE_BYTES
+    {
+        return U32_MAX_U64;
+    }
+    let increase = delta *% PAGE_BYTES;
+    let end = image.base +% old;
+    for i in 0..increase {
+        bank.bytes.push(0);
+    }
+    for i in 0..size -% end {
+        let j = size -% 1 -% i;
+        let byte = bank.bytes.try_get(j).unwrap_or(0);
+        bank.bytes.try_set(j +% increase, byte);
+        bank.bytes.try_set(j, 0);
+    }
+    image.limits.initial = old +% increase;
+    bank.images.try_set(image.slot, image);
+    for i in id..bank.images.len() {
+        let mut next = image_at(in bank.images.as_slice(), i);
+        next.base = next.base +% increase;
+        bank.images.try_set(i, next);
+    }
+    pages
+}

@@ -1,0 +1,422 @@
+// The integer SIMD opcodes repeat operations at fixed offsets for
+// 8, 16, 32 and 64 bit lanes. Holes in each group are not integer ops.
+use self::binary::{LONG_BITS, OCTET_BITS, WORD_BITS};
+use self::ops::{compare, EQ32, LT_S32, LANE_BYTES, I64X2_ADD};
+use self::float::{MASK64, SIGN64};
+use self::vectors::{Words, lane, lane_mask, replace, HALF_BITS};
+
+const FIRST_COMPARE: u64 = 0x23;
+const LAST_COMPARE: u64 = 0x40;
+const LONG_EQ: u64 = 0xd6;
+const LONG_LT: u64 = 0xd8;
+const LONG_GE: u64 = 0xdb;
+const COMPARISONS: u64 = 10;
+const SIGN_VARIANTS: u64 = 2;
+const WORDS_PER_VECTOR: u64 = 2;
+const NOT: u64 = 0x4d;
+const AND: u64 = 0x4e;
+const AND_NOT: u64 = 0x4f;
+const OR: u64 = 0x50;
+const XOR: u64 = 0x51;
+pub const BITSELECT: u64 = 0x52;
+const ANY_TRUE: u64 = 0x53;
+const BYTE_GROUP: u64 = 0x60;
+const HALF_GROUP: u64 = 0x80;
+const WORD_GROUP: u64 = 0xa0;
+const LONG_GROUP: u64 = 0xc0;
+const GROUP_SIZE: u64 = 0x20;
+const ABS: u64 = 0;
+const NEG: u64 = 1;
+const POPCNT: u64 = 2;
+const ALL_TRUE: u64 = 3;
+const BITMASK: u64 = 4;
+const NARROW_S: u64 = 5;
+const NARROW_U: u64 = 6;
+const SHL: u64 = 0x0b;
+const SHR_S: u64 = 0x0c;
+const SHR_U: u64 = 0x0d;
+const ADD: u64 = 0x0e;
+const ADD_SAT_S: u64 = 0x0f;
+const ADD_SAT_U: u64 = 0x10;
+const SUB: u64 = 0x11;
+const SUB_SAT_S: u64 = 0x12;
+const SUB_SAT_U: u64 = 0x13;
+const MUL: u64 = 0x15;
+const MIN_S: u64 = 0x16;
+const MIN_U: u64 = 0x17;
+const MAX_S: u64 = 0x18;
+const MAX_U: u64 = 0x19;
+const AVERAGE: u64 = 0x1b;
+const PAIR8_S: u64 = 0x7c;
+const PAIR8_U: u64 = 0x7d;
+const PAIR16_S: u64 = 0x7e;
+const PAIR16_U: u64 = 0x7f;
+pub const Q15_MUL: u64 = 0x82;
+const DOT: u64 = 0xba;
+const EXTEND_LOW_S: u64 = 0x07;
+const EXTEND_HIGH_U: u64 = 0x0a;
+const MUL_LOW_S: u64 = 0x1c;
+const MUL_HIGH_U: u64 = 0x1f;
+const PAIR_SIZE: u64 = 2;
+const Q15_SCALE: u32 = 15;
+const Q15_ROUND: u64 = 0x4000;
+const Q15_MAX: u64 = 0x7fff;
+
+pub const BINARY_INPUTS: u64 = 2;
+pub const TERNARY_INPUTS: u64 = 3;
+
+fn integer_group(sub: u64) -> bool {
+    sub >= BYTE_GROUP && sub < LONG_GROUP +% GROUP_SIZE
+}
+
+fn comparison(sub: u64) -> bool {
+    (sub >= FIRST_COMPARE && sub <= LAST_COMPARE) || (sub >= LONG_EQ && sub <= LONG_GE)
+}
+
+pub fn scalar_result(sub: u64) -> bool {
+    let op = sub % GROUP_SIZE;
+    sub == ANY_TRUE || (integer_group(sub) && (op == ALL_TRUE || op == BITMASK))
+}
+
+pub fn shift_input(sub: u64) -> bool {
+    let op = sub % GROUP_SIZE;
+    integer_group(sub) && op >= SHL && op <= SHR_U
+}
+
+pub fn inputs(sub: u64) -> u64 {
+    if narrow_op(sub) {
+        return BINARY_INPUTS;
+    }
+    if sub == DOT || sub == Q15_MUL {
+        return BINARY_INPUTS;
+    }
+    if sub >= PAIR8_S && sub <= PAIR16_U {
+        return 1;
+    }
+    if sub == BITSELECT {
+        return TERNARY_INPUTS;
+    }
+    if comparison(sub) || (sub >= AND && sub <= XOR) {
+        return BINARY_INPUTS;
+    }
+    if sub == NOT || scalar_result(sub) || shift_input(sub) {
+        return 1;
+    }
+    if !integer_group(sub) {
+        return 0;
+    }
+    let op = sub % GROUP_SIZE;
+    if sub >= HALF_GROUP {
+        if op >= EXTEND_LOW_S && op <= EXTEND_HIGH_U {
+            return 1;
+        }
+        if op >= MUL_LOW_S && op <= MUL_HIGH_U {
+            return BINARY_INPUTS;
+        }
+    }
+    if op == ABS || op == NEG || (op == POPCNT && sub < HALF_GROUP) {
+        return 1;
+    }
+    if op == ADD
+        || op == SUB
+        || (op == MUL && sub >= HALF_GROUP)
+        || (sub < LONG_GROUP && op >= MIN_S && op <= MAX_U)
+        || (sub < WORD_GROUP && ((op >= ADD_SAT_S && op <= SUB_SAT_U) || op == AVERAGE))
+    {
+        return BINARY_INPUTS;
+    }
+    0
+}
+
+fn lane_bits(sub: u64) -> u64 {
+    if sub >= LONG_GROUP {
+        return LONG_BITS;
+    }
+    let group = if sub <= LAST_COMPARE {
+        (sub -% FIRST_COMPARE) / COMPARISONS
+    } else {
+        (sub -% BYTE_GROUP) / GROUP_SIZE
+    };
+    wrapping_shl_u64(OCTET_BITS, wrapping_u32(group))
+}
+
+fn condition(sub: u64, x: u64, y: u64, sign: u64) -> bool {
+    let code = if sub >= LONG_LT {
+        // The long group omits unsigned relations.
+        LT_S32 +% wrapping_u8((sub -% LONG_LT) *% SIGN_VARIANTS)
+    } else if sub >= LONG_EQ {
+        EQ32 +% wrapping_u8(sub -% LONG_EQ)
+    } else {
+        EQ32 +% wrapping_u8((sub -% FIRST_COMPARE) % COMPARISONS)
+    };
+    compare(code, x, y, sign)
+}
+
+fn saturate(op: u64, x: u64, y: u64, sign: u64, mask: u64) -> u64 {
+    if op == SUB_SAT_U {
+        return if x < y { 0 } else { x -% y };
+    }
+    if op == ADD_SAT_U {
+        return if x +% y > mask { mask } else { x +% y };
+    }
+    let result = if op == ADD_SAT_S { x +% y } else { x -% y };
+    let overflow = if op == ADD_SAT_S {
+        ((x ^ y) & sign) == 0
+    } else {
+        ((x ^ y) & sign) != 0
+    };
+    if overflow && ((result ^ x) & sign) != 0 {
+        if x >= sign { sign } else { sign -% 1 }
+    } else {
+        result
+    }
+}
+
+fn arithmetic(op: u64, x: u64, y: u64, sign: u64, mask: u64, shift: u32) -> u64 {
+    if op == NEG || op == ABS {
+        if op == NEG || x >= sign { 0 -% x } else { x }
+    } else if op == POPCNT {
+        widen_u64(count_ones_u64(x))
+    } else if op == SHL {
+        wrapping_shl_u64(x, shift)
+    } else if op == SHR_S || op == SHR_U {
+        let moved = if op == SHR_S {
+            wrapping_shr_u64(sign, shift)
+        } else {
+            0
+        };
+        (wrapping_shr_u64(x, shift) ^ moved) -% moved
+    } else if op == ADD {
+        x +% y
+    } else if op == SUB {
+        x -% y
+    } else if op == MUL {
+        x *% y
+    } else if op == AVERAGE {
+        wrapping_shr_u64(x +% y +% 1, 1)
+    } else if op >= MIN_S && op <= MAX_U {
+        let bias = if op == MIN_S || op == MAX_S { sign } else { 0 };
+        let less = (x ^ bias) < (y ^ bias);
+        if less == (op <= MIN_U) { x } else { y }
+    } else {
+        saturate(op, x, y, sign, mask)
+    }
+}
+
+pub fn extended(word: u64, index: u64, bits: u64, signed: bool) -> u64 {
+    let sign = if signed {
+        wrapping_shl_u64(1, wrapping_u32(bits -% 1))
+    } else {
+        0
+    };
+    (lane(word, index, bits) ^ sign) -% sign
+}
+
+// Each output lane consumes one adjacent input pair for extadd, or
+// two pairs for dot. The interleaving restarts at each 64-bit word.
+fn pairwise(sub: u64, a: u64, b: u64) -> u64 {
+    let bits = if sub == PAIR8_S || sub == PAIR8_U {
+        OCTET_BITS
+    } else {
+        HALF_BITS
+    };
+    let signed = sub == PAIR8_S || sub == PAIR16_S || sub == DOT;
+    let mut output: u64 = 0;
+    for i in 0..LANE_BYTES / PAIR_SIZE {
+        let index = i *% PAIR_SIZE;
+        if index *% bits >= LONG_BITS {
+            break;
+        }
+        let first = extended(a, index, bits, signed);
+        let second = extended(a, index +% 1, bits, signed);
+        let value = if sub == DOT {
+            first *% extended(b, index, bits, true) +% second *% extended(b, index +% 1, bits, true)
+        } else {
+            first +% second
+        };
+        output = replace(output, i, bits *% PAIR_SIZE, value);
+    }
+    output
+}
+
+fn widened(sub: u64, a: Words, b: Words) -> Words {
+    let op = sub % GROUP_SIZE;
+    let multiply = op >= MUL_LOW_S;
+    let variant = op -% (if multiply { MUL_LOW_S } else { EXTEND_LOW_S });
+    let high = variant % PAIR_SIZE != 0;
+    let signed = variant < PAIR_SIZE;
+    let x = if high { a.high } else { a.low };
+    let y = if high { b.high } else { b.low };
+    let width = lane_bits(sub);
+    let bits = width / PAIR_SIZE;
+    let mut result = Words { low: 0, high: 0 };
+    for i in 0..LANE_BYTES {
+        if i *% bits >= LONG_BITS {
+            break;
+        }
+        let left = extended(x, i, bits, signed);
+        let value = if multiply {
+            left *% extended(y, i, bits, signed)
+        } else {
+            left
+        };
+        if i *% bits < WORD_BITS {
+            result.low = replace(result.low, i, width, value);
+        } else {
+            result.high = replace(result.high, i, width, value);
+        }
+    }
+    result
+}
+
+fn q15(a: u64, b: u64) -> u64 {
+    let mut result: u64 = 0;
+    for i in 0..LONG_BITS / HALF_BITS {
+        let x = extended(a, i, HALF_BITS, true);
+        let y = extended(b, i, HALF_BITS, true);
+        let rounded = wrapping_shr_u64(x *% y +% Q15_ROUND, Q15_SCALE);
+        // (-1.0) * (-1.0) alone exceeds the positive range.
+        let value = if rounded == Q15_MAX +% 1 {
+            Q15_MAX
+        } else {
+            rounded
+        };
+        result = replace(result, i, HALF_BITS, value);
+    }
+    result
+}
+
+fn word(sub: u64, a: u64, b: u64, c: u64, shift: u64) -> u64 {
+    if sub == Q15_MUL {
+        return q15(a, b);
+    }
+    if sub == DOT || (sub >= PAIR8_S && sub <= PAIR16_U) {
+        return pairwise(sub, a, b);
+    }
+    if sub == NOT {
+        return a ^ MASK64;
+    }
+    if sub == AND {
+        return a & b;
+    }
+    if sub == AND_NOT {
+        return a & (b ^ MASK64);
+    }
+    if sub == OR {
+        return a | b;
+    }
+    if sub == XOR {
+        return a ^ b;
+    }
+    if sub == BITSELECT {
+        return (a & c) | (b & (c ^ MASK64));
+    }
+    if sub == I64X2_ADD {
+        return a +% b;
+    }
+    let bits = lane_bits(sub);
+    let mask = lane_mask(bits);
+    let sign = wrapping_shl_u64(1, wrapping_u32(bits -% 1));
+    let amount = wrapping_u32(shift & (bits -% 1));
+    let mut result: u64 = 0;
+    for i in 0..LANE_BYTES {
+        if i *% bits >= LONG_BITS {
+            break;
+        }
+        let x = lane(a, i, bits);
+        let y = lane(b, i, bits);
+        let value = if comparison(sub) {
+            if condition(sub, x, y, sign) { mask } else { 0 }
+        } else {
+            arithmetic(sub % GROUP_SIZE, x, y, sign, mask, amount)
+        };
+        result = replace(result, i, bits, value);
+    }
+    result
+}
+
+fn narrow_op(sub: u64) -> bool {
+    let op = sub % GROUP_SIZE;
+    sub >= BYTE_GROUP && sub < WORD_GROUP && (op == NARROW_S || op == NARROW_U)
+}
+
+// Both variants interpret each input as signed. The destination
+// signedness determines the limits used for saturation.
+fn narrow(input: Words, width: u64, signed: bool) -> u64 {
+    let mask = lane_mask(width);
+    let sign = wrapping_shl_u64(1, wrapping_u32(width -% 1));
+    let minimum = if signed { 0 -% sign } else { 0 };
+    let maximum = if signed { sign -% 1 } else { mask };
+    let bits = width *% PAIR_SIZE;
+    let mut word: u64 = 0;
+    for i in 0..LANE_BYTES {
+        if i *% width >= LONG_BITS {
+            break;
+        }
+        let source = if i *% bits < LONG_BITS {
+            input.low
+        } else {
+            input.high
+        };
+        let value = extended(source, i, bits, true);
+        let clamped = if value >= SIGN64 {
+            if !signed || value < minimum {
+                minimum
+            } else {
+                value
+            }
+        } else if value > maximum {
+            maximum
+        } else {
+            value
+        };
+        word = replace(word, i, width, clamped);
+    }
+    word
+}
+
+pub fn operate(sub: u64, a: Words, b: Words, c: Words, shift: u64) -> Words {
+    if narrow_op(sub) {
+        let width = lane_bits(sub);
+        let signed = sub % GROUP_SIZE == NARROW_S;
+        return Words { low: narrow(a, width, signed), high: narrow(b, width, signed) };
+    }
+    let op = sub % GROUP_SIZE;
+    if sub >= HALF_GROUP
+        && ((op >= EXTEND_LOW_S && op <= EXTEND_HIGH_U) || (op >= MUL_LOW_S && op <= MUL_HIGH_U))
+    {
+        return widened(sub, a, b);
+    }
+    Words {
+        low: word(sub, a.low, b.low, c.low, shift),
+        high: word(sub, a.high, b.high, c.high, shift)
+    }
+}
+
+pub fn reduce(sub: u64, input: Words) -> u64 {
+    if sub == ANY_TRUE {
+        return if (input.low | input.high) == 0 { 0 } else { 1 };
+    }
+    let bits = lane_bits(sub);
+    let sign = wrapping_shl_u64(1, wrapping_u32(bits -% 1));
+    let all = sub % GROUP_SIZE == ALL_TRUE;
+    let mut mask: u64 = 0;
+    let mut index: u64 = 0;
+    for half in 0..WORDS_PER_VECTOR {
+        let value = if half == 0 { input.low } else { input.high };
+        for i in 0..LANE_BYTES {
+            if i *% bits >= LONG_BITS {
+                break;
+            }
+            let x = lane(value, i, bits);
+            if all && x == 0 {
+                return 0;
+            }
+            if x >= sign {
+                mask = mask | wrapping_shl_u64(1, wrapping_u32(index));
+            }
+            index = index +% 1;
+        }
+    }
+    if all { 1 } else { mask }
+}

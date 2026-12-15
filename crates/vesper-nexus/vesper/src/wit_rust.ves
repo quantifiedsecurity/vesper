@@ -1,0 +1,278 @@
+// Rust source for the same resolved WIT model. The emitted bindings
+// deliberately use relative paths so callers can include them in a module.
+use self::binary::{Cursor, named};
+use self::wit::{
+    Document, Scope, Member, item, scope, parse, eat, expect, ident, check, ENUM, RECORD, VARIANT,
+    RESOURCE, FUNCTION, IMPORT_FUNC, LPAREN, RPAREN, COMMA, COLON, LF, TOO_LARGE, MAX_OUTPUT
+};
+use self::wit_emit::{Plan, prepare, qualified, label};
+use self::wit_host::{host, INDENT, width};
+use self::wit_exports::{exports};
+use self::wit_types::{comments, camel, text, raw, rust_type, rust_ident, COPY, RUST_MODULE};
+
+const BYTE_CASES: u64 = 256;
+const WORD_CASES: u64 = 65536;
+
+fn rename(in b: Slice[u8], name: Cursor, inout dst: ChunkSeq[u8]) {
+    text(inout dst, in "        #[component(name = \"");
+    raw(in b, name, inout dst);
+    text(inout dst, in "\")]\n");
+}
+
+fn field_name(in b: Slice[u8], field: Cursor, inout dst: ChunkSeq[u8]) {
+    let mut id = ChunkSeq::new[u8]();
+    rust_ident(in b, field, inout id);
+    let mut changed = id.len() != field.end -% field.pos;
+    for i in 0..id.len() {
+        if b.try_get(field.pos +% i).unwrap_or(0) != id.try_get(i).unwrap_or(0) {
+            changed = true;
+        }
+    }
+    if changed {
+        rename(in b, field, inout dst);
+    }
+    text(inout dst, in "        pub ");
+    dst.extend(in id.as_slice());
+    text(inout dst, in ": ");
+}
+
+fn declaration(
+    in b: Slice[u8],
+    in doc: Document,
+    in p: Plan,
+    m: Member,
+    copyable: bool,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let mut body = ChunkSeq::new[u8]();
+    let mut c = m.body;
+    let mut cases: u64 = 0;
+    while c.pos < c.end {
+        let field = ident(in doc, inout c);
+        cases = cases +% 1;
+        if m.kind == RECORD {
+            expect(in doc, inout c, COLON);
+            field_name(in b, field, inout body);
+            rust_type(
+                in b,
+                in doc,
+                m.owner,
+                in p.modes.as_slice(),
+                inout c,
+                RUST_MODULE,
+                inout body
+            );
+        } else {
+            rename(in b, field, inout body);
+            text(inout body, in "        ");
+            camel(in b, field, inout body);
+            if m.kind == VARIANT && eat(in doc, inout c, LPAREN) {
+                body.push(LPAREN);
+                rust_type(
+                    in b,
+                    in doc,
+                    m.owner,
+                    in p.modes.as_slice(),
+                    inout c,
+                    RUST_MODULE,
+                    inout body
+                );
+                expect(in doc, inout c, RPAREN);
+                body.push(RPAREN);
+            }
+        }
+        text(inout body, in ",\n");
+        if !eat(in doc, inout c, COMMA) {
+            break;
+        }
+    }
+    check(c.pos == c.end);
+    dst.push(LF);
+    comments(in b, m.docs, in INDENT, in "///", inout dst);
+    text(
+        inout dst,
+        in "    #[derive(\n        wasmtime::component::ComponentType,\n        wasmtime::component::Lift,\n        wasmtime::component::Lower,\n"
+    );
+    if copyable {
+        text(inout dst, in "        Clone,\n        Copy,\n        Debug,\n        PartialEq,\n");
+    } else {
+        text(inout dst, in "        Debug,\n");
+    }
+    text(inout dst, in "    )]\n");
+    if m.kind == RECORD {
+        text(inout dst, in "    #[component(record)]\n    pub struct ");
+    } else {
+        if m.kind == ENUM {
+            text(inout dst, in "    #[component(enum)]\n    #[repr(");
+            text(
+                inout dst,
+                in if cases <= BYTE_CASES {
+                    "u8"
+                } else if cases <= WORD_CASES {
+                    "u16"
+                } else {
+                    "u32"
+                }
+            );
+            text(inout dst, in ")]\n");
+        } else {
+            text(inout dst, in "    #[component(variant)]\n");
+        }
+        text(inout dst, in "    pub enum ");
+    }
+    camel(in b, m.name, inout dst);
+    text(inout dst, in " {\n");
+    dst.extend(in body.as_slice());
+    text(inout dst, in "    }\n");
+}
+
+fn needs_resource(in body: Slice[u8]) -> bool {
+    // Cross-module handles use Resource<super::...>. Named types that
+    // themselves contain handles need no Resource import at the call site.
+    let mut i: u64 = 0;
+    let mut comment = false;
+    while i < body.len() {
+        let x = body.try_get(i).unwrap_or(0);
+        if x == LF {
+            comment = false;
+        }
+        let prefix = Cursor { pos: i, end: i +% width(in "//") };
+        let resource = Cursor { pos: i, end: i +% width(in "Resource<") };
+        if prefix.end <= body.len() && named(in body, prefix, in "//") {
+            comment = true;
+        }
+        if !comment && resource.end <= body.len() && named(in body, resource, in "Resource<") {
+            return true;
+        }
+        i = i +% 1;
+    }
+    false
+}
+
+fn emit_scope(
+    in b: Slice[u8],
+    in doc: Document,
+    in p: Plan,
+    s: Scope,
+    imported: bool,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let mut body = ChunkSeq::new[u8]();
+    let mut resources = false;
+    let mut methods = false;
+    for i in s.members.pos..s.members.end {
+        let m = item(in doc, i);
+        if m.kind == RESOURCE {
+            resources = true;
+            text(inout body, in "\n    /// Host-side type tag for WIT resource `");
+            raw(in b, m.name, inout body);
+            text(inout body, in "`.\n");
+            comments(in b, m.docs, in INDENT, in "///", inout body);
+            text(inout body, in "    pub struct ");
+            camel(in b, m.name, inout body);
+            text(inout body, in ";\n");
+        }
+        methods = methods || m.kind == FUNCTION || m.kind == IMPORT_FUNC;
+    }
+    for pos in 0..p.declarations.len() {
+        let i = p.declarations.try_get(pos).unwrap_or(doc.items.len());
+        if i < s.members.pos || i >= s.members.end {
+            continue;
+        }
+        let m = item(in doc, i);
+        if m.kind >= RECORD && m.kind <= VARIANT {
+            declaration(
+                in b,
+                in doc,
+                in p,
+                m,
+                p.modes.try_get(i).unwrap_or(COPY) == COPY,
+                inout body
+            );
+        }
+    }
+    let linked = imported && (resources || methods);
+    if linked {
+        host(in b, in doc, in p, s, inout body);
+    }
+    text(inout dst, in "\n/// Bindings for ");
+    label(in b, in doc, s, inout dst);
+    text(inout dst, in ".\npub mod ");
+    rust_ident(in b, s.name, inout dst);
+    text(inout dst, in " {\n");
+    let handles = resources || needs_resource(in body.as_slice());
+    if linked {
+        text(inout dst, in "    use wasmtime::StoreContextMut;\n    use wasmtime::component::");
+        text(
+            inout dst,
+            in if resources {
+                "{Linker, Resource, ResourceType};\n"
+            } else if handles {
+                "{Linker, Resource};\n"
+            } else {
+                "Linker;\n"
+            }
+        );
+    } else if handles {
+        text(inout dst, in "    use wasmtime::component::Resource;\n");
+    }
+    if !s.world {
+        if linked || handles {
+            dst.push(LF);
+        }
+        text(
+            inout dst,
+            in "    /// The instance name Wasmtime links this interface under.\n    pub const INTERFACE: &str = \""
+        );
+        qualified(in b, in doc, s, inout dst);
+        text(inout dst, in "\";\n");
+    }
+    let start = if s.world && !linked && !handles { 1 } else { 0 };
+    dst.extend(in body[start..body.len()]);
+    text(inout dst, in "}\n");
+}
+
+pub fn generate_rust(in b: Slice[u8], in world: Str) -> ChunkSeq[u8] eff [Fail[u64]] {
+    let doc = parse(in b, in world);
+    let p = prepare(in b, in doc);
+    let mut dst = ChunkSeq::new[u8]();
+    let mut emitted = ChunkSeq::new[bool]();
+    for i in 0..doc.scopes.len() {
+        emitted.push(false);
+    }
+    text(inout dst, in "// Generated by vesper-nexus from WIT world `");
+    qualified(in b, in doc, scope(in doc, doc.selected), inout dst);
+    text(
+        inout dst,
+        in "`. Do not edit.\n//\n// Rust host bindings for Wasmtime 50 components. Include them with\n// `include!` inside a module; every path is relative to that module.\n"
+    );
+    for i in 0..p.imports.len() {
+        let id = p.imports.try_get(i).unwrap_or(doc.selected);
+        let s = scope(in doc, id);
+        for j in s.members.pos..s.members.end {
+            let kind = item(in doc, j).kind;
+            if kind == FUNCTION || kind == IMPORT_FUNC || kind == RESOURCE {
+                emit_scope(in b, in doc, in p, s, true, inout dst);
+                emitted.try_set(id, true);
+                break;
+            }
+        }
+        if dst.len() > MAX_OUTPUT {
+            return Fail::raise(TOO_LARGE);
+        }
+    }
+    for i in p.declarations.as_slice() {
+        let m = item(in doc, i);
+        if m.kind <= VARIANT && !emitted.try_get(m.owner).unwrap_or(true) {
+            emit_scope(in b, in doc, in p, scope(in doc, m.owner), false, inout dst);
+            emitted.try_set(m.owner, true);
+        }
+    }
+    if p.exports.len() > 0 {
+        exports(in b, in doc, in p, inout dst);
+    }
+    if dst.len() > MAX_OUTPUT {
+        return Fail::raise(TOO_LARGE);
+    }
+    dst
+}

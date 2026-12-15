@@ -1,0 +1,107 @@
+use self::fused::{fused};
+// Use deterministic operations for each host. Where the relaxed instruction
+// permits an existing strict operation, resolve it once during validation.
+use self::binary::{LONG_BITS, WORD_BITS, OCTET_BITS};
+use self::float::{SIGN32, SIGN64};
+use self::simd_float::{SAT32, SAT64, MIN32, MIN64};
+use self::simd_int::{BINARY_INPUTS, TERNARY_INPUTS, BITSELECT, Q15_MUL, extended};
+use self::vectors::{Words, lane, replace, HALF_BITS, SWIZZLE};
+
+const RELAX_SWIZZLE: u64 = 0x100;
+const TRUNC32: u64 = 0x101;
+const TRUNC64: u64 = 0x103;
+const MADD32: u64 = 0x105;
+const NMADD32: u64 = 0x106;
+const MADD64: u64 = 0x107;
+const NMADD64: u64 = 0x108;
+const SELECT8: u64 = 0x109;
+const SELECT64: u64 = 0x10c;
+const RELAX_MIN32: u64 = 0x10d;
+const RELAX_MIN64: u64 = 0x10f;
+const RELAX_Q15: u64 = 0x111;
+const RELAX_DOT: u64 = 0x112;
+const RELAX_DOT_ADD: u64 = 0x113;
+
+pub fn deterministic(sub: u64) -> u64 {
+    if sub == RELAX_SWIZZLE {
+        SWIZZLE
+    } else if sub >= TRUNC32 && sub < TRUNC64 {
+        SAT32 +% (sub -% TRUNC32)
+    } else if sub >= TRUNC64 && sub < MADD32 {
+        SAT64 +% (sub -% TRUNC64)
+    } else if sub >= SELECT8 && sub <= SELECT64 {
+        BITSELECT
+    } else if sub >= RELAX_MIN32 && sub < RELAX_MIN64 {
+        MIN32 +% (sub -% RELAX_MIN32)
+    } else if sub >= RELAX_MIN64 && sub < RELAX_Q15 {
+        MIN64 +% (sub -% RELAX_MIN64)
+    } else if sub == RELAX_Q15 {
+        Q15_MUL
+    } else {
+        sub
+    }
+}
+
+pub fn relaxed_inputs(sub: u64) -> u64 {
+    if sub == RELAX_DOT {
+        BINARY_INPUTS
+    } else if (sub >= MADD32 && sub <= NMADD64) || sub == RELAX_DOT_ADD {
+        TERNARY_INPUTS
+    } else {
+        0
+    }
+}
+
+// Accumulate signed products at the output width. The i32 variant can
+// overflow an intermediate i16 even though the full dot product fits.
+fn dot(sub: u64, a: u64, b: u64, c: u64) -> u64 {
+    let bits = if sub == RELAX_DOT {
+        HALF_BITS
+    } else {
+        WORD_BITS
+    };
+    let group = bits / OCTET_BITS;
+    let mut result: u64 = 0;
+    let count = if sub == RELAX_DOT {
+        LONG_BITS / HALF_BITS
+    } else {
+        LONG_BITS / WORD_BITS
+    };
+    for i in 0..count {
+        let mut total = lane(c, i, bits);
+        for j in 0..group {
+            let index = i *% group +% j;
+            let x = extended(a, index, OCTET_BITS, true);
+            let y = extended(b, index, OCTET_BITS, true);
+            total = total +% x *% y;
+        }
+        result = replace(result, i, bits, total);
+    }
+    result
+}
+
+fn relaxed_word(sub: u64, a: u64, b: u64, c: u64) -> u64 {
+    if sub == RELAX_DOT || sub == RELAX_DOT_ADD {
+        return dot(sub, a, b, c);
+    }
+    if sub == MADD64 || sub == NMADD64 {
+        let x = if sub == NMADD64 { a ^ SIGN64 } else { a };
+        return fused(x, b, c, true);
+    }
+    let sign = if sub == NMADD32 { SIGN32 } else { 0 };
+    let mut result: u64 = 0;
+    for i in 0..LONG_BITS / WORD_BITS {
+        let x = lane(a, i, WORD_BITS) ^ sign;
+        let y = lane(b, i, WORD_BITS);
+        let z = lane(c, i, WORD_BITS);
+        result = replace(result, i, WORD_BITS, fused(x, y, z, false));
+    }
+    result
+}
+
+pub fn relaxed_op(sub: u64, a: Words, b: Words, c: Words) -> Words {
+    Words {
+        low: relaxed_word(sub, a.low, b.low, c.low),
+        high: relaxed_word(sub, a.high, b.high, c.high),
+    }
+}

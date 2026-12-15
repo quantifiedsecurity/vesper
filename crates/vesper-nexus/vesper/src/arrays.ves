@@ -1,0 +1,268 @@
+// A validated GC array stores one cell per scalar or reference and
+// two cells per vector. Segment bounds are checked before allocating
+// or writing, including zero-length operations at the end of a range.
+use self::binary::{
+    I32, F32, V128, INVALID, RESOURCE, BOUNDS, TABLE_BOUNDS, ARRAY_BOUNDS, OCTET_BITS
+};
+use self::module::{Module, ARRAY_TYPE, PACKED8, PACKED16, MAX_ARRAY_LENGTH};
+use self::validate::{Instruction};
+use self::machine::{Storage, pop, charge, COST_PER_ELEMENT};
+use self::heap::{object, allocate, Object, Heap};
+use self::ops::{
+    ARRAY_NEW, ARRAY_NEW_FIXED, ARRAY_NEW_DATA, ARRAY_NEW_ELEM, ARRAY_GET, ARRAY_GET_S, ARRAY_SET,
+    ARRAY_LEN, ARRAY_FILL, ARRAY_COPY, ARRAY_INIT_DATA, ARRAY_INIT_ELEM, unpack_field, LANE_BYTES,
+    VECTOR_BYTES
+};
+
+const DOUBLE_WORD: u64 = 2;
+const WORD_BYTES: u64 = 4;
+const HALF_BYTES: u64 = 2;
+
+fn stride(kind: u8) -> u64 {
+    if kind == V128 { DOUBLE_WORD } else { 1 }
+}
+
+fn width(kind: u8) -> u64 {
+    if kind == PACKED8 {
+        1
+    } else if kind == PACKED16 {
+        HALF_BYTES
+    } else if kind == F32 || kind == I32 {
+        WORD_BYTES
+    } else if kind == V128 {
+        VECTOR_BYTES
+    } else {
+        LANE_BYTES
+    }
+}
+
+fn range_check(item: Object, first: u64, count: u64) eff [Fail[u64]] {
+    if item.kind != ARRAY_TYPE && item.kind != V128 {
+        return Fail::raise(INVALID);
+    }
+    if first +% count > item.count / stride(item.kind) {
+        return Fail::raise(ARRAY_BOUNDS);
+    }
+}
+
+fn segment_start(
+    in module: Module,
+    in storage: Storage,
+    inst: Instruction,
+    first: u64,
+    count: u64
+) -> u64 eff [Fail[u64]] {
+    if inst.arg == ARRAY_NEW_ELEM || inst.arg == ARRAY_INIT_ELEM {
+        let source = match module.element_segments.try_get(inst.height) {
+            Option::Some(s) => s,
+            Option::None => return Fail::raise(INVALID),
+        };
+        if first +% count > storage.element_sizes.try_get(inst.height).unwrap_or(0) {
+            return Fail::raise(TABLE_BOUNDS);
+        }
+        return source.offset +% first;
+    }
+    let source = match module.segments.try_get(inst.height) {
+        Option::Some(s) => s,
+        Option::None => return Fail::raise(INVALID),
+    };
+    let size = if storage.dropped.try_get(inst.height).unwrap_or(true) {
+        0
+    } else {
+        source.data.end -% source.data.pos
+    };
+    if first +% count *% width(wrapping_u8(inst.end)) > size {
+        return Fail::raise(BOUNDS);
+    }
+    source.data.pos +% first
+}
+
+fn segment_copy(
+    in module: Module,
+    inst: Instruction,
+    src: u64,
+    dst: u64,
+    count: u64,
+    inout cells: ChunkSeq[u64]
+) {
+    if inst.arg == ARRAY_NEW_ELEM || inst.arg == ARRAY_INIT_ELEM {
+        for i in 0..count {
+            cells.try_set(dst +% i, module.passive_elements.try_get(src +% i).unwrap_or(0));
+        }
+    } else {
+        let kind = wrapping_u8(inst.end);
+        let bytes = if kind == V128 {
+            LANE_BYTES
+        } else {
+            width(kind)
+        };
+        let n = count *% stride(kind);
+        for i in 0..n {
+            let mut value: u64 = 0;
+            for j in 0..bytes {
+                let byte = module.passive_bytes.try_get(src +% i *% bytes +% j).unwrap_or(0);
+                value = value | wrapping_shl_u64(widen_u64(byte), wrapping_u32(j *% OCTET_BITS));
+            }
+            cells.try_set(dst +% i, value);
+        }
+    }
+}
+
+pub fn allocation_size(inst: Instruction, in stack: Slice[u64]) -> u64 {
+    let count = if inst.arg == ARRAY_NEW_FIXED {
+        inst.carry
+    } else {
+        stack.try_get(stack.len() -% 1).unwrap_or(0)
+    };
+    count *% stride(wrapping_u8(inst.end))
+}
+
+fn create(
+    in module: Module,
+    inst: Instruction,
+    inout stack: ChunkSeq[u64],
+    inout storage: Storage,
+    inout charged: u64,
+    budget: u64,
+    inout consumed: u64
+) eff [Fail[u64]] {
+    let sub = inst.arg;
+    let kind = wrapping_u8(inst.end);
+    let units = stride(kind);
+    let count = if sub == ARRAY_NEW_FIXED {
+        inst.carry
+    } else {
+        pop(inout stack)
+    };
+    let from_segment = sub == ARRAY_NEW_DATA || sub == ARRAY_NEW_ELEM;
+    let source = if from_segment {
+        segment_start(in module, in storage, inst, pop(inout stack), count)
+    } else {
+        0
+    };
+    if count > MAX_ARRAY_LENGTH {
+        return Fail::raise(RESOURCE);
+    }
+    // Wasmtime charges per element on dynamically sized constructors.
+    // Fixed constructors pay for the individual arguments instead.
+    if sub != ARRAY_NEW_FIXED {
+        charge(inout charged, budget, count *% COST_PER_ELEMENT, inout consumed);
+    }
+    let tag = if kind == V128 { V128 } else { ARRAY_TYPE };
+    let item = allocate(inout storage.heap, tag, inst.reference, count *% units);
+    if from_segment {
+        segment_copy(in module, inst, source, item.base, count, inout storage.heap.cells);
+    } else if sub == ARRAY_NEW_FIXED {
+        for i in 0..item.count {
+            storage.heap.cells.try_set(item.base +% item.count -% 1 -% i, pop(inout stack));
+        }
+    } else if sub == ARRAY_NEW {
+        for i in 0..units {
+            let value = pop(inout stack);
+            for j in 0..count {
+                let at = item.base +% j *% units +% (units -% 1 -% i);
+                storage.heap.cells.try_set(at, value);
+            }
+        }
+    }
+    stack.push(item.token);
+}
+
+fn copy_array(
+    inout stack: ChunkSeq[u64],
+    inout heap: Heap,
+    units: u64,
+    inout charged: u64,
+    budget: u64,
+    inout consumed: u64
+) eff [Fail[u64]] {
+    let count = pop(inout stack);
+    let from = pop(inout stack);
+    let source = object(in heap, pop(inout stack));
+    let to = pop(inout stack);
+    let target = object(in heap, pop(inout stack));
+    range_check(target, to, count);
+    range_check(source, from, count);
+    charge(inout charged, budget, count *% COST_PER_ELEMENT, inout consumed);
+    let src = source.base +% from *% units;
+    let dst = target.base +% to *% units;
+    let n = count *% units;
+    for i in 0..n {
+        let offset = if dst > src { n -% 1 -% i } else { i };
+        let value = heap.cells.try_get(src +% offset).unwrap_or(0);
+        heap.cells.try_set(dst +% offset, value);
+    }
+}
+
+pub fn array_op(
+    in module: Module,
+    inst: Instruction,
+    inout stack: ChunkSeq[u64],
+    inout storage: Storage,
+    inout charged: u64,
+    budget: u64,
+    inout consumed: u64
+) eff [Fail[u64]] {
+    let sub = inst.arg;
+    let kind = wrapping_u8(inst.end);
+    let units = stride(kind);
+    if sub <= ARRAY_NEW_ELEM {
+        create(in module, inst, inout stack, inout storage, inout charged, budget, inout consumed);
+    } else if sub == ARRAY_LEN {
+        let item = object(in storage.heap, pop(inout stack));
+        stack.push(item.count / stride(item.kind));
+    } else if sub == ARRAY_COPY {
+        copy_array(inout stack, inout storage.heap, units, inout charged, budget, inout consumed);
+    } else if sub == ARRAY_INIT_DATA || sub == ARRAY_INIT_ELEM {
+        let count = pop(inout stack);
+        let from = pop(inout stack);
+        let to = pop(inout stack);
+        let item = object(in storage.heap, pop(inout stack));
+        range_check(item, to, count);
+        let source = segment_start(in module, in storage, inst, from, count);
+        charge(inout charged, budget, count *% COST_PER_ELEMENT, inout consumed);
+        segment_copy(
+            in module,
+            inst,
+            source,
+            item.base +% to *% units,
+            count,
+            inout storage.heap.cells
+        );
+    } else if sub == ARRAY_SET || sub == ARRAY_FILL {
+        let count = if sub == ARRAY_FILL {
+            pop(inout stack)
+        } else {
+            1
+        };
+        let high = if kind == V128 { pop(inout stack) } else { 0 };
+        let low = pop(inout stack);
+        let first = pop(inout stack);
+        let item = object(in storage.heap, pop(inout stack));
+        range_check(item, first, count);
+        if sub == ARRAY_FILL {
+            charge(inout charged, budget, count *% COST_PER_ELEMENT, inout consumed);
+        }
+        for i in 0..count {
+            let at = item.base +% (first +% i) *% units;
+            storage.heap.cells.try_set(at, low);
+            if kind == V128 {
+                storage.heap.cells.try_set(at +% 1, high);
+            }
+        }
+    } else {
+        let first = pop(inout stack);
+        let item = object(in storage.heap, pop(inout stack));
+        range_check(item, first, 1);
+        let at = item.base +% first *% units;
+        let value = storage.heap.cells.try_get(at).unwrap_or(0);
+        if sub == ARRAY_GET {
+            stack.push(value);
+            if kind == V128 {
+                stack.push(storage.heap.cells.try_get(at +% 1).unwrap_or(0));
+            }
+        } else {
+            stack.push(unpack_field(value, kind == PACKED8, sub == ARRAY_GET_S));
+        }
+    }
+}

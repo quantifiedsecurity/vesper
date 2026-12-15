@@ -1,33 +1,256 @@
 // Decode the whole body before running any instruction. Each structured
 // branch records its destination and stack height, including forward
 // branches whose matching end is only known later in the pass.
-use self::binary::{read, index, leb, require, INVALID, WORD_BITS, LONG_BITS, I32, I64, EMPTY};
-use self::module::{Module};
-use self::blob::{parameter, result_type};
+use self::binary::{
+    Cursor, read, index, leb, require, INVALID, I32, EMPTY, scalar, reference, FUNCREF, LINK_ERROR,
+    ARRAYREF, EXTERNREF, EQREF, I31REF, ANYREF, EXNREF, V128
+};
+use self::module::{
+    Module, Function, function_at, type_at, cont_type, CONT_REF, NULLABLE_CONT, ref_kind, non_null,
+    REF, NULLABLE_REF_TYPE, BOTTOM_REF, YIELD_PAIR, TYPE_INDEX_BITS, CONT_TYPE, table_at,
+    operand_type, MAX_MODULE_LOCALS, NO_START, ARRAY_TYPE, STRUCT_TYPE, type_map, TYPED_FUNC,
+    NON_NULL_TYPED, TYPE_INDEX_MASK, function_heap_type, subtype, function_ref, MAX_FUNCTIONS,
+    MAX_GLOBALS, FunctionLibrary, Tag, FIELD_PARTS, indexed_heap, field_type, unpacked,
+    MAX_ARRAY_LENGTH, mapped_kind, plan_types, Signature, address, HIGH_LANE
+};
+use self::casts::{hierarchy, inherits};
+use self::images::{area, image_at};
+use self::host::{parameter, parameters, result_type};
+use self::simd_int::{inputs as integer_inputs, scalar_result, shift_input, BINARY_INPUTS};
+use self::simd_float::{float_inputs};
+use self::simd_relaxed::{deterministic, relaxed_inputs};
+use self::vectors::{SHUFFLE, SWIZZLE, splat, replace_lane, lane_type};
+use self::vectors::{
+    vector_memory, vector_store, lane_memory, vector_alignment, extract_lane, extract_type,
+    valid_lane
+};
+use self::float::{conversion, convert_from, convert_to, saturating_opcode};
 use self::ops::{
-    TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR, BR_IF, RETURN, CALL, DROP, SELECT, GET, SET, TEE,
-    LOAD64, STORE32, STORE64, MEM_SIZE, CONST32, CONST64, is_unary, unary_input, unary_output,
-    is_memory, comparison, alignment, binary_type
+    MISC_PREFIX, MEM_INIT, DATA_DROP, MEM_COPY, MEM_FILL, TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR,
+    BR_IF, BR_TABLE, RETURN, CALL, DROP, SELECT, GET, SET, TEE, STORE32, memory_type, MEM_SIZE,
+    MEM_GROW, CONST32, CONST64, F64_CONST, constant_type, constant, is_unary, CALL_INDIRECT,
+    GLOBAL_GET, GLOBAL_SET, unary_input, unary_output, is_memory, comparison, alignment,
+    binary_type, REF_FUNC, CONT_NEW, SUSPEND, RESUME, SIMD, V128_CONST, LANE_BYTES, VECTOR_BYTES,
+    REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET, TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_COPY,
+    SELECT_TYPED, TABLE_INIT, ELEM_DROP, REF_EQ, GC_PREFIX, ARRAY_LEN, RETURN_CALL,
+    RETURN_CALL_INDIRECT, CALL_REF, RETURN_CALL_REF, REF_AS_NON_NULL, BR_ON_NULL, BR_ON_NON_NULL,
+    TRY_TABLE, THROW, THROW_REF, REF_I31, I31_GET_S, I31_GET_U, REF_TEST, REF_TEST_NULL, REF_CAST,
+    REF_CAST_NULL, STRUCT_NEW, STRUCT_NEW_DEFAULT, STRUCT_GET, STRUCT_SET, ARRAY_NEW,
+    ARRAY_NEW_DEFAULT, ARRAY_NEW_FIXED, ARRAY_NEW_DATA, ARRAY_NEW_ELEM, ARRAY_GET, ARRAY_GET_U,
+    ARRAY_SET, ARRAY_FILL, ARRAY_COPY, ARRAY_INIT_DATA, ARRAY_INIT_ELEM, ANY_CONVERT_EXTERN,
+    EXTERN_CONVERT_ANY, BR_ON_CAST, BR_ON_CAST_FAIL
 };
 
 const UNKNOWN: u8 = 0;
 const MAX_NESTING: u64 = 1024;
 const MAX_OPS: u64 = 131072;
+pub const ON_LABEL: u8 = 0;
+const CATCH_TAG: u8 = 0;
+const CATCH_REF: u8 = 1;
+const CATCH_ALL: u8 = 2;
+const CATCH_ALL_REF: u8 = 3;
+const MEMORY_INDEX_FLAG: u64 = 0x40;
+const SOURCE_NULLABLE: u8 = 1;
+const TARGET_NULLABLE: u8 = 2;
+// Two distinct word kinds prevent mixing a partial vector with scalars.
+const LOW_LANE: u8 = V128;
+// Tag inline block results so they cannot overlap normalized tuples.
+const INLINE_TYPE: u64 = 0x1_0000_0000;
+const VECTOR_WORDS: u64 = 2;
+const SELECT_VALUES: u64 = 2;
 
 pub copy struct Instruction {
     op: u8,
+    reference: u8,
+    memory: u64,
+    index_kind: u8,
     arg: u64,
     end: u64,
     height: u64,
-    carry: bool
+    carry: u64
+}
+
+pub struct Program {
+    code: ChunkSeq[Instruction],
+    handlers: ChunkSeq[Catch],
+    starts: ChunkSeq[u64]
+}
+
+// Append validated guest functions to a running instance. Imported
+// functions alias the existing code and locals. Private functions and
+// branch addresses move into the combined program.
+pub fn append_callbacks(
+    in bytes: Slice[u8],
+    in guest: Module,
+    in aliases: Slice[u64],
+    inout owner.{functions, locals, types, type_values, globals, tables}: Module,
+    inout program: Program
+) eff [Fail[u64]] {
+    let first = owner.functions.len();
+    if guest.seed.objects.len() > 0 {
+        return Fail::raise(LINK_ERROR);
+    }
+    let base = owner.locals.len();
+    let offset = program.code.len();
+    let mut code = validate_bodies(in bytes, in guest, aliases.len());
+    let prior = program.handlers.len();
+    require(prior +% code.handlers.len() <= MAX_OPS);
+    require(first +% guest.functions.len() <= MAX_FUNCTIONS);
+    require(base +% guest.locals.len() <= MAX_MODULE_LOCALS);
+    require(offset +% code.code.len() <= MAX_OPS);
+    let mut callbacks = ChunkSeq::new[Function]();
+    let mut imported = ChunkSeq::new[u64]();
+    let mut table_slots = ChunkSeq::new[u64]();
+    let mut next = owner.tables.len();
+    for i in 0..guest.tables.len() {
+        let t = table_at(in guest.tables.as_slice(), i);
+        if t.owner == NO_START {
+            table_slots.push(next);
+            next = next +% 1;
+        } else {
+            table_slots.push(t.owner);
+        }
+    }
+    let mut mapped = type_map(
+        in guest.types.as_slice(),
+        in guest.type_values.as_slice(),
+        in owner.types.as_slice(),
+        in owner.type_values.as_slice()
+    );
+    let mut additions = ChunkSeq::new[Signature]();
+    let mut values = ChunkSeq::new[u8]();
+    plan_types(
+        in guest,
+        owner.types.len(),
+        owner.type_values.len(),
+        inout mapped,
+        inout additions,
+        inout values
+    );
+    for i in 0..guest.functions.len() {
+        let mut f = function_at(in guest, i);
+        if i < aliases.len() {
+            let slot = aliases.try_get(i).unwrap_or(NO_START);
+            let pc = program.starts.try_get(slot).unwrap_or(NO_START);
+            require(pc != NO_START);
+            imported.push(pc);
+        } else {
+            f.base = f.base +% base;
+        }
+        f.signature.canonical = mapped.try_get(f.signature.canonical).unwrap_or(NO_START);
+        // Keep private tuple result kinds available to the host ABI.
+        let result_offset = owner.type_values.len();
+        f.signature.returns.pos = f.signature.returns.pos +% result_offset;
+        f.signature.returns.end = f.signature.returns.end +% result_offset;
+        callbacks.push(f);
+    }
+    let mut labels: u64 = 0;
+    for i in 0..code.code.len() {
+        let mut inst = code.code.try_get(i).unwrap_or(instruction(TRAP));
+        inst.reference = mapped_kind(inst.reference, inst.reference, in mapped.as_slice());
+        let op = inst.op;
+        if (op == THROW || op == THROW_REF || op == CALL || op == CALL_INDIRECT || op == CALL_REF)
+            && inst.end > 0
+        {
+            inst.end = inst.end +% prior;
+        }
+        if labels > 0 {
+            inst.arg = inst.arg +% offset;
+            labels = labels -% 1;
+        } else if op == BR_TABLE {
+            labels = inst.arg +% 1;
+        } else if op == BR || op == BR_IF || op == BR_ON_NULL || op == BR_ON_NON_NULL {
+            inst.arg = inst.arg +% offset;
+        } else if op == IF || op == BLOCK || op == TRY_TABLE || op == LOOP || op == ELSE {
+            inst.end = inst.end +% offset;
+            if op == IF {
+                inst.arg = inst.arg +% offset;
+            }
+        } else if op == CALL || op == RETURN_CALL || op == REF_FUNC {
+            inst.arg = inst.arg +% first;
+        } else if op == GLOBAL_GET || op == GLOBAL_SET {
+            inst.arg = attached_global(inst.arg, guest.globals.len(), owner.globals.len());
+        } else if (op == GC_PREFIX
+            && (inst.arg == ARRAY_INIT_DATA
+                || inst.arg == ARRAY_INIT_ELEM
+                || inst.arg == ARRAY_NEW_DATA
+                || inst.arg == ARRAY_NEW_ELEM))
+            || (op == MISC_PREFIX && (inst.arg == MEM_INIT || inst.arg == DATA_DROP))
+        {
+            Fail::raise(LINK_ERROR);
+        } else if op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT {
+            let kind = mapped.try_get(inst.arg).unwrap_or(NO_START);
+            if kind == NO_START {
+                Fail::raise(LINK_ERROR);
+            }
+            inst.arg = kind;
+            inst.height = table_slots.try_get(inst.height).unwrap_or(NO_START);
+        } else if op == TABLE_GET
+            || op == TABLE_SET
+            || (op == MISC_PREFIX && inst.arg >= TABLE_COPY && inst.arg <= TABLE_FILL)
+        {
+            inst.height = table_slots.try_get(inst.height).unwrap_or(NO_START);
+            if op == MISC_PREFIX && inst.arg == TABLE_COPY {
+                inst.end = table_slots.try_get(inst.end).unwrap_or(NO_START);
+            }
+        } else if op == RESUME
+            || op == SUSPEND
+            || op == CONT_NEW
+            || (op == MISC_PREFIX && (inst.arg == TABLE_INIT || inst.arg == ELEM_DROP))
+        {
+            Fail::raise(LINK_ERROR);
+        }
+        code.code.try_set(i, inst);
+    }
+    // All checks are complete. No partial installation on a validation error.
+    for i in 0..code.handlers.len() {
+        if let Option::Some(mut arm) = code.handlers.try_get(i) {
+            arm.opener = arm.opener +% offset;
+            if arm.next > 0 {
+                arm.next = arm.next +% prior;
+            }
+            program.handlers.push(arm);
+        }
+    }
+    owner.functions.extend(in callbacks.as_slice());
+    owner.locals.extend(in guest.locals.as_slice());
+    owner.types.extend(in additions.as_slice());
+    owner.type_values.extend(in values.as_slice());
+    program.starts.extend(in imported.as_slice());
+    for i in 0..code.starts.len() {
+        program.starts.push(offset +% code.starts.try_get(i).unwrap_or(0));
+    }
+    program.code.extend(in code.code.as_slice());
+}
+
+// The reader numbers imported mutable slots after the guest's own
+// globals. When attaching to a live owner, its globals come first.
+pub fn attached_global(slot: u64, guest_count: u64, owner_count: u64) -> u64 {
+    if slot < guest_count {
+        owner_count +% slot
+    } else {
+        slot -% guest_count
+    }
 }
 
 copy struct Frame {
     opener: u64,
     alternate: u64,
     base: u64,
-    result: u8,
+    marked: u64,
+    inputs: Cursor,
+    outputs: Cursor,
+    catches: u64,
+    handler: bool,
     dead: bool
+}
+
+pub copy struct Catch {
+    identity: u64,
+    opener: u64,
+    base: u64,
+    refer: bool,
+    next: u64
 }
 
 struct TypeState {
@@ -40,7 +263,16 @@ fn type_state() -> TypeState {
 }
 
 fn instruction(op: u8) -> Instruction {
-    Instruction { op, arg: 0, end: 0, height: 0, carry: false }
+    Instruction {
+        op,
+        reference: EMPTY,
+        memory: 0,
+        index_kind: I32,
+        arg: 0,
+        end: 0,
+        height: 0,
+        carry: 0
+    }
 }
 
 fn frame(in frames: Slice[Frame], depth: u64) -> Frame eff [Fail[u64]] {
@@ -56,13 +288,126 @@ fn take(inout types: ChunkSeq[u8], scope: Frame, expected: u8) -> u8 eff [Fail[u
     }
     require(types.len() > scope.base);
     let t = types.pop().unwrap_or(UNKNOWN);
-    require(t == UNKNOWN || expected == UNKNOWN || t == expected);
+    require(t == UNKNOWN || expected == UNKNOWN || subtype(t, expected));
     t
 }
 
-fn close(inout types: ChunkSeq[u8], scope: Frame) eff [Fail[u64]] {
-    if scope.result != EMPTY {
-        let _ = take(inout types, scope, scope.result);
+// A declared operand may name a supertype of the value on the stack.
+fn take_as(
+    in module: Module,
+    inout values: ChunkSeq[u8],
+    scope: Frame,
+    expected: u8
+) eff [Fail[u64]] {
+    let actual = take(inout values, scope, UNKNOWN);
+    require(actual == UNKNOWN || inherits(in module.types.as_slice(), actual, expected));
+}
+
+// Inline types retain their byte offset. The second position in a
+// vector result denotes its high word without consuming another byte.
+fn group_type(in bytes: Slice[u8], in module: Module, pos: u64) -> u8 eff [Fail[u64]] {
+    if pos < INLINE_TYPE {
+        return match module.type_values.try_get(pos -% module.type_base) {
+            Option::Some(kind) => kind,
+            Option::None => Fail::raise(INVALID),
+        };
+    }
+    let offset = pos -% INLINE_TYPE;
+    if offset % VECTOR_WORDS != 0 {
+        return HIGH_LANE;
+    }
+    let mut c = Cursor { pos: offset / VECTOR_WORDS, end: bytes.len() };
+    operand_type(in bytes, inout c, in module.types.as_slice())
+}
+
+fn refine(kind: u8) -> u8 eff [Fail[u64]] {
+    if kind == UNKNOWN {
+        return BOTTOM_REF;
+    }
+    require(ref_kind(kind));
+    non_null(kind)
+}
+
+fn matches_group(
+    in bytes: Slice[u8],
+    in module: Module,
+    actual: Cursor,
+    expected: Cursor
+) -> bool eff [Fail[u64]] {
+    let count = actual.end -% actual.pos;
+    if count != expected.end -% expected.pos {
+        return false;
+    }
+    for i in 0..count {
+        let a = group_type(in bytes, in module, actual.pos +% i);
+        let b = group_type(in bytes, in module, expected.pos +% i);
+        if !inherits(in module.types.as_slice(), a, b) {
+            return false;
+        }
+    }
+    true
+}
+
+// A br_table can target different types at the same arity. Check
+// each label against the untouched operand stack before unwinding.
+fn branch_operands(
+    in bytes: Slice[u8],
+    in module: Module,
+    in values: Slice[u8],
+    scope: Frame,
+    label: Cursor
+) eff [Fail[u64]] {
+    let count = label.end -% label.pos;
+    let available = values.len() -% scope.base;
+    require(scope.dead || count <= available);
+    for i in 0..count {
+        if i == available {
+            return;
+        }
+        let t = values.try_get(values.len() -% i -% 1).unwrap_or(UNKNOWN);
+        let expected = group_type(in bytes, in module, label.end -% i -% 1);
+        require(t == UNKNOWN || inherits(in module.types.as_slice(), t, expected));
+    }
+}
+
+// Tuples use spans in the module's type section. Pop in reverse
+// operand order and preserve the declaration order when re-pushing.
+fn take_group(
+    in bytes: Slice[u8],
+    in module: Module,
+    inout types: ChunkSeq[u8],
+    scope: Frame,
+    group: Cursor
+) eff [Fail[u64]] {
+    for i in 0..group.end -% group.pos {
+        let expected = group_type(in bytes, in module, group.end -% i -% 1);
+        take_as(in module, inout types, scope, expected);
+    }
+}
+
+fn push_group(
+    in bytes: Slice[u8],
+    in module: Module,
+    inout types: ChunkSeq[u8],
+    group: Cursor
+) eff [Fail[u64]] {
+    require(types.len() +% group.end -% group.pos <= MAX_OPS);
+    for i in group.pos..group.end {
+        types.push(group_type(in bytes, in module, i));
+    }
+}
+
+fn close(
+    in bytes: Slice[u8],
+    in module: Module,
+    inout types: ChunkSeq[u8],
+    scope: Frame
+) eff [Fail[u64]] {
+    if scope.handler {
+        let _ = take(inout types, scope, CONT_REF);
+        let _ = take(inout types, scope, I32);
+    } else {
+        take_group(in bytes, in module, inout types, scope, scope.outputs);
     }
     require(types.len() == scope.base);
 }
@@ -76,12 +421,446 @@ fn unreachable(inout types: ChunkSeq[u8], inout frames: ChunkSeq[Frame], scope: 
     frames.try_set(frames.len() -% 1, stopped);
 }
 
-pub fn validate(in bytes: Slice[u8], in module: Module) -> ChunkSeq[Instruction] eff [Fail[u64]] {
-    let mut c = module.body;
-    let mut state = type_state();
+pub fn validate(in bytes: Slice[u8], in module: Module) -> Program eff [Fail[u64]] {
+    validate_bodies(in bytes, in module, 0)
+}
+
+pub fn validate_bodies(
+    in bytes: Slice[u8],
+    in module: Module,
+    first: u64
+) -> Program eff [Fail[u64]] {
     let mut code = ChunkSeq::new[Instruction]();
-    let result = module.signature.result;
-    state.scopes.push(Frame { opener: 0, alternate: 0, base: 0, result, dead: false });
+    let mut handlers = ChunkSeq::new[Catch]();
+    let mut starts = ChunkSeq::new[u64]();
+    for i in first..module.functions.len() {
+        starts.push(code.len());
+        validate_function(
+            in bytes,
+            in module,
+            function_at(in module, i),
+            inout code,
+            inout handlers
+        );
+    }
+    Program { code, handlers, starts }
+}
+
+// The primary library's code keeps its original branch offsets. Append
+// private functions and globals only after validating all consumer indices.
+pub fn link_program(
+    in bytes: Slice[u8],
+    inout module: Module,
+    in provider: Module,
+    in secondary: Option[FunctionLibrary],
+    in aliases: Slice[u64]
+) -> Program eff [Fail[u64]] {
+    if provider.imports.len() > 0
+        || provider.storage_exports.images.len() > 1
+        || provider.seed.objects.len() > 0
+        || provider.imported_memory
+        || (provider.memory && !module.shared_memory)
+        || provider.start != NO_START
+        || (provider.tables.len() > 0 && provider.functions.len() > 0)
+        || provider.segments.len() > 0
+        || provider.element_segments.len() > 0
+    {
+        return Fail::raise(LINK_ERROR);
+    }
+    let global_base = module.globals.len();
+    require(global_base +% provider.globals.len() <= MAX_GLOBALS);
+    let mut program = validate(in bytes, in provider);
+    let mapped = type_map(
+        in provider.types.as_slice(),
+        in provider.type_values.as_slice(),
+        in module.types.as_slice(),
+        in module.type_values.as_slice()
+    );
+    let first_private = module.functions.len();
+    require(first_private +% provider.functions.len() <= MAX_FUNCTIONS);
+    for i in 0..program.code.len() {
+        if let Option::Some(mut item) = program.code.try_get(i) {
+            if item.reference != EMPTY {
+                item.reference = mapped_kind(item.reference, item.reference, in mapped.as_slice());
+                program.code.try_set(i, item);
+            }
+            // Both direct calls and non-null function references address
+            // the provider's private slots, regardless of import order.
+            if item.op == CALL || item.op == RETURN_CALL || item.op == REF_FUNC {
+                let mut relocated = item;
+                relocated.arg = item.arg +% first_private;
+                program.code.try_set(i, relocated);
+            } else if item.op == GLOBAL_GET || item.op == GLOBAL_SET {
+                let mut relocated = item;
+                relocated.arg = item.arg +% global_base;
+                program.code.try_set(i, relocated);
+            } else if item.op == SUSPEND || item.op == RESUME {
+                return Fail::raise(LINK_ERROR);
+            }
+        }
+    }
+    let offset = module.locals.len();
+    require(offset +% provider.locals.len() <= MAX_MODULE_LOCALS);
+    module.locals.extend(in provider.locals.as_slice());
+    let mut starts = ChunkSeq::new[u64]();
+    for i in 0..aliases.len() {
+        starts.push(NO_START);
+    }
+    for i in aliases.len()..first_private {
+        starts.push(program.code.len());
+        validate_function(
+            in bytes,
+            in module,
+            function_at(in module, i),
+            inout program.code,
+            inout program.handlers
+        );
+    }
+    for i in 0..provider.globals.len() {
+        if let Option::Some(mut g) = provider.globals.try_get(i) {
+            if !scalar(g.kind) && g.kind != V128 && !subtype(g.kind, EXTERNREF) {
+                if !subtype(g.kind, FUNCREF) {
+                    return Fail::raise(LINK_ERROR);
+                }
+                if g.value != 0 {
+                    g.value = g.value +% first_private;
+                }
+            }
+            g.slot = global_base +% i;
+            module.globals.push(g);
+        }
+    }
+    for i in 0..provider.functions.len() {
+        let mut f = function_at(in provider, i);
+        f.base = f.base +% offset;
+        // A returned reference can enter a consumer table. Type indices
+        // from the provider have no meaning at a consumer call_indirect.
+        f.signature.canonical = mapped.try_get(f.signature.canonical).unwrap_or(NO_START);
+        module.functions.push(f);
+    }
+    starts.extend(in program.starts.as_slice());
+    swap(inout program.starts, inout starts);
+    if let Option::Some(extra) = secondary {
+        let no_imports = ChunkSeq::new[u64]();
+        append_callbacks(
+            in bytes,
+            in extra.module,
+            in no_imports.as_slice(),
+            inout module,
+            inout program
+        );
+    }
+    // Each import retains its own declared type and points at its
+    // library's validated code and locals, including repeated imports.
+    for i in 0..aliases.len() {
+        let target = first_private +% aliases.try_get(i).unwrap_or(NO_START);
+        let mut f = function_at(in module, i);
+        f.base = function_at(in module, target).base;
+        module.functions.try_set(i, f);
+        let pc = program.starts.try_get(target).unwrap_or(NO_START);
+        require(pc != NO_START);
+        program.starts.try_set(i, pc);
+    }
+    program
+}
+
+fn tag_at(in module: Module, index: u64) -> Tag eff [Fail[u64]] {
+    match module.storage_exports.tag_info.try_get(index) {
+        Option::Some(t) => t,
+        Option::None => Fail::raise(INVALID),
+    }
+}
+
+fn yield_tag(in module: Module, index: u64) -> u64 eff [Fail[u64]] {
+    let t = tag_at(in module, index);
+    let sig = type_at(in module.types.as_slice(), t.signature);
+    require(
+        sig.arity == 1 && module.type_values.try_get(sig.params -% sig.base).unwrap_or(EMPTY) == I32
+    );
+    t.identity
+}
+
+// Catch entries are linked in source order and then to the enclosing
+// handler. Calls keep that head index with the return address. Zero
+// represents an empty chain so an attached program can relocate a chain
+// without changing the sentinel.
+fn catch_list(
+    in bytes: Slice[u8],
+    inout c: Cursor,
+    in module: Module,
+    in scopes: Slice[Frame],
+    in code: Slice[Instruction],
+    inout handlers: ChunkSeq[Catch]
+) -> u64 eff [Fail[u64]] {
+    let count = index(in bytes, inout c);
+    let pos = handlers.len();
+    let parent = frame(in scopes, 0).catches;
+    require(count <= MAX_OPS -% pos);
+    for i in 0..count {
+        let kind = read(in bytes, inout c);
+        let refer = kind == CATCH_REF || kind == CATCH_ALL_REF;
+        let mut payload = Cursor { pos: 0, end: 0 };
+        let identity = if kind == CATCH_TAG || kind == CATCH_REF {
+            let t = tag_at(in module, index(in bytes, inout c));
+            let sig = type_at(in module.types.as_slice(), t.signature);
+            payload = Cursor { pos: sig.params, end: sig.params +% sig.arity };
+            t.identity
+        } else {
+            require(kind == CATCH_ALL || kind == CATCH_ALL_REF);
+            NO_START
+        };
+        let target = frame(in scopes, index(in bytes, inout c));
+        let opening = code.try_get(target.opener).unwrap_or(instruction(TRAP));
+        let label = if opening.op == LOOP {
+            target.inputs
+        } else {
+            require(!target.handler);
+            target.outputs
+        };
+        let n = payload.end -% payload.pos;
+        let extra: u64 = if refer { 1 } else { 0 };
+        require(label.end -% label.pos == n +% extra);
+        for j in 0..n {
+            let actual = group_type(in bytes, in module, payload.pos +% j);
+            require(inherits(
+                in module.types.as_slice(),
+                actual,
+                group_type(in bytes, in module, label.pos +% j)
+            ));
+        }
+        if refer {
+            require(subtype(non_null(EXNREF), group_type(in bytes, in module, label.pos +% n)));
+        }
+        let next = if i +% 1 == count {
+            parent
+        } else {
+            handlers.len() +% 1 +% 1
+        };
+        handlers.push(Catch { identity, opener: target.opener, base: target.base, refer, next });
+    }
+    if count > 0 { pos +% 1 } else { parent }
+}
+
+fn bind_memory(
+    in module: Module,
+    slot: u64,
+    inout inst.{memory, index_kind}: Instruction
+) -> u64 eff [Fail[u64]] {
+    let image = image_at(in module.storage_exports.images.as_slice(), slot);
+    inst.memory = area(image);
+    inst.index_kind = image.limits.index_kind;
+    image.limits.limit
+}
+
+fn memarg(
+    in bytes: Slice[u8],
+    in module: Module,
+    inout c: Cursor,
+    max_align: u64,
+    inout inst.{memory, index_kind, arg, end}: Instruction
+) eff [Fail[u64]] {
+    let mut align = index(in bytes, inout c);
+    let slot = if (align & MEMORY_INDEX_FLAG) != 0 {
+        align = align -% MEMORY_INDEX_FLAG;
+        index(in bytes, inout c)
+    } else {
+        0
+    };
+    require(align <= max_align);
+    let limit = bind_memory(in module, slot, inout inst);
+    inst.arg = address(in bytes, inout c, inst.index_kind);
+    let width = wrapping_shl_u64(1, wrapping_u32(max_align));
+    if inst.arg > limit || width > limit -% inst.arg {
+        inst.end = NO_START;
+    }
+}
+
+// Copies use the narrower of the two address types for their length.
+// Passive data and element segments always have i32 indices.
+fn take_range(inout values: ChunkSeq[u8], scope: Frame, dst: u8, src: u8) eff [Fail[u64]] {
+    let _ = take(inout values, scope, if src == I32 { I32 } else { dst });
+    let _ = take(inout values, scope, src);
+    let _ = take(inout values, scope, dst);
+}
+
+fn take_element(
+    in module: Module,
+    inout values: ChunkSeq[u8],
+    scope: Frame,
+    kind: u8
+) eff [Fail[u64]] {
+    if kind == V128 {
+        let _ = take(inout values, scope, HIGH_LANE);
+        let _ = take(inout values, scope, LOW_LANE);
+    } else {
+        take_as(in module, inout values, scope, unpacked(kind));
+    }
+}
+
+fn validate_array(
+    in bytes: Slice[u8],
+    inout c: Cursor,
+    in module: Module,
+    scope: Frame,
+    inout values: ChunkSeq[u8],
+    inout inst.{arg, height, end, carry, reference}: Instruction
+) eff [Fail[u64]] {
+    let sub = inst.arg;
+    let sig = type_at(in module.types.as_slice(), index(in bytes, inout c));
+    require(sig.result == ARRAY_TYPE);
+    let target = indexed_heap(sig);
+    let kind = field_type(sig, 0, in module.type_values.as_slice(), sub >= ARRAY_SET);
+    inst.end = widen_u64(kind);
+    if sub == ARRAY_NEW_DATA || sub == ARRAY_INIT_DATA {
+        inst.height = index(in bytes, inout c);
+        require(!ref_kind(kind) && module.counted && inst.height < module.segments.len());
+    } else if sub == ARRAY_NEW_ELEM || sub == ARRAY_INIT_ELEM {
+        inst.height = index(in bytes, inout c);
+        let segment = match module.element_segments.try_get(inst.height) {
+            Option::Some(s) => s,
+            Option::None => return Fail::raise(INVALID),
+        };
+        require(ref_kind(kind) && inherits(in module.types.as_slice(), segment.kind, kind));
+    }
+    if sub <= ARRAY_NEW_ELEM {
+        inst.reference = target;
+        if sub == ARRAY_NEW_FIXED {
+            inst.carry = index(in bytes, inout c);
+            require(inst.carry <= MAX_ARRAY_LENGTH);
+            for i in 0..inst.carry {
+                take_element(in module, inout values, scope, kind);
+            }
+        } else {
+            let _ = take(inout values, scope, I32);
+            if sub == ARRAY_NEW {
+                take_element(in module, inout values, scope, kind);
+            } else if sub == ARRAY_NEW_DEFAULT {
+                require(!ref_kind(kind) || non_null(kind) != kind);
+            } else {
+                let _ = take(inout values, scope, I32);
+            }
+        }
+        values.push(non_null(target));
+        return;
+    }
+    if sub >= ARRAY_FILL {
+        let _ = take(inout values, scope, I32);
+    }
+    if sub == ARRAY_SET || sub == ARRAY_FILL {
+        take_element(in module, inout values, scope, kind);
+    } else if sub == ARRAY_COPY {
+        let source = type_at(in module.types.as_slice(), index(in bytes, inout c));
+        require(source.result == ARRAY_TYPE);
+        require(inherits(
+            in module.types.as_slice(),
+            field_type(source, 0, in module.type_values.as_slice(), false),
+            kind
+        ));
+        let _ = take(inout values, scope, I32);
+        take_as(in module, inout values, scope, indexed_heap(source));
+    } else if sub == ARRAY_INIT_DATA || sub == ARRAY_INIT_ELEM {
+        let _ = take(inout values, scope, I32);
+    }
+    let _ = take(inout values, scope, I32);
+    take_as(in module, inout values, scope, target);
+    if sub >= ARRAY_GET && sub <= ARRAY_GET_U {
+        require((sub == ARRAY_GET) == (kind == unpacked(kind)));
+        if kind == V128 {
+            values.push(LOW_LANE);
+            values.push(HIGH_LANE);
+        } else {
+            values.push(unpacked(kind));
+        }
+    }
+}
+
+fn cast_branch(
+    in bytes: Slice[u8],
+    inout c: Cursor,
+    in module: Module,
+    scope: Frame,
+    in code: Slice[Instruction],
+    inout state: TypeState,
+    sub: u64
+) -> Instruction eff [Fail[u64]] {
+    let flags = read(in bytes, inout c);
+    require(flags <= (SOURCE_NULLABLE | TARGET_NULLABLE));
+    let branch = frame(in state.scopes.as_slice(), index(in bytes, inout c));
+    let mut source = function_heap_type(in bytes, inout c, in module.types.as_slice());
+    let mut target = function_heap_type(in bytes, inout c, in module.types.as_slice());
+    if (flags & SOURCE_NULLABLE) == 0 {
+        source = non_null(source);
+    }
+    if (flags & TARGET_NULLABLE) == 0 {
+        target = non_null(target);
+    }
+    require(inherits(in module.types.as_slice(), target, source));
+    take_as(in module, inout state.values, scope, source);
+    // A nullable successful cast already accounts for null. The
+    // failure path then carries a non-null reference.
+    let failure = if target == non_null(target) {
+        source
+    } else {
+        non_null(source)
+    };
+    let on_success = sub == BR_ON_CAST;
+    let mut result = instruction(BR_IF);
+    result.arg = branch.opener;
+    result.end = sub;
+    result.reference = target;
+    result.height = branch.base;
+    let mut label = if code.try_get(branch.opener).unwrap_or(instruction(TRAP)).op == LOOP {
+        branch.inputs
+    } else {
+        require(!branch.handler);
+        branch.outputs
+    };
+    require(label.pos < label.end);
+    result.carry = label.end -% label.pos;
+    label.end = label.end -% 1;
+    let expected = group_type(in bytes, in module, label.end);
+    let taken = if on_success { target } else { failure };
+    require(inherits(in module.types.as_slice(), taken, expected));
+    take_group(in bytes, in module, inout state.values, scope, label);
+    push_group(in bytes, in module, inout state.values, label);
+    state.values.push(if on_success { failure } else { target });
+    result
+}
+
+fn validate_function(
+    in bytes: Slice[u8],
+    in module: Module,
+    f: Function,
+    inout code: ChunkSeq[Instruction],
+    inout handlers: ChunkSeq[Catch]
+) eff [Fail[u64]] {
+    let mut c = f.body;
+    let mut state = type_state();
+    // A non-null local is readable after set or tee within this
+    // control path. A block exit or an else restores the prior set.
+    let mut assigned = ChunkSeq::new[bool]();
+    let mut writes = ChunkSeq::new[u64]();
+    let mut slots = ChunkSeq::new[u64]();
+    for i in 0..f.count {
+        let kind = module.locals.try_get(f.base +% i).unwrap_or(UNKNOWN);
+        if kind != HIGH_LANE {
+            slots.push(i);
+        }
+        assigned.push(i < f.signature.arity || !ref_kind(kind) || non_null(kind) != kind);
+    }
+    let empty = Cursor { pos: 0, end: 0 };
+    let root = code.len();
+    state.scopes.push(Frame {
+        opener: root,
+        alternate: 0,
+        base: 0,
+        marked: 0,
+        inputs: empty,
+        outputs: f.signature.returns,
+        catches: 0,
+        handler: false,
+        dead: false
+    });
     code.push(instruction(BLOCK));
     while c.pos < c.end {
         let pc = code.len();
@@ -89,34 +868,74 @@ pub fn validate(in bytes: Slice[u8], in module: Module) -> ChunkSeq[Instruction]
         let op = read(in bytes, inout c);
         let mut inst = instruction(op);
         let scope = frame(in state.scopes.as_slice(), 0);
-        if op == BLOCK || op == LOOP || op == IF {
+        if op == BLOCK || op == LOOP || op == IF || op == TRY_TABLE {
             if op == IF {
                 let _ = take(inout state.values, scope, I32);
             }
-            let t = read(in bytes, inout c);
-            require(t == EMPTY || t == I32 || t == I64);
+            let first = read(in bytes, inout c);
+            let mut inputs = empty;
+            let mut outputs = empty;
+            let mut handler = false;
+            let pos = INLINE_TYPE +% (c.pos -% 1) *% VECTOR_WORDS;
+            if scalar(first) || reference(first) || first == V128 {
+                let words = if first == V128 { VECTOR_WORDS } else { 1 };
+                outputs = Cursor { pos, end: pos +% words };
+            } else if first == REF || first == NULLABLE_REF_TYPE {
+                outputs = Cursor { pos, end: pos +% 1 };
+                let _ = function_heap_type(in bytes, inout c, in module.types.as_slice());
+            } else if first != EMPTY {
+                c.pos = c.pos -% 1;
+                let ty = leb(in bytes, inout c, TYPE_INDEX_BITS, true);
+                let sig = type_at(in module.types.as_slice(), ty);
+                require(
+                    sig.result != CONT_TYPE && sig.result != ARRAY_TYPE && sig.result != STRUCT_TYPE
+                );
+                inputs = Cursor { pos: sig.params, end: sig.params +% sig.arity };
+                outputs = sig.returns;
+                handler = sig.result == YIELD_PAIR;
+            }
             require(state.scopes.len() < MAX_NESTING);
+            let catches = if op == TRY_TABLE {
+                catch_list(
+                    in bytes,
+                    inout c,
+                    in module,
+                    in state.scopes.as_slice(),
+                    in code.as_slice(),
+                    inout handlers
+                )
+            } else {
+                scope.catches
+            };
+            take_group(in bytes, in module, inout state.values, scope, inputs);
             state.scopes.push(Frame {
                 opener: pc,
                 alternate: 0,
                 base: state.values.len(),
-                result: t,
+                marked: writes.len(),
+                inputs,
+                outputs,
+                catches,
+                handler,
                 dead: false
             });
+            push_group(in bytes, in module, inout state.values, inputs);
         } else if op == ELSE || op == END {
-            close(inout state.values, scope);
+            close(in bytes, in module, inout state.values, scope);
+            while writes.len() > scope.marked {
+                let id = writes.pop().unwrap_or(f.count);
+                assigned.try_set(id, false);
+            }
             let _ = state.scopes.pop();
             let mut opening = code.try_get(scope.opener).unwrap_or(instruction(TRAP));
             if op == ELSE {
                 require(opening.op == IF && scope.alternate == 0);
                 opening.arg = pc +% 1;
-                state.scopes.push(Frame {
-                    opener: scope.opener,
-                    alternate: pc,
-                    base: scope.base,
-                    result: scope.result,
-                    dead: false
-                });
+                let mut alternate = scope;
+                alternate.alternate = pc;
+                alternate.dead = false;
+                state.scopes.push(alternate);
+                push_group(in bytes, in module, inout state.values, scope.inputs);
             } else {
                 opening.end = pc +% 1;
                 if scope.alternate != 0 {
@@ -124,88 +943,558 @@ pub fn validate(in bytes: Slice[u8], in module: Module) -> ChunkSeq[Instruction]
                     other.end = pc +% 1;
                     code.try_set(scope.alternate, other);
                 } else if opening.op == IF {
-                    require(scope.result == EMPTY);
+                    require(matches_group(in bytes, in module, scope.inputs, scope.outputs));
                     opening.arg = opening.end;
                 }
-                if scope.result != EMPTY {
-                    state.values.push(scope.result);
+                if scope.handler {
+                    state.values.push(I32);
+                    state.values.push(CONT_REF);
+                } else {
+                    push_group(in bytes, in module, inout state.values, scope.outputs);
                 }
             }
             code.try_set(scope.opener, opening);
-        } else if op == BR || op == BR_IF {
-            let depth = index(in bytes, inout c);
-            let target = frame(in state.scopes.as_slice(), depth);
-            if op == BR_IF {
+        } else if op == BR
+            || op == BR_IF
+            || op == BR_TABLE
+            || op == BR_ON_NULL
+            || op == BR_ON_NON_NULL
+        {
+            let mut refined = UNKNOWN;
+            if op == BR_ON_NULL || op == BR_ON_NON_NULL {
+                let kind = take(inout state.values, scope, UNKNOWN);
+                refined = refine(kind);
+            } else if op != BR {
                 let _ = take(inout state.values, scope, I32);
             }
-            inst.arg = target.opener;
-            inst.height = target.base;
-            let opening = code.try_get(target.opener).unwrap_or(instruction(TRAP));
-            if opening.op != LOOP && target.result != EMPTY {
-                inst.carry = true;
-                let _ = take(inout state.values, scope, target.result);
-                if op == BR_IF {
-                    state.values.push(target.result);
+            // Table entries follow the dispatch instruction, default last.
+            // Each target must accept the same operand tuple.
+            let mut count: u64 = 1;
+            if op == BR_TABLE {
+                inst.arg = index(in bytes, inout c);
+                count = inst.arg +% 1;
+                require(count < MAX_OPS -% pc);
+                code.push(inst);
+            }
+            let mut label = empty;
+            for i in 0..count {
+                let depth = index(in bytes, inout c);
+                let target = frame(in state.scopes.as_slice(), depth);
+                let opening = code.try_get(target.opener).unwrap_or(instruction(TRAP));
+                let t = if opening.op == LOOP {
+                    target.inputs
+                } else {
+                    require(!target.handler);
+                    target.outputs
+                };
+                if i > 0 {
+                    require(label.end -% label.pos == t.end -% t.pos);
+                }
+                if i +% 1 < count {
+                    branch_operands(in bytes, in module, in state.values.as_slice(), scope, t);
+                }
+                label = t;
+                inst.arg = target.opener;
+                inst.height = target.base;
+                inst.carry = t.end -% t.pos;
+                if op == BR_TABLE {
+                    code.push(inst);
                 }
             }
-            if op == BR {
+            if op == BR_ON_NON_NULL {
+                require(label.pos < label.end);
+                label.end = label.end -% 1;
+                let expected = group_type(in bytes, in module, label.end);
+                require(
+                    ref_kind(expected) && inherits(in module.types.as_slice(), refined, expected)
+                );
+            }
+            take_group(in bytes, in module, inout state.values, scope, label);
+            if op == BR_IF || op == BR_ON_NULL || op == BR_ON_NON_NULL {
+                push_group(in bytes, in module, inout state.values, label);
+                if op == BR_ON_NULL {
+                    state.values.push(refined);
+                }
+            } else {
                 unreachable(inout state.values, inout state.scopes, scope);
             }
+            if op == BR_TABLE {
+                continue;
+            }
+        } else if op == THROW || op == THROW_REF {
+            inst.end = scope.catches;
+            if op == THROW {
+                let t = tag_at(in module, index(in bytes, inout c));
+                let sig = type_at(in module.types.as_slice(), t.signature);
+                let payload = Cursor { pos: sig.params, end: sig.params +% sig.arity };
+                take_group(in bytes, in module, inout state.values, scope, payload);
+                inst.arg = t.identity;
+                inst.carry = sig.arity;
+            } else {
+                let _ = take(inout state.values, scope, EXNREF);
+            }
+            unreachable(inout state.values, inout state.scopes, scope);
         } else if op == RETURN || op == TRAP {
-            if op == RETURN && result != EMPTY {
-                let _ = take(inout state.values, scope, result);
+            if op == RETURN {
+                take_group(in bytes, in module, inout state.values, scope, f.signature.returns);
             }
             unreachable(inout state.values, inout state.scopes, scope);
         } else if op == GET || op == SET || op == TEE {
-            inst.arg = index(in bytes, inout c);
-            let t = module.locals.try_get(inst.arg).unwrap_or(UNKNOWN);
+            inst.arg = slots.try_get(index(in bytes, inout c)).unwrap_or(f.count);
+            require(inst.arg < f.count);
+            let t = module.locals.try_get(f.base +% inst.arg).unwrap_or(UNKNOWN);
             require(t != UNKNOWN);
+            if t == V128 {
+                inst.carry = 1;
+            }
             if op != GET {
-                let _ = take(inout state.values, scope, t);
+                if t == V128 {
+                    let _ = take(inout state.values, scope, HIGH_LANE);
+                }
+                take_as(in module, inout state.values, scope, t);
+                if !assigned.try_get(inst.arg).unwrap_or(false) {
+                    assigned.try_set(inst.arg, true);
+                    writes.push(inst.arg);
+                }
+            } else {
+                require(assigned.try_get(inst.arg).unwrap_or(false));
             }
             if op != SET {
                 state.values.push(t);
+                if t == V128 {
+                    state.values.push(HIGH_LANE);
+                }
             }
-        } else if op == CALL {
+        } else if op == GLOBAL_GET || op == GLOBAL_SET {
+            inst.arg = index(in bytes, inout c);
+            let g = match module.globals.try_get(inst.arg) {
+                Option::Some(entry) => entry,
+                Option::None => return Fail::raise(INVALID),
+            };
+            inst.arg = g.slot;
+            if g.kind == V128 {
+                inst.carry = 1;
+            }
+            if op == GLOBAL_GET {
+                state.values.push(g.kind);
+                if g.kind == V128 {
+                    state.values.push(HIGH_LANE);
+                }
+            } else {
+                require(g.mutable);
+                if g.kind == V128 {
+                    let _ = take(inout state.values, scope, HIGH_LANE);
+                }
+                take_as(in module, inout state.values, scope, g.kind);
+            }
+        } else if op == TABLE_GET || op == TABLE_SET {
+            inst.height = index(in bytes, inout c);
+            let t = table_at(in module.tables.as_slice(), inst.height);
+            if op == TABLE_SET {
+                take_as(in module, inout state.values, scope, t.kind);
+            }
+            let _ = take(inout state.values, scope, t.index_kind);
+            if op == TABLE_GET {
+                state.values.push(t.kind);
+            }
+        } else if op == REF_NULL {
+            let kind = function_heap_type(in bytes, inout c, in module.types.as_slice());
+            state.values.push(kind);
+        } else if op == REF_EQ {
+            let _ = take(inout state.values, scope, EQREF);
+            let _ = take(inout state.values, scope, EQREF);
+            state.values.push(I32);
+        } else if op == GC_PREFIX {
+            let sub = index(in bytes, inout c);
+            inst.arg = sub;
+            if sub == REF_I31 {
+                let _ = take(inout state.values, scope, I32);
+                state.values.push(non_null(I31REF));
+            } else if sub == STRUCT_NEW || sub == STRUCT_NEW_DEFAULT {
+                let sig = type_at(in module.types.as_slice(), index(in bytes, inout c));
+                require(sig.result == STRUCT_TYPE);
+                inst.carry = sig.arity / FIELD_PARTS;
+                inst.reference = indexed_heap(sig);
+                for i in 0..inst.carry {
+                    let field = inst.carry -% 1 -% i;
+                    let kind = field_type(sig, field, in module.type_values.as_slice(), false);
+                    if sub == STRUCT_NEW {
+                        take_as(in module, inout state.values, scope, unpacked(kind));
+                    } else {
+                        require(!ref_kind(kind) || non_null(kind) != kind);
+                    }
+                }
+                state.values.push(non_null(indexed_heap(sig)));
+            } else if sub >= STRUCT_GET && sub <= STRUCT_SET {
+                let sig = type_at(in module.types.as_slice(), index(in bytes, inout c));
+                require(sig.result == STRUCT_TYPE);
+                inst.height = index(in bytes, inout c);
+                let kind = field_type(
+                    sig,
+                    inst.height,
+                    in module.type_values.as_slice(),
+                    sub == STRUCT_SET
+                );
+                inst.end = widen_u64(kind);
+                if sub == STRUCT_SET {
+                    take_as(in module, inout state.values, scope, unpacked(kind));
+                }
+                take_as(in module, inout state.values, scope, indexed_heap(sig));
+                if sub != STRUCT_SET {
+                    require((sub == STRUCT_GET) == (unpacked(kind) == kind));
+                    state.values.push(unpacked(kind));
+                }
+            } else if sub >= ARRAY_NEW && sub <= ARRAY_INIT_ELEM && sub != ARRAY_LEN {
+                validate_array(in bytes, inout c, in module, scope, inout state.values, inout inst);
+            } else if sub == I31_GET_S || sub == I31_GET_U {
+                let _ = take(inout state.values, scope, I31REF);
+                state.values.push(I32);
+            } else if sub == ANY_CONVERT_EXTERN || sub == EXTERN_CONVERT_ANY {
+                let external = sub == EXTERN_CONVERT_ANY;
+                let from = if external { ANYREF } else { EXTERNREF };
+                let to = if external { EXTERNREF } else { ANYREF };
+                let kind = take(inout state.values, scope, from);
+                state.values.push(
+                    if non_null(kind) == kind {
+                        non_null(to)
+                    } else {
+                        to
+                    }
+                );
+            } else if sub == BR_ON_CAST || sub == BR_ON_CAST_FAIL {
+                inst = cast_branch(
+                    in bytes,
+                    inout c,
+                    in module,
+                    scope,
+                    in code.as_slice(),
+                    inout state,
+                    sub
+                );
+            } else if sub >= REF_TEST && sub <= REF_CAST_NULL {
+                let heap = function_heap_type(in bytes, inout c, in module.types.as_slice());
+                let top = hierarchy(heap);
+                inst.reference = if sub == REF_CAST || sub == REF_TEST {
+                    non_null(heap)
+                } else {
+                    heap
+                };
+                let _ = take(inout state.values, scope, top);
+                if sub == REF_TEST || sub == REF_TEST_NULL {
+                    state.values.push(I32);
+                } else {
+                    state.values.push(inst.reference);
+                }
+            } else {
+                require(sub == ARRAY_LEN);
+                let _ = take(inout state.values, scope, ARRAYREF);
+                state.values.push(I32);
+            }
+        } else if op == REF_IS_NULL || op == REF_AS_NON_NULL {
+            let kind = take(inout state.values, scope, UNKNOWN);
+            let refined = refine(kind);
+            state.values.push(if op == REF_IS_NULL { I32 } else { refined });
+        } else if op == REF_FUNC {
             let slot = index(in bytes, inout c);
-            inst.arg = module.imports.try_get(slot).unwrap_or(0);
-            require(inst.arg != 0);
-            let _ = take(inout state.values, scope, parameter(inst.arg));
-            let out_type = result_type(inst.arg);
-            if out_type != EMPTY {
-                state.values.push(out_type);
+            let local = slot -% module.imports.len();
+            require(module.declared.try_get(local).unwrap_or(false));
+            let sig = function_at(in module, local).signature;
+            inst.arg = slot +% 1;
+            state.values.push(function_ref(sig));
+        } else if op == CONT_NEW {
+            cont_type(in module.types.as_slice(), index(in bytes, inout c));
+            let kind = take(inout state.values, scope, UNKNOWN);
+            if kind != UNKNOWN {
+                require(kind >= NON_NULL_TYPED);
+                let sig = type_at(in module.types.as_slice(), widen_u64(kind & TYPE_INDEX_MASK));
+                require(sig.arity == 0 && sig.result == I32);
+            }
+            state.values.push(CONT_REF);
+        } else if op == SUSPEND {
+            inst.arg = yield_tag(in module, index(in bytes, inout c));
+            let _ = take(inout state.values, scope, I32);
+        } else if op == RESUME {
+            cont_type(in module.types.as_slice(), index(in bytes, inout c));
+            let _ = take(inout state.values, scope, NULLABLE_CONT);
+            let n = index(in bytes, inout c);
+            require(n <= 1);
+            if n == 1 {
+                require(read(in bytes, inout c) == ON_LABEL);
+                inst.arg = yield_tag(in module, index(in bytes, inout c));
+                let target = frame(in state.scopes.as_slice(), index(in bytes, inout c));
+                let opening = code.try_get(target.opener).unwrap_or(instruction(TRAP));
+                require(target.handler && opening.op != LOOP);
+                inst.end = target.opener;
+                inst.height = target.base;
+                inst.carry = 1;
+            }
+            state.values.push(I32);
+        } else if op == CALL_INDIRECT
+            || op == CALL
+            || op == RETURN_CALL
+            || op == RETURN_CALL_INDIRECT
+            || op == CALL_REF
+            || op == RETURN_CALL_REF
+        {
+            let indirect = op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT;
+            let by_ref = op == CALL_REF || op == RETURN_CALL_REF;
+            let tail = op == RETURN_CALL || op == RETURN_CALL_INDIRECT || op == RETURN_CALL_REF;
+            if !tail {
+                inst.end = scope.catches;
+            }
+            inst.arg = index(in bytes, inout c);
+            if !indirect && !by_ref && inst.arg < module.imports.len() {
+                let symbol = module.imports.try_get(inst.arg).unwrap_or(0);
+                let arity = parameters(symbol);
+                for p in 0..arity {
+                    let _ = take(inout state.values, scope, parameter(symbol, arity -% p -% 1));
+                }
+                let t = result_type(symbol);
+                if tail {
+                    require(f.signature.result == t);
+                } else if t != EMPTY {
+                    state.values.push(t);
+                }
+            } else {
+                let sig = if indirect || by_ref {
+                    let target = type_at(in module.types.as_slice(), inst.arg);
+                    require(
+                        target.result != CONT_TYPE
+                            && target.result != ARRAY_TYPE
+                            && target.result != STRUCT_TYPE
+                            && target.result != YIELD_PAIR
+                    );
+                    if by_ref {
+                        require(target.canonical <= widen_u64(TYPE_INDEX_MASK));
+                        take_as(
+                            in module,
+                            inout state.values,
+                            scope,
+                            TYPED_FUNC | wrapping_u8(target.canonical)
+                        );
+                    } else {
+                        inst.height = index(in bytes, inout c);
+                        let t = table_at(in module.tables.as_slice(), inst.height);
+                        require(subtype(t.kind, FUNCREF));
+                        let _ = take(inout state.values, scope, t.index_kind);
+                    }
+                    inst.arg = target.canonical;
+                    target
+                } else {
+                    function_at(in module, inst.arg -% module.imports.len()).signature
+                };
+                let inputs = Cursor { pos: sig.params, end: sig.params +% sig.arity };
+                take_group(in bytes, in module, inout state.values, scope, inputs);
+                if tail {
+                    require(matches_group(in bytes, in module, sig.returns, f.signature.returns));
+                    inst.carry = sig.arity;
+                } else {
+                    push_group(in bytes, in module, inout state.values, sig.returns);
+                }
+            }
+            if tail {
+                unreachable(inout state.values, inout state.scopes, scope);
+            }
+        } else if op == SIMD {
+            let sub = deterministic(index(in bytes, inout c));
+            inst.height = sub;
+            if sub == V128_CONST || sub == SHUFFLE {
+                require(c.end -% c.pos >= VECTOR_BYTES);
+                inst.arg = bytes.try_read_u64_le(c.pos).unwrap_or(0);
+                inst.end = bytes.try_read_u64_le(c.pos +% LANE_BYTES).unwrap_or(0);
+                if sub == SHUFFLE {
+                    for i in 0..VECTOR_BYTES {
+                        require(
+                            widen_u64(bytes.try_get(c.pos +% i).unwrap_or(0))
+                                < VECTOR_BYTES *% BINARY_INPUTS
+                        );
+                    }
+                    inst.carry = BINARY_INPUTS;
+                    for i in 0..BINARY_INPUTS {
+                        take_element(in module, inout state.values, scope, V128);
+                    }
+                }
+                c.pos = c.pos +% VECTOR_BYTES;
+            } else if splat(sub) {
+                let _ = take(inout state.values, scope, lane_type(sub));
+            } else if replace_lane(sub) {
+                inst.arg = widen_u64(read(in bytes, inout c));
+                require(valid_lane(sub -% 1, inst.arg));
+                let _ = take(inout state.values, scope, lane_type(sub));
+                take_element(in module, inout state.values, scope, V128);
+            } else if extract_lane(sub) {
+                inst.arg = widen_u64(read(in bytes, inout c));
+                require(valid_lane(sub, inst.arg));
+                let _ = take(inout state.values, scope, HIGH_LANE);
+                let _ = take(inout state.values, scope, LOW_LANE);
+                state.values.push(extract_type(sub));
+            } else if vector_memory(sub) {
+                let align = vector_alignment(sub);
+                memarg(in bytes, in module, inout c, align, inout inst);
+                if lane_memory(sub) {
+                    inst.carry = widen_u64(read(in bytes, inout c));
+                    require(inst.carry < wrapping_shr_u64(VECTOR_BYTES, wrapping_u32(align)));
+                }
+                if vector_store(sub) || lane_memory(sub) {
+                    let _ = take(inout state.values, scope, HIGH_LANE);
+                    let _ = take(inout state.values, scope, LOW_LANE);
+                }
+                let _ = take(inout state.values, scope, inst.index_kind);
+            } else {
+                inst.carry = if sub == SWIZZLE {
+                    BINARY_INPUTS
+                } else {
+                    integer_inputs(sub)
+                };
+                if inst.carry == 0 {
+                    inst.carry = float_inputs(sub);
+                }
+                if inst.carry == 0 {
+                    inst.carry = relaxed_inputs(sub);
+                }
+                require(inst.carry > 0);
+                if shift_input(sub) {
+                    let _ = take(inout state.values, scope, I32);
+                }
+                for operand in 0..inst.carry {
+                    let _ = take(inout state.values, scope, HIGH_LANE);
+                    let _ = take(inout state.values, scope, LOW_LANE);
+                }
+            }
+            if scalar_result(sub) {
+                state.values.push(I32);
+            } else if !vector_store(sub) && !extract_lane(sub) {
+                state.values.push(LOW_LANE);
+                state.values.push(HIGH_LANE);
             }
         } else if op == DROP {
-            let _ = take(inout state.values, scope, UNKNOWN);
-        } else if op == SELECT {
+            if take(inout state.values, scope, UNKNOWN) == HIGH_LANE {
+                let _ = take(inout state.values, scope, LOW_LANE);
+                inst.carry = 1;
+            }
+        } else if op == SELECT || op == SELECT_TYPED {
             let _ = take(inout state.values, scope, I32);
-            let b = take(inout state.values, scope, UNKNOWN);
-            let a = take(inout state.values, scope, b);
-            state.values.push(if b == UNKNOWN { a } else { b });
-        } else if op == CONST32 || op == CONST64 {
-            inst.arg = leb(
-                in bytes,
-                inout c,
-                if op == CONST32 { WORD_BITS } else { LONG_BITS },
-                true
-            );
-            state.values.push(if op == CONST32 { I32 } else { I64 });
+            let mut kind = UNKNOWN;
+            if op == SELECT_TYPED {
+                require(index(in bytes, inout c) == 1);
+                kind = operand_type(in bytes, inout c, in module.types.as_slice());
+                inst.op = SELECT;
+            }
+            let mut vector = kind == V128;
+            for i in 0..SELECT_VALUES {
+                if op == SELECT_TYPED {
+                    take_element(in module, inout state.values, scope, kind);
+                } else {
+                    let t = take(inout state.values, scope, kind);
+                    if t == HIGH_LANE {
+                        vector = true;
+                        let _ = take(inout state.values, scope, LOW_LANE);
+                    } else {
+                        require(t == UNKNOWN || scalar(t));
+                    }
+                    if t != UNKNOWN {
+                        kind = t;
+                    }
+                }
+            }
+            if vector {
+                inst.carry = 1;
+                state.values.push(LOW_LANE);
+                state.values.push(HIGH_LANE);
+            } else {
+                state.values.push(kind);
+            }
+        } else if op >= CONST32 && op <= F64_CONST {
+            inst.arg = constant(in bytes, inout c, op);
+            state.values.push(constant_type(op));
+        } else if op == MISC_PREFIX {
+            let sub = index(in bytes, inout c);
+            if sub < MEM_INIT {
+                inst.op = saturating_opcode(sub);
+                inst.arg = 1;
+                let _ = take(inout state.values, scope, convert_from(inst.op));
+                state.values.push(convert_to(inst.op));
+            } else if sub == ELEM_DROP || sub == TABLE_INIT {
+                inst.arg = sub;
+                inst.end = index(in bytes, inout c);
+                let segment = match module.element_segments.try_get(inst.end) {
+                    Option::Some(s) => s,
+                    Option::None => return Fail::raise(INVALID),
+                };
+                if sub == TABLE_INIT {
+                    inst.height = index(in bytes, inout c);
+                    let t = table_at(in module.tables.as_slice(), inst.height);
+                    require(inherits(in module.types.as_slice(), segment.kind, t.kind));
+                    take_range(inout state.values, scope, t.index_kind, I32);
+                }
+            } else if sub >= TABLE_COPY && sub <= TABLE_FILL {
+                inst.arg = sub;
+                inst.height = index(in bytes, inout c);
+                let t = table_at(in module.tables.as_slice(), inst.height);
+                if sub == TABLE_COPY {
+                    inst.end = index(in bytes, inout c);
+                    let src = table_at(in module.tables.as_slice(), inst.end);
+                    require(inherits(in module.types.as_slice(), src.kind, t.kind));
+                    take_range(inout state.values, scope, t.index_kind, src.index_kind);
+                } else if sub != TABLE_SIZE {
+                    let _ = take(inout state.values, scope, t.index_kind);
+                    take_as(in module, inout state.values, scope, t.kind);
+                }
+                if sub == TABLE_GROW || sub == TABLE_SIZE {
+                    state.values.push(t.index_kind);
+                } else if sub == TABLE_FILL {
+                    let _ = take(inout state.values, scope, t.index_kind);
+                }
+            } else {
+                require(sub <= MEM_FILL);
+                inst.arg = sub;
+                if sub == MEM_INIT || sub == DATA_DROP {
+                    inst.height = index(in bytes, inout c);
+                    require(module.counted && inst.height < module.segments.len());
+                }
+                if sub != DATA_DROP {
+                    let _ = bind_memory(in module, index(in bytes, inout c), inout inst);
+                    if sub == MEM_COPY {
+                        let src = image_at(
+                            in module.storage_exports.images.as_slice(),
+                            index(in bytes, inout c)
+                        );
+                        inst.end = area(src);
+                        take_range(
+                            inout state.values,
+                            scope,
+                            inst.index_kind,
+                            src.limits.index_kind
+                        );
+                    } else if sub == MEM_INIT {
+                        take_range(inout state.values, scope, inst.index_kind, I32);
+                    } else {
+                        let _ = take(inout state.values, scope, inst.index_kind);
+                        let _ = take(inout state.values, scope, I32);
+                        let _ = take(inout state.values, scope, inst.index_kind);
+                    }
+                }
+            }
+        } else if conversion(op) {
+            let _ = take(inout state.values, scope, convert_from(inst.op));
+            state.values.push(convert_to(inst.op));
         } else if is_unary(op) {
             let _ = take(inout state.values, scope, unary_input(op));
             state.values.push(unary_output(op));
-        } else if op == MEM_SIZE {
-            require(module.memory && read(in bytes, inout c) == 0);
-            state.values.push(I32);
-        } else if is_memory(op) {
-            require(module.memory);
-            require(index(in bytes, inout c) <= alignment(op));
-            inst.arg = index(in bytes, inout c);
-            if op >= STORE32 {
-                let _ = take(inout state.values, scope, if op == STORE64 { I64 } else { I32 });
+        } else if op == MEM_SIZE || op == MEM_GROW {
+            let _ = bind_memory(in module, index(in bytes, inout c), inout inst);
+            if op == MEM_GROW {
+                let _ = take(inout state.values, scope, inst.index_kind);
             }
-            let _ = take(inout state.values, scope, I32);
+            state.values.push(inst.index_kind);
+        } else if is_memory(op) {
+            memarg(in bytes, in module, inout c, alignment(op), inout inst);
+            if op >= STORE32 {
+                let _ = take(inout state.values, scope, memory_type(op));
+            }
+            let _ = take(inout state.values, scope, inst.index_kind);
             if op < STORE32 {
-                state.values.push(if op == LOAD64 { I64 } else { I32 });
+                state.values.push(memory_type(op));
             }
         } else if op != NOP {
             let t = binary_type(op);
@@ -213,10 +1502,19 @@ pub fn validate(in bytes: Slice[u8], in module: Module) -> ChunkSeq[Instruction]
             let _ = take(inout state.values, scope, t);
             state.values.push(if comparison(op) { I32 } else { t });
         }
+        if op == MEM_GROW || (op == MISC_PREFIX && inst.arg == TABLE_GROW) {
+            // Remember a literal delta for Wasmtime's small constant
+            // growth charge, which applies even when the grow fails.
+            if let Option::Some(previous) = code.try_get(pc -% 1) {
+                if previous.op == CONST32 || previous.op == CONST64 {
+                    inst.carry = previous.arg;
+                }
+            }
+        }
         code.push(inst);
-        if scope.opener == 0 && op == END {
+        if scope.opener == root && op == END {
             require(c.pos == c.end);
-            return code;
+            return;
         }
     }
     Fail::raise(INVALID)
