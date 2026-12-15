@@ -490,6 +490,24 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
         let reloc_aligned = align_up(payload.len(), FILE_ALIGNMENT);
         let reloc_offset = wrapping_add(payload_start, reloc_aligned);
         let first = next_reloc;
+        let mut section_relocs: u64 = 0;
+        for ordinal in first..reloc_count {
+            let record = wrapping_add(relocs_at, wrapping_mul(ordinal, RELOC_WORDS));
+            if field(in words, record, RELOC_SECTION) != index {
+                break;
+            }
+            section_relocs = wrapping_add(section_relocs, 1);
+        }
+        // More relocations than the 16-bit header count holds: the count
+        // saturates, the section is flagged, and a first record whose
+        // address field carries the true count (itself included) precedes them.
+        let overflow = section_relocs > MAX_U16;
+        if overflow {
+            pad_to(inout payload, reloc_aligned);
+            push32(inout payload, wrapping_u32(wrapping_add(section_relocs, 1)));
+            push32(inout payload, 0);
+            push16(inout payload, 0);
+        }
         for ordinal in first..reloc_count {
             let record = wrapping_add(relocs_at, wrapping_mul(ordinal, RELOC_WORDS));
             if field(in words, record, RELOC_SECTION) != index {
@@ -502,7 +520,6 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
             if zero_fill
                 || width == 0
                 || !fits(offset, width, size)
-                || wrapping_sub(ordinal, first) == MAX_U16
                 || !fits(
                     wrapping_add(payload_start, payload.len()),
                     RELOC_BYTES + FILE_ALIGNMENT,
@@ -515,7 +532,7 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
                 Option::Some(symbol) => symbol,
                 Option::None => return empty,
             };
-            if ordinal == first {
+            if ordinal == first && !overflow {
                 pad_to(inout payload, reloc_aligned);
             }
             push32(inout payload, wrapping_u32(offset));
@@ -537,9 +554,19 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
             }
         );
         push32(inout headers, 0);
-        push16(inout headers, wrapping_u16(count));
+        let header_count = if overflow {
+            MAX_U16
+        } else {
+            count
+        };
+        let header_flags = if overflow {
+            flags | SCN_RELOC_OVERFLOW
+        } else {
+            flags
+        };
+        push16(inout headers, wrapping_u16(header_count));
         push16(inout headers, 0);
-        push32(inout headers, wrapping_u32(flags));
+        push32(inout headers, wrapping_u32(header_flags));
     }
     if next_reloc != reloc_count {
         return empty;
