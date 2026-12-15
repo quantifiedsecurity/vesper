@@ -12,108 +12,103 @@
 // a checked source: the answer is the checker's diagnostics of those
 // components and the coverage the `vesper.recovery` metadata reports.
 //
-// Resource budgets that Rust measures over serialized Rust values (the AST
-// metadata and aggregate work) are not reproduced; a document over
-// `SCOPED_BOUND_BYTES`, or one that could reach them, is declined, as
-// publish.ves's `DOCUMENT_BOUND_BYTES` does for the checked snapshot.
+// The recovery parser's work allowance is reproduced exactly (tokens of the
+// document, and per complete declaration its tokens squared and four times its
+// bytes). The budgets Rust measures over serialized Rust values (the AST
+// metadata and the aggregate work) are bounded from above by tokens and bytes
+// instead: a document that could reach them is declined, never answered.
 use @vesper/ast::{
-    Ast, ItemNode, adt_at, arg_at, effect_decl_at, effect_node_at, effects_at, expr_at, field_at,
-    fn_node_at, list_at, list_len, none, param_at, pat_at, push_symbol, stmt_at, symbol_eq, item_at,
-    type_at, variant_at
+    Ast, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME, EX_TUPLE, EX_UNARY,
+    ItemNode, PAT_CONSTRUCTOR, TYPE_INFER, TYPE_NAMED, TYPE_TUPLE, adt_at, arg_at, effect_decl_at,
+    effect_node_at, effects_at, expr_at, field_at, fn_node_at, list_at, list_len, none, param_at,
+    pat_at, push_symbol, stmt_at, symbol_eq, item_at, type_at, variant_at
+};
+use @vesper/ast::generators::{
+    EX_ASSIGN, EX_INDEX, EX_MATCH, EX_STRUCT, PAT_BIND, PAT_TUPLE, STMT_LET
 };
 use @vesper/ast::lower::{lower_source};
+use @vesper/ast::merge::{ITEM_ADT, ITEM_EFFECT, ITEM_FUNCTION};
 use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/check-lower-input::{checked_all};
 use @vesper/editor-guard::{GUARD_UNKNOWN, ast_trip, editor_limits, unsupported_trip};
-use @vesper/lsp-features::{recovery_gate};
+use @vesper/front::kinds::{k_block_comment, k_comment, k_eof, k_lower, k_upper, k_whitespace};
+use @vesper/lsp-features::{
+    DAMAGED_FUNCTION, DUPLICATE_DECLARATION, INCOMPLETE_CONTEXT, KIND_EFFECT, KIND_ENUM,
+    KIND_FUNCTION, KIND_STRUCT, NO_REASON, OPAQUE_CONTEXT, RESERVED_DECLARATION, SITE_OPAQUE,
+    STATUS_COMPLETE, TOKEN_IDENTIFIER, TOKEN_TRIVIA, UNAVAILABLE_WORDS, UNSUPPORTED_CONTEXT, U_END,
+    U_REASON, U_START, recovery_gate
+};
 use @vesper/lsp-features::json::{put, put_string, put_u64};
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
 use self::lens::{put_word};
-use self::recovery::{CODE_WIDTH};
+use self::publish::{
+    DIAGNOSTIC_RECORD_BYTES, LABEL_RECORD_BYTES, MAX_DIAGNOSTICS, MAX_DIAGNOSTIC_BYTES
+};
+use self::recovery::{
+    CODE_WIDTH, DECLARATION_WORDS, DECL_KIND, DECL_STATUS, DIAGNOSTIC_END, DIAGNOSTIC_HEAD_WORDS,
+    DIAGNOSTIC_START, DIAGNOSTIC_TEXT_LEN, HEADER_DECLARATIONS, HEADER_DIAGNOSTICS, HEADER_LEAVES,
+    HEADER_NODES, HEADER_SITES, HEADER_STATUS, HEADER_WORDS, LEAF_WORDS, NODE_WORDS, NONE64,
+    NINE_DIGIT, NO_LIMIT_OVERRIDE, SITE_END, SITE_OWNER, SITE_START, SPAN_WORDS, TABLES_OK,
+    TABLE_EFFECT, TABLE_ENUM, TABLE_FUNCTION, TABLE_STRUCT, ZERO_DIGIT, number
+};
 
 const WORD_BYTES: u64 = 8;
-const NONE64: u64 = 18446744073709551615;
-const NO_LIMIT_OVERRIDE: u64 = 0;
 
-// The documents the analysis answers: the checked snapshot's bound.
-const SCOPED_BOUND_BYTES: u64 = 4096;
-// Serialized AST bytes per source byte, with margin (`analysis_bound_holds`
-// measures at most 21.4), and the work the aggregate budget leaves after the
-// parser's half: every component serializes the context and one function.
-const SERIALIZED_PER_BYTE: u64 = 24;
-const AGGREGATE_WORK: u64 = 2097152;
+// Serialized (serde_json) bytes of the AST items, bounded from above for the
+// aggregate budget and the module metadata limit: per item a fixed part (the
+// smallest item serializes to 314 bytes), per token that is not trivia and per
+// source byte (names and strings; serde_json writes a control character of a
+// string as six bytes, `\u0001`). Measured on every item of the repository's
+// packages and on dense expression shapes (at most 50 bytes per token, 33 on
+// random programs); the margin is at least 2.5x. The module and the lists the
+// components serialize add a wrapper.
+const SERIALIZED_PER_ITEM: u64 = 512;
+const SERIALIZED_PER_TOKEN: u64 = 128;
+const SERIALIZED_PER_BYTE: u64 = 6;
+const SERIALIZED_WRAPPER: u64 = 256;
+// The parser's failure Rust reports when the allowance runs out.
+const PARSER_FAILURE: Str = "complete_item_parse_unavailable";
+// The recovery parser's work: one unit per token of the document and per
+// byte, then per complete declaration one, its tokens times one more, and four
+// per byte (`Work::parse`). A count within this margin of the allowance is
+// declined (the lexer's end-of-input token is the only uncertainty).
+const PARSER_UNIT: u64 = 1;
+const PARSER_BYTE_FACTOR: u64 = 4;
+const PARSER_WORK_MARGIN: u64 = 16;
+// The aggregate budget the analysis draws on is what the gate leaves.
+// The budget units the walk charges: a `&str` per scope entry (copy) and per
+// binding (plus the binding's name), and the factor the check work multiplies
+// the walk by.
+const NAME_REF_BYTES: u64 = 16;
+const CHECK_WORK_FACTOR: u64 = 4;
 
-// `RecoveryLimits::default()` and `AnalysisLimits::default()`.
+// `RecoveryLimits::default()`; the analysis limits are @vesper/editor-guard's
+// `editor_limits()`.
 const MAX_SOURCE_BYTES: u64 = 131072;
-const MAX_AST_NODES: u64 = 2048;
-const MAX_TYPE_NODES: u64 = 2048;
-const MAX_DEPTH: u64 = 48;
-const MAX_IDENTIFIER_BYTES: u64 = 256;
-const MAX_PRINTED_TYPE_BYTES: u64 = 2048;
-const MAX_DIAGNOSTICS: u64 = 64;
-const MAX_DIAGNOSTIC_BYTES: u64 = 65536;
-const MAX_METADATA_BYTES: u64 = 524288;
 const MAX_FUNCTIONS: u64 = 64;
 const MAX_CONTEXT_ITEMS: u64 = 64;
 const MAX_WORK: u64 = 4194304;
 // `size_of::<Diagnostic>()` and `size_of::<DiagnosticLabel>()`.
-const DIAGNOSTIC_RECORD_BYTES: u64 = 112;
-const LABEL_RECORD_BYTES: u64 = 40;
 const DIGEST_BYTES: u64 = 32;
 
 // The tables' header, rows and declaration columns (`parse_editor_tables`).
-const TABLES_OK: u64 = 0;
-const HEADER_STATUS: u64 = 0;
-const HEADER_DECLARATIONS: u64 = 1;
-const HEADER_SITES: u64 = 2;
-const HEADER_LEAVES: u64 = 3;
-const HEADER_NODES: u64 = 4;
-const HEADER_DIAGNOSTICS: u64 = 5;
-const HEADER_WORDS: u64 = 6;
-const LEAF_WORDS: u64 = 4;
 const LEAF_KIND: u64 = 0;
 const LEAF_START: u64 = 1;
 const LEAF_END: u64 = 2;
-const NODE_WORDS: u64 = 4;
-const DIAGNOSTIC_HEAD_WORDS: u64 = 4;
-const DIAGNOSTIC_START: u64 = 1;
-const DIAGNOSTIC_END: u64 = 2;
-const DIAGNOSTIC_TEXT_LEN: u64 = 3;
-const DECLARATION_WORDS: u64 = 12;
-const DECL_KIND: u64 = 0;
 const DECL_NAME: u64 = 1;
 const DECL_SPAN: u64 = 3;
-const DECL_STATUS: u64 = 11;
-const SITE_START: u64 = 0;
-const SITE_END: u64 = 1;
 const SITE_KIND: u64 = 2;
-const SITE_OWNER: u64 = 3;
 const SITE_RECEIVER: u64 = 4;
 const SITE_ABSENT_WORDS: u64 = 5;
 const SITE_PROJECTIONS: u64 = 7;
-const SPAN_WORDS: u64 = 2;
 
 // The table's declaration kinds and the gate's tags for them.
-const TABLE_FUNCTION: u64 = 0;
-const TABLE_STRUCT: u64 = 1;
-const TABLE_ENUM: u64 = 2;
-const TABLE_EFFECT: u64 = 3;
+// What the gate reads as no named kind, site or token class.
 const GATE_OTHER: u64 = 4;
-const STATUS_COMPLETE: u64 = 0;
 const SITE_OPAQUE_LEXICAL: u64 = 3;
 const SITE_OPAQUE_MACRO: u64 = 4;
 const GATE_SITE_PLAIN: u64 = 0;
-const GATE_SITE_OPAQUE: u64 = 1;
 
-// The token kinds the gate classes (`k_*` of @vesper/front's kinds.ves).
-const TOKEN_WHITESPACE: u64 = 0;
-const TOKEN_COMMENT: u64 = 1;
-const TOKEN_BLOCK_COMMENT: u64 = 2;
-const TOKEN_UPPER: u64 = 3;
-const TOKEN_LOWER: u64 = 4;
-const TOKEN_EOF: u64 = 70;
-const CLASS_TRIVIA: u64 = 0;
-const CLASS_IDENTIFIER: u64 = 1;
 const CLASS_OTHER: u64 = 2;
 
 // The gate's answers: a refusal `E <reason>`, blocked `B`, open `O ...`.
@@ -121,17 +116,15 @@ const LETTER_E: u8 = 69;
 const LETTER_B: u8 = 66;
 const LETTER_O: u8 = 79;
 const REFUSAL_PREFIX_BYTES: u64 = 2;
-const UNAVAILABLE_WORDS: u64 = 3;
 // An analyzed function's words: its name span and its span.
 const ANALYZED_WORDS: u64 = 4;
+const ANALYZED_NAME_START: u64 = 0;
+const ANALYZED_NAME_END: u64 = 1;
+const ANALYZED_SPAN_START: u64 = 2;
+const ANALYZED_SPAN_END: u64 = 3;
 
-// `UnavailableReason`, in Rust's order; the gate answers the first six.
-const DAMAGED_FUNCTION: u64 = 0;
-const OPAQUE_CONTEXT: u64 = 1;
-const INCOMPLETE_CONTEXT: u64 = 2;
-const UNSUPPORTED_CONTEXT: u64 = 3;
-const DUPLICATE_DECLARATION: u64 = 4;
-const RESERVED_DECLARATION: u64 = 5;
+// `UnavailableReason`, in Rust's order; the gate answers the first six (its
+// constants are imported) and the walk the rest.
 const UNKNOWN_DEPENDENCY: u64 = 6;
 const GLOBAL_FUNCTION_DEPENDENCY: u64 = 7;
 const UNSUPPORTED_FUNCTION: u64 = 8;
@@ -140,9 +133,8 @@ const RECURSIVE_CONTEXT: u64 = 10;
 const AMBIGUOUS_CONTEXT: u64 = 11;
 const GUARD_UNSUPPORTED: u64 = 12;
 const INVALID_CONTEXT: u64 = 13;
-// No reason (the walk found nothing), and a failure Rust answers with a
-// resource error that this port does not reproduce.
-const NO_REASON: u64 = 255;
+// A failure Rust answers with a resource error that this port does not
+// reproduce (NO_REASON, the walk found nothing, is the gate's).
 const DECLINE: u64 = 254;
 
 // How `scoped_recovery` answers: it cannot (the caller keeps its fallback),
@@ -151,30 +143,6 @@ pub const SCOPED_DECLINED: u64 = 0;
 pub const SCOPED_UNAVAILABLE: u64 = 1;
 pub const SCOPED_ANALYZED: u64 = 2;
 
-// Node kinds of @vesper/ast.
-const ITEM_ADT: u8 = 1;
-const ITEM_FUNCTION: u8 = 2;
-const ITEM_EFFECT: u8 = 3;
-const TYPE_NAMED: u8 = 1;
-const TYPE_TUPLE: u8 = 2;
-const TYPE_INFER: u8 = 5;
-const EXPR_LITERAL: u8 = 1;
-const EXPR_NAME: u8 = 2;
-const EXPR_TUPLE: u8 = 3;
-const EXPR_STRUCT: u8 = 4;
-const EXPR_BLOCK: u8 = 5;
-const EXPR_CALL: u8 = 6;
-const EXPR_FIELD: u8 = 7;
-const EXPR_INDEX: u8 = 8;
-const EXPR_UNARY: u8 = 10;
-const EXPR_BINARY: u8 = 11;
-const EXPR_ASSIGN: u8 = 12;
-const EXPR_IF: u8 = 13;
-const EXPR_MATCH: u8 = 14;
-const PAT_BIND: u8 = 2;
-const PAT_TUPLE: u8 = 4;
-const PAT_CONSTRUCTOR: u8 = 5;
-const STMT_LET: u8 = 1;
 const PAIR_WORDS: u64 = 2;
 const PAIR_SECOND: u64 = 1;
 const COLON: u8 = 58;
@@ -268,16 +236,32 @@ fn declaration_end(in rows: ChunkSeq[u64], in t: Tables, d: u64) -> u64 {
 }
 
 fn token_class(kind: u64) -> u64 {
-    if kind == TOKEN_WHITESPACE
-        || kind == TOKEN_COMMENT
-        || kind == TOKEN_BLOCK_COMMENT
-        || kind == TOKEN_EOF
+    // The token kinds the gate classes, as @vesper/front's kinds.ves has them.
+    if kind == widen_u64(k_whitespace())
+        || kind == widen_u64(k_comment())
+        || kind == widen_u64(k_block_comment())
+        || kind == widen_u64(k_eof())
     {
-        CLASS_TRIVIA
-    } else if kind == TOKEN_UPPER || kind == TOKEN_LOWER {
-        CLASS_IDENTIFIER
+        TOKEN_TRIVIA
+    } else if kind == widen_u64(k_upper()) || kind == widen_u64(k_lower()) {
+        TOKEN_IDENTIFIER
     } else {
         CLASS_OTHER
+    }
+}
+
+// The gate's kind of a table declaration kind.
+fn gate_kind(kind: u64) -> u64 {
+    if kind == TABLE_FUNCTION {
+        KIND_FUNCTION
+    } else if kind == TABLE_STRUCT {
+        KIND_STRUCT
+    } else if kind == TABLE_ENUM {
+        KIND_ENUM
+    } else if kind == TABLE_EFFECT {
+        KIND_EFFECT
+    } else {
+        GATE_OTHER
     }
 }
 
@@ -291,14 +275,14 @@ fn put_span_words(inout o: ChunkSeq[u8], start: u64, end: u64) {
 fn gate_input(in bytes: Slice[u8], in rows: ChunkSeq[u64], in t: Tables) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
     put_word(inout o, MAX_SOURCE_BYTES);
-    put_word(inout o, MAX_AST_NODES);
-    put_word(inout o, MAX_TYPE_NODES);
-    put_word(inout o, MAX_DEPTH);
-    put_word(inout o, MAX_IDENTIFIER_BYTES);
-    put_word(inout o, MAX_PRINTED_TYPE_BYTES);
+    put_word(inout o, editor_limits().ast_nodes);
+    put_word(inout o, editor_limits().type_nodes);
+    put_word(inout o, editor_limits().depth);
+    put_word(inout o, editor_limits().identifier_bytes);
+    put_word(inout o, editor_limits().printed_type_bytes);
     put_word(inout o, MAX_DIAGNOSTICS);
     put_word(inout o, MAX_DIAGNOSTIC_BYTES);
-    put_word(inout o, MAX_METADATA_BYTES);
+    put_word(inout o, editor_limits().metadata_bytes);
     put_word(inout o, MAX_FUNCTIONS);
     put_word(inout o, MAX_CONTEXT_ITEMS);
     put_word(inout o, MAX_WORK);
@@ -332,14 +316,7 @@ fn gate_input(in bytes: Slice[u8], in rows: ChunkSeq[u64], in t: Tables) -> Chun
     put_word(inout o, t.declarations);
     for d in 0..t.declarations {
         let kind = declaration_word(in rows, in t, d, DECL_KIND);
-        put_word(
-            inout o,
-            if kind <= TABLE_EFFECT {
-                kind
-            } else {
-                GATE_OTHER
-            }
-        );
+        put_word(inout o, gate_kind(kind));
         put_word(inout o, declaration_word(in rows, in t, d, DECL_STATUS));
         put_span_words(
             inout o,
@@ -366,7 +343,7 @@ fn gate_input(in bytes: Slice[u8], in rows: ChunkSeq[u64], in t: Tables) -> Chun
         put_word(
             inout o,
             if kind == SITE_OPAQUE_LEXICAL || kind == SITE_OPAQUE_MACRO {
-                GATE_SITE_OPAQUE
+                SITE_OPAQUE
             } else {
                 GATE_SITE_PLAIN
             }
@@ -753,7 +730,7 @@ fn expand(
         return DECLINE;
     }
     remaining = wrapping_sub(remaining, 1);
-    if depth > MAX_DEPTH {
+    if depth > editor_limits().depth {
         return DECLINE;
     }
     if contains_symbol(in path, adt) {
@@ -804,7 +781,7 @@ fn expand(
 
 // `Context::validate`: the reason no function can be checked, or
 // `NO_REASON`, or `DECLINE`.
-fn validate(in a: Ast, in c: Context) -> u64 {
+fn validate(in a: Ast, in c: Context, inout cost: u64) -> u64 {
     let adts = sorted_order(in a, in adt_names(in a, in c));
     let mut variants = ChunkSeq::new[u32]();
     for k in 0..adts.len() {
@@ -873,7 +850,7 @@ fn validate(in a: Ast, in c: Context) -> u64 {
             }
         }
     }
-    let mut remaining = MAX_TYPE_NODES;
+    let mut remaining = editor_limits().type_nodes;
     for k in 0..adts.len() {
         let mut path = ChunkSeq::new[u32]();
         let adt = c.adts.try_get(adts.try_get(k).unwrap_or(0)).unwrap_or(0);
@@ -885,10 +862,18 @@ fn validate(in a: Ast, in c: Context) -> u64 {
             return RECURSIVE_CONTEXT;
         }
     }
+    // `Context::validate`'s nominal cost: the type nodes the expansion visited.
+    cost = wrapping_add(wrapping_sub(editor_limits().type_nodes, remaining), 1);
     NO_REASON
 }
 
 // ------------------------------------------------------------- the walk
+
+// `Walk::scope`: a scope copy charges its bindings' sizes.
+fn copied(in scope: ChunkSeq[u32], inout work: u64) -> ChunkSeq[u32] {
+    work = wrapping_add(work, wrapping_mul(scope.len(), NAME_REF_BYTES));
+    copy_scope(in scope)
+}
 
 fn copy_scope(in scope: ChunkSeq[u32]) -> ChunkSeq[u32] {
     let mut copy = ChunkSeq::new[u32]();
@@ -904,18 +889,31 @@ fn walk_pattern(
     in c: Context,
     p: u32,
     inout scope: ChunkSeq[u32],
-    inout remaining: u64
+    inout remaining: u64,
+    inout work: u64
 ) -> u64 {
     if remaining == 0 {
         return DECLINE;
     }
     remaining = wrapping_sub(remaining, 1);
+    work = wrapping_add(work, 1);
     let n = pat_at(in a, p);
     if n.kind == PAT_BIND {
-        scope.push(n.a);
+        // `scope.insert(n)` of a set: a name bound again is the same entry.
+        if !contains_symbol(in scope, n.a) {
+            scope.push(n.a);
+        }
+        work = wrapping_add(work, wrapping_add(NAME_REF_BYTES, name_bytes(in a, n.a).len()));
     } else if n.kind == PAT_TUPLE {
         for i in 0..list_len(in a, n.a) {
-            let r = walk_pattern(in a, in c, list_at(in a, n.a, i), inout scope, inout remaining);
+            let r = walk_pattern(
+                in a,
+                in c,
+                list_at(in a, n.a, i),
+                inout scope,
+                inout remaining,
+                inout work
+            );
             if r != NO_REASON {
                 return r;
             }
@@ -926,7 +924,7 @@ fn walk_pattern(
         }
         for i in 0..(list_len(in a, n.b) / PAIR_WORDS) {
             let child = list_at(in a, n.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_SECOND));
-            let r = walk_pattern(in a, in c, child, inout scope, inout remaining);
+            let r = walk_pattern(in a, in c, child, inout scope, inout remaining, inout work);
             if r != NO_REASON {
                 return r;
             }
@@ -941,9 +939,10 @@ fn visit(
     e: u32,
     inout scope: ChunkSeq[u32],
     depth: u64,
-    inout remaining: u64
+    inout remaining: u64,
+    inout work: u64
 ) -> u64 {
-    walk_expr(in a, in c, e, inout scope, wrapping_add(depth, 1), inout remaining)
+    walk_expr(in a, in c, e, inout scope, wrapping_add(depth, 1), inout remaining, inout work)
 }
 
 // `Walk::expr`: the first reason a function cannot be checked on its own.
@@ -953,20 +952,22 @@ fn walk_expr(
     e: u32,
     inout scope: ChunkSeq[u32],
     depth: u64,
-    inout remaining: u64
+    inout remaining: u64,
+    inout work: u64
 ) -> u64 {
     if remaining == 0 {
         return DECLINE;
     }
     remaining = wrapping_sub(remaining, 1);
-    if depth > MAX_DEPTH {
+    work = wrapping_add(work, 1);
+    if depth > editor_limits().depth {
         return DECLINE;
     }
     let n = expr_at(in a, e);
-    if n.kind == EXPR_LITERAL {
+    if n.kind == EX_LITERAL {
         return NO_REASON;
     }
-    if n.kind == EXPR_NAME {
+    if n.kind == EX_NAME {
         if !contains_symbol(in scope, n.a) && !constructor(in a, in c, n.a) {
             let global = contains_symbol(in c.functions, n.a);
             let reason = if global {
@@ -978,30 +979,38 @@ fn walk_expr(
         }
         return NO_REASON;
     }
-    if n.kind == EXPR_TUPLE {
+    if n.kind == EX_TUPLE {
         for i in 0..list_len(in a, n.a) {
-            let r = visit(in a, in c, list_at(in a, n.a, i), inout scope, depth, inout remaining);
+            let r = visit(
+                in a,
+                in c,
+                list_at(in a, n.a, i),
+                inout scope,
+                depth,
+                inout remaining,
+                inout work
+            );
             if r != NO_REASON {
                 return r;
             }
         }
         return NO_REASON;
     }
-    if n.kind == EXPR_STRUCT {
+    if n.kind == EX_STRUCT {
         if !constructor(in a, in c, n.a) {
             return UNKNOWN_DEPENDENCY;
         }
         for i in 0..(list_len(in a, n.b) / PAIR_WORDS) {
             let child = list_at(in a, n.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_SECOND));
-            let r = visit(in a, in c, child, inout scope, depth, inout remaining);
+            let r = visit(in a, in c, child, inout scope, depth, inout remaining, inout work);
             if r != NO_REASON {
                 return r;
             }
         }
         return NO_REASON;
     }
-    if n.kind == EXPR_BLOCK {
-        let mut inner = copy_scope(in scope);
+    if n.kind == EX_BLOCK {
+        let mut inner = copied(in scope, inout work);
         for i in 0..list_len(in a, n.a) {
             let s = stmt_at(in a, list_at(in a, n.a, i));
             if s.kind == STMT_LET {
@@ -1009,32 +1018,32 @@ fn walk_expr(
                 if r != NO_REASON {
                     return r;
                 }
-                let v = visit(in a, in c, s.value, inout inner, depth, inout remaining);
+                let v = visit(in a, in c, s.value, inout inner, depth, inout remaining, inout work);
                 if v != NO_REASON {
                     return v;
                 }
-                let p = walk_pattern(in a, in c, s.pat, inout inner, inout remaining);
+                let p = walk_pattern(in a, in c, s.pat, inout inner, inout remaining, inout work);
                 if p != NO_REASON {
                     return p;
                 }
             } else {
-                let v = visit(in a, in c, s.value, inout inner, depth, inout remaining);
+                let v = visit(in a, in c, s.value, inout inner, depth, inout remaining, inout work);
                 if v != NO_REASON {
                     return v;
                 }
             }
         }
         if n.b != none() {
-            return visit(in a, in c, n.b, inout inner, depth, inout remaining);
+            return visit(in a, in c, n.b, inout inner, depth, inout remaining, inout work);
         }
         return NO_REASON;
     }
-    if n.kind == EXPR_CALL {
+    if n.kind == EX_CALL {
         if list_len(in a, n.b) != 0 {
             return UNSUPPORTED_FUNCTION;
         }
         let callee = expr_at(in a, n.a);
-        if callee.kind != EXPR_NAME {
+        if callee.kind != EX_NAME {
             return UNSUPPORTED_FUNCTION;
         }
         if contains_symbol(in scope, callee.a) {
@@ -1051,63 +1060,71 @@ fn walk_expr(
         }
         for i in 0..list_len(in a, n.c) {
             let arg = arg_at(in a, list_at(in a, n.c, i));
-            let r = visit(in a, in c, arg.expr, inout scope, depth, inout remaining);
+            let r = visit(in a, in c, arg.expr, inout scope, depth, inout remaining, inout work);
             if r != NO_REASON {
                 return r;
             }
         }
         return NO_REASON;
     }
-    if n.kind == EXPR_FIELD {
-        return visit(in a, in c, n.a, inout scope, depth, inout remaining);
+    if n.kind == EX_FIELD {
+        return visit(in a, in c, n.a, inout scope, depth, inout remaining, inout work);
     }
-    if n.kind == EXPR_UNARY {
-        return visit(in a, in c, n.b, inout scope, depth, inout remaining);
+    if n.kind == EX_UNARY {
+        return visit(in a, in c, n.b, inout scope, depth, inout remaining, inout work);
     }
-    if n.kind == EXPR_INDEX {
-        let first = visit(in a, in c, n.a, inout scope, depth, inout remaining);
+    if n.kind == EX_INDEX {
+        let first = visit(in a, in c, n.a, inout scope, depth, inout remaining, inout work);
         if first != NO_REASON {
             return first;
         }
-        return visit(in a, in c, n.b, inout scope, depth, inout remaining);
+        return visit(in a, in c, n.b, inout scope, depth, inout remaining, inout work);
     }
-    if n.kind == EXPR_BINARY || n.kind == EXPR_ASSIGN {
-        let first = visit(in a, in c, n.b, inout scope, depth, inout remaining);
+    if n.kind == EX_BINARY || n.kind == EX_ASSIGN {
+        let first = visit(in a, in c, n.b, inout scope, depth, inout remaining, inout work);
         if first != NO_REASON {
             return first;
         }
-        return visit(in a, in c, n.c, inout scope, depth, inout remaining);
+        return visit(in a, in c, n.c, inout scope, depth, inout remaining, inout work);
     }
-    if n.kind == EXPR_IF {
-        let condition = visit(in a, in c, n.a, inout scope, depth, inout remaining);
+    if n.kind == EX_IF {
+        let condition = visit(in a, in c, n.a, inout scope, depth, inout remaining, inout work);
         if condition != NO_REASON {
             return condition;
         }
-        let mut then_scope = copy_scope(in scope);
-        let then = visit(in a, in c, n.b, inout then_scope, depth, inout remaining);
+        let mut then_scope = copied(in scope, inout work);
+        let then = visit(in a, in c, n.b, inout then_scope, depth, inout remaining, inout work);
         if then != NO_REASON {
             return then;
         }
         if n.c != none() {
-            let mut otherwise_scope = copy_scope(in scope);
-            return visit(in a, in c, n.c, inout otherwise_scope, depth, inout remaining);
+            let mut otherwise_scope = copied(in scope, inout work);
+            return visit(
+                in a,
+                in c,
+                n.c,
+                inout otherwise_scope,
+                depth,
+                inout remaining,
+                inout work
+            );
         }
         return NO_REASON;
     }
-    if n.kind == EXPR_MATCH {
-        let value = visit(in a, in c, n.a, inout scope, depth, inout remaining);
+    if n.kind == EX_MATCH {
+        let value = visit(in a, in c, n.a, inout scope, depth, inout remaining, inout work);
         if value != NO_REASON {
             return value;
         }
         for i in 0..(list_len(in a, n.b) / PAIR_WORDS) {
-            let mut inner = copy_scope(in scope);
+            let mut inner = copied(in scope, inout work);
             let pattern = list_at(in a, n.b, wrapping_mul(i, PAIR_WORDS));
             let body = list_at(in a, n.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_SECOND));
-            let p = walk_pattern(in a, in c, pattern, inout inner, inout remaining);
+            let p = walk_pattern(in a, in c, pattern, inout inner, inout remaining, inout work);
             if p != NO_REASON {
                 return p;
             }
-            let r = visit(in a, in c, body, inout inner, depth, inout remaining);
+            let r = visit(in a, in c, body, inout inner, depth, inout remaining, inout work);
             if r != NO_REASON {
                 return r;
             }
@@ -1119,7 +1136,7 @@ fn walk_expr(
 }
 
 // `Context::function`.
-fn walk_function(in a: Ast, in c: Context, f: u32) -> u64 {
+fn walk_function(in a: Ast, in c: Context, f: u32, inout work: u64) -> u64 {
     let node = fn_node_at(in a, f);
     if list_len(in a, node.generics) != 0 || node.body == none() {
         return UNSUPPORTED_FUNCTION;
@@ -1148,8 +1165,9 @@ fn walk_function(in a: Ast, in c: Context, f: u32) -> u64 {
     if scope.len() != list_len(in a, node.params) {
         return UNSUPPORTED_FUNCTION;
     }
-    let mut remaining = MAX_AST_NODES;
-    walk_expr(in a, in c, node.body, inout scope, 0, inout remaining)
+    work = wrapping_add(work, wrapping_mul(scope.len(), NAME_REF_BYTES));
+    let mut remaining = editor_limits().ast_nodes;
+    walk_expr(in a, in c, node.body, inout scope, 0, inout remaining, inout work)
 }
 
 // -------------------------------------------------------------- the answer
@@ -1177,15 +1195,15 @@ fn metadata_of(
         if k != 0 {
             put(inout o, in ",");
         }
-        let name_start = word_at(in analyzed, i);
-        let name_end = word_at(in analyzed, wrapping_add(i, 1));
+        let name_start = word_at(in analyzed, wrapping_add(i, ANALYZED_NAME_START));
+        let name_end = word_at(in analyzed, wrapping_add(i, ANALYZED_NAME_END));
         put(inout o, in "{\"name\":");
         put_string(inout o, in bytes[name_start..name_end]);
         put(inout o, in ",\"span\":");
         put_range(
             inout o,
-            word_at(in analyzed, wrapping_add(i, 2)),
-            word_at(in analyzed, wrapping_add(i, 3))
+            word_at(in analyzed, wrapping_add(i, ANALYZED_SPAN_START)),
+            word_at(in analyzed, wrapping_add(i, ANALYZED_SPAN_END))
         );
         put(inout o, in "}");
         i = wrapping_add(i, ANALYZED_WORDS);
@@ -1197,12 +1215,12 @@ fn metadata_of(
         }
         let at = wrapping_mul(k, UNAVAILABLE_WORDS);
         put(inout o, in "{\"reason\":\"");
-        put(inout o, in reason_text(word_at(in unavailable, at)));
+        put(inout o, in reason_text(word_at(in unavailable, wrapping_add(at, U_REASON))));
         put(inout o, in "\",\"span\":");
         put_range(
             inout o,
-            word_at(in unavailable, wrapping_add(at, 1)),
-            word_at(in unavailable, wrapping_add(at, 2))
+            word_at(in unavailable, wrapping_add(at, U_START)),
+            word_at(in unavailable, wrapping_add(at, U_END))
         );
         put(inout o, in "}");
     }
@@ -1296,10 +1314,124 @@ pub fn scoped_recovery(in text: Str, in rows: ChunkSeq[u64]) -> Scoped {
             metadata: metadata_of(in bytes, in analyzed, in unavailable)
         };
     }
-    if head != LETTER_O || bytes.len() > SCOPED_BOUND_BYTES {
+    if head != LETTER_O {
         return declined();
     }
-    open_analysis(in text, in rows, in t, sink unavailable)
+    let open = match gate_open(in answer.as_slice()) {
+        Option::Some(o) => o,
+        Option::None => return declined(),
+    };
+    open_analysis(in text, in rows, in t, sink unavailable, in open)
+}
+
+// The budgets an open gate leaves: the aggregate work (`O <left> <parser>`)
+// and the recovery parser's allowance.
+struct GateOpen {
+    left: u64,
+    parser: u64
+}
+
+fn gate_open(in answer: Slice[u8]) -> Option[GateOpen] {
+    let left_from = REFUSAL_PREFIX_BYTES;
+    let left_to = digits_end(in answer, left_from);
+    let parser_from = wrapping_add(left_to, 1);
+    let parser_to = digits_end(in answer, parser_from);
+    let left = match number(in answer, left_from, left_to) {
+        Option::Some(n) => n,
+        Option::None => return Option::None,
+    };
+    let parser = match number(in answer, parser_from, parser_to) {
+        Option::Some(n) => n,
+        Option::None => return Option::None,
+    };
+    Option::Some(GateOpen { left: left, parser: parser })
+}
+
+fn digits_end(in bytes: Slice[u8], from: u64) -> u64 {
+    let mut at = from;
+    while at < bytes.len() {
+        let b = bytes.try_get(at).unwrap_or(0);
+        if b < ZERO_DIGIT || b > NINE_DIGIT {
+            break;
+        }
+        at = wrapping_add(at, 1);
+    }
+    at
+}
+
+// What the complete declarations cost: the recovery parser's work, and the
+// serialized bytes of the context items and of the functions (an upper bound,
+// see `SERIALIZED_PER_TOKEN`).
+struct Costs {
+    parser: u64,
+    context: u64,
+    functions: u64,
+    function_count: u64
+}
+
+fn leaf_word(in rows: ChunkSeq[u64], in t: Tables, i: u64, column: u64) -> u64 {
+    word_at(in rows, wrapping_add(wrapping_add(t.leaf_at, wrapping_mul(i, LEAF_WORDS)), column))
+}
+
+fn declaration_costs(in rows: ChunkSeq[u64], in t: Tables, length: u64) -> Costs {
+    // The lexer's tokens: every leaf, and the end-of-input token the table
+    // may leave out.
+    let mut tokens = t.leaves;
+    let last = if t.leaves == 0 {
+        0
+    } else {
+        leaf_word(in rows, in t, wrapping_sub(t.leaves, 1), LEAF_KIND)
+    };
+    if t.leaves == 0 || last != widen_u64(k_eof()) {
+        tokens = wrapping_add(tokens, 1);
+    }
+    let mut costs = Costs {
+        parser: wrapping_add(wrapping_mul(length, PARSER_UNIT), wrapping_mul(tokens, PARSER_UNIT)),
+        context: 0,
+        functions: 0,
+        function_count: 0
+    };
+    let mut at: u64 = 0;
+    for d in 0..t.declarations {
+        if declaration_word(in rows, in t, d, DECL_STATUS) != STATUS_COMPLETE {
+            continue;
+        }
+        let start = declaration_start(in rows, in t, d);
+        let end = declaration_end(in rows, in t, d);
+        while at < t.leaves && leaf_word(in rows, in t, at, LEAF_START) < start {
+            at = wrapping_add(at, 1);
+        }
+        let mut all: u64 = 0;
+        let mut syntax: u64 = 0;
+        let mut k = at;
+        while k < t.leaves && leaf_word(in rows, in t, k, LEAF_END) <= end {
+            all = wrapping_add(all, 1);
+            if token_class(leaf_word(in rows, in t, k, LEAF_KIND)) != TOKEN_TRIVIA {
+                syntax = wrapping_add(syntax, 1);
+            }
+            k = wrapping_add(k, 1);
+        }
+        let span = wrapping_sub(end, start);
+        let parse = wrapping_add(
+            wrapping_mul(all, wrapping_add(all, 1)),
+            wrapping_mul(span, PARSER_BYTE_FACTOR)
+        );
+        costs.parser = wrapping_add(costs.parser, wrapping_add(PARSER_UNIT, parse));
+        let serialized = wrapping_add(
+            SERIALIZED_PER_ITEM,
+            wrapping_add(
+                wrapping_mul(syntax, SERIALIZED_PER_TOKEN),
+                wrapping_mul(span, SERIALIZED_PER_BYTE)
+            )
+        );
+        if declaration_word(in rows, in t, d, DECL_KIND) == TABLE_FUNCTION {
+            costs.functions = wrapping_add(costs.functions, serialized);
+            costs.function_count = wrapping_add(costs.function_count, 1);
+        } else {
+            costs.context = wrapping_add(costs.context, serialized);
+        }
+    }
+    costs
 }
 
 // The complete declarations of an open gate.
@@ -1307,14 +1439,14 @@ fn open_analysis(
     in text: Str,
     in rows: ChunkSeq[u64],
     in t: Tables,
-    sink unavailable: ChunkSeq[u64]
+    sink unavailable: ChunkSeq[u64],
+    in open: GateOpen
 ) -> Scoped {
     let bytes = text.as_bytes();
     let mut pending = unavailable;
     let mut keep_complete = ChunkSeq::new[u8]();
     let mut keep_context = ChunkSeq::new[u8]();
     let mut indices = ChunkSeq::new[u64]();
-    let mut functions: u64 = 0;
     for d in 0..t.declarations {
         let complete = declaration_word(in rows, in t, d, DECL_STATUS) == STATUS_COMPLETE;
         let kind = declaration_word(in rows, in t, d, DECL_KIND);
@@ -1329,14 +1461,23 @@ fn open_analysis(
         if complete {
             indices.push(d);
         }
-        if kind == TABLE_FUNCTION {
-            functions = wrapping_add(functions, 1);
-        }
     }
-    // The aggregate work budget: every component serializes the context and
-    // one function, at most the whole document each time.
-    let serialized = wrapping_mul(bytes.len(), SERIALIZED_PER_BYTE);
-    if wrapping_mul(wrapping_add(functions, 2), serialized) > AGGREGATE_WORK {
+    // The recovery parser parses the complete declarations within its
+    // allowance, or Rust refuses with the parser's failure.
+    let costs = declaration_costs(in rows, in t, bytes.len());
+    if costs.parser > wrapping_add(open.parser, PARSER_WORK_MARGIN) {
+        return failed(bytes.len(), in PARSER_FAILURE);
+    }
+    if wrapping_add(costs.parser, PARSER_WORK_MARGIN) > open.parser {
+        return declined();
+    }
+    // The aggregate work budget: the module is serialized once, then (unless
+    // the context is refused as a whole) the context once and every component
+    // serializes the context and one function. That staging, the walks and
+    // the check work below draw on the one balance.
+    let context_bytes = wrapping_add(SERIALIZED_WRAPPER, costs.context);
+    let module = wrapping_add(context_bytes, costs.functions);
+    if module > editor_limits().metadata_bytes || module > open.left {
         return declined();
     }
     let module_text = match blanked(in bytes, in rows, in t, in keep_complete) {
@@ -1399,10 +1540,25 @@ fn open_analysis(
             return declined();
         }
     }
-    let global = validate(in a, in context);
+    let mut nominal_cost: u64 = 0;
+    let global = validate(in a, in context, inout nominal_cost);
     if global == DECLINE {
         return declined();
     }
+    let mut staging = module;
+    if global == NO_REASON {
+        staging = wrapping_add(
+            wrapping_add(staging, context_bytes),
+            wrapping_add(wrapping_mul(costs.function_count, context_bytes), costs.functions)
+        );
+    }
+    if staging > open.left {
+        return declined();
+    }
+    // Rust charges every function's walk, and `nominal_cost * 4` per walked unit
+    // of an analysed function, against the aggregate budget; the walks below
+    // add up the same charges and a document that exhausts them is declined.
+    let mut total_work = wrapping_add(staging, wrapping_mul(nominal_cost, CHECK_WORK_FACTOR));
     let mut count: u64 = 0;
     let mut semantic = ChunkSeq::new[u8]();
     let mut covered = ChunkSeq::new[u64]();
@@ -1474,8 +1630,17 @@ fn open_analysis(
             pending.push(end);
             continue;
         }
-        let walked = walk_function(in a, in context, fns.try_get(i).unwrap_or(0));
+        let mut work: u64 = 0;
+        let walked = walk_function(in a, in context, fns.try_get(i).unwrap_or(0), inout work);
         if walked == DECLINE {
+            return declined();
+        }
+        total_work = wrapping_add(total_work, work);
+        if walked == NO_REASON {
+            let check_work = wrapping_mul(wrapping_mul(work, nominal_cost), CHECK_WORK_FACTOR);
+            total_work = wrapping_add(total_work, check_work);
+        }
+        if total_work > open.left {
             return declined();
         }
         if walked != NO_REASON {

@@ -57,5 +57,9 @@ the semantic diagnostics of every function that parsed intact, and the
 (`damaged_function`, `invalid_context`, ...), as `src/tooling/recovery.rs` of
 the Rust compiler did. The recovery gate (@vesper/lsp-features) decides whether
 the damage is isolated; each intact function is then checked against the
-validated context items (types, enums, effects). Documents over 4,096 bytes and
-the poison notices and `lens` metadata (slice 4) are not answered yet.
+validated context items (types, enums, effects). Large documents are answered
+too: the recovery parser's work allowance is counted exactly (a document that
+exhausts it gets Rust's `complete_item_parse_unavailable`), while the budgets
+Rust measures over serialized values are bounded from above by tokens and bytes,
+so a document that could reach them is declined. The poison notices and `lens`
+metadata (slice 4) are not answered yet.
