@@ -1,6 +1,7 @@
 //! Exercise the native Flux binding in both directions. Compressed bytes
 //! may differ, but both decoders must reconstruct the same record payload.
-use super::{KafkaCompression, compress, decompress};
+use super::KafkaCompression;
+use super::rust_codecs::{compress, decompress};
 use crate::port::binding::{self, vesper__flux_2compression__CompressionError as CompressionError};
 use std::io::Write;
 
@@ -190,6 +191,52 @@ fn native_compression_matches_rust_in_both_directions() {
         let repetitive = BATCH.repeat(2048);
         assert!((codec.encode)(&repetitive).len() < repetitive.len() / 2);
     }
+}
+
+#[cfg(feature = "vesper-kafka-codecs")]
+#[test]
+fn client_codecs_match_oracle_payloads_and_limits() {
+    let inputs = corpus();
+    for codec in CODECS {
+        let kind = codec.kind;
+        for input in &inputs {
+            let sent = super::compress(kind, input).unwrap();
+            assert_eq!(sent, (codec.encode)(input));
+            assert_eq!(decompress(kind.code(), &sent, input.len()).unwrap(), *input);
+            let wire = compress(kind, input).unwrap();
+            for limit in [input.len(), input.len().saturating_sub(1)] {
+                assert_eq!(
+                    super::decompress(kind.code(), &wire, limit).map_err(|e| e.message()),
+                    decompress(kind.code(), &wire, limit).map_err(|e| e.message()),
+                    "{kind:?} length {} limit {limit}",
+                    input.len()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "vesper-kafka-codecs")]
+#[test]
+fn client_matches_xerial_truncation_and_error_precedence() {
+    let kind = KafkaCompression::Snappy;
+    let raw = BATCH.repeat(2048);
+    let mut framed = compress(kind, &raw).unwrap();
+    let compare = |payload: &[u8], limit| {
+        assert_eq!(
+            super::decompress(kind.code(), payload, limit).map_err(|e| e.message()),
+            decompress(kind.code(), payload, limit).map_err(|e| e.message()),
+            "length {} limit {limit}",
+            payload.len()
+        );
+    };
+    for end in 0..=framed.len() {
+        compare(&framed[..end], raw.len());
+        compare(&framed[..end], 0);
+    }
+    framed.extend_from_slice(&(-1_i32).to_be_bytes());
+    compare(&framed, raw.len());
+    compare(&framed, 0);
 }
 
 #[test]

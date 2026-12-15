@@ -761,6 +761,7 @@ impl Abi for ZErr {
 pub enum vesper__flux_2compression__CompressionError {
     CorruptBatch,
     ExpansionLimit,
+    TruncatedXerial,
 }
 
 impl Abi for vesper__flux_2compression__CompressionError {
@@ -773,12 +774,16 @@ impl Abi for vesper__flux_2compression__CompressionError {
             vesper__flux_2compression__CompressionError::ExpansionLimit => {
                 out[0] = 1;
             }
+            vesper__flux_2compression__CompressionError::TruncatedXerial => {
+                out[0] = 2;
+            }
         }
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => vesper__flux_2compression__CompressionError::CorruptBatch,
             1 => vesper__flux_2compression__CompressionError::ExpansionLimit,
+            2 => vesper__flux_2compression__CompressionError::TruncatedXerial,
             tag => panic!("invalid vesper__flux_2compression__CompressionError tag {tag} from Vesper"),
         }
     }

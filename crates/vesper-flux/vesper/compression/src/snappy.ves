@@ -12,6 +12,8 @@ const MAGIC_SIZE: u64 = 8;
 const XERIAL_VERSION: u64 = 1;
 const XERIAL_COMPATIBLE: u64 = 1;
 const XERIAL_HEADER: u64 = MAGIC_SIZE + WORD + WORD;
+// Kafka reads Xerial block lengths as signed 32-bit integers.
+const MAX_BLOCK_LENGTH: u64 = MAX_WORD >> 1;
 const BLOCK_SIZE: u64 = 32768;
 const VARINT_BITS: u64 = 7;
 const MORE: u64 = 128;
@@ -171,13 +173,22 @@ pub fn decode_snappy(in src: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Fail[Co
         return dst;
     }
     // Match the broker client, which skips both version fields.
-    require_bytes(in src, 0, XERIAL_HEADER);
+    if src.len() < XERIAL_HEADER {
+        Fail::raise(CompressionError::TruncatedXerial);
+    }
     let mut at = XERIAL_HEADER;
     while at < src.len() {
-        require_bytes(in src, at, WORD);
-        let n = widen_u64(src.try_read_u32_be(at).unwrap_or(0));
+        let n = match src.try_read_u32_be(at) {
+            Option::Some(length) => widen_u64(length),
+            Option::None => Fail::raise(CompressionError::TruncatedXerial),
+        };
+        if n > MAX_BLOCK_LENGTH {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
         at = at +% WORD;
-        require_bytes(in src, at, n);
+        if n > src.len() -% at {
+            Fail::raise(CompressionError::TruncatedXerial);
+        }
         decode_raw(inout dst, in src[at..at +% n], limit);
         at = at +% n;
     }

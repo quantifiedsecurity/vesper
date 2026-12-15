@@ -1034,116 +1034,160 @@ pub(crate) fn decode_records(
 // Compression
 // ----------------------------------------------------------------------
 
-const XERIAL_MAGIC: [u8; 8] = [0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0];
-const XERIAL_BLOCK: usize = 32 * 1024;
-/// The xerial framing's version and minimum compatible version after its
-/// magic, and each block's length prefix.
-const XERIAL_VERSION: i32 = 1;
-const XERIAL_COMPATIBLE: i32 = 1;
-const XERIAL_VERSIONS_BYTES: usize = 2 * size_of::<i32>();
-const XERIAL_LEN_BYTES: usize = size_of::<i32>();
-/// Room reserved beyond half the input when snappy-framing it.
-const SNAPPY_SLACK: usize = 32;
-/// The zstd compression level.
-const ZSTD_LEVEL: i32 = 3;
+#[cfg(not(feature = "vesper-kafka-codecs"))]
+pub(crate) use rust_codecs::{compress, decompress};
 
+#[cfg(feature = "vesper-kafka-codecs")]
 pub(crate) fn compress(codec: KafkaCompression, raw: &[u8]) -> KResult<Vec<u8>> {
-    let io = |e: std::io::Error| Fail::Io(format!("compress: {e}"));
+    use crate::port::binding as port;
     Ok(match codec {
         KafkaCompression::None => raw.to_vec(),
-        KafkaCompression::Gzip => {
-            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            e.write_all(raw).map_err(io)?;
-            e.finish().map_err(io)?
+        KafkaCompression::Gzip => port::kw_gzip_encode(raw),
+        KafkaCompression::Snappy => port::kw_snappy_encode(raw),
+        KafkaCompression::Lz4 => port::kw_lz4_encode(raw),
+        KafkaCompression::Zstd => {
+            port::kw_zstd_encode(raw).map_err(|_| Fail::Local(Error::Kafka("zstd")))?
         }
-        KafkaCompression::Snappy => {
-            // The Java client's (xerial snappy-java) framing.
-            let mut out = Vec::with_capacity(raw.len() / 2 + SNAPPY_SLACK);
-            out.extend_from_slice(&XERIAL_MAGIC);
-            out.extend_from_slice(&XERIAL_VERSION.to_be_bytes());
-            out.extend_from_slice(&XERIAL_COMPATIBLE.to_be_bytes());
-            let mut enc = snap::raw::Encoder::new();
-            for chunk in raw.chunks(XERIAL_BLOCK) {
-                let block = enc
-                    .compress_vec(chunk)
-                    .map_err(|_| Fail::Local(Error::Kafka("snappy")))?;
-                out.extend_from_slice(
-                    &i32::try_from(block.len())
-                        .map_err(|_| Fail::Local(Error::Overflow))?
-                        .to_be_bytes(),
-                );
-                out.extend_from_slice(&block);
-            }
-            out
-        }
-        KafkaCompression::Lz4 => {
-            let mut e = lz4_flex::frame::FrameEncoder::new(Vec::new());
-            e.write_all(raw).map_err(io)?;
-            e.finish().map_err(|_| Fail::Local(Error::Kafka("lz4")))?
-        }
-        KafkaCompression::Zstd => zstd::bulk::compress(raw, ZSTD_LEVEL).map_err(io)?,
     })
 }
 
-fn read_bounded(mut r: impl Read, max: usize) -> KResult<Vec<u8>> {
-    let mut out = Vec::new();
-    let limit = u64::try_from(max).map_err(|_| Fail::Local(Error::Overflow))? + 1;
-    (&mut r)
-        .take(limit)
-        .read_to_end(&mut out)
-        .map_err(|_| Fail::Proto("corrupt compressed batch"))?;
-    if out.len() > max {
-        return Err(Fail::Proto("decompressed batch too large"));
+#[cfg(feature = "vesper-kafka-codecs")]
+pub(crate) fn decompress(codec: i16, payload: &[u8], max: usize) -> KResult<Vec<u8>> {
+    use crate::port::binding::{
+        self as port, vesper__flux_2compression__CompressionError as CodecError,
+    };
+    let limit = u64::try_from(max).map_err(|_| Fail::Local(Error::Overflow))?;
+    match codec {
+        codec_id::NONE => return Ok(payload.to_vec()),
+        codec_id::GZIP => port::kw_gzip_decode(payload, limit),
+        codec_id::SNAPPY => port::kw_snappy_decode(payload, limit),
+        codec_id::LZ4 => port::kw_lz4_decode(payload, limit),
+        codec_id::ZSTD => port::kw_zstd_decode(payload, limit),
+        _ => return Err(Fail::Proto("unknown compression codec")),
     }
-    Ok(out)
+    .map_err(|error| match error {
+        CodecError::ExpansionLimit => Fail::Proto("decompressed batch too large"),
+        CodecError::CorruptBatch => Fail::Proto("corrupt compressed batch"),
+        CodecError::TruncatedXerial => MALFORMED,
+    })
 }
 
-pub(crate) fn decompress(codec: i16, payload: &[u8], max: usize) -> KResult<Vec<u8>> {
-    match codec {
-        codec_id::NONE => Ok(payload.to_vec()),
-        codec_id::GZIP => read_bounded(flate2::read::GzDecoder::new(payload), max),
-        codec_id::SNAPPY => {
-            let mut dec = snap::raw::Decoder::new();
-            let mut one = |block: &[u8], out: &mut Vec<u8>| -> KResult<()> {
-                let n = snap::raw::decompress_len(block)
-                    .map_err(|_| Fail::Proto("corrupt compressed batch"))?;
-                if out.len().saturating_add(n) > max {
-                    return Err(Fail::Proto("decompressed batch too large"));
-                }
-                let start = out.len();
-                out.resize(start + n, 0);
-                dec.decompress(block, &mut out[start..])
-                    .map_err(|_| Fail::Proto("corrupt compressed batch"))?;
-                Ok(())
-            };
-            let mut out = Vec::new();
-            if payload.starts_with(&XERIAL_MAGIC) {
-                // Two i32 versions, then length-prefixed raw blocks.
-                let mut rest = payload
-                    .get(XERIAL_MAGIC.len() + XERIAL_VERSIONS_BYTES..)
-                    .ok_or(MALFORMED)?;
-                while !rest.is_empty() {
-                    let (len, tail) = rest
-                        .split_first_chunk::<XERIAL_LEN_BYTES>()
-                        .ok_or(MALFORMED)?;
-                    let n = usize::try_from(i32::from_be_bytes(*len))
-                        .map_err(|_| Fail::Proto("corrupt compressed batch"))?;
-                    let block = tail.get(..n).ok_or(MALFORMED)?;
-                    one(block, &mut out)?;
-                    rest = &tail[n..];
-                }
-            } else {
-                one(payload, &mut out)?;
+// Keep the differential and timing arms independent of the selected client.
+#[cfg(any(test, not(feature = "vesper-kafka-codecs")))]
+mod rust_codecs {
+    use super::*;
+    const XERIAL_MAGIC: [u8; 8] = [0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0];
+    const XERIAL_BLOCK: usize = 32 * 1024;
+    /// The xerial framing's version and minimum compatible version after its
+    /// magic, and each block's length prefix.
+    const XERIAL_VERSION: i32 = 1;
+    const XERIAL_COMPATIBLE: i32 = 1;
+    const XERIAL_VERSIONS_BYTES: usize = 2 * size_of::<i32>();
+    const XERIAL_LEN_BYTES: usize = size_of::<i32>();
+    /// Room reserved beyond half the input when snappy-framing it.
+    const SNAPPY_SLACK: usize = 32;
+    /// The zstd compression level.
+    const ZSTD_LEVEL: i32 = 3;
+
+    pub(crate) fn compress(codec: KafkaCompression, raw: &[u8]) -> KResult<Vec<u8>> {
+        let io = |e: std::io::Error| Fail::Io(format!("compress: {e}"));
+        Ok(match codec {
+            KafkaCompression::None => raw.to_vec(),
+            KafkaCompression::Gzip => {
+                let mut e =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                e.write_all(raw).map_err(io)?;
+                e.finish().map_err(io)?
             }
-            Ok(out)
+            KafkaCompression::Snappy => {
+                // The Java client's (xerial snappy-java) framing.
+                let mut out = Vec::with_capacity(raw.len() / 2 + SNAPPY_SLACK);
+                out.extend_from_slice(&XERIAL_MAGIC);
+                out.extend_from_slice(&XERIAL_VERSION.to_be_bytes());
+                out.extend_from_slice(&XERIAL_COMPATIBLE.to_be_bytes());
+                let mut enc = snap::raw::Encoder::new();
+                for chunk in raw.chunks(XERIAL_BLOCK) {
+                    let block = enc
+                        .compress_vec(chunk)
+                        .map_err(|_| Fail::Local(Error::Kafka("snappy")))?;
+                    out.extend_from_slice(
+                        &i32::try_from(block.len())
+                            .map_err(|_| Fail::Local(Error::Overflow))?
+                            .to_be_bytes(),
+                    );
+                    out.extend_from_slice(&block);
+                }
+                out
+            }
+            KafkaCompression::Lz4 => {
+                let mut e = lz4_flex::frame::FrameEncoder::new(Vec::new());
+                e.write_all(raw).map_err(io)?;
+                e.finish().map_err(|_| Fail::Local(Error::Kafka("lz4")))?
+            }
+            KafkaCompression::Zstd => zstd::bulk::compress(raw, ZSTD_LEVEL).map_err(io)?,
+        })
+    }
+
+    fn read_bounded(mut r: impl Read, max: usize) -> KResult<Vec<u8>> {
+        let mut out = Vec::new();
+        let limit = u64::try_from(max).map_err(|_| Fail::Local(Error::Overflow))? + 1;
+        (&mut r)
+            .take(limit)
+            .read_to_end(&mut out)
+            .map_err(|_| Fail::Proto("corrupt compressed batch"))?;
+        if out.len() > max {
+            return Err(Fail::Proto("decompressed batch too large"));
         }
-        codec_id::LZ4 => read_bounded(lz4_flex::frame::FrameDecoder::new(payload), max),
-        codec_id::ZSTD => read_bounded(
-            zstd::stream::read::Decoder::new(payload)
-                .map_err(|_| Fail::Proto("corrupt compressed batch"))?,
-            max,
-        ),
-        _ => Err(Fail::Proto("unknown compression codec")),
+        Ok(out)
+    }
+
+    pub(crate) fn decompress(codec: i16, payload: &[u8], max: usize) -> KResult<Vec<u8>> {
+        match codec {
+            codec_id::NONE => Ok(payload.to_vec()),
+            codec_id::GZIP => read_bounded(flate2::read::GzDecoder::new(payload), max),
+            codec_id::SNAPPY => {
+                let mut dec = snap::raw::Decoder::new();
+                let mut one = |block: &[u8], out: &mut Vec<u8>| -> KResult<()> {
+                    let n = snap::raw::decompress_len(block)
+                        .map_err(|_| Fail::Proto("corrupt compressed batch"))?;
+                    if out.len().saturating_add(n) > max {
+                        return Err(Fail::Proto("decompressed batch too large"));
+                    }
+                    let start = out.len();
+                    out.resize(start + n, 0);
+                    dec.decompress(block, &mut out[start..])
+                        .map_err(|_| Fail::Proto("corrupt compressed batch"))?;
+                    Ok(())
+                };
+                let mut out = Vec::new();
+                if payload.starts_with(&XERIAL_MAGIC) {
+                    // Two i32 versions, then length-prefixed raw blocks.
+                    let mut rest = payload
+                        .get(XERIAL_MAGIC.len() + XERIAL_VERSIONS_BYTES..)
+                        .ok_or(MALFORMED)?;
+                    while !rest.is_empty() {
+                        let (len, tail) = rest
+                            .split_first_chunk::<XERIAL_LEN_BYTES>()
+                            .ok_or(MALFORMED)?;
+                        let n = usize::try_from(i32::from_be_bytes(*len))
+                            .map_err(|_| Fail::Proto("corrupt compressed batch"))?;
+                        let block = tail.get(..n).ok_or(MALFORMED)?;
+                        one(block, &mut out)?;
+                        rest = &tail[n..];
+                    }
+                } else {
+                    one(payload, &mut out)?;
+                }
+                Ok(out)
+            }
+            codec_id::LZ4 => read_bounded(lz4_flex::frame::FrameDecoder::new(payload), max),
+            codec_id::ZSTD => read_bounded(
+                zstd::stream::read::Decoder::new(payload)
+                    .map_err(|_| Fail::Proto("corrupt compressed batch"))?,
+                max,
+            ),
+            _ => Err(Fail::Proto("unknown compression codec")),
+        }
     }
 }
 

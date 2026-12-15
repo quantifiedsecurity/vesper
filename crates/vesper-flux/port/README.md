@@ -1,6 +1,6 @@
 # Kafka port verification
 
-Flux already routes Kafka request framing, response parsing, consumer protocol and record wire formats through Vesper. The Rust client still selects the production compression, TLS and SASL implementations. The candidate tests exercise the following packages.
+Flux already routes Kafka request framing, response parsing, consumer protocol and record wire formats through Vesper. The Rust client defaults to Rust compression, TLS and SASL. The `vesper-kafka-codecs` feature selects Vesper compression and decompression for Kafka record batches. The candidate tests exercise the following packages.
 
 | Package | Scope |
 | --- | --- |
@@ -84,10 +84,14 @@ per arm. Each arm checks the recovered record and all outputs outside the timer.
 
 ## Local checks
 
+With `vesper-kafka-codecs`, the source and sink use the same Vesper batch codecs as the standalone client. Rust remains the independent compression oracle in tests. The Xerial decoder distinguishes truncated framing from corrupt Snappy blocks and preserves the expansion limit when a prior block exceeds it.
+
 Run the crate unit tests for compression differentials and replay. The opt-in timing test measures encode plus decode on the same deterministic payload in Rust, Vesper, Vesper, Rust order.
 
 ```
 cargo test -p vesper-flux --lib
+cargo test --release -p vesper-flux --features vesper-kafka-codecs --lib
+cargo test --release -p vesper-flux --features vesper-kafka-codecs --test kafka -- --test-threads=1
 cargo test --release -p vesper-flux --lib compression_abba -- --ignored --nocapture
 ```
 

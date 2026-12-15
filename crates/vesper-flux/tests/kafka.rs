@@ -473,12 +473,13 @@ struct Job {
     root: PathBuf,
     txn: String,
     listener: Listener,
+    compression: KafkaCompression,
 }
 impl Job {
     fn new() -> Self {
-        Self::on(Listener::Plain)
+        Self::on(Listener::Plain, KafkaCompression::None)
     }
-    fn on(listener: Listener) -> Self {
+    fn on(listener: Listener, compression: KafkaCompression) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         std::fs::create_dir_all(root.join("sink")).unwrap();
@@ -487,10 +488,13 @@ impl Job {
             root,
             txn: topic("txn"),
             listener,
+            compression,
         }
     }
     fn conn(&self, broker: &Broker) -> KafkaConnection {
-        broker.connect_with(self.listener)
+        let mut cfg = broker.config_for(self.listener);
+        cfg.compression = self.compression;
+        KafkaConnection::connect(&cfg).unwrap()
     }
     fn source(&self, broker: &Broker, t: &Topics, cache_epochs: usize) -> KafkaSource {
         KafkaSource::open(
@@ -671,15 +675,12 @@ fn kafka_source_and_sink_round_trip_over_tls_and_scram() {
     } else {
         Listener::Plain
     };
-    let conn = {
-        let mut cfg = broker.config_for(listener);
-        cfg.compression = KafkaCompression::Zstd;
-        KafkaConnection::connect(&cfg).unwrap()
-    };
+    // Exercise compression on transactional sink writes as well as input batches.
+    let job = Job::on(listener, KafkaCompression::Zstd);
+    let conn = job.conn(&broker);
     let t = topics(&conn, "rt", 3);
     let changes = changes(10);
     let expected = reference(&changes);
-    let job = Job::on(listener);
     let (mut source, mut sink, store) = job.open(&broker, &t, 3);
     let mut producer = Producer::new();
     let mut dups = 0;
@@ -834,14 +835,14 @@ fn broker_crash_and_restart() {
     let (mut source, mut sink, store) = job.open(&broker, &t, 2);
     {
         let conn = broker.connect();
-        for c in &changes[3..6] {
+        for c in &changes[3..5] {
             producer.epoch(&conn, &t, c, false);
             source.poll().unwrap();
         }
     }
     // A new incarnation's source has an empty cache.
     drop(source);
-    let source = job.source(&broker, &t, 16);
+    let mut source = job.source(&broker, &t, 16);
     broker.kill();
     let r = run_cluster_with(
         &circuit(),
@@ -857,7 +858,6 @@ fn broker_crash_and_restart() {
     //    process dies inside the last epoch's transaction and the broker is
     //    killed with that transaction open.
     broker.restart();
-    sink.inject_publish_fault(PublishFault::AfterOffsets);
     let run = run_cluster_with(
         &circuit(),
         &source,
@@ -868,6 +868,15 @@ fn broker_crash_and_restart() {
     )
     .unwrap_or_else(|e| panic!("{e}: {:?}", source.connection().last_error()));
     assert_eq!(run.migrations.len(), 1);
+    assert_eq!(sink.pending(), None);
+    assert_eq!(sink.published_through(), Some(source.epochs() - 1));
+    // The fault affects only the next publication. A later epoch would
+    // retry it before the broker dies, defeating the crash scenario (#8021).
+    producer.epoch(&broker.connect(), &t, &changes[5], false);
+    source.poll().unwrap();
+    sink.inject_publish_fault(PublishFault::AfterOffsets);
+    run_cluster_with(&circuit(), &source, &mut sink, &store, &config(3, &[]), &[]).unwrap();
+    assert_eq!(sink.pending(), Some(&Error::Kafka("injected fault")));
     drop((source, sink, store));
     broker.kill();
     broker.restart();
@@ -1023,9 +1032,17 @@ fn transactions_fence_zombies_and_delayed_requests() {
     // response, or a delayed duplicate) is appended once.
     let idem_topic = topic("idem");
     conn.create_topic(&idem_topic, 1).unwrap();
+    // A held request has no retries. Check the leader serves the empty log
+    // before testing single-attempt delivery (#8022).
+    assert_eq!(conn.offsets(&idem_topic, 0).unwrap(), (0, 0));
     let mut idem = KafkaProducer::idempotent(broker.connect()).unwrap();
     let first = idem.hold(&idem_topic, 0, &[rec(8), rec(9)]).unwrap();
-    assert_eq!(first.deliver(&conn).unwrap(), 0);
+    assert_eq!(
+        first
+            .deliver(&conn)
+            .unwrap_or_else(|e| panic!("{e}: {:?}", conn.last_error())),
+        0
+    );
     // The broker answers a duplicate with the original batch's offset
     // (older brokers: DUPLICATE_SEQUENCE_NUMBER, reported as -1).
     assert!(
