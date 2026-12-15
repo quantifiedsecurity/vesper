@@ -11,8 +11,8 @@
 // unavailable" warning and the Lens re-check (a later slice): each declines.
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-diagnostics::{CheckedFields};
-use @vesper/check-lower-input::{checked_all};
-use @vesper/editor-guard::{ast_trip, editor_limits, lexical_trip};
+use @vesper/check-lower-input::{checked_all, editor_type_work_of};
+use @vesper/editor-guard::{GuardLimits, ast_trip, editor_limits, hard_limits, lexical_trip};
 use @vesper/lsp-publish::{checked_params, publish_params};
 use @vesper-std/hash::blake3::{blake3, digest_hex};
 use self::budget::{Verdict, diagnostics_verdict};
@@ -66,6 +66,71 @@ const BYTE_BITS: u32 = 8;
 // both with a factor of two or more. The session declines a larger one
 // rather than guess.
 pub const DOCUMENT_BOUND_BYTES: u64 = 4096;
+
+// The diagnostic count and byte budgets a snapshot's diagnostics must fit.
+pub struct DiagBudget {
+    count: u64,
+    bytes: u64
+}
+
+pub fn editor_budget() -> DiagBudget {
+    DiagBudget { count: MAX_DIAGNOSTICS, bytes: MAX_DIAGNOSTIC_BYTES }
+}
+
+pub fn lens_budget() -> DiagBudget {
+    DiagBudget { count: LENS_MAX_DIAGNOSTICS, bytes: LENS_MAX_DIAGNOSTIC_BYTES }
+}
+
+// Lens's profile (`LensConfig::default().limits`) over the editor's.
+const LENS_TYPE_NODES: u64 = 16384;
+// Lens's metadata budget over the editor's (524,288).
+const LENS_BOUND_FACTOR: u64 = 4;
+
+// A Lens view past `lens_bound_bytes()` is analyzed when its checker world is
+// counted exactly: its source is at most this much larger than the editor's
+// bound (the module's serialized size stays under a quarter of Lens's metadata
+// budget at up to 16.6 bytes per source byte, measured on the repository),
+// and its type nodes, which stay within `LENS_TYPE_NODES`, are counted.
+const LENS_LARGE_FACTOR: u64 = 8;
+// The expression types are one map held twice, so each node counts twice.
+const EXPRESSION_TYPE_TABLES: u64 = 2;
+// The editor's rejected documents are known up to this multiple of its bound
+// (a serialized module is at most 16.6 bytes per source byte, measured, and
+// the editor's metadata budget is 524,288).
+const EDITOR_REJECTED_FACTOR: u64 = 3;
+// The Vesper count never exceeds Rust's but misses rows Rust adds (prelude
+// rows of indexing, a second row for an `inout` place argument; measured at
+// most a third of the expression nodes), so a count is trusted as an upper
+// bound only after this margin.
+const TYPE_COUNT_FACTOR: u64 = 2;
+const TYPE_COUNT_SLACK: u64 = 64;
+
+// Lens raises the node, depth and metadata budgets (to the guard's hard
+// maxima) but keeps the editor's identifier and printed type limits.
+pub fn lens_limits() -> GuardLimits {
+    let editor = editor_limits();
+    let hard = hard_limits();
+    GuardLimits {
+        ast_nodes: hard.ast_nodes,
+        type_nodes: LENS_TYPE_NODES,
+        depth: hard.depth,
+        identifier_bytes: editor.identifier_bytes,
+        printed_type_bytes: editor.printed_type_bytes,
+        metadata_bytes: hard.metadata_bytes
+    }
+}
+
+// The largest buffer a Lens view is analyzed for once its type nodes are
+// counted.
+pub fn lens_large_bound_bytes() -> u64 {
+    wrapping_mul(DOCUMENT_BOUND_BYTES, LENS_LARGE_FACTOR)
+}
+
+// The largest buffer whose metadata provably stays under Lens's budget: the
+// editor's bound (`DOCUMENT_BOUND_BYTES`) scaled by the budgets' ratio.
+pub fn lens_bound_bytes() -> u64 {
+    wrapping_mul(DOCUMENT_BOUND_BYTES, LENS_BOUND_FACTOR)
+}
 
 // Publication flags of the client's `publishDiagnostics` capabilities.
 pub enum Publication: _ {
@@ -302,23 +367,109 @@ pub enum Standing: _ {
     StRejected = 2
 }
 
+// Whether the checker world of the clean module `text` surely stays within
+// `limits.type_nodes`: the type nodes `check_source` sums (the expression
+// types twice, the function results, the calls and the handlers), counted
+// from the Vesper checker's world.
+fn type_nodes_within(in text: Str, limits: GuardLimits) -> bool {
+    let lowered = lower_source(in text);
+    let mut code: u64 = 0;
+    let work = match editor_type_work_of(in text, lowered.ast, inout code) {
+        Option::Some(w) => w,
+        Option::None => return false,
+    };
+    let counted = wrapping_add(
+        wrapping_add(wrapping_mul(work.expr, EXPRESSION_TYPE_TABLES), work.results),
+        wrapping_add(work.calls, work.handlers)
+    );
+    let bounded = wrapping_add(wrapping_mul(counted, TYPE_COUNT_FACTOR), TYPE_COUNT_SLACK);
+    bounded <= limits.type_nodes
+}
+
 // `Session::snapshot`'s analysis of `text`: its `Standing`, and for a
 // rejected document the diagnostics' count and fields (which begin with
 // their count). The guards and budgets are the ones `publish_diagnostics`
 // applies, so a document that publishes is one this knows.
 pub fn analyze(in text: Str, inout count: u64, inout fields: ChunkSeq[u8]) -> u64 {
-    if text.as_bytes().len() > DOCUMENT_BOUND_BYTES {
+    analyze_under(
+        in text,
+        editor_limits(),
+        editor_budget(),
+        Bounds {
+            plain: DOCUMENT_BOUND_BYTES,
+            clean: DOCUMENT_BOUND_BYTES,
+            rejected: DOCUMENT_BOUND_BYTES
+        },
+        inout count,
+        inout fields
+    )
+}
+
+// `analyze` for the document the session publishes diagnostics of: a
+// rejected document is known past the editor's bound too, up to the size
+// whose serialized module stays under the editor's metadata budget.
+pub fn analyze_published(in text: Str, inout count: u64, inout fields: ChunkSeq[u8]) -> u64 {
+    analyze_under(
+        in text,
+        editor_limits(),
+        editor_budget(),
+        Bounds {
+            plain: DOCUMENT_BOUND_BYTES,
+            clean: DOCUMENT_BOUND_BYTES,
+            rejected: wrapping_mul(DOCUMENT_BOUND_BYTES, EDITOR_REJECTED_FACTOR)
+        },
+        inout count,
+        inout fields
+    )
+}
+
+// `analyze` for a view Lens builds: under Lens's own guards and diagnostic
+// budgets, for a buffer up to `lens_bound_bytes()`, and past it up to
+// `lens_large_bound_bytes()` once its type nodes are counted.
+pub fn analyze_lens(in text: Str, inout count: u64, inout fields: ChunkSeq[u8]) -> u64 {
+    analyze_under(
+        in text,
+        lens_limits(),
+        lens_budget(),
+        Bounds {
+            plain: lens_bound_bytes(),
+            clean: lens_large_bound_bytes(),
+            rejected: lens_large_bound_bytes()
+        },
+        inout count,
+        inout fields
+    )
+}
+
+// The sizes up to which `analyze_under` knows a document: without counting
+// anything, a clean one with its type nodes counted, a rejected one.
+struct Bounds {
+    plain: u64,
+    clean: u64,
+    rejected: u64
+}
+
+fn analyze_under(
+    in text: Str,
+    limits: GuardLimits,
+    budget: DiagBudget,
+    bounds: Bounds,
+    inout count: u64,
+    inout fields: ChunkSeq[u8]
+) -> u64 {
+    let size = text.as_bytes().len();
+    if size > bounds.clean && size > bounds.rejected {
         return Standing::StUnknown;
     }
     let bytes = text.as_bytes();
-    let guard = lexical_trip(in text, editor_limits());
+    let guard = lexical_trip(in text, limits);
     if guard != 0 {
         return Standing::StUnknown;
     }
     if parse_failed(in text) {
         return Standing::StUnknown;
     }
-    let ast_guard = ast_trip(in text, editor_limits());
+    let ast_guard = ast_trip(in text, limits);
     if ast_guard != 0 {
         return Standing::StUnknown;
     }
@@ -326,10 +477,21 @@ pub fn analyze(in text: Str, inout count: u64, inout fields: ChunkSeq[u8]) -> u6
         CheckedFields::Declined(_) => Standing::StUnknown,
         CheckedFields::Fields(n, f) => {
             if n == 0 {
+                if size > bounds.plain
+                    && (size > bounds.clean || !type_nodes_within(in text, limits))
+                {
+                    return Standing::StUnknown;
+                }
                 return Standing::StChecked;
             }
-            let budget = budget_input(in bytes, n, in f.as_slice());
-            if diagnostics_verdict(in budget.as_slice()) != Verdict::Within {
+            let input = budget_input_limited(
+                in bytes,
+                n,
+                in f.as_slice(),
+                budget.count,
+                budget.bytes
+            );
+            if diagnostics_verdict(in input.as_slice()) != Verdict::Within {
                 return Standing::StUnknown;
             }
             count = n;
@@ -351,7 +513,7 @@ pub fn publish_checked(
 ) -> bool {
     let mut count: u64 = 0;
     let mut fields = ChunkSeq::new[u8]();
-    let standing = analyze(in text, inout count, inout fields);
+    let standing = analyze_published(in text, inout count, inout fields);
     if standing == Standing::StUnknown {
         return false;
     }

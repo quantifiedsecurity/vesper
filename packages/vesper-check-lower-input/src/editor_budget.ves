@@ -1,0 +1,93 @@
+// The type nodes the editor profile's metadata gate counts over a checked
+// module (`check_source`'s `type_budget` calls in src/tooling/frontend.rs,
+// #7864): the trees of `expression_types` and `world.types` (the same map,
+// counted twice), `function_results`, every call's instantiation and the
+// effect arguments of each handler's row, from the Vesper checker's world.
+use @vesper/check-core-typing::exprs::{
+    CALL_ROW_COUNT, CALL_ROW_WIDTH, CALL_VAR_TYPE, CALL_VAR_WIDTH, Ck
+};
+use @vesper/check-data::types::{TyKind, Types};
+use @vesper/check-data::util::{u32_at, u64_at, w};
+
+// Counting stops once a total passes this many nodes: a type DAG can stand
+// for an exponentially large tree, and the budgets are far below it.
+const COUNT_CAP: u64 = 1048576;
+
+// A type tree's node counts by the world table that holds the type.
+pub struct TypeWork {
+    expr: u64,
+    results: u64,
+    calls: u64,
+    handlers: u64
+}
+
+fn add_tree(in types: Types, ty: u32, inout total: u64) {
+    if total > COUNT_CAP {
+        return;
+    }
+    total = wrapping_add(total, 1);
+    let node = types.node(ty);
+    for i in 0..types.arity(ty) {
+        add_tree(in types, types.arg(ty, i), inout total);
+    }
+    if node.kind == TyKind::Fn {
+        add_tree(in types, node.r, inout total);
+    }
+    if node.kind == TyKind::Fn || node.kind == TyKind::Row {
+        add_row_args(in types, node.r2, inout total);
+    }
+}
+
+// The trees of the arguments of every effect instance in the row `row_id`.
+fn add_row_args(in types: Types, row_id: u32, inout total: u64) {
+    let row = types.row(row_id);
+    for i in 0..w(row.n) {
+        let effect = types.effect_at(wrapping_add(w(row.a), i));
+        for j in 0..w(effect.n) {
+            add_tree(in types, u32_at(in types.items, wrapping_add(w(effect.a), j)), inout total);
+        }
+    }
+}
+
+pub fn editor_type_work(in ck: Ck) -> TypeWork {
+    let mut expr: u64 = 0;
+    for i in 0..ck.ctx.world.expr_types.len() {
+        if let Option::Some(row) = ck.ctx.world.expr_types.try_get(i) {
+            add_tree(in ck.ctx.types, row.ty, inout expr);
+        }
+    }
+    let mut results: u64 = 0;
+    for i in 0..ck.checked_functions.len() {
+        if let Option::Some(f) = ck.checked_functions.try_get(i) {
+            if let Option::Some(sig) = ck.fns.try_get(w(f.signature)) {
+                add_tree(in ck.ctx.types, sig.inferred, inout results);
+            }
+        }
+    }
+    let mut calls: u64 = 0;
+    let mut at: u64 = 0;
+    for r in 0..ck.calls.len() / CALL_ROW_WIDTH {
+        let count = u64_at(
+            in ck.calls,
+            wrapping_add(wrapping_mul(r, CALL_ROW_WIDTH), CALL_ROW_COUNT)
+        );
+        for j in 0..count {
+            let var = wrapping_add(at, wrapping_mul(j, CALL_VAR_WIDTH));
+            add_tree(
+                in ck.ctx.types,
+                u32_at(in ck.call_vars, wrapping_add(var, CALL_VAR_TYPE)),
+                inout calls
+            );
+        }
+        at = wrapping_add(at, wrapping_mul(count, CALL_VAR_WIDTH));
+    }
+    let mut handlers: u64 = 0;
+    for i in 0..ck.row_types.len() {
+        let ty = u32_at(in ck.row_types, i);
+        let node = ck.ctx.types.node(ty);
+        if node.kind == TyKind::Fn || node.kind == TyKind::Row {
+            add_row_args(in ck.ctx.types, node.r2, inout handlers);
+        }
+    }
+    TypeWork { expr: expr, results: results, calls: calls, handlers: handlers }
+}
