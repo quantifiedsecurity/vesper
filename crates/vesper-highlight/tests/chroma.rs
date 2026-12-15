@@ -750,3 +750,45 @@ fn highlights_mod_according_to_its_context() {
         assert_ne!(class_of(src, &spans, "mod", 4), C::ModalSpecifier);
     }
 }
+
+/// The lexer's hard token ceiling (`vesper_syntax::lexer::HARD_TOKENS`).
+const HARD_TOKENS: usize = 262_144;
+/// The lexer's hard diagnostic ceiling in token mode.
+const HARD_DIAGNOSTICS: usize = 1024;
+/// Digests of both classifications, recorded from the Rust reference (the
+/// seed package) and replayed by the port-backed package.
+const TOKEN_CEILING_DIGEST: u64 = 0xf5a8_47b3_f973_0363;
+const DIAGNOSTIC_CEILING_DIGEST: u64 = 0x3bf1_72f0_62cf_32a0;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[test]
+fn sources_past_the_lexer_ceilings_keep_a_flat_lossless_stream() {
+    fn digest(spans: &[HighlightSpan]) -> u64 {
+        spans.iter().fold(FNV_OFFSET, |h, s| {
+            [s.end as u64, s.class as u64, u64::from(s.semantic_flags())]
+                .into_iter()
+                .fold(h, |h, word| (h ^ word).wrapping_mul(FNV_PRIME))
+        })
+    }
+    // Past the token ceiling the lexer stops: the tokens up to it, then one
+    // Error token over the rest of the source.
+    let tokens = "a ".repeat(HARD_TOKENS);
+    for spans in [
+        highlight_tier0(&tokens).unwrap(),
+        highlight_tier0_tokens(&tokens).unwrap(),
+    ] {
+        verify_lossless_spans(tokens.len(), &spans).unwrap();
+        assert_eq!(digest(&spans), TOKEN_CEILING_DIGEST);
+        assert_eq!(spans.len(), HARD_TOKENS);
+        let last = spans.last().unwrap();
+        assert_eq!(last.end, tokens.len());
+        assert_ne!(last.flags & flags::RECOVERED, 0);
+    }
+    // Past the diagnostic ceiling (one per stray byte): same shape.
+    let strays = "\u{1}".repeat(HARD_DIAGNOSTICS + 8);
+    let spans = highlight_tier0_tokens(&strays).unwrap();
+    verify_lossless_spans(strays.len(), &spans).unwrap();
+    assert_eq!(spans.len(), HARD_DIAGNOSTICS + 1);
+    assert_eq!(digest(&spans), DIAGNOSTIC_CEILING_DIGEST);
+}

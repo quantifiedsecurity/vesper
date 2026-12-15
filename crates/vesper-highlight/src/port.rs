@@ -4,9 +4,10 @@
 //! The port returns one word per token, `end | class << 32 | flags << 48`,
 //! in source order. The port lexes with the Rust code's ceilings (the hard
 //! token ceiling; the hard diagnostic ceiling in token mode, the parser's
-//! default 128 in CST mode). A source at which the lexer stops early comes
-//! back as `Refused`, and the Rust classifier takes it (with its flat
-//! stream), so the result is always the Rust result.
+//! default 128 in CST mode). A source at which the lexer stops at a ceiling
+//! keeps its flat token stream, as in the Rust code. Only a source the lexer
+//! rejects (past the hard byte ceiling) comes back as `Refused`, which
+//! `tier0` reports as `SourceTooLarge`.
 
 pub use crate::port_binding::*;
 use crate::{HighlightSpan, VesperTokenClass};

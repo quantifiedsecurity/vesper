@@ -1,7 +1,7 @@
 //! Vesper Chroma (design §43): semantic, substructural syntax highlighting.
 //!
-//! * Tier 0 ([`highlight_tier0`]) classifies the lossless `vesper-syntax`
-//!   CST of any snippet, complete or not, with no regular expressions and no
+//! * Tier 0 ([`highlight_tier0`]) classifies the lossless CST of the Vesper
+//!   front end for any snippet, complete or not, with no regular expressions and no
 //!   grammar files. Every source byte, trivia included, belongs to exactly
 //!   one [`HighlightSpan`] ([`verify_lossless_spans`]).
 //!   [`highlight_tier0_tokens`] is the same classifier over the lexer's
@@ -67,6 +67,8 @@ pub mod html;
 pub mod json;
 mod palette;
 mod tier0;
+#[cfg(not(vesper_port))]
+mod tier0_reference;
 pub mod wire;
 
 #[cfg(target_arch = "wasm32")]
