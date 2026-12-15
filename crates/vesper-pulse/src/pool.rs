@@ -739,6 +739,7 @@ struct Worker<C, D> {
     local: Option<Deque<Ready<C>>>,
     rng: Rng,
     ticks: u64,
+    picker: policy::Picker,
     lifo_streak: u32,
     /// The wake pipe's read end while no read is in flight.
     wake_reader: Option<File>,
@@ -775,6 +776,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
             local: Some(local),
             rng: Rng::new(seed, index as u64 + 1),
             ticks: 0,
+            picker: policy::Picker::new(),
             lifo_streak: 0,
             wake_reader: None,
             wake_inflight: false,
@@ -956,8 +958,8 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
         }
         self.stats.steal_attempts += 1;
         let start = self.rng.below(n) as u64;
-        for k in 0..n as u64 {
-            let victim = policy::steal_victim(start, k, n as u64) as usize;
+        for victim in self.picker.victims(start, n as u64) {
+            let victim = victim as usize;
             if victim == self.index {
                 continue;
             }
@@ -967,7 +969,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
             if len == 0 {
                 continue;
             }
-            let limit = (policy::steal_extra(len) + 1) as usize;
+            let limit = (self.picker.steal_extra(len) + 1) as usize;
             let before = self.local().len();
             let Some(first) = shared.workers[victim]
                 .stealer
@@ -987,14 +989,15 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
     fn next_job(&mut self, shared: &Shared<C>) -> Option<(Ready<C>, Option<usize>)> {
         self.ticks += 1;
         let me = &shared.workers[self.index];
+        let pick = self.picker.pick(self.ticks, self.lifo_streak);
         // Every so often a pick serves the injector first, so external spawns
         // are never starved by a busy local queue.
-        if policy::serve_injector_first(self.ticks)
+        if pick.injector
             && let Some(r) = shared.injector.pop()
         {
             return Some((r, None));
         }
-        if policy::lifo_allowed(self.lifo_streak)
+        if pick.lifo
             && let Some(r) = me.take_lifo()
         {
             self.lifo_streak += 1;
@@ -1003,7 +1006,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
         self.lifo_streak = 0;
         let local = || self.local().pop();
         let pinned = || me.pop_pinned();
-        let own = if policy::pinned_first(self.ticks) {
+        let own = if pick.pinned {
             pinned().or_else(local)
         } else {
             local().or_else(pinned)
@@ -1068,7 +1071,9 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
                         event: Event::Yield,
                     },
                 );
-                if self.local().len() > 1 {
+                // Publish before checking for sleepers. A worker parking
+                // later rechecks the queues after incrementing parked.
+                if shared.flags.parked() != 0 && self.local().len() > 1 {
                     shared.notify_one();
                 }
             }
@@ -1472,7 +1477,8 @@ impl<C: Resume> Pool<C> {
         shared.flags.begin();
         let mut chooser = Rng::new(self.config.seed, 0);
         let mut order = vec![];
-        let mut idle_rounds = 0usize;
+        let mut idle_rounds = 0u64;
+        let mut busy = Vec::new();
         while !shared.flags.done() {
             let w = chooser.below(n);
             let before = workers[w].completed.len();
@@ -1484,30 +1490,29 @@ impl<C: Resume> Pool<C> {
                 continue;
             }
             idle_rounds += 1;
-            if idle_rounds < n * 4 {
+            if !policy::seeded_probe_due(idle_rounds, n as u64) {
                 continue;
             }
             idle_rounds = 0;
             // Nobody found a fiber in a full round: wait for I/O.
-            let busy: Vec<usize> = (0..n)
-                .filter(|&i| !workers[i].gave_up && workers[i].fiber_io() > 0)
-                .collect();
             let runnable = (0..n).any(|i| shared.has_own(i)) || shared.has_stealable(0);
-            if runnable {
-                continue;
+            busy.clear();
+            if !runnable {
+                busy.extend((0..n).filter(|&i| !workers[i].gave_up && workers[i].fiber_io() > 0));
             }
-            match busy.as_slice() {
-                [] => {
+            match policy::seeded_idle(runnable, busy.len() as u64) {
+                policy::IdleAction::Retry => continue,
+                policy::IdleAction::Drained => {
                     // Live fibers but nothing runnable or in flight: only a
                     // worker that gave up can cause this; end the run.
                     break;
                 }
-                [only] => workers[*only].harvest(&shared, true),
-                _ => {
+                policy::IdleAction::Wait => workers[busy[0]].harvest(&shared, true),
+                policy::IdleAction::PollAll(pause_us) => {
                     for &i in &busy {
                         workers[i].harvest(&shared, false);
                     }
-                    std::thread::sleep(Duration::from_micros(100));
+                    std::thread::sleep(Duration::from_micros(pause_us));
                 }
             }
         }

@@ -2234,12 +2234,16 @@ pub fn epoll_driver_cancel_all(inout d: EpollDriver) -> u32 eff [Ffi[PulseSys]] 
     first
 }
 
-// Append the tokens of fired registrations to `fired`, at most 64; when
+const EPOLL_BATCH_LIMIT: u64 = 64;
+
+// Append the tokens of fired registrations to `fired`; when
 // `block`, wait until one fires. `EINTR` is retried. 0 or the errno.
 fn io_wait(in d: EpollDriver, block: bool, inout fired: ChunkSeq[u64]) -> u32 eff [Ffi[PulseSys]] {
     let mut timeout: i32 = if block { -1 } else { 0 };
     loop {
-        if fired.len() >= 64 {
+        // Each registration is one-shot and rearmed only after this loop.
+        // Once every request fired, another epoll_wait can only return zero.
+        if fired.len() >= EPOLL_BATCH_LIMIT || fired.len() >= d.waiting.len() {
             return 0;
         }
         let mut ev = EpollEvent {
@@ -2294,7 +2298,7 @@ fn io_service(inout d: EpollDriver, token: u64) -> u32 eff [Ffi[PulseSys]] {
 pub fn epoll_driver_poll(inout d: EpollDriver, wait: bool) -> EpollPoll eff [Ffi[PulseSys]] {
     let mut error: u32 = 0;
     if d.waiting.len() > 0 {
-        let block = wait && d.ready.len() == 0;
+        let block = wait && !epoll_driver_has_ready(in d);
         let mut fired: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let we = io_wait(in d, block, inout fired);
         if we != 0 {
@@ -2312,12 +2316,33 @@ pub fn epoll_driver_poll(inout d: EpollDriver, wait: bool) -> EpollPoll eff [Ffi
         }
     }
     let ready = replace(inout d.ready, ChunkSeq::new[IoCompletion]());
+    // When completions cover the entire arena in submission order, transfer
+    // both allocations. Short reads, holes and reordering still need packing.
+    if epoll_driver_in_flight(in d) == 0 && ready.len() > 0 {
+        let mut end: u64 = 0;
+        let mut contiguous = true;
+        for k in 0..ready.len() {
+            let c = io_completion_at(in ready, k);
+            if c.start != end {
+                contiguous = false;
+                break;
+            }
+            end = end +% c.len;
+        }
+        if contiguous && end == d.arena.len() {
+            return EpollPoll {
+                completions: ready,
+                data: replace(inout d.arena, ChunkSeq::new[u8]()),
+                error: error,
+            };
+        }
+    }
     let mut completions: ChunkSeq[IoCompletion] = ChunkSeq::new[IoCompletion]();
     let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for k in 0..ready.len() {
         let mut c = io_completion_at(in ready, k);
         let at = data.len();
-        data.extend(in d.arena[c.start..wrapping_add(c.start, c.len)]);
+        data.extend(in d.arena[c.start..c.start +% c.len]);
         c.start = at;
         completions.push(c);
     }

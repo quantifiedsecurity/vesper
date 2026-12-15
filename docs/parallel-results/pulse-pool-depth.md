@@ -114,6 +114,102 @@ until the next poll. The throughput timer includes worker startup,
 shutdown and collection. The reported percentiles come from the 16,384
 samples in each trial, before taking medians across trials.
 
+### Linux hardware reruns on 2026-12-13
+
+The four-worker test above ran on an AMD EPYC 4344P with io_uring,
+pinned to CPUs 0–3. Each column is the median of 40 release runs in
+20 ABBA blocks. Other builds were active on the host.
+
+| Revision | Polls/s | p50 time queued | p99 time queued |
+| --- | ---: | ---: | ---: |
+| Main at `709244f61` | 32,294,546 | 28.70 µs | 42.41 µs |
+| Combined worker pick | 33,624,422 | 28.10 µs | 41.35 µs |
+
+An earlier run under different build load reversed the direction of
+the p99 change. These measurements do not establish a tail latency win.
+The separate 30-epoch ABBA tests on CPU 3 gave 95% median intervals
+for Vesper time divided by Rust time of 1.031–1.191 for epoll and
+6.305–6.475 for the initial combined pool policy.
+
+The follow-up caches 64 picks per worker and returns both parts of a
+rotated victim scan in one call. A fresh comparison on CPU 3 measured
+6.225–6.283 for the initial combined policy and 2.517–2.546 for the
+cached policy, both relative to their Rust implementations.
+
+| Follow-up, median of 40 runs | Polls/s | p50 time queued | p99 time queued |
+| --- | ---: | ---: | ---: |
+| Combined pick at `adfb18996` | 38,640,778 | 25.25 µs | 38.00 µs |
+| Cached picks and victim ranges | 39,206,002 | 24.58 µs | 37.71 µs |
+
+The next revision loads one Vesper policy plan per worker. It replaces
+mask reloads with an exact divisibility test, supplies the victim stride
+and caches the result for queues large enough to fill a steal batch.
+Shorter queues still call Vesper directly.
+
+On each CPU the order was `66de883a3`, plan, plan, `66de883a3`.
+Each invocation of `abba_pool_policy` ran 30 measured epochs against
+its Rust reference. The table gives the outer endpoints of the two
+95% median intervals per build. Ratios below 1.50 meet the target.
+
+| CPU | Cached windows / Rust | Worker plan / Rust |
+| --- | ---: | ---: |
+| 3 | 2.525–2.528 | 1.409–1.412 |
+| 4 | 2.530–2.546 | 1.367–1.371 |
+| 5 | 2.535–2.681 | 1.340–1.401 |
+| 6 | 2.109–2.115 | 1.107–1.110 |
+
+Each cycle includes worker policy initialization, 1,000 picks and
+125 eight-worker scans with full steal batches. The differential
+covered 198,143 cases with zero differences, including short queues,
+victim scans across integer wraparound and ticks around multiples of 61.
+
+Repeating the four-worker io_uring experiment on CPUs 0–3 gave the
+following medians. The policy speedup had little effect on throughput.
+
+| Median of 40 runs | Polls/s | p50 time queued | p99 time queued |
+| --- | ---: | ---: | ---: |
+| Cached windows at `66de883a3` | 37,968,225 | 25.60 µs | 36.69 µs |
+| Worker plan | 37,892,626 | 25.60 µs | 36.37 µs |
+
+### Victim scans and wakeups
+
+The worker uses a mask for power-of-two rings and at most one
+subtraction for a unit-stride walk from a valid start. On yield it
+checks for sleeping workers before reading the queue length. Workers
+that park later recheck for published work before sleeping.
+
+The original eight-worker test has a constant divisor. The separate
+`abba_victim_scans` test passes the worker counts 4, 7, 8 and 13 through
+`black_box` and walks each ring from every possible start. Both arms
+include policy setup. The comparison binary uses the same test with
+the earlier modulo operation. Each cell spans the two 95% median
+intervals from 30-epoch ABBA runs, relative to Rust.
+
+| CPU | Original policy test after changes | Scans before | Scans after |
+| --- | ---: | ---: | ---: |
+| 3 | 1.285–1.405 | 1.014–1.020 | 0.549–0.607 |
+| 4 | 1.103–1.106 | 1.000–1.002 | 0.334–0.335 |
+| 5 | 1.107–1.108 | 1.000–1.001 | 0.334–0.336 |
+| 6 | 1.105–1.108 | 1.000–1.002 | 0.335–0.336 |
+
+After the release tests finished, the four-worker io_uring test on
+CPUs 0–3 measured 3.0% more polls per second. The shared host was
+under variable load, so compare revisions within this run.
+
+| Median of 40 runs in 20 ABBA blocks | Polls/s | p50 time queued | p99 time queued |
+| --- | ---: | ---: | ---: |
+| Worker plan at `b148614bd` | 32,000,867 | 25.46 µs | 41.70 µs |
+| Faster scans and wakeup check | 32,959,199 | 23.69 µs | 40.97 µs |
+
+### Direct I/O
+
+The composed Stage 2 CLI emitted the workers used by the direct I/O
+test on an ext4 mirror of two Micron 7450 NVMe drives. All 4,096
+two-read rounds returned both expected blocks. The worker thread made
+no allocations during those rounds or the following 4,096 cancellation
+races. Every direct read won the race. A separate blocked pipe read
+exercised cancellation before completion.
+
 ## Original wave-nine results
 
 ### Lock-free run queues

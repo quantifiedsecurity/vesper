@@ -462,6 +462,31 @@ fn quiet_pipe() -> (File, File) {
 
 #[test]
 fn kernel_cancellation_during_io_on_every_host_driver() {
+    // Other tests map JIT code and stacks concurrently. A new mapping may
+    // legitimately take the just-released address before we can reuse it.
+    // Keep the exact-address assertion in a process with no sibling tests.
+    const PROBE: &str = "VESPER_KERNEL_CANCEL_PROBE";
+    if std::env::var_os(PROBE).is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let runner = std::env::var("VESPER_PROBE_RUNNER").unwrap_or_default();
+        let mut words = runner.split_whitespace();
+        let mut command = match words.next() {
+            Some(program) => {
+                let mut command = std::process::Command::new(program);
+                command.args(words).arg(exe);
+                command
+            }
+            None => std::process::Command::new(exe),
+        };
+        let test = std::thread::current();
+        let status = command
+            .args(["--exact", test.name().unwrap(), "--nocapture"])
+            .env(PROBE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "cancellation probe failed: {status}");
+        return;
+    }
     let mut validated = 0;
     for &kind in select::host_order() {
         let driver = match AnyDriver::<NativeTask>::start(kind, 8) {
