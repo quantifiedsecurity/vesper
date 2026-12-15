@@ -124,8 +124,6 @@ fn at(uri: &str, line: u32, character: u32) -> Value {
     json!({"textDocument":{"uri":uri},"position":{"line":line,"character":character}})
 }
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn actual_stdio_unicode_navigation_follows_only_accepted_revisions() {
     let uri = "untitled:stdio/🦀";
     let source = "// 😀\r\nfn first()->u64{1}\r\nfn main()->u64{first()}\r\n";
