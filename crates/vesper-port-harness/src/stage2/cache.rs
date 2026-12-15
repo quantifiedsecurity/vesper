@@ -2,14 +2,19 @@ use super::{BUILT, Outcome, Request, backend::Backend, prepare_package, run_prep
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use vesper_loom_cas::{DerivationInputs, Domain, Store, Tree};
 
-const BUILDER: &str = "vesper.stage2.cargo-port.v1";
+/// Names the cache layout; a change to how the key or the entry is made
+/// changes this so entries of the old layout are never found.
+const BUILDER: &str = "vesper.stage2.cargo-port.v2";
 const INPUT: &str = "input";
 const OBJECT: &str = "port.o";
 const INTERFACE: &str = "interface.json";
 const BINDING: &str = "binding.rs";
-const ENGINE: &str = "engine";
+/// The prefix of an entry still being written, renamed to its key when whole.
+const PENDING_PREFIX: &str = ".pending-";
+/// Separates the fields of the key, which no field contains.
+const FIELD_END: u8 = 0;
+const MISSING: &[u8] = b"-";
 
 fn engine_path(engine: &Path) -> Option<PathBuf> {
     if engine.components().count() > 1 || engine.is_absolute() {
@@ -45,23 +50,54 @@ fn digest(path: &Path) -> Option<String> {
     Some(hash.finalize().to_hex().to_string())
 }
 
-fn derivation(
-    store: &Store,
-    r: &Request<'_>,
-    input: &Path,
-    package: &Path,
-    engine: &Path,
-) -> Option<DerivationInputs> {
-    let mut key = DerivationInputs::new(Domain::Artifact, BUILDER, digest(r.builder)?)
-        .with_target(r.target)
-        .with_option(ENGINE, digest(engine)?)
-        .with_option("library", r.library)
-        .with_option("package", package.strip_prefix(input).ok()?.to_str()?)
-        .with_input("source", store.ingest_dir(Domain::Source, input).ok()?.id);
-    if let Some(types) = r.rust_types {
-        key = key.with_option("rust-types", types);
+fn field(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+    hash.update(&[FIELD_END]);
+}
+
+/// Adds every file under `dir`, in name order, as its relative path and its
+/// content digest: the digest of the staged source tree.
+fn tree(hash: &mut blake3::Hasher, base: &Path, dir: &Path) -> io::Result<()> {
+    let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            tree(hash, base, &path)?;
+        } else {
+            let relative = path.strip_prefix(base).map_err(io::Error::other)?;
+            field(
+                hash,
+                relative.to_string_lossy().replace('\\', "/").as_bytes(),
+            );
+            field(
+                hash,
+                digest(&path)
+                    .ok_or_else(|| io::Error::other(path.display().to_string()))?
+                    .as_bytes(),
+            );
+        }
     }
-    Some(key)
+    Ok(())
+}
+
+/// The key of one build: everything its outputs depend on. `None` when an
+/// input cannot be read, which leaves the build uncached.
+fn derivation(r: &Request<'_>, input: &Path, package: &Path, engine: &str) -> Option<String> {
+    let mut hash = blake3::Hasher::new();
+    field(&mut hash, BUILDER.as_bytes());
+    field(&mut hash, digest(r.builder)?.as_bytes());
+    field(&mut hash, r.target.as_bytes());
+    field(&mut hash, engine.as_bytes());
+    field(&mut hash, r.library.as_bytes());
+    field(
+        &mut hash,
+        package.strip_prefix(input).ok()?.to_str()?.as_bytes(),
+    );
+    field(&mut hash, r.rust_types.map_or(MISSING, str::as_bytes));
+    tree(&mut hash, input, input).ok()?;
+    Some(hash.finalize().to_hex().to_string())
 }
 
 fn outputs<'a>(r: &Request<'a>) -> [(&'static str, &'a Path); 3] {
@@ -72,16 +108,33 @@ fn outputs<'a>(r: &Request<'a>) -> [(&'static str, &'a Path); 3] {
     ]
 }
 
-fn publish(store: &Store, key: &DerivationInputs, r: &Request<'_>) -> Option<()> {
-    let mut tree = Tree::new(Domain::Artifact);
-    for (name, file) in outputs(r) {
-        let blob = store.put_file(Domain::Artifact, file).ok()?;
-        tree.insert_file(name, blob.id, blob.size, false).ok()?;
-    }
-    store
-        .publish_derivation(key, store.put_tree(&tree).ok()?.id)
+/// Stores the three outputs under `key`. The entry is written beside its
+/// final place and renamed into it, so a reader finds all of it or none.
+fn publish(cache_dir: &Path, key: &str, r: &Request<'_>) -> Option<()> {
+    fs::create_dir_all(cache_dir).ok()?;
+    let pending = tempfile::Builder::new()
+        .prefix(PENDING_PREFIX)
+        .tempdir_in(cache_dir)
         .ok()?;
+    for (name, file) in outputs(r) {
+        fs::copy(file, pending.path().join(name)).ok()?;
+    }
+    // A concurrent build may have published the same key first: both are
+    // the same bytes, so losing the race is no failure.
+    let _ = fs::rename(pending.keep(), cache_dir.join(key));
     Some(())
+}
+
+/// The entry of `key`, if all three outputs are there.
+fn lookup(cache_dir: &Path, key: &str) -> Option<PathBuf> {
+    let entry = cache_dir.join(key);
+    outputs_present(&entry).then_some(entry)
+}
+
+fn outputs_present(entry: &Path) -> bool {
+    [OBJECT, INTERFACE, BINDING]
+        .iter()
+        .all(|name| entry.join(name).is_file())
 }
 
 fn copy_outputs(from: &Path, r: &Request<'_>) -> io::Result<()> {
@@ -128,28 +181,22 @@ pub(crate) fn build_cached(
     };
     // Qualification must run the backend, even if the same derivation
     // was previously built in another mode.
-    let cache = if backend == Backend::Sh7 {
+    let engine_digest = engine.as_deref().and_then(digest);
+    let key = if backend == Backend::Sh7 {
         None
     } else {
-        Store::open(cache_dir).ok().and_then(|store| {
-            derivation(&store, &staged, &input, &package, engine.as_deref()?)
-                .map(|key| (store, key))
-        })
+        engine_digest
+            .as_deref()
+            .and_then(|engine| derivation(&staged, &input, &package, engine))
     };
-    if let Some((store, key)) = &cache
-        && let Ok(Some(tree)) = store.lookup_derivation(key)
+    if let Some(key) = &key
+        && let Some(entry) = lookup(cache_dir, key)
+        && copy_outputs(&entry, r).is_ok()
     {
-        let restored = root.join("restored");
-        if store
-            .materialize(&tree, &restored, Default::default())
-            .is_ok()
-            && copy_outputs(&restored, r).is_ok()
-        {
-            return Ok(Outcome {
-                export: BUILT,
-                object: BUILT,
-            });
-        }
+        return Ok(Outcome {
+            export: BUILT,
+            object: BUILT,
+        });
     }
     let outcome = run_prepared(&staged, false, &package, backend)?;
     if backend.forbids_fallback() {
@@ -157,10 +204,11 @@ pub(crate) fn build_cached(
     }
     if outcome.built() {
         copy_outputs(&out, r).map_err(|e| e.to_string())?;
-        if let Some((store, key)) = &cache
-            && digest(staged.wasmtime).as_ref() == key.options.get(ENGINE)
+        // Publish only if the engine is still the one the key names.
+        if let Some(key) = &key
+            && digest(staged.wasmtime) == engine_digest
         {
-            publish(store, key, &staged);
+            publish(cache_dir, key, &staged);
         }
     }
     Ok(outcome)
@@ -194,22 +242,22 @@ mod tests {
             rust_types: None,
             scratch: &root.join("scratch"),
         };
-        let store = Store::open(root.join("cas")).unwrap();
+        let cache = root.join("cas");
         let input = root.join(INPUT);
         let package = prepare_package(&request, &input).unwrap();
-        let key = derivation(&store, &request, &input, &package, &tool).unwrap();
+        let key = derivation(&request, &input, &package, &digest(&tool).unwrap()).unwrap();
         for (label, path) in outputs(&request) {
             fs::write(path, label).unwrap();
         }
-        publish(&store, &key, &request).unwrap();
+        publish(&cache, &key, &request).unwrap();
         for (_, path) in outputs(&request) {
             fs::remove_file(path).unwrap();
         }
         // The cached outputs exist, but SH7 must check the actual builder.
-        let error = build_cached(&request, store.root(), Backend::Sh7).unwrap_err();
+        let error = build_cached(&request, &cache, Backend::Sh7).unwrap_err();
         assert!(error.contains("raw WebAssembly component"), "{error}");
         assert!(
-            build_cached(&request, store.root(), Backend::Cranelift)
+            build_cached(&request, &cache, Backend::Cranelift)
                 .unwrap()
                 .built()
         );
@@ -222,8 +270,20 @@ mod tests {
             rust_types: Some("crate"),
             ..request.clone()
         };
-        assert!(build_cached(&other, store.root(), Backend::Cranelift).is_err());
+        assert!(build_cached(&other, &cache, Backend::Cranelift).is_err());
         fs::write(&source, "pub fn value() -> u64 { 2 }").unwrap();
-        assert!(build_cached(&request, store.root(), Backend::Cranelift).is_err());
+        assert!(build_cached(&request, &cache, Backend::Cranelift).is_err());
+    }
+
+    #[test]
+    fn an_unfinished_entry_is_not_found() {
+        let cache = tempfile::tempdir().unwrap();
+        let entry = cache.path().join("key");
+        fs::create_dir(&entry).unwrap();
+        fs::write(entry.join(OBJECT), "object").unwrap();
+        fs::write(entry.join(INTERFACE), "interface").unwrap();
+        assert_eq!(lookup(cache.path(), "key"), None);
+        fs::write(entry.join(BINDING), "binding").unwrap();
+        assert_eq!(lookup(cache.path(), "key"), Some(entry));
     }
 }
