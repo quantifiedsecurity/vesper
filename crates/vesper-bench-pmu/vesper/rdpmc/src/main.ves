@@ -1,195 +1,42 @@
-// Linux x86-64. The first seqlock spans the permission check, index
-// selection, hardware instruction and the existing sign-extension helper.
-use @vesper/bench-pmu::{
-    PageReading, perf_group_open, perf_group_enable, perf_group_disable_and_read, perf_group_close,
-    sign_extend_pmc
+use @vesper/bench-rdpmc::{
+    open_x86_group, probe_extended, probe_group, start, before_window, after_window, finish
 };
-use @vesper-std/cpu::{x86_rdpmc};
+use @vesper/bench-pmu-port::{WINDOW_OK, READ_FAILED};
 
-const SYS_PERF_EVENT_OPEN: i64 = 298;
-const PAGE_BYTES: u64 = 4096;
-const HEAD_BYTES: u64 = 56;
-const MAP_FAILED: u64 = 0xffffffffffffffff;
-const ACQUIRE: i32 = 2;
-const LOCK: u64 = 8;
-const INDEX: u64 = 12;
-const OFFSET: u64 = 16;
-const TIME_ENABLED: u64 = 24;
-const TIME_RUNNING: u64 = 32;
-const CAPABILITIES: u64 = 40;
-const COUNTER_WIDTH: u64 = 48;
-const CAP_USER_RDPMC: u64 = 4;
-const MAX_BITS: u16 = 64;
-const WRITING: u32 = 1;
-const OK: u32 = 0;
-const DISABLED: u32 = 1;
-const UNSCHEDULED: u32 = 2;
-const INVALID: u32 = 3;
-const CONTENDED: u32 = 4;
-const MAX_ATTEMPTS: u32 = 128;
 const SKIP: i64 = 77;
+const PROBE_ORIGIN: u64 = 1;
 
-// Keep the mapping linear on both native backends. Only the seqlock
-// needs direct atomic access. Decode a fixed-size copy of the metadata
-// under the same lock that guards the instruction.
-linear struct Page {
-    addr: u64,
-}
-
-fn map_page(fd: i32) -> Option[Page] eff [Ffi[Mapped]] {
-    let addr = Mapped::mmap(0, PAGE_BYTES, PerfSys::PROT_READ, PerfSys::MAP_SHARED, fd, 0);
-    if addr == MAP_FAILED {
-        return Option::None;
-    }
-    Option::Some(Page { addr })
-}
-
-fn close_page(sink page: Page) eff [Ffi[Mapped]] {
-    let Page { addr } = page;
-    let _ = Mapped::munmap(addr, PAGE_BYTES);
-}
-
-fn sequence(in page: Page) -> u32 eff [Ffi[Atomic]] {
-    Atomic::load(page.addr +% LOCK, ACQUIRE)
-}
-
-fn unavailable(status: u32) -> PageReading {
-    PageReading { status, count: 0, time_enabled: 0, time_running: 0 }
-}
-
-// This copy is stable. The actual acquire reads must target the live
-// page, so the local decoder does not need a second, private seqlock.
-fn decode(in header: Slice[u8], raw: u64) -> PageReading {
-    if header.len() < HEAD_BYTES {
-        return unavailable(INVALID);
-    }
-    let flags = header.try_read_u64_le(CAPABILITIES).unwrap_or(0);
-    if (flags & CAP_USER_RDPMC) == 0 {
-        return unavailable(DISABLED);
-    }
-    if header.try_read_u32_le(INDEX).unwrap_or(0) == 0 {
-        return unavailable(UNSCHEDULED);
-    }
-    let width = wrapping_u16(header.try_read_u64_le(COUNTER_WIDTH).unwrap_or(0));
-    if width == 0 || width > MAX_BITS {
-        return unavailable(INVALID);
-    }
-    let offset = header.try_read_u64_le(OFFSET).unwrap_or(0);
-    PageReading {
-        status: OK,
-        count: offset +% wrapping_u64(sign_extend_pmc(raw, width)),
-        time_enabled: header.try_read_u64_le(TIME_ENABLED).unwrap_or(0),
-        time_running: header.try_read_u64_le(TIME_RUNNING).unwrap_or(0),
-    }
-}
-
-fn sample(in page: Page) -> PageReading eff [Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
-    let mut attempt: u32 = 0;
-    let mut header = ChunkSeq::new[u8]();
-    header.resize(HEAD_BYTES, 0);
-    while attempt < MAX_ATTEMPTS {
-        attempt = attempt +% 1;
-        let start = sequence(in page);
-        if (start & WRITING) != 0 {
-            continue;
-        }
-        Mapped::bcopy(page.addr, inout header.as_slice_mut());
-        if sequence(in page) != start {
-            continue;
-        }
-        let first = decode(in header.as_slice(), 0);
-        if first.status != OK {
-            return first;
-        }
-        let index = header.as_slice().try_read_u32_le(INDEX).unwrap_or(0);
-        if index == 0 || sequence(in page) != start {
-            continue;
-        }
-        let raw = x86_rdpmc(index -% 1);
-        if sequence(in page) == start {
-            return decode(in header.as_slice(), raw);
-        }
-    }
-    unavailable(CONTENDED)
-}
+const GROUP_ORIGIN: u64 = 2;
+const EXTENDED_ORIGIN: u64 = 3;
 
 fn main() -> i64 eff [Ffi[PerfSys], Ffi[StdCpu], Ffi[Atomic], Ffi[Mapped]] {
-    let group = match perf_group_open(SYS_PERF_EVENT_OPEN) {
-        Option::Some(g) => g,
+    let extended = probe_extended(false, EXTENDED_ORIGIN);
+    if extended == Option::Some(false) {
+        return 1;
+    }
+    let opened = open_x86_group(GROUP_ORIGIN);
+    let paired = match probe_group(sink opened) {
+        Option::Some(true) => 0,
+        Option::Some(false) => return 1,
+        Option::None => SKIP,
+    };
+    let mut counters = match start(PROBE_ORIGIN) {
+        Option::Some(opened) => opened,
         Option::None => return SKIP,
     };
-    let page = match map_page(group.leader_fd) {
-        Option::Some(mapping) => mapping,
-        Option::None => {
-            perf_group_close(group);
-            return SKIP;
-        },
-    };
-    if !perf_group_enable(in group) {
-        close_page(sink page);
-        perf_group_close(group);
+    let first = before_window(inout counters);
+    let delta = after_window(inout counters, first);
+    let group = finish(sink counters);
+    if first.status == READ_FAILED || delta.status == READ_FAILED {
         return SKIP;
     }
-    let first = sample(in page);
-    let second = sample(in page);
-    let group_read = perf_group_disable_and_read(in group);
-    close_page(sink page);
-    perf_group_close(group);
-    if first.status != OK || second.status != OK {
-        return SKIP;
-    }
-    if group_read.ok && first.count <= second.count && second.count <= group_read.count0 {
-        0
+    if group.ok
+        && delta.status == WINDOW_OK
+        && first.cycles +% delta.cycles <= group.count0
+        && first.instructions +% delta.instructions <= group.count1
+    {
+        paired
     } else {
         1
-    }
-}
-
-test {
-    use @vesper/bench-pmu::{read_perf_page_once};
-
-    fn agrees(in header: Slice[u8], raw: u64) -> bool {
-        let direct = decode(in header, raw);
-        let expected = read_perf_page_once(in header, raw, false);
-        direct.status == expected.status
-            && direct.count == expected.count
-            && direct.time_enabled == expected.time_enabled
-            && direct.time_running == expected.time_running
-    }
-
-    fn field(inout header: Slice[u8], at: u64, value: u64) {
-        let _ = header.try_write_u64_le(at, value);
-    }
-
-    fn scheduled(inout header: Slice[u8]) {
-        let _ = header.try_write_u32_le(INDEX, 1);
-    }
-
-    fn test_counter_page_snapshot() -> bool {
-        let mut head = ChunkSeq::new[u8]();
-        head.resize(HEAD_BYTES, 0);
-        if !agrees(in head.as_slice(), 0) {
-            return false;
-        }
-        field(inout head.as_slice_mut(), CAPABILITIES, CAP_USER_RDPMC);
-        if !agrees(in head.as_slice(), 0) {
-            return false;
-        }
-        scheduled(inout head.as_slice_mut());
-        field(inout head.as_slice_mut(), OFFSET, 30);
-        field(inout head.as_slice_mut(), TIME_ENABLED, 90);
-        field(inout head.as_slice_mut(), TIME_RUNNING, 80);
-        for width in 0..66 {
-            field(inout head.as_slice_mut(), COUNTER_WIDTH, width);
-            if !agrees(in head.as_slice(), 1)
-                || !agrees(in head.as_slice(), 0xffffffffffffffff)
-                || !agrees(in head.as_slice(), 0x80000000)
-            {
-                return false;
-            }
-        }
-        field(inout head.as_slice_mut(), COUNTER_WIDTH, 0x10008);
-        let read = decode(in head.as_slice(), 0xff);
-        read.status == OK && read.count == 29 && agrees(in head.as_slice(), 0xff)
     }
 }

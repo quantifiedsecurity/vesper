@@ -2,6 +2,8 @@
 //
 // @export abi 3
 
+use @vesper-std/unicode::utf8::{byte_len, code_point, decode_at};
+
 const PERF_TYPE_HARDWARE: u32 = 0;
 const PERF_TYPE_HW_CACHE: u32 = 3;
 const PERF_COUNT_HW_BRANCH_MISSES: u64 = 5;
@@ -17,6 +19,119 @@ const EVENT_REF_CYCLES: u32 = 0;
 const EVENT_L1D_READ_MISSES: u32 = 1;
 const EVENT_LLC_READ_MISSES: u32 = 2;
 const EVENT_BRANCH_MISPREDICTS: u32 = 3;
+const EVENT_SIMD: u32 = 4;
+const EVENT_SLOTS: u32 = 5;
+const EVENT_BACKEND: u32 = 6;
+const REF_NAME: Str = "ref-cycles";
+const L1_NAME: Str = "l1d-read-misses";
+const LLC_NAME: Str = "llc-read-misses";
+const BRANCH_NAME: Str = "branch-mispredicts";
+const SIMD_NAME: Str = "simd-ops";
+const SLOTS_NAME: Str = "tma-slots";
+const BACKEND_NAME: Str = "tma-backend-bound";
+const CPU: Str = "cpu";
+const CORE: Str = "cpu_core";
+const ARM_PREFIX: Str = "armv8_pmuv3";
+const ASE: Str = "ase_spec";
+const SVE: Str = "sve_inst_spec";
+const SLOTS: Str = "slots";
+const ARM_SLOTS: Str = "stall_slot";
+const BACKEND: Str = "topdown-be-bound";
+const ARM_BACKEND: Str = "stall_slot_backend";
+const SECOND_ALIAS: u32 = 1;
+const ALIASES_PER_DEVICE: u64 = 2;
+
+fn matches_name(in data: Slice[u8], name: Str) -> bool {
+    if data.len() != name.len() {
+        return false;
+    }
+    for i in 0..data.len() {
+        if data.try_get(i) != name.as_bytes().try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn pmu_core_device(in name: Slice[u8]) -> bool {
+    matches_name(in name, CPU)
+        || matches_name(in name, CORE)
+        || (name.len() >= ARM_PREFIX.len()
+            && matches_name(in name[0..ARM_PREFIX.len()], ARM_PREFIX))
+}
+
+pub fn pmu_parse_event(in name: Slice[u8]) -> Option[u32] {
+    if matches_name(in name, REF_NAME) {
+        return Option::Some(EVENT_REF_CYCLES);
+    }
+    if matches_name(in name, L1_NAME) {
+        return Option::Some(EVENT_L1D_READ_MISSES);
+    }
+    if matches_name(in name, LLC_NAME) {
+        return Option::Some(EVENT_LLC_READ_MISSES);
+    }
+    if matches_name(in name, BRANCH_NAME) {
+        return Option::Some(EVENT_BRANCH_MISPREDICTS);
+    }
+    if matches_name(in name, SIMD_NAME) {
+        return Option::Some(EVENT_SIMD);
+    }
+    if matches_name(in name, SLOTS_NAME) {
+        return Option::Some(EVENT_SLOTS);
+    }
+    if matches_name(in name, BACKEND_NAME) {
+        return Option::Some(EVENT_BACKEND);
+    }
+    Option::None
+}
+
+// Return the required byte length without writing a partial sysfs name.
+// A zero length terminates the ordered list of aliases.
+fn write_alias(name: Str, inout dst: Slice[u8]) -> u64 {
+    if name.len() <= dst.len() {
+        for i in 0..name.len() {
+            let _ = dst.try_set(i, byte_at(in name.as_bytes(), i));
+        }
+    }
+    name.len()
+}
+
+pub fn pmu_alias(event: u32, index: u32, inout dst: Slice[u8]) -> u64 {
+    if index > SECOND_ALIAS {
+        return 0;
+    }
+    if event == EVENT_SIMD {
+        return write_alias(if index == 0 { ASE } else { SVE }, inout dst);
+    }
+    if event == EVENT_SLOTS {
+        return write_alias(if index == 0 { SLOTS } else { ARM_SLOTS }, inout dst);
+    }
+    if event == EVENT_BACKEND {
+        return write_alias(if index == 0 { BACKEND } else { ARM_BACKEND }, inout dst);
+    }
+    0
+}
+
+// Issue one lazy sysfs request at a time. A missing file advances the
+// ordinal. A present but malformed file terminates the lookup.
+pub copy struct AliasRequest {
+    device: u64,
+    length: u64
+}
+
+pub fn pmu_alias_request(
+    event: u32,
+    devices: u64,
+    ordinal: u64,
+    inout dst: Slice[u8]
+) -> AliasRequest {
+    let device = ordinal / ALIASES_PER_DEVICE;
+    if device >= devices {
+        return AliasRequest { device, length: 0 };
+    }
+    let index = wrapping_u32(ordinal % ALIASES_PER_DEVICE);
+    AliasRequest { device, length: pmu_alias(event, index, inout dst) }
+}
 
 const U64_BITS: u64 = 64;
 const U64_MAX: u64 = 18446744073709551615;
@@ -45,6 +160,259 @@ const ASCII_O: u8 = 111;
 const DECIMAL_BASE: u64 = 10;
 
 const ERR_NONE: u32 = 0;
+
+// PERF_FORMAT_GROUP with both time fields and event IDs. Linux returns
+// pairs in kernel order, which need not be the caller's event order.
+const MAX_GROUP_EVENTS: u64 = 8;
+const WORD_BYTES: u64 = 8;
+const ENABLED_AT: u64 = WORD_BYTES;
+const RUNNING_AT: u64 = 16;
+const GROUP_HEADER: u64 = 24;
+const EVENT_BYTES: u64 = 16;
+pub const GROUP_LENGTH: u32 = 1;
+pub const GROUP_METADATA: u32 = 2;
+pub const GROUP_UNKNOWN_ID: u32 = 3;
+pub const GROUP_DUPLICATE_ID: u32 = 4;
+pub const GROUP_SIZE: u32 = 5;
+
+pub copy struct GroupHeader {
+    pub status: u32,
+    pub enabled: u64,
+    pub running: u64,
+}
+
+fn group_error(status: u32) -> GroupHeader {
+    GroupHeader { status, enabled: 0, running: 0 }
+}
+
+pub fn pmu_decode_group(
+    in bytes: Slice[u8],
+    in ids: Slice[u64],
+    inout values: Slice[u64]
+) -> GroupHeader {
+    let count = ids.len();
+    if count == 0
+        || count > MAX_GROUP_EVENTS
+        || values.len() != count
+        || bytes.len() != GROUP_HEADER +% count *% EVENT_BYTES
+    {
+        return group_error(GROUP_LENGTH);
+    }
+    let enabled = bytes.try_read_u64_le(ENABLED_AT).unwrap_or(0);
+    let running = bytes.try_read_u64_le(RUNNING_AT).unwrap_or(0);
+    if bytes.try_read_u64_le(0).unwrap_or(0) != count || running > enabled {
+        return group_error(GROUP_METADATA);
+    }
+    // Validate all IDs before publishing any counts. Pack the source
+    // positions in a word, one byte per requested slot.
+    let mut seen: u64 = 0;
+    let mut order: u64 = 0;
+    for i in 0..count {
+        let at = GROUP_HEADER +% i *% EVENT_BYTES;
+        let id = bytes.try_read_u64_le(at +% WORD_BYTES).unwrap_or(0);
+        let mut slot: u64 = 0;
+        while slot < count && ids.try_get(slot) != Option::Some(id) {
+            slot = slot +% 1;
+        }
+        if slot == count {
+            return group_error(GROUP_UNKNOWN_ID);
+        }
+        let bit = wrapping_shl_u64(1, wrapping_u32(slot));
+        if (seen & bit) != 0 {
+            return group_error(GROUP_DUPLICATE_ID);
+        }
+        seen = seen | bit;
+        order = order | wrapping_shl_u64(i, wrapping_u32(slot *% PACKED_HI_SHIFT));
+    }
+    for slot in 0..count {
+        let source = wrapping_shr_u64(order, wrapping_u32(slot *% PACKED_HI_SHIFT)) & PACKED_MASK;
+        let value = bytes.try_read_u64_le(GROUP_HEADER +% source *% EVENT_BYTES).unwrap_or(0);
+        let _ = values.try_set(slot, value);
+    }
+    GroupHeader { status: ERR_NONE, enabled, running }
+}
+
+pub fn pmu_group_delta(
+    enabled_before: u64,
+    running_before: u64,
+    in before: Slice[u64],
+    enabled_after: u64,
+    running_after: u64,
+    in after: Slice[u64],
+    inout delta: Slice[u64]
+) -> u32 {
+    if enabled_after < enabled_before || running_after < running_before {
+        return REGRESSION;
+    }
+    let elapsed = enabled_after -% enabled_before;
+    if elapsed == 0 || elapsed != running_after -% running_before {
+        return NOT_SCHEDULED;
+    }
+    if before.len() != after.len() || delta.len() != before.len() {
+        return GROUP_SIZE;
+    }
+    for i in 0..before.len() {
+        if after.try_get(i).unwrap_or(0) < before.try_get(i).unwrap_or(0) {
+            return REGRESSION;
+        }
+    }
+    for i in 0..before.len() {
+        let _ = delta.try_set(i, after.try_get(i).unwrap_or(0) -% before.try_get(i).unwrap_or(0));
+    }
+    ERR_NONE
+}
+
+// Shared RDPMC and KPC observation policy. The host supplies monotonic
+// samples and stable process/thread and provider instance identifiers.
+pub const WINDOW_OK: u32 = 0;
+pub const WRONG_OWNER: u32 = 1;
+pub const ALREADY_ACTIVE: u32 = 2;
+pub const EXHAUSTED: u32 = 3;
+pub const STALE_TOKEN: u32 = 4;
+pub const READ_FAILED: u32 = 5;
+pub const NOT_SCHEDULED: u32 = 6;
+pub const REGRESSION: u32 = 7;
+pub const NO_EVENTS: u32 = 8;
+
+pub copy struct WindowState {
+    pub origin: u64,
+    pub owner: u64,
+    pub generation: u64,
+    pub active: bool,
+}
+
+pub copy struct WindowToken {
+    pub status: u32,
+    pub origin: u64,
+    pub generation: u64,
+    pub cycles: u64,
+    pub instructions: u64,
+    pub start: u64,
+}
+
+pub copy struct WindowDelta {
+    pub status: u32,
+    pub cycles: u64,
+    pub instructions: u64,
+    pub nanos: u64,
+}
+
+// Check the same preconditions before reading the hardware and before
+// committing a sample. A rejected attempt must not touch the counters.
+pub fn pmu_begin_status(state: WindowState, owner: u64) -> u32 {
+    if owner != state.owner {
+        WRONG_OWNER
+    } else if state.active {
+        ALREADY_ACTIVE
+    } else if state.generation == U64_MAX {
+        EXHAUSTED
+    } else {
+        WINDOW_OK
+    }
+}
+
+pub fn pmu_before(
+    inout state: WindowState,
+    owner: u64,
+    start: u64,
+    readable: bool,
+    cycles: u64,
+    instructions: u64
+) -> WindowToken {
+    let ready = pmu_begin_status(state, owner);
+    let status = if ready == WINDOW_OK && !readable {
+        READ_FAILED
+    } else {
+        ready
+    };
+    if status == WINDOW_OK {
+        state.generation = state.generation +% 1;
+        state.active = true;
+    }
+    WindowToken {
+        status,
+        origin: state.origin,
+        generation: state.generation,
+        cycles,
+        instructions,
+        start
+    }
+}
+
+fn rejected(status: u32) -> WindowDelta {
+    WindowDelta { status, cycles: 0, instructions: 0, nanos: 0 }
+}
+
+pub fn pmu_end_status(state: WindowState, token: WindowToken, owner: u64) -> u32 {
+    if owner != state.owner {
+        return WRONG_OWNER;
+    }
+    if !state.active
+        || token.status != WINDOW_OK
+        || token.origin != state.origin
+        || token.generation != state.generation
+    {
+        return STALE_TOKEN;
+    }
+    WINDOW_OK
+}
+
+pub fn pmu_after(
+    inout state: WindowState,
+    token: WindowToken,
+    owner: u64,
+    end: u64,
+    readable: bool,
+    scheduled: bool,
+    cycles: u64,
+    instructions: u64
+) -> WindowDelta {
+    let status = pmu_end_status(state, token, owner);
+    if status != WINDOW_OK {
+        return rejected(status);
+    }
+    // A matching token is consumed even when the second read fails.
+    state.active = false;
+    if !readable {
+        return rejected(READ_FAILED);
+    }
+    if !scheduled {
+        return rejected(NOT_SCHEDULED);
+    }
+    let elapsed = if end > token.start {
+        end -% token.start
+    } else {
+        0
+    };
+    pmu_checked_delta(token.cycles, token.instructions, cycles, instructions, elapsed)
+}
+
+// Mirrors the two hardware providers' shared delta policy. Regression
+// takes precedence over an invalid interval or an empty event count.
+pub fn pmu_checked_delta(
+    start_cycles: u64,
+    start_instructions: u64,
+    cycles: u64,
+    instructions: u64,
+    elapsed: u64
+) -> WindowDelta {
+    if cycles < start_cycles || instructions < start_instructions {
+        return rejected(REGRESSION);
+    }
+    if elapsed == 0 {
+        return rejected(NOT_SCHEDULED);
+    }
+    if cycles == start_cycles || instructions == start_instructions {
+        return rejected(NO_EVENTS);
+    }
+    WindowDelta {
+        status: WINDOW_OK,
+        cycles: cycles -% start_cycles,
+        instructions: instructions -% start_instructions,
+        nanos: elapsed,
+    }
+}
+
 const ERR_FORMAT: u32 = 1;
 const ERR_FORMAT_WORD: u32 = 2;
 const ERR_FORMAT_BIT: u32 = 3;
@@ -109,6 +477,20 @@ pub copy struct PlaceBitsResult {
     word: u64
 }
 
+fn scatter(inout acc: u64, inout rem: u64, lo: u64, hi: u64) {
+    let width: u64 = (hi -% lo) +% 1;
+    let mut mask: u64 = U64_MAX;
+    if width != U64_BITS {
+        mask = wrapping_shl_u64(1, wrapping_u32(width)) -% 1;
+    }
+    acc = acc | wrapping_shl_u64(rem & mask, wrapping_u32(lo));
+    if width == U64_BITS {
+        rem = 0;
+    } else {
+        rem = wrapping_shr_u64(rem, wrapping_u32(width));
+    }
+}
+
 // `events::place`: scatters `value` into packed `(lo | (hi << 8))` bit ranges.
 pub fn pmu_place_bits(in ranges: Slice[u64], value: u64) -> PlaceBitsResult {
     let mut acc: u64 = 0;
@@ -118,22 +500,220 @@ pub fn pmu_place_bits(in ranges: Slice[u64], value: u64) -> PlaceBitsResult {
         let packed: u64 = u64_at(in ranges, i);
         let lo: u64 = packed & PACKED_MASK;
         let hi: u64 = (packed >> PACKED_HI_SHIFT) & PACKED_MASK;
-        let width: u64 = (hi -% lo) +% 1;
-        let mut mask: u64 = U64_MAX;
-        if width != U64_BITS {
-            mask = wrapping_shl_u64(1, wrapping_u32(width)) -% 1;
-        }
-        acc = acc | wrapping_shl_u64(rem & mask, wrapping_u32(lo));
-        if width == U64_BITS {
-            rem = 0;
-        } else {
-            rem = wrapping_shr_u64(rem, wrapping_u32(width));
-        }
+        scatter(inout acc, inout rem, lo, hi);
     }
     if rem != 0 {
         return PlaceBitsResult { ok: false, word: 0 };
     }
     PlaceBitsResult { ok: true, word: acc }
+}
+
+// Trim Unicode White_Space, matching str::trim on sysfs input.
+const WS_NEL: u64 = 133;
+const WS_NBSP: u64 = 160;
+const WS_OGHAM: u64 = 5760;
+const WS_EN_QUAD: u64 = 8192;
+const WS_HAIR: u64 = 8202;
+const WS_LINE_SEP: u64 = 8232;
+const WS_PARA_SEP: u64 = 8233;
+const WS_NNBSP: u64 = 8239;
+const WS_MMSP: u64 = 8287;
+const WS_IDEOGRAPHIC: u64 = 12288;
+const ASCII_EQUALS: u8 = 61;
+const ASCII_PLUS: u8 = 43;
+const ASCII_X: u8 = 120;
+const ASCII_UPPER_X: u8 = 88;
+const ASCII_A: u8 = 97;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_F: u8 = 70;
+const HEX_BASE: u64 = 16;
+const MAX_SYSFS_EVENT_LEN: u64 = 512;
+
+fn event_space(c: u64) -> bool {
+    (c >= widen_u64(ASCII_TAB) && c <= widen_u64(ASCII_CR))
+        || c == widen_u64(ASCII_SPACE)
+        || c == WS_NEL
+        || c == WS_NBSP
+        || c == WS_OGHAM
+        || (c >= WS_EN_QUAD && c <= WS_HAIR)
+        || c == WS_LINE_SEP
+        || c == WS_PARA_SEP
+        || c == WS_NNBSP
+        || c == WS_MMSP
+        || c == WS_IDEOGRAPHIC
+}
+
+fn event_trim(in text: Slice[u8], start: u64, end: u64) -> (u64, u64) {
+    let mut first = end;
+    let mut last = end;
+    let mut pos = start;
+    while pos < end {
+        let decoded = decode_at(in text, pos);
+        let next = pos +% byte_len(decoded);
+        if !event_space(code_point(decoded)) {
+            if first == end {
+                first = pos;
+            }
+            last = next;
+        }
+        pos = next;
+    }
+    (first, last)
+}
+
+fn event_number(in text: Slice[u8], start: u64, end: u64, legacy_prefix: bool) -> Option[u64] {
+    let mut pos = start;
+    let mut base = DECIMAL_BASE;
+    if end -% pos >= HEX_PREFIX_LEN
+        && byte_at(in text, pos) == ASCII_ZERO
+        && (byte_at(in text, pos +% 1) == ASCII_X
+            || (legacy_prefix && byte_at(in text, pos +% 1) == ASCII_UPPER_X))
+    {
+        base = HEX_BASE;
+        pos = pos +% HEX_PREFIX_LEN;
+    }
+    if pos < end && byte_at(in text, pos) == ASCII_PLUS {
+        pos = pos +% 1;
+    }
+    if pos == end {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for i in pos..end {
+        let b = byte_at(in text, i);
+        let digit = if b >= ASCII_ZERO && b <= ASCII_NINE {
+            widen_u64(b -% ASCII_ZERO)
+        } else if b >= ASCII_A && b <= ASCII_F {
+            DECIMAL_BASE +% widen_u64(b -% ASCII_A)
+        } else if b >= ASCII_UPPER_A && b <= ASCII_UPPER_F {
+            DECIMAL_BASE +% widen_u64(b -% ASCII_UPPER_A)
+        } else {
+            return Option::None;
+        };
+        if digit >= base || value > (U64_MAX -% digit) / base {
+            return Option::None;
+        }
+        value = value *% base +% digit;
+    }
+    Option::Some(value)
+}
+
+const HEX_PREFIX_LEN: u64 = 2;
+
+const EVENT_TEXT_ERROR: u32 = 1;
+const EVENT_VALUE_ERROR: u32 = 2;
+const EVENT_TERM_ERROR: u32 = 3;
+const EVENT_WIDTH_ERROR: u32 = 4;
+
+pub copy struct EventWords {
+    pub status: u32,
+    pub config: u64,
+    pub config1: u64
+}
+
+fn event_error(status: u32) -> EventWords {
+    EventWords { status, config: 0, config1: 0 }
+}
+
+fn same_term(in text: Slice[u8], in name: Slice[u8]) -> bool {
+    if text.len() != name.len() {
+        return false;
+    }
+    for i in 0..name.len() {
+        if byte_at(in text, i) != byte_at(in name, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Borrow the provider's FormatTable columns without allocating a copy.
+pub fn pmu_encode_event(
+    in text: Slice[u8],
+    in names: Slice[u8],
+    in name_ends: Slice[u64],
+    in words: Slice[u8],
+    in range_ends: Slice[u64],
+    in lows: Slice[u32],
+    in highs: Slice[u32],
+    legacy_prefix: bool
+) -> EventWords {
+    let (start, end) = event_trim(in text, 0, text.len());
+    if start == end || end -% start > MAX_SYSFS_EVENT_LEN {
+        return event_error(EVENT_TEXT_ERROR);
+    }
+    let mut config: u64 = 0;
+    let mut config1: u64 = 0;
+    let mut pos = start;
+    loop {
+        let mut stop = pos;
+        while stop < end && byte_at(in text, stop) != ASCII_COMMA {
+            stop = stop +% 1;
+        }
+        let mut eq = pos;
+        while eq < stop && byte_at(in text, eq) != ASCII_EQUALS {
+            eq = eq +% 1;
+        }
+        let (a, b) = event_trim(in text, pos, eq);
+        let mut value: u64 = 1;
+        if eq < stop {
+            let (first, last) = event_trim(in text, eq +% 1, stop);
+            value = match event_number(in text, first, last, legacy_prefix) {
+                Option::Some(number) => number,
+                Option::None => return event_error(EVENT_VALUE_ERROR)
+            };
+        }
+        let mut found = false;
+        let mut name: u64 = 0;
+        let mut lo: u64 = 0;
+        for row in 0..name_ends.len() {
+            let next = u64_at(in name_ends, row);
+            let word = widen_u32(byte_at(in words, row));
+            let hi = u64_at(in range_ends, row);
+            if row >= words.len()
+                || row >= range_ends.len()
+                || next < name
+                || next > names.len()
+                || hi <= lo
+                || hi > lows.len()
+                || hi > highs.len()
+                || word > CONFIG1_WORD
+            {
+                return event_error(EVENT_TERM_ERROR);
+            }
+            if same_term(in text[a..b], in names[name..next]) {
+                let mut bits: u64 = 0;
+                for r in lo..hi {
+                    let first = widen_u64(lows.try_get(r).unwrap_or(0));
+                    let last = widen_u64(highs.try_get(r).unwrap_or(0));
+                    if last < first || last >= U64_BITS {
+                        return event_error(EVENT_TERM_ERROR);
+                    }
+                    scatter(inout bits, inout value, first, last);
+                }
+                if value != 0 {
+                    return event_error(EVENT_WIDTH_ERROR);
+                }
+                if word == CONFIG_WORD {
+                    config = config | bits;
+                } else {
+                    config1 = config1 | bits;
+                }
+                found = true;
+                break;
+            }
+            name = next;
+            lo = hi;
+        }
+        if !found {
+            return event_error(EVENT_TERM_ERROR);
+        }
+        if stop == end {
+            break;
+        }
+        pos = stop +% 1;
+    }
+    EventWords { status: ERR_NONE, config, config1 }
 }
 
 fn is_ws(b: u8) -> bool {

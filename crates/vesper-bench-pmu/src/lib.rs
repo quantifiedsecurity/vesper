@@ -544,6 +544,205 @@ pub use kpc_unsupported::{KpcCounters, KpcSnapshot};
 #[cfg(test)]
 mod delta_tests {
     use super::*;
+
+    #[cfg(vesper_port)]
+    mod windows {
+        use super::*;
+        const OK: u32 = 0;
+        const WRONG_OWNER: u32 = 1;
+        const ACTIVE: u32 = 2;
+        const EXHAUSTED: u32 = 3;
+        const STALE: u32 = 4;
+        const READ_FAILED: u32 = 5;
+        const UNSCHEDULED: u32 = 6;
+        const REGRESSION: u32 = 7;
+        const NO_EVENTS: u32 = 8;
+        const OWNER: u64 = 17;
+
+        fn state(origin: u64, generation: u64) -> binding::repr::WindowState {
+            binding::repr::WindowState::from_value(&binding::WindowState {
+                origin,
+                owner: OWNER,
+                generation,
+                active: false,
+            })
+        }
+
+        #[test]
+        fn window_boundaries_match_both_observers() {
+            let values = [0, 1, 2, u64::MAX - 1, u64::MAX];
+            let mut cases = 0;
+            for provider in [Provider::LinuxRdpmc, Provider::MacosKpc] {
+                let mut session = state(1, 0);
+                for a in values {
+                    for b in values {
+                        for c in values {
+                            for d in values {
+                                for nanos in values {
+                                    let token =
+                                        binding::pmu_before(&mut session, OWNER, 0, true, a, b);
+                                    assert_eq!(token.status.get(), OK);
+                                    let got = binding::pmu_after(
+                                        &mut session,
+                                        &token,
+                                        OWNER,
+                                        nanos,
+                                        true,
+                                        true,
+                                        c,
+                                        d,
+                                    )
+                                    .to_value();
+                                    let want = match checked_delta(provider, [a, b], [c, d], nanos)
+                                    {
+                                        Ok(delta) => (
+                                            OK,
+                                            delta.cycles(),
+                                            delta.instructions(),
+                                            delta.running_nanos(),
+                                        ),
+                                        Err(error) => (
+                                            match error.reason {
+                                                UnavailableReason::CounterRegression => REGRESSION,
+                                                UnavailableReason::NotFullyScheduled => UNSCHEDULED,
+                                                UnavailableReason::NoEvents => NO_EVENTS,
+                                                other => {
+                                                    panic!("unexpected reference error {other:?}")
+                                                }
+                                            },
+                                            0,
+                                            0,
+                                            0,
+                                        ),
+                                    };
+                                    assert_eq!(
+                                        (got.status, got.cycles, got.instructions, got.nanos),
+                                        want
+                                    );
+                                    let direct =
+                                        binding::pmu_checked_delta(a, b, c, d, nanos).to_value();
+                                    assert_eq!(
+                                        (
+                                            direct.status,
+                                            direct.cycles,
+                                            direct.instructions,
+                                            direct.nanos
+                                        ),
+                                        want
+                                    );
+                                    assert!(!session.active.get());
+                                    cases += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(cases, 6250);
+            println!("\nflip-gate differential differences=0 cases={cases}");
+        }
+
+        #[test]
+        #[ignore = "release ABBA timing, excludes hardware sampling"]
+        fn abba_checked_delta() {
+            use std::{hint::black_box, time::Instant};
+            const ROUNDS: usize = 30;
+            const SAMPLES: u64 = 500_000;
+            const WARMUP: u64 = 10_000;
+            const BEFORE: [u64; COUNTER_PAIR] = [100, 200];
+            const AFTER: [u64; COUNTER_PAIR] = [130, 220];
+            const NANOS: u64 = 50;
+            fn arm<const VESPER: bool>(samples: u64) -> u128 {
+                let start = Instant::now();
+                for _ in 0..samples {
+                    let (before, after, ns) = black_box((BEFORE, AFTER, NANOS));
+                    let result = if VESPER {
+                        let delta = binding::pmu_checked_delta(
+                            before[CYCLES_SLOT],
+                            before[INSTRUCTIONS_SLOT],
+                            after[CYCLES_SLOT],
+                            after[INSTRUCTIONS_SLOT],
+                            ns,
+                        )
+                        .to_value();
+                        assert_eq!(delta.status, OK);
+                        (delta.cycles, delta.instructions, delta.nanos)
+                    } else {
+                        let delta = checked_delta(Provider::LinuxRdpmc, before, after, ns).unwrap();
+                        (delta.cycles(), delta.instructions(), delta.running_nanos())
+                    };
+                    black_box(result);
+                }
+                start.elapsed().as_nanos()
+            }
+            arm::<true>(WARMUP);
+            arm::<false>(WARMUP);
+            let mut ratios = [0.0; ROUNDS];
+            let mut pairs = Vec::with_capacity(ROUNDS);
+            for ratio in &mut ratios {
+                let rust_first = arm::<false>(SAMPLES);
+                let vesper_first = arm::<true>(SAMPLES);
+                let vesper = vesper_first + arm::<true>(SAMPLES);
+                let rust = rust_first + arm::<false>(SAMPLES);
+                pairs.push(format!("{rust}:{vesper}"));
+                *ratio = vesper as f64 / rust as f64;
+            }
+            println!("\nflip-gate pairs checked_delta {}", pairs.join(" "));
+            ratios.sort_by(f64::total_cmp);
+            eprintln!(
+                "checked_delta median {:.3}x, rounds {ratios:.3?}",
+                ratios[ROUNDS / 2]
+            );
+        }
+
+        #[test]
+        fn hardware_preflight_refuses_busy_exhausted_and_rejected_tokens() {
+            let mut session = state(1, u64::MAX - 1);
+            assert_eq!(binding::pmu_begin_status(&session, OWNER + 1), WRONG_OWNER);
+            assert_eq!(binding::pmu_begin_status(&session, OWNER), OK);
+            let valid = binding::pmu_before(&mut session, OWNER, 10, true, 5, 6);
+            assert_eq!(binding::pmu_begin_status(&session, OWNER), ACTIVE);
+            // A failed begin can carry the very same origin and generation.
+            let busy = binding::pmu_before(&mut session, OWNER, 11, true, 5, 6);
+            assert_eq!(binding::pmu_end_status(&session, &busy, OWNER), STALE);
+            assert_eq!(
+                binding::pmu_end_status(&session, &valid, OWNER + 1),
+                WRONG_OWNER
+            );
+            assert_eq!(binding::pmu_end_status(&session, &valid, OWNER), OK);
+            let delta = binding::pmu_after(&mut session, &valid, OWNER, 12, true, true, 7, 8);
+            assert_eq!(delta.status.get(), OK);
+            assert_eq!(binding::pmu_begin_status(&session, OWNER), EXHAUSTED);
+            assert_eq!(binding::pmu_end_status(&session, &valid, OWNER), STALE);
+        }
+
+        #[test]
+        fn failed_reads_and_foreign_tokens_preserve_window_lifecycle() {
+            let mut session = state(1, u64::MAX - 1);
+            let mut other = state(2, u64::MAX - 1);
+            let begin = |s: &mut _, readable| binding::pmu_before(s, OWNER, 10, readable, 1, 2);
+            assert_eq!(begin(&mut session, false).status.get(), READ_FAILED);
+            let token = begin(&mut session, true);
+            let foreign = begin(&mut other, true);
+            assert_eq!(begin(&mut session, true).status.get(), ACTIVE);
+            let mut close = |t: &_, owner, readable| {
+                binding::pmu_after(&mut session, t, owner, 12, readable, true, 2, 3)
+                    .status
+                    .get()
+            };
+            assert_eq!(close(&foreign, OWNER, true), STALE);
+            assert_eq!(close(&token, OWNER + 1, true), WRONG_OWNER);
+            assert_eq!(close(&token, OWNER, false), READ_FAILED);
+            assert_eq!(close(&token, OWNER, true), STALE);
+            assert_eq!(begin(&mut session, true).status.get(), EXHAUSTED);
+            assert_eq!(
+                binding::pmu_after(&mut other, &foreign, OWNER, 12, true, false, 2, 3)
+                    .status
+                    .get(),
+                UNSCHEDULED
+            );
+        }
+    }
     #[test]
     fn shared_delta_rejects_regression_empty_and_zero_interval() {
         let d = checked_delta(Provider::LinuxRdpmc, [10, 20], [110, 70], 5).unwrap();

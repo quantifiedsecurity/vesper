@@ -1,121 +1,20 @@
-// One process, one window. kpc counts system-wide classes. Resolve all
-// symbols before enabling any and restore both masks on every return path.
-const FRAMEWORK: Str = "/System/Library/PrivateFrameworks/kperf.framework/kperf";
-const RTLD_LAZY: i32 = 1;
-const ROOT_UID: u32 = 0;
-const CLASS_FIXED: u32 = 1;
-const CURRENT_THREAD: u32 = 0;
-const REQUIRED: u32 = 2;
-const MAX_COUNTERS: u32 = 32;
-const WORD_BYTES: u64 = 8;
+use @vesper/bench-kpc::{open, before_window, after_window, close};
+use @vesper/bench-pmu-port::{WINDOW_OK};
+
 const SKIP: i64 = 77;
-const GET_COUNTER_COUNT: Str = "kpc_get_counter_count";
-const GET_COUNTING: Str = "kpc_get_counting";
-const GET_THREAD_COUNTING: Str = "kpc_get_thread_counting";
-const SET_COUNTING: Str = "kpc_set_counting";
-const SET_THREAD_COUNTING: Str = "kpc_set_thread_counting";
-const GET_THREAD_COUNTERS: Str = "kpc_get_thread_counters";
+const PROBE_ORIGIN: u64 = 1;
 
-fn present(handle: u64, in name: Str) -> bool eff [Ffi[KpcSys]] {
-    match KpcSys::dlsym(handle, in name.as_bytes()) {
-        Result::Ok(address) => address != 0,
-        Result::Err(_) => false,
-    }
-}
-
-fn measure(handle: u64) -> i64 eff [Ffi[KpcSys]] {
-    if KpcSys::geteuid() != ROOT_UID
-        || !present(handle, in GET_COUNTER_COUNT)
-        || !present(handle, in GET_COUNTING)
-        || !present(handle, in GET_THREAD_COUNTING)
-        || !present(handle, in SET_COUNTING)
-        || !present(handle, in SET_THREAD_COUNTING)
-        || !present(handle, in GET_THREAD_COUNTERS)
-    {
-        return SKIP;
-    }
-    let get_counter_count = match KpcSys::load_get_counter_count(
-        handle,
-        in GET_COUNTER_COUNT.as_bytes()
-    ) {
-        Result::Ok(f) => f,
-        Result::Err(_) => return SKIP,
+fn main() -> i64 eff [Ffi[KpcSys]] {
+    let mut session = match open(PROBE_ORIGIN) {
+        Option::Some(s) => s,
+        Option::None => return SKIP,
     };
-    let get_counting = match KpcSys::load_get_counting(handle, in GET_COUNTING.as_bytes()) {
-        Result::Ok(f) => f,
-        Result::Err(_) => return SKIP,
-    };
-    let get_thread_counting = match KpcSys::load_get_counting(
-        handle,
-        in GET_THREAD_COUNTING.as_bytes()
-    ) {
-        Result::Ok(f) => f,
-        Result::Err(_) => return SKIP,
-    };
-    let set_counting = match KpcSys::load_set_counting(handle, in SET_COUNTING.as_bytes()) {
-        Result::Ok(f) => f,
-        Result::Err(_) => return SKIP,
-    };
-    let set_thread_counting = match KpcSys::load_set_counting(
-        handle,
-        in SET_THREAD_COUNTING.as_bytes()
-    ) {
-        Result::Ok(f) => f,
-        Result::Err(_) => return SKIP,
-    };
-    let get_thread_counters = match KpcSys::load_get_thread_counters(
-        handle,
-        in GET_THREAD_COUNTERS.as_bytes()
-    ) {
-        Result::Ok(f) => f,
-        Result::Err(_) => return SKIP,
-    };
-    let fixed = KpcSys::Count(get_counter_count, CLASS_FIXED);
-    if fixed < REQUIRED || fixed > MAX_COUNTERS {
-        return SKIP;
-    }
-    let buffer = KpcSys::malloc(widen_u64(MAX_COUNTERS) *% WORD_BYTES);
-    if buffer == 0 {
-        return 1;
-    }
-    let old = KpcSys::Classes(get_counting);
-    let old_thread = KpcSys::Classes(get_thread_counting);
-    let mut passed = false;
-    if KpcSys::SetClasses(set_counting, old | CLASS_FIXED) == 0
-        && KpcSys::SetClasses(set_thread_counting, old_thread | CLASS_FIXED) == 0
-        && KpcSys::Counters(get_thread_counters, CURRENT_THREAD, fixed, buffer) == 0
-    {
-        let mut cycles: u64 = 0;
-        let mut instructions: u64 = 0;
-        let _ = KpcSys::load(inout cycles, buffer, WORD_BYTES);
-        let _ = KpcSys::load(inout instructions, buffer +% WORD_BYTES, WORD_BYTES);
-        if KpcSys::Counters(get_thread_counters, CURRENT_THREAD, fixed, buffer) == 0 {
-            let mut later: u64 = 0;
-            let mut retired: u64 = 0;
-            let _ = KpcSys::load(inout later, buffer, WORD_BYTES);
-            let _ = KpcSys::load(inout retired, buffer +% WORD_BYTES, WORD_BYTES);
-            passed = later >= cycles && retired >= instructions;
-        }
-    }
-    let restored_thread = KpcSys::SetClasses(set_thread_counting, old_thread);
-    let restored = KpcSys::SetClasses(set_counting, old);
-    KpcSys::free(buffer);
-    if passed && restored_thread == 0 && restored == 0 {
+    let token = before_window(inout session);
+    let delta = after_window(inout session, token);
+    let restored = close(sink session);
+    if restored && delta.status == WINDOW_OK {
         0
     } else {
         1
     }
-}
-
-fn main() -> i64 eff [Ffi[KpcSys]] {
-    let handle = match KpcSys::dlopen(in FRAMEWORK.as_bytes(), RTLD_LAZY) {
-        Result::Ok(h) => h,
-        Result::Err(_) => return SKIP,
-    };
-    if handle == 0 {
-        return SKIP;
-    }
-    let status = measure(handle);
-    let _ = KpcSys::dlclose(handle);
-    status
 }

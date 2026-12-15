@@ -779,6 +779,117 @@ impl Drop for PerfEventSet {
 #[cfg(test)]
 mod extended_tests {
     use super::*;
+    const OK: u32 = 0;
+    const LENGTH: u32 = 1;
+    const METADATA: u32 = 2;
+    const UNKNOWN_ID: u32 = 3;
+    const DUPLICATE_ID: u32 = 4;
+    const SIZE: u32 = 5;
+    const NOT_SCHEDULED: u32 = 6;
+    const REGRESSION: u32 = 7;
+
+    fn compare_read(bytes: &[u8], ids: &[u64]) {
+        let mut values = vec![u64::MAX; ids.len()];
+        let header = binding::pmu_decode_group(bytes, ids, &mut values).to_value();
+        match decode_group(bytes, ids) {
+            Ok(read) => {
+                assert_eq!(header.status, OK);
+                assert_eq!(
+                    (header.enabled, header.running),
+                    (read.enabled, read.running)
+                );
+                assert_eq!(values, read.values);
+            }
+            Err(error) => {
+                let status = match error.operation {
+                    "extended group read length" => LENGTH,
+                    "extended group metadata" => METADATA,
+                    "extended group event IDs" => UNKNOWN_ID,
+                    "duplicate extended event ID" => DUPLICATE_ID,
+                    other => panic!("unexpected error {other}"),
+                };
+                assert_eq!(header.status, status);
+                assert_eq!(values, vec![u64::MAX; ids.len()]);
+            }
+        }
+    }
+
+    #[test]
+    fn vesper_extended_reads_cover_orders_truncation_and_bit_flips() {
+        compare_read(&[], &[]);
+        for n in 1..=MAX_GROUP_EVENTS {
+            let ids: Vec<_> = (1..=n as u64).collect();
+            for offset in 0..n {
+                let mut raw = vec![n as u64, u64::MAX, u64::MAX];
+                for i in 0..n {
+                    let id = ids[(i + offset) % n];
+                    raw.extend([u64::MAX - id, id]);
+                }
+                let mut bytes = words(&raw);
+                for len in 0..=bytes.len() {
+                    compare_read(&bytes[..len], &ids);
+                }
+                for i in 0..bytes.len() {
+                    for bit in 0..u8::BITS {
+                        bytes[i] ^= 1 << bit;
+                        compare_read(&bytes, &ids);
+                        bytes[i] ^= 1 << bit;
+                    }
+                }
+                bytes.push(0);
+                compare_read(&bytes, &ids);
+            }
+        }
+    }
+
+    #[test]
+    fn vesper_extended_deltas_preserve_error_precedence_and_zero_counts() {
+        let edges = [0, 1, u64::MAX];
+        let mut groups = Vec::new();
+        for enabled in edges {
+            for running in edges {
+                for count in edges {
+                    for values in [vec![count], vec![count, u64::MAX - count]] {
+                        groups.push(GroupCounts {
+                            enabled,
+                            running,
+                            values,
+                        });
+                    }
+                }
+            }
+        }
+        for a in &groups {
+            for b in &groups {
+                let mut values = vec![u64::MAX; a.values.len()];
+                let status = binding::pmu_group_delta(
+                    a.enabled,
+                    a.running,
+                    &a.values,
+                    b.enabled,
+                    b.running,
+                    &b.values,
+                    &mut values,
+                );
+                match group_delta(a, b) {
+                    Ok(expected) => {
+                        assert_eq!(status, OK);
+                        assert_eq!(values, expected);
+                    }
+                    Err(error) => {
+                        let expected = match error.reason {
+                            UnavailableReason::CounterRegression => REGRESSION,
+                            UnavailableReason::NotFullyScheduled => NOT_SCHEDULED,
+                            UnavailableReason::InvalidMetadata => SIZE,
+                            other => panic!("unexpected error {other:?}"),
+                        };
+                        assert_eq!(status, expected);
+                        assert_eq!(values, vec![u64::MAX; a.values.len()]);
+                    }
+                }
+            }
+        }
+    }
     fn words(w: &[u64]) -> Vec<u8> {
         w.iter().flat_map(|x| x.to_le_bytes()).collect()
     }
