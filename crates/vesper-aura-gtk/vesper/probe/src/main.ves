@@ -2,6 +2,7 @@
 // `aspect ci test-gtk-aura` runs it. Prints SUCCESS_MARKER only if every
 // check passed; the exit status is 0 then and the number of the first failed
 // check otherwise.
+use @vesper-std/env::{arg_bytes, var_bytes};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/aura-gtk::{
     EVENT_CHANGED, EVENT_CLICK, EVENT_FOCUSED, Gtk, KIND_BUTTON, KIND_CONTAINER, KIND_INPUT,
@@ -10,7 +11,9 @@ use @vesper/aura-gtk::{
     MAX_CSS_BYTES, MAX_VIRTUAL_ROWS, clear_css, close_coalesced, css_errors, load_css, close_state,
     event_text, layout_none, list_stats, live_widgets, next_event, next_row_request, open, present,
     press_close, pump, render, resolve_close, scroll_virtual_list, set_style, set_virtual_list,
-    settle, supply_row, take_close, type_text, visible_rows
+    settle, supply_row, take_close, type_text, visible_rows, Image, ImageCompare, Tolerance,
+    diff_allowed, diff_differing, diff_max_channel_delta, image_channel, image_compare,
+    image_height, image_new, image_width, load_png, save_png, screenshot, tolerance_exact
 };
 
 const SUCCESS_MARKER: Str = "GTK mount, update, reorder, events, rejection and unmount passed\n";
@@ -82,6 +85,47 @@ const COLON: u8 = 58;
 const SPACE: u8 = 32;
 const CSS_WITH_NUL: Str = "label {\0}";
 // Session close states (Reconciler.close_state).
+const SHOT_SESSION: u64 = 3;
+const PNG_TEMP: Str = "/tmp/vesper-aura-gtk-one-pixel.png";
+const PNG_MISSING: Str = "/nonexistent/vesper-aura-gtk.png";
+const SHOT_ROOT: u64 = 30;
+const SHOT_FIRST: u64 = 31;
+const SHOT_SWATCHES: u64 = 6;
+const SHOT_COLUMNS: u64 = 3;
+const SHOT_SPACING: u64 = 4;
+const SHOT_HSPACING: u64 = 2;
+const SHOT_FRAMES: u64 = 3;
+const SHOT_CSS: Str = ".shot { background-color: #18202a; padding: 6px; }\n.swatch { min-width: 36px; min-height: 24px; border-radius: 0; }\n.red { background-color: #e04040; }\n.green { background-color: #30b050; }\n.blue { background-color: #3070e0; }\n.gold { background-color: #e0b020; border: 3px solid #ffffff; }\n.grey { background-color: #808080; }\n.teal { background-color: #20a0a0; }\n";
+const SHOT_TEAL_CSS: Str = ".teal { background-color: #a02020; }";
+const SHOT_CLASS: Str = "shot";
+const GRID_GOLDEN: Str = "grid-swatches.png";
+const HSTACK_GOLDEN: Str = "hstack-swatches.png";
+const UPDATE_GOLDENS: Str = "VESPER_UPDATE_GOLDENS";
+// A pixel differs when a channel is off by more than 8; at most 0.2 % may differ.
+const SHOT_CHANNEL_DELTA: u64 = 8;
+const SHOT_PER_MILLION: u64 = 2000;
+const SWATCH_WIDTH: u64 = 36;
+const SWATCH_HEIGHT: u64 = 24;
+const SHOT_PADDING: u64 = 6;
+const GOLD_BORDER: u64 = 3;
+const NEAR: u64 = 8;
+const OPAQUE: u64 = 255;
+const HALF_SWATCH_X: u64 = 18;
+const HALF_SWATCH_Y: u64 = 12;
+const PNG_SLASH: u8 = 47;
+
+const DRIFT_SIDE: u64 = 100;
+const DRIFT_PIXELS: u64 = 10000;
+const DRIFT_SMALL_COUNT: u64 = 5;
+const DRIFT_BIG_AT: u64 = 100;
+const DRIFT_EXTRA_AT: u64 = 200;
+const DRIFT_BIG_DELTA: u64 = 200;
+const DRIFT_LOOSE_DELTA: u64 = 4;
+// One pixel of 10,000.
+const DRIFT_LOOSE_PPM: u64 = 100;
+
+const STACK_WIDER: u64 = 3;
+
 const CLOSE_OPEN: u64 = 0;
 const CLOSE_PENDING: u64 = 1;
 const CLOSE_DONE: u64 = 2;
@@ -709,6 +753,375 @@ fn check_list(
     live_widgets(in ui) == 0
 }
 
+// ---- screenshots ------------------------------------------------------------
+
+fn swatch_class(i: u64) -> Str {
+    if i == 0 {
+        return "swatch\0red";
+    }
+    if i == 1 {
+        return "swatch\0green";
+    }
+    if i == 2 {
+        return "swatch\0blue";
+    }
+    if i == 3 {
+        return "swatch\0gold";
+    }
+    if i == 4 {
+        return "swatch\0grey";
+    }
+    "swatch\0teal"
+}
+
+// Six swatches under one root, in key order or reversed.
+fn shot_tree(reversed: bool) -> TreeBuf {
+    let mut b = TreeBuf { words: ChunkSeq::new[u64](), text: ChunkSeq::new[u8]() };
+    b.words.push(SHOT_ROOT);
+    b.words.push(wrapping_add(SHOT_SWATCHES, 1));
+    node(inout b, SHOT_ROOT, KIND_CONTAINER, 0, 0, SHOT_SWATCHES);
+    for i in 0..SHOT_SWATCHES {
+        if reversed {
+            b.words.push(wrapping_sub(wrapping_add(SHOT_FIRST, SHOT_SWATCHES), wrapping_add(i, 1)));
+        } else {
+            b.words.push(wrapping_add(SHOT_FIRST, i));
+        }
+    }
+    for i in 0..SHOT_SWATCHES {
+        node(inout b, wrapping_add(SHOT_FIRST, i), KIND_CONTAINER, 0, 0, 0);
+    }
+    b
+}
+
+fn channel(in img: Image, x: u64, y: u64, c: u64) -> u64 {
+    match image_channel(in img, x, y, c) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn close_to(a: u64, b: u64) -> bool {
+    if a > b {
+        wrapping_sub(a, b) <= NEAR
+    } else {
+        wrapping_sub(b, a) <= NEAR
+    }
+}
+
+// The opaque pixel at `(x, y)` is within 8 of the colour on each channel.
+fn near(in img: Image, x: u64, y: u64, red: u64, green: u64, blue: u64) -> bool {
+    close_to(channel(in img, x, y, 0), red)
+        && close_to(channel(in img, x, y, 1), green)
+        && close_to(channel(in img, x, y, 2), blue)
+        && channel(in img, x, y, 3) == OPAQUE
+}
+
+fn golden_path(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in dir);
+    path.push(PNG_SLASH);
+    path.extend(in name.as_bytes());
+    path
+}
+
+fn shot_tolerance() -> Tolerance {
+    Tolerance { max_channel_delta: SHOT_CHANNEL_DELTA, max_differing_per_million: SHOT_PER_MILLION }
+}
+
+// `shot` matches the golden file `name` in `dir` within the stated tolerance;
+// with VESPER_UPDATE_GOLDENS set the golden is rewritten from `shot` first.
+fn check_golden(
+    in dir: Slice[u8],
+    in name: Str,
+    in shot: Image
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[StdFs], Ffi[StdEnv]] {
+    let path = golden_path(in dir, in name);
+    match var_bytes(in UPDATE_GOLDENS) {
+        Option::Some(_) => {
+            let _ = save_png(in shot, in path.as_slice());
+        },
+        Option::None => (),
+    }
+    let golden = match load_png(in path.as_slice()) {
+        Result::Ok(g) => g,
+        Result::Err(_) => return failure(in "a golden image could not be loaded"),
+    };
+    match image_compare(in golden, in shot, shot_tolerance()) {
+        ImageCompare::Within(_) => true,
+        _ => failure(in "a screenshot differs from its golden"),
+    }
+}
+
+fn solid(width: u64, height: u64, red: u8, green: u8, blue: u8, alpha: u8) -> Option[Image] {
+    let mut px: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _ in 0..wrapping_mul(width, height) {
+        px.push(red);
+        px.push(green);
+        px.push(blue);
+        px.push(alpha);
+    }
+    match image_new(width, height, in px.as_slice()) {
+        Result::Ok(img) => Option::Some(img),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// A 100 by 100 copy of the solid golden with 5 pixels off by 3 and one off by
+// 200, and one more off by 10 when `extra` is set.
+fn drifted(extra: bool) -> Option[Image] {
+    let mut px: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for p in 0..DRIFT_PIXELS {
+        let mut red: u8 = 10;
+        if p < DRIFT_SMALL_COUNT {
+            red = 13;
+        }
+        if p == DRIFT_BIG_AT {
+            red = 210;
+        }
+        if extra && p == DRIFT_EXTRA_AT {
+            red = 0;
+        }
+        px.push(red);
+        px.push(20);
+        px.push(30);
+        px.push(255);
+    }
+    match image_new(DRIFT_SIDE, DRIFT_SIDE, in px.as_slice()) {
+        Result::Ok(img) => Option::Some(img),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// The comparison alone, with no GTK: sizes, lengths, the tolerance on a
+// channel's difference and on the number of differing pixels.
+fn check_compare() -> bool eff [Ffi[StdFs]] {
+    let empty: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match image_new(0, 1, in empty.as_slice()) {
+        Result::Ok(_) => return failure(in "a zero-width image was accepted"),
+        Result::Err(_) => (),
+    }
+    let mut short: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    short.push(0);
+    short.push(0);
+    short.push(0);
+    match image_new(1, 1, in short.as_slice()) {
+        Result::Ok(_) => return failure(in "an image of 3 bytes was accepted"),
+        Result::Err(_) => (),
+    }
+    let golden = match solid(DRIFT_SIDE, DRIFT_SIDE, 10, 20, 30, 255) {
+        Option::Some(g) => g,
+        Option::None => return failure(in "a solid image was refused"),
+    };
+    if channel(in golden, 99, 99, 2) != 30 || channel(in golden, 99, 99, 3) != 255 {
+        return failure(in "the last pixel reads wrong");
+    }
+    match image_channel(in golden, DRIFT_SIDE, 0, 0) {
+        Option::Some(_) => return failure(in "a pixel past the edge was read"),
+        Option::None => (),
+    }
+    let actual = match drifted(false) {
+        Option::Some(a) => a,
+        Option::None => return failure(in "the drifted image was refused"),
+    };
+    match image_compare(in golden, in actual, tolerance_exact()) {
+        ImageCompare::Exceeds(d) => {
+            if diff_differing(d) != DRIFT_SMALL_COUNT + 1
+                || diff_max_channel_delta(d) != DRIFT_BIG_DELTA
+            {
+                return failure(in "the exact comparison counted the wrong pixels");
+            }
+        },
+        _ => return failure(in "the exact comparison accepted a drifted image"),
+    }
+    let loose = Tolerance {
+        max_channel_delta: DRIFT_LOOSE_DELTA,
+        max_differing_per_million: DRIFT_LOOSE_PPM
+    };
+    match image_compare(in golden, in actual, loose) {
+        ImageCompare::Within(d) => {
+            if diff_differing(d) != 1 || diff_allowed(d) != 1 {
+                return failure(in "the loose comparison counted the wrong pixels");
+            }
+        },
+        _ => return failure(in "the loose comparison refused a drift inside the tolerance"),
+    }
+    let worse = match drifted(true) {
+        Option::Some(a) => a,
+        Option::None => return failure(in "the second drifted image was refused"),
+    };
+    match image_compare(in golden, in worse, loose) {
+        ImageCompare::Exceeds(_) => (),
+        _ => return failure(in "the loose comparison accepted more differing pixels than allowed"),
+    }
+    let taller = match solid(DRIFT_SIDE, wrapping_sub(DRIFT_SIDE, 1), 0, 0, 0, 0) {
+        Option::Some(a) => a,
+        Option::None => return failure(in "a shorter image was refused"),
+    };
+    match image_compare(in golden, in taller, loose) {
+        ImageCompare::SizeDiffers => true,
+        _ => failure(in "images of different sizes compared"),
+    }
+}
+
+// The six swatches under a grid, then reordered into one horizontal row, are
+// drawn as the stylesheet says: sampled colours, then the golden images, and
+// a real visual change exceeds the tolerance.
+fn check_shot(
+    inout ui: Gtk,
+    in dir: Slice[u8]
+) -> bool eff [
+    Ffi[AuraGtk],
+    Ffi[AuraGlib],
+    Ffi[AuraGobject],
+    Ffi[AuraLibc],
+    Ffi[StdFs],
+    Ffi[StdEnv]
+] {
+    // The window is presented by `settle`, after the swatches are mounted: a
+    // window presented empty keeps its larger size.
+    match load_css(inout ui, in SHOT_CSS.as_bytes()) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return failure(in "the swatch stylesheet was refused"),
+    }
+    let grid = Layout {
+        kind: LAYOUT_GRID,
+        spacing: SHOT_SPACING,
+        column_spacing: SHOT_SPACING,
+        columns: SHOT_COLUMNS
+    };
+    if !styled(inout ui, SHOT_ROOT, grid, in SHOT_CLASS.as_bytes()) {
+        return failure(in "the swatch grid was refused");
+    }
+    for i in 0..SHOT_SWATCHES {
+        if !styled(
+            inout ui,
+            wrapping_add(SHOT_FIRST, i),
+            layout_none(),
+            in swatch_class(i).as_bytes()
+        ) {
+            return failure(in "a swatch decoration was refused");
+        }
+    }
+    let first = shot_tree(false);
+    if !mount(inout ui, in first) {
+        return failure(in "the swatches did not mount");
+    }
+    if !settle(inout ui, SHOT_FRAMES) {
+        return failure(in "the swatch window never drew");
+    }
+    let grid_shot = match screenshot(in ui) {
+        Result::Ok(img) => img,
+        Result::Err(_) => return failure(in "the grid could not be captured"),
+    };
+    if !check_grid_pixels(in grid_shot) {
+        return false;
+    }
+    if !check_golden(in dir, in GRID_GOLDEN, in grid_shot) {
+        return false;
+    }
+    // Reorder (keys keep their classes) and switch to a horizontal stack.
+    let stack = Layout {
+        kind: LAYOUT_HSTACK,
+        spacing: SHOT_HSPACING,
+        column_spacing: 0,
+        columns: 0
+    };
+    if !styled(inout ui, SHOT_ROOT, stack, in SHOT_CLASS.as_bytes()) {
+        return failure(in "the swatch stack was refused");
+    }
+    let second = shot_tree(true);
+    if !mount(inout ui, in second) {
+        return failure(in "the reordered swatches did not mount");
+    }
+    if !settle(inout ui, SHOT_FRAMES) {
+        return failure(in "the reordered window never drew");
+    }
+    let stack_shot = match screenshot(in ui) {
+        Result::Ok(img) => img,
+        Result::Err(_) => return failure(in "the stack could not be captured"),
+    };
+    if image_width(in stack_shot) <= wrapping_mul(image_height(in stack_shot), STACK_WIDER) {
+        return failure(in "the six swatches are not in one row");
+    }
+    // The teal swatch is first now.
+    if !near(
+        in stack_shot,
+        wrapping_add(SHOT_PADDING, HALF_SWATCH_X),
+        wrapping_add(SHOT_PADDING, HALF_SWATCH_Y),
+        32,
+        160,
+        160
+    ) {
+        return failure(in "the reordered row does not start with teal");
+    }
+    if !check_golden(in dir, in HSTACK_GOLDEN, in stack_shot) {
+        return false;
+    }
+    // A real visual change exceeds the tolerance.
+    match load_css(inout ui, in SHOT_TEAL_CSS.as_bytes()) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return failure(in "the changed stylesheet was refused"),
+    }
+    if !settle(inout ui, SHOT_FRAMES) {
+        return failure(in "the changed window never drew");
+    }
+    let changed = match screenshot(in ui) {
+        Result::Ok(img) => img,
+        Result::Err(_) => return failure(in "the changed row could not be captured"),
+    };
+    let path = golden_path(in dir, in HSTACK_GOLDEN);
+    let golden = match load_png(in path.as_slice()) {
+        Result::Ok(g) => g,
+        Result::Err(_) => return failure(in "the golden could not be loaded again"),
+    };
+    match image_compare(in golden, in changed, shot_tolerance()) {
+        ImageCompare::Exceeds(d) => {
+            if diff_differing(d) < wrapping_mul(SWATCH_WIDTH, SWATCH_HEIGHT) {
+                return failure(in "the changed swatch differs by too few pixels");
+            }
+        },
+        _ => return failure(in "a visual change stayed inside the tolerance"),
+    }
+    true
+}
+
+// GTK's own layout says where each swatch is: the pixels there have the
+// stylesheet's colours. The gold swatch's border widens the first column.
+fn check_grid_pixels(in shot: Image) -> bool eff [Ffi[StdFs]] {
+    let first_column = wrapping_add(SWATCH_WIDTH, wrapping_mul(GOLD_BORDER, 2));
+    let second_x = wrapping_add(SHOT_PADDING, wrapping_add(first_column, SHOT_SPACING));
+    let third_x = wrapping_add(second_x, wrapping_add(SWATCH_WIDTH, SHOT_SPACING));
+    let second_row = wrapping_add(SHOT_PADDING, wrapping_add(SWATCH_HEIGHT, SHOT_SPACING));
+    let top = wrapping_add(SHOT_PADDING, HALF_SWATCH_Y);
+    let middle = wrapping_add(second_row, HALF_SWATCH_Y);
+    if !near(in shot, 1, 1, 24, 32, 42) {
+        return failure(in "the root padding has the wrong colour");
+    }
+    if !near(in shot, wrapping_add(SHOT_PADDING, HALF_SWATCH_X), top, 224, 64, 64) {
+        return failure(in "the red swatch is not red");
+    }
+    if !near(in shot, wrapping_add(second_x, HALF_SWATCH_X), top, 48, 176, 80) {
+        return failure(in "the green swatch is not green");
+    }
+    if !near(in shot, wrapping_add(third_x, HALF_SWATCH_X), middle, 32, 160, 160) {
+        return failure(in "the teal swatch is not teal");
+    }
+    if !near(in shot, wrapping_add(SHOT_PADDING, 1), wrapping_add(second_row, 1), 255, 255, 255) {
+        return failure(in "the gold swatch has no white border");
+    }
+    if !near(
+        in shot,
+        wrapping_add(SHOT_PADDING, wrapping_add(GOLD_BORDER, HALF_SWATCH_X)),
+        middle,
+        224,
+        176,
+        32
+    ) {
+        return failure(in "the gold swatch is not gold");
+    }
+    true
+}
+
 // A second window for the virtual list checks: its own session, closed clean.
 fn list_session()
     -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
@@ -728,7 +1141,81 @@ fn list_session()
     true
 }
 
-fn main() -> i64 eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+// A one-pixel image (a four-byte download) survives a PNG round trip, and a
+// missing file is refused.
+fn check_png_round_trip()
+    -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    let one = match solid(1, 1, 10, 20, 30, 255) {
+        Option::Some(i) => i,
+        Option::None => return failure(in "a one-pixel image was refused"),
+    };
+    match save_png(in one, in PNG_TEMP.as_bytes()) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return failure(in "the one-pixel image could not be saved"),
+    }
+    let back = match load_png(in PNG_TEMP.as_bytes()) {
+        Result::Ok(i) => i,
+        Result::Err(_) => return failure(in "the one-pixel image could not be loaded"),
+    };
+    if image_width(in back) != 1 || image_height(in back) != 1 {
+        return failure(in "the loaded image has the wrong size");
+    }
+    if channel(in back, 0, 0, 0) != 10
+        || channel(in back, 0, 0, 1) != 20
+        || channel(in back, 0, 0, 2) != 30
+        || channel(in back, 0, 0, 3) != 255
+    {
+        return failure(in "the PNG round trip changed the pixel");
+    }
+    match load_png(in PNG_MISSING.as_bytes()) {
+        Result::Ok(_) => failure(in "a missing PNG was loaded"),
+        Result::Err(_) => true,
+    }
+}
+
+// A third window for the screenshot checks.
+fn shot_session()
+    -> bool eff [
+        Ffi[AuraGtk],
+        Ffi[AuraGlib],
+        Ffi[AuraGobject],
+        Ffi[AuraLibc],
+        Ffi[StdFs],
+        Ffi[StdEnv]
+    ] {
+    let dir = match arg_bytes(1) {
+        Option::Some(d) => d,
+        Option::None =>
+            return failure(in "the probe needs the goldens directory as its first argument"),
+    };
+    if !check_compare() || !check_png_round_trip() {
+        return false;
+    }
+    let l = limits();
+    let mut ui = match open(SHOT_SESSION, in l.as_slice()) {
+        Result::Ok(ui) => ui,
+        Result::Err(_) => return failure(in "GTK could not open the screenshot window"),
+    };
+    let passed = check_shot(inout ui, in dir.as_slice());
+    let report = close(sink ui);
+    if !passed {
+        return false;
+    }
+    if report.still_alive != 0 || report.created != wrapping_add(SHOT_SWATCHES, 1) {
+        return failure(in "the screenshot teardown left GTK widgets alive");
+    }
+    true
+}
+
+fn main()
+    -> i64 eff [
+        Ffi[AuraGtk],
+        Ffi[AuraGlib],
+        Ffi[AuraGobject],
+        Ffi[AuraLibc],
+        Ffi[StdFs],
+        Ffi[StdEnv]
+    ] {
     let l = limits();
     let mut ui = match open(SESSION, in l.as_slice()) {
         Result::Ok(ui) => ui,
@@ -748,6 +1235,9 @@ fn main() -> i64 eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLib
     }
     if !list_session() {
         return 5;
+    }
+    if !shot_session() {
+        return 6;
     }
     handle Fail[IoError] in {
         write_stdout(in SUCCESS_MARKER.as_bytes());

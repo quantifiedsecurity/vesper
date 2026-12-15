@@ -1,0 +1,230 @@
+// RGBA8 images and golden comparison with a stated tolerance: the pure half of
+// the screenshot support. Capturing and PNG coding go through GDK in lib.ves.
+
+// Largest accepted image side, in pixels.
+pub const IMAGE_MAX_SIDE: u64 = 8192;
+// Bytes per RGBA8 pixel, one per channel.
+pub const IMAGE_BYTES_PER_PIXEL: u64 = 4;
+// `Tolerance.max_differing_per_million`'s scale.
+const PER_MILLION: u64 = 1000000;
+// The largest power of two a u64 holds, where `div_u64` stops doubling.
+const TOP_BIT: u64 = 9223372036854775808;
+// Index of the last of a pixel's four channels.
+const LAST_CHANNEL: u64 = 3;
+
+// Why an image could not be made or read.
+pub copy enum ImageFault {
+    // A side is zero or above `IMAGE_MAX_SIDE`.
+    BadSize,
+    // The pixel bytes are not `width * height * 4`.
+    BadLength,
+    // There is nothing mounted to capture.
+    NoRoot,
+    // The root widget is not mapped yet.
+    NotMapped,
+    // The root widget has no allocation.
+    NoAllocation,
+    // The window has no renderer, or it drew nothing.
+    NoRender,
+    // Downloading the texture failed.
+    Download,
+    // GDK could not encode or decode the file.
+    Codec,
+}
+
+// Unpremultiplied RGBA, 8 bits per channel, rows top to bottom, no padding.
+pub struct Image {
+    width: u64,
+    height: u64,
+    pixels: ChunkSeq[u8]
+}
+
+// How far a screenshot may drift from its golden and still match. A pixel
+// differs when any channel differs by more than `max_channel_delta`; the
+// images match when at most `max_differing_per_million` pixels per million
+// (rounded down, of the golden's pixel count) differ. Sizes must be equal.
+pub copy struct Tolerance {
+    max_channel_delta: u64,
+    max_differing_per_million: u64
+}
+
+// Statistics of one comparison.
+pub copy struct ImageDiff {
+    pixels: u64,
+    differing: u64,
+    // Largest per-channel difference over all pixels.
+    max_channel_delta: u64,
+    // The differing-pixel budget the tolerance allowed.
+    allowed: u64
+}
+
+// The outcome of comparing a screenshot with its golden.
+pub copy enum ImageCompare {
+    Within(ImageDiff),
+    SizeDiffers,
+    Exceeds(ImageDiff)
+}
+
+pub fn tolerance_exact() -> Tolerance {
+    Tolerance { max_channel_delta: 0, max_differing_per_million: 0 }
+}
+
+fn byte_at(in b: Slice[u8], i: u64) -> u64 {
+    match b.try_get(i) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+// An image of `pixels`, which must hold exactly `width * height * 4` bytes.
+pub fn image_new(width: u64, height: u64, in pixels: Slice[u8]) -> Result[Image, ImageFault] {
+    if width == 0 || height == 0 || width > IMAGE_MAX_SIDE || height > IMAGE_MAX_SIDE {
+        return Result::Err(ImageFault::BadSize);
+    }
+    // Both sides are at most 8192, so the product cannot overflow.
+    let expected = wrapping_mul(wrapping_mul(width, height), IMAGE_BYTES_PER_PIXEL);
+    if pixels.len() != expected {
+        return Result::Err(ImageFault::BadLength);
+    }
+    let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..pixels.len() {
+        copy.push(wrapping_u8(byte_at(in pixels, i)));
+    }
+    Result::Ok(Image { width: width, height: height, pixels: copy })
+}
+
+pub fn image_width(in img: Image) -> u64 {
+    img.width
+}
+
+pub fn image_height(in img: Image) -> u64 {
+    img.height
+}
+
+pub fn image_pixels(in img: Image) -> Slice[u8] {
+    img.pixels.as_slice()
+}
+
+// Channel `c` (0 red .. 3 alpha) of the pixel at `(x, y)`, or `None` outside
+// the image.
+pub fn image_channel(in img: Image, x: u64, y: u64, c: u64) -> Option[u64] {
+    if x >= img.width || y >= img.height || c > LAST_CHANNEL {
+        return Option::None;
+    }
+    let at = wrapping_add(
+        wrapping_mul(wrapping_add(wrapping_mul(y, img.width), x), IMAGE_BYTES_PER_PIXEL),
+        c
+    );
+    Option::Some(byte_at(in img.pixels.as_slice(), at))
+}
+
+// `a / b` for `b` above zero, by shift-subtract: the native hook has no
+// integer division. `0` for a zero divisor.
+pub fn div_u64(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        return 0;
+    }
+    // Doublings of the divisor that still fit under `a`, and the quotient
+    // each stands for.
+    let mut parts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut weights: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut part = b;
+    let mut weight: u64 = 1;
+    while part <= a {
+        parts.push(part);
+        weights.push(weight);
+        if part >= TOP_BIT {
+            break;
+        }
+        part = wrapping_add(part, part);
+        weight = wrapping_add(weight, weight);
+    }
+    let mut rest = a;
+    let mut quotient: u64 = 0;
+    let mut i = parts.len();
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        let p = match parts.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if rest >= p {
+            rest = wrapping_sub(rest, p);
+            quotient = wrapping_add(
+                quotient,
+                match weights.try_get(i) {
+                    Option::Some(v) => v,
+                    Option::None => 0,
+                }
+            );
+        }
+    }
+    quotient
+}
+
+fn abs_diff(a: u64, b: u64) -> u64 {
+    if a > b {
+        wrapping_sub(a, b)
+    } else {
+        wrapping_sub(b, a)
+    }
+}
+
+// Compare `actual` with `golden` under `tolerance`.
+pub fn image_compare(in golden: Image, in actual: Image, tolerance: Tolerance) -> ImageCompare {
+    if golden.width != actual.width || golden.height != actual.height {
+        return ImageCompare::SizeDiffers;
+    }
+    let pixels = wrapping_mul(golden.width, golden.height);
+    let g = golden.pixels.as_slice();
+    let a = actual.pixels.as_slice();
+    let mut differing: u64 = 0;
+    let mut max_delta: u64 = 0;
+    for p in 0..pixels {
+        let base = wrapping_mul(p, IMAGE_BYTES_PER_PIXEL);
+        let mut delta: u64 = 0;
+        for c in 0..IMAGE_BYTES_PER_PIXEL {
+            let d = abs_diff(
+                byte_at(in g, wrapping_add(base, c)),
+                byte_at(in a, wrapping_add(base, c))
+            );
+            if d > delta {
+                delta = d;
+            }
+        }
+        if delta > max_delta {
+            max_delta = delta;
+        }
+        if delta > tolerance.max_channel_delta {
+            differing = wrapping_add(differing, 1);
+        }
+    }
+    let allowed = div_u64(wrapping_mul(pixels, tolerance.max_differing_per_million), PER_MILLION);
+    let diff = ImageDiff {
+        pixels: pixels,
+        differing: differing,
+        max_channel_delta: max_delta,
+        allowed: allowed
+    };
+    if differing > allowed {
+        ImageCompare::Exceeds(diff)
+    } else {
+        ImageCompare::Within(diff)
+    }
+}
+
+pub fn diff_pixels(d: ImageDiff) -> u64 {
+    d.pixels
+}
+
+pub fn diff_differing(d: ImageDiff) -> u64 {
+    d.differing
+}
+
+pub fn diff_max_channel_delta(d: ImageDiff) -> u64 {
+    d.max_channel_delta
+}
+
+pub fn diff_allowed(d: ImageDiff) -> u64 {
+    d.allowed
+}
