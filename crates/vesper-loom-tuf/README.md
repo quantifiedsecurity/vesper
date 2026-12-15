@@ -12,6 +12,18 @@ filename and the final artifact check. The host supplies TCP and system
 clock samples. Vesper formats the samples and checks the signed timestamps.
 Rust adapts the authenticated custom metadata to the public API.
 
+The fetch planner and checkpoint version queries share a Vesper root
+reader. It validates the complete document before returning the version,
+consistent snapshot flag and expiry text. The host still checks expiry
+syntax with Jiff for compatibility with the public root reader. Reading
+these fields alone does not authenticate the root.
+
+When a target path needs authorization, Vesper returns the signed metadata
+checkpoint and path from one verification pass. A rejected path can still
+carry a valid prefix. The host retains the independent checkpoint operation
+for early refusals and already staged bytes. Final verification samples the
+clock again after download and checks the actual artifact.
+
 `network::vesper::verify_local(&request)` accepts a borrowed `LocalRequest`.
 It uses the same Vesper update plan against a private copy of the local
 metadata and target directories. The host snapshots both trees. Vesper
@@ -23,10 +35,12 @@ The opt-in path bypasses the Tough repository loader. It returns
 progress to the caller and does not persist it.
 
 On Unix, `updater::start_update_direct(store, request)` runs this local
-verifier on an admitted worker thread. It saves the authenticated starting
-checkpoint before staging and syncs each new verified prefix before the
-next planned read. Dropping the handle leaves the worker holding the lock
-until it finishes. A failed commit prevents delivery of the target bytes.
+verifier on an admitted worker thread. Vesper decodes and verifies the prior
+state once, then returns the trusted root and the corresponding starting
+checkpoint together. The worker saves it before staging and syncs each
+new verified prefix before the next planned read. If the handle is dropped,
+the worker retains the lock until it finishes. A failed commit prevents
+delivery of the target bytes.
 The worker uses Vesper for checkpoint time parsing and requires no Tokio
 runtime. The default `start_update` still uses Tough.
 

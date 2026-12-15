@@ -326,13 +326,12 @@ impl Checkpoint {
         ))
     }
     pub fn root_version(&self) -> Result<u64, TufError> {
-        Ok(parse_root_document(
+        parse_root_version(
             self.state
                 .roots
                 .last()
                 .ok_or_else(|| TufError("empty root chain".into()))?,
-        )?
-        .version)
+        )
     }
 }
 
@@ -721,6 +720,25 @@ const ROLE_TARGETS: u64 = 3;
 const ROLE_TIMESTAMP: u64 = 4;
 const ROLE_DELEGATED_TARGETS: u64 = 5;
 
+fn parse_root_expiry(text: &str) -> Result<jiff::Timestamp, TufError> {
+    text.parse()
+        .map_err(|e| TufError(format!("invalid root expiry: {e}")))
+}
+
+fn parse_root_version(doc: &[u8]) -> Result<u64, TufError> {
+    let header = binding::tuf_root_header(doc);
+    let view = header.as_ref();
+    if view.version() == 0 {
+        return fail("invalid root");
+    }
+    // Retain the full reader's timestamp errors until the Jiff compatibility gate passes.
+    parse_root_expiry(
+        std::str::from_utf8(view.expires().as_slice())
+            .map_err(|_| TufError("invalid root".into()))?,
+    )?;
+    Ok(view.version())
+}
+
 /// Parses a `root.json` (the `signed` root, `signatures` as an array) with
 /// `@vesper/loom-tuf`, as `tough` reads `Signed<Root>`: every key must be a
 /// key `tough` reads whose id is the one it is listed under, ids are
@@ -757,9 +775,7 @@ pub fn parse_root_document(doc: &[u8]) -> Result<ParsedRoot, TufError> {
     let mut rest = blob.as_slice();
     let payload = take(&mut rest, payload_len)?;
     let expires = String::from_utf8(take(&mut rest, expires_len)?).map_err(|_| bad())?;
-    let parsed_expires: jiff::Timestamp = expires
-        .parse()
-        .map_err(|e| TufError(format!("invalid root expiry: {e}")))?;
+    let parsed_expires = parse_root_expiry(&expires)?;
     let payload = normalize_expires(payload, &expires, parsed_expires);
     let expires = parsed_expires;
     let kinds = &nums[ROOT_HEAD_WORDS..ROOT_HEAD_WORDS + key_count];
@@ -1478,8 +1494,7 @@ async fn verify_target_inner(
         &limits,
     )?;
     let current = roots.last().expect("root chain is nonempty");
-    if parse_root_document(current)?
-        .version
+    if parse_root_version(current)?
         .checked_add(limits.root_updates as u64)
         .is_none()
     {
@@ -1567,7 +1582,7 @@ async fn verify_target_inner(
             }
         }
     }
-    let start_root = parse_root_document(current)?.version;
+    let start_root = parse_root_version(current)?;
     let final_root = repo.root().signed.version.get();
     for version in start_root + 1..=final_root {
         let bytes = fs::read(metadata.join(versioned_name(version, ROOT_METADATA)))?;
@@ -1827,8 +1842,7 @@ fn reserve_checkpoint_budget(
     limits: &Limits,
 ) -> Result<(), TufError> {
     let mut upper = previous.clone();
-    let current_root =
-        parse_root_document(upper.roots.last().expect("validated root chain"))?.version;
+    let current_root = parse_root_version(upper.roots.last().expect("validated root chain"))?;
     for entry in fs::read_dir(metadata)? {
         let path = entry?.path();
         if let Some(version) = path

@@ -1935,6 +1935,27 @@ fn parse_root_matches_tough() {
         let (doc, normalized) = root_case(&mut rng, &key_docs);
         let expected = reference_root(&doc);
         let got = port_root(&doc);
+        let header = binding::tuf_root_header(&doc);
+        let view = header.as_ref();
+        let projected = if view.version() == 0 {
+            assert!(view.expires().as_slice().is_empty());
+            assert!(!view.consistent());
+            None
+        } else {
+            std::str::from_utf8(view.expires().as_slice())
+                .ok()
+                .and_then(|text| text.parse::<jiff::Timestamp>().ok())
+                .map(|expiry| (view.version(), view.consistent(), expiry))
+        };
+        assert_eq!(
+            projected,
+            got.as_ref().map(|((version, consistent, expires, ..), _)| (
+                *version,
+                *consistent,
+                *expires
+            )),
+            "root header case {case}"
+        );
         let same = match (&expected, &got) {
             (None, None) => true,
             (Some((a, pa)), Some((b, pb))) => {

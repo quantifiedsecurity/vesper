@@ -846,6 +846,34 @@ async fn consistent_target_follows_delegation_order_independently_of_snapshot_or
             );
             let mut invalid_top = docs.clone();
             invalid_top[0] = b'!';
+            let plan = |roles: &[u8], limit, prefix: &mut Vec<u8>| {
+                binding::tuf_artifact_plan(
+                    &fixture.bootstrap,
+                    &stamp,
+                    &snapshot,
+                    &now,
+                    &repository,
+                    &[],
+                    &limits,
+                    &[],
+                    &[],
+                    &fixture.target_name,
+                    &names,
+                    &name_ends,
+                    roles,
+                    &doc_ends,
+                    limit,
+                    true,
+                    prefix,
+                )
+            };
+            let mut prefix = Vec::new();
+            assert_eq!(plan(&docs, exact, &mut prefix), path(exact));
+            assert_eq!(prefix, expected_checkpoint);
+            assert!(plan(&docs, exact - 1, &mut prefix).is_empty());
+            assert_eq!(prefix, expected_checkpoint);
+            assert!(plan(&invalid_top, exact, &mut prefix).is_empty());
+            assert!(prefix.is_empty());
             for refused in [
                 fields(&shadow_payload(), &docs),
                 fields(PAYLOAD, &invalid_top),
@@ -1296,6 +1324,55 @@ async fn escaped_role_floors_survive_checkpoint_recovery() {
     );
     assert_eq!(progress(&state, &snap), state);
     assert_eq!(progress(&state, b"{}"), state);
+    for previous in [&[][..], state.as_slice(), b"invalid"] {
+        let mut diagnostic = Vec::new();
+        let expected_root = binding::tuf_resume_diagnose(
+            &fixture.bootstrap,
+            &now,
+            &request.repository_id,
+            previous,
+            &limits,
+            &mut diagnostic,
+        );
+        let expected_wire = binding::tuf_update_progress(
+            &fixture.bootstrap,
+            &[],
+            &[],
+            &now,
+            &request.repository_id,
+            previous,
+            &limits,
+            &[],
+            &[],
+        );
+        for local in [true, false] {
+            let mut wire = vec![1];
+            let mut actual_error = vec![1];
+            let actual = binding::tuf_resume_plan(
+                &fixture.bootstrap,
+                &now,
+                &request.repository_id,
+                previous,
+                &limits,
+                local,
+                &mut wire,
+                &mut actual_error,
+            );
+            assert_eq!(actual, expected_root);
+            if previous == b"invalid" {
+                assert!(actual.is_empty());
+            } else {
+                assert_eq!(actual, fixture.bootstrap);
+            }
+            assert_eq!(actual_error, diagnostic);
+            if local && !actual.is_empty() {
+                assert!(!wire.is_empty());
+                assert_eq!(wire, expected_wire);
+            } else {
+                assert!(wire.is_empty());
+            }
+        }
+    }
 }
 
 #[tokio::test]

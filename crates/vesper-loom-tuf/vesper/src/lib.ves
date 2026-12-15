@@ -3490,10 +3490,46 @@ pub fn tuf_parse_root(
     inout nums: ChunkSeq[u64],
     inout blob: ChunkSeq[u8]
 ) -> u64 eff [Ffi[Crypto]] {
+    parse_root_fields(in doc, RootFields::Full, inout nums, inout blob)
+}
+
+const TOP_LEVEL_ROLE_COUNT: u64 = 4;
+
+copy enum RootFields {
+    Full,
+    Header
+}
+
+// A zero version denotes an invalid document. Valid versions are nonzero.
+pub struct RootHeader {
+    pub version: u64,
+    pub consistent: bool,
+    pub expires: ChunkSeq[u8]
+}
+
+pub fn tuf_root_header(in doc: ChunkSeq[u8]) -> RootHeader eff [Ffi[Crypto]] {
+    let mut nums = ChunkSeq::with_capacity[u64](ROOT_NUM_CONSISTENT +% 1);
+    let mut expires = ChunkSeq::new[u8]();
+    if parse_root_fields(in doc, RootFields::Header, inout nums, inout expires) != ROOT_OK {
+        return RootHeader { version: 0, consistent: false, expires };
+    }
+    RootHeader {
+        version: at_u64(in nums, ROOT_NUM_VERSION),
+        consistent: at_u64(in nums, ROOT_NUM_CONSISTENT) != 0,
+        expires
+    }
+}
+
+fn parse_root_fields(
+    in doc: ChunkSeq[u8],
+    fields: RootFields,
+    inout nums: ChunkSeq[u64],
+    inout blob: ChunkSeq[u8]
+) -> u64 eff [Ffi[Crypto]] {
     if rt_raw_repeats(in doc) {
         return ROOT_INVALID;
     }
-    let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut c = ChunkSeq::with_capacity[u8](doc.len());
     if tuf_canonical_json(in doc, inout c) != CANON_OK {
         return ROOT_INVALID;
     }
@@ -3506,7 +3542,6 @@ pub fn tuf_parse_root(
     {
         return ROOT_INVALID;
     }
-    let signed_end = kd_skip_value(in c, signed);
     let spec = kd_member(in c, signed, in "spec_version");
     let cs = kd_member(in c, signed, in "consistent_snapshot");
     let ver = kd_member(in c, signed, in "version");
@@ -3542,8 +3577,14 @@ pub fn tuf_parse_root(
     let mut expires: ChunkSeq[u8] = ChunkSeq::new[u8]();
     kd_unescape(in c, exp, inout expires);
 
-    let mut key_kinds: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut key_lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // Reserve one key per top-level role for the full reader. Threshold sets can grow.
+    let reserve = if fields == RootFields::Full {
+        TOP_LEVEL_ROLE_COUNT
+    } else {
+        0
+    };
+    let mut key_kinds = ChunkSeq::with_capacity[u64](reserve);
+    let mut key_lens = ChunkSeq::with_capacity[u64](reserve);
     let mut key_ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut key_public: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut i = keys +% 1;
@@ -3557,7 +3598,7 @@ pub fn tuf_parse_root(
             let mut vs: u64 = 0;
             let mut ve: u64 = 0;
             i = rt_entry(in c, i, inout ks, inout ke, inout vs, inout ve);
-            let mut declared: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let mut declared = ChunkSeq::with_capacity[u8](KD_KEYID_BYTES);
             if !rt_hex_id(in c, (ks -% 1), inout declared) {
                 return ROOT_INVALID;
             }
@@ -3570,14 +3611,16 @@ pub fn tuf_parse_root(
             {
                 return ROOT_INVALID;
             }
-            key_kinds.push(kind);
-            key_lens.push(public.len());
-            key_ids.extend(in computed.as_slice());
-            key_public.extend(in public.as_slice());
+            if fields == RootFields::Full {
+                key_kinds.push(kind);
+                key_lens.push(public.len());
+                key_ids.extend(in computed.as_slice());
+                key_public.extend(in public.as_slice());
+            }
         }
     }
 
-    let mut role_nums: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut role_nums = ChunkSeq::with_capacity[u64](reserve *% ROOT_ROLE_FIELDS);
     let mut role_ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut r = roles +% 1;
     if at_u8(in c, r) == BYTE_QUOTE {
@@ -3611,11 +3654,11 @@ pub fn tuf_parse_root(
                 if p >= ids_end || at_u8(in c, p) == BYTE_RBRACKET {
                     break;
                 }
-                let mut id: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                let mut id = ChunkSeq::with_capacity[u8](KD_KEYID_BYTES);
                 if !rt_hex_id(in c, p, inout id) {
                     return ROOT_INVALID;
                 }
-                if id.len() == KD_KEYID_BYTES {
+                if fields == RootFields::Full && id.len() == KD_KEYID_BYTES {
                     role_ids.extend(in id.as_slice());
                     kept = kept +% 1;
                 }
@@ -3624,15 +3667,22 @@ pub fn tuf_parse_root(
                     p = p +% 1;
                 }
             }
-            role_nums.push(code);
-            role_nums.push(threshold);
-            role_nums.push(kept);
+            if fields == RootFields::Full {
+                role_nums.push(code);
+                role_nums.push(threshold);
+                role_nums.push(kept);
+            }
         }
     }
 
-    let payload = rt_copy(in c, signed, signed_end);
     nums.push(version);
     nums.push(consistent);
+    // Validate the entire document before publishing even a partial result.
+    if fields == RootFields::Header {
+        blob = expires;
+        return ROOT_OK;
+    }
+    let payload = rt_copy(in c, signed, kd_skip_value(in c, signed));
     nums.push(key_kinds.len());
     nums.push(role_nums.len() / ROOT_ROLE_FIELDS);
     nums.push(payload.len());
@@ -5049,6 +5099,32 @@ pub fn tuf_resume_diagnose(
     in limits: Slice[u64],
     inout diagnostic: ChunkSeq[u8]
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut progress = ChunkSeq::new[u8]();
+    tuf_resume_plan(
+        in bootstrap,
+        in clock,
+        in repository,
+        in previous,
+        in limits,
+        false,
+        inout progress,
+        inout diagnostic
+    )
+}
+
+// Local staging needs the initial checkpoint even if the first fetch fails.
+// Encode it from the same authenticated chain used to start the plan.
+pub fn tuf_resume_plan(
+    in bootstrap: ChunkSeq[u8],
+    in clock: Str,
+    in repository: Str,
+    in previous: Slice[u8],
+    in limits: Slice[u64],
+    emit_checkpoint: bool,
+    inout progress: ChunkSeq[u8],
+    inout diagnostic: ChunkSeq[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    progress.resize(0, 0);
     diagnostic.resize(0, 0);
     let mut now = ChunkSeq::with_capacity[u64](INSTANT_WORDS);
     now.resize(INSTANT_WORDS, 0);
@@ -5090,6 +5166,27 @@ pub fn tuf_resume_diagnose(
         )
     {
         return ChunkSeq::new[u8]();
+    }
+    if emit_checkpoint {
+        let empty_meta = ChunkSeq::new[u64]();
+        let empty_body = ChunkSeq::new[u8]();
+        progress = encode_progress(
+            in bootstrap,
+            in repository,
+            in clock,
+            in previous,
+            in limits,
+            in roots,
+            in lengths,
+            in header,
+            in spans,
+            in versions,
+            in empty_meta,
+            false,
+            in empty_meta,
+            in empty_body,
+            false
+        );
     }
     trusted
 }
@@ -6466,8 +6563,51 @@ pub fn tuf_artifact_path(
     in doc_ends: Slice[u64],
     target_limit: u64
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
-    let mut consistent = false;
     let mut ignored = ChunkSeq::new[u8]();
+    tuf_artifact_plan(
+        in bootstrap,
+        in stamp,
+        in snapshot,
+        in clock,
+        in repository,
+        in previous,
+        in limits,
+        in updates,
+        in update_ends,
+        in target,
+        in names,
+        in name_ends,
+        in docs,
+        in doc_ends,
+        target_limit,
+        false,
+        inout ignored
+    )
+}
+
+// The checkpoint covers only the authenticated prefix. A later refusal
+// can retain that prefix but cannot authorize an artifact request.
+pub fn tuf_artifact_plan(
+    in bootstrap: ChunkSeq[u8],
+    in stamp: ChunkSeq[u8],
+    in snapshot: ChunkSeq[u8],
+    in clock: Str,
+    in repository: Str,
+    in previous: Slice[u8],
+    in limits: Slice[u64],
+    in updates: Slice[u8],
+    in update_ends: Slice[u64],
+    in target: Str,
+    in names: Slice[u8],
+    in name_ends: Slice[u64],
+    in docs: Slice[u8],
+    in doc_ends: Slice[u64],
+    target_limit: u64,
+    emit_progress: bool,
+    inout progress: ChunkSeq[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut consistent = false;
+    progress.resize(0, 0);
     let slot = authenticated_slot(
         in bootstrap,
         in stamp,
@@ -6484,8 +6624,8 @@ pub fn tuf_artifact_path(
         in docs,
         in doc_ends,
         inout consistent,
-        false,
-        inout ignored
+        emit_progress,
+        inout progress
     );
     let mut path = ChunkSeq::new[u8]();
     if slot == 0 || target_limit == 0 {
