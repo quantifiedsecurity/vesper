@@ -255,7 +255,11 @@ Sizing (measured on span, bench and kinetic): one record run per crate (minutes,
 glue is generated (span 590 lines, bench 2,600, kinetic about 2,000). Time goes to
 `vesper test` (bench 1.4 minutes, kinetic 2.5 minutes in the evaluator at 12 rows per
 function; `aspect acceptance test-goldens` reruns only the tests a mutant must fail, with
-`--filter`, about 5 seconds each) and to the exports the generator skips. A replay is CI
+`--filter`, about 5 seconds each) and to the exports the generator skips. On a pull request (`BASE_SHA` set by `linux-checks.yml`) the task skips a replay unless a file
+in its closure changed since the merge base: its own package, the packages its Loom.toml
+reaches (the replayed library, `@vesper-test/golden`), or `.aspect/goldens.axl`. The
+command-line replays under `tests/cli/` always run (seconds, and the compiler is their
+subject); the scheduled run has no base and runs everything. A replay is CI
 time: keep the rows per function low and rely on the smallest-input rows and mutants for
 adequacy, not volume.
 

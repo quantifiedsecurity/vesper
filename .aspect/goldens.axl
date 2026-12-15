@@ -5,9 +5,16 @@ files (docs/maintenance/record-and-replay.md). The task runs `vesper test` on
 each one with the workspace compiler, then once per mutant listed in the
 package's `mutants.json`: it edits one source, and the named replay tests must
 fail. A replay no mutant can fail would pass for any implementation.
+
+With `BASE_SHA` set (a pull request), a replay runs only when a file it depends
+on changed since the merge base: its own package, the packages it depends on
+through Loom.toml (the replayed library and the golden library), or this task.
+The command-line replays always run: they cost seconds and test the compiler.
+Without `BASE_SHA` (the scheduled run, a local run) every replay runs.
 """
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/loom-manifest.axl", "read_loom_manifest")
 load("./lib/process.axl", "capture", "command")
 
 _GOLDEN_EXTENSION = ".calls"
@@ -30,6 +37,13 @@ _COMMAND_LINE_PREFIX = "tests/cli/"
 _EXECUTABLE_PREFIX = "tests/executable/"
 _STAGING_PREFIX = ".goldens-"
 _EXECUTABLE = "/replay"
+# The variable naming the commit a pull request branched from.
+_BASE_VARIABLE = "BASE_SHA"
+_MANIFEST = "Loom.toml"
+# Files outside a replay's own dependencies that change what every replay does.
+_TASK_FILE = ".aspect/goldens.axl"
+# More than any dependency graph of the tree; stops a cycle from looping.
+_MAX_CLOSURE = 4096
 
 def _replay_packages(ctx: TaskContext, root: str) -> list[str]:
     tracked = capture(ctx, "git", ["ls-files", "-z", "--", "*" + _GOLDEN_EXTENSION], root).split("\x00")
@@ -38,6 +52,50 @@ def _replay_packages(ctx: TaskContext, root: str) -> list[str]:
         if _GOLDEN_DIRECTORY in path:
             packages[path.split(_GOLDEN_DIRECTORY)[0]] = True
     return sorted(packages.keys())
+
+def _join(base: str, relative: str) -> str:
+    parts = base.split("/")
+    for part in relative.split("/"):
+        if part == "..":
+            parts = parts[:-1]
+        elif part not in ["", "."]:
+            parts.append(part)
+    return "/".join(parts)
+
+# The directories a replay package depends on: itself and, through the path
+# dependencies of every Loom.toml reached, the packages it replays against.
+def _closure(ctx: TaskContext, root: str, package: str) -> list[str]:
+    seen = {}
+    pending = [package]
+    for _ in range(_MAX_CLOSURE):
+        if not pending:
+            break
+        directory = pending.pop()
+        if directory in seen:
+            continue
+        seen[directory] = True
+        manifest = directory + "/" + _MANIFEST
+        if not ctx.std.fs.exists(root + "/" + manifest):
+            continue
+        for relative in read_loom_manifest(ctx.std.fs.read_to_string(root + "/" + manifest), manifest).deps.values():
+            if relative != None:
+                pending.append(_join(directory, relative))
+    return sorted(seen.keys())
+
+def _changed_files(ctx: TaskContext, root: str, base: str) -> list[str]:
+    merge_base = capture(ctx, "git", ["merge-base", base, "HEAD"], root).strip()
+    return [path for path in capture(ctx, "git", ["diff", "--name-only", "-z", merge_base], root).split("\x00") if path]
+
+def _affected(ctx: TaskContext, root: str, packages: list[str], base: str) -> list[str]:
+    changed = _changed_files(ctx, root, base)
+    if _TASK_FILE in changed:
+        return packages
+    selected = []
+    for package in packages:
+        directories = _closure(ctx, root, package)
+        if package.startswith(_COMMAND_LINE_PREFIX) or any([path == directory or path.startswith(directory + "/") for path in changed for directory in directories]):
+            selected.append(package)
+    return selected
 
 def _run(ctx: TaskContext, vesper: str, root: str, package: str, json_report: bool, only: str = ""):
     argv = ["test", package, "--fuel", _TEST_FUEL] + (["--filter", only] if only else []) + (["--json"] if json_report else [])
@@ -112,6 +170,11 @@ def _test_goldens(ctx: TaskContext) -> int:
     packages = _replay_packages(ctx, root)
     if not packages:
         ctx.std.process.exit(1, "no golden replay package is tracked")
+    base = ctx.std.env.var(_BASE_VARIABLE)
+    tracked = len(packages)
+    if base:
+        packages = _affected(ctx, root, packages, base)
+        ctx.std.io.stdout.write("golden replay: %d of %d package(s) depend on files changed since %s\n" % (len(packages), tracked, base))
     vesper = ctx.std.env.var("VESPER_GOLDEN_BINARY") or executable(ctx, root, VESPER)
     errors = []
     for package in packages:
