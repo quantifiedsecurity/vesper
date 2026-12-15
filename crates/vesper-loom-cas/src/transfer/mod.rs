@@ -17,9 +17,6 @@ mod import;
 pub use export::export_pack;
 pub use import::import_pack;
 
-pub(crate) const MAGIC: &[u8; 8] = b"VSPACK01";
-pub(crate) const PACK_VERSION: u32 = 1;
-
 /// Hard transfer ceilings. Callers may lower every positive limit.
 pub const HARD_MAX_PACK_BYTES: usize = 256 * 1024 * 1024;
 pub const HARD_MAX_OBJECTS: usize = 16_384;

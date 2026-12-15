@@ -318,11 +318,6 @@ pub(crate) fn drv_key(inputs: &DerivationInputs) -> Result<Digest, DerivationErr
     .map_err(|e| drv_error(e, info, || f.text(info & 0xffff_ffff)))
 }
 
-/// `DerivationKey::of_encoding`'s digest.
-pub(crate) fn derivation_hash(encoding: &[u8]) -> Digest {
-    digest(&binding::derivation_hash(encoding))
-}
-
 /// `DerivationInputs::decode`.
 pub(crate) fn drv_decode(bytes: &[u8]) -> Result<DerivationInputs, DerivationError> {
     let (mut info, mut info2) = (0, 0);

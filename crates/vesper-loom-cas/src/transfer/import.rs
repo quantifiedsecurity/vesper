@@ -15,8 +15,5 @@ pub fn import_pack(
     bytes: &[u8],
     limits: TransferLimits,
 ) -> Result<TransferReport, TransferError> {
-    #[cfg(vesper_port)]
-    return crate::port_store::import_pack(store_path.as_ref(), &expected_root, bytes, limits);
-    #[cfg(not(vesper_port))]
-    crate::engine::transfer::import_pack_rust(store_path.as_ref(), expected_root, bytes, limits)
+    crate::port_store::import_pack(store_path.as_ref(), &expected_root, bytes, limits)
 }

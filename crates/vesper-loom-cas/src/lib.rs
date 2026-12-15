@@ -45,26 +45,20 @@
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(missing_debug_implementations)]
-// Under the port the Rust codecs it replaces are kept for the default build.
-#![cfg_attr(vesper_port, allow(dead_code, unused_imports))]
 
 pub(crate) mod derivation;
 pub(crate) mod error;
 pub(crate) mod fsutil;
 pub(crate) mod id;
-#[cfg(vesper_port)]
 mod port;
-#[cfg(vesper_port)]
 mod port_fs;
-#[cfg(vesper_port)]
 mod port_store;
 pub(crate) mod store;
 pub mod transfer;
 pub(crate) mod tree;
 
-/// Which build this is: `"vesper"` for the port-backed package
-/// `vesper-loom-cas`, `"rust"` for the seed copy `vesper-loom-cas-seed`.
-pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
+/// Which build this is: always `"vesper"`, the port-backed package.
+pub const IMPLEMENTATION: &str = "vesper";
 
 pub use derivation::{DerivationInputs, DerivationKey, InputSchema};
 pub use error::{CasError, DerivationError, NameError, Result, TreeError};

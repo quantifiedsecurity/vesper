@@ -32,10 +32,7 @@ pub const MAX_TREE_DEPTH: usize = 128;
 /// no separators, no `.`/`..`, no NUL/control characters, no Windows-reserved
 /// characters or device names, and no trailing dot or space.
 pub fn validate_name(name: &str) -> Result<(), NameError> {
-    #[cfg(vesper_port)]
-    return crate::port::validate_name(name);
-    #[cfg(not(vesper_port))]
-    crate::engine::tree::validate_name_rust(name)
+    crate::port::validate_name(name)
 }
 
 /// What a tree entry refers to.
@@ -176,30 +173,21 @@ impl Tree {
 
     /// Canonical encoding.
     pub fn encode(&self) -> Vec<u8> {
-        #[cfg(vesper_port)]
-        return crate::port::tree_encode(self);
-        #[cfg(not(vesper_port))]
-        self.encode_rust()
+        crate::port::tree_encode(self)
     }
 
     /// Identity of this tree.
     pub fn id(&self) -> ObjectId {
-        #[cfg(vesper_port)]
-        return ObjectId::new(
+        ObjectId::new(
             self.domain,
             ObjectKind::Tree,
             crate::port::tree_digest(self),
-        );
-        #[cfg(not(vesper_port))]
-        self.id_rust()
+        )
     }
 
     /// Strict decoder: only canonical encodings are accepted.
     pub fn decode(domain: Domain, bytes: &[u8]) -> Result<Tree, TreeError> {
-        #[cfg(vesper_port)]
-        return crate::port::tree_decode(domain, bytes);
-        #[cfg(not(vesper_port))]
-        Self::decode_rust(domain, bytes)
+        crate::port::tree_decode(domain, bytes)
     }
 }
 

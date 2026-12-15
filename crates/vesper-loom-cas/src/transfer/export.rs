@@ -10,8 +10,5 @@ pub fn export_pack(
     root: ObjectId,
     limits: TransferLimits,
 ) -> Result<Vec<u8>, TransferError> {
-    #[cfg(vesper_port)]
-    return crate::port_store::export_pack(store.root(), &root, limits);
-    #[cfg(not(vesper_port))]
-    crate::engine::transfer::export_pack_rust(store, root, limits)
+    crate::port_store::export_pack(store.root(), &root, limits)
 }

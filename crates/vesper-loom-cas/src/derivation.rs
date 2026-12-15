@@ -133,42 +133,24 @@ impl DerivationInputs {
 
     /// Canonical encoding (validates first).
     pub fn encode(&self) -> Result<Vec<u8>, DerivationError> {
-        #[cfg(vesper_port)]
-        return crate::port::drv_encode(self);
-        #[cfg(not(vesper_port))]
-        self.encode_rust()
+        crate::port::drv_encode(self)
     }
 
     /// Strict decoder: unknown schemas, unsorted maps, trailing bytes and
     /// invalid labels are rejected.
     pub fn decode(bytes: &[u8]) -> Result<Self, DerivationError> {
-        #[cfg(vesper_port)]
-        return crate::port::drv_decode(bytes);
-        #[cfg(not(vesper_port))]
-        Self::decode_rust(bytes)
+        crate::port::drv_decode(bytes)
     }
 
     /// The canonical derivation key.
     pub fn key(&self) -> Result<DerivationKey, DerivationError> {
-        #[cfg(vesper_port)]
-        return crate::port::drv_key(self).map(DerivationKey);
-        #[cfg(not(vesper_port))]
-        Ok(DerivationKey::of_encoding(&self.encode()?))
+        crate::port::drv_key(self).map(DerivationKey)
     }
 }
 
 /// BLAKE3 key of a canonical derivation-input encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DerivationKey(pub Digest);
-
-impl DerivationKey {
-    pub(crate) fn of_encoding(encoding: &[u8]) -> Self {
-        #[cfg(vesper_port)]
-        return DerivationKey(crate::port::derivation_hash(encoding));
-        #[cfg(not(vesper_port))]
-        Self::of_encoding_rust(encoding)
-    }
-}
 
 /// Text form: `drv:b3v1:<64 lowercase hex>`.
 impl fmt::Display for DerivationKey {

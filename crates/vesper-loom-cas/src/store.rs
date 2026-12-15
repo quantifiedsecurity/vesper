@@ -109,14 +109,6 @@ impl StoreReport {
 pub struct Store {
     pub(crate) root: PathBuf,
     pub(crate) objects: PathBuf,
-    #[cfg_attr(vesper_port, allow(dead_code))]
-    pub(crate) derivations: PathBuf,
-    #[cfg_attr(vesper_port, allow(dead_code))]
-    pub(crate) tmp: PathBuf,
-    #[cfg_attr(vesper_port, allow(dead_code))]
-    pub(crate) quarantine: PathBuf,
-    #[cfg_attr(vesper_port, allow(dead_code))]
-    pub(crate) locks: PathBuf,
     /// Whether writes are flushed to stable storage before they are
     /// published. Only [`Store::open_unsynced`] clears it.
     pub(crate) durable: bool,
@@ -151,21 +143,13 @@ impl Store {
     }
 
     fn open_with(root: &Path, durable: bool) -> Result<Store> {
-        #[cfg(vesper_port)]
-        return Self::open_with_port(root, durable);
-        #[cfg(not(vesper_port))]
-        Self::open_with_rust(root, durable)
+        Self::open_with_port(root, durable)
     }
 
-    #[cfg(vesper_port)]
     fn open_with_port(root: &Path, durable: bool) -> Result<Store> {
         let root = crate::port_store::open(root, durable)?;
         Ok(Store {
             objects: root.join("objects").join("v1"),
-            derivations: root.join("derivations").join("v1"),
-            tmp: root.join("tmp"),
-            quarantine: root.join("quarantine"),
-            locks: root.join("locks"),
             root,
             durable,
         })
@@ -188,10 +172,7 @@ impl Store {
 
     /// Whether an object file is present (contents are not rehashed).
     pub fn contains(&self, id: &ObjectId) -> Result<bool> {
-        #[cfg(vesper_port)]
-        return crate::port_store::contains(&self.root, id);
-        #[cfg(not(vesper_port))]
-        self.contains_rust(id)
+        crate::port_store::contains(&self.root, id)
     }
 
     // ----------------------------------------------------------------------
@@ -200,52 +181,37 @@ impl Store {
 
     /// Store `bytes` as a blob.
     pub fn put_blob(&self, domain: Domain, bytes: &[u8]) -> Result<Ingested> {
-        #[cfg(vesper_port)]
-        return crate::port_store::put_blob(&self.root, self.durable, domain, bytes);
-        #[cfg(not(vesper_port))]
-        self.put_blob_rust(domain, bytes)
+        crate::port_store::put_blob(&self.root, self.durable, domain, bytes)
     }
 
     /// Stream a blob into the store. If the reader fails, nothing is
     /// published and the staging file is removed.
     pub fn put_blob_reader(&self, domain: Domain, reader: impl Read) -> Result<Ingested> {
-        #[cfg(vesper_port)]
-        return crate::port_store::put_stream(&self.root, self.durable, domain, reader, None);
-        #[cfg(not(vesper_port))]
-        self.put_blob_reader_rust(domain, reader)
+        crate::port_store::put_stream(&self.root, self.durable, domain, reader, None)
     }
 
     /// Stream a blob and require it to hash to `expected` (e.g. a digest from
     /// a lockfile). On mismatch nothing is published.
     pub fn put_blob_expected(&self, expected: ObjectId, reader: impl Read) -> Result<Ingested> {
-        #[cfg(vesper_port)]
-        return crate::port_store::put_stream(
+        crate::port_store::put_stream(
             &self.root,
             self.durable,
             expected.domain,
             reader,
             Some(expected),
-        );
-        #[cfg(not(vesper_port))]
-        self.put_blob_expected_rust(expected, reader)
+        )
     }
 
     /// Ingest a regular file. Symlinks and special files are rejected.
     pub fn put_file(&self, domain: Domain, path: impl AsRef<Path>) -> Result<Ingested> {
         let path = path.as_ref();
-        #[cfg(vesper_port)]
-        return crate::port_store::put_file(&self.root, self.durable, domain, path);
-        #[cfg(not(vesper_port))]
-        self.put_file_rust(domain, path)
+        crate::port_store::put_file(&self.root, self.durable, domain, path)
     }
 
     /// Store a tree after checking that every child is present with the
     /// recorded size and kind.
     pub fn put_tree(&self, tree: &Tree) -> Result<Ingested> {
-        #[cfg(vesper_port)]
-        return crate::port_store::put_tree(&self.root, self.durable, tree);
-        #[cfg(not(vesper_port))]
-        self.put_tree_rust(tree)
+        crate::port_store::put_tree(&self.root, self.durable, tree)
     }
 
     /// Recursively ingest a directory as a tree of blobs in `domain`.
@@ -256,10 +222,7 @@ impl Store {
     /// read like any other file; the store never hard-links them.
     pub fn ingest_dir(&self, domain: Domain, path: impl AsRef<Path>) -> Result<Ingested> {
         let path = path.as_ref();
-        #[cfg(vesper_port)]
-        return crate::port_store::ingest_dir(&self.root, self.durable, domain, path);
-        #[cfg(not(vesper_port))]
-        self.ingest_dir_rust(domain, path)
+        crate::port_store::ingest_dir(&self.root, self.durable, domain, path)
     }
 
     // ----------------------------------------------------------------------
@@ -268,29 +231,20 @@ impl Store {
 
     /// Rehash an object and return its size.
     pub fn verify_object(&self, id: &ObjectId) -> Result<u64> {
-        #[cfg(vesper_port)]
-        return crate::port_store::verify(&self.root, id);
-        #[cfg(not(vesper_port))]
-        self.verify_object_rust(id)
+        crate::port_store::verify(&self.root, id)
     }
 
     /// Read a blob and verify it hashes to `id`.
     pub fn read_blob(&self, id: &ObjectId) -> Result<Vec<u8>> {
-        #[cfg(vesper_port)]
-        return crate::port_store::read(&self.root, id, ObjectKind::Blob);
-        #[cfg(not(vesper_port))]
-        self.read_blob_rust(id)
+        crate::port_store::read(&self.root, id, ObjectKind::Blob)
     }
 
     /// Read, verify and strictly decode a tree.
     pub fn read_tree(&self, id: &ObjectId) -> Result<Tree> {
-        #[cfg(vesper_port)]
-        return Ok(Tree::decode(
+        Ok(Tree::decode(
             id.domain,
             &crate::port_store::read(&self.root, id, ObjectKind::Tree)?,
-        )?);
-        #[cfg(not(vesper_port))]
-        self.read_tree_rust(id)
+        )?)
     }
 
     // ----------------------------------------------------------------------
@@ -309,20 +263,14 @@ impl Store {
         inputs: &DerivationInputs,
         output: ObjectId,
     ) -> Result<DerivationOutcome> {
-        #[cfg(vesper_port)]
-        return crate::port_store::publish_derivation(&self.root, self.durable, inputs, output);
-        #[cfg(not(vesper_port))]
-        self.publish_derivation_rust(inputs, output)
+        crate::port_store::publish_derivation(&self.root, self.durable, inputs, output)
     }
 
     /// Look up the recorded output for `inputs`. Returns `Ok(None)` on a
     /// miss. A record whose output object has been removed is an error, not a
     /// silent miss. The output's contents are verified when it is read.
     pub fn lookup_derivation(&self, inputs: &DerivationInputs) -> Result<Option<ObjectId>> {
-        #[cfg(vesper_port)]
-        return crate::port_store::lookup_derivation(&self.root, inputs);
-        #[cfg(not(vesper_port))]
-        self.lookup_derivation_rust(inputs)
+        crate::port_store::lookup_derivation(&self.root, inputs)
     }
 
     // ----------------------------------------------------------------------
@@ -356,7 +304,6 @@ impl Store {
                 reason: NameError::DotOrDotDot,
             });
         }
-        #[cfg(vesper_port)]
         {
             let parent = match dest.parent() {
                 Some(p) if !p.as_os_str().is_empty() => p.to_owned(),
@@ -364,8 +311,6 @@ impl Store {
             };
             crate::port_store::materialize(&self.root, self.durable, tree, dest, &parent, options)
         }
-        #[cfg(not(vesper_port))]
-        self.materialize_rust(tree, dest, options)
     }
 
     // ----------------------------------------------------------------------
@@ -377,17 +322,11 @@ impl Store {
     /// cannot affect readers. Use an age comfortably longer than the slowest
     /// expected ingestion, since a live writer's file is also in `tmp/`.
     pub fn sweep_temporaries(&self, min_age: Duration) -> Result<usize> {
-        #[cfg(vesper_port)]
-        return crate::port_store::sweep(&self.root, min_age);
-        #[cfg(not(vesper_port))]
-        self.sweep_temporaries_rust(min_age)
+        crate::port_store::sweep(&self.root, min_age)
     }
 
     /// Rehash every object and revalidate every derivation record.
     pub fn verify_all(&self) -> Result<StoreReport> {
-        #[cfg(vesper_port)]
-        return crate::port_store::verify_all(&self.root);
-        #[cfg(not(vesper_port))]
-        self.verify_all_rust()
+        crate::port_store::verify_all(&self.root)
     }
 }

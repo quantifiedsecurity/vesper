@@ -54,10 +54,6 @@ impl Domain {
             _ => None,
         }
     }
-
-    pub(crate) fn parse(s: &str) -> Option<Self> {
-        Domain::ALL.into_iter().find(|d| d.as_str() == s)
-    }
 }
 
 impl fmt::Display for Domain {
@@ -99,10 +95,6 @@ impl ObjectKind {
             _ => None,
         }
     }
-
-    pub(crate) fn parse(s: &str) -> Option<Self> {
-        ObjectKind::ALL.into_iter().find(|k| k.as_str() == s)
-    }
 }
 
 impl fmt::Display for ObjectKind {
@@ -122,19 +114,13 @@ impl Digest {
 
     /// Lowercase hexadecimal rendering (64 characters).
     pub fn to_hex(&self) -> String {
-        #[cfg(vesper_port)]
-        return crate::port::to_hex(self);
-        #[cfg(not(vesper_port))]
-        self.to_hex_rust()
+        crate::port::to_hex(self)
     }
 
     /// Strict parser: exactly 64 lowercase hexadecimal characters. Store paths
     /// are derived from this form, so no other spelling is accepted.
     pub fn from_hex(text: &str) -> Option<Self> {
-        #[cfg(vesper_port)]
-        return crate::port::from_hex(text);
-        #[cfg(not(vesper_port))]
-        Self::from_hex_rust(text)
+        crate::port::from_hex(text)
     }
 }
 
@@ -204,10 +190,7 @@ impl FromStr for ObjectId {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let invalid = || CasError::InvalidId(s.to_owned());
-        #[cfg(vesper_port)]
-        return crate::port::parse_object_id(s).ok_or_else(invalid);
-        #[cfg(not(vesper_port))]
-        Self::from_str_rust(s, invalid)
+        crate::port::parse_object_id(s).ok_or_else(invalid)
     }
 }
 
@@ -223,8 +206,6 @@ pub(crate) fn object_context(domain: Domain, kind: ObjectKind) -> &'static str {
         (Domain::Artifact, ObjectKind::Tree) => "vesper-loom-cas 2026-11 v1 artifact tree",
     }
 }
-
-pub(crate) const DERIVATION_CONTEXT: &str = "vesper-loom-cas 2026-11 v1 derivation key";
 
 /// Incremental object hasher.
 #[derive(Debug)]
@@ -269,12 +250,9 @@ impl ObjectHasher {
 
 /// Identity of `bytes` stored as a blob in `domain`.
 pub fn blob_id(domain: Domain, bytes: &[u8]) -> ObjectId {
-    #[cfg(vesper_port)]
-    return ObjectId::new(
+    ObjectId::new(
         domain,
         ObjectKind::Blob,
         crate::port::object_digest(domain, ObjectKind::Blob, bytes),
-    );
-    #[cfg(not(vesper_port))]
-    crate::engine::id::blob_id_rust(domain, bytes)
+    )
 }

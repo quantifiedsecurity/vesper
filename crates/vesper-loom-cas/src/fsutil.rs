@@ -4,8 +4,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Outcome of a no-replace publish.
 #[derive(Debug, PartialEq, Eq)]
@@ -53,18 +51,6 @@ pub(crate) fn create_new(path: &Path) -> io::Result<File> {
         opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
     }
     opts.open(path)
-}
-
-/// A name that is unique within this process and very unlikely to collide
-/// with another process. Callers still use exclusive creation.
-pub(crate) fn unique_name(prefix: &str) -> String {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{prefix}{:x}-{seq:x}-{nanos:x}", std::process::id())
 }
 
 /// Atomically make the staged file visible at `dest` unless `dest` already
