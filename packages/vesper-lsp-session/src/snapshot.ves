@@ -4,25 +4,26 @@
 use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/check-lower-input::{checked_all};
 use @vesper/editor-guard::{
-    GUARD_UNKNOWN, GuardLimits, ast_trip, editor_limits, lexical_trip, trip_message,
+    GUARD_UNKNOWN, GuardLimits, ast_trip, editor_limits, hard_limits, lexical_trip, trip_message,
     unsupported_trip
 };
-use @vesper/front::{Diags, parse_editor_tables};
+use @vesper/front::{Diags, ERROR_BUDGET, parse_editor_tables};
 use @vesper/front::diag::{diagnostic_number, diags_new};
 use @vesper/front::lex::{lex_with_limits};
 use @vesper/front::parse::{parse_tokens};
 use @vesper/front::util::{u8_at, w32};
 use @vesper/lsp-features::json::{put, put_u64};
 use @vesper/lsp::commands::{PUBLICATION_RELATED};
-use @vesper/lsp-publish::{publish_params, publish_params_recovering};
+use @vesper/lsp-publish::{checked_params_profiled, publish_params, publish_params_recovering};
 use self::answer::{Answer};
 use self::budget::{Verdict, diagnostics_verdict, verdict_reason};
-use self::lens::{poison_of, put_word};
+use self::lens::{poison_of, put_word, unavailable_lens};
 use self::recovery::{CODE_WIDTH, LETTER_E, NO_LIMIT_OVERRIDE, ZERO_DIGIT, recovery_syntax};
 use self::scoped::{SCOPED_ANALYZED, SCOPED_UNAVAILABLE, scoped_recovery, unavailable_metadata};
 use self::publish::{
-    MAX_DIAGNOSTICS, TAG_PARSE, TAG_RESOURCE, TAG_UNSUPPORTED, budget_input, diagnostics_input,
-    publish_checked, reason_input, source_digest_hex
+    LENS_MAX_DIAGNOSTICS, LENS_MAX_DIAGNOSTIC_BYTES, MAX_DIAGNOSTICS, MAX_DIAGNOSTIC_BYTES,
+    TAG_PARSE, TAG_RESOURCE, TAG_SEMANTIC, TAG_UNSUPPORTED, DOCUMENT_BOUND_BYTES, budget_input,
+    budget_input_limited, diagnostics_input, publish_checked, reason_input, source_digest_hex
 };
 use self::unavailable::{guard_unavailable, diagnostic_unavailable};
 
@@ -30,10 +31,18 @@ const MAX_SOURCE_BYTES: u64 = 131072;
 const MAX_TOKENS: u64 = 16384;
 const PARSE_LIMIT: u64 = 3;
 const NO_METADATA: Str = "";
-const LENS_UNAVAILABLE: Str = "{\"reason\":\"lens_resource_limit\",\"status\":\"unavailable\"}";
 const SOURCE_OVER: Str = "analysis source byte budget exceeded";
 const LEX_OVER: Str = "analysis lexical limits exceeded";
 const PARSE_OVER: Str = "analysis parser limits exceeded";
+// Lens's profile (`LensConfig::default().limits`) over the editor's.
+const LENS_TYPE_NODES: u64 = 16384;
+// Lens's metadata budget over the editor's (524,288).
+const LENS_BOUND_FACTOR: u64 = 4;
+// The Lens reasons a buffer has no view (`Unavailable::as_str`).
+const LENS_REPAIR_UNPARSED: Str = "repaired_prefix_does_not_parse";
+const LENS_RESOURCE: Str = "lens_resource_limit";
+const LENS_GUARD: Str = "editor_guard_rejected";
+const PROFILE_LENS: Str = "lens";
 
 enum Snapshot {
     SnapReady,
@@ -102,8 +111,34 @@ fn syntax_fields(in d: Diags) -> ChunkSeq[u8] {
     o
 }
 
-fn rejection(in text: Str, syntax: bool, count: u64, sink fields: ChunkSeq[u8]) -> Snapshot {
-    let input = budget_input(in text.as_bytes(), count, in fields.as_slice());
+// The diagnostic count and byte budgets a snapshot's diagnostics must fit.
+struct DiagBudget {
+    count: u64,
+    bytes: u64
+}
+
+fn editor_budget() -> DiagBudget {
+    DiagBudget { count: MAX_DIAGNOSTICS, bytes: MAX_DIAGNOSTIC_BYTES }
+}
+
+fn lens_budget() -> DiagBudget {
+    DiagBudget { count: LENS_MAX_DIAGNOSTICS, bytes: LENS_MAX_DIAGNOSTIC_BYTES }
+}
+
+fn rejection(
+    in text: Str,
+    syntax: bool,
+    count: u64,
+    sink fields: ChunkSeq[u8],
+    budget: DiagBudget
+) -> Snapshot {
+    let input = budget_input_limited(
+        in text.as_bytes(),
+        count,
+        in fields.as_slice(),
+        budget.count,
+        budget.bytes
+    );
     let verdict = diagnostics_verdict(in input.as_slice());
     if verdict == Verdict::DeclineSugar {
         Snapshot::SnapUnknown
@@ -117,33 +152,33 @@ fn rejection(in text: Str, syntax: bool, count: u64, sink fields: ChunkSeq[u8]) 
 // `Session::snapshot`'s analysis of `text` under `limits`. Without
 // `run_checker` the answer stops after the front end: `SnapReady` then means
 // the guards and the parser let the document through.
-fn profile(in text: Str, limits: GuardLimits, run_checker: bool) -> Snapshot {
+fn profile(in text: Str, limits: GuardLimits, budget: DiagBudget, run_checker: bool) -> Snapshot {
     let mut d = diags_new();
     let t = lex_with_limits(
         in text.as_bytes(),
         inout d,
         MAX_SOURCE_BYTES,
         MAX_TOKENS,
-        MAX_DIAGNOSTICS
+        budget.count
     );
     if t.limited || t.rejected {
         return Snapshot::SnapLexLimit;
     }
     if d.code.len() != 0 {
-        return rejection(in text, true, d.code.len(), sink syntax_fields(in d));
+        return rejection(in text, true, d.code.len(), sink syntax_fields(in d), budget);
     }
     let before = lexical_trip(in text, limits);
     if before != 0 {
         return Snapshot::SnapGuard(before);
     }
-    let p = parse_tokens(in text.as_bytes(), sink t, sink d, MAX_DIAGNOSTICS, limits.depth);
+    let p = parse_tokens(in text.as_bytes(), sink t, sink d, budget.count, limits.depth);
     if p.d.code.len() != 0 {
         for i in 0..p.d.code.len() {
             if diagnostic_number(u8_at(in p.d.code, i)) == PARSE_LIMIT {
                 return Snapshot::SnapParseLimit;
             }
         }
-        return rejection(in text, true, p.d.code.len(), sink syntax_fields(in p.d));
+        return rejection(in text, true, p.d.code.len(), sink syntax_fields(in p.d), budget);
     }
     let after = ast_trip(in text, limits);
     if after != 0 {
@@ -158,25 +193,29 @@ fn profile(in text: Str, limits: GuardLimits, run_checker: bool) -> Snapshot {
             if n == 0 {
                 Snapshot::SnapReady
             } else {
-                rejection(in text, false, n, sink f)
+                rejection(in text, false, n, sink f, budget)
             }
         },
     }
 }
 
-// Lens raises the node and depth budgets but keeps the editor's identifier,
+// Lens raises the node, depth and metadata budgets (to the guard's hard maxima) but keeps the editor's identifier,
 // printed type and diagnostic limits for the checked snapshot.
-fn retry(in text: Str) -> u64 {
+fn lens_limits() -> GuardLimits {
     let editor = editor_limits();
-    let limits = GuardLimits {
-        ast_nodes: 8192,
-        type_nodes: 16384,
-        depth: 64,
+    let hard = hard_limits();
+    GuardLimits {
+        ast_nodes: hard.ast_nodes,
+        type_nodes: LENS_TYPE_NODES,
+        depth: hard.depth,
         identifier_bytes: editor.identifier_bytes,
         printed_type_bytes: editor.printed_type_bytes,
-        metadata_bytes: 2097152
-    };
-    match profile(in text, limits, true) {
+        metadata_bytes: hard.metadata_bytes
+    }
+}
+
+fn retry(in text: Str) -> u64 {
+    match profile(in text, lens_limits(), editor_budget(), true) {
         Snapshot::SnapReady => Answer::AnsResult,
         Snapshot::SnapUnknown => Answer::AnsDeclined,
         Snapshot::SnapGuard(code) => if code == GUARD_UNKNOWN {
@@ -201,7 +240,7 @@ pub fn check_snapshot(
         Option::Some(v) => v,
         Option::None => return Answer::AnsDeclined,
     };
-    match profile(in text.as_str(), editor_limits(), true) {
+    match profile(in text.as_str(), editor_limits(), editor_budget(), true) {
         Snapshot::SnapReady => Answer::AnsResult,
         Snapshot::SnapUnknown => Answer::AnsDeclined,
         Snapshot::SnapLexLimit =>
@@ -257,6 +296,9 @@ pub fn check_snapshot(
 // Rust-free session cannot analyze: Rust's own shape for a scoped analysis
 // that is unavailable, one region over the whole document.
 const RECOVERY_REASON: Str = "scoped_analysis_unavailable";
+// The `recovery` metadata when the recovery parse itself runs out of budget
+// (`RecoveryMirror::Unavailable`): the error's text and no regions.
+const RECOVERY_BUDGET: Str = "{\"reason\":\"recovery resource budget exceeded\",\"scope\":\"unavailable\"}";
 const WORD_BYTES: u64 = 8;
 
 // What a parse failure publishes (`Session::diagnostics` of
@@ -360,6 +402,15 @@ fn parse_failure(
     let syntax = match recovery_syntax(in rows) {
         Option::Some(fields) => fields,
         Option::None => {
+            if rows.try_get(0).unwrap_or(0) >= ERROR_BUDGET {
+                let mut budget = ChunkSeq::new[u8]();
+                budget.extend(in RECOVERY_BUDGET.as_bytes());
+                return Option::Some(ParseFailure {
+                    fields: strict,
+                    recovery: budget,
+                    poison: ChunkSeq::new[u8]()
+                });
+            }
             return Option::Some(ParseFailure {
                 fields: strict,
                 recovery: unavailable_metadata(bytes.len(), in RECOVERY_REASON),
@@ -403,6 +454,141 @@ fn parse_failure(
     })
 }
 
+// The Lens reason a buffer has no view when its check under Lens's profile
+// fails as `outcome`; none when the session cannot tell.
+fn lens_reason(in outcome: Snapshot) -> Option[Str] {
+    match outcome {
+        Snapshot::SnapLexLimit => Option::Some(LENS_RESOURCE),
+        Snapshot::SnapParseLimit => Option::Some(LENS_RESOURCE),
+        Snapshot::SnapGuard(code) => {
+            if code == GUARD_UNKNOWN {
+                Option::None
+            } else if unsupported_trip(code) {
+                Option::Some(LENS_GUARD)
+            } else {
+                Option::Some(LENS_RESOURCE)
+            }
+        },
+        Snapshot::SnapRejection(syntax, _, _) => {
+            if syntax {
+                Option::Some(LENS_REPAIR_UNPARSED)
+            } else {
+                Option::None
+            }
+        },
+        _ => Option::None,
+    }
+}
+
+// The refusal of a buffer over the editor's resource budgets
+// (`Session::diagnostics`): it is checked again under Lens's profile, and a
+// pass publishes "checked", a semantic failure its diagnostics, both marked
+// with the profile. Any other outcome keeps the editor's own refusal `reason`,
+// with the reason Lens has no view of the buffer as metadata.
+fn resource_refusal(
+    in uri: Str,
+    version: i64,
+    in text: Str,
+    flags: u64,
+    inout params: ChunkSeq[u8],
+    in reason: Str
+) -> bool {
+    let bytes = text.as_bytes();
+    let hex = source_digest_hex(in bytes);
+    let raised = profile(in text, lens_limits(), editor_budget(), true);
+    match raised {
+        Snapshot::SnapReady => {
+            if bytes.len() > lens_bound_bytes() {
+                return false;
+            }
+            checked_params_profiled(
+                inout params,
+                in uri.as_bytes(),
+                version,
+                in hex.as_bytes(),
+                in PROFILE_LENS.as_bytes()
+            );
+            true
+        },
+        Snapshot::SnapRejection(syntax, count, fields) => {
+            if syntax {
+                return lens_refusal(in uri, version, in text, flags, inout params, in reason);
+            }
+            if bytes.len() > lens_bound_bytes() {
+                return false;
+            }
+            let input = diagnostics_input(
+                in uri.as_bytes(),
+                in bytes,
+                flags,
+                TAG_SEMANTIC,
+                count,
+                in fields.as_slice()
+            );
+            publish_params_recovering(
+                inout params,
+                in input.as_slice(),
+                in text,
+                in uri.as_bytes(),
+                version,
+                in hex.as_bytes(),
+                in NO_METADATA.as_bytes(),
+                in NO_METADATA.as_bytes(),
+                in NO_METADATA.as_bytes(),
+                in PROFILE_LENS.as_bytes()
+            )
+        },
+        _ => lens_refusal(in uri, version, in text, flags, inout params, in reason),
+    }
+}
+
+// The editor's refusal `reason` with the Lens reason `why` the buffer has no
+// view (none when the session cannot tell: it declines).
+fn lens_refusal(
+    in uri: Str,
+    version: i64,
+    in text: Str,
+    flags: u64,
+    inout params: ChunkSeq[u8],
+    in reason: Str
+) -> bool {
+    let bytes = text.as_bytes();
+    let hex = source_digest_hex(in bytes);
+    // Lens's own view of the buffer is checked under all of Lens's budgets,
+    // the diagnostic ones too.
+    let viewed = profile(in text, lens_limits(), lens_budget(), true);
+    let named = match lens_reason(in viewed) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let lens = unavailable_lens(in named.as_bytes());
+    let input = reason_input(
+        in uri.as_bytes(),
+        in bytes,
+        flags,
+        TAG_RESOURCE,
+        in reason.as_bytes()
+    );
+    publish_params_recovering(
+        inout params,
+        in input.as_slice(),
+        in text,
+        in uri.as_bytes(),
+        version,
+        in hex.as_bytes(),
+        in NO_METADATA.as_bytes(),
+        in NO_METADATA.as_bytes(),
+        in lens.as_slice(),
+        in NO_METADATA.as_bytes()
+    )
+}
+
+// The largest buffer whose metadata provably stays under Lens's budget: the
+// editor's bound (`DOCUMENT_BOUND_BYTES`) scaled by the budgets' ratio.
+fn lens_bound_bytes() -> u64 {
+    wrapping_mul(DOCUMENT_BOUND_BYTES, LENS_BOUND_FACTOR)
+}
+
 fn publish_front_failure(
     in uri: Str,
     version: i64,
@@ -414,7 +600,7 @@ fn publish_front_failure(
     if bytes.len() > MAX_SOURCE_BYTES {
         return false;
     }
-    match profile(in text, editor_limits(), false) {
+    match profile(in text, editor_limits(), editor_budget(), false) {
         Snapshot::SnapRejection(syntax, count, fields) => {
             if !syntax {
                 return false;
@@ -445,35 +631,30 @@ fn publish_front_failure(
                 in hex.as_bytes(),
                 in recovery.as_slice(),
                 in poison.as_slice(),
+                in NO_METADATA.as_bytes(),
                 in NO_METADATA.as_bytes()
             )
         },
         Snapshot::SnapLexLimit => {
-            // The lexical budgets are the editor's and Lens's alike: the
-            // refusal stands and Lens's view of the buffer is unavailable.
-            let input = reason_input(
-                in uri.as_bytes(),
-                in bytes,
-                flags,
-                TAG_RESOURCE,
-                in LEX_OVER.as_bytes()
-            );
-            let hex = source_digest_hex(in bytes);
-            publish_params_recovering(
-                inout params,
-                in input.as_slice(),
-                in text,
-                in uri.as_bytes(),
-                version,
-                in hex.as_bytes(),
-                in NO_METADATA.as_bytes(),
-                in NO_METADATA.as_bytes(),
-                in LENS_UNAVAILABLE.as_bytes()
-            )
+            resource_refusal(in uri, version, in text, flags, inout params, in LEX_OVER)
+        },
+        Snapshot::SnapParseLimit => {
+            resource_refusal(in uri, version, in text, flags, inout params, in PARSE_OVER)
         },
         Snapshot::SnapGuard(code) => {
-            if code == GUARD_UNKNOWN || !unsupported_trip(code) {
+            if code == GUARD_UNKNOWN {
                 return false;
+            }
+            if !unsupported_trip(code) {
+                let reason = trip_message(code);
+                return resource_refusal(
+                    in uri,
+                    version,
+                    in text,
+                    flags,
+                    inout params,
+                    in reason.as_str()
+                );
             }
             let reason = trip_message(code);
             let input = reason_input(
