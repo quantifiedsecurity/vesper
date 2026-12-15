@@ -77,64 +77,40 @@ fn generation_is_deterministic() {
     }
 }
 
-/// The generated Vesper parses without diagnostics and is already in
-/// `vesper fmt` canonical form (CI runs `vesper fmt --check` on every
-/// tracked `.ves` file, including the goldens).
-#[test]
-fn vesper_output_parses_and_is_canonical() {
-    for (wit, world) in [(PLUGIN_WIT, "plugin"), (KV_WIT, "plugin-kv")] {
-        let b = generate(wit, Some(world)).unwrap();
-        let parsed = vesper_syntax::parser::parse(&b.vesper);
-        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let formatted =
-            vesper_fmt::format_source(&b.vesper, vesper_fmt::Limits::default()).unwrap();
-        assert!(!formatted.changed, "{}", formatted.output);
-    }
-}
-
+/// The generated Vesper is one linear `Host` effect, one linear handle
+/// struct and one `Plugin` trait. The goldens above are tracked `.ves` files,
+/// so CI's `vesper fmt --check` and checker runs cover that the output parses
+/// and is in canonical form without linking a Rust parser (#7776).
 #[test]
 fn vesper_output_has_the_capability_shape() {
-    use vesper_syntax::ast::Item;
     let b = generate(PLUGIN_WIT, None).unwrap();
-    let module = vesper_syntax::parser::parse(&b.vesper).module;
-    let mut effects = Vec::new();
-    let mut linear_structs = Vec::new();
-    let mut traits = Vec::new();
-    for item in &module.items {
-        match item {
-            Item::Effect(e) => effects.push((
-                e.name.clone(),
-                e.linear,
-                e.ops.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
-            )),
-            Item::Adt(a) => linear_structs.push(format!("{a:?}")),
-            Item::Trait(t) => traits.push(format!("{t:?}")),
-            _ => {}
-        }
-    }
+    let text = b.vesper.as_str();
+    assert_eq!(text.matches("linear effect ").count(), 1);
+    assert!(text.contains("linear effect Host {\n"));
+    let effect = text.split("linear effect Host {\n").nth(1).unwrap();
+    let effect = effect.split("\n}\n").next().unwrap();
+    let operations: Vec<&str> = effect
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("fn "))
+        .filter_map(|rest| rest.split('(').next())
+        .collect();
     assert_eq!(
-        effects,
-        vec![(
-            "Host".to_string(),
-            true,
-            [
-                "blob_new",
-                "blob_tag",
-                "blob_lend",
-                "blob_raw",
-                "unlend",
-                "consume",
-                "peek_raw",
-                "blob_drop"
-            ]
-            .map(String::from)
-            .to_vec()
-        )]
+        operations,
+        [
+            "blob_new",
+            "blob_tag",
+            "blob_lend",
+            "blob_raw",
+            "unlend",
+            "consume",
+            "peek_raw",
+            "blob_drop"
+        ]
     );
-    assert_eq!(linear_structs.len(), 1);
-    assert!(linear_structs[0].contains("Blob") && linear_structs[0].contains("Linear"));
-    assert_eq!(traits.len(), 1);
-    assert!(traits[0].contains("Plugin") && traits[0].contains("run"));
+    assert_eq!(text.matches("linear struct ").count(), 1);
+    assert!(text.contains("linear struct Blob {"));
+    assert_eq!(text.matches("\ntrait ").count(), 1);
+    assert!(text.contains("\ntrait Plugin {\n    fn run(in self,"));
 }
 
 // ---------------------------------------------------------------------------
@@ -657,8 +633,6 @@ fn keywords_are_escaped_in_both_outputs() {
     // Rust keeps these field names because both are Rust identifiers.
     assert!(b.rust.contains("pub sink: u32,"));
     assert!(b.rust.contains("pub out: u32,"));
-    let parsed = vesper_syntax::parser::parse(&b.vesper);
-    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
 }
 
 /// Mode computation is linear in the number of types: a chain of records

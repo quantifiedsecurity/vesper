@@ -13,7 +13,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use vesper_lean_syntax::{Declaration, Ident, Module, ModuleName, Name, Term};
 
 const POLICY: [&str; 3] = ["Classical.choice", "Quot.sound", "propext"];
 const MODULE: &str = "ResourceModel42.Acceptance";
@@ -944,16 +943,17 @@ fn assert_audit_error(output: Captured, module: &str) {
     assert_ne!(report["accepted"], true);
 }
 
-fn reference(name: &str) -> Term {
-    Term::Ref(lean_name(name))
+/// A dotted Lean name with every component quoted in guillemets.
+fn lean_name(name: &str) -> String {
+    name.split('.')
+        .map(|component| format!("«{component}»"))
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
-fn lean_name(name: &str) -> Name {
-    Name::qualified(
-        name.split('.')
-            .map(|component| Ident::new(component).unwrap()),
-    )
-    .unwrap()
+/// A Lean module that imports `import` and runs one command.
+fn lean_module(import: &str, command: &str) -> String {
+    format!("import {}\n\n{command}\n", lean_name(import))
 }
 
 fn all_projection_roots(projected: &Projection, manual: &[String]) -> Vec<String> {
@@ -1310,16 +1310,14 @@ fn actual_fixed_model_semantics_kernel_replay_and_complete_axiom_policy() {
     .into_iter()
     .enumerate()
     {
-        let module = Module {
-            imports: vec![ModuleName::new("ResourceModel42").unwrap()],
-            declarations: vec![Declaration::Check(reference(&format!(
-                "Vesper.ResourceModel42.{constructor}"
-            )))],
-        };
-        let output = fixture.compile(
-            &format!("ResourceModel42Privacy{index}"),
-            &module.render().unwrap(),
+        let module = lean_module(
+            "ResourceModel42",
+            &format!(
+                "#check {}",
+                lean_name(&format!("Vesper.ResourceModel42.{constructor}"))
+            ),
         );
+        let output = fixture.compile(&format!("ResourceModel42Privacy{index}"), &module);
         assert!(
             !output.status.success(),
             "private constructor exposed: {constructor}"
@@ -1331,18 +1329,19 @@ fn actual_fixed_model_semantics_kernel_replay_and_complete_axiom_policy() {
         );
     }
 
-    let negative = Module {
-        imports: vec![ModuleName::new(PROJECTED_MODULE).unwrap()],
-        declarations: vec![Declaration::Theorem {
-            name: lean_name("Vesper.ResourceModel42Rejected.forbidden"),
-            binders: vec![],
-            proposition: reference("True"),
-            proof: Term::app(reference("sorryAx"), [reference("True"), Term::Bool(false)]),
-        }],
-    };
+    let negative = lean_module(
+        PROJECTED_MODULE,
+        &format!(
+            "theorem {}  : {} := ({} {} false)",
+            lean_name("Vesper.ResourceModel42Rejected.forbidden"),
+            lean_name("True"),
+            lean_name("sorryAx"),
+            lean_name("True"),
+        ),
+    );
     projected
         .fixture
-        .compile("ResourceModel42Rejected", &negative.render().unwrap())
+        .compile("ResourceModel42Rejected", &negative)
         .success();
     let output = projected.fixture.audit(
         "ResourceModel42Rejected",
