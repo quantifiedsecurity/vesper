@@ -34,7 +34,7 @@ use @vesper/test-runner::source::{Expanded, case_row_at, expand_cases, discover_
 use @vesper/test-runner::util::{location, push_decimal};
 use self::evaluate::{
     ITEM_NONE, Negative, Outcome, Verdict, check_module, lowered_pass_two, lowered_program,
-    lowered_program_of, parse_tests, parse_without, run_negative, run_test
+    lowered_program_of, parse_tests, parse_without, run_negative, run_test, run_test_host
 };
 use self::mutate::{run_mutate_file};
 use self::options::{Options, parse_options};
@@ -62,8 +62,8 @@ use @vesper/driver-front::assemble::assembled_words_from;
 use @vesper/driver-front::load::{GraphRead, package_display, read_graph};
 use @vesper/cli-commands::{join};
 use @vesper/driver-front::host::{
-    HostSession, dh_assembled, dh_has_vsys, dh_root_files, dh_session_ast, dh_session_text,
-    dh_set_quiet, dh_vsys_ast, host_session_new
+    HostSession, VsysLibrary, dh_assembled, dh_has_vsys, dh_root_files, dh_session_ast,
+    dh_session_text, dh_set_quiet, dh_vsys_ast, dh_vsys_libraries, host_session_new
 };
 
 // What running the command left: whether this engine declines it, what it
@@ -360,7 +360,7 @@ fn file_step(
     packaged: bool,
     in session: HostSession,
     in entry_prefix: Slice[u8]
-) -> FileStep {
+) -> FileStep eff [Ffi[RunHost]] {
     let original = original_text.as_bytes();
     let words = parse_for(in original_text, true);
     let count = diagnostic_count(in words);
@@ -535,6 +535,14 @@ fn file_step(
     // The text the program's spans index: the file's own, or a package's
     // joined modules.
     let mut joined = String::new();
+    // The library table the evaluator's host calls, for a package with
+    // `.vsys` libraries.
+    let mut libraries: ChunkSeq[VsysLibrary] = ChunkSeq::new[VsysLibrary]();
+    if packaged && dh_has_vsys(in session) {
+        if let Option::Some(found) = dh_vsys_libraries(in session) {
+            libraries = found;
+        }
+    }
     let mut program = if packaged {
         // The package load checked the assembled modules.
         joined = match dh_session_text(in session) {
@@ -751,7 +759,15 @@ fn file_step(
         } else {
             0
         };
-        let outcome = if use_joined {
+        let outcome = if libraries.len() != 0 {
+            run_test_host(
+                in joined.as_str(),
+                inout program,
+                in entry.as_str(),
+                o.fuel,
+                in libraries.as_slice()
+            )
+        } else if use_joined {
             run_test(in joined.as_str(), inout program, in entry.as_str(), o.fuel)
         } else {
             run_test(in text, inout program, in entry.as_str(), o.fuel)
@@ -811,7 +827,7 @@ fn run_package(
     in root: Slice[u8],
     whole: bool,
     integration_follows: bool
-) -> Run eff [Ffi[StdFs]] {
+) -> Run eff [Ffi[StdFs], Ffi[RunHost]] {
     let mut session = host_session_new();
     if !load_quietly(inout session, in root) {
         return declined_run();
@@ -875,7 +891,7 @@ fn run_package(
 
 // A configured project can have only consumer tests. Anvil still has to
 // discover and pass at least one suite before the command can succeed.
-pub fn before_integration(in root: Slice[u8]) -> Run eff [Ffi[StdFs]] {
+pub fn before_integration(in root: Slice[u8]) -> Run eff [Ffi[StdFs], Ffi[RunHost]] {
     let options = parse_options(in root);
     run_package(in options, in root, true, true)
 }
@@ -1043,7 +1059,7 @@ const KEPT_REPORT_BYTES: u64 = 33554432;
 // file it is (`collect_files`, src/test_runner.rs). A file's heap is given
 // back once its report is kept, so the whole directory runs in the memory
 // of its largest file.
-fn run_directory(in o: Options) -> Run eff [Ffi[StdFs]] {
+fn run_directory(in o: Options) -> Run eff [Ffi[StdFs], Ffi[RunHost]] {
     let start = o.path.as_slice();
     let found = walk_sources(in start);
     if found.declined {
@@ -1132,7 +1148,7 @@ fn conclude_kept(
 
 // `vesper test` over the packed arguments `@vesper/cli-engine-commands`
 // validated.
-pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs]] {
+pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs], Ffi[RunHost]] {
     let o = parse_options(in packed);
     if o.unsupported || o.path.len() == 0 {
         return declined_run();

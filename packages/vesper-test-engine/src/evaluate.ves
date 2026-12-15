@@ -13,12 +13,15 @@ use @vesper/check-lower-input::{
     TensorModule, checked_all_of, checked_complete_of, optimizer_types, post_checks_of,
     run_lower_input_pass_two_of, run_lower_input_words_of, tensor_module_of
 };
+use @vesper/driver-front::host::{VsysLibrary};
 use @vesper/driver-front::ir::{IrStatus, optimize_program};
 use @vesper/optimize::{optimize_checked};
 use @vesper/place-ir-lower::ast::{expand_source_matches, has_pattern_rest, read_ast};
 use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
-use @vesper/run::{RUN_DECLINED, RUN_OK};
-use @vesper/run-input::{run_checked};
+use @vesper/run::{RUN_DECLINED, RUN_OK, RunOutput};
+use @vesper/run-host::{evaluate_with_host, jit_host_new};
+use @vesper/run-input::{FOREIGN_PREFIX, calls_prefixed, checked_ir_bytes, run_checked};
+use @vesper/run-input::bindings::{empty_bindings};
 use @vesper/test-runner::expect_error::{verify_expect_error};
 use super::tests::{function_name};
 use @vesper/test-runner::words::{put_flag, put_text, put_word};
@@ -329,6 +332,73 @@ fn text_of(in s: Str) -> ChunkSeq[u8] {
 // `evaluate_outcome` of the run of `entry`.
 pub fn run_test(in text: Str, inout l: L, in entry: Str, fuel: u64) -> Outcome {
     let answer = run_checked(in text, inout l, in entry, fuel);
+    outcome_of(sink answer)
+}
+
+const EFFECT_SEPARATOR: Str = "::";
+
+// `run_test` for a package with `.vsys` libraries: the evaluator stops at
+// each library operation and the host calls the library. Only the libraries
+// the program calls are loaded, as `vesper jit` selects them.
+pub fn run_test_host(
+    in text: Str,
+    inout l: L,
+    in entry: Str,
+    fuel: u64,
+    in libraries: Slice[VsysLibrary]
+) -> Outcome eff [Ffi[RunHost]] {
+    let mut bindings = empty_bindings();
+    // The Bridge-lowered module declares each library's effect for its whole
+    // call graph, so the host serves them all, not just the entry's row.
+    let imports = foreign_effects(in l);
+    bindings.host_effects.extend(in imports.as_slice());
+    let mut table = ChunkSeq::new[u64]();
+    table.push(0);
+    let mut selected: u64 = 0;
+    for library in libraries {
+        let mut prefix = ChunkSeq::new[u8]();
+        prefix.extend(in FOREIGN_PREFIX.as_bytes());
+        prefix.extend(in library.name.as_slice());
+        prefix.extend(in EFFECT_SEPARATOR.as_bytes());
+        if calls_prefixed(in l, in prefix.as_slice()) {
+            // Object-provided libraries are linked by `vesper build` only
+            // (`jit_object_error`).
+            if library.statically {
+                return Outcome::TestDeclined;
+            }
+            table.extend(in library.words.as_slice());
+            selected = wrapping_add(selected, 1);
+        }
+    }
+    // Nothing to service: the plain evaluator also runs where the host
+    // cannot call a native library.
+    if selected == 0 {
+        return run_test(in text, inout l, in entry, fuel);
+    }
+    let _ = table.try_set(0, selected);
+    let bytes = match checked_ir_bytes(inout l, in entry, fuel, in bindings) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_problem) => return Outcome::TestDeclined,
+    };
+    let mut host = jit_host_new();
+    let answer = evaluate_with_host(in bytes.as_slice(), in table.as_slice(), inout host);
+    outcome_of(sink answer)
+}
+
+// The effects of the `.vsys` libraries the lowered module declares: the host
+// supplies their operations.
+fn foreign_effects(in l: L) -> ChunkSeq[u32] {
+    let mut effects = ChunkSeq::new[u32]();
+    for i in 0..l.ast.effs.len() {
+        let effect = l.ast.effect_decl(i);
+        if l.ctx.names.has_prefix(effect.name, in FOREIGN_PREFIX.as_bytes()) {
+            effects.push(effect.name);
+        }
+    }
+    effects
+}
+
+fn outcome_of(sink answer: RunOutput) -> Outcome {
     if answer.status == RUN_DECLINED {
         return Outcome::TestDeclined;
     }
