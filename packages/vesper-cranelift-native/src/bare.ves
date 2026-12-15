@@ -1,12 +1,16 @@
-// Integer code for RV64IMAC, AArch64 and Linux RV64GC. Every SSA definition
+// Scalar code for RV64IMAC, AArch64 and Linux RV64GC. Every SSA definition
 // gets a stable stack home, and block arguments move in parallel via scratch
 // homes. A call can therefore clobber every argument register. This path
 // keeps freestanding absolute addresses and Linux PIC relocations distinct.
-use self::codes::{Bin, BinImm, Cv, Ext, IntCc, Load, MemFlag, Overflow, Store, Ternary, Trap, Un};
+use self::codes::{
+    Bin, BinImm, Cv, Ext, FloatCc, IntCc, Load, MemFlag, Overflow, Store, Ternary, Trap, Un
+};
 use self::func::{AbiParam, Cat, Dest, Func, InstData, LibCall, NameKind, NONE, n32, u32_at, w};
 use self::machine::{CC_SYSTEM_V, GP_RESULTS, integer_bits, sign_extend};
 use self::module::{LIBCALL_MEMMOVE, LIBCALL_MEMSET, PACKET_PLT_LIBCALL};
-use self::types::{TY_I8, TY_I16, TY_I32, TY_I64, bytes, lane_bits};
+use self::types::{
+    TY_F32, TY_F64, TY_I8, TY_I16, TY_I32, TY_I64, TY_I128, bytes, is_float_lane, lane_bits
+};
 
 pub enum BareTarget: _ {
     Hosted = 0,
@@ -48,6 +52,7 @@ const SKIP_ONE: u64 = 2; // displacement in instructions
 const FIRST: u32 = 0;
 const SECOND: u32 = 1;
 const THIRD: u32 = 2;
+const FIFTH: u32 = 4;
 
 // RV64: ABI a0..a7, and I/S/R instruction fields.
 const RV_A0: u32 = 10;
@@ -135,6 +140,118 @@ enum Rv: _ {
     Illegal = 0,
 }
 
+// RV64GC uses the same register numbers for fa0..fa7 as for a0..a7.
+// The opcode selects the register file. OP-FP and MADD share fmt[26:25].
+const RV_FA0: u32 = 10;
+const RV_FA1: u32 = RV_FA0 + SECOND;
+const RV_FA2: u32 = RV_FA0 + THIRD;
+const FLOAT_ARGUMENTS: u32 = 8;
+const RV_RS3: u32 = 27;
+const RV_DOUBLE: u32 = 0x02000000;
+const RV_INVALID: u32 = 0x10;
+const SKIP_THREE: u64 = 4;
+// Beyond these powers of two all finite values are integral.
+const F32_INTEGRAL: u64 = 0x4b000000;
+const F64_INTEGRAL: u64 = 0x4330000000000000;
+
+enum Fp: _ {
+    Flw = 0x2007,
+    Fld = 0x3007,
+    Fsw = 0x2027,
+    Fsd = 0x3027,
+    Add = 0x53,
+    Sub = 0x08000053,
+    Mul = 0x10000053,
+    Div = 0x18000053,
+    Sqrt = 0x58000053,
+    Min = 0x28000053,
+    Max = 0x28001053,
+    Madd = 0x43,
+    Sgnj = 0x20000053,
+    Sgnjn = 0x20001053,
+    Sgnjx = 0x20002053,
+    Eq = 0xa0002053,
+    Lt = 0xa0001053,
+    Le = 0xa0000053,
+    FromInt = 0xd0000053,
+    ToInt = 0xc0000053,
+    Promote = 0x42000053,
+    Demote = 0x40100053,
+    MoveFromInt = 0xf0000053,
+    MoveToInt = 0xe0000053,
+    ClearFlags = 0x00105073,
+    SwapFlags = 0x00101073,
+}
+
+enum Rounding: _ {
+    Nearest = 0,
+    Trunc = 0x1000,
+    Floor = 0x2000,
+    Ceil = 0x3000,
+}
+
+enum FcvtInt: _ {
+    Word = 0,
+    WordUnsigned = 1,
+    Long = 2,
+    LongUnsigned = 3,
+}
+
+fn fp_format(ty: u32) -> u32 {
+    if ty == TY_F64 { RV_DOUBLE } else { 0 }
+}
+
+fn fp_load(ty: u32) -> u32 {
+    if ty == TY_F64 { Fp::Fld } else { Fp::Flw }
+}
+
+fn fp_store(ty: u32) -> u32 {
+    if ty == TY_F64 { Fp::Fsd } else { Fp::Fsw }
+}
+
+// Scalar lp64d arguments have independent cursors. Once fa0..fa7
+// are full, pass further floats as raw bits via the integer convention.
+struct Registers {
+    gp: u32,
+    fp: u32,
+}
+
+copy struct Location {
+    float_reg: bool,
+    index: u32,
+}
+
+impl Registers {
+    fn take(inout self, ty: u32) -> Location {
+        if is_float_lane(ty) && self.fp < FLOAT_ARGUMENTS {
+            let index = self.fp;
+            self.fp = index +% 1;
+            Location { float_reg: true, index: index }
+        } else {
+            let index = self.gp;
+            self.gp = index +% 1;
+            if ty == TY_I128 {
+                self.gp = self.gp +% 1;
+            }
+            Location { float_reg: false, index: index }
+        }
+    }
+}
+
+fn fcvt_kind(ty: u32, unsigned: bool) -> u32 {
+    if ty == TY_I64 {
+        if unsigned {
+            FcvtInt::LongUnsigned
+        } else {
+            FcvtInt::Long
+        }
+    } else if unsigned {
+        FcvtInt::WordUnsigned
+    } else {
+        FcvtInt::Word
+    }
+}
+
 // AArch64: x0..x7 arguments, x29 frame pointer, x30 link register.
 const ARM_SP: u32 = 31;
 const ARM_FP: u32 = 29;
@@ -216,6 +333,7 @@ struct Emitter {
     slots: ChunkSeq[u64],
     outgoing: u64,
     scratch: u64,
+    upper: u64,
     frame: u64,
 }
 
@@ -244,12 +362,12 @@ fn arm_i(op: u32, rd: u32, base: u32, imm: u32) -> u32 {
 }
 
 fn aligned(n: u64, alignment: u64) -> u64 {
-    let mask = wrapping_sub(alignment, 1);
-    wrapping_add(n, mask) & ~mask
+    let mask = alignment -% 1;
+    (n +% mask) & ~mask
 }
 
 fn home(v: u32) -> u64 {
-    wrapping_mul(w(v), WORD)
+    w(v) *% WORD
 }
 
 // LP64D integer arguments beyond a7 occupy successive XLEN words at sp.
@@ -259,18 +377,23 @@ fn outgoing_bytes(in f: Func) -> u64 {
     let mut count = INTEGER_ARGUMENTS;
     for i in 0..f.ninsts() {
         let inst = f.inst(n32(i));
-        if inst.cat == Cat::Call && inst.an > count {
-            count = inst.an;
-        } else if inst.cat == Cat::CallIndirect && inst.an > count {
-            count = wrapping_sub(inst.an, 1);
+        if inst.cat == Cat::Call || inst.cat == Cat::CallIndirect {
+            let start = if inst.cat == Cat::CallIndirect { 1 } else { 0 };
+            let mut regs = Registers { gp: 0, fp: 0 };
+            for k in start..w(inst.an) {
+                let _ = regs.take(f.value_type(f.arg(n32(i), n32(k))));
+            }
+            if regs.gp > count {
+                count = regs.gp;
+            }
         }
     }
-    home(wrapping_sub(count, INTEGER_ARGUMENTS))
+    home(count -% INTEGER_ARGUMENTS)
 }
 
 impl Emitter {
     fn value_home(in self, v: u32) -> u64 {
-        wrapping_add(self.outgoing, home(v))
+        self.outgoing +% home(v)
     }
 
     fn integer(in self, ty: u32) -> bool {
@@ -281,50 +404,324 @@ impl Emitter {
     // operand only when the instruction or ABI needs one.
     fn extend(inout self, reg: u32, ty: u32, signed: bool) {
         if ty != TY_I64 && self.linux {
-            let shift = n32(wrapping_sub(RV_XLEN, lane_bits(ty)));
-            let rd = wrapping_add(RV_A0, reg);
+            let shift = n32(RV_XLEN -% lane_bits(ty));
+            let rd = RV_A0 +% reg;
             self.push(rv_i(Rv::Slli, rd, rd, shift));
             self.push(rv_i(if signed { Rv::Srai } else { Rv::Srli }, rd, rd, shift));
         }
     }
 
-    fn argument(inout self, in f: Func, value: u32, index: u32, abi: AbiParam) -> bool {
-        if !self.integer(abi.ty)
-            || f.value_type(value) != abi.ty
-            || !self.read(in f, index, value)
-        {
+    fn pass_word(inout self, index: u32, offset: u64, stack: bool) {
+        if stack && index >= INTEGER_ARGUMENTS {
+            self.load(FIRST, offset);
+            self.store(FIRST, home(index -% INTEGER_ARGUMENTS));
+        } else if !stack && index < INTEGER_ARGUMENTS {
+            self.load(index, offset);
+        }
+    }
+
+    fn argument(
+        inout self,
+        in f: Func,
+        value: u32,
+        loc: Location,
+        abi: AbiParam,
+        stack_pass: bool
+    ) -> bool {
+        if f.value_type(value) != abi.ty {
             return false;
         }
-        // The RISC-V psABI widens to i32 according to signedness, then
-        // sign extends the word to XLEN even when it is a u32.
-        self.extend(index, abi.ty, abi.ty == TY_I32 || abi.ext == Ext::Sext);
+        if self.linux && abi.ty == TY_I128 {
+            // A pair can straddle a7 and the first outgoing stack word.
+            let at = self.value_home(f.resolve(value));
+            self.pass_word(loc.index, at, stack_pass);
+            self.pass_word(loc.index +% 1, at +% self.upper, stack_pass);
+            return true;
+        }
+        if stack_pass != (loc.index >= INTEGER_ARGUMENTS) {
+            return true;
+        }
+        if loc.float_reg {
+            return self.read_fp(in f, loc.index, value, abi.ty);
+        }
+        let stack = loc.index >= INTEGER_ARGUMENTS;
+        let index = if stack { FIRST } else { loc.index };
+        if !self.read(in f, index, value) {
+            return false;
+        }
+        if self.integer(abi.ty) {
+            // Widen to i32 according to signedness, then sign extend even u32.
+            self.extend(index, abi.ty, abi.ty == TY_I32 || abi.ext == Ext::Sext);
+        } else if !self.linux || !is_float_lane(abi.ty) {
+            return false;
+        }
+        if stack {
+            self.store(FIRST, home(loc.index -% INTEGER_ARGUMENTS));
+        }
         true
     }
 
     fn call_arguments(inout self, in f: Func, i: u32, sig: u32, start: u32) -> bool {
-        let mut registers = f.sig_data(sig).pn;
-        if registers > INTEGER_ARGUMENTS {
-            if !self.linux {
-                return false;
-            }
-            // Fill the stack before the registers so a0 can be scratch.
-            // t0 holds an indirect call target and t1 addresses large slots.
-            for k in w(INTEGER_ARGUMENTS)..w(registers) {
-                let arg = f.arg(i, wrapping_add(start, n32(k)));
-                if !self.argument(in f, arg, FIRST, f.sig_param_abi(sig, n32(k))) {
+        let count = f.sig_data(sig).pn;
+        // Fill stack arguments first so a0 is available as scratch. t0
+        // holds an indirect target and t1 addresses large stack slots.
+        let mut regs = Registers { gp: 0, fp: 0 };
+        if !self.linux && count > INTEGER_ARGUMENTS {
+            return false;
+        }
+        if self.outgoing > 0 {
+            for k in 0..w(count) {
+                let abi = f.sig_param_abi(sig, n32(k));
+                let loc = regs.take(abi.ty);
+                let arg = f.arg(i, start +% n32(k));
+                if !self.argument(in f, arg, loc, abi, true) {
                     return false;
                 }
-                self.store(FIRST, home(wrapping_sub(n32(k), INTEGER_ARGUMENTS)));
             }
-            registers = INTEGER_ARGUMENTS;
+            regs = Registers { gp: 0, fp: 0 };
         }
-        for k in 0..w(registers) {
-            let arg = f.arg(i, wrapping_add(start, n32(k)));
-            if !self.argument(in f, arg, n32(k), f.sig_param_abi(sig, n32(k))) {
-                return false;
+        for k in 0..w(count) {
+            let abi = f.sig_param_abi(sig, n32(k));
+            let loc = regs.take(abi.ty);
+            if loc.index < INTEGER_ARGUMENTS {
+                let arg = f.arg(i, start +% n32(k));
+                if !self.argument(in f, arg, loc, abi, false) {
+                    return false;
+                }
             }
         }
         true
+    }
+
+    fn load_fp(inout self, reg: u32, offset: u64, ty: u32) {
+        let base = self.stack_base(RV_SP, offset);
+        self.push(rv_i(fp_load(ty), RV_FA0 +% reg, base, n32(offset)));
+    }
+
+    fn store_fp(inout self, reg: u32, offset: u64, ty: u32) {
+        let base = self.stack_base(RV_SP, offset);
+        self.push(rv_store(fp_store(ty), RV_FA0 +% reg, base, n32(offset)));
+    }
+
+    fn read_fp(inout self, in f: Func, reg: u32, value: u32, ty: u32) -> bool {
+        if !self.linux || !is_float_lane(ty) || w(value) >= f.nvalues() {
+            return false;
+        }
+        let v = f.resolve(value);
+        if w(v) >= f.nvalues() || f.value_type(v) != ty {
+            return false;
+        }
+        self.load_fp(reg, self.value_home(v), ty);
+        true
+    }
+
+    fn fp_compare(inout self, cc: u32, fmt: u32) -> bool {
+        if cc == FloatCc::Ord || cc == FloatCc::Uno {
+            self.push(rv_r(Fp::Eq | fmt, RV_A0, RV_FA0, RV_FA0));
+            self.push(rv_r(Fp::Eq | fmt, RV_A1, RV_FA1, RV_FA1));
+            self.push(rv_alu(Rv::And, RV_A0, RV_A1));
+        } else if cc == FloatCc::One || cc == FloatCc::Ueq {
+            self.push(rv_r(Fp::Lt | fmt, RV_A0, RV_FA0, RV_FA1));
+            self.push(rv_r(Fp::Lt | fmt, RV_A1, RV_FA1, RV_FA0));
+            self.push(rv_alu(Rv::Or, RV_A0, RV_A1));
+        } else if cc == FloatCc::Eq || cc == FloatCc::Ne {
+            self.push(rv_r(Fp::Eq | fmt, RV_A0, RV_FA0, RV_FA1));
+        } else if cc >= FloatCc::Lt && cc <= FloatCc::Uge {
+            let lt = cc == FloatCc::Lt
+                || cc == FloatCc::Gt
+                || cc == FloatCc::Ule
+                || cc == FloatCc::Uge;
+            let op = if lt { Fp::Lt } else { Fp::Le };
+            if cc == FloatCc::Gt || cc == FloatCc::Ge || cc == FloatCc::Ult || cc == FloatCc::Ule {
+                self.push(rv_r(op | fmt, RV_A0, RV_FA1, RV_FA0));
+            } else {
+                self.push(rv_r(op | fmt, RV_A0, RV_FA0, RV_FA1));
+            }
+        } else {
+            return false;
+        }
+        if cc == FloatCc::Uno || cc == FloatCc::Ne || cc == FloatCc::Ueq || cc >= FloatCc::Ult {
+            self.push(rv_i(Rv::Xori, RV_A0, RV_A0, 1));
+        }
+        true
+    }
+
+    fn fp_binary(inout self, op: u32, fmt: u32) -> bool {
+        let code = match op {
+            Bin::Fadd => Fp::Add,
+            Bin::Fsub => Fp::Sub,
+            Bin::Fmul => Fp::Mul,
+            Bin::Fdiv => Fp::Div,
+            Bin::Fcopysign => Fp::Sgnj,
+            Bin::Fmin => Fp::Min,
+            Bin::Fmax => Fp::Max,
+            _ => return false,
+        };
+        if op == Bin::Fmin || op == Bin::Fmax {
+            // RISC-V min/max ignore a single NaN. CLIF propagates it.
+            // Use addition only on the unordered path, preserving the
+            // hardware min/max tie break for opposite signed zeroes.
+            let _ = self.fp_compare(FloatCc::Ord, fmt);
+            self.skip(FIRST, false, SKIP_TWO);
+            self.push(rv_r(Fp::Add | fmt, RV_FA0, RV_FA0, RV_FA1));
+            self.push(RV_SKIP_NEXT);
+        }
+        self.push(rv_r(code | fmt, RV_FA0, RV_FA0, RV_FA1));
+        true
+    }
+
+    fn fp_unary(inout self, op: u32, ty: u32) -> bool {
+        let fmt = fp_format(ty);
+        if op == Un::Sqrt {
+            self.push(rv_r(Fp::Sqrt | fmt, RV_FA0, RV_FA0, 0));
+        } else if op == Un::Fneg || op == Un::Fabs {
+            let code = if op == Un::Fneg { Fp::Sgnjn } else { Fp::Sgnjx };
+            self.push(rv_r(code | fmt, RV_FA0, RV_FA0, RV_FA0));
+        } else {
+            let mode = match op {
+                Un::Nearest => Rounding::Nearest,
+                Un::Ceil => Rounding::Ceil,
+                Un::Floor => Rounding::Floor,
+                Un::Trunc => Rounding::Trunc,
+                _ => return false,
+            };
+            // No Zfa on baseline GC. Only convert when abs(x) is small
+            // enough to have a fraction. Preserve infinities and NaNs,
+            // and restore the sign when the rounded value is zero.
+            self.imm(
+                FIRST,
+                if ty == TY_F32 {
+                    F32_INTEGRAL
+                } else {
+                    F64_INTEGRAL
+                }
+            );
+            self.push(rv_r(Fp::MoveFromInt | fmt, RV_FA1, RV_A0, 0));
+            self.push(rv_r(Fp::Sgnjx | fmt, RV_FA2, RV_FA0, RV_FA0));
+            self.push(rv_r(Fp::Lt | fmt, RV_A0, RV_FA2, RV_FA1));
+            self.skip(FIRST, true, SKIP_THREE);
+            self.push(rv_r(Fp::ToInt | fmt | mode, RV_A0, RV_FA0, FcvtInt::Long));
+            self.push(rv_r(Fp::FromInt | fmt, RV_FA1, RV_A0, FcvtInt::Long));
+            self.push(rv_r(Fp::Sgnj | fmt, RV_FA0, RV_FA1, RV_FA0));
+        }
+        true
+    }
+
+    fn fp_to_int(inout self, op: u32, fmt: u32, ty: u32) -> bool {
+        let sat = op == Cv::FcvtToUintSat || op == Cv::FcvtToSintSat;
+        let unsigned = op == Cv::FcvtToUint || op == Cv::FcvtToUintSat;
+        if (!sat && op != Cv::FcvtToUint && op != Cv::FcvtToSint)
+            || (ty != TY_I32 && ty != TY_I64)
+        {
+            return false;
+        }
+        let kind = fcvt_kind(ty, unsigned);
+        let convert = rv_r(Fp::ToInt | fmt | Rounding::Trunc, RV_A0, RV_FA0, kind);
+        self.push(rv_r(Fp::Eq | fmt, RV_A1, RV_FA0, RV_FA0));
+        if sat {
+            // FCVT saturates out-of-range numbers but maps NaN to max.
+            self.push(convert);
+            self.skip(SECOND, false, SKIP_ONE);
+            self.push(rv_i(Rv::Addi, RV_A0, 0, 0));
+            return true;
+        }
+        self.skip(SECOND, false, SKIP_ONE);
+        if !self.trap(w(Trap::BadConversionToInteger)) {
+            return false;
+        }
+        // Sample only this conversion's invalid bit, then restore the
+        // caller's sticky flags. RTZ accepts fractions just outside the
+        // integer range when their truncated result still fits.
+        self.push(rv_r(Fp::ClearFlags, RV_A1, 0, 0));
+        self.push(convert);
+        self.push(rv_r(Fp::SwapFlags, RV_A1, RV_A1, 0));
+        self.push(rv_i(Rv::Andi, RV_A1, RV_A1, RV_INVALID));
+        self.skip(SECOND, true, SKIP_ONE);
+        self.trap(w(Trap::IntegerOverflow))
+    }
+
+    fn fp_convert(inout self, in f: Func, i: u32, r: InstData) -> bool {
+        let value = f.arg(i, FIRST);
+        let from = f.value_type(value);
+        let ty = r.ty;
+        let bitcast = r.op == Cv::Bitcast || r.op == Cv::BitcastLe;
+        if is_float_lane(from) {
+            if !self.read_fp(in f, FIRST, value, from) {
+                return false;
+            }
+            if bitcast && self.integer(ty) && bytes(from) == bytes(ty) {
+                self.push(rv_r(Fp::MoveToInt | fp_format(from), RV_A0, RV_FA0, 0));
+            } else if r.op == Cv::Fpromote && from == TY_F32 && ty == TY_F64 {
+                self.push(rv_r(Fp::Promote, RV_FA0, RV_FA0, 0));
+            } else if r.op == Cv::Fdemote && from == TY_F64 && ty == TY_F32 {
+                self.push(rv_r(Fp::Demote, RV_FA0, RV_FA0, 0));
+            } else {
+                return self.fp_to_int(r.op, fp_format(from), ty);
+            }
+        } else if self.integer(from) && is_float_lane(ty) && self.read(in f, FIRST, value) {
+            if bitcast && bytes(from) == bytes(ty) {
+                self.push(rv_r(Fp::MoveFromInt | fp_format(ty), RV_FA0, RV_A0, 0));
+            } else if r.op == Cv::FcvtFromSint || r.op == Cv::FcvtFromUint {
+                let unsigned = r.op == Cv::FcvtFromUint;
+                if from == TY_I8 || from == TY_I16 {
+                    self.extend(FIRST, from, !unsigned);
+                }
+                self.push(rv_r(
+                    Fp::FromInt | fp_format(ty),
+                    RV_FA0,
+                    RV_A0,
+                    fcvt_kind(from, unsigned)
+                ));
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn fp_instruction(inout self, in f: Func, i: u32, r: InstData) -> bool {
+        let fmt = fp_format(r.ty);
+        if r.cat == Cat::F32const || r.cat == Cat::F64const {
+            self.imm(FIRST, r.imm);
+            self.push(rv_r(Fp::MoveFromInt | fmt, RV_FA0, RV_A0, 0));
+            return true;
+        }
+        if r.cat == Cat::Ternary && r.op == Ternary::Select {
+            if !self.read(in f, FIRST, f.arg(i, FIRST))
+                || !self.read_fp(in f, FIRST, f.arg(i, SECOND), r.ty)
+                || !self.read_fp(in f, SECOND, f.arg(i, THIRD), r.ty)
+            {
+                return false;
+            }
+            self.skip(FIRST, false, SKIP_ONE);
+            self.push(rv_r(Fp::Sgnj | fmt, RV_FA0, RV_FA1, RV_FA1));
+            return true;
+        }
+        if !self.read_fp(in f, FIRST, f.arg(i, FIRST), r.ty) {
+            return false;
+        }
+        if r.cat == Cat::Unary {
+            return self.fp_unary(r.op, r.ty);
+        }
+        if !self.read_fp(in f, SECOND, f.arg(i, SECOND), r.ty) {
+            return false;
+        }
+        if r.cat == Cat::Fcmp {
+            return self.fp_compare(r.flags, fmt);
+        }
+        if r.cat == Cat::Binary {
+            return self.fp_binary(r.op, fmt);
+        }
+        if r.cat == Cat::Ternary
+            && r.op == Ternary::Fma
+            && self.read_fp(in f, THIRD, f.arg(i, THIRD), r.ty)
+        {
+            self.push(rv_r(Fp::Madd | fmt | (RV_FA2 << RV_RS3), RV_FA0, RV_FA0, RV_FA1));
+            return true;
+        }
+        false
     }
 
     fn overflow(inout self, in f: Func, i: u32, row: InstData) -> bool {
@@ -431,7 +828,7 @@ impl Emitter {
 
     fn push(inout self, instruction: u32) {
         let at = self.body.bytes.len();
-        self.body.bytes.resize(wrapping_add(at, INSTRUCTION), 0);
+        self.body.bytes.resize(at +% INSTRUCTION, 0);
         let _ = self.body.bytes.try_write_u32_le(at, instruction);
     }
 
@@ -452,7 +849,7 @@ impl Emitter {
         if !self.linux || offset <= MAX_FRAME {
             return base;
         }
-        let high = wrapping_add(n32(offset), RV_UPPER_ROUND) & ~RV_IMM_MASK;
+        let high = (n32(offset) +% RV_UPPER_ROUND) & ~RV_IMM_MASK;
         self.push(high | (RV_T1 << RV_RD) | Rv::Lui);
         self.push(rv_r(Rv::Add, RV_T1, RV_T1, base));
         RV_T1
@@ -461,7 +858,7 @@ impl Emitter {
     fn store(inout self, reg: u32, offset: u64) {
         let base = self.stack_base(RV_SP, offset);
         self.ins(
-            rv_store(Rv::Sd, wrapping_add(RV_A0, reg), base, n32(offset)),
+            rv_store(Rv::Sd, RV_A0 +% reg, base, n32(offset)),
             arm_i(Arm::Str, reg, ARM_SP, n32(offset / WORD))
         );
     }
@@ -469,32 +866,27 @@ impl Emitter {
     fn load(inout self, reg: u32, offset: u64) {
         let base = self.stack_base(RV_SP, offset);
         self.ins(
-            rv_i(Rv::Ld, wrapping_add(RV_A0, reg), base, n32(offset)),
+            rv_i(Rv::Ld, RV_A0 +% reg, base, n32(offset)),
             arm_i(Arm::Ldr, reg, ARM_SP, n32(offset / WORD))
         );
     }
 
     fn prologue(inout self) {
         if self.linux && self.frame > MAX_FRAME {
-            self.push(rv_i(Rv::Addi, RV_SP, RV_SP, wrapping_sub(0, n32(SAVED_REGISTERS))));
+            self.push(rv_i(Rv::Addi, RV_SP, RV_SP, 0 -% n32(SAVED_REGISTERS)));
             self.push(rv_store(Rv::Sd, RV_RA, RV_SP, n32(WORD)));
             self.push(rv_store(Rv::Sd, RV_FP, RV_SP, 0));
             self.push(rv_i(Rv::Addi, RV_FP, RV_SP, n32(SAVED_REGISTERS)));
-            let rest = n32(wrapping_sub(self.frame, SAVED_REGISTERS));
-            self.push(
-                (wrapping_add(rest, RV_UPPER_ROUND) & ~RV_IMM_MASK) | (RV_T1 << RV_RD) | Rv::Lui
-            );
+            let rest = n32(self.frame -% SAVED_REGISTERS);
+            self.push(((rest +% RV_UPPER_ROUND) & ~RV_IMM_MASK) | (RV_T1 << RV_RD) | Rv::Lui);
             self.push(rv_i(Rv::Addi, RV_T1, RV_T1, rest));
             self.push(rv_r(Rv::Sub, RV_SP, RV_SP, RV_T1));
             return;
         }
         let size = n32(self.frame);
-        let saved = n32(wrapping_sub(self.frame, SAVED_REGISTERS));
-        let link = n32(wrapping_sub(self.frame, WORD));
-        self.ins(
-            rv_i(Rv::Addi, RV_SP, RV_SP, wrapping_sub(0, size)),
-            arm_i(Arm::SubImm, ARM_SP, ARM_SP, size)
-        );
+        let saved = n32(self.frame -% SAVED_REGISTERS);
+        let link = n32(self.frame -% WORD);
+        self.ins(rv_i(Rv::Addi, RV_SP, RV_SP, 0 -% size), arm_i(Arm::SubImm, ARM_SP, ARM_SP, size));
         self.ins(
             rv_store(Rv::Sd, RV_RA, RV_SP, link),
             arm_i(Arm::Str, ARM_LR, ARM_SP, n32(w(link) / WORD))
@@ -509,14 +901,14 @@ impl Emitter {
     fn epilogue(inout self) {
         if self.linux && self.frame > MAX_FRAME {
             self.push(rv_i(Rv::Addi, RV_SP, RV_FP, 0));
-            self.push(rv_i(Rv::Ld, RV_RA, RV_SP, wrapping_sub(0, n32(WORD))));
-            self.push(rv_i(Rv::Ld, RV_FP, RV_SP, wrapping_sub(0, n32(SAVED_REGISTERS))));
+            self.push(rv_i(Rv::Ld, RV_RA, RV_SP, 0 -% n32(WORD)));
+            self.push(rv_i(Rv::Ld, RV_FP, RV_SP, 0 -% n32(SAVED_REGISTERS)));
             self.push(Rv::Ret);
             return;
         }
         let size = n32(self.frame);
-        let saved = n32(wrapping_sub(self.frame, SAVED_REGISTERS));
-        let link = n32(wrapping_sub(self.frame, WORD));
+        let saved = n32(self.frame -% SAVED_REGISTERS);
+        let link = n32(self.frame -% WORD);
         self.ins(
             rv_i(Rv::Ld, RV_RA, RV_SP, link),
             arm_i(Arm::Ldr, ARM_LR, ARM_SP, n32(w(link) / WORD))
@@ -531,16 +923,16 @@ impl Emitter {
 
     fn imm(inout self, reg: u32, bits: u64) {
         if self.rv {
-            let rd = wrapping_add(RV_A0, reg);
+            let rd = RV_A0 +% reg;
             let mut shift: u32 = 0;
             let mut remaining = bits;
             while remaining > w(RV_CHUNK_MASK) {
                 remaining = wrapping_shr_u64(remaining, RV_CHUNK);
-                shift = wrapping_add(shift, RV_CHUNK);
+                shift = shift +% RV_CHUNK;
             }
             self.push(rv_i(Rv::Addi, rd, 0, n32(remaining)));
             while shift != 0 {
-                shift = wrapping_sub(shift, RV_CHUNK);
+                shift = shift -% RV_CHUNK;
                 self.push(rv_i(Rv::Slli, rd, rd, RV_CHUNK));
                 let part = n32(wrapping_shr_u64(bits, shift)) & RV_CHUNK_MASK;
                 if part != 0 {
@@ -549,8 +941,7 @@ impl Emitter {
             }
         } else {
             for k in 0..ARM_HALFWORDS {
-                let part = n32(wrapping_shr_u64(bits, n32(wrapping_mul(k, HALFWORD_BITS))))
-                    & HALFWORD_MASK;
+                let part = n32(wrapping_shr_u64(bits, n32(k *% HALFWORD_BITS))) & HALFWORD_MASK;
                 let op = if k == 0 { Arm::Movz } else { Arm::Movk };
                 if k == 0 || part != 0 {
                     self.push(op | (n32(k) << ARM_HW) | (part << ARM_IMM16) | reg);
@@ -595,11 +986,9 @@ impl Emitter {
 
     fn trap(inout self, code: u64) -> bool {
         let raw = if code >= w(Trap::StackOverflow) && code <= w(Trap::BadConversionToInteger) {
-            wrapping_add(FIRST_RESERVED, wrapping_sub(code, w(Trap::StackOverflow)))
-        } else if code > w(Trap::UserBase)
-            && wrapping_sub(code, w(Trap::UserBase)) < FIRST_RESERVED
-        {
-            wrapping_sub(code, w(Trap::UserBase))
+            FIRST_RESERVED +% (code -% w(Trap::StackOverflow))
+        } else if code > w(Trap::UserBase) && (code -% w(Trap::UserBase)) < FIRST_RESERVED {
+            code -% w(Trap::UserBase)
         } else {
             return false;
         };
@@ -614,9 +1003,7 @@ impl Emitter {
         let rv_op = if if_zero { Rv::Beq } else { Rv::Bne };
         let arm_op = if if_zero { Arm::Cbz } else { Arm::Cbnz };
         self.ins(
-            rv_op
-                | (wrapping_add(RV_A0, reg) << RV_RS1)
-                | (n32(wrapping_mul(instructions, INSTRUCTION)) << RV_RD),
+            rv_op | ((RV_A0 +% reg) << RV_RS1) | (n32(instructions *% INSTRUCTION) << RV_RD),
             arm_op | (n32(instructions) << ARM_RN) | reg
         );
     }
@@ -626,14 +1013,14 @@ impl Emitter {
             return false;
         }
         let distance = if destination > at {
-            wrapping_sub(destination, at)
+            destination -% at
         } else {
-            wrapping_sub(at, destination)
+            at -% destination
         };
         if distance >= RV_MAX_JUMP {
             return false;
         }
-        let disp = n32(wrapping_sub(destination, at));
+        let disp = n32(destination -% at);
         // JAL x0: imm[20|10:1|11|19:12] occupies bits 31..12.
         let op = if self.rv {
             Rv::Jal
@@ -664,15 +1051,24 @@ impl Emitter {
             return false;
         }
         for k in 0..w(d.an) {
-            let value = u32_at(in f.args, wrapping_add(w(d.a0), k));
+            let value = u32_at(in f.args, w(d.a0) +% k);
             if !self.read(in f, FIRST, value) {
                 return false;
             }
-            self.store(FIRST, wrapping_add(self.scratch, home(n32(k))));
+            self.store(FIRST, self.scratch +% home(n32(k)));
+            if self.linux && f.value_type(value) == TY_I128 {
+                self.load(FIRST, self.value_home(f.resolve(value)) +% self.upper);
+                self.store(FIRST, self.scratch +% self.upper +% home(n32(k)));
+            }
         }
         for k in 0..w(d.an) {
-            self.load(FIRST, wrapping_add(self.scratch, home(n32(k))));
+            self.load(FIRST, self.scratch +% home(n32(k)));
             self.store(FIRST, self.value_home(f.param(d.block, n32(k))));
+            let param = f.param(d.block, n32(k));
+            if self.linux && f.value_type(param) == TY_I128 {
+                self.load(FIRST, self.scratch +% self.upper +% home(n32(k)));
+                self.store(FIRST, self.value_home(param) +% self.upper);
+            }
         }
         self.jumps.push(Jump { at: self.body.bytes.len(), block: d.block });
         self.push(0);
@@ -684,7 +1080,7 @@ impl Emitter {
             return false;
         }
         if self.rv {
-            let a1 = wrapping_add(RV_A0, SECOND);
+            let a1 = RV_A0 +% SECOND;
             if cc == IntCc::Eq || cc == IntCc::Ne {
                 self.push(rv_alu(Rv::Xor, RV_A0, a1));
                 self.push(rv_alu(Rv::Sltu, 0, RV_A0));
@@ -733,7 +1129,7 @@ impl Emitter {
     }
 
     fn binary(inout self, op: u32) -> bool {
-        let a1 = wrapping_add(RV_A0, SECOND);
+        let a1 = RV_A0 +% SECOND;
         if self.linux
             && (op == Bin::Umin || op == Bin::Umax || op == Bin::Smin || op == Bin::Smax)
         {
@@ -791,7 +1187,7 @@ impl Emitter {
         }
         // DIV returns MIN on MIN / -1. CLIF requires a trap there instead.
         if op == Bin::Sdiv {
-            let minimum = wrapping_shl_u64(1, n32(wrapping_sub(lane_bits(ty), 1)));
+            let minimum = wrapping_shl_u64(1, n32(lane_bits(ty) -% 1));
             self.imm(THIRD, minimum);
             self.extend(THIRD, ty, true);
             self.push(rv_r(Rv::Xor, RV_A2, RV_A2, RV_A0));
@@ -827,7 +1223,7 @@ impl Emitter {
     // RV64GC does not require Zbb. Both complementary shifts must be
     // reduced modulo the CLIF type's width, including a rotation by zero.
     fn rotate(inout self, left: bool, ty: u32) {
-        let mask = n32(wrapping_sub(lane_bits(ty), 1));
+        let mask = n32(lane_bits(ty) -% 1);
         self.push(rv_i(Rv::Andi, RV_A1, RV_A1, mask));
         self.push(rv_r(Rv::Sub, RV_A2, 0, RV_A1));
         self.push(rv_i(Rv::Andi, RV_A2, RV_A2, mask));
@@ -866,10 +1262,25 @@ impl Emitter {
         if store {
             let value = f.arg(i, FIRST);
             let ty = f.value_type(value);
+            if self.linux && row.op == Store::Store && ty == TY_I128 {
+                if !self.read_pair(in f, SECOND, value) {
+                    return false;
+                }
+                self.push(rv_store(Rv::Sd, RV_A1, RV_A0, 0));
+                self.push(rv_store(Rv::Sd, RV_A2, RV_A0, n32(WORD)));
+                return true;
+            }
+            if self.linux && row.op == Store::Store && is_float_lane(ty) {
+                if !self.read_fp(in f, FIRST, value, ty) {
+                    return false;
+                }
+                self.push(rv_store(fp_store(ty), RV_FA0, RV_A0, 0));
+                return true;
+            }
             if !self.read(in f, SECOND, value) || !self.integer(ty) {
                 return false;
             }
-            let a1 = wrapping_add(RV_A0, SECOND);
+            let a1 = RV_A0 +% SECOND;
             if row.op == Store::Store && ty == TY_I64 {
                 self.ins(rv_store(Rv::Sd, a1, RV_A0, 0), Arm::Str | SECOND);
             } else if row.op == Store::Istore8 || (row.op == Store::Store && ty == TY_I8) {
@@ -883,6 +1294,11 @@ impl Emitter {
             } else {
                 return false;
             }
+        } else if self.linux && row.op == Load::Load && row.ty == TY_I128 {
+            self.push(rv_i(Rv::Ld, RV_A1, RV_A0, n32(WORD)));
+            self.push(rv_i(Rv::Ld, RV_A0, RV_A0, 0));
+        } else if self.linux && row.op == Load::Load && is_float_lane(row.ty) {
+            self.push(rv_i(fp_load(row.ty), RV_FA0, RV_A0, 0));
         } else if !self.integer(row.ty) {
             return false;
         } else if self.linux {
@@ -924,15 +1340,291 @@ impl Emitter {
         true
     }
 
+    // Wide integers use a second bank of homes. The same displacement
+    // also maps the parallel edge scratch words to their upper halves.
+    fn read_pair(inout self, in f: Func, reg: u32, v: u32) -> bool {
+        if f.value_type(v) != TY_I128 || !self.read(in f, reg, v) {
+            return false;
+        }
+        self.load(reg +% 1, self.value_home(f.resolve(v)) +% self.upper);
+        true
+    }
+
+    fn wide_compare(inout self, cc: u32) -> bool {
+        // Compare high halves with the requested signedness. When they
+        // tie, only the unsigned order of the low halves matters.
+        self.push(rv_r(Rv::Xor, RV_A4, RV_A1, RV_A3));
+        let low_cc = if cc >= IntCc::Slt && cc <= IntCc::Sle {
+            IntCc::Ult +% (cc -% IntCc::Slt)
+        } else {
+            cc
+        };
+        self.skip(FIFTH, true, SKIP_ONE);
+        let different = self.body.bytes.len();
+        self.push(0);
+        self.push(rv_i(Rv::Addi, RV_A1, RV_A2, 0));
+        if !self.compare(low_cc) {
+            return false;
+        }
+        let done = self.body.bytes.len();
+        self.push(0);
+        if !self.patch(different, self.body.bytes.len()) {
+            return false;
+        }
+        self.push(rv_i(Rv::Addi, RV_A0, RV_A1, 0));
+        self.push(rv_i(Rv::Addi, RV_A1, RV_A3, 0));
+        self.compare(cc) && self.patch(done, self.body.bytes.len())
+    }
+
+    fn wide_binary(inout self, op: u32) -> bool {
+        if op == Bin::Iadd {
+            self.push(rv_r(Rv::Add, RV_A4, RV_A0, RV_A2));
+            self.push(rv_r(Rv::Sltu, RV_A0, RV_A4, RV_A0));
+            self.push(rv_r(Rv::Add, RV_A1, RV_A1, RV_A3));
+            self.push(rv_r(Rv::Add, RV_A1, RV_A1, RV_A0));
+            self.push(rv_i(Rv::Addi, RV_A0, RV_A4, 0));
+        } else if op == Bin::Isub {
+            self.push(rv_r(Rv::Sltu, RV_A4, RV_A0, RV_A2));
+            self.push(rv_r(Rv::Sub, RV_A0, RV_A0, RV_A2));
+            self.push(rv_r(Rv::Sub, RV_A1, RV_A1, RV_A3));
+            self.push(rv_r(Rv::Sub, RV_A1, RV_A1, RV_A4));
+        } else if op == Bin::Imul {
+            self.push(rv_r(Rv::Mulhu, RV_A4, RV_A0, RV_A2));
+            self.push(rv_r(Rv::Mul, RV_A1, RV_A1, RV_A2));
+            self.push(rv_r(Rv::Mul, RV_A3, RV_A0, RV_A3));
+            self.push(rv_r(Rv::Add, RV_A1, RV_A1, RV_A3));
+            self.push(rv_r(Rv::Add, RV_A1, RV_A1, RV_A4));
+            self.push(rv_r(Rv::Mul, RV_A0, RV_A0, RV_A2));
+        } else {
+            let code = match op {
+                Bin::Band => Rv::And,
+                Bin::Bor => Rv::Or,
+                Bin::Bxor => Rv::Xor,
+                _ => return false,
+            };
+            self.push(rv_r(code, RV_A0, RV_A0, RV_A2));
+            self.push(rv_r(code, RV_A1, RV_A1, RV_A3));
+        }
+        true
+    }
+
+    // RV shifts mask to six bits. Split the cross-word shift of 64-n
+    // into 1 and 63-n so a count of zero cannot leak the other half.
+    fn wide_shift(inout self, op: u32) {
+        let rotate = op == Bin::Rotl || op == Bin::Rotr;
+        if op == Bin::Rotr {
+            self.push(rv_r(Rv::Sub, RV_A2, 0, RV_A2));
+        }
+        self.push(rv_i(Rv::Xori, RV_A3, RV_A2, RV_SIGN_BIT));
+        if op == Bin::Ishl || rotate {
+            self.push(rv_i(Rv::Srli, RV_A4, RV_A0, 1));
+            self.push(rv_r(Rv::Srl, RV_A4, RV_A4, RV_A3));
+            self.push(rv_r(Rv::Sll, RV_A0, RV_A0, RV_A2));
+            if rotate {
+                self.push(rv_i(Rv::Srli, RV_T0, RV_A1, 1));
+                self.push(rv_r(Rv::Srl, RV_T0, RV_T0, RV_A3));
+                self.push(rv_r(Rv::Or, RV_A0, RV_A0, RV_T0));
+            }
+            self.push(rv_r(Rv::Sll, RV_A1, RV_A1, RV_A2));
+            self.push(rv_r(Rv::Or, RV_A1, RV_A1, RV_A4));
+        } else {
+            let high = if op == Bin::Sshr { Rv::Sra } else { Rv::Srl };
+            self.push(rv_i(Rv::Slli, RV_A4, RV_A1, 1));
+            self.push(rv_r(Rv::Sll, RV_A4, RV_A4, RV_A3));
+            self.push(rv_r(Rv::Srl, RV_A0, RV_A0, RV_A2));
+            self.push(rv_r(high, RV_A1, RV_A1, RV_A2));
+            self.push(rv_r(Rv::Or, RV_A0, RV_A0, RV_A4));
+        }
+        self.push(rv_i(Rv::Andi, RV_A2, RV_A2, n32(RV_XLEN)));
+        if rotate {
+            self.skip(THIRD, true, SKIP_THREE);
+            self.push(rv_i(Rv::Addi, RV_A3, RV_A0, 0));
+            self.push(rv_i(Rv::Addi, RV_A0, RV_A1, 0));
+            self.push(rv_i(Rv::Addi, RV_A1, RV_A3, 0));
+            return;
+        }
+        self.skip(THIRD, true, SKIP_TWO);
+        if op == Bin::Ishl {
+            self.push(rv_i(Rv::Addi, RV_A1, RV_A0, 0));
+            self.imm(FIRST, 0);
+        } else {
+            self.push(rv_i(Rv::Addi, RV_A0, RV_A1, 0));
+            if op == Bin::Sshr {
+                self.push(rv_i(Rv::Srai, RV_A1, RV_A1, RV_SIGN_BIT));
+            } else {
+                self.imm(SECOND, 0);
+            }
+        }
+    }
+
+    fn wide(inout self, in f: Func, i: u32, r: InstData) -> bool {
+        if r.cat == Cat::Iconst {
+            self.imm(FIRST, r.imm);
+            self.imm(SECOND, 0);
+        } else if r.cat == Cat::Iconcat {
+            if !self.read(in f, FIRST, f.arg(i, FIRST))
+                || !self.read(in f, SECOND, f.arg(i, SECOND))
+            {
+                return false;
+            }
+        } else if r.cat == Cat::Ternary && r.op == Ternary::Select {
+            if !self.read(in f, FIFTH, f.arg(i, FIRST))
+                || !self.read_pair(in f, FIRST, f.arg(i, SECOND))
+                || !self.read_pair(in f, THIRD, f.arg(i, THIRD))
+            {
+                return false;
+            }
+            self.skip(FIFTH, false, SKIP_TWO);
+            self.push(rv_i(Rv::Addi, RV_A0, RV_A2, 0));
+            self.push(rv_i(Rv::Addi, RV_A1, RV_A3, 0));
+        } else if r.cat == Cat::Convert {
+            let value = f.arg(i, FIRST);
+            let from = f.value_type(value);
+            if !self.integer(from) || !self.read(in f, FIRST, value) {
+                return false;
+            }
+            if r.op == Cv::Sextend {
+                self.extend(FIRST, from, true);
+                self.push(rv_i(Rv::Srai, RV_A1, RV_A0, RV_SIGN_BIT));
+            } else if r.op == Cv::Uextend {
+                self.imm(SECOND, 0);
+            } else {
+                return false;
+            }
+        } else {
+            if !self.read_pair(in f, FIRST, f.arg(i, FIRST)) {
+                return false;
+            }
+            if r.cat == Cat::Isplit {
+                self.store(FIRST, self.value_home(f.result(i, FIRST)));
+                self.store(SECOND, self.value_home(f.result(i, SECOND)));
+                return true;
+            }
+            if r.cat == Cat::Unary && r.op == Un::Ineg {
+                self.push(rv_r(Rv::Sltu, RV_A2, 0, RV_A0));
+                self.push(rv_r(Rv::Sub, RV_A0, 0, RV_A0));
+                self.push(rv_r(Rv::Sub, RV_A1, 0, RV_A1));
+                self.push(rv_r(Rv::Sub, RV_A1, RV_A1, RV_A2));
+            } else if r.cat == Cat::Binary
+                || r.cat == Cat::Icmp
+                || r.cat == Cat::IcmpImm
+                || r.cat == Cat::BinaryImm
+            {
+                let op = if r.cat == Cat::BinaryImm {
+                    immediate_opcode(r.op)
+                } else {
+                    r.op
+                };
+                let shift = op == Bin::Ishl
+                    || op == Bin::Ushr
+                    || op == Bin::Sshr
+                    || op == Bin::Rotl
+                    || op == Bin::Rotr;
+                if r.cat == Cat::IcmpImm || r.cat == Cat::BinaryImm {
+                    self.imm(THIRD, r.imm);
+                    self.push(rv_i(Rv::Srai, RV_A3, RV_A2, RV_SIGN_BIT));
+                } else if shift {
+                    if !self.read(in f, THIRD, f.arg(i, SECOND)) {
+                        return false;
+                    }
+                } else if !self.read_pair(in f, THIRD, f.arg(i, SECOND)) {
+                    return false;
+                }
+                if r.cat == Cat::Icmp || r.cat == Cat::IcmpImm {
+                    if !self.wide_compare(r.flags) {
+                        return false;
+                    }
+                    self.store(FIRST, self.value_home(f.result(i, FIRST)));
+                    return true;
+                }
+                if shift {
+                    self.wide_shift(op);
+                } else if !self.wide_binary(op) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        let at = self.value_home(f.result(i, FIRST));
+        self.store(FIRST, at);
+        self.store(SECOND, at +% self.upper);
+        true
+    }
+
+    // Baseline RV64GC has no Zbb. The division expansion normalizes
+    // with CLZ and the SIMD port determines alignment with CTZ.
+    // For either direction a zero operand counts the full word.
+    fn count_zeroes(inout self, leading: bool, ty: u32) -> bool {
+        let bits = lane_bits(ty);
+        if leading && bits < RV_XLEN {
+            self.push(rv_i(Rv::Slli, RV_A0, RV_A0, n32(RV_XLEN -% bits)));
+        }
+        self.push(rv_i(Rv::Addi, RV_A1, 0, n32(bits)));
+        self.skip(FIRST, false, SKIP_ONE);
+        let zero = self.body.bytes.len();
+        self.push(0);
+        self.push(rv_i(Rv::Addi, RV_A1, 0, 0));
+        let top = self.body.bytes.len();
+        if leading {
+            self.push(rv_r(Rv::Slt, RV_A2, RV_A0, 0));
+        } else {
+            self.push(rv_i(Rv::Andi, RV_A2, RV_A0, 1));
+        }
+        self.skip(THIRD, false, SKIP_THREE);
+        self.push(rv_i(if leading { Rv::Slli } else { Rv::Srli }, RV_A0, RV_A0, 1));
+        self.push(rv_i(Rv::Addi, RV_A1, RV_A1, 1));
+        let repeat = self.body.bytes.len();
+        self.push(0);
+        let end = self.body.bytes.len();
+        self.push(rv_i(Rv::Addi, RV_A0, RV_A1, 0));
+        self.patch(repeat, top) && self.patch(zero, end)
+    }
+
+    // Clear the least significant set bit on each iteration.
+    fn population_count(inout self) -> bool {
+        self.push(rv_i(Rv::Addi, RV_A1, 0, 0));
+        let top = self.body.bytes.len();
+        self.skip(FIRST, false, SKIP_ONE);
+        let zero = self.body.bytes.len();
+        self.push(0);
+        self.push(rv_i(Rv::Addi, RV_A2, RV_A0, RV_IMM_MASK));
+        self.push(rv_r(Rv::And, RV_A0, RV_A0, RV_A2));
+        self.push(rv_i(Rv::Addi, RV_A1, RV_A1, 1));
+        let repeat = self.body.bytes.len();
+        self.push(0);
+        let end = self.body.bytes.len();
+        self.push(rv_i(Rv::Addi, RV_A0, RV_A1, 0));
+        self.patch(repeat, top) && self.patch(zero, end)
+    }
+
     fn instruction(inout self, in f: Func, i: u32) -> bool {
         let r = f.inst(i);
+        if self.linux && (r.cat == Cat::Iconcat || (r.ty == TY_I128 && r.cat != Cat::Load)) {
+            return self.wide(in f, i, r);
+        }
         if self.linux && r.cat == Cat::Overflow {
             return self.overflow(in f, i, r);
         }
         if w(r.rn) > GP_RESULTS || (r.rn > 1 && r.cat != Cat::Call && r.cat != Cat::CallIndirect) {
             return false;
         }
-        if r.cat == Cat::Iconst && (self.integer(r.ty) || r.ty == TY_I8) {
+        if self.linux
+            && r.cat == Cat::Unary
+            && (r.op == Un::Clz || r.op == Un::Ctz || r.op == Un::Popcnt)
+            && self.integer(r.ty)
+        {
+            if !self.read(in f, FIRST, f.arg(i, FIRST)) {
+                return false;
+            }
+            if r.op == Un::Popcnt {
+                if !self.population_count() {
+                    return false;
+                }
+            } else if !self.count_zeroes(r.op == Un::Clz, r.ty) {
+                return false;
+            }
+        } else if r.cat == Cat::Iconst && (self.integer(r.ty) || r.ty == TY_I8) {
             self.imm(FIRST, r.imm);
         } else if self.linux
             && r.cat == Cat::Convert
@@ -940,10 +1632,14 @@ impl Emitter {
         {
             let value = f.arg(i, FIRST);
             let ty = f.value_type(value);
-            if !self.integer(ty) || !self.read(in f, FIRST, value) {
+            if !(self.integer(ty) || (ty == TY_I128 && r.op == Cv::Ireduce))
+                || !self.read(in f, FIRST, value)
+            {
                 return false;
             }
-            self.extend(FIRST, ty, r.op == Cv::Sextend);
+            if ty != TY_I128 {
+                self.extend(FIRST, ty, r.op == Cv::Sextend);
+            }
         } else if self.linux
             && (r.cat == Cat::AtomicLoad
                 || r.cat == Cat::AtomicStore
@@ -966,7 +1662,7 @@ impl Emitter {
                 if !self.read(in f, FIRST, f.arg(i, FIRST)) {
                     return false;
                 }
-                self.imm(SECOND, wrapping_sub(k, 1));
+                self.imm(SECOND, k -% 1);
                 self.push(rv_alu(Rv::Xor, RV_A0, RV_A1));
                 self.skip(FIRST, true, SKIP_ONE);
                 let next = self.body.bytes.len();
@@ -1003,7 +1699,7 @@ impl Emitter {
         } else if self.linux && r.cat == Cat::CallIndirect {
             let sig = f.sig_data(r.ent);
             if sig.cc != CC_SYSTEM_V
-                || wrapping_add(sig.pn, 1) != r.an
+                || (sig.pn +% 1) != r.an
                 || sig.rn != r.rn
                 || !self.read(in f, FIRST, f.arg(i, FIRST))
             {
@@ -1019,8 +1715,13 @@ impl Emitter {
                 if r.an != f.sig.rn {
                     return false;
                 }
+                let mut regs = Registers { gp: 0, fp: 0 };
                 for k in 0..w(r.an) {
-                    if !self.argument(in f, f.arg(i, n32(k)), n32(k), f.return_abi(n32(k))) {
+                    let abi = f.return_abi(n32(k));
+                    let loc = regs.take(abi.ty);
+                    if w(regs.gp) > GP_RESULTS
+                        || !self.argument(in f, f.arg(i, n32(k)), loc, abi, false)
+                    {
                         return false;
                     }
                 }
@@ -1066,7 +1767,7 @@ impl Emitter {
             || (self.linux && (r.cat == Cat::StackLoad || r.cat == Cat::StackStore))
         {
             let at = self.slots.try_get(w(r.ent)).unwrap_or(NO_ADDRESS);
-            let offset = wrapping_add(at, r.offset);
+            let offset = at +% r.offset;
             if at == NO_ADDRESS || offset < at || offset >= self.frame {
                 return false;
             }
@@ -1081,10 +1782,23 @@ impl Emitter {
                     Option::Some(slot) => w(slot.size),
                     Option::None => return false,
                 };
-                if r.offset > size || wrapping_sub(size, r.offset) < WORD {
+                let ty = if r.cat == Cat::StackLoad {
+                    r.ty
+                } else {
+                    f.value_type(f.arg(i, FIRST))
+                };
+                if r.offset > size || (size -% r.offset) < bytes(ty) {
                     return false;
                 }
-                if r.cat == Cat::StackLoad && r.ty == TY_I64 {
+                if is_float_lane(ty) {
+                    if r.cat == Cat::StackLoad {
+                        self.load_fp(FIRST, offset, ty);
+                    } else if self.read_fp(in f, FIRST, f.arg(i, FIRST), ty) {
+                        self.store_fp(FIRST, offset, ty);
+                    } else {
+                        return false;
+                    }
+                } else if r.cat == Cat::StackLoad && r.ty == TY_I64 {
                     self.load(FIRST, offset);
                 } else if r.cat == Cat::StackStore
                     && f.value_type(f.arg(i, FIRST)) == TY_I64
@@ -1097,6 +1811,20 @@ impl Emitter {
             }
         } else if r.cat == Cat::Load || r.cat == Cat::Store {
             if !self.memory(r, in f, i) {
+                return false;
+            }
+            if r.cat == Cat::Load && r.ty == TY_I128 {
+                let at = self.value_home(f.result(i, FIRST));
+                self.store(FIRST, at);
+                self.store(SECOND, at +% self.upper);
+                return true;
+            }
+        } else if self.linux && r.cat == Cat::Convert {
+            if !self.fp_convert(in f, i, r) {
+                return false;
+            }
+        } else if self.linux && is_float_lane(r.ty) {
+            if !self.fp_instruction(in f, i, r) {
                 return false;
             }
         } else if self.linux
@@ -1124,9 +1852,9 @@ impl Emitter {
                 }
             }
             self.skip(FIRST, true, SKIP_TWO);
-            self.ins(rv_i(Rv::Addi, RV_A0, wrapping_add(RV_A0, SECOND), 0), Arm::MovX1);
+            self.ins(rv_i(Rv::Addi, RV_A0, RV_A0 +% SECOND, 0), Arm::MovX1);
             self.ins(RV_SKIP_NEXT, Arm::B | n32(SKIP_ONE));
-            self.ins(rv_i(Rv::Addi, RV_A0, wrapping_add(RV_A0, THIRD), 0), Arm::MovX2);
+            self.ins(rv_i(Rv::Addi, RV_A0, RV_A0 +% THIRD, 0), Arm::MovX2);
         } else if self.integer(r.ty)
             && (r.cat == Cat::Binary
                 || r.cat == Cat::BinaryImm
@@ -1163,7 +1891,7 @@ impl Emitter {
                     if op == Bin::Sshr {
                         self.extend(FIRST, r.ty, true);
                     }
-                    self.push(rv_i(Rv::Andi, RV_A1, RV_A1, n32(wrapping_sub(lane_bits(r.ty), 1))));
+                    self.push(rv_i(Rv::Andi, RV_A1, RV_A1, n32(lane_bits(r.ty) -% 1)));
                 }
                 if op == Bin::Smin || op == Bin::Smax {
                     self.extend(FIRST, r.ty, true);
@@ -1186,16 +1914,26 @@ impl Emitter {
         } else {
             return false;
         }
-        // Save both return registers (a0/a1 or x0/x1) before the next instruction.
+        // Calls can return a mixed pair in a0 and fa0.
+        let mut regs = Registers { gp: 0, fp: 0 };
         for k in 0..w(r.rn) {
-            let reg = n32(k);
-            let result = f.result(i, reg);
+            let result = f.result(i, n32(k));
             let ty = f.value_type(result);
-            if !self.integer(ty) && ty != TY_I8 {
+            let loc = regs.take(ty);
+            if w(regs.gp) > GP_RESULTS {
                 return false;
             }
-            self.extend(reg, ty, false);
-            self.store(reg, self.value_home(result));
+            if self.linux && loc.float_reg {
+                self.store_fp(loc.index, self.value_home(result), ty);
+            } else if self.linux && ty == TY_I128 {
+                self.store(loc.index, self.value_home(result));
+                self.store(loc.index +% 1, self.value_home(result) +% self.upper);
+            } else if self.integer(ty) || ty == TY_I8 {
+                self.extend(loc.index, ty, false);
+                self.store(loc.index, self.value_home(result));
+            } else {
+                return false;
+            }
         }
         true
     }
@@ -1257,7 +1995,7 @@ pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[Bare
         || f.sig.pn != f.nparams(entry)
         || (target != BareTarget::Rv64Linux && f.sig.pn > INTEGER_ARGUMENTS)
     {
-        failure.detail.extend(in "integer encoder: unsupported signature".as_bytes());
+        failure.detail.extend(in "scalar encoder: unsupported signature".as_bytes());
         return Option::None;
     }
     let outgoing = if target == BareTarget::Rv64Linux {
@@ -1277,7 +2015,8 @@ pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[Bare
         jumps: ChunkSeq::new[Jump](),
         slots: ChunkSeq::new[u64](),
         outgoing: outgoing,
-        scratch: wrapping_add(outgoing, wrapping_mul(WORD, f.nvalues())),
+        upper: 0,
+        scratch: (outgoing +% (WORD *% f.nvalues())),
         frame: 0
     };
     e.labels.resize(f.nblocks(), NO_ADDRESS);
@@ -1288,39 +2027,66 @@ pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[Bare
             params = n;
         }
     }
-    let mut next = wrapping_add(e.scratch, home(params));
+    let mut next = e.scratch +% home(params);
+    if e.linux {
+        for v in 0..f.nvalues() {
+            if f.value_type(n32(v)) == TY_I128 {
+                e.upper = next -% outgoing;
+                next = next +% e.upper;
+                break;
+            }
+        }
+    }
     for slot in f.slots.as_slice() {
         if slot.align_shift > MAX_SLOT_SHIFT {
-            failure.detail.extend(in "integer encoder: over-aligned stack slot".as_bytes());
+            failure.detail.extend(in "scalar encoder: over-aligned stack slot".as_bytes());
             return Option::None;
         }
         next = aligned(next, wrapping_shl_u64(1, slot.align_shift));
         e.slots.push(next);
-        next = wrapping_add(next, w(slot.size));
+        next = next +% w(slot.size);
     }
-    e.frame = aligned(wrapping_add(next, SAVED_REGISTERS), STACK_ALIGNMENT);
+    e.frame = aligned(next +% SAVED_REGISTERS, STACK_ALIGNMENT);
     if e.frame > (if e.linux { RV_FRAME_LIMIT } else { MAX_FRAME }) {
-        failure.detail.extend(in "integer encoder: frame exceeds addressable range".as_bytes());
+        failure.detail.extend(in "scalar encoder: frame exceeds addressable range".as_bytes());
         return Option::None;
     }
     e.prologue();
+    let mut regs = Registers { gp: 0, fp: 0 };
     for k in 0..w(f.sig.pn) {
         let ty = f.param_abi(n32(k)).ty;
-        if !e.integer(ty) {
-            failure.detail.extend(in "integer encoder: unsupported argument type".as_bytes());
+        let loc = regs.take(ty);
+        if e.linux && loc.float_reg {
+            e.store_fp(loc.index, e.value_home(f.param(entry, n32(k))), ty);
+            continue;
+        }
+        if !e.integer(ty) && !(e.linux && (is_float_lane(ty) || ty == TY_I128)) {
+            failure.detail.extend(in "scalar encoder: unsupported argument type".as_bytes());
             return Option::None;
         }
-        let mut reg = n32(k);
-        if reg >= INTEGER_ARGUMENTS {
-            // s0/fp is the caller's sp for both small and large frames.
-            // All incoming register arguments have already been saved.
-            let offset = home(wrapping_sub(reg, INTEGER_ARGUMENTS));
-            let base = e.stack_base(RV_FP, offset);
-            e.push(rv_i(Rv::Ld, RV_A0, base, n32(offset)));
-            reg = FIRST;
+        for part in w(loc.index)..w(regs.gp) {
+            let mut reg = n32(part);
+            if reg >= INTEGER_ARGUMENTS {
+                // s0/fp is the caller's sp for both small and large frames.
+                // All incoming register arguments have already been saved.
+                let offset = home(reg -% INTEGER_ARGUMENTS);
+                let base = e.stack_base(RV_FP, offset);
+                e.push(rv_i(Rv::Ld, RV_A0, base, n32(offset)));
+                reg = FIRST;
+            }
+            if e.integer(ty) {
+                e.extend(reg, ty, false);
+            }
+            let at = e.value_home(f.param(entry, n32(k)));
+            e.store(
+                reg,
+                if n32(part) == loc.index {
+                    at
+                } else {
+                    at +% e.upper
+                }
+            );
         }
-        e.extend(reg, ty, false);
-        e.store(reg, e.value_home(f.param(entry, n32(k))));
     }
     let mut block = entry;
     while block != NONE {
@@ -1340,7 +2106,7 @@ pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[Bare
             && end != Cat::Return
             && end != Cat::Trap
         {
-            failure.detail.extend(in "integer encoder: unsupported terminator".as_bytes());
+            failure.detail.extend(in "scalar encoder: unsupported terminator".as_bytes());
             return Option::None;
         }
         block = f.next_block(block);
@@ -1352,7 +2118,7 @@ pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[Bare
         };
         let target_at = e.labels.try_get(w(j.block)).unwrap_or(NO_ADDRESS);
         if !e.patch(j.at, target_at) {
-            failure.detail.extend(in "integer encoder: branch target out of range".as_bytes());
+            failure.detail.extend(in "scalar encoder: branch target out of range".as_bytes());
             return Option::None;
         }
     }
@@ -1400,6 +2166,159 @@ test {
         true
     }
 
+    fn contains_word(in code: ChunkSeq[u8], expected: u32) -> bool {
+        for k in 0..(code.len() / INSTRUCTION) {
+            if code.try_read_u32_le(k *% INSTRUCTION) == Option::Some(expected) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn float_chain(ty: u32, target: u32) -> ChunkSeq[u8] {
+        let mut b = unary_builder(ty);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let value = b.block_param(entry, FIRST);
+        let half = if ty == TY_F32 {
+            b.f32const(0x3f000000)
+        } else {
+            b.f64const(0x3fe0000000000000)
+        };
+        let sum = b.binary(Bin::Fadd, value, half);
+        let diff = b.binary(Bin::Fsub, sum, value);
+        let product = b.binary(Bin::Fmul, diff, value);
+        let quotient = b.binary(Bin::Fdiv, product, half);
+        let root = b.unary(Un::Sqrt, quotient);
+        let minimum = b.binary(Bin::Fmin, value, root);
+        let maximum = b.binary(Bin::Fmax, half, value);
+        let fused = b.ternary(Ternary::Fma, minimum, maximum, half);
+        let rounded = b.unary(Un::Nearest, fused);
+        let floor = b.unary(Un::Floor, rounded);
+        let ceil = b.unary(Un::Ceil, floor);
+        let trunc = b.unary(Un::Trunc, ceil);
+        let slot = b.stack_slot(n32(bytes(ty)), 2);
+        b.stack_store(trunc, slot, 0);
+        let reloaded = b.stack_load(ty, slot, 0);
+        let cond = b.fcmp(FloatCc::Ule, value, minimum);
+        let selected = b.ternary(Ternary::Select, cond, reloaded, value);
+        let bits = b.convert(Cv::FcvtToSintSat, TY_I64, selected);
+        let result = b.convert(Cv::FcvtFromSint, ty, bits);
+        emitted(sink b, result, target)
+    }
+
+    fn test_rv64gc_float_instructions() -> bool {
+        let single = float_chain(TY_F32, BareTarget::Rv64Linux);
+        let double = float_chain(TY_F64, BareTarget::Rv64Linux);
+        // Independent instruction words for fa0, fa1 and fa2, in operand
+        // order. Check the unordered path and rounding mode as well.
+        let imac = float_chain(TY_F32, BareTarget::Rv64);
+        imac.len() == 0
+            && contains_word(in single, 0x60b50543)
+            && contains_word(in double, 0x62b50543)
+            && contains_word(in single, 0x28b50553)
+            && contains_word(in double, 0x2ab51553)
+            && contains_word(in double, 0xa2a52553)
+            && contains_word(in single, 0xc0253553)
+            && contains_word(in double, 0xc2252553)
+    }
+
+    fn test_lp64d_mixed_arguments_and_spills() -> bool {
+        let mut regs = Registers { gp: 0, fp: 0 };
+        let first = regs.take(TY_I64);
+        if first.float_reg || first.index != FIRST {
+            return false;
+        }
+        for k in 0..w(FLOAT_ARGUMENTS) {
+            let loc = regs.take(if k == 0 { TY_F32 } else { TY_F64 });
+            if !loc.float_reg || loc.index != n32(k) {
+                return false;
+            }
+        }
+        for k in 1..w(INTEGER_ARGUMENTS) {
+            let fallback = regs.take(TY_F32);
+            if fallback.float_reg || fallback.index != n32(k) {
+                return false;
+            }
+        }
+        let stack = regs.take(TY_F64);
+        !stack.float_reg && stack.index == INTEGER_ARGUMENTS
+    }
+
+    // Seven GPRs, eight FPRs, a split i128, then a spilled double.
+    // Exercise both sides of a call with the same signature.
+    fn test_lp64d_forward_split_and_float() -> bool {
+        let mut params = ChunkSeq::new[AbiParam]();
+        for k in 1..w(INTEGER_ARGUMENTS) {
+            params.push(AbiParam { ty: TY_I64, ext: Ext::Unextended });
+        }
+        let double = AbiParam { ty: TY_F64, ext: Ext::Unextended };
+        for k in 0..w(FLOAT_ARGUMENTS) {
+            params.push(double);
+        }
+        params.push(AbiParam { ty: TY_I128, ext: Ext::Unextended });
+        params.push(double);
+        let count = n32(params.len());
+        let mut returns = ChunkSeq::new[AbiParam]();
+        returns.push(double);
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: count, r0: count, rn: 1 };
+        params.push(double);
+        let mut b = new_builder(sig, in params.as_slice());
+        let _ = params.pop();
+        let callee = b.import_function(
+            1,
+            CC_SYSTEM_V,
+            in params.as_slice(),
+            in returns.as_slice(),
+            true
+        );
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let mut args = ChunkSeq::new[u32]();
+        for k in 0..w(count) {
+            args.push(b.block_param(entry, n32(k)));
+        }
+        let _ = b.call(callee, in args.as_slice());
+        let result = b.inst_result(FIRST);
+        let code = emitted(sink b, result, BareTarget::Rv64Linux);
+        // ld a0,0(s0), ld a0,8(s0), sd a0,0(sp), sd a0,8(sp)
+        contains_word(in code, 0x00043503)
+            && contains_word(in code, 0x00843503)
+            && contains_word(in code, 0x00a13023)
+            && contains_word(in code, 0x00a13423)
+    }
+
+    // Regression for the signed rank and regression-bounds kernels in
+    // vesper-bench, a dev-dependency of the scalable serde tests.
+    fn test_rv64gc_wide_rank_arithmetic() -> bool {
+        let mut b = unary_builder(TY_I64);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let x = b.block_param(entry, FIRST);
+        let signed = b.convert(Cv::Sextend, TY_I128, x);
+        let unsigned = b.convert(Cv::Uextend, TY_I128, x);
+        let scaled = b.binary(Bin::Ishl, signed, x);
+        let rotated = b.binary(Bin::Rotl, scaled, x);
+        let centered = b.binary(Bin::Isub, rotated, unsigned);
+        let negative = b.icmp(IntCc::Slt, centered, unsigned);
+        let negated = b.unary(Un::Ineg, centered);
+        let magnitude = b.ternary(Ternary::Select, negative, negated, centered);
+        let product = b.binary(Bin::Imul, magnitude, unsigned);
+        let low = b.isplit(product);
+        let high = b.inst_result(SECOND);
+        let pair = b.iconcat(high, low);
+        let reduced = b.convert(Cv::Ireduce, TY_I64, pair);
+        let leading = b.unary(Un::Clz, reduced);
+        let trailing = b.unary(Un::Ctz, leading);
+        let count = b.unary(Un::Popcnt, trailing);
+        let code = emitted(sink b, count, BareTarget::Rv64Linux);
+        // mulhu a4,a0,a2 and sltu a4,a0,a2 (the subtraction borrow).
+        contains_word(in code, 0x02c53733) && contains_word(in code, 0x00c53733)
+    }
+
     fn unsigned_division(ty: u32, divisor: u64) -> ChunkSeq[u8] {
         let mut b = unary_builder(ty);
         let entry = b.create_block();
@@ -1413,9 +2332,9 @@ test {
     fn narrow_division(ty: u32, max: u64) -> bool {
         // All ones must divide as the unsigned lane maximum. An immediate
         // with only a bit above the lane must take the zero-divisor trap.
-        let negative = unsigned_division(ty, wrapping_sub(0, 1));
+        let negative = unsigned_division(ty, 0 -% 1);
         let maximum = unsigned_division(ty, max);
-        let overflowed = unsigned_division(ty, wrapping_add(max, 1));
+        let overflowed = unsigned_division(ty, max +% 1);
         let zero = unsigned_division(ty, 0);
         same_code(in negative, in maximum)
             && same_code(in overflowed, in zero)
