@@ -1711,7 +1711,11 @@ fn aarch64_uses_callee_saved_registers_for_values_live_across_calls() {
     assert_eq!(paired[results + 1], MOV_X1_X20);
     assert!(paired[results + 2..].contains(&LDP_X19_X20_SP));
 
-    const LOCAL_BYTES_WITH_NO_ROOM_FOR_CALLEE_SAVES: u64 = 3952;
+    // The frame limit less the 144 bytes of call-save slots: one callee-saved
+    // register pair more would not fit.
+    const FRAME_LIMIT: u64 = 32768;
+    const CALL_SAVE_BYTES: u64 = 144;
+    const LOCAL_BYTES_WITH_NO_ROOM_FOR_CALLEE_SAVES: u64 = FRAME_LIMIT - CALL_SAVE_BYTES;
     let large_frame = code(&[
         2,
         0,
@@ -2514,10 +2518,16 @@ fn aarch64_recreates_spilled_constants_with_one_instruction() {
 #[test]
 fn aarch64_spills_live_values_and_limits_the_combined_frame() {
     const LIVE_VALUES: u64 = 20;
-    const FULL_FRAME_BYTES: u64 = 4096;
+    const PAGE_FRAME_BYTES: u64 = 4096;
+    const FRAME_LIMIT: u64 = 32768;
     const SLOT_ALIGNMENT: u64 = 16;
     const SUB_SP_64: u32 = 0xd101_03ff;
     const ADD_SP_64: u32 = 0x9101_03ff;
+    // SUB and ADD of SP by a shifted immediate, whatever the page count.
+    const SHIFTED_IMMEDIATE_MASK: u32 = 0xffc0_03ff;
+    const SUB_SP_PAGES: u32 = 0xd140_03ff;
+    const ADD_SP_PAGES: u32 = 0x9140_03ff;
+    const STR_XZR_SP: u32 = 0xf900_03ff;
     const STR_X12_SP: u32 = 0xf900_03ec;
     const LDR_X14_SP: u32 = 0xf940_03ee;
     const MULTIWORD_CONSTANT: u64 = 0x1234_5678_9abc_def0;
@@ -2553,7 +2563,23 @@ fn aarch64_spills_live_values_and_limits_the_combined_frame() {
     assert!(words.ends_with(&[ADD_SP_64, RET]));
     assert!(words.contains(&STR_X12_SP));
     assert!(words.contains(&LDR_X14_SP));
-    assert!(binding::aarch64_integer_leaf(&packet(FULL_FRAME_BYTES)).is_empty());
+    // A page of explicit frame and the spills past it take several pages: the
+    // frame is allocated in whole pages and each page is probed in order.
+    let code = binding::aarch64_integer_leaf(&packet(PAGE_FRAME_BYTES));
+    let (words, remainder) = code.as_chunks::<{ size_of::<u32>() }>();
+    assert!(remainder.is_empty());
+    let words: Vec<_> = words.iter().copied().map(u32::from_le_bytes).collect();
+    assert_eq!(
+        words.first().map(|word| word & SHIFTED_IMMEDIATE_MASK),
+        Some(SUB_SP_PAGES)
+    );
+    assert_eq!(words.last(), Some(&RET));
+    assert_eq!(
+        words[words.len() - 2] & SHIFTED_IMMEDIATE_MASK,
+        ADD_SP_PAGES
+    );
+    assert!(words.contains(&STR_XZR_SP));
+    assert!(binding::aarch64_integer_leaf(&packet(FRAME_LIMIT)).is_empty());
 }
 
 #[test]

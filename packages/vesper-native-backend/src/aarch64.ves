@@ -78,7 +78,7 @@ const SPILL_RESULT: u32 = 12;
 const SPILL_LEFT: u32 = 13;
 const SPILL_RIGHT: u32 = 14;
 const SPILL_THIRD: u32 = 15;
-const ENCODING_ATTEMPTS: u64 = 5;
+const ENCODING_ATTEMPTS: u64 = 6;
 const SCRATCH: u32 = 16;
 const SECOND_SCRATCH: u32 = 17;
 const FP_LEFT: u32 = 16;
@@ -112,8 +112,15 @@ pub const ARM64_GOT_PAGE: u64 = 6;
 pub const ARM64_GOT_LOAD: u64 = 7;
 pub const ARM64_FUNCTION_GOT_PAGE: u64 = 8;
 pub const ARM64_FUNCTION_GOT_LOAD: u64 = 9;
-// Larger frames need to probe the stack at least once per base page.
-const MAX_FRAME_BYTES: u64 = 4096;
+// Every frame slot of a frame this size is reachable with a scaled 12-bit
+// immediate, so no scratch register is needed to address it.
+const MAX_FRAME_BYTES: u64 = 32768;
+// The incoming and outgoing stack argument areas stay within one page.
+const MAX_ARGUMENT_BYTES: u64 = 4096;
+// Frames larger than a page touch each of their pages in order, and are
+// allocated in whole pages so that one shifted immediate allocates them.
+const FRAME_PAGE_BYTES: u64 = 4096;
+const NOP: u32 = 0xd503201f;
 const RETURN: u32 = 0xd65f03c0;
 const JUMP: u32 = 0x14000000;
 const BRANCH_AND_LINK: u32 = 0x94000000;
@@ -420,6 +427,8 @@ copy enum Retry {
     Allocate(Allocation),
     LongTables,
     WithoutCalleeRegisters,
+    // The prologue reserves one instruction per page of the final frame.
+    ProbeSlots(u64),
 }
 
 fn sh(value: u32, amount: u32) -> u32 {
@@ -582,6 +591,45 @@ fn arithmetic_immediate(amount: u64) -> Option[u32] {
         return Option::Some(IMM12_SCALED | sh(wrapping_u32(scaled), IMM12_SHIFT));
     }
     Option::None
+}
+
+// The bytes a frame of this size allocates: a size an immediate cannot hold
+// rounds up to whole pages.
+fn allocation_size(bytes: u64) -> u64 {
+    if bytes <= IMM12_MASK {
+        bytes
+    } else {
+        align_up(bytes, FRAME_PAGE_BYTES)
+    }
+}
+
+// SP plus an offset the 12-bit immediate cannot hold alone: the whole pages
+// with a shifted immediate, then the rest.
+fn stack_offset_address(inout r#out: ChunkSeq[u8], dest: u32, offset: u64) {
+    match arithmetic_immediate(offset) {
+        Option::Some(encoded) => {
+            push32(inout r#out, ADD_IMM | encoded | sh(SP, RN_SHIFT) | dest);
+        },
+        Option::None => {
+            let pages = arithmetic_immediate(offset & ~IMM12_MASK).unwrap_or(0);
+            push32(inout r#out, ADD_IMM | pages | sh(SP, RN_SHIFT) | dest);
+            let rest = arithmetic_immediate(offset & IMM12_MASK).unwrap_or(0);
+            push32(inout r#out, ADD_IMM | rest | sh(dest, RN_SHIFT) | dest);
+        },
+    };
+}
+
+// STR XZR at an offset from SP, which touches the page holding it.
+fn probe_instruction(offset: u64) -> u32 {
+    let scale = trailing_zeros_u64(HOME_WORD_BYTES);
+    let addressing = memory_immediate(HOME_WORD_BYTES, scale, wrapping_i64(offset)).unwrap_or(0);
+    addressing | sh(scale, MEMORY_SIZE_SHIFT) | sh(SP, RN_SHIFT) | ZERO
+}
+
+// Probe offset of the page `index` pages below the top of a frame, so the
+// pages are touched in the order the stack grows through them.
+fn probe_offset(size: u64, index: u64) -> u64 {
+    wrapping_sub(size, wrapping_mul(wrapping_add(index, 1), FRAME_PAGE_BYTES))
 }
 
 fn comparison_width(op: u64) -> u64 {
@@ -1312,7 +1360,7 @@ fn call_argument(op: u64) -> bool {
 fn stack_argument_fits(offset: u64, width: u64) -> bool {
     let bytes = width / BYTE_BITS;
     scalar_width(width)
-        && offset <= wrapping_sub(MAX_FRAME_BYTES, bytes)
+        && offset <= wrapping_sub(MAX_ARGUMENT_BYTES, bytes)
         && (offset & wrapping_sub(bytes, 1)) == 0
 }
 
@@ -3276,6 +3324,7 @@ fn encode_target_program(
     let mut allocation = Allocation::RegisterHomes;
     let mut long_tables = false;
     let mut use_callee_registers = true;
+    let mut probe_slots: u64 = 0;
     for attempt in 0..ENCODING_ATTEMPTS {
         let mut retry: Option[Retry] = Option::None;
         let mut references = ChunkSeq::new[u64]();
@@ -3285,6 +3334,7 @@ fn encode_target_program(
             allocation,
             long_tables,
             use_callee_registers,
+            probe_slots,
             allow_relocations,
             darwin,
             inout retry,
@@ -3296,6 +3346,7 @@ fn encode_target_program(
             Option::Some(Retry::Allocate(next)) => allocation = next,
             Option::Some(Retry::LongTables) => long_tables = true,
             Option::Some(Retry::WithoutCalleeRegisters) => use_callee_registers = false,
+            Option::Some(Retry::ProbeSlots(pages)) => probe_slots = pages,
             Option::None => {
                 if code.len() != 0 {
                     relocations.extend(in references.as_slice());
@@ -3316,6 +3367,7 @@ fn encode_pass(
     allocation: Allocation,
     long_tables: bool,
     use_callee_registers: bool,
+    probe_slots: u64,
     allow_relocations: bool,
     darwin: bool,
     inout retry: Option[Retry],
@@ -3449,7 +3501,7 @@ fn encode_pass(
     let mut pending_arguments: u64 = 0;
     let mut pending_float_arguments: u64 = 0;
     let mut pending_stack_arguments: u64 = 0;
-    let mut stack_limit: u64 = MAX_FRAME_BYTES;
+    let mut stack_limit: u64 = MAX_ARGUMENT_BYTES;
     let mut outgoing_bytes: u64 = 0;
     let mut address_folds = ChunkSeq::new[AddressFold]();
     let mut needs_call_pair = false;
@@ -3548,7 +3600,7 @@ fn encode_pass(
             pending_arguments = r.right;
             pending_float_arguments = r.extra & CALL_FLOAT_MASK;
             pending_stack_arguments = call_stack_count(r.extra);
-            stack_limit = MAX_FRAME_BYTES;
+            stack_limit = MAX_ARGUMENT_BYTES;
             call_end = value;
         }
         let n = match operands(in r, returns) {
@@ -3840,11 +3892,25 @@ fn encode_pass(
         }
         return r#out;
     }
-    let adjustment = arithmetic_immediate(frame_bytes).unwrap_or(0);
+    let frame_size = allocation_size(frame_bytes);
+    let adjustment = arithmetic_immediate(frame_size).unwrap_or(0);
+    let mut probe_at: u64 = 0;
     if spill_mode || adjustment != 0 {
         push32(inout r#out, stack_adjust(SUB_IMM, adjustment));
         if record {
-            cfi_event(inout events, EVENT_ENTER, r#out.len(), frame_bytes, 0);
+            cfi_event(inout events, EVENT_ENTER, r#out.len(), frame_size, 0);
+        }
+        // The frame is already allocated, so these pages lie within it.
+        if spill_mode {
+            // The final size is patched in with the slots' probes.
+            probe_at = r#out.len();
+            for slot in 0..probe_slots {
+                push32(inout r#out, NOP);
+            }
+        } else if frame_size > FRAME_PAGE_BYTES {
+            for page in 0..(frame_size / FRAME_PAGE_BYTES) {
+                push32(inout r#out, probe_instruction(probe_offset(frame_size, page)));
+            }
         }
     }
     if has_calls {
@@ -3864,8 +3930,7 @@ fn encode_pass(
                 frame_record
             );
         }
-        let displacement = arithmetic_immediate(frame_record).unwrap_or(0);
-        push32(inout r#out, ADD_IMM | displacement | sh(SP, RN_SHIFT) | FRAME_POINTER);
+        stack_offset_address(inout r#out, FRAME_POINTER, frame_record);
     }
     frame_registers_with_events(inout r#out, in callee, false, record, inout events);
     let register_mask = if spill_mode {
@@ -4535,7 +4600,7 @@ fn encode_pass(
                 push32(inout r#out, ADD_IMM | sh(SP, RN_SHIFT) | SECOND_SCRATCH);
                 memory(inout r#out, true, r.extra, SECOND_SCRATCH, dest, r.left);
             } else {
-                memory(inout r#out, true, r.extra, SP, dest, wrapping_add(frame_bytes, r.left));
+                memory(inout r#out, true, r.extra, SP, dest, wrapping_add(frame_size, r.left));
             }
         } else if r.op == STACK_POINTER {
             push32(inout r#out, ADD_IMM | sh(SP, RN_SHIFT) | dest);
@@ -4547,8 +4612,7 @@ fn encode_pass(
                 stack_displacement(in frame, in r).unwrap_or(0)
             );
             if r.op == STACK_ADDRESS {
-                let encoded = arithmetic_immediate(displacement).unwrap_or(0);
-                push32(inout r#out, ADD_IMM | encoded | sh(SP, RN_SHIFT) | dest);
+                stack_offset_address(inout r#out, dest, displacement);
             } else if home != UNASSIGNED {
                 rrr(inout r#out, ORR_REG, dest, ZERO, home);
             } else {
@@ -4630,10 +4694,27 @@ fn encode_pass(
         );
     }
     if spill_mode {
-        let size = align_up(
+        let size = allocation_size(align_up(
             wrapping_add(frame_bytes, wrapping_mul(spills.len(), HOME_WORD_BYTES)),
             STACK_ALIGNMENT
-        );
+        ));
+        let pages = size / FRAME_PAGE_BYTES;
+        if pages > 1 {
+            if probe_slots < pages {
+                // A second pass reserves the instructions that probe each page.
+                if probe_slots == 0 {
+                    retry = Option::Some(Retry::ProbeSlots(pages));
+                }
+                return ChunkSeq::new[u8]();
+            }
+            for page in 0..pages {
+                write_instruction(
+                    inout r#out,
+                    wrapping_add(probe_at, wrapping_mul(page, INSTRUCTION_BYTES)),
+                    probe_instruction(probe_offset(size, page))
+                );
+            }
+        }
         let adjusted = arithmetic_immediate(size).unwrap_or(0);
         write_instruction(inout r#out, 0, stack_adjust(SUB_IMM, adjusted));
         if record {

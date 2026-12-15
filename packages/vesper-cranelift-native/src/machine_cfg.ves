@@ -45,7 +45,29 @@ pub struct Program {
     fallback_relocations: bool,
     // Where a declined lowering stopped: the instruction, or NONE.
     failed: u32,
+    // Which check declined a lowering that names no instruction (a
+    // DECLINE_* code), or DECLINE_NONE.
+    reason: u64,
 }
+
+// Why `integer_program` declined without naming an instruction, so a port
+// builder can tell the checks apart.
+pub const DECLINE_NONE: u64 = 0;
+pub const DECLINE_CONVENTION: u64 = 1;
+pub const DECLINE_AARCH64_ARGUMENTS: u64 = 2;
+pub const DECLINE_WINDOWS_ARGUMENTS: u64 = 3;
+pub const DECLINE_X86_ARGUMENTS: u64 = 4;
+pub const DECLINE_RETURN_CELLS: u64 = 5;
+pub const DECLINE_NO_BLOCK: u64 = 6;
+pub const DECLINE_TAIL_SHAPE: u64 = 7;
+pub const DECLINE_SLOT_ALIGNMENT: u64 = 8;
+pub const DECLINE_ENTRY_VALUES: u64 = 9;
+pub const DECLINE_TAIL_BLOCK: u64 = 10;
+pub const DECLINE_TAIL_CALL: u64 = 11;
+pub const DECLINE_LABELED_CFG: u64 = 12;
+pub const DECLINE_EXIT_SHAPE: u64 = 13;
+pub const DECLINE_HOSTED_AARCH64_CONVENTION: u64 = 14;
+pub const DECLINE_HOSTED_CONVENTION: u64 = 15;
 
 pub fn no_program() -> Program {
     Program {
@@ -55,12 +77,19 @@ pub fn no_program() -> Program {
         has_fallback: false,
         fallback: ChunkSeq::new[u64](),
         fallback_relocations: false,
-        failed: NONE
+        failed: NONE,
+        reason: DECLINE_NONE
     }
 }
 
-fn declined(in m: Machine) -> Program {
+pub fn no_program_at(reason: u64) -> Program {
     let mut p = no_program();
+    p.reason = reason;
+    p
+}
+
+fn declined_at(in m: Machine, reason: u64) -> Program {
+    let mut p = no_program_at(reason);
     p.failed = m.failed;
     p
 }
@@ -73,7 +102,8 @@ fn one_program(in words: ChunkSeq[u64], relocations: bool) -> Program {
         has_fallback: false,
         fallback: ChunkSeq::new[u64](),
         fallback_relocations: false,
-        failed: NONE
+        failed: NONE,
+        reason: DECLINE_NONE
     }
 }
 
@@ -1199,7 +1229,7 @@ fn prefix_of(in words: ChunkSeq[u64], n: u64) -> ChunkSeq[u64] {
 // program with `ok` false when the lowering declines.
 pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) -> Program {
     if f.sig.cc != convention {
-        return no_program();
+        return no_program_at(DECLINE_CONVENTION);
     }
     let tail = convention == CC_TAIL;
     let mut entry = no_layout();
@@ -1207,7 +1237,7 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
     if t.aarch64 {
         entry = aarch64_arguments(in f, NONE, convention);
         if !entry.ok || (tail && layout_has_stack(in entry)) {
-            return no_program();
+            return no_program_at(DECLINE_AARCH64_ARGUMENTS);
         }
         has_entry = true;
     }
@@ -1217,12 +1247,12 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
     } else if convention == CC_WINDOWS {
         arity = windows_argument_cells(in f, NONE);
         if arity == ABSENT {
-            return no_program();
+            return no_program_at(DECLINE_WINDOWS_ARGUMENTS);
         }
     } else {
         let (cells, floats) = x86_argument_cells(in f, NONE);
         if cells == ABSENT {
-            return no_program();
+            return no_program_at(DECLINE_X86_ARGUMENTS);
         }
         arity = cells;
     }
@@ -1231,15 +1261,15 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
     if !float_return {
         return_cells = integer_return_cells(in f, NONE);
         if return_cells == ABSENT {
-            return no_program();
+            return no_program_at(DECLINE_RETURN_CELLS);
         }
     }
     let block = f.first_block();
     if block == NONE {
-        return no_program();
+        return no_program_at(DECLINE_NO_BLOCK);
     }
     if tail && ((!t.aarch64 && arity > GP_REGISTER_ARGUMENTS) || f.next_block(block) != NONE) {
-        return no_program();
+        return no_program_at(DECLINE_TAIL_SHAPE);
     }
     let mut m = Machine {
         t: t,
@@ -1260,7 +1290,7 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
     for k in 0..f.slots.len() {
         let s = f.slots.try_get(k).unwrap_or(self::func::SlotData { size: 0, align_shift: 0 });
         if s.align_shift >= ALIGN_SHIFT_LIMIT {
-            return declined(in m);
+            return declined_at(in m, DECLINE_SLOT_ALIGNMENT);
         }
         let declared = m.append(OP_STACK_SLOT, w(s.size), wrapping_shl_u64(1, s.align_shift), 0);
     }
@@ -1268,18 +1298,18 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
     let prefix = m.words.len();
     let mut values = new_values(f.nvalues());
     if !entry_values(inout m, in f, block, inout values) {
-        return declined(in m);
+        return declined_at(in m, DECLINE_ENTRY_VALUES);
     }
     if tail {
         let terminator = emit_block(inout m, in f, block, inout values);
         if terminator == NONE {
-            return declined(in m);
+            return declined_at(in m, DECLINE_TAIL_BLOCK);
         }
         let row = f.inst(terminator);
         if row.cat != Cat::ReturnCall
             || !direct_call(inout m, in f, terminator, row.ent, inout values)
         {
-            return declined(in m);
+            return declined_at(in m, DECLINE_TAIL_CALL);
         }
         set_u64(inout m.words, RETURN_VALUE, NO_VALUE);
         return one_program(in m.words, true);
@@ -1308,11 +1338,11 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
             set_u64(inout m.words, RETURN_VALUE, NO_VALUE);
             m.relocations = false;
             if !labeled_cfg(inout m, in f, block) {
-                return declined(in m);
+                return declined_at(in m, DECLINE_LABELED_CFG);
             }
             return one_program(in m.words, m.relocations);
         }
-        return declined(in m);
+        return declined_at(in m, DECLINE_EXIT_SHAPE);
     }
     let linear = copy_u64s(in m.words);
     let linear_relocations = m.relocations;
@@ -1330,7 +1360,8 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
                 has_fallback: true,
                 fallback: linear,
                 fallback_relocations: linear_relocations,
-                failed: NONE
+                failed: NONE,
+                reason: DECLINE_NONE
             };
         }
     }
@@ -1361,7 +1392,7 @@ pub fn hosted_program(in f: Func, t: Target, in decls: Decls) -> Program {
     let cc = f.sig.cc;
     if t.aarch64 {
         if cc != CC_SYSTEM_V && cc != CC_APPLE_AARCH64 && cc != CC_TAIL {
-            return no_program();
+            return no_program_at(DECLINE_HOSTED_AARCH64_CONVENTION);
         }
         return integer_program(in f, t, in decls, cc);
     }
@@ -1369,7 +1400,7 @@ pub fn hosted_program(in f: Func, t: Target, in decls: Decls) -> Program {
         return windows_program(in f, t, in decls);
     }
     if cc != CC_SYSTEM_V && cc != CC_TAIL {
-        return no_program();
+        return no_program_at(DECLINE_HOSTED_CONVENTION);
     }
     integer_program(in f, t, in decls, cc)
 }
