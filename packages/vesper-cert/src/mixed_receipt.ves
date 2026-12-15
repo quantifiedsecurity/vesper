@@ -10,16 +10,16 @@ use self::euf::valid_term_dag;
 use self::lrat_binary::{check_rup, MAX_BYTES};
 use self::theory::{Terms, Lemma as EufLemma};
 
-use self::receipt_words::{read_word, write_word, WORD_BYTES};
-const LINK_WORDS: u64 = 3;
+use self::receipt_words::{read_word, WORD_BYTES};
+pub const LINK_WORDS: u64 = 3;
 const EUF_LEMMA_FIELDS: u64 = 6;
 const INTEGER_LEMMA_FIELDS: u64 = 3;
 const MAX_DERIVATION_TERMS: u64 = 64;
 const MAX_DERIVATION_EDGES: u64 = 512;
-const MAX_DERIVATION_ROWS: u64 = 512;
+pub const MAX_DERIVATION_ROWS: u64 = 512;
 const MAX_DERIVATION_COLUMNS: u64 = 64;
 const MAX_DERIVATION_LITERALS: u64 = 4096;
-const ROWS_PER_ARRANGEMENT: u64 = 3;
+pub const ROWS_PER_ARRANGEMENT: u64 = 3;
 
 pub struct Query {
     pub literals: ChunkSeq[u64],
@@ -64,14 +64,6 @@ fn copy_query(in query: Query) -> Query {
     }
 }
 
-fn spend(inout budget: u64, cost: u64) -> bool {
-    if cost > budget {
-        return false;
-    }
-    budget = wrapping_sub(budget, cost);
-    true
-}
-
 fn append_row(inout query: Query, kind: u64, left: u64, right: u64, a: u64, b: u64) {
     query.kinds.push(kind);
     query.terms.atom_left.push(left);
@@ -87,41 +79,7 @@ fn append_row(inout query: Query, kind: u64, left: u64, right: u64, a: u64, b: u
     }
 }
 
-fn propose_pair(
-    in query: Query,
-    inout seen: ChunkSeq[Pair],
-    left: u64,
-    right: u64,
-    inout budget: u64
-) -> bool {
-    if left == right {
-        return true;
-    }
-    let first = if left < right { left } else { right };
-    let second = if left < right { right } else { left };
-    if query.term_columns.try_get(first).unwrap_or(Option::None) == Option::None
-        || query.term_columns.try_get(second).unwrap_or(Option::None) == Option::None
-    {
-        return true;
-    }
-    if !spend(inout budget, seen.len()) {
-        return false;
-    }
-    for pair in seen {
-        if pair.first == first && pair.second == second {
-            return true;
-        }
-    }
-    if seen.len() >= wrapping_sub(MAX_DERIVATION_ROWS, query.kinds.len()) / ROWS_PER_ARRANGEMENT
-        || !spend(inout budget, wrapping_mul(ROWS_PER_ARRANGEMENT, query.atoms.columns))
-    {
-        return false;
-    }
-    seen.push(Pair { first: first, second: second });
-    true
-}
-
-fn valid_original(in query: Query) -> bool {
+pub fn valid_original(in query: Query) -> bool {
     let terms = query.terms.symbols.len();
     let rows = query.kinds.len();
     let columns = query.atoms.columns;
@@ -151,49 +109,6 @@ fn valid_original(in query: Query) -> bool {
     true
 }
 
-// Enumerate suggestions in stable cache order. This search can decline a proof;
-// its output is checked independently against the immutable original query.
-// @verify ensures match result { Option::Some(_) => !(!valid_original(in query)), Option::None =>
-// @verify     true, }
-pub fn propose_arrangements(in query: Query, budget: u64) -> Option[ChunkSeq[Pair]] {
-    if !valid_original(in query) {
-        return Option::None;
-    }
-    let terms = query.terms.symbols.len();
-    let mut seen = ChunkSeq::new[Pair]();
-    let mut remaining = budget;
-    for a in 0..terms {
-        let start_a = query.terms.offsets.try_get(a)?;
-        let arity = wrapping_sub(query.terms.offsets.try_get(wrapping_add(a, 1))?, start_a);
-        for b in 0..a {
-            if !spend(inout remaining, 1) {
-                return Option::None;
-            }
-            if query.terms.symbols.try_get(a) != query.terms.symbols.try_get(b) {
-                continue;
-            }
-            let start_b = query.terms.offsets.try_get(b)?;
-            let arity_b = wrapping_sub(query.terms.offsets.try_get(wrapping_add(b, 1))?, start_b);
-            if arity != arity_b {
-                continue;
-            }
-            if !spend(inout remaining, arity)
-                || !propose_pair(in query, inout seen, a, b, inout remaining)
-            {
-                return Option::None;
-            }
-            for i in 0..arity {
-                let child_a = query.terms.children.try_get(wrapping_add(start_a, i))?;
-                let child_b = query.terms.children.try_get(wrapping_add(start_b, i))?;
-                if !propose_pair(in query, inout seen, child_a, child_b, inout remaining) {
-                    return Option::None;
-                }
-            }
-        }
-    }
-    Option::Some(seen)
-}
-
 // An arbitrary proposal may introduce definitions only. It cannot change any
 // original atom or clause. Validate all input literals before adding fresh IDs.
 // @verify ensures match result { Option::Some(_) => !(!valid_original(in query) || pairs.len() ==
@@ -215,13 +130,6 @@ pub fn extend_arrangements(in query: Query, in pairs: ChunkSeq[Pair]) -> Option[
         append_row(inout expanded, INTEGER_ATOM, pair.second, pair.first, b, a);
     }
     Option::Some(expanded)
-}
-
-// @verify ensures match result { Option::Some(_) => match propose_arrangements(in query, budget) {
-// @verify     Option::Some(_) => true, Option::None => false, }, Option::None => true, }
-pub fn derive_arrangements(in query: Query, budget: u64) -> Option[Query] {
-    let pairs = propose_arrangements(in query, budget)?;
-    extend_arrangements(in query, in pairs)
 }
 
 // @verify ensures match result { Option::Some(_) => match extend(in query.literals, in
@@ -256,95 +164,6 @@ pub fn database(
         in order_kinds,
         in order_indices
     )
-}
-
-fn fits(in data: ChunkSeq[u8], bytes: u64) -> bool {
-    bytes <= wrapping_sub(MAX_BYTES, data.len())
-}
-
-fn has_words(in data: ChunkSeq[u8], count: u64) -> bool {
-    count < wrapping_sub(MAX_BYTES, data.len()) / WORD_BYTES
-}
-
-fn write_words(inout data: ChunkSeq[u8], in values: ChunkSeq[u64]) -> bool {
-    if !has_words(in data, values.len()) {
-        return false;
-    }
-    write_word(inout data, values.len());
-    for value in values {
-        write_word(inout data, value);
-    }
-    true
-}
-
-fn write_signed(inout data: ChunkSeq[u8], in values: ChunkSeq[i64]) -> bool {
-    if !has_words(in data, values.len()) {
-        return false;
-    }
-    write_word(inout data, values.len());
-    for value in values {
-        write_word(inout data, wrapping_u64(value));
-    }
-    true
-}
-
-// Lengths count elements rather than bytes. The trailing binary LRAT stream
-// is delimited by the enclosing receipt and must itself replay in full.
-// @verify ensures match result { Option::Some(_) => match checked_mul_u64(links.len(), LINK_WORDS)
-// @verify     { Option::Some(_) => true, Option::None => false, }, Option::None => true, }
-pub fn encode(
-    in links: ChunkSeq[Link],
-    in euf: ChunkSeq[EufLemma],
-    in integer: ChunkSeq[IntegerLemma],
-    in order_kinds: ChunkSeq[u64],
-    in order_indices: ChunkSeq[u64],
-    in lrat: Slice[u8]
-) -> Option[ChunkSeq[u8]] {
-    let mut data = ChunkSeq::new[u8]();
-    if !has_words(in data, checked_mul_u64(links.len(), LINK_WORDS)?) {
-        return Option::None;
-    }
-    write_word(inout data, links.len());
-    for link in links {
-        write_word(inout data, link.equality);
-        write_word(inout data, link.forward);
-        write_word(inout data, link.reverse);
-    }
-    if !fits(in data, WORD_BYTES) {
-        return Option::None;
-    }
-    write_word(inout data, euf.len());
-    for lemma in euf {
-        if !write_words(inout data, in lemma.clause)
-            || !write_words(inout data, in lemma.rules)
-            || !write_words(inout data, in lemma.left)
-            || !write_words(inout data, in lemma.right)
-            || !write_words(inout data, in lemma.ref_a)
-            || !write_words(inout data, in lemma.ref_b)
-        {
-            return Option::None;
-        }
-    }
-    if !fits(in data, WORD_BYTES) {
-        return Option::None;
-    }
-    write_word(inout data, integer.len());
-    for lemma in integer {
-        if !write_words(inout data, in lemma.clause)
-            || !write_signed(inout data, in lemma.divisors)
-            || !write_signed(inout data, in lemma.multipliers)
-        {
-            return Option::None;
-        }
-    }
-    if !write_words(inout data, in order_kinds)
-        || !write_words(inout data, in order_indices)
-        || !fits(in data, lrat.len())
-    {
-        return Option::None;
-    }
-    data.extend(in lrat);
-    Option::Some(data)
 }
 
 fn count(in data: Slice[u8], inout pos: u64, entry_words: u64) -> Option[u64] {

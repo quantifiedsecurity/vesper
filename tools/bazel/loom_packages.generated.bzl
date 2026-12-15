@@ -34,6 +34,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-cas-fs",
     "packages/vesper-cas-store",
     "packages/vesper-cert",
+    "packages/vesper-cert-writer",
     "packages/vesper-check-collect",
     "packages/vesper-check-core-typing",
     "packages/vesper-check-data",

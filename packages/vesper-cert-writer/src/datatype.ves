@@ -1,0 +1,88 @@
+// Write the datatype receipt payload that `@vesper/cert::datatype_receipt`
+// checks. Only proof evidence goes into the receipt.
+use @vesper/cert::datatype::{Arena, Clash, Proof, Rule, MAX_ATOMS, MAX_TERMS};
+use @vesper/cert::datatype_receipt::{
+    CONGRUENCE, PROJECTION, CONSTRUCTOR_CLASH, NEGATIVE_ATOM, CYCLE
+};
+use @vesper/cert::datatype_theory::{Lemma, MAX_LEMMAS};
+use @vesper/cert::lrat_binary::MAX_BYTES;
+use self::words::write_word;
+
+fn write_proof(inout data: ChunkSeq[u8], in proof: Proof, terms: u64) -> bool {
+    if proof.steps.len() >= terms {
+        return false;
+    }
+    write_word(inout data, proof.steps.len());
+    for step in proof.steps {
+        match step.rule {
+            Rule::ApplyCongruence => {
+                write_word(inout data, CONGRUENCE);
+                write_word(inout data, step.a);
+                write_word(inout data, step.b);
+            },
+            Rule::ProjectField => {
+                write_word(inout data, PROJECTION);
+                write_word(inout data, step.a);
+                write_word(inout data, step.b);
+                write_word(inout data, step.field);
+            },
+        }
+    }
+    match proof.clash {
+        Clash::DistinctConstructors(a, b) => {
+            write_word(inout data, CONSTRUCTOR_CLASH);
+            write_word(inout data, a);
+            write_word(inout data, b);
+        },
+        Clash::NegativeAtom(atom) => {
+            write_word(inout data, NEGATIVE_ATOM);
+            write_word(inout data, atom);
+        },
+        Clash::InfiniteTerm(path) => {
+            if path.len() == 0 || path.len() > terms {
+                return false;
+            }
+            write_word(inout data, CYCLE);
+            write_word(inout data, path.len());
+            for edge in path {
+                write_word(inout data, edge.parent);
+                write_word(inout data, edge.field);
+            }
+        },
+    }
+    true
+}
+
+// One bounded lemma count, then each model (one byte per original arena
+// atom) and its proof. The remaining bytes are a complete binary LRAT stream
+// over the input clauses plus the checked lemmas' blocking clauses.
+// @verify ensures match result { Option::Some(_) => a.terms.symbols.len() <= MAX_TERMS
+// @verify     && a.terms.atom_left.len() <= MAX_ATOMS && lemmas.len() <= MAX_LEMMAS, Option::None => true, }
+pub fn encode(in a: Arena, in lemmas: ChunkSeq[Lemma], in lrat: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let terms = a.terms.symbols.len();
+    let atoms = a.terms.atom_left.len();
+    if terms > MAX_TERMS || atoms > MAX_ATOMS || lemmas.len() > MAX_LEMMAS {
+        return Option::None;
+    }
+    let mut data = ChunkSeq::new[u8]();
+    write_word(inout data, lemmas.len());
+    for lemma in lemmas {
+        if lemma.model.len() != atoms {
+            return Option::None;
+        }
+        for bit in lemma.model {
+            if bit > 1 {
+                return Option::None;
+            }
+            data.push(wrapping_u8(bit));
+        }
+        if !write_proof(inout data, in lemma.proof, terms) {
+            return Option::None;
+        }
+    }
+    if data.len() > MAX_BYTES || lrat.len() > wrapping_sub(MAX_BYTES, data.len()) {
+        return Option::None;
+    }
+    data.extend(in lrat);
+    Option::Some(data)
+}
