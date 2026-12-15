@@ -327,3 +327,26 @@ fn sgx_quote_mutations_never_panic() {
         }
     }
 }
+
+#[test]
+fn sgx_tcb_info_for_another_platform_is_refused() {
+    let q = quote();
+    let c = collateral();
+    let r = root();
+    let v = verify_sgx_collateral(&q, &c, &r, SGX_NOW).unwrap();
+    let mut info = SgxTcbInfo::parse(&c.tcb_info.body).unwrap();
+    info.pce_id[0] ^= 1;
+    assert_eq!(
+        vesper_aegis::sgx::evaluate_sgx_tcb(&v.quote, &v.pck, &info, &v.qe_identity),
+        Err(AttestError::CollateralMismatch {
+            what: "PCE-ID (PCK certificate vs TCB info)"
+        })
+    );
+    info.fmspc[0] ^= 1;
+    assert_eq!(
+        vesper_aegis::sgx::evaluate_sgx_tcb(&v.quote, &v.pck, &info, &v.qe_identity),
+        Err(AttestError::CollateralMismatch {
+            what: "FMSPC (PCK certificate vs TCB info)"
+        })
+    );
+}

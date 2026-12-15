@@ -468,9 +468,6 @@ const TD_QE_IDENTITY_ID: &str = "TD_QE";
 pub(crate) const SGX_TCB_INFO_ID: &str = "SGX";
 pub(crate) const SGX_QE_IDENTITY_ID: &str = "QE";
 
-/// The `id` prefix of a `tdxModuleIdentities` entry (`TDX_<major>`).
-const TDX_MODULE_ID_PREFIX: &str = "TDX_";
-
 /// TDX components 0 and 1 are covered by the module identity's own levels
 /// when `tdxModuleIdentities` is used.
 const TDX_MODULE_COMPONENTS: usize = 2;
@@ -1168,6 +1165,28 @@ pub(crate) fn push_unique(out: &mut Vec<String>, ids: &[String]) {
 }
 
 /// Check the QE report against the QE identity and return its level.
+/// Verdicts of `@vesper/aegis::intel_policy::intel_collateral_match`.
+const COLLATERAL_OK: u64 = 0;
+const COLLATERAL_FMSPC_MISMATCH: u64 = 1;
+
+/// The TCB info must be for the PCK certificate's own platform (FMSPC, then
+/// PCE-ID), decided by Vesper.
+pub(crate) fn check_collateral_match(
+    pck: &PckExtensions,
+    fmspc: &[u8; TDX_BYTES_FMSPC_LEN],
+    pce_id: &[u8; TDX_BYTES_PCEID_LEN],
+) -> Result<(), AttestError> {
+    match crate::port_binding::intel_collateral_match(&pck.fmspc, fmspc, &pck.pce_id, pce_id) {
+        COLLATERAL_OK => Ok(()),
+        COLLATERAL_FMSPC_MISMATCH => Err(AttestError::CollateralMismatch {
+            what: "FMSPC (PCK certificate vs TCB info)",
+        }),
+        _ => Err(AttestError::CollateralMismatch {
+            what: "PCE-ID (PCK certificate vs TCB info)",
+        }),
+    }
+}
+
 pub fn evaluate_qe(qe: &QeReportBody, identity: &QeIdentity) -> Result<IsvTcbLevel, AttestError> {
     const QE_OK: u64 = 0;
     const QE_ERR_MRSIGNER: u64 = 1;
@@ -1249,18 +1268,12 @@ fn evaluate_tdx_tcb_svn(
     tcb_info: &TdxTcbInfo,
     qe_identity: &QeIdentity,
 ) -> Result<TdxTcbEvaluation, AttestError> {
-    if pck.fmspc != tcb_info.fmspc {
-        return Err(AttestError::CollateralMismatch {
-            what: "FMSPC (PCK certificate vs TCB info)",
-        });
-    }
-    if pck.pce_id != tcb_info.pce_id {
-        return Err(AttestError::CollateralMismatch {
-            what: "PCE-ID (PCK certificate vs TCB info)",
-        });
-    }
+    check_collateral_match(pck, &tcb_info.fmspc, &tcb_info.pce_id)?;
     let major = tee[TEE_TCB_SVN_MAJOR];
-    let use_identities = major > 0 && !tcb_info.tdx_module_identities.is_empty();
+    let use_identities = crate::port_binding::intel_tdx_use_identities(
+        u64::from(major),
+        tcb_info.tdx_module_identities.len() as u64,
+    );
 
     // TDX module identity.
     let seam_attributes = quote.body.seam_attributes.to_le_bytes();
@@ -1270,11 +1283,12 @@ fn evaluate_tdx_tcb_svn(
     const QE_ERR_MRSIGNER: u64 = 1;
     const QE_ERR_ATTRIBUTES: u64 = 4;
     if use_identities {
-        let want = format!("{TDX_MODULE_ID_PREFIX}{major:02X}");
         let m = tcb_info
             .tdx_module_identities
             .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(&want))
+            .find(|m| {
+                crate::port_binding::intel_module_id_matches(m.id.as_bytes(), u64::from(major))
+            })
             .ok_or(AttestError::TcbLevelNotFound {
                 what: "TDX module identity for TEE_TCB_SVN[1]",
             })?;
@@ -1366,7 +1380,11 @@ fn evaluate_tdx_tcb_svn(
         .ok_or(AttestError::TcbLevelNotFound {
             what: "TDX platform TCB level",
         })?;
-    if !use_identities && level.tdx_components[TEE_TCB_SVN_MAJOR] != tee[TEE_TCB_SVN_MAJOR] {
+    if !crate::port_binding::intel_tdx_major_ok(
+        use_identities,
+        u64::from(level.tdx_components[TEE_TCB_SVN_MAJOR]),
+        u64::from(tee[TEE_TCB_SVN_MAJOR]),
+    ) {
         return Err(AttestError::CollateralMismatch {
             what: "TDX module major version (tdxtcbcomponents[1] vs TEE_TCB_SVN[1])",
         });

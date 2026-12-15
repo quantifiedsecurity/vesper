@@ -674,3 +674,73 @@ fn mutated_real_evidence_never_panics_and_never_verifies() {
         );
     }
 }
+
+/// A TCB info for another platform is refused, the FMSPC checked before the
+/// PCE-ID; TDX module identities are found by id without regard to case, and
+/// a platform level's module major must match when there are none.
+#[test]
+fn tdx_collateral_must_match_the_platform_and_module() {
+    let (quote, collateral) = dcap_qvl();
+    let v = verify_tdx_collateral(&quote, &collateral, &intel_root(), DCAP_QVL_NOW).unwrap();
+    let info = TdxTcbInfo::parse(&collateral.tcb_info.body).unwrap();
+    let qe = QeIdentity::parse(&collateral.qe_identity.body).unwrap();
+
+    let mut other = info.clone();
+    other.pce_id[0] ^= 1;
+    assert_eq!(
+        evaluate_tdx_tcb(&v.quote, &v.pck, &other, &qe),
+        Err(AttestError::CollateralMismatch {
+            what: "PCE-ID (PCK certificate vs TCB info)"
+        })
+    );
+    other.fmspc[0] ^= 1;
+    assert_eq!(
+        evaluate_tdx_tcb(&v.quote, &v.pck, &other, &qe),
+        Err(AttestError::CollateralMismatch {
+            what: "FMSPC (PCK certificate vs TCB info)"
+        })
+    );
+
+    // Module major 0 never consults the identities, even when listed.
+    let mut zero = v.quote.clone();
+    zero.body.tee_tcb_svn[1] = 0;
+    assert!(!info.tdx_module_identities.is_empty());
+    assert_eq!(
+        evaluate_tdx_tcb(&zero, &v.pck, &info, &qe)
+            .unwrap()
+            .module_status,
+        None
+    );
+
+    // Module major 1 finds `TDX_01` in any case, and not a malformed id.
+    let mut q = v.quote.clone();
+    q.body.tee_tcb_svn[1] = 1;
+    q.body.tee_tcb_svn[0] = 2;
+    let baseline = evaluate_tdx_tcb(&q, &v.pck, &info, &qe).unwrap();
+    assert_eq!(baseline.module_status, Some(TcbStatus::OutOfDate));
+    let mut lower = info.clone();
+    for m in &mut lower.tdx_module_identities {
+        m.id = m.id.to_ascii_lowercase();
+    }
+    assert_eq!(evaluate_tdx_tcb(&q, &v.pck, &lower, &qe).unwrap(), baseline);
+    let mut short = info.clone();
+    for m in &mut short.tdx_module_identities {
+        m.id = "TDX_1".to_owned();
+    }
+    assert!(matches!(
+        evaluate_tdx_tcb(&q, &v.pck, &short, &qe),
+        Err(AttestError::TcbLevelNotFound { .. })
+    ));
+
+    // Without identities the platform level's own module major must equal
+    // the quote's.
+    let mut bare = info.clone();
+    bare.tdx_module_identities.clear();
+    q.body.tee_tcb_svn[0] = u8::MAX;
+    assert_eq!(
+        evaluate_tdx_tcb(&q, &v.pck, &bare, &qe),
+        Err(AttestError::CollateralMismatch {
+            what: "TDX module major version (tdxtcbcomponents[1] vs TEE_TCB_SVN[1])"
+        })
+    );
+}

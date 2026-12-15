@@ -429,16 +429,7 @@ pub fn evaluate_sgx_tcb(
     tcb_info: &SgxTcbInfo,
     qe_identity: &QeIdentity,
 ) -> Result<TdxTcbEvaluation, AttestError> {
-    if pck.fmspc != tcb_info.fmspc {
-        return Err(AttestError::CollateralMismatch {
-            what: "FMSPC (PCK certificate vs TCB info)",
-        });
-    }
-    if pck.pce_id != tcb_info.pce_id {
-        return Err(AttestError::CollateralMismatch {
-            what: "PCE-ID (PCK certificate vs TCB info)",
-        });
-    }
+    crate::intel::check_collateral_match(pck, &tcb_info.fmspc, &tcb_info.pce_id)?;
     let level = tcb_info
         .levels
         .iter()

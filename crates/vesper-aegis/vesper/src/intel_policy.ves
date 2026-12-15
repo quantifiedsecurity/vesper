@@ -347,3 +347,125 @@ pub fn intel_evaluate_tdx_module(
     }
     QeEvalResult { status: QE_OK, level_idx: idx }
 }
+
+// ---------------------------------------------------------------------------
+// Which collateral belongs to a platform, and which TDX module identity
+// applies to a TEE_TCB_SVN (`src/intel.rs` evaluate_tdx_tcb_svn, `src/sgx.rs`
+// evaluate_sgx_tcb).
+
+// `intel_collateral_match` verdicts.
+pub const COLLATERAL_OK: u64 = 0;
+pub const COLLATERAL_FMSPC_MISMATCH: u64 = 1;
+pub const COLLATERAL_PCE_ID_MISMATCH: u64 = 2;
+
+// A TDX module identity id is `TDX_` followed by the major version as two
+// hex digits, compared without regard to ASCII case.
+const MODULE_ID_LEN: u64 = 6;
+const MODULE_ID_PREFIX_LEN: u64 = 4;
+const MODULE_ID_D_AT: u64 = 1;
+const MODULE_ID_X_AT: u64 = 2;
+const MODULE_ID_HI_DIGIT: u64 = 4;
+const MODULE_ID_LO_DIGIT: u64 = 5;
+const ASCII_LOWER_Z: u64 = 122;
+const ASCII_CASE_BIT: u64 = 32;
+const ASCII_UPPER_T: u64 = 84;
+const ASCII_UPPER_D: u64 = 68;
+const ASCII_UPPER_X: u64 = 88;
+const ASCII_UNDERSCORE: u64 = 95;
+const LOW_NIBBLE_MASK: u64 = 15;
+
+fn bytes_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let n = a.len();
+    for i in 0..n {
+        let av = match a.try_get(i) {
+            Some(v) => v,
+            None => return false
+        };
+        let bv = match b.try_get(i) {
+            Some(v) => v,
+            None => return false
+        };
+        if av != bv {
+            return false;
+        }
+    }
+    true
+}
+
+// The TCB info must be for the PCK certificate's own platform: the FMSPC
+// first, then the PCE-ID.
+pub fn intel_collateral_match(
+    in pck_fmspc: Slice[u8],
+    in info_fmspc: Slice[u8],
+    in pck_pce_id: Slice[u8],
+    in info_pce_id: Slice[u8]
+) -> u64 {
+    if !bytes_equal(in pck_fmspc, in info_fmspc) {
+        return COLLATERAL_FMSPC_MISMATCH;
+    }
+    if !bytes_equal(in pck_pce_id, in info_pce_id) {
+        return COLLATERAL_PCE_ID_MISMATCH;
+    }
+    COLLATERAL_OK
+}
+
+// TDX module identities decide the module level once the module's major
+// version is above zero and the TCB info lists any.
+pub fn intel_tdx_use_identities(major: u64, identity_count: u64) -> bool {
+    major > 0 && identity_count > 0
+}
+
+fn ascii_upper(c: u64) -> u64 {
+    if c >= ASCII_LOWER_A && c <= ASCII_LOWER_Z {
+        return wrapping_sub(c, ASCII_CASE_BIT);
+    }
+    c
+}
+
+// The `i`th character of `TDX_`.
+fn module_prefix_char(i: u64) -> u64 {
+    if i == 0 {
+        return ASCII_UPPER_T;
+    }
+    if i == MODULE_ID_D_AT {
+        return ASCII_UPPER_D;
+    }
+    if i == MODULE_ID_X_AT {
+        return ASCII_UPPER_X;
+    }
+    ASCII_UNDERSCORE
+}
+
+// Whether the module identity `id` is the one for module major `major`.
+pub fn intel_module_id_matches(in id: Slice[u8], major: u64) -> bool {
+    if id.len() != MODULE_ID_LEN {
+        return false;
+    }
+    for i in 0..MODULE_ID_PREFIX_LEN {
+        let c = match id.try_get(i) {
+            Some(v) => widen_u64(v),
+            None => return false
+        };
+        if ascii_upper(c) != module_prefix_char(i) {
+            return false;
+        }
+    }
+    let hi = match id.try_get(MODULE_ID_HI_DIGIT) {
+        Some(v) => hex_nibble(widen_u64(v)),
+        None => return false
+    };
+    let lo = match id.try_get(MODULE_ID_LO_DIGIT) {
+        Some(v) => hex_nibble(widen_u64(v)),
+        None => return false
+    };
+    hi == (major >> NIBBLE_BITS) && lo == (major & LOW_NIBBLE_MASK)
+}
+
+// Without module identities the platform level's own module major version
+// must equal the quote's TEE_TCB_SVN major.
+pub fn intel_tdx_major_ok(use_identities: bool, level_major: u64, tee_major: u64) -> bool {
+    use_identities || level_major == tee_major
+}
