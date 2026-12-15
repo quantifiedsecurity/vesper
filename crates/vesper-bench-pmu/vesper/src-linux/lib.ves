@@ -1198,6 +1198,8 @@ const PAGE_TIME_RUNNING: u64 = 32;
 const PAGE_CAPABILITIES: u64 = 40;
 const PAGE_WIDTH: u64 = 48;
 const PAGE_HEAD_BYTES: u64 = 56;
+// The lock's low bit: set while the kernel is updating the page.
+const PAGE_LOCK_WRITING: u32 = 1;
 const CAP_USER_RDPMC: u64 = 4;
 const MAX_COUNTER_BITS: u16 = 64;
 // The read loop's attempts at a stable lock (`MAX_RETRIES`).
@@ -1328,9 +1330,13 @@ pub fn rdpmc_pages_close(sink p: RdpmcPages) eff [Ffi[PerfSys]] {
 
 // `read_page` of the Rust crate: under the page's lock, check the
 // permission, the index and the width, execute the counter instruction and
-// add the kernel's offset to the sign-extended value. The page is copied out
-// before and after the counter read (the second copy is for its lock); the
-// fields come from the first copy.
+// add the kernel's offset to the sign-extended value. The kernel's seqlock
+// protocol: the lock is read first, a barrier orders it before the fields
+// and the counter read, and a second barrier orders those before the lock's
+// second read; an odd lock (an update in flight) or a changed one retries.
+// The page is copied out with `bcopy` (a mapping cannot be a struct field
+// here): the first copy is the lock, the second the fields, the third the
+// lock again. Rust accepts an unchanged odd lock; this refuses it.
 fn page_rdpmc(
     address: u64,
     inout head: ChunkSeq[u8],
@@ -1338,9 +1344,11 @@ fn page_rdpmc(
     is_aarch64: bool
 ) -> PageReading eff [Ffi[PerfSys], Ffi[PmcSys]] {
     for attempt in 0..PAGE_RETRIES {
+        PerfSys::copy_header(address, inout tail.as_slice_mut());
+        let seq = read_u32_le(in tail.as_slice(), PAGE_LOCK);
+        PmcSys::pmc_fence();
         PerfSys::copy_header(address, inout head.as_slice_mut());
         let before = head.as_slice();
-        let seq = read_u32_le(in before, PAGE_LOCK);
         let caps = read_u64_le(in before, PAGE_CAPABILITIES);
         let index = read_u32_le(in before, PAGE_INDEX);
         let width = read_u16_le(in before, PAGE_WIDTH);
@@ -1349,7 +1357,9 @@ fn page_rdpmc(
         let running = read_u64_le(in before, PAGE_TIME_RUNNING);
         let mut status = 0;
         let mut raw: u64 = 0;
-        if (caps & CAP_USER_RDPMC) == 0 {
+        if (seq & PAGE_LOCK_WRITING) != 0 {
+            status = PAGE_CONTENDED;
+        } else if (caps & CAP_USER_RDPMC) == 0 {
             status = PAGE_NOT_PERMITTED;
         } else if index == 0 {
             status = PAGE_NOT_SCHEDULED;
@@ -1362,7 +1372,9 @@ fn page_rdpmc(
         }
         PmcSys::pmc_fence();
         PerfSys::copy_header(address, inout tail.as_slice_mut());
-        if read_u32_le(in tail.as_slice(), PAGE_LOCK) == seq {
+        let stable = read_u32_le(in tail.as_slice(), PAGE_LOCK) == seq
+            && (seq & PAGE_LOCK_WRITING) == 0;
+        if stable {
             if status != 0 {
                 return page_failed(status);
             }
