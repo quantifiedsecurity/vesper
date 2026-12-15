@@ -1,0 +1,256 @@
+use super::lexer::{Bad, digit};
+use super::interface::{
+    Compiler, Value, Symbol, Role, fresh, literal, type_pointer, typecheck, FLOAT_ONE, FLOAT_MAX
+};
+use super::raster::record_member;
+use super::spirv::{
+    UINT, FLOAT, BOOL, VEC3, F2, F3, F4, U2, STORAGE, WORKGROUP, FUNCTION, PUSH, FIRST_ID, OP_TRUE,
+    OP_FALSE, OP_ACCESS_CHAIN, OP_COMPOSITE_EXTRACT, OP_LOAD, OP_NOT, OP_FNEGATE, OP_SHUFFLE, op2,
+    op3, op4, op5, op6, instruction, OP_ARRAY_LENGTH, OP_ISUB, OP_EXT_INST, GLSL, GLSL_UMIN,
+    GLSL_UMAX
+};
+use super::operators::{PREC_OR, PREC_UNARY};
+const Z: u32 = 2;
+const XYZ_WORDS: u32 = 8;
+const MEMBER_CHAIN_WORDS: u64 = 7;
+const INDEXED_MEMBER_WORDS: u32 = 8;
+
+pub fn load_value(inout c.{body, bound}: Compiler, ptr: Value) -> Value {
+    let id = fresh(inout c.bound);
+    op3(inout c.body, OP_LOAD, ptr.ty, id, ptr.id);
+    Value { id, ty: ptr.ty }
+}
+
+// The GPU runtime uses the Restrict policy. Clamp the index once before
+// constructing the pointer, including for a read-modify-write operation.
+fn restricted_index(
+    inout c.{body, bound, declarations}: Compiler,
+    index: Value,
+    count: u32,
+    buffer: u32
+) -> u32 eff [Fail[Bad]] {
+    typecheck(index.ty == UINT);
+    let last = if buffer == 0 {
+        typecheck(count > 0);
+        literal(inout c, UINT, count -% 1).id
+    } else {
+        // Avoid underflow if the descriptor cannot hold one whole element.
+        // In that case only the device's robust buffer access can service the load/store.
+        let length = fresh(inout c.bound);
+        let nonempty = fresh(inout c.bound);
+        let limit = fresh(inout c.bound);
+        let one = literal(inout c, UINT, 1);
+        op4(inout c.body, OP_ARRAY_LENGTH, UINT, length, buffer, 0);
+        op6(inout c.body, OP_EXT_INST, UINT, nonempty, GLSL, GLSL_UMAX, length, one.id);
+        op4(inout c.body, OP_ISUB, UINT, limit, nonempty, one.id);
+        limit
+    };
+    let clamped = fresh(inout c.bound);
+    op6(inout c.body, OP_EXT_INST, UINT, clamped, GLSL, GLSL_UMIN, index.id, last);
+    clamped
+}
+
+impl Compiler {
+    pub fn address(inout self, sym: Symbol, writing: bool) -> Value eff [Fail[Bad]] {
+        if sym.role == Role::VertexResult || sym.role == Role::FragmentInput {
+            return record_member(inout self, sym.role, sym.value.id, writing);
+        }
+        typecheck(
+            !writing
+                || sym.role == Role::Buffer
+                || sym.role == Role::Shared
+                || sym.role == Role::Local
+        );
+        if sym.arity == 0 {
+            return sym.value;
+        }
+        self.lex.expect(in "[");
+        let input = self.expression(PREC_OR);
+        self.lex.expect(in "]");
+        let fixed = sym.role == Role::Shared || sym.role == Role::Local;
+        let buffer: u32 = if fixed { 0 } else { sym.value.id };
+        let index = restricted_index(inout self, input, sym.arity, buffer);
+        let id = fresh(inout self.bound);
+        let ty = sym.value.ty;
+        if fixed {
+            let storage = if sym.role == Role::Shared {
+                WORKGROUP
+            } else {
+                FUNCTION
+            };
+            let ptr = type_pointer(inout self, storage, ty);
+            op4(inout self.body, OP_ACCESS_CHAIN, ptr, id, sym.value.id, index);
+        } else {
+            let zero = literal(inout self, UINT, 0);
+            if ty >= FIRST_ID && self.lex.take(in ".") {
+                let name = self.lex.ident();
+                let f = self.field(ty, name);
+                let member = literal(inout self, UINT, f.index);
+                let ptr = type_pointer(inout self, STORAGE, f.ty);
+                if f.array_count != 0 {
+                    self.lex.expect(in "[");
+                    let element = self.expression(PREC_OR);
+                    let lane = restricted_index(inout self, element, f.array_count, 0);
+                    self.lex.expect(in "]");
+                    op6(
+                        inout self.body,
+                        OP_ACCESS_CHAIN,
+                        ptr,
+                        id,
+                        sym.value.id,
+                        zero.id,
+                        index,
+                        member.id
+                    );
+                    // Insert the final dynamic array index into the access chain.
+                    let start = self.body.len() -% MEMBER_CHAIN_WORDS;
+                    self.body.try_set(start, instruction(OP_ACCESS_CHAIN, INDEXED_MEMBER_WORDS));
+                    self.body.push(lane);
+                } else {
+                    op6(
+                        inout self.body,
+                        OP_ACCESS_CHAIN,
+                        ptr,
+                        id,
+                        sym.value.id,
+                        zero.id,
+                        index,
+                        member.id
+                    );
+                }
+                return Value { id, ty: f.ty };
+            }
+            let ptr = type_pointer(inout self, STORAGE, ty);
+            op5(inout self.body, OP_ACCESS_CHAIN, ptr, id, sym.value.id, zero.id, index);
+        }
+        Value { id, ty }
+    }
+
+    pub fn atom(inout self) -> Value eff [Fail[Bad]] {
+        if self.lex.take(in "(") {
+            let value = self.expression(PREC_OR);
+            self.lex.expect(in ")");
+            return value;
+        }
+        if self.lex.at(in "-") || self.lex.at(in "~") {
+            let minus = self.lex.at(in "-");
+            let _ = self.lex.advance();
+            let arg = self.expression(PREC_UNARY);
+            let id = fresh(inout self.bound);
+            let op = if minus {
+                typecheck(arg.ty == FLOAT);
+                OP_FNEGATE
+            } else {
+                typecheck(arg.ty == UINT);
+                OP_NOT
+            };
+            op3(inout self.body, op, arg.ty, id, arg.id);
+            return Value { id, ty: arg.ty };
+        }
+        if digit(self.lex.byte(self.lex.token.start)) {
+            if self.lex.take(in "0.0") {
+                return literal(inout self, FLOAT, 0);
+            }
+            if self.lex.take(in "1.0") {
+                return literal(inout self, FLOAT, FLOAT_ONE);
+            }
+            if self.lex.take(in "3.4028235e38") {
+                return literal(inout self, FLOAT, FLOAT_MAX);
+            }
+            match self.lex.decimal() {
+                Option::Some(bits) => return literal(inout self, FLOAT, bits),
+                Option::None => (),
+            };
+            let n = self.lex.uint();
+            return literal(inout self, UINT, n);
+        }
+        let name = self.lex.ident();
+        if self.lex.is_token(name, in "true") || self.lex.is_token(name, in "false") {
+            let op = if self.lex.is_token(name, in "true") {
+                OP_TRUE
+            } else {
+                OP_FALSE
+            };
+            let id = fresh(inout self.bound);
+            op2(inout self.declarations, op, BOOL, id);
+            return Value { id, ty: BOOL };
+        }
+        if self.lex.is_token(name, in "vec3") {
+            return self.vector(F3);
+        }
+        if self.lex.is_token(name, in "vec2") {
+            return self.vector(F2);
+        }
+        if self.lex.is_token(name, in "vec4") {
+            return self.vector(F4);
+        }
+        if self.lex.take(in "(") {
+            return self.call(name);
+        }
+        if self.lex.same(name, self.param_name) {
+            self.lex.expect(in ".");
+            let member = self.lex.ident();
+            let record = self.lookup(self.param_type);
+            let field = self.field(record.value.ty, member);
+            typecheck(field.array_count == 0);
+            let index = literal(inout self, UINT, field.index);
+            let ty = field.ty;
+            let id = fresh(inout self.bound);
+            let ptr = type_pointer(inout self, PUSH, ty);
+            op4(inout self.body, OP_ACCESS_CHAIN, ptr, id, self.params, index.id);
+            return load_value(inout self, Value { id, ty });
+        }
+        let sym = self.lookup(name);
+        typecheck(sym.role != Role::Helper && sym.role != Role::Record);
+        if sym.role == Role::Constant || sym.role == Role::NamedCount {
+            sym.value
+        } else {
+            let pointer = self.address(sym, false);
+            load_value(inout self, pointer)
+        }
+    }
+
+    pub fn member(inout self, value: Value) -> Value eff [Fail[Bad]] {
+        let id = fresh(inout self.bound);
+        if value.ty >= FIRST_ID {
+            let name = self.lex.ident();
+            let f = self.field(value.ty, name);
+            typecheck(f.array_count == 0);
+            op4(inout self.body, OP_COMPOSITE_EXTRACT, f.ty, id, value.id, f.index);
+            return Value { id, ty: f.ty };
+        }
+        if (value.ty == VEC3 || value.ty == F3) && self.lex.take(in "xy") {
+            let ty = if value.ty == VEC3 { U2 } else { F2 };
+            op6(inout self.body, OP_SHUFFLE, ty, id, value.id, value.id, 0, 1);
+            return Value { id, ty };
+        }
+        if value.ty == F4 && (self.lex.take(in "xyz") || self.lex.take(in "rgb")) {
+            self.body.push(instruction(OP_SHUFFLE, XYZ_WORDS));
+            self.body.push(F3);
+            self.body.push(id);
+            self.body.push(value.id);
+            self.body.push(value.id);
+            self.body.push(0);
+            self.body.push(1);
+            self.body.push(Z);
+            return Value { id, ty: F3 };
+        }
+        typecheck(value.ty == VEC3 || value.ty == F2 || value.ty == U2 || value.ty == F3);
+        let axis: u32 = if self.lex.take(in "x") {
+            0
+        } else if self.lex.take(in "y") {
+            1
+        } else {
+            typecheck(value.ty == VEC3 || value.ty == F3);
+            self.lex.expect(in "z");
+            Z
+        };
+        let ty = if value.ty == F2 || value.ty == F3 {
+            FLOAT
+        } else {
+            UINT
+        };
+        op4(inout self.body, OP_COMPOSITE_EXTRACT, ty, id, value.id, axis);
+        Value { id, ty }
+    }
+}

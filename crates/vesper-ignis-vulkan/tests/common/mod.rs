@@ -10,6 +10,31 @@ use vesper_ignis_vulkan::*;
 
 pub type Rt = Runtime<VulkanBackend>;
 
+/// The Vesper scene executable accepts a fixed positional list of validated modules.
+pub fn scene_command(
+    dir: &std::path::Path,
+    mode: &str,
+    input: &std::path::Path,
+    output: &std::path::Path,
+) -> std::process::Command {
+    const SHADERS: [&str; 8] = [
+        "scene_reduce",
+        "scene_motion",
+        "scene_depth",
+        "scene_visibility",
+        "scene_cull",
+        "scene_lighting",
+        "fill",
+        "invert",
+    ];
+    let mut child = std::process::Command::new(dir.join("present"));
+    child.arg(mode).arg(input).arg(output);
+    for shader in SHADERS {
+        child.arg(dir.join(format!("{shader}.spv")));
+    }
+    child
+}
+
 pub fn device_with(config: DeviceConfig) -> Option<Device> {
     match Device::new(&config) {
         Ok(d) => {

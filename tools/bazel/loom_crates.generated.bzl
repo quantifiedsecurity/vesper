@@ -372,6 +372,7 @@ LOOM_CRATES = {
             directory = "vesper/wgsl",
             deps = [
                 "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fmt:package",
                 "//packages/vesper-std/fs:package",
             ],
         ),
@@ -400,10 +401,12 @@ LOOM_CRATES = {
             directory = "vesper/present",
             deps = [
                 "//crates/vesper-gpu-compute:port_package",
+                "//crates/vesper-pulse/vesper:package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
             ],
             vsys = [
+                "wayland.vsys",
                 "wsi.vsys",
                 "xlib.vsys",
             ],

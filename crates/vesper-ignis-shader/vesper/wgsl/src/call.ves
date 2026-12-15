@@ -1,0 +1,276 @@
+use super::interface::{Compiler, Value, Role, fresh, literal, typecheck};
+use super::lexer::{Bad, Token, require};
+use super::operators::PREC_OR;
+use super::spirv::{
+    OP_CONVERT_FTO_U, OP_DOT, OP_ANY, GLSL_FMIN, GLSL_ABS, GLSL_CROSS, GLSL_NORMALIZE, GLSL_CLAMP,
+    GLSL_FMA, B2, B3, F3, instruction, OP_ARRAY_LENGTH, OP_CONSTRUCT, OP_SELECT, F2, F4, B4,
+    OP_IMAGE_FETCH, OP_IMAGE_SIZE, OP_BITCAST, U2, I2, IMAGE, IMAGE_LOD, GLSL_PACK_UNORM,
+    OP_EXT_INST, OP_FUNCTION_CALL, OP_CONVERT_UTO_F, GLSL, UINT, FLOAT, BOOL, GLSL_SIN, GLSL_COS,
+    GLSL_EXP, GLSL_SQRT, GLSL_UMIN, GLSL_FMAX, GLSL_UMAX, op3, op4, op5, op6
+};
+
+const EXT_TRIPLE_WORDS: u32 = 8;
+
+impl Compiler {
+    fn user_function(in self, name: Token) -> bool {
+        for symbol in self.symbols.as_slice() {
+            if self.lex.same(symbol.name, name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn helper(inout self, name: Token, a: Value, b: Value, pair: bool) -> Value eff [Fail[Bad]] {
+        let helper = self.lookup(name);
+        let ty = helper.value.ty;
+        let id = fresh(inout self.bound);
+        if helper.role == Role::Record {
+            typecheck(helper.arity == 2 && pair);
+            for field in self.fields.as_slice() {
+                if field.record == ty {
+                    let input = if field.index == 0 { a } else { b };
+                    typecheck(field.array_count == 0 && field.ty == input.ty);
+                }
+            }
+            self.lex.expect(in ")");
+            op4(inout self.body, OP_CONSTRUCT, ty, id, a.id, b.id);
+            return Value { id, ty };
+        }
+        typecheck(helper.role == Role::Helper);
+        let third = self.lex.take(in ",");
+        let c = if third { self.expression(PREC_OR) } else { a };
+        self.lex.expect(in ")");
+        for s in self.signatures.as_slice() {
+            if s.id == helper.arity {
+                typecheck(s.a == a.ty && (s.b != 0) == pair && (s.c != 0) == third);
+                typecheck((!pair || s.b == b.ty) && (!third || s.c == c.ty));
+                if third {
+                    op6(
+                        inout self.body,
+                        OP_FUNCTION_CALL,
+                        ty,
+                        id,
+                        helper.value.id,
+                        a.id,
+                        b.id,
+                        c.id
+                    );
+                } else if pair {
+                    op5(inout self.body, OP_FUNCTION_CALL, ty, id, helper.value.id, a.id, b.id);
+                } else {
+                    op4(inout self.body, OP_FUNCTION_CALL, ty, id, helper.value.id, a.id);
+                }
+                return Value { id, ty };
+            }
+        }
+        Fail::raise(Bad::Type)
+    }
+
+    pub fn call(inout self, name: Token) -> Value eff [Fail[Bad]] {
+        if self.lex.is_token(name, in "arrayLength") {
+            self.lex.expect(in "&");
+            let symbol = self.lex.ident();
+            let array = self.lookup(symbol);
+            typecheck(
+                array.arity != 0 && (array.role == Role::Buffer || array.role == Role::ReadOnly)
+            );
+            self.lex.expect(in ")");
+            let id = fresh(inout self.bound);
+            op4(inout self.body, OP_ARRAY_LENGTH, UINT, id, array.value.id, 0);
+            return Value { id, ty: UINT };
+        }
+        let a = self.expression(PREC_OR);
+        if self.lex.is_token(name, in "textureDimensions") {
+            typecheck(a.ty == IMAGE);
+            self.lex.expect(in ")");
+            let zero = literal(inout self, UINT, 0);
+            let id = fresh(inout self.bound);
+            op4(inout self.body, OP_IMAGE_SIZE, U2, id, a.id, zero.id);
+            return Value { id, ty: U2 };
+        }
+        if self.lex.is_token(name, in "textureLoad") {
+            self.lex.expect(in ",");
+            let coord = self.expression(PREC_OR);
+            self.lex.expect(in ",");
+            let mip = self.expression(PREC_OR);
+            self.lex.expect(in ")");
+            typecheck(a.ty == IMAGE && coord.ty == I2 && mip.ty == UINT);
+            let id = fresh(inout self.bound);
+            op6(inout self.body, OP_IMAGE_FETCH, F4, id, a.id, coord.id, IMAGE_LOD, mip.id);
+            return Value { id, ty: F4 };
+        }
+        if self.lex.is_token(name, in "pack4x8unorm") {
+            typecheck(a.ty == F4);
+            self.lex.expect(in ")");
+            let id = fresh(inout self.bound);
+            op5(inout self.body, OP_EXT_INST, UINT, id, GLSL, GLSL_PACK_UNORM, a.id);
+            return Value { id, ty: UINT };
+        }
+        let pair = self.lex.take(in ",");
+        let b = if pair { self.expression(PREC_OR) } else { a };
+        if self.user_function(name) {
+            return self.helper(name, a, b, pair);
+        }
+        typecheck(a.ty == b.ty);
+        if self.lex.is_token(name, in "fma") || self.lex.is_token(name, in "clamp") {
+            let fma = self.lex.is_token(name, in "fma");
+            typecheck(pair && (a.ty == FLOAT || a.ty == F2 || a.ty == F3));
+            self.lex.expect(in ",");
+            let c = self.expression(PREC_OR);
+            typecheck(c.ty == a.ty);
+            self.lex.expect(in ")");
+            let id = fresh(inout self.bound);
+            self.body.push(instruction(OP_EXT_INST, EXT_TRIPLE_WORDS));
+            self.body.push(a.ty);
+            self.body.push(id);
+            self.body.push(GLSL);
+            self.body.push(if fma { GLSL_FMA } else { GLSL_CLAMP });
+            self.body.push(a.id);
+            self.body.push(b.id);
+            self.body.push(c.id);
+            return Value { id, ty: a.ty };
+        }
+        if self.lex.is_token(name, in "select") {
+            require(pair);
+            self.lex.expect(in ",");
+            let cond = self.expression(PREC_OR);
+            typecheck(cond.ty == BOOL);
+            self.lex.expect(in ")");
+            let mut condition = cond.id;
+            if a.ty == F4 {
+                condition = fresh(inout self.bound);
+                op6(
+                    inout self.body,
+                    OP_CONSTRUCT,
+                    B4,
+                    condition,
+                    cond.id,
+                    cond.id,
+                    cond.id,
+                    cond.id
+                );
+            } else {
+                typecheck(a.ty == FLOAT || a.ty == UINT);
+            }
+            let id = fresh(inout self.bound);
+            op5(inout self.body, OP_SELECT, a.ty, id, condition, b.id, a.id);
+            return Value { id, ty: a.ty };
+        }
+        self.lex.expect(in ")");
+        let id = fresh(inout self.bound);
+        let mut ty = a.ty;
+        if self.lex.is_token(name, in "any") {
+            typecheck(!pair && (ty == B2 || ty == B3 || ty == B4));
+            ty = BOOL;
+            op3(inout self.body, OP_ANY, ty, id, a.id);
+        } else if self.lex.is_token(name, in "cross") {
+            typecheck(pair && ty == F3);
+            op6(inout self.body, OP_EXT_INST, ty, id, GLSL, GLSL_CROSS, a.id, b.id);
+        } else if self.lex.is_token(name, in "dot") {
+            typecheck(pair && ty == F3);
+            ty = FLOAT;
+            op4(inout self.body, OP_DOT, ty, id, a.id, b.id);
+        } else if self.lex.is_token(name, in "normalize") {
+            typecheck(!pair && ty == F3);
+            op5(inout self.body, OP_EXT_INST, ty, id, GLSL, GLSL_NORMALIZE, a.id);
+        } else if self.lex.is_token(name, in "f32") {
+            typecheck(!pair && ty == UINT);
+            ty = FLOAT;
+            op3(inout self.body, OP_CONVERT_UTO_F, ty, id, a.id);
+        } else if self.lex.is_token(name, in "max") || self.lex.is_token(name, in "min") {
+            let minimum = self.lex.is_token(name, in "min");
+            typecheck(pair);
+            let operation = if ty == UINT || ty == U2 {
+                if minimum { GLSL_UMIN } else { GLSL_UMAX }
+            } else {
+                typecheck(ty == FLOAT || ty == F2 || ty == F3);
+                if minimum { GLSL_FMIN } else { GLSL_FMAX }
+            };
+            op6(inout self.body, OP_EXT_INST, ty, id, GLSL, operation, a.id, b.id);
+        } else if ty == FLOAT {
+            typecheck(!pair);
+            let operation = if self.lex.is_token(name, in "abs") {
+                GLSL_ABS
+            } else if self.lex.is_token(name, in "sin") {
+                GLSL_SIN
+            } else if self.lex.is_token(name, in "cos") {
+                GLSL_COS
+            } else if self.lex.is_token(name, in "exp") {
+                GLSL_EXP
+            } else if self.lex.is_token(name, in "sqrt") {
+                GLSL_SQRT
+            } else {
+                Fail::raise(Bad::Unsupported)
+            };
+            op5(inout self.body, OP_EXT_INST, ty, id, GLSL, operation, a.id);
+        } else {
+            Fail::raise(Bad::Unsupported);
+        }
+        Value { id, ty }
+    }
+
+    pub fn vector(inout self, width: u32) -> Value eff [Fail[Bad]] {
+        let mut ty = width;
+        let explicit = self.lex.take(in "<");
+        if explicit {
+            if width == F2 && self.lex.take(in "i32") {
+                ty = I2;
+            } else if width == F2 && self.lex.take(in "u32") {
+                ty = U2;
+            } else {
+                self.lex.expect(in "f32");
+            }
+            self.lex.expect(in ">");
+        }
+        self.lex.expect(in "(");
+        let a = self.expression(PREC_OR);
+        let pair = self.lex.take(in ",");
+        let b = if pair { self.expression(PREC_OR) } else { a };
+        let id = fresh(inout self.bound);
+        if !explicit && width == F2 && a.ty == UINT {
+            ty = U2;
+        }
+        if ty == I2 {
+            typecheck(!pair && a.ty == U2);
+            op3(inout self.body, OP_BITCAST, ty, id, a.id);
+        } else if ty == U2 && a.ty == F2 {
+            typecheck(!pair);
+            op3(inout self.body, OP_CONVERT_FTO_U, ty, id, a.id);
+        } else if ty == F2 && a.ty == U2 {
+            typecheck(!pair);
+            op3(inout self.body, OP_CONVERT_UTO_F, ty, id, a.id);
+        } else if ty == F2 || ty == U2 {
+            typecheck(a.ty == b.ty && ((a.ty == FLOAT && ty == F2) || (a.ty == UINT && ty == U2)));
+            op4(inout self.body, OP_CONSTRUCT, ty, id, a.id, b.id);
+        } else if (ty == F3 && a.ty == F2) || (ty == F4 && a.ty == F3) {
+            typecheck(b.ty == FLOAT);
+            op4(inout self.body, OP_CONSTRUCT, ty, id, a.id, b.id);
+        } else if ty == F4 && a.ty == F2 {
+            self.lex.expect(in ",");
+            let c = self.expression(PREC_OR);
+            typecheck(b.ty == FLOAT && c.ty == FLOAT);
+            op5(inout self.body, OP_CONSTRUCT, ty, id, a.id, b.id, c.id);
+        } else {
+            typecheck(a.ty == FLOAT && b.ty == FLOAT);
+            let mut c = a;
+            let mut d = a;
+            if pair {
+                self.lex.expect(in ",");
+                c = self.expression(PREC_OR);
+                if ty == F4 {
+                    self.lex.expect(in ",");
+                    d = self.expression(PREC_OR);
+                }
+                typecheck(c.ty == FLOAT && d.ty == FLOAT);
+            }
+            if ty == F3 {
+                op5(inout self.body, OP_CONSTRUCT, ty, id, a.id, b.id, c.id);
+            } else {
+                op6(inout self.body, OP_CONSTRUCT, ty, id, a.id, b.id, c.id, d.id);
+            }
+        }
+        self.lex.expect(in ")");
+        Value { id, ty }
+    }
+}

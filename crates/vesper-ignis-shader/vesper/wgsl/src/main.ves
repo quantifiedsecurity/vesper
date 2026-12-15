@@ -1,49 +1,40 @@
-// Scalar WGSL compute profile used by the tensor and broadphase kernels.
+// WGSL compute and graphics profile used by tensor, broadphase and Ignis.
 // Types and instructions follow the Khronos SPIR-V 1.3 grammar.
-use @vesper-std/fs::{read_path, write_path, write_stderr, IoError};
+use @vesper-std/fs::{read_path_limit, write_path, write_stderr, IoError};
 use @vesper-std/env::arg_bytes;
 
-use self::lexer::{Lexer, Token, Bad, digit, require};
+use self::lexer::{Token, Bad, require};
+use self::module::{compiler, preamble};
+use self::raster::signature;
+use self::reflection::describe;
+use self::values::load_value;
 use self::spirv::{
-    OP_EXT_INST_IMPORT, OP_EXT_INST, OP_MEMORY_MODEL, OP_ENTRY_POINT, OP_EXECUTION_MODE,
-    OP_CAPABILITY, OP_TYPE_VOID, OP_TYPE_BOOL, OP_TYPE_INT, OP_TYPE_FLOAT, OP_TYPE_VECTOR,
-    OP_TYPE_FUNCTION, OP_FUNCTION, OP_FUNCTION_PARAMETER, OP_FUNCTION_END, OP_FUNCTION_CALL,
-    OP_VARIABLE, OP_LOAD, OP_STORE, OP_ACCESS_CHAIN, OP_COMPOSITE_EXTRACT, OP_CONVERT_UTO_F,
-    OP_FNEGATE, OP_IADD, OP_FADD, OP_ISUB, OP_FSUB, OP_IMUL, OP_FMUL, OP_UDIV, OP_FDIV, OP_UMOD,
-    OP_LOGICAL_EQUAL, OP_LOGICAL_NOT_EQUAL, OP_LOGICAL_OR, OP_LOGICAL_AND, OP_IEQUAL, OP_INOT_EQUAL,
-    OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, OP_ULESS_THAN_EQUAL,
-    OP_SHIFT_RIGHT_LOGICAL, OP_SHIFT_LEFT_LOGICAL, OP_BITWISE_OR, OP_BITWISE_XOR, OP_BITWISE_AND,
-    OP_NOT, OP_CONTROL_BARRIER, OP_PHI, OP_LOOP_MERGE, OP_SELECTION_MERGE, OP_LABEL, OP_BRANCH,
-    OP_BRANCH_CONDITIONAL, OP_RETURN, OP_RETURN_VALUE, MAGIC, VERSION, WORD_BYTES, SCALAR_BITS,
-    GLSL, VOID, UINT, FLOAT, BOOL, VEC3, FIRST_ID, WORKGROUP, FUNCTION, PUSH, STORAGE, COMPUTE,
-    LOCAL_SIZE, SCOPE_GROUP, ACQUIRE_RELEASE_WORKGROUP, GLSL_SIN, GLSL_COS, GLSL_EXP, GLSL_SQRT,
-    GLSL_UMIN, GLSL_FMAX, GLSL_UMAX, instruction, op0, op1, op2, op3, op4, op5, op6, words_string
+    OP_TYPE_ARRAY, OP_CONSTRUCT, F2, F4, VERTEX, FRAGMENT, ORIGIN_UPPER_LEFT, VOID_SIGNATURE,
+    OP_IMAGE_WRITE, WRITE_IMAGE, I2, OP_UDIV, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_FUNCTION,
+    OP_FUNCTION_PARAMETER, OP_FUNCTION_END, OP_VARIABLE, OP_STORE, OP_IADD, OP_LOGICAL_OR,
+    OP_LOGICAL_AND, OP_CONTROL_BARRIER, OP_PHI, OP_LOOP_MERGE, OP_SELECTION_MERGE, OP_LABEL,
+    OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_RETURN, OP_RETURN_VALUE, WORD_BYTES, VOID, UINT, BOOL,
+    FUNCTION, COMPUTE, LOCAL_SIZE, SCOPE_GROUP, ACQUIRE_RELEASE_WORKGROUP, instruction, op0, op1,
+    op2, op3, op4, op5, op6, words_string
 };
 
 use self::interface::{
-    Compiler, Symbol, Pointer, Value, Role, type_pointer, input, variable, literal, structure,
-    typecheck, fresh, declare, OPEN_BLOCK, CLOSE_BLOCK, MAX_GROUP, VECTOR_WIDTH, MAX_NESTING,
-    FLOAT_ONE, FLOAT_MAX, SOURCE_ARG, OUTPUT_ARG
+    Compiler, Value, Role, type_pointer, input, variable, literal, structure, typecheck, fresh,
+    declare, OPEN_BLOCK, CLOSE_BLOCK, MAX_GROUP, MAX_NESTING, value_type, count, SOURCE_ARG,
+    OUTPUT_ARG, Entry, MAX_INSTRUCTION_WORDS
 };
-const PREC_NONE: u32 = 0;
-const PREC_OR: u32 = 1;
-const PREC_AND: u32 = 2;
-const PREC_BIT_OR: u32 = 3;
-const PREC_BIT_XOR: u32 = 4;
-const PREC_BIT_AND: u32 = 5;
-const PREC_EQUAL: u32 = 6;
-const PREC_COMPARE: u32 = 7;
-const PREC_SHIFT: u32 = 8;
-const PREC_ADD: u32 = 9;
-const PREC_MUL: u32 = 10;
-const PREC_UNARY: u32 = 11;
+use self::operators::{PREC_OR, binary, operator};
 const ERROR_CONTEXT_BYTES: u64 = 64;
+const MAX_SOURCE_BYTES: u64 = 1048576;
+const MODE_ARG: u64 = 3;
+const LAYOUT_ARG: u64 = 4;
+const REFLECT: Str = "--reflect";
+const CHECK_LAYOUT: Str = "--check-layout";
 const ENTRY_PREFIX: u32 = 3;
 const ID_BOUND_WORD: u64 = 3;
-const SHADER_CAPABILITY: u32 = 1;
-const GLSL_IMPORT_WORDS: u32 = 6;
-const LOGICAL_ADDRESSING: u32 = 0;
-const GLSL450_MEMORY_MODEL: u32 = 1;
+const PAIR: u32 = 2;
+const MAX_ARRAY_ITEMS: u32 = 4096;
+const CONSTRUCT_PREFIX: u32 = 3;
 
 fn enter(inout depth: u32) eff [Fail[Bad]] {
     if depth >= MAX_NESTING {
@@ -65,58 +56,6 @@ fn label(inout c.{body, block_id, terminated}: Compiler, id: u32) {
     c.terminated = false;
 }
 
-fn load_value(inout c.{body, bound}: Compiler, ptr: Value) -> Value {
-    let id = fresh(inout c.bound);
-    op3(inout c.body, OP_LOAD, ptr.ty, id, ptr.id);
-    Value { id, ty: ptr.ty }
-}
-
-fn binary(
-    inout c.{body, bound}: Compiler,
-    opcode: u32,
-    a: Value,
-    b: Value
-) -> Value eff [Fail[Bad]] {
-    typecheck(a.ty == b.ty);
-    let mut op = opcode;
-    let mut ty = a.ty;
-    if op == OP_IEQUAL || op == OP_INOT_EQUAL {
-        typecheck(ty == UINT || ty == BOOL);
-        if ty == BOOL {
-            op = if op == OP_IEQUAL {
-                OP_LOGICAL_EQUAL
-            } else {
-                OP_LOGICAL_NOT_EQUAL
-            };
-        }
-        ty = BOOL;
-    } else if ty == FLOAT {
-        op = if op == OP_IADD {
-            OP_FADD
-        } else if op == OP_ISUB {
-            OP_FSUB
-        } else if op == OP_IMUL {
-            OP_FMUL
-        } else if op == OP_UDIV {
-            OP_FDIV
-        } else {
-            Fail::raise(Bad::Type)
-        };
-    } else {
-        typecheck(ty == UINT);
-        if op == OP_UGREATER_THAN
-            || op == OP_UGREATER_THAN_EQUAL
-            || op == OP_ULESS_THAN
-            || op == OP_ULESS_THAN_EQUAL
-        {
-            ty = BOOL;
-        }
-    }
-    let id = fresh(inout c.bound);
-    op4(inout c.body, op, ty, id, a.id, b.id);
-    Value { id, ty }
-}
-
 fn append_words(inout bytes: ChunkSeq[u8], in words: Slice[u32]) {
     let mut at = bytes.len();
     bytes.resize(at +% words.len() *% WORD_BYTES, 0);
@@ -127,214 +66,6 @@ fn append_words(inout bytes: ChunkSeq[u8], in words: Slice[u32]) {
 }
 
 impl Compiler {
-    fn address(inout self, sym: Symbol, writing: bool) -> Value eff [Fail[Bad]] {
-        typecheck(
-            !writing
-                || sym.role == Role::Buffer
-                || sym.role == Role::Shared
-                || sym.role == Role::Local
-        );
-        if sym.arity == 0 {
-            return sym.value;
-        }
-        self.lex.expect(in "[");
-        let index = self.expression(PREC_OR);
-        self.lex.expect(in "]");
-        typecheck(index.ty == UINT);
-        let id = fresh(inout self.bound);
-        let ty = sym.value.ty;
-        if sym.role == Role::Shared {
-            let ptr = type_pointer(inout self, WORKGROUP, ty);
-            op4(inout self.body, OP_ACCESS_CHAIN, ptr, id, sym.value.id, index.id);
-        } else {
-            let ptr = type_pointer(inout self, STORAGE, ty);
-            let zero = literal(inout self, UINT, 0);
-            op5(inout self.body, OP_ACCESS_CHAIN, ptr, id, sym.value.id, zero.id, index.id);
-        }
-        Value { id, ty }
-    }
-
-    fn call(inout self, name: Token) -> Value eff [Fail[Bad]] {
-        let a = self.expression(PREC_OR);
-        let pair = self.lex.take(in ",");
-        let b = if pair { self.expression(PREC_OR) } else { a };
-        typecheck(a.ty == b.ty);
-        self.lex.expect(in ")");
-        let id = fresh(inout self.bound);
-        let mut ty = a.ty;
-        if self.lex.is_token(name, in "f32") {
-            typecheck(!pair && ty == UINT);
-            ty = FLOAT;
-            op3(inout self.body, OP_CONVERT_UTO_F, ty, id, a.id);
-        } else if self.lex.is_token(name, in "max") || self.lex.is_token(name, in "min") {
-            let minimum = self.lex.is_token(name, in "min");
-            typecheck(pair && (ty == UINT || (!minimum && ty == FLOAT)));
-            let operation = if minimum {
-                GLSL_UMIN
-            } else if ty == UINT {
-                GLSL_UMAX
-            } else {
-                GLSL_FMAX
-            };
-            op6(inout self.body, OP_EXT_INST, ty, id, GLSL, operation, a.id, b.id);
-        } else if ty == FLOAT {
-            typecheck(!pair);
-            let operation = if self.lex.is_token(name, in "sin") {
-                GLSL_SIN
-            } else if self.lex.is_token(name, in "cos") {
-                GLSL_COS
-            } else if self.lex.is_token(name, in "exp") {
-                GLSL_EXP
-            } else if self.lex.is_token(name, in "sqrt") {
-                GLSL_SQRT
-            } else {
-                Fail::raise(Bad::Unsupported)
-            };
-            op5(inout self.body, OP_EXT_INST, ty, id, GLSL, operation, a.id);
-        } else {
-            let helper = self.lookup(name, false);
-            typecheck(helper.role == Role::Helper && ty == UINT);
-            if pair {
-                typecheck(helper.arity == 2);
-                op5(inout self.body, OP_FUNCTION_CALL, ty, id, helper.value.id, a.id, b.id);
-            } else {
-                typecheck(helper.arity == 1);
-                op4(inout self.body, OP_FUNCTION_CALL, ty, id, helper.value.id, a.id);
-            }
-        }
-        Value { id, ty }
-    }
-
-    fn atom(inout self) -> Value eff [Fail[Bad]] {
-        if self.lex.take(in "(") {
-            let value = self.expression(PREC_OR);
-            self.lex.expect(in ")");
-            return value;
-        }
-        if self.lex.at(in "-") || self.lex.at(in "~") {
-            let minus = self.lex.at(in "-");
-            let _ = self.lex.advance();
-            let arg = self.expression(PREC_UNARY);
-            let id = fresh(inout self.bound);
-            let op = if minus {
-                typecheck(arg.ty == FLOAT);
-                OP_FNEGATE
-            } else {
-                typecheck(arg.ty == UINT);
-                OP_NOT
-            };
-            op3(inout self.body, op, arg.ty, id, arg.id);
-            return Value { id, ty: arg.ty };
-        }
-        if digit(self.lex.byte(self.lex.token.start)) {
-            // This subset only has three exact float literal spellings.
-            if self.lex.take(in "0.0") {
-                return literal(inout self, FLOAT, 0);
-            }
-            if self.lex.take(in "1.0") {
-                return literal(inout self, FLOAT, FLOAT_ONE);
-            }
-            if self.lex.take(in "3.4028235e38") {
-                return literal(inout self, FLOAT, FLOAT_MAX);
-            }
-            let n = self.lex.uint();
-            return literal(inout self, UINT, n);
-        }
-        let name = self.lex.ident();
-        if self.lex.take(in "(") {
-            return self.call(name);
-        }
-        if self.lex.same(name, self.param_name) {
-            self.lex.expect(in ".");
-            let member = self.lex.ident();
-            let field = self.lookup(member, true);
-            let index = literal(inout self, UINT, field.value.id);
-            let ty = field.value.ty;
-            let id = fresh(inout self.bound);
-            let ptr = type_pointer(inout self, PUSH, ty);
-            op4(inout self.body, OP_ACCESS_CHAIN, ptr, id, self.params, index.id);
-            return load_value(inout self, Value { id, ty });
-        }
-        let sym = self.lookup(name, false);
-        if sym.role == Role::Constant {
-            return sym.value;
-        }
-        typecheck(sym.role != Role::Helper);
-        let pointer = self.address(sym, false);
-        let value = load_value(inout self, pointer);
-        if value.ty == VEC3 {
-            self.lex.expect(in ".");
-            let axis: u32 = if self.lex.take(in "x") {
-                0
-            } else {
-                self.lex.expect(in "y");
-                1
-            };
-            let id = fresh(inout self.bound);
-            op4(inout self.body, OP_COMPOSITE_EXTRACT, UINT, id, value.id, axis);
-            return Value { id, ty: UINT };
-        }
-        value
-    }
-
-    fn operator(in self) -> (u32, u32) {
-        if self.lex.at(in "||") {
-            return (OP_LOGICAL_OR, PREC_OR);
-        }
-        if self.lex.at(in "&&") {
-            return (OP_LOGICAL_AND, PREC_AND);
-        }
-        if self.lex.at(in "|") {
-            return (OP_BITWISE_OR, PREC_BIT_OR);
-        }
-        if self.lex.at(in "^") {
-            return (OP_BITWISE_XOR, PREC_BIT_XOR);
-        }
-        if self.lex.at(in "&") {
-            return (OP_BITWISE_AND, PREC_BIT_AND);
-        }
-        if self.lex.at(in "==") {
-            return (OP_IEQUAL, PREC_EQUAL);
-        }
-        if self.lex.at(in "!=") {
-            return (OP_INOT_EQUAL, PREC_EQUAL);
-        }
-        if self.lex.at(in "<") {
-            return (OP_ULESS_THAN, PREC_COMPARE);
-        }
-        if self.lex.at(in ">") {
-            return (OP_UGREATER_THAN, PREC_COMPARE);
-        }
-        if self.lex.at(in "<=") {
-            return (OP_ULESS_THAN_EQUAL, PREC_COMPARE);
-        }
-        if self.lex.at(in ">=") {
-            return (OP_UGREATER_THAN_EQUAL, PREC_COMPARE);
-        }
-        if self.lex.at(in "<<") {
-            return (OP_SHIFT_LEFT_LOGICAL, PREC_SHIFT);
-        }
-        if self.lex.at(in ">>") {
-            return (OP_SHIFT_RIGHT_LOGICAL, PREC_SHIFT);
-        }
-        if self.lex.at(in "+") {
-            return (OP_IADD, PREC_ADD);
-        }
-        if self.lex.at(in "-") {
-            return (OP_ISUB, PREC_ADD);
-        }
-        if self.lex.at(in "*") {
-            return (OP_IMUL, PREC_MUL);
-        }
-        if self.lex.at(in "/") {
-            return (OP_UDIV, PREC_MUL);
-        }
-        if self.lex.at(in "%") {
-            return (OP_UMOD, PREC_MUL);
-        }
-        (0, PREC_NONE)
-    }
-
     fn logical(inout self, left: Value, op: u32, minimum: u32) -> Value eff [Fail[Bad]] {
         typecheck(left.ty == BOOL);
         let from = self.block_id;
@@ -358,11 +89,14 @@ impl Compiler {
         Value { id, ty: BOOL }
     }
 
-    fn expression(inout self, minimum: u32) -> Value eff [Fail[Bad]] {
+    pub fn expression(inout self, minimum: u32) -> Value eff [Fail[Bad]] {
         enter(inout self.depth);
         let mut left = self.atom();
+        while self.lex.take(in ".") {
+            left = self.member(left);
+        }
         loop {
-            let (op, precedence) = self.operator();
+            let (op, precedence) = operator(in self.lex);
             if precedence < minimum {
                 break;
             }
@@ -380,27 +114,84 @@ impl Compiler {
 
     fn assignment(inout self) eff [Fail[Bad]] {
         let name = self.lex.ident();
-        let target = self.lookup(name, false);
+        let target = self.lookup(name);
         let ptr = self.address(target, true);
         let value = if self.lex.take(in "=") {
             self.expression(PREC_OR)
         } else {
             let previous = load_value(inout self, ptr);
-            let step = if self.lex.take(in "++") {
+            let divide = self.lex.take(in "/=");
+            let step = if divide {
+                self.expression(PREC_OR)
+            } else if self.lex.take(in "++") {
                 literal(inout self, UINT, 1)
             } else {
                 self.lex.expect(in "+=");
                 self.expression(PREC_OR)
             };
-            binary(inout self, OP_IADD, previous, step)
+            let opcode = if divide { OP_UDIV } else { OP_IADD };
+            binary(inout self, opcode, previous, step)
         };
         typecheck(ptr.ty == value.ty);
         op2(inout self.body, OP_STORE, ptr.id, value.id);
     }
 
+    fn array_local(inout self, name: Token) eff [Fail[Bad]] {
+        self.lex.expect(in "<");
+        self.lex.expect(in "vec2");
+        self.lex.expect(in "<");
+        self.lex.expect(in "f32");
+        self.lex.expect(in ">");
+        self.lex.expect(in ",");
+        let n = self.lex.uint();
+        require(n > 0 && n <= MAX_ARRAY_ITEMS);
+        self.lex.expect(in ">");
+        self.lex.expect(in "(");
+        let mut items = ChunkSeq::new[u32]();
+        items.resize(widen_u64(n), 0);
+        let mut index: u64 = 0;
+        while index < widen_u64(n) {
+            let v = self.expression(PREC_OR);
+            typecheck(v.ty == F2);
+            items.try_set(index, v.id);
+            index = index +% 1;
+            if !self.lex.take(in ",") {
+                break;
+            }
+        }
+        require(index == widen_u64(n));
+        self.lex.expect(in ")");
+        self.lex.expect(in ";");
+        let count = literal(inout self, UINT, n);
+        let ty = fresh(inout self.bound);
+        op3(inout self.declarations, OP_TYPE_ARRAY, ty, F2, count.id);
+        let ptr = type_pointer(inout self, FUNCTION, ty);
+        let id = fresh(inout self.bound);
+        op3(inout self.locals, OP_VARIABLE, ptr, id, FUNCTION);
+        let value = fresh(inout self.bound);
+        self.body.push(instruction(OP_CONSTRUCT, CONSTRUCT_PREFIX +% n));
+        self.body.push(ty);
+        self.body.push(value);
+        self.body.extend(in items.as_slice());
+        op2(inout self.body, OP_STORE, id, value);
+        declare(in self.lex, inout self.symbols, name, Value { id, ty: F2 }, Role::Local, n);
+    }
+
     fn local(inout self, mutable: bool) eff [Fail[Bad]] {
         let name = self.lex.ident();
+        if mutable && self.lex.take(in ":") {
+            let ty = self.lex.ident();
+            require(self.raster.uses_record && self.lex.same(ty, self.raster.record));
+            self.lex.expect(in ";");
+            let value = Value { id: self.raster.result, ty: F4 };
+            declare(in self.lex, inout self.symbols, name, value, Role::VertexResult, 0);
+            return;
+        }
         self.lex.expect(in "=");
+        if mutable && self.lex.take(in "array") {
+            self.array_local(name);
+            return;
+        }
         let value = self.expression(PREC_OR);
         if mutable {
             let ptr = type_pointer(inout self, FUNCTION, value.ty);
@@ -434,17 +225,25 @@ impl Compiler {
         branch(inout self, merge);
         label(inout self, no);
         if self.lex.take(in "else") {
-            self.block(exit);
+            if self.lex.take(in "if") {
+                enter(inout self.depth);
+                self.conditional(exit);
+                self.depth = self.depth -% 1;
+            } else {
+                self.block(exit);
+            }
         }
         branch(inout self, merge);
         label(inout self, merge);
     }
 
-    fn for_loop(inout self) eff [Fail[Bad]] {
+    fn loop_body(inout self, counted: bool) eff [Fail[Bad]] {
         let saved = self.symbols.len();
         self.lex.expect(in "(");
-        self.lex.expect(in "var");
-        self.local(true);
+        if counted {
+            self.lex.expect(in "var");
+            self.local(true);
+        }
         let head = fresh(inout self.bound);
         let body = fresh(inout self.bound);
         let step = fresh(inout self.bound);
@@ -459,13 +258,17 @@ impl Compiler {
         label(inout self, condition);
         let cond = self.expression(PREC_OR);
         typecheck(cond.ty == BOOL);
-        self.lex.expect(in ";");
+        if counted {
+            self.lex.expect(in ";");
+        }
         op3(inout self.body, OP_BRANCH_CONDITIONAL, cond.id, body, end);
         // The continue block is dominated by the header. Emit it after
         // the loop body so the back edge is also last in the binary.
         let at = self.body.len();
         label(inout self, step);
-        self.assignment();
+        if counted {
+            self.assignment();
+        }
         self.lex.expect(in ")");
         branch(inout self, head);
         let mut tail = ChunkSeq::new[u32]();
@@ -475,7 +278,10 @@ impl Compiler {
         };
         self.body.truncate(at);
         label(inout self, body);
+        let outer = self.step;
+        self.step = step;
         self.block(end);
+        self.step = outer;
         branch(inout self, step);
         self.body.extend(in tail.as_slice());
         label(inout self, end);
@@ -494,13 +300,41 @@ impl Compiler {
             if self.lex.take(in "if") {
                 self.conditional(exit);
             } else if self.lex.take(in "for") {
-                self.for_loop();
+                self.loop_body(true);
+            } else if self.lex.take(in "while") {
+                self.loop_body(false);
+            } else if self.lex.take(in "continue") {
+                let step = self.step;
+                require(step != 0);
+                branch(inout self, step);
+                self.lex.expect(in ";");
+            } else if self.lex.take(in "textureStore") {
+                self.lex.expect(in "(");
+                let image = self.expression(PREC_OR);
+                self.lex.expect(in ",");
+                let coord = self.expression(PREC_OR);
+                self.lex.expect(in ",");
+                let color = self.expression(PREC_OR);
+                self.lex.expect(in ")");
+                self.lex.expect(in ";");
+                typecheck(image.ty == WRITE_IMAGE && coord.ty == I2 && color.ty == F4);
+                op3(inout self.body, OP_IMAGE_WRITE, image.id, coord.id, color.id);
             } else if self.lex.take(in "let") {
                 self.local(false);
             } else if self.lex.take(in "var") {
                 self.local(true);
             } else if self.lex.take(in "return") {
-                if self.result == VOID {
+                if self.raster.result != 0 {
+                    if self.raster.uses_record {
+                        let name = self.lex.ident();
+                        typecheck(self.lookup(name).role == Role::VertexResult);
+                    } else {
+                        let value = self.expression(PREC_OR);
+                        typecheck(value.ty == F4);
+                        op2(inout self.body, OP_STORE, self.raster.result, value.id);
+                    }
+                    op0(inout self.body, OP_RETURN);
+                } else if self.result == VOID {
                     op0(inout self.body, OP_RETURN);
                 } else {
                     let value = self.expression(PREC_OR);
@@ -529,17 +363,29 @@ impl Compiler {
         self.depth = self.depth -% 1;
     }
 
-    fn function(inout self, size: u32) eff [Fail[Bad]] {
-        let entry = size > 0;
+    fn function(inout self, size: u32, rows: u32, layers: u32, stage: u32) eff [Fail[Bad]] {
+        let graphics = stage != COMPUTE;
+        let entry = size > 0 || graphics;
         let name = self.lex.ident();
         let id = fresh(inout self.bound);
-        let ty = fresh(inout self.bound);
         let saved = self.symbols.len();
         self.result = if entry { VOID } else { UINT };
-        self.lex.expect(in "(");
-        let mut arity: u32 = 0;
-        op4(inout self.functions, OP_FUNCTION, self.result, id, 0, ty);
+        let mut a: u32 = 0;
+        let mut b: u32 = 0;
+        let mut c: u32 = 0;
+        let mut signature_id: u32 = 0;
+        let return_at = self.functions.len() +% 1;
+        op4(inout self.functions, OP_FUNCTION, self.result, id, 0, VOID_SIGNATURE);
+        let signature_at = self.functions.len() -% 1;
+        if graphics {
+            signature(inout self, stage == VERTEX);
+        } else {
+            self.lex.expect(in "(");
+        }
         loop {
+            if graphics {
+                break;
+            }
             if self.lex.take(in ")") {
                 break;
             }
@@ -548,18 +394,25 @@ impl Compiler {
             } else {
                 let arg = self.lex.ident();
                 self.lex.expect(in ":");
-                self.lex.expect(in "u32");
+                let ty = value_type(inout self);
+                if a == 0 {
+                    a = ty;
+                } else if b == 0 {
+                    b = ty;
+                } else {
+                    require(c == 0);
+                    c = ty;
+                }
                 let param = fresh(inout self.bound);
-                op2(inout self.functions, OP_FUNCTION_PARAMETER, UINT, param);
+                op2(inout self.functions, OP_FUNCTION_PARAMETER, ty, param);
                 declare(
                     in self.lex,
                     inout self.symbols,
                     arg,
-                    Value { id: param, ty: UINT },
+                    Value { id: param, ty },
                     Role::Constant,
                     0
                 );
-                arity = arity +% 1;
             }
             if !self.lex.take(in ",") {
                 self.lex.expect(in ")");
@@ -568,26 +421,30 @@ impl Compiler {
         }
         if entry {
             require(!self.entry);
-            self.entry = true;
-            op2(inout self.declarations, OP_TYPE_FUNCTION, ty, VOID);
+            self.entry = stage != VERTEX;
+            self.entries.push(Entry { name, stage, x: size, y: rows, z: layers });
             let source = self.lex.src.as_slice();
             let name_words = (name.end -% name.start) / WORD_BYTES +% 1;
-            let width = wrapping_u32(name_words +% self.inputs.len()) +% ENTRY_PREFIX;
+            let words = name_words +% self.inputs.len() +% widen_u64(ENTRY_PREFIX);
+            require(words <= MAX_INSTRUCTION_WORDS);
+            let width = wrapping_u32(words);
             self.header.push(instruction(OP_ENTRY_POINT, width));
-            self.header.push(COMPUTE);
+            self.header.push(stage);
             self.header.push(id);
             words_string(inout self.header, in source[name.start..name.end]);
             self.header.extend(in self.inputs.as_slice());
-            op5(inout self.header, OP_EXECUTION_MODE, id, LOCAL_SIZE, size, 1, 1);
+            if stage == COMPUTE {
+                op5(inout self.header, OP_EXECUTION_MODE, id, LOCAL_SIZE, size, rows, layers);
+            } else if stage == FRAGMENT {
+                op2(inout self.header, OP_EXECUTION_MODE, id, ORIGIN_UPPER_LEFT);
+            }
         } else {
             self.lex.expect(in "->");
-            self.lex.expect(in "u32");
-            if arity == 1 {
-                op3(inout self.declarations, OP_TYPE_FUNCTION, ty, UINT, UINT);
-            } else {
-                require(arity == 2);
-                op4(inout self.declarations, OP_TYPE_FUNCTION, ty, UINT, UINT, UINT);
-            }
+            require(a != 0);
+            self.result = value_type(inout self);
+            signature_id = self.signature_id(a, b, c);
+            self.functions.try_set(return_at, self.result);
+            self.functions.try_set(signature_at, signature_id);
         }
         let first = fresh(inout self.bound);
         op1(inout self.functions, OP_LABEL, first);
@@ -595,7 +452,7 @@ impl Compiler {
         self.terminated = false;
         self.block(0);
         if !self.terminated {
-            require(entry);
+            require(entry && !graphics);
             op0(inout self.body, OP_RETURN);
         }
         self.functions.extend(in self.locals.as_slice());
@@ -609,63 +466,78 @@ impl Compiler {
                 in self.lex,
                 inout self.symbols,
                 name,
-                Value { id, ty: UINT },
+                Value { id, ty: self.result },
                 Role::Helper,
-                arity
+                signature_id
             );
         }
     }
 
     fn compile(inout self) -> ChunkSeq[u8] eff [Fail[Bad]] {
-        // The generator and schema are zero. Patch the id bound after lowering.
-        self.header.push(MAGIC);
-        self.header.push(VERSION);
-        self.header.push(0);
-        self.header.push(0);
-        self.header.push(0);
-        op1(inout self.header, OP_CAPABILITY, SHADER_CAPABILITY);
-        self.header.push(instruction(OP_EXT_INST_IMPORT, GLSL_IMPORT_WORDS));
-        self.header.push(GLSL);
-        words_string(inout self.header, in "GLSL.std.450".as_bytes());
-        op2(inout self.header, OP_MEMORY_MODEL, LOGICAL_ADDRESSING, GLSL450_MEMORY_MODEL);
-        op1(inout self.declarations, OP_TYPE_VOID, VOID);
-        op1(inout self.declarations, OP_TYPE_BOOL, BOOL);
-        op3(inout self.declarations, OP_TYPE_INT, UINT, SCALAR_BITS, 0);
-        op2(inout self.declarations, OP_TYPE_FLOAT, FLOAT, SCALAR_BITS);
-        op3(inout self.declarations, OP_TYPE_VECTOR, VEC3, UINT, VECTOR_WIDTH);
+        require(self.lex.src.len() <= MAX_SOURCE_BYTES);
+        preamble(inout self);
+        let mut helpers = ChunkSeq::new[Token]();
         let _ = self.lex.advance();
         while self.lex.token.start < self.lex.src.len() {
             require(!self.entry);
             if self.lex.take(in "struct") {
                 structure(inout self);
             } else if self.lex.take(in "var") {
-                let param_type = self.param_type;
-                variable(inout self, param_type, false);
+                variable(inout self, false);
             } else if self.lex.take(in "const") {
-                let name = self.lex.ident();
-                self.lex.expect(in ":");
-                self.lex.expect(in "u32");
-                self.lex.expect(in "=");
-                let n = self.lex.uint();
-                self.lex.expect(in ";");
-                let value = literal(inout self, UINT, n);
-                declare(in self.lex, inout self.symbols, name, value, Role::Constant, 0);
+                self.named_constant();
             } else if self.lex.take(in "fn") {
-                self.function(0);
+                helpers.push(self.lex.token);
+                self.skip_helper();
             } else {
                 self.lex.expect(in "@");
                 if self.lex.take(in "compute") {
                     self.lex.expect(in "@");
                     self.lex.expect(in "workgroup_size");
                     self.lex.expect(in "(");
-                    let size = self.lex.uint();
-                    require(size > 0 && size <= MAX_GROUP);
+                    let size = count(inout self);
+                    let rows = if self.lex.take(in ",") {
+                        count(inout self)
+                    } else {
+                        1
+                    };
+                    let layers = if self.lex.take(in ",") {
+                        count(inout self)
+                    } else {
+                        1
+                    };
+                    require(size > 0 && rows > 0 && layers > 0 && layers <= MAX_GROUP);
+                    let plane = widen_u64(size) *% widen_u64(rows);
+                    require(
+                        plane <= widen_u64(MAX_GROUP)
+                            && plane *% widen_u64(layers) <= widen_u64(MAX_GROUP)
+                    );
                     self.lex.expect(in ")");
                     self.lex.expect(in "fn");
-                    self.function(size);
+                    let resume = self.lex.token;
+                    for helper in helpers.as_slice() {
+                        self.lex.token = helper;
+                        self.function(0, 0, 0, COMPUTE);
+                    }
+                    self.lex.token = resume;
+                    self.function(size, rows, layers, COMPUTE);
+                } else if self.lex.take(in "vertex") {
+                    require(helpers.try_get(0) == Option::None);
+                    self.lex.expect(in "fn");
+                    self.function(0, 0, 0, VERTEX);
+                    if self.lex.take(in "@") {
+                        self.lex.expect(in "fragment");
+                        self.lex.expect(in "fn");
+                        self.function(0, 0, 0, FRAGMENT);
+                    } else {
+                        self.entry = true;
+                    }
+                } else if self.lex.take(in "fragment") {
+                    require(helpers.try_get(0) == Option::None);
+                    self.lex.expect(in "fn");
+                    self.function(0, 0, 0, FRAGMENT);
                 } else {
-                    let param_type = self.param_type;
-                    variable(inout self, param_type, true);
+                    variable(inout self, true);
                 }
             }
         }
@@ -684,30 +556,31 @@ impl Compiler {
     }
 }
 
-fn compiler(sink src: ChunkSeq[u8]) -> Compiler {
-    let token = Token { start: 0, end: 0 };
-    Compiler {
-        lex: Lexer { src, token },
-        depth: 0,
-        bound: FIRST_ID,
-        symbols: ChunkSeq::new[Symbol](),
-        pointers: ChunkSeq::new[Pointer](),
-        header: ChunkSeq::new[u32](),
-        annotations: ChunkSeq::new[u32](),
-        declarations: ChunkSeq::new[u32](),
-        functions: ChunkSeq::new[u32](),
-        locals: ChunkSeq::new[u32](),
-        body: ChunkSeq::new[u32](),
-        inputs: ChunkSeq::new[u32](),
-        params: 0,
-        param_name: token,
-        param_type: token,
-        bindings: 0,
-        entry: false,
-        result: VOID,
-        block_id: 0,
-        terminated: false,
+fn layout_option(
+    in c: Compiler,
+    in output: Slice[u8]
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    let mode = match arg_bytes(MODE_ARG) {
+        Option::Some(m) => m,
+        Option::None => return true,
+    };
+    let layout = match arg_bytes(LAYOUT_ARG) {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    if output.eq(in layout.as_slice()) {
+        return false;
     }
+    let text = describe(in c);
+    if mode.as_slice().eq(in REFLECT.as_bytes()) {
+        write_path(in layout.as_slice(), in text.as_slice());
+        return true;
+    }
+    if mode.as_slice().eq(in CHECK_LAYOUT.as_bytes()) {
+        let expected = read_path_limit(in layout.as_slice(), text.len() +% 1);
+        return expected.as_slice().eq(in text.as_slice());
+    }
+    false
 }
 
 fn translate() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
@@ -719,7 +592,7 @@ fn translate() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
         Option::Some(p) => p,
         Option::None => return 1,
     };
-    let mut c = compiler(sink read_path(in path.as_slice()));
+    let mut c = compiler(sink read_path_limit(in path.as_slice(), MAX_SOURCE_BYTES +% 1));
     let result = handle Fail[Bad] in {
         Option::Some(c.compile())
     } with {
@@ -728,6 +601,10 @@ fn translate() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
     };
     match result {
         Option::Some(binary) => {
+            if !layout_option(in c, in output.as_slice()) {
+                write_stderr(in "invalid or mismatched WGSL layout\n".as_bytes());
+                return 1;
+            }
             write_path(in output.as_slice(), in binary.as_slice());
             0
         },

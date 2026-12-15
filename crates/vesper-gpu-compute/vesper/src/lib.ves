@@ -639,6 +639,8 @@ pub struct Rec {
     pub cmd: u64,
     pub sets_left: u64,
     pub pools: ChunkSeq[u64],
+    pub reusable: bool,
+    pub last_value: u64,
 }
 
 // Limits of the crate's API (runtime.rs), and of one descriptor pool.
@@ -669,6 +671,7 @@ enum Api: _ {
 
 // VK_WHOLE_SIZE, and the no-timeout value of `vkWaitSemaphores`.
 const WHOLE_SIZE: u64 = 18446744073709551615;
+const VK_TIMEOUT: i32 = 2;
 
 // The low word of a u64.
 const LOW_WORD: u64 = 4294967295;
@@ -713,6 +716,7 @@ enum St: _ {
 
 // Flag and enum values.
 enum Queue: _ {
+    Graphics = 1,
     Compute = 2,
 }
 
@@ -721,6 +725,8 @@ enum ShaderStage: _ {
 }
 
 enum DescriptorType: _ {
+    SampledImage = 2,
+    StorageImage = 3,
     StorageBuffer = 7,
 }
 
@@ -731,6 +737,7 @@ enum BindPoint: _ {
 enum PipelineStage: _ {
     Compute = 2048,
     Host = 16384,
+    AllCommands = 65536,
 }
 
 enum Access: _ {
@@ -804,6 +811,7 @@ enum BadShape: _ {
     DispatchImmediates = 4,
     ZeroGroups = 5,
     EntryNul = 7,
+    RecordingState = 31,
 }
 
 // `Kind::Limit` details.
@@ -1037,11 +1045,20 @@ enum DescriptorBufferInfo: _ {
     Bytes = 24,
 }
 
+enum DescriptorImageInfo: _ {
+    View = 8,
+    Layout = 16,
+}
+
+const GENERAL_LAYOUT: u32 = 1;
+const POOL_KINDS: u64 = 3;
+
 enum WriteDescriptorSet: _ {
     DstSet = 16,
     DstBinding = 24,
     DescriptorCount = 32,
     DescriptorType = 36,
+    ImageInfo = 40,
     BufferInfo = 48,
     Bytes = 64,
 }
@@ -1080,7 +1097,7 @@ enum InstanceBlock: _ {
     EngineName = 136,
     ExtensionNames = 160,
     SurfaceName = 176,
-    XlibName = 192,
+    PlatformName = 192,
     Bytes = 216,
 }
 
@@ -1099,8 +1116,12 @@ enum DeviceBlock: _ {
     Device = 256,
     CoreFeatures = 328,
     ExtensionNames = 552,
-    SwapchainName = 560,
-    Bytes = 584,
+    DmaPointer = 560,
+    ForeignPointer = 568,
+    ExtensionName = 576,
+    DmaName = 608,
+    ForeignName = 640,
+    Bytes = 672,
 }
 
 // `wait_value`: the semaphore, the value, then the wait info.
@@ -1153,7 +1174,8 @@ enum SubmitBlock: _ {
     Stage = 72,
     Command = 80,
     Submit = 88,
-    Bytes = 160,
+    SignalSemaphore = 160,
+    Bytes = 168,
 }
 
 // A block of C memory and the Vesper image of its bytes. `put*` write the
@@ -1174,10 +1196,10 @@ fn scratch(bytes: u64) -> Scratch eff [Ffi[LibC]] {
 }
 
 fn addr(in s: Scratch, offset: u64) -> u64 {
-    wrapping_add(s.base, offset)
+    s.base +% offset
 }
 
-fn put32(inout s: Scratch, at: u64, v: u32) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+fn put32(inout s.{image}: Scratch, at: u64, v: u32) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
     s.image.set(at, narrow_u8(v & 255));
     s.image.set(at + 1, narrow_u8((v >> 8) & 255));
     s.image.set(at + 2, narrow_u8((v >> 16) & 255));
@@ -1195,7 +1217,7 @@ fn header(inout s: Scratch, at: u64, s_type: u32) eff [Fail[RuntimeError], Fail[
 }
 
 fn put_bytes(
-    inout s: Scratch,
+    inout s.{image}: Scratch,
     at: u64,
     in bytes: Slice[u8]
 ) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
@@ -1219,10 +1241,6 @@ fn flush(in s: Scratch) eff [Ffi[LibC]] {
     LibC::memcpy(s.base, in s.image.as_slice());
 }
 
-fn pull(inout s: Scratch) eff [Ffi[LibC]] {
-    LibC::bcopy(s.base, inout s.image.as_slice_mut());
-}
-
 fn release(in s: Scratch) eff [Ffi[LibC]] {
     LibC::free(s.base);
 }
@@ -1244,7 +1262,7 @@ fn contains(
     in hay: Slice[u8],
     in needle: Slice[u8]
 ) -> bool eff [Fail[RuntimeError], Fail[ArithOverflow]] {
-    if needle.len() == 0 {
+    if needle.try_get(0) == Option::None {
         return true;
     }
     if needle.len() > hay.len() {
@@ -1281,7 +1299,7 @@ fn properties(
         physical,
         s.base
     );
-    pull(inout s);
+    LibC::bcopy(s.base, inout s.image.as_slice_mut());
     s
 }
 
@@ -1295,7 +1313,7 @@ fn timeline_supported(
     header(inout s, Features2::Bytes, St::TimelineFeatures);
     flush(in s);
     Vk::PfnGetPhysicalDeviceFeatures2(pfn_get_physical_device_features2(library), physical, s.base);
-    pull(inout s);
+    LibC::bcopy(s.base, inout s.image.as_slice_mut());
     let on = get32(in s, Features2::Bytes + TimelineFeatures::TimelineSemaphore) != 0;
     release(in s);
     on
@@ -1304,7 +1322,8 @@ fn timeline_supported(
 // The first queue family with compute, or None.
 fn compute_family(
     library: u64,
-    physical: u64
+    physical: u64,
+    graphics: bool
 ) -> Option[u64] eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut count: u32 = 0;
     Vk::PfnGetPhysicalDeviceQueueFamilyProperties(
@@ -1324,12 +1343,17 @@ fn compute_family(
         inout count,
         s.base
     );
-    pull(inout s);
+    LibC::bcopy(s.base, inout s.image.as_slice_mut());
     let mut found: Option[u64] = Option::None;
+    let flags: u32 = if graphics {
+        Queue::Compute | Queue::Graphics
+    } else {
+        Queue::Compute
+    };
     for i in 0..widen_u64(count) {
         if (get32(in s, i * QueueFamilyProperties::Bytes + QueueFamilyProperties::QueueFlags)
-            & Queue::Compute)
-            != 0
+            & flags)
+            == flags
         {
             found = Option::Some(i);
             break;
@@ -1340,10 +1364,24 @@ fn compute_family(
 }
 
 const SURFACE_EXTENSIONS: u32 = 2;
+const DMA_EXTENSIONS: u32 = 3;
+
+enum Profile: _ {
+    ComputeOnly = 0,
+    Xlib = 1,
+    Wayland = 2,
+    SyncFd = 3,
+    OpaqueFd = 4,
+    DmaBuf = 5,
+}
+
+fn uses_surface(profile: u32) -> bool {
+    profile == Profile::Xlib || profile == Profile::Wayland
+}
 
 fn create_instance(
     library: u64,
-    xlib: bool
+    profile: u32
 ) -> u64 eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut version: u32 = 0;
     check(
@@ -1363,7 +1401,7 @@ fn create_instance(
     put32(inout s, ApplicationInfo::ApiVersion, Api::Version1_2);
     header(inout s, InstanceBlock::Instance, St::InstanceCreateInfo);
     put64(inout s, InstanceBlock::Instance + InstanceCreateInfo::ApplicationInfo, s.base);
-    if xlib {
+    if uses_surface(profile) {
         put32(
             inout s,
             InstanceBlock::Instance + InstanceCreateInfo::ExtensionCount,
@@ -1378,10 +1416,14 @@ fn create_instance(
         put64(
             inout s,
             InstanceBlock::ExtensionNames + Handle::Bytes,
-            addr(in s, InstanceBlock::XlibName)
+            addr(in s, InstanceBlock::PlatformName)
         );
         put_bytes(inout s, InstanceBlock::SurfaceName, in "VK_KHR_surface".as_bytes());
-        put_bytes(inout s, InstanceBlock::XlibName, in "VK_KHR_xlib_surface".as_bytes());
+        if profile == Profile::Wayland {
+            put_bytes(inout s, InstanceBlock::PlatformName, in "VK_KHR_wayland_surface".as_bytes());
+        } else {
+            put_bytes(inout s, InstanceBlock::PlatformName, in "VK_KHR_xlib_surface".as_bytes());
+        }
     }
     put_bytes(inout s, InstanceBlock::AppName, in app_name.as_bytes());
     put_bytes(inout s, InstanceBlock::EngineName, in engine_name.as_bytes());
@@ -1400,9 +1442,11 @@ fn create_instance(
     instance
 }
 
+pub const RTLD_NOW: i32 = 2;
+
 // `dlopen(name, RTLD_NOW)`, or 0 when the library is missing.
 fn try_loader(in name: Str) -> u64 eff [Ffi[Vk]] {
-    match Vk::dlopen(in name.as_bytes(), 2) {
+    match Vk::dlopen(in name.as_bytes(), RTLD_NOW) {
         Result::Ok(h) => h,
         _ => 0,
     }
@@ -1434,19 +1478,47 @@ fn open_loader() -> u64 eff [Ffi[Vk]] {
 pub fn open(
     in wanted: Str
 ) -> Dev eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
-    open_profile(in wanted, false)
+    open_profile(in wanted, Profile::ComputeOnly)
 }
 
 // Explicit Xlib WSI opt-in. Headless compute needs no window extensions.
 pub fn open_xlib(
     in wanted: Str
 ) -> Dev eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
-    open_profile(in wanted, true)
+    open_profile(in wanted, Profile::Xlib)
+}
+
+// Wayland needs its own surface extension, independent of Xlib.
+pub fn open_wayland(
+    in wanted: Str
+) -> Dev eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    open_profile(in wanted, Profile::Wayland)
+}
+
+// Explicit Linux export opt-in. Ordinary compute needs no external handles.
+pub fn open_sync_fd(
+    in wanted: Str
+) -> Dev eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    open_profile(in wanted, Profile::SyncFd)
+}
+
+// A DMA-BUF may be read by a non-Vulkan consumer. That path needs
+// foreign queue ownership in addition to the external-memory extensions.
+pub fn open_memory_fd(
+    in wanted: Str,
+    dma_buf: bool
+) -> Dev eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let profile: u32 = if dma_buf {
+        Profile::DmaBuf
+    } else {
+        Profile::OpaqueFd
+    };
+    open_profile(in wanted, profile)
 }
 
 fn open_profile(
     in wanted: Str,
-    xlib: bool
+    profile: u32
 ) -> Dev eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
     let library = open_loader();
     if library == 0 {
@@ -1454,7 +1526,7 @@ fn open_profile(
     }
     handle Fail[GpuErr] in {
         check_entry_points(library);
-        open_with(library, in wanted, xlib)
+        open_with(library, in wanted, profile)
     } with {
         return d => d,
         raise(e, k) => {
@@ -1467,11 +1539,11 @@ fn open_profile(
 fn open_with(
     library: u64,
     in wanted: Str,
-    xlib: bool
+    profile: u32
 ) -> Dev eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let instance = create_instance(library, xlib);
+    let instance = create_instance(library, profile);
     handle Fail[GpuErr] in {
-        open_on(library, instance, in wanted, xlib)
+        open_on(library, instance, in wanted, profile)
     } with {
         return d => d,
         raise(e, k) => {
@@ -1485,7 +1557,7 @@ fn open_on(
     library: u64,
     instance: u64,
     in wanted: Str,
-    xlib: bool
+    profile: u32
 ) -> Dev eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut count: u32 = 0;
     check(
@@ -1497,7 +1569,7 @@ fn open_on(
         ),
         Call::EnumeratePhysicalDevices
     );
-    let mut list = scratch(wrapping_add(widen_u64(count) * Handle::Bytes, Handle::Bytes));
+    let mut list = scratch(widen_u64(count) * Handle::Bytes +% Handle::Bytes);
     check(
         Vk::PfnEnumeratePhysicalDevices(
             pfn_enumerate_physical_devices(library),
@@ -1507,7 +1579,7 @@ fn open_on(
         ),
         Call::EnumeratePhysicalDevices
     );
-    pull(inout list);
+    LibC::bcopy(list.base, inout list.image.as_slice_mut());
     let mut chosen: Option[Dev] = Option::None;
     for i in 0..widen_u64(count) {
         let physical = get64(in list, i * Handle::Bytes);
@@ -1518,7 +1590,7 @@ fn open_on(
             && contains(in name.as_slice(), in wanted.as_bytes())
             && timeline_supported(library, physical);
         if fits {
-            match compute_family(library, physical) {
+            match compute_family(library, physical, uses_surface(profile)) {
                 Option::Some(family) => {
                     chosen = Option::Some(Dev {
                         instance: instance,
@@ -1576,15 +1648,48 @@ fn open_on(
         DeviceBlock::Device + DeviceCreateInfo::EnabledFeatures,
         addr(in s, DeviceBlock::CoreFeatures)
     );
-    if xlib {
-        put32(inout s, DeviceBlock::Device + DeviceCreateInfo::ExtensionCount, 1);
+    if profile != Profile::ComputeOnly {
+        let count: u32 = if profile == Profile::DmaBuf {
+            DMA_EXTENSIONS
+        } else {
+            1
+        };
+        put32(inout s, DeviceBlock::Device + DeviceCreateInfo::ExtensionCount, count);
         put64(
             inout s,
             DeviceBlock::Device + DeviceCreateInfo::ExtensionNames,
             addr(in s, DeviceBlock::ExtensionNames)
         );
-        put64(inout s, DeviceBlock::ExtensionNames, addr(in s, DeviceBlock::SwapchainName));
-        put_bytes(inout s, DeviceBlock::SwapchainName, in "VK_KHR_swapchain".as_bytes());
+        put64(inout s, DeviceBlock::ExtensionNames, addr(in s, DeviceBlock::ExtensionName));
+        if profile == Profile::SyncFd {
+            put_bytes(
+                inout s,
+                DeviceBlock::ExtensionName,
+                in "VK_KHR_external_semaphore_fd".as_bytes()
+            );
+        } else if profile == Profile::DmaBuf || profile == Profile::OpaqueFd {
+            put_bytes(
+                inout s,
+                DeviceBlock::ExtensionName,
+                in "VK_KHR_external_memory_fd".as_bytes()
+            );
+            if profile == Profile::DmaBuf {
+                put64(inout s, DeviceBlock::DmaPointer, addr(in s, DeviceBlock::DmaName));
+                put64(inout s, DeviceBlock::ForeignPointer, addr(in s, DeviceBlock::ForeignName));
+                put_bytes(
+                    inout s,
+                    DeviceBlock::DmaName,
+                    in "VK_EXT_external_memory_dma_buf".as_bytes()
+                );
+                put_bytes(
+                    inout s,
+                    DeviceBlock::ForeignName,
+                    in "VK_EXT_queue_family_foreign".as_bytes()
+                );
+            }
+        } else {
+            put_bytes(inout s, DeviceBlock::ExtensionName, in "VK_KHR_swapchain".as_bytes());
+        }
     }
     put32(inout s, DeviceBlock::CoreFeatures + DeviceFeatures::RobustBufferAccess, 1);
     flush(in s);
@@ -1690,6 +1795,28 @@ pub fn wait_value(
     in d: Dev,
     value: u64
 ) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    check(wait_status(in d, value, WHOLE_SIZE), Call::WaitSemaphores);
+}
+
+// A timeout leaves the submission in flight. Zero polls the timeline.
+pub fn wait_timeout(
+    in d: Dev,
+    value: u64,
+    timeout_ns: u64
+) -> bool eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let rc = wait_status(in d, value, timeout_ns);
+    if rc == VK_TIMEOUT {
+        return false;
+    }
+    check(rc, Call::WaitSemaphores);
+    true
+}
+
+fn wait_status(
+    in d: Dev,
+    value: u64,
+    timeout_ns: u64
+) -> i32 eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
     // The semaphore at 0, the value at 8, VkSemaphoreWaitInfo at 16.
     let mut s = scratch(WaitBlock::Bytes);
     put64(inout s, WaitBlock::Semaphore, d.timeline);
@@ -1707,10 +1834,10 @@ pub fn wait_value(
         pfn_wait_semaphores(d.library),
         d.device,
         addr(in s, WaitBlock::Info),
-        WHOLE_SIZE
+        timeout_ns
     );
     release(in s);
-    check(rc, Call::WaitSemaphores);
+    rc
 }
 
 // A zero-filled storage buffer of `bytes` bytes rounded up to 4, mapped
@@ -1750,7 +1877,7 @@ pub fn buffer_new(
         d.physical,
         addr(in s, BufferBlock::Properties)
     );
-    pull(inout s);
+    LibC::bcopy(s.base, inout s.image.as_slice_mut());
     let size = get64(in s, BufferBlock::Requirements + MemoryRequirements::Size);
     let bits = get32(in s, BufferBlock::Requirements + MemoryRequirements::MemoryTypeBits);
     let types = widen_u64(get32(in s, BufferBlock::Properties + MemoryProperties::MemoryTypeCount));
@@ -1833,7 +1960,7 @@ pub fn buffer_new(
 }
 
 fn in_range(in b: Buf, offset: u64, n: u64) eff [Fail[GpuErr]] {
-    if offset > b.len || n > wrapping_sub(b.len, offset) {
+    if offset > b.len || n > b.len -% offset {
         fail(Kind::Shape, BadShape::BufferRange, 0);
     }
 }
@@ -1842,13 +1969,13 @@ fn in_range(in b: Buf, offset: u64, n: u64) eff [Fail[GpuErr]] {
 // submission that bound the buffer (`wait_value`).
 pub fn buffer_write(in b: Buf, offset: u64, in data: Slice[u8]) eff [Ffi[LibC], Fail[GpuErr]] {
     in_range(in b, offset, data.len());
-    LibC::memcpy(wrapping_add(b.ptr, offset), in data);
+    LibC::memcpy(b.ptr +% offset, in data);
 }
 
 // Copies from byte `offset` into `out`, after the same wait.
 pub fn buffer_read(in b: Buf, offset: u64, inout r#out: Slice[u8]) eff [Ffi[LibC], Fail[GpuErr]] {
     in_range(in b, offset, r#out.len());
-    LibC::bcopy(wrapping_add(b.ptr, offset), inout r#out);
+    LibC::bcopy(b.ptr +% offset, inout r#out);
 }
 
 // Unmaps and frees a buffer no pending submission uses.
@@ -1877,6 +2004,7 @@ enum Spv: _ {
     TypeInt = 21,
     TypeFloat = 22,
     TypeVector = 23,
+    TypeImage = 25,
     TypeStruct = 30,
     TypePointer = 32,
     Variable = 59,
@@ -1996,6 +2124,32 @@ pub fn spirv_interface(
     in spirv: Slice[u8],
     in entry: Str
 ) -> SpirvInterface eff [Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    reflect(in spirv, in entry, Max::Bindings, DescriptorType::StorageBuffer)
+}
+
+enum ImageType: _ {
+    Dim = 3,
+    Depth = 4,
+    Arrayed = 5,
+    Multisampled = 6,
+    Sampled = 7,
+    Format = 8,
+    Words = 9,
+}
+
+const DIM_2D: u32 = 1;
+const SAMPLED_USE: u32 = 1;
+const STORAGE_USE: u32 = 2;
+const RGBA8_FORMAT: u32 = 4;
+
+// Preserve the public buffer-only reader. The image opt-in checks one
+// explicit binding's storage class, dimensionality and sampled operand.
+fn reflect(
+    in spirv: Slice[u8],
+    in entry: Str,
+    image_binding: u64,
+    image_kind: u32
+) -> SpirvInterface eff [Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
     let len = spirv.len();
     if len < SpirvHeader::Words * SPIRV_WORD_BYTES || len % SPIRV_WORD_BYTES != 0 {
         return raise(Kind::Shader, BadSpirv::Malformed, 0);
@@ -2012,6 +2166,7 @@ pub fn spirv_interface(
     let mut pointee = id_table(bound, UNSET);
     let mut sizes = id_table(bound, 0);
     let mut is_struct = id_table(bound, 0);
+    let mut image_types = id_table(bound, 0);
     let mut set_of = id_table(bound, UNSET);
     let mut binding_of = id_table(bound, UNSET);
     let mut vars: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -2041,6 +2196,21 @@ pub fn spirv_interface(
             let lanes = widen_u64(word_at(in spirv, at + 3));
             if lanes <= 4 {
                 sizes.set(id_at(in spirv, at + 1, bound), narrow_u32(component * lanes));
+            }
+        } else if op == Spv::TypeImage
+            && count == ImageType::Words
+            && word_at(in spirv, at + ImageType::Dim) == DIM_2D
+            && word_at(in spirv, at + ImageType::Depth) == 0
+            && word_at(in spirv, at + ImageType::Arrayed) == 0
+            && word_at(in spirv, at + ImageType::Multisampled) == 0
+        {
+            let id = id_at(in spirv, at + 1, bound);
+            let usage = word_at(in spirv, at + ImageType::Sampled);
+            let format = word_at(in spirv, at + ImageType::Format);
+            if usage == SAMPLED_USE && format == 0 {
+                image_types.set(id, DescriptorType::SampledImage);
+            } else if usage == STORAGE_USE && format == RGBA8_FORMAT {
+                image_types.set(id, DescriptorType::StorageImage);
             }
         } else if op == Spv::TypeStruct && count >= 2 {
             let id = id_at(in spirv, at + 1, bound);
@@ -2081,15 +2251,22 @@ pub fn spirv_interface(
         let ty = id_at(in spirv, w + 1, bound);
         let id = id_at(in spirv, w + 2, bound);
         let class = word_at(in spirv, w + 3);
-        if class == Spv::StorageBuffer {
+        if class == Spv::StorageBuffer || class == Spv::UniformConstant {
             // One buffer per binding: the pointee must be the block struct
             // itself, not an array of them (a descriptor array, which the
             // runtime's descriptorCount of 1 cannot bind).
             let block = pointee[ty];
-            if block == UNSET || is_struct[widen_u64(block)] == 0 {
+            let b = widen_u64(binding_of[id]);
+            if block == UNSET {
                 return raise(Kind::Shader, BadSpirv::Layout, 0);
             }
-            let b = widen_u64(binding_of[id]);
+            if b == image_binding {
+                if class != Spv::UniformConstant || image_types[widen_u64(block)] != image_kind {
+                    return raise(Kind::Shader, BadSpirv::Layout, 0);
+                }
+            } else if class != Spv::StorageBuffer || is_struct[widen_u64(block)] == 0 {
+                return raise(Kind::Shader, BadSpirv::Layout, 0);
+            }
             if set_of[id] != 0 || b >= Max::Bindings || mask & (one << b) != 0 {
                 return raise(Kind::Shader, BadSpirv::Layout, 0);
             }
@@ -2101,11 +2278,13 @@ pub fn spirv_interface(
                 return raise(Kind::Shader, BadSpirv::Layout, 0);
             }
             immediate_bytes = widen_u64(sizes[widen_u64(block)]);
-        } else if class == Spv::Uniform || class == Spv::UniformConstant {
+        } else if class == Spv::Uniform {
             return raise(Kind::Shader, BadSpirv::Layout, 0);
         }
     }
-    if mask != (one << bindings) - 1 {
+    if mask != (one << bindings) - 1
+        || (image_binding != Max::Bindings && image_binding >= bindings)
+    {
         return raise(Kind::Shader, BadSpirv::Layout, 0);
     }
     SpirvInterface {
@@ -2124,6 +2303,55 @@ pub fn kernel_new(
     bindings: u64,
     imm: u64
 ) -> Kern eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    kernel_build(
+        in d,
+        in spirv,
+        in entry,
+        bindings,
+        imm,
+        Max::Bindings,
+        DescriptorType::StorageBuffer
+    )
+}
+
+// The view supplied at dispatch must be a 2D, single-sample VkImageView
+// in GENERAL layout. Keeping the image binding on the kernel prevents
+// descriptor updates from silently changing its declared type.
+pub copy struct ImageKernel {
+    pub kernel: Kern,
+    pub binding: u64,
+    pub kind: u32,
+}
+
+pub fn image_kernel_new(
+    in d: Dev,
+    in spirv: Slice[u8],
+    in entry: Str,
+    bindings: u64,
+    binding: u64,
+    sampled: bool
+) -> ImageKernel eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if binding >= bindings {
+        return raise(Kind::Shader, BadSpirv::Bindings, 0);
+    }
+    let kind: u32 = if sampled {
+        DescriptorType::SampledImage
+    } else {
+        DescriptorType::StorageImage
+    };
+    let kernel = kernel_build(in d, in spirv, in entry, bindings, 0, binding, kind);
+    ImageKernel { kernel, binding, kind }
+}
+
+fn kernel_build(
+    in d: Dev,
+    in spirv: Slice[u8],
+    in entry: Str,
+    bindings: u64,
+    imm: u64,
+    image_binding: u64,
+    image_kind: u32
+) -> Kern eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
     if bindings == 0 || bindings > Max::Bindings {
         return raise(Kind::Limit, OverLimit::Bindings, 0);
     }
@@ -2136,7 +2364,7 @@ pub fn kernel_new(
             return raise(Kind::Shape, BadShape::EntryNul, 0);
         }
     }
-    let interface = spirv_interface(in spirv, in entry);
+    let interface = reflect(in spirv, in entry, image_binding, image_kind);
     if interface.bindings != bindings {
         return raise(Kind::Shader, BadSpirv::Bindings, wrapping_i64(interface.bindings));
     }
@@ -2152,7 +2380,11 @@ pub fn kernel_new(
         put32(
             inout s,
             i * SetLayoutBinding::Bytes + SetLayoutBinding::DescriptorType,
-            DescriptorType::StorageBuffer
+            if i == image_binding {
+                image_kind
+            } else {
+                DescriptorType::StorageBuffer
+            }
         );
         put32(inout s, i * SetLayoutBinding::Bytes + SetLayoutBinding::DescriptorCount, 1);
         put32(
@@ -2316,6 +2548,21 @@ pub fn kernel_free(in d: Dev, in k: Kern) eff [Ffi[Vk]] {
 pub fn rec_new(
     in d: Dev
 ) -> Rec eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    recording(in d, false)
+}
+
+// Reusable command buffers can be replayed after explicit retirement. The
+// caller must keep all descriptor resources and pipelines alive until free.
+pub fn rec_reusable(
+    in d: Dev
+) -> Rec eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    recording(in d, true)
+}
+
+fn recording(
+    in d: Dev,
+    reusable: bool
+) -> Rec eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
     // VkCommandPoolCreateInfo at 0, VkCommandBufferAllocateInfo at 24,
     // VkCommandBufferBeginInfo at 56.
     let mut s = scratch(CommandBlock::Bytes);
@@ -2342,7 +2589,11 @@ pub fn rec_new(
     put32(
         inout s,
         CommandBlock::Begin + CommandBufferBeginInfo::Flags,
-        CommandBufferUsage::OneTimeSubmit
+        if reusable {
+            0
+        } else {
+            CommandBufferUsage::OneTimeSubmit
+        }
     );
     flush(in s);
     let mut cmd: u64 = 0;
@@ -2372,37 +2623,46 @@ pub fn rec_new(
         cmd: cmd,
         sets_left: 0,
         pools: ChunkSeq::new[u64](),
+        reusable,
+        last_value: 0,
     }
 }
 
 fn descriptor_set(
     in d: Dev,
-    inout r: Rec,
+    inout r.{pools, sets_left}: Rec,
     in k: Kern
 ) -> u64 eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
     if r.sets_left == 0 {
-        // VkDescriptorPoolSize at 0, VkDescriptorPoolCreateInfo at 8.
-        let mut s = scratch(DescriptorPoolSize::Bytes + DescriptorPoolCreateInfo::Bytes);
-        put32(inout s, DescriptorPoolSize::Type, DescriptorType::StorageBuffer);
-        put32(
-            inout s,
-            DescriptorPoolSize::DescriptorCount,
-            narrow_u32(Max::SetsPerPool * Max::Bindings)
-        );
-        header(inout s, DescriptorPoolSize::Bytes, St::DescriptorPoolCreateInfo);
-        put32(
-            inout s,
-            DescriptorPoolSize::Bytes + DescriptorPoolCreateInfo::MaxSets,
-            narrow_u32(Max::SetsPerPool)
-        );
-        put32(inout s, DescriptorPoolSize::Bytes + DescriptorPoolCreateInfo::PoolSizeCount, 1);
-        put64(inout s, DescriptorPoolSize::Bytes + DescriptorPoolCreateInfo::PoolSizes, s.base);
+        let offset = POOL_KINDS * DescriptorPoolSize::Bytes;
+        let mut s = scratch(offset + DescriptorPoolCreateInfo::Bytes);
+        for slot in 0..POOL_KINDS {
+            let kind: u32 = if slot == 0 {
+                DescriptorType::StorageBuffer
+            } else if slot == 1 {
+                DescriptorType::StorageImage
+            } else {
+                DescriptorType::SampledImage
+            };
+            let count = if slot == 0 {
+                Max::SetsPerPool * Max::Bindings
+            } else {
+                Max::SetsPerPool
+            };
+            let at = slot * DescriptorPoolSize::Bytes;
+            put32(inout s, at + DescriptorPoolSize::Type, kind);
+            put32(inout s, at + DescriptorPoolSize::DescriptorCount, narrow_u32(count));
+        }
+        header(inout s, offset, St::DescriptorPoolCreateInfo);
+        put32(inout s, offset + DescriptorPoolCreateInfo::MaxSets, narrow_u32(Max::SetsPerPool));
+        put32(inout s, offset + DescriptorPoolCreateInfo::PoolSizeCount, narrow_u32(POOL_KINDS));
+        put64(inout s, offset + DescriptorPoolCreateInfo::PoolSizes, s.base);
         flush(in s);
         let mut pool: u64 = 0;
         let rc = Vk::PfnCreateDescriptorPool(
             pfn_create_descriptor_pool(d.library),
             d.device,
-            addr(in s, DescriptorPoolSize::Bytes),
+            addr(in s, offset),
             0,
             inout pool
         );
@@ -2447,6 +2707,58 @@ pub fn rec_dispatch(
     gy: u32,
     gz: u32,
 ) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    record_dispatch(
+        in d,
+        inout r,
+        in k,
+        in buffers,
+        in immediates,
+        gx,
+        gy,
+        gz,
+        Max::Bindings,
+        DescriptorType::StorageBuffer
+    )
+}
+
+pub fn rec_dispatch_image(
+    in d: Dev,
+    inout r: Rec,
+    in k: ImageKernel,
+    in handles: Slice[u64],
+    gx: u32,
+    gy: u32,
+    gz: u32
+) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    record_dispatch(
+        in d,
+        inout r,
+        in k.kernel,
+        in handles,
+        in "".as_bytes(),
+        gx,
+        gy,
+        gz,
+        k.binding,
+        k.kind
+    )
+}
+
+fn record_dispatch(
+    in d: Dev,
+    inout r: Rec,
+    in k: Kern,
+    in buffers: Slice[u64],
+    in immediates: Slice[u8],
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    image_binding: u64,
+    image_kind: u32
+) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if r.last_value != 0 {
+        return raise(Kind::Shape, BadShape::RecordingState, 0);
+    }
     if buffers.len() != k.bindings {
         return raise(Kind::Shape, BadShape::DispatchBuffers, 0);
     }
@@ -2465,19 +2777,23 @@ pub fn rec_dispatch(
     let mut s = scratch(DispatchBlock::Bytes);
     let n = buffers.len();
     for i in 0..n {
-        put64(inout s, i * DescriptorBufferInfo::Bytes + DescriptorBufferInfo::Buffer, buffers[i]);
-        put64(inout s, i * DescriptorBufferInfo::Bytes + DescriptorBufferInfo::Range, WHOLE_SIZE);
         let w = DispatchBlock::Writes + i * WriteDescriptorSet::Bytes;
         header(inout s, w, St::WriteDescriptorSet);
         put64(inout s, w + WriteDescriptorSet::DstSet, set);
         put32(inout s, w + WriteDescriptorSet::DstBinding, narrow_u32(i));
         put32(inout s, w + WriteDescriptorSet::DescriptorCount, 1);
-        put32(inout s, w + WriteDescriptorSet::DescriptorType, DescriptorType::StorageBuffer);
-        put64(
-            inout s,
-            w + WriteDescriptorSet::BufferInfo,
-            addr(in s, i * DescriptorBufferInfo::Bytes)
-        );
+        let at = i * DescriptorBufferInfo::Bytes;
+        if i == image_binding {
+            put64(inout s, at + DescriptorImageInfo::View, buffers[i]);
+            put32(inout s, at + DescriptorImageInfo::Layout, GENERAL_LAYOUT);
+            put32(inout s, w + WriteDescriptorSet::DescriptorType, image_kind);
+            put64(inout s, w + WriteDescriptorSet::ImageInfo, addr(in s, at));
+        } else {
+            put64(inout s, at + DescriptorBufferInfo::Buffer, buffers[i]);
+            put64(inout s, at + DescriptorBufferInfo::Range, WHOLE_SIZE);
+            put32(inout s, w + WriteDescriptorSet::DescriptorType, DescriptorType::StorageBuffer);
+            put64(inout s, w + WriteDescriptorSet::BufferInfo, addr(in s, at));
+        }
     }
     header(inout s, DispatchBlock::Barrier, St::MemoryBarrier);
     put32(inout s, DispatchBlock::Barrier + MemoryBarrier::SrcAccessMask, Access::ShaderWrite);
@@ -2545,14 +2861,82 @@ pub fn rec_submit(
     in r: Rec,
     previous: u64
 ) -> u64 eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if r.reusable {
+        return raise(Kind::Shape, BadShape::RecordingState, 0);
+    }
+    end_recording(in d, in r);
+    submit_finished(in d, in r, previous)
+}
+
+fn end_recording(in d: Dev, in r: Rec) eff [Ffi[Vk], Fail[GpuErr]] {
     check(
         Vk::PfnEndCommandBuffer(pfn_end_command_buffer(d.library), r.cmd),
         Call::EndCommandBuffer
     );
+}
+
+const UNUSABLE_RECORDING: u64 = 18446744073709551615;
+
+// Submit a reusable recording, closing it only the first time. A failed
+// close or queue submission invalidates the recording for further use.
+pub fn rec_replay(
+    in d: Dev,
+    inout r: Rec,
+    previous: u64
+) -> u64 eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if !r.reusable
+        || previous < r.last_value
+        || previous >= UNUSABLE_RECORDING -% 1
+        || (r.last_value != 0 && completed(in d) < r.last_value)
+    {
+        return raise(Kind::Shape, BadShape::RecordingState, 0);
+    }
+    let first = r.last_value == 0;
+    r.last_value = UNUSABLE_RECORDING;
+    if first {
+        end_recording(in d, in r);
+    }
+    let value = submit_finished(in d, in r, previous);
+    r.last_value = value;
+    value
+}
+
+fn submit_finished(
+    in d: Dev,
+    in r: Rec,
+    previous: u64
+) -> u64 eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
     let value = previous + 1;
+    queue_signal(in d, r.cmd, previous, d.timeline, value, 0);
+    value
+}
+
+// Never enqueue a wait for a point whose signal is not submitted yet:
+// a later signal on this queue could be blocked by its own wait.
+pub fn signal_binary(
+    in d: Dev,
+    ticket: u64,
+    submitted: u64,
+    semaphore: u64,
+    fence: u64
+) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if ticket == 0 || ticket > submitted || semaphore == 0 || fence == 0 {
+        return raise(Kind::Shape, BadShape::RecordingState, 0);
+    }
+    queue_signal(in d, 0, ticket, semaphore, 0, fence);
+}
+
+fn queue_signal(
+    in d: Dev,
+    command: u64,
+    previous: u64,
+    signal: u64,
+    value: u64,
+    fence: u64
+) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
     // Wait value at 0, signal value at 8, VkTimelineSemaphoreSubmitInfo at
     // 16, the semaphore at 64, the wait stage at 72, the command buffer at
-    // 80, VkSubmitInfo at 88.
+    // 80, VkSubmitInfo at 88 and the signal semaphore at 160.
     let mut s = scratch(SubmitBlock::Bytes);
     let tl = SubmitBlock::Timeline;
     let sub = SubmitBlock::Submit;
@@ -2564,22 +2948,29 @@ pub fn rec_submit(
     put32(inout s, tl + TimelineSubmitInfo::SignalValueCount, 1);
     put64(inout s, tl + TimelineSubmitInfo::SignalValues, addr(in s, SubmitBlock::SignalValue));
     put64(inout s, SubmitBlock::Semaphore, d.timeline);
-    put32(inout s, SubmitBlock::Stage, PipelineStage::Compute);
-    put64(inout s, SubmitBlock::Command, r.cmd);
+    put64(inout s, SubmitBlock::SignalSemaphore, signal);
+    let stage: u32 = if command == 0 {
+        PipelineStage::AllCommands
+    } else {
+        PipelineStage::Compute
+    };
+    put32(inout s, SubmitBlock::Stage, stage);
     header(inout s, sub, St::SubmitInfo);
     put64(inout s, sub + Header::PNext, addr(in s, tl));
     put32(inout s, sub + SubmitInfo::WaitSemaphoreCount, 1);
     put64(inout s, sub + SubmitInfo::WaitSemaphores, addr(in s, SubmitBlock::Semaphore));
     put64(inout s, sub + SubmitInfo::WaitDstStageMask, addr(in s, SubmitBlock::Stage));
-    put32(inout s, sub + SubmitInfo::CommandBufferCount, 1);
-    put64(inout s, sub + SubmitInfo::CommandBuffers, addr(in s, SubmitBlock::Command));
+    if command != 0 {
+        put64(inout s, SubmitBlock::Command, command);
+        put32(inout s, sub + SubmitInfo::CommandBufferCount, 1);
+        put64(inout s, sub + SubmitInfo::CommandBuffers, addr(in s, SubmitBlock::Command));
+    }
     put32(inout s, sub + SubmitInfo::SignalSemaphoreCount, 1);
-    put64(inout s, sub + SubmitInfo::SignalSemaphores, addr(in s, SubmitBlock::Semaphore));
+    put64(inout s, sub + SubmitInfo::SignalSemaphores, addr(in s, SubmitBlock::SignalSemaphore));
     flush(in s);
-    let rc = Vk::PfnQueueSubmit(pfn_queue_submit(d.library), d.queue, 1, addr(in s, sub), 0);
+    let rc = Vk::PfnQueueSubmit(pfn_queue_submit(d.library), d.queue, 1, addr(in s, sub), fence);
     release(in s);
     check(rc, Call::QueueSubmit);
-    value
 }
 
 // Frees a recording's descriptor pools and command pool. Its command

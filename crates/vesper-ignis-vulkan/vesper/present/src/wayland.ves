@@ -1,0 +1,100 @@
+// GTK keeps the connection and its process-wide GTypes alive. WSI gets
+// its own surface, separate from every GDK-managed window. Use the array
+// variant of wl_proxy_marshal_flags to avoid C varargs across the ABI.
+use @vesper/gpu-compute::RTLD_NOW;
+
+const GTK: Str = "libgtk-4.so.1";
+const CREATE_SURFACE: u32 = 0;
+const DESTROY_SURFACE: u32 = 0;
+const MARSHAL_DESTROY: u32 = 1;
+const VERSION: Str = "wl_proxy_get_version";
+const MARSHAL: Str = "wl_proxy_marshal_array_flags";
+
+pub struct Viewport {
+    pub gtk: u64,
+    pub display: u64,
+    pub surface: u64,
+}
+
+pub fn viewport_new() -> Viewport {
+    Viewport { gtk: 0, display: 0, surface: 0 }
+}
+
+fn compositor_handle(gtk: u64, gdk: u64, in name: Str) -> u64 eff [Ffi[Wayland]] {
+    match Wayland::load_handle(gtk, in name.as_bytes()) {
+        Result::Ok(get) => Wayland::WlHandle(get, gdk),
+        Result::Err(_) => 0,
+    }
+}
+
+fn request(
+    gtk: u64,
+    proxy: u64,
+    opcode: u32,
+    interface: u64,
+    flags: u32,
+    args: u64
+) -> Option[u64] eff [Ffi[Wayland]] {
+    let version = match Wayland::load_version(gtk, in VERSION.as_bytes()) {
+        Result::Ok(get) => Wayland::WlVersion(get, proxy),
+        Result::Err(_) => return Option::None,
+    };
+    match Wayland::load_marshal(gtk, in MARSHAL.as_bytes()) {
+        Result::Ok(send) =>
+            Option::Some(Wayland::WlMarshal(send, proxy, opcode, interface, version, flags, args)),
+        Result::Err(_) => Option::None,
+    }
+}
+
+pub fn roundtrip(in view: Viewport) -> bool eff [Ffi[Wayland]] {
+    match Wayland::load_roundtrip(view.gtk, in "wl_display_roundtrip".as_bytes()) {
+        Result::Ok(sync) => Wayland::WlRoundtrip(sync, view.display) >= 0,
+        Result::Err(_) => false,
+    }
+}
+
+pub fn connect(inout view: Viewport, args: u64) -> bool eff [Ffi[Vk], Ffi[Wayland]] {
+    let gtk = match Vk::dlopen(in GTK.as_bytes(), RTLD_NOW) {
+        Result::Ok(lib) => lib,
+        Result::Err(_) => return false,
+    };
+    if gtk == 0 {
+        return false;
+    }
+    view.gtk = gtk;
+    let ready = match Wayland::load_init(gtk, in "gtk_init_check".as_bytes()) {
+        Result::Ok(init) => Wayland::WlInit(init),
+        Result::Err(_) => return false,
+    };
+    if ready == 0 {
+        return false;
+    }
+    let gdk = match Wayland::load_default(gtk, in "gdk_display_get_default".as_bytes()) {
+        Result::Ok(get) => Wayland::WlDefaultDisplay(get),
+        Result::Err(_) => return false,
+    };
+    if gdk == 0 {
+        return false;
+    }
+    view.display = compositor_handle(gtk, gdk, in "gdk_wayland_display_get_wl_display");
+    let compositor = compositor_handle(gtk, gdk, in "gdk_wayland_display_get_wl_compositor");
+    let interface = match Vk::lookup(gtk, in "wl_surface_interface".as_bytes()) {
+        Result::Ok(address) => address,
+        Result::Err(_) => return false,
+    };
+    if view.display == 0 || compositor == 0 || interface == 0 {
+        return false;
+    }
+    view.surface = request(gtk, compositor, CREATE_SURFACE, interface, 0, args).unwrap_or(0);
+    view.surface != 0
+}
+
+pub fn disconnect(in view: Viewport) -> bool eff [Ffi[Wayland]] {
+    if view.surface == 0 {
+        return true;
+    }
+    match request(view.gtk, view.surface, DESTROY_SURFACE, 0, MARSHAL_DESTROY, 0) {
+        Option::Some(_) => roundtrip(in view),
+        Option::None => false,
+    }
+}

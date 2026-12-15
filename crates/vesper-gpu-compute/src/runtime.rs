@@ -163,7 +163,7 @@ const CALLS: [&str; 23] = [
     "vkDeviceWaitIdle",
 ];
 /// `s_*` details.
-const SHAPES: [&str; 31] = [
+const SHAPES: [&str; 32] = [
     UNKNOWN,
     "zero-sized buffer",
     "buffer range",
@@ -196,6 +196,7 @@ const SHAPES: [&str; 31] = [
     "attention page table too short",
     "attention keys",
     "attention values",
+    "recording cannot be modified or submitted in this state",
 ];
 /// `l_*` details.
 const LIMITS: [&str; 25] = [
@@ -961,4 +962,25 @@ impl Drop for Submission<'_> {
         }
         self.commands = None;
     }
+}
+
+#[test]
+fn timed_wait_does_not_retire_or_advance_a_submission() {
+    const TIMEOUT_NS: u64 = 30_000_000_000;
+    const POLL: u64 = 0;
+    let Some(ctx) = crate::test_context() else {
+        return;
+    };
+    let dev = ctx.inner.dev;
+    let initial = ctx.completed_value().unwrap();
+    let ticket = initial + 1;
+    assert!(!binding::wait_timeout(dev, ticket, POLL).unwrap());
+    assert_eq!(ctx.completed_value().unwrap(), initial);
+
+    let submission = ctx.record().unwrap().submit().unwrap();
+    assert_eq!(submission.value(), ticket);
+    assert!(binding::wait_timeout(dev, ticket, TIMEOUT_NS).unwrap());
+    assert!(binding::wait_timeout(dev, ticket, POLL).unwrap());
+    assert!(!binding::wait_timeout(dev, ticket + 1, POLL).unwrap());
+    assert_eq!(submission.wait().unwrap().value, ticket);
 }

@@ -13,10 +13,19 @@ load("./lib/process.axl", "check", "root_path", "scratch_dir")
 
 _FRONTEND = "crates/vesper-ignis-shader/vesper/wgsl"
 _LOGICAL = "short_circuit"
+_RUNTIME = ["add", "clamp", "nested"]
 _GPU = "crates/vesper-gpu-compute"
 _IGNIS = "crates/vesper-ignis-vulkan"
 _PRESENT = _IGNIS + "/vesper/present"
-_PRESENT_PASS = "Vulkan compute, swapchain and X11 readback matched all 4096 pixels"
+_PRESENT_PASS = [
+    "Vulkan compute, swapchain and X11 readback matched all 4096 pixels",
+    "Vertex and fragment pipeline matched 4096 triangle pixels and X11",
+    "Depth and stencil pipeline matched 4096 colors, depths, stencil values and X11",
+]
+_SCENE = ["reduce", "motion", "depth", "visibility", "cull", "lighting"]
+_LANES = 16
+_BLOCK = 8
+_BASE = ["triangle", "depth", "fill", "invert"]
 _SHADERS = _GPU + "/src/shaders/"
 _MATMUL = "matmul"
 _TENSOR = ["attention", "kv_write", _MATMUL, "rms_norm", "rope", "swiglu"]
@@ -25,10 +34,34 @@ _VULKAN = "vulkan1.1"
 _RUNTIME_VULKAN = "vulkan1.2"
 _LAYER = "VK_LAYER_KHRONOS_validation"
 _LAYER_INSERT = 'Insert instance layer "' + _LAYER + '"'
-_VALIDATION_ERRORS = ["VUID-", "Validation Error", "ERROR / SPEC"]
+_VALIDATION_ERRORS = ["VUID-", "Validation Error", "ERROR / SPEC", "SYNC-HAZARD"]
+_REPLAY_PASS = "PASS two reusable scene slots,"
+_RING_PASS = "PASS all 8 ring sizes,"
+_STREAM_PASS = ["PASS Pulse --scene-stream,", "PASS Pulse --scene-epoll,"]
+_SCENE_PRESENT_PASS = "PASS X11 scene replay,"
 _VALIDATOR = "spirv-val"
 _INVALID_EXIT = 1
 _DIAGNOSTIC = "invalid or unsupported WGSL near "
+_LAYOUT_DIAGNOSTIC = "invalid or mismatched WGSL layout"
+_MAX_WGSL = 1 << 20
+_MAX_BINDINGS = 16
+_WORD = 4
+_TILE_FIELDS = [
+    "x", "y", "z", "vx", "vy", "vz", "first", "count", "occluder",
+    "world_x", "world_y", "world_z", "min_x", "min_y", "min_z", "max_x", "max_y", "max_z", "visible",
+]
+_INDICES = ["first", "count", "occluder", "visible"]
+_FRAME = "read 16\n  0 extent vec2<u32>\n  8 count u32\n  12 time f32"
+_LEVEL = "read 16\n  0 extent vec2<u32>\n  8 source u32\n  12 destination u32"
+_TRIANGLES = "read array 64\n  0 a vec4<f32>\n  16 b vec4<f32>\n  32 c vec4<f32>\n  48 albedo vec4<f32>"
+_HITS = "array 8\n  0 primitive u32\n  4 depth f32"
+_READ_DEPTH = "read array 4 f32"
+_WRITE_DEPTH = "read_write array 4 f32"
+_COLOR = "write texture_storage_2d<rgba8unorm>"
+_GRAPHICS = "vertex vs_main\nfragment fs_main\n"
+_ADD = "immediate 8\n  0 n u32\n  4 add u32\n"
+_READ_WORDS = "read array 4 u32"
+_WRITE_WORDS = "read_write array 4 u32"
 _COMPILE_SECONDS = 30
 _LOG_LIMIT = 64 * 1024
 _VULKAN_LOG_LIMIT = 4 * 1024 * 1024
@@ -47,22 +80,85 @@ def _negative_cases(source):
         "trailing-garbage": source + "\n@bad",
     }
 
-def _compile(ctx, root, work, cli, source, entry, reject = False):
+def _layouts():
+    # Host-side records from scene/wire.rs. Keep unused fields and permissions
+    # in the expectation so a shader change cannot redefine the host ABI.
+    stride = _WORD * _LANES
+    tile = "array %d" % (stride * len(_TILE_FIELDS))
+    for i, name in enumerate(_TILE_FIELDS):
+        scalar = "u32" if name in _INDICES else "f32"
+        tile += "\n  %d %s %s[%d] stride %d" % (i * stride, name, scalar, _LANES, _WORD)
+    read = "read " + tile
+    write = "read_write " + tile
+    bindings = {
+        "motion": [_FRAME, write, _TRIANGLES],
+        "cull": [_FRAME, write, _READ_DEPTH],
+        "reduce": [_LEVEL, _WRITE_DEPTH],
+        "depth": [_FRAME, read, _TRIANGLES, _WRITE_DEPTH],
+        "visibility": [_FRAME, read, _TRIANGLES, "read_write " + _HITS],
+        "lighting": [_FRAME, read, _TRIANGLES, "read " + _HITS, _COLOR],
+        "invert": ["sampled texture_2d<f32>", _WRITE_WORDS],
+        "fill": [_WRITE_WORDS],
+    }
+    layouts = {
+        "triangle": _GRAPHICS,
+        "depth": _GRAPHICS,
+        "vertex": "vertex vs_main\n",
+        "fragment": "fragment fs_main\n",
+        "add": "compute add 64 1 1\n" + _ADD + "0 %s\n1 %s\n" % (_READ_WORDS, _WRITE_WORDS),
+        "sparse": "compute add 4 4 4\n" + _ADD + "1 %s\n%d %s\n" % (_WRITE_WORDS, _MAX_BINDINGS - 1, _READ_WORDS),
+    }
+    for name, slots in bindings.items():
+        dims = "%d %d 1" % (_BLOCK, _BLOCK)
+        if name in ["motion", "cull"]:
+            dims = "%d 1 1" % _LANES
+        elif name == "fill":
+            dims = "64 1 1"
+        key = "scene_" + name if name in _SCENE else name
+        layouts[key] = "compute main " + dims + "\n" + "".join(["%d %s\n" % (i, value) for i, value in enumerate(slots)])
+    return layouts
+
+def _compile(ctx, root, work, cli, source, entry, reject = False, layout = None, reflect = False):
     path = work + "/" + entry + ".wgsl"
     output = work + "/" + entry + ".spv"
     ctx.std.fs.write(path, source)
-    result = bounded_run(ctx, root, work, cli, [path, output], timeout = _COMPILE_SECONDS, stdout_limit = _LOG_LIMIT, stderr_limit = _LOG_LIMIT, label = entry)
+    args = [path, output]
+    descriptor = work + "/" + entry + ".layout"
+    diagnostic = _DIAGNOSTIC
+    if reflect:
+        args += ["--reflect", descriptor]
+    elif layout != None:
+        ctx.std.fs.write(descriptor, layout)
+        args += ["--check-layout", descriptor]
+        diagnostic = _LAYOUT_DIAGNOSTIC
+    result = bounded_run(ctx, root, work, cli, args, timeout = _COMPILE_SECONDS, stdout_limit = _LOG_LIMIT, stderr_limit = _LOG_LIMIT, label = entry)
     if reject:
-        if result.code != _INVALID_EXIT or not utf8(result.stderr).startswith(_DIAGNOSTIC) or ctx.std.fs.exists(output):
+        if result.code != _INVALID_EXIT or not utf8(result.stderr).startswith(diagnostic) or ctx.std.fs.exists(output):
             fail("%s must issue a WGSL diagnostic without producing a module (exit %d, stderr %r)" % (entry, result.code, utf8(result.stderr)))
     elif result.code != 0 or not ctx.std.fs.exists(output):
         fail("%s WGSL compilation failed (exit %d, stderr %r)" % (entry, result.code, utf8(result.stderr)))
+    if reflect and layout != None and ctx.std.fs.read_to_string(descriptor) != layout:
+        fail("%s reflection disagrees with the host ABI" % entry)
     return output
 
 def _frontend(ctx, root, work, compiler):
     cli = work + "/wgsl"
     build_package(ctx, root, work, compiler, "wgsl", _FRONTEND, cli)
     return cli
+
+def _scene(ctx, root, entry):
+    # Compose the shader exactly as in vesper-ignis-vulkan/src/scene/plan.rs.
+    path = root + "/" + _IGNIS + "/shaders/scene/"
+    source = "const LANES: u32 = %du;\nconst BLOCK: u32 = %du;\n" % (_LANES, _BLOCK)
+    if entry != "reduce":
+        source += ctx.std.fs.read_to_string(path + "tile.wgsl")
+        mode = "read_write" if entry in ["motion", "cull"] else "read"
+        source += "@group(0) @binding(1) var<storage, %s> tiles: array<Tile>;\n" % mode
+        if entry != "cull":
+            source += ctx.std.fs.read_to_string(path + "geometry.wgsl")
+            if entry != "motion":
+                source += ctx.std.fs.read_to_string(path + "primary.wgsl")
+    return source + ctx.std.fs.read_to_string(path + entry + ".wgsl")
 
 def _validate(ctx, root, work, compiler, validator):
     cli = _frontend(ctx, root, work, compiler)
@@ -72,21 +168,62 @@ def _validate(ctx, root, work, compiler, validator):
     for stage in _BROADPHASE:
         # Match the exact concat! used by src/broadphase.rs.
         sources[stage + "_main"] = common + ctx.std.fs.read_to_string(shaders + "bp_" + stage + ".wgsl")
+    for entry in _BASE:
+        sources[entry] = ctx.std.fs.read_to_string(root + "/" + _IGNIS + "/shaders/" + entry + ".wgsl")
+    for entry in _SCENE:
+        sources["scene_" + entry] = _scene(ctx, root, entry)
+    sources[_LOGICAL] = ctx.std.fs.read_to_string(root + "/" + _FRONTEND + "/tests/" + _LOGICAL + ".wgsl")
+    for entry in _RUNTIME:
+        sources[entry] = ctx.std.fs.read_to_string(root + "/" + _GPU + "/tests/support/" + entry + ".wgsl")
+    vertex, marker, fragment = sources["triangle"].partition("@fragment")
+    sources["vertex"] = vertex
+    sources["fragment"] = marker + fragment
+    sources["sparse"] = sources["add"].replace("@binding(0)", "@binding(%d)" % (_MAX_BINDINGS - 1)).replace("workgroup_size(64)", "workgroup_size(4, 4, 4)")
+    layouts = _layouts()
     modules = {}
     for entry, source in sources.items():
-        output = _compile(ctx, root, work, cli, source, entry)
+        output = _compile(ctx, root, work, cli, source, entry, layout = layouts.get(entry), reflect = True)
         check(ctx, validator, ["--target-env", _VULKAN, output], root)
+        if entry in _RUNTIME or entry == _LOGICAL:
+            # kernel_from_spirv requires validation for the runtime's target.
+            check(ctx, validator, ["--target-env", _RUNTIME_VULKAN, output], root)
         modules[entry] = output
         ctx.std.io.stdout.write("PASS %s SPIR-V (%s)\n" % (entry, _VULKAN))
     invalid = _negative_cases(sources[_MATMUL])
+    invalid.update({
+        "oversized": sources["add"] + (" " * _MAX_WGSL),
+        "bad-binding": sources["add"].replace("@binding(0)", "@binding(%d)" % _MAX_BINDINGS),
+        "duplicate-binding": sources["add"].replace("@binding(1)", "@binding(0)"),
+        "bad-group": sources["add"].replace("@group(0)", "@group(1)"),
+        "bad-volume": sources["sparse"].replace("4, 4, 4", "16, 16, 8"),
+        "zero-z": sources["sparse"].replace("4, 4, 4", "4, 4, 0"),
+        "invalid-buffer-index": sources["clamp"].replace("1000000u", "0.0"),
+        "invalid-member-index": sources["nested"].replace("lanes[i]", "lanes[false]"),
+        "empty-shared-array": sources["nested"].replace("array<u32, 3>", "array<u32, 0>"),
+        "bad-position": sources["triangle"].replace("@builtin(position)", "@builtin(vertex_index)"),
+        "wrong-index": sources["triangle"].replace("index: u32", "index: f32"),
+        "wrong-varying": sources["depth"].replace("return in.color;", "return in.pos;"),
+        "wrong-hit-field": sources["scene_depth"].replace("true).depth", "true).color"),
+        "wrong-image-format": sources["scene_lighting"].replace("rgba8unorm", "rgba32float"),
+        "zero-tile": sources["scene_motion"].replace("const LANES: u32 = %du;" % _LANES, "const LANES: u32 = 0u;"),
+        "invalid-call": sources["scene_motion"].replace("position(t, l)", "position(t, 0.0)"),
+        "bad-decimal": sources["depth"].replace("0.25,", "0.25e+,"),
+    })
     for name, source in invalid.items():
         _compile(ctx, root, work, cli, source, name, reject = True)
-    ctx.std.io.stdout.write("Validated %d kernels and rejected %d invalid WGSL inputs\n" % (len(modules), len(invalid)))
-    fixture = ctx.std.fs.read_to_string(root + "/" + _FRONTEND + "/tests/" + _LOGICAL + ".wgsl")
-    modules[_LOGICAL] = _compile(ctx, root, work, cli, fixture, _LOGICAL)
-    check(ctx, validator, ["--target-env", _VULKAN, modules[_LOGICAL]], root)
-    # kernel_from_spirv requires validation for the runtime's target.
-    check(ctx, validator, ["--target-env", _RUNTIME_VULKAN, modules[_LOGICAL]], root)
+    depth = sources["scene_depth"]
+    drift = {
+        "unused-field-type": depth.replace("vx: array<f32", "vx: array<u32"),
+        "wrong-stride": depth.replace("vx: array<f32, LANES>", "vx: array<f32, 1>"),
+        "field-rename": depth.replace("visible", "flag"),
+        "wrong-access": depth.replace("read> tiles", "read_write> tiles"),
+        "wrong-workgroup": depth.replace("BLOCK, BLOCK", "1, BLOCK"),
+        "wrong-slot": depth.replace("binding(3)", "binding(4)"),
+        "wrong-entry": depth.replace("fn main(", "fn render("),
+    }
+    for name, source in drift.items():
+        _compile(ctx, root, work, cli, source, name, reject = True, layout = layouts["scene_depth"])
+    ctx.std.io.stdout.write("Validated %d shader modules, checked %d layouts and rejected %d invalid WGSL inputs plus %d layout mismatches\n" % (len(modules), len(layouts), len(invalid), len(drift)))
     return modules
 
 def _vulkan(ctx, cwd, work, driver, argv, timeout, label):
@@ -124,6 +261,16 @@ def _dispatch(ctx, root, work, compiler, driver, modules):
     ctx.std.fs.create_dir_all(models)
     for name in ["stories260K.bin", "tok512.bin", "stories260K-greedy-200.txt"]:
         ctx.std.fs.copy(root + "/crates/vesper-tensor/models/" + name, models + name)
+    port_env = ["VESPER_PORT_COMPILER=" + compiler.native] if compiler.native else []
+    cargo = port_env + [
+        "CARGO_PROFILE_TEST_DEBUG=0",
+        "VESPER_GPU_REQUIRE=1",
+        "VESPER_SPIRV_BLESS=0",
+        "cargo", "+1.100.0", "test", "--offline", "--target-dir", work + "/target",
+        "--test", "runtime", "--test", "spirv",
+    ]
+    # First run the same fixtures with naga, including byte-for-byte verification.
+    _vulkan(ctx, package, work, driver, cargo + ["--", "--nocapture"], _DISPATCH_SECONDS, "Vulkan naga reference")
     # Missing Vesper output must not fall back to an embedded golden.
     generated = package + "/src/shaders/spirv/"
     ctx.std.fs.remove_dir_all(generated)
@@ -132,14 +279,16 @@ def _dispatch(ctx, root, work, compiler, driver, modules):
         ctx.std.fs.copy(output, generated + entry + ".spv")
     test = "/tests/" + _LOGICAL + ".rs"
     ctx.std.fs.copy(root + "/" + _FRONTEND + test, package + test)
-    port_env = ["VESPER_PORT_COMPILER=" + compiler.native] if compiler.native else []
-    _vulkan(ctx, package, work, driver, port_env + [
-        "CARGO_PROFILE_TEST_DEBUG=0",
-        "VESPER_GPU_REQUIRE=1",
-        "cargo", "+1.100.0", "test", "--offline", "--target-dir", work + "/target",
-        "--test", "kernels", "--test", "broadphase", "--test", "generation",
-        "--test", _LOGICAL,
-        "--", "--nocapture",
+    # Keep naga for the differential oracle and deliberately unchecked
+    # modules. The checked entry points must use the validated Vesper output.
+    support = package + "/tests/support/"
+    ctx.std.fs.copy(support + "wgsl.rs", support + "oracle.rs")
+    checked = ctx.std.fs.read_to_string(root + "/" + _FRONTEND + "/tests/checked.rs")
+    ctx.std.fs.write(support + "wgsl.rs", '#[path = "oracle.rs"]\nmod oracle;\npub use oracle::*;\n' + checked)
+    _vulkan(ctx, package, work, driver, cargo + [
+        "--test", "kernels", "--test", "broadphase", "--test", "generation", "--test", _LOGICAL,
+        # The committed byte-for-byte reference is specific to naga.
+        "--", "--nocapture", "--skip", "committed_spirv_is_the_compiled_wgsl",
     ], _DISPATCH_SECONDS, "Vulkan compute")
 
 def _validator(ctx):
@@ -177,20 +326,107 @@ def _present(ctx):
     ctx.std.io.stdout.write("PASS generated WSI bindings match wsi.vsys\n")
     cli = _frontend(ctx, root, work, compiler)
     source = ctx.std.fs.read_to_string(root + "/" + _PRESENT + "/triangle.wgsl")
-    shader = _compile(ctx, root, work, cli, source, "triangle")
+    shader = _compile(ctx, root, work, cli, source, "compute_triangle")
     check(ctx, validator, ["--target-env", _VULKAN, shader], root)
+    graphics = []
+    for entry in ["triangle", "depth"]:
+        source = ctx.std.fs.read_to_string(root + "/" + _IGNIS + "/shaders/" + entry + ".wgsl")
+        module = _compile(ctx, root, work, cli, source, entry, layout = _GRAPHICS)
+        check(ctx, validator, ["--target-env", _VULKAN, module], root)
+        graphics.append(module)
     binary = work + "/present"
     build_package(ctx, root, work, compiler, "present", _PRESENT, binary, ["-lvulkan", "-lX11", "-ldl"])
     golden = _IGNIS + "/tests/goldens/present_triangle.pam"
-    output = _vulkan(ctx, root, work, root_path(cwd, ctx.args.driver), ["xvfb-run", "-a", binary, shader, golden], _PRESENT_SECONDS, "Vulkan presentation")
-    if output.strip() != _PRESENT_PASS:
-        fail("Missing successful comparison against " + golden)
+    depth = _IGNIS + "/tests/goldens/depth_stencil.pam"
+    command = ["xvfb-run", "-a", binary, shader, golden] + graphics + [depth]
+    output = _vulkan(ctx, root, work, root_path(cwd, ctx.args.driver), command, _PRESENT_SECONDS, "Vulkan presentation")
+    if output.strip() != "\n".join(_PRESENT_PASS):
+        fail("Missing successful comparison against the triangle or depth/stencil golden")
     return 0
+
+def _scene_test(ctx):
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
+        fail("The standalone scene check needs Linux x86-64")
+    if not ctx.args.driver:
+        fail("Provide --driver with an ICD manifest")
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "vesper-scene-")
+    compiler = package_compiler(ctx, root, work)
+    validator = _validator(ctx)
+    cli = _frontend(ctx, root, work, compiler)
+    layouts = _layouts()
+    for entry in _SCENE + ["fill", "invert"]:
+        if entry in _SCENE:
+            source = _scene(ctx, root, entry)
+            name = "scene_" + entry
+        else:
+            source = ctx.std.fs.read_to_string(root + "/" + _IGNIS + "/shaders/" + entry + ".wgsl")
+            name = entry
+        module = _compile(ctx, root, work, cli, source, name, layout = layouts[name])
+        check(ctx, validator, ["--target-env", _VULKAN, module], root)
+    build_package(ctx, root, work, compiler, "present", _PRESENT, work + "/present", ["-lvulkan", "-lX11", "-ldl"])
+    env = [
+        "VK_LAYER_VALIDATE_SYNC=1",
+        "VESPER_IGNIS_SCENE=" + work,
+        "VESPER_IGNIS_VULKAN_REQUIRE=1",
+        "CARGO_PROFILE_TEST_DEBUG=0",
+    ]
+    cargo = ["cargo", "+1.100.0", "test", "--offline", "-p", "vesper-ignis-vulkan", "--test"]
+    driver = root_path(ctx.std.env.current_dir(), ctx.args.driver)
+    command = env + ["xvfb-run", "-a"] + cargo + [
+        "scene",
+        "--", "--exact", "vesper_scene_matches_ash", "--ignored", "--nocapture",
+    ]
+    output = _vulkan(ctx, root, work, driver, command, _DISPATCH_SECONDS, "Vulkan scene")
+    for marker in ["test vesper_scene_matches_ash ... ok", _REPLAY_PASS, _RING_PASS, _SCENE_PRESENT_PASS] + _STREAM_PASS:
+        if marker not in output:
+            fail("Missing scene oracle comparison: " + marker)
+    require_dma = ctx.std.env.var("VESPER_IGNIS_VULKAN_REQUIRE_DMA_BUF")
+    if require_dma or ctx.std.env.var("VESPER_IGNIS_VULKAN_CHECK_EXPORTS"):
+        if "PASS opaque memory FD," not in output:
+            fail("Missing Vulkan external image comparison")
+        if "PASS DMA-BUF export," not in output and (require_dma or "PASS DMA-BUF refusal matched ash" not in output):
+            fail("Missing Vulkan DMA-BUF comparison")
+    if ctx.std.env.var("VESPER_IGNIS_VULKAN_REQUIRE_SYNC_FD"):
+        if "PASS native SYNC_FD notifications," not in output:
+            fail("Missing Vesper native SYNC_FD notification comparison")
+        sync_checks = _vulkan(ctx, root, work, driver, env + cargo + ["syncfd", "--", "--nocapture"], _DISPATCH_SECONDS, "Vulkan sync fd")
+        if "test native_sync_fds_are_polled_from_pulse ... ok" not in sync_checks:
+            fail("Missing ash native SYNC_FD check")
+    if ctx.args.wayland_display:
+        wayland = env + [
+            "env", "-u", "WAYLAND_SOCKET",
+            "VESPER_IGNIS_VULKAN_REQUIRE_WAYLAND=1",
+            "GDK_BACKEND=wayland",
+            "WAYLAND_DISPLAY=" + ctx.args.wayland_display,
+        ] + cargo + [
+            "wayland",
+            "--", "--exact", "gtk_wayland_viewport", "--nocapture",
+        ]
+        result = _vulkan(ctx, root, work, driver, wayland, _DISPATCH_SECONDS, "Vulkan Wayland")
+        if "test gtk_wayland_viewport ... ok" not in result or "PASS GTK Wayland viewport," not in result:
+            fail("Missing Wayland scene oracle comparison")
+    return 0
+
+scene = task(
+    kind = "test-vulkan-scene",
+    group = ["acceptance"],
+    summary = "Compare all six scene kernels, sampled images, visibility and depth against ash",
+    implementation = _scene_test,
+    args = {
+        "compiler": args.string(description = "Path to the native vesper compiler"),
+        "stage2": args.string(description = "Path to the standalone CLI Wasm built by //:cli_wasm"),
+        "wasmtime": args.string(description = "Path to wasmtime for --stage2 (default: PATH)"),
+        "validator": args.string(description = "Path to spirv-val (default: PATH)"),
+        "driver": args.string(description = "Path to a Vulkan ICD JSON"),
+        "wayland_display": args.string(description = "Optional Wayland socket for the GTK 4 presentation test"),
+    },
+)
 
 wgsl = task(
     kind = "test-wgsl",
     group = ["acceptance"],
-    summary = "Validate Vesper WGSL output for all ten committed compute kernels",
+    summary = "Validate Vesper WGSL output for compute, vertex and fragment shaders",
     implementation = _run,
     args = {
         "compiler": args.string(description = "Path to the native vesper compiler"),
@@ -204,7 +440,7 @@ wgsl = task(
 presentation = task(
     kind = "test-vulkan-present",
     group = ["acceptance"],
-    summary = "Regenerate Vulkan WSI bindings and compare an Xvfb swapchain image with the golden",
+    summary = "Regenerate Vulkan WSI bindings and check compute, graphics and depth/stencil on Xvfb",
     implementation = _present,
     args = {
         "compiler": args.string(description = "Path to the native vesper compiler"),

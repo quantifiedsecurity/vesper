@@ -1,0 +1,190 @@
+// One-shot Linux external image. The source must never be recycled into
+// a frame ring once ownership has been transferred to another consumer.
+use @vesper/gpu-compute::Dev;
+use super::window::{params, read32, read64, INFO_BYTES, SUCCESS, PIXEL_BYTES, COLOR};
+
+pub const NO_EXPORT: u32 = 0;
+pub const OPAQUE_FD: u32 = 1;
+pub const DMA_BUF: u32 = 0x200;
+pub const LINEAR: u32 = 1;
+const EXPORTABLE: u32 = 2;
+const FORMAT_UNSUPPORTED: i32 = -11;
+const GET_FD: Str = "vkGetMemoryFdKHR";
+const MAX_WORD: u64 = 0xffffffff;
+const QUERY_BLOCKS: u64 = 4;
+
+enum Structure: _ {
+    ExternalInfo = 1000071000,
+    ExternalProperties = 1000071001,
+    FormatInfo = 1000059004,
+    FormatProperties = 1000059003,
+    ExternalImage = 1000072001,
+    Dedicated = 1000127001,
+    ExportMemory = 1000072002,
+    MemoryFd = 1000074002,
+}
+
+// LP64 field offsets in the structures selected above.
+enum Field: _ {
+    Next = 8,
+    HandleType = 16,
+    Format = 16,
+    ImageType = 20,
+    Tiling = 24,
+    Usage = 28,
+    MaxWidth = 16,
+    MaxHeight = 20,
+    ExternalFeatures = 16,
+    CompatibleHandles = 24,
+    Image = 16,
+    Memory = 16,
+    FdHandleType = 24,
+    RowOffset = 0,
+    RowPitch = 16,
+}
+
+pub copy struct Plane {
+    pub fd: i32,
+    pub width: u32,
+    pub height: u32,
+    pub offset: u32,
+    pub stride: u32,
+}
+
+pub fn empty_plane() -> Plane {
+    Plane { fd: -1, width: 0, height: 0, offset: 0, stride: 0 }
+}
+
+// Check the exact format, tiling, usage and handle type. Advertising a
+// device extension is insufficient when the kernel refuses the exporter.
+pub fn can_export(
+    in d: Dev,
+    width: u32,
+    height: u32,
+    kind: u32,
+    usage: u32,
+    format: u32,
+    image_type: u32
+) -> Option[bool] eff [Ffi[Wsi], Ffi[LibC]] {
+    let p = LibC::calloc(INFO_BYTES, QUERY_BLOCKS);
+    if p == 0 {
+        return Option::None;
+    }
+    let ext = p +% INFO_BYTES;
+    let result = ext +% INFO_BYTES;
+    let properties = result +% INFO_BYTES;
+    let mut info = params(Structure::FormatInfo);
+    info.try_write_u64_le(Field::Next, ext);
+    info.try_write_u32_le(Field::Format, format);
+    info.try_write_u32_le(Field::ImageType, image_type);
+    info.try_write_u32_le(Field::Tiling, LINEAR);
+    info.try_write_u32_le(Field::Usage, usage);
+    let mut external = params(Structure::ExternalInfo);
+    external.try_write_u32_le(Field::HandleType, kind);
+    let mut props = params(Structure::FormatProperties);
+    props.try_write_u64_le(Field::Next, properties);
+    let export = params(Structure::ExternalProperties);
+    LibC::memcpy(p, in info.as_slice());
+    LibC::memcpy(ext, in external.as_slice());
+    LibC::memcpy(result, in props.as_slice());
+    LibC::memcpy(properties, in export.as_slice());
+    let rc = Wsi::vkGetPhysicalDeviceImageFormatProperties2(d.physical, p, result);
+    let supported = rc == SUCCESS
+        && read32(result, Field::MaxWidth) >= width
+        && read32(result, Field::MaxHeight) >= height
+        && (read32(properties, Field::ExternalFeatures) & EXPORTABLE) != 0
+        && (read32(properties, Field::CompatibleHandles) & kind) != 0;
+    LibC::free(p);
+    if rc == SUCCESS || rc == FORMAT_UNSUPPORTED {
+        Option::Some(supported)
+    } else {
+        Option::None
+    }
+}
+
+// The frame scratch region has room for the root and both extension blocks.
+pub fn image_chain(inout info: ChunkSeq[u8], base: u64, kind: u32) eff [Ffi[LibC]] {
+    let ext = base +% INFO_BYTES;
+    info.try_write_u64_le(Field::Next, ext);
+    let mut external = params(Structure::ExternalImage);
+    external.try_write_u32_le(Field::HandleType, kind);
+    LibC::memcpy(ext, in external.as_slice());
+}
+
+pub fn allocation_chain(
+    inout info: ChunkSeq[u8],
+    base: u64,
+    image: u64,
+    kind: u32
+) eff [Ffi[LibC]] {
+    let dedicated = base +% INFO_BYTES;
+    let export = dedicated +% INFO_BYTES;
+    info.try_write_u64_le(Field::Next, dedicated);
+    let mut owner = params(Structure::Dedicated);
+    owner.try_write_u64_le(Field::Next, export);
+    owner.try_write_u64_le(Field::Image, image);
+    let mut flags = params(Structure::ExportMemory);
+    flags.try_write_u32_le(Field::HandleType, kind);
+    LibC::memcpy(dedicated, in owner.as_slice());
+    LibC::memcpy(export, in flags.as_slice());
+}
+
+fn fits(width: u32, height: u32, offset: u64, stride: u64, size: u64) -> bool {
+    let line = widen_u64(width) *% PIXEL_BYTES;
+    if width == 0
+        || height == 0
+        || offset > MAX_WORD
+        || stride > MAX_WORD
+        || line > stride
+        || offset > size
+    {
+        return false;
+    }
+    let tail = (widen_u64(height) -% 1) *% stride +% line;
+    tail <= size -% offset
+}
+
+pub fn export_retired(
+    in d: Dev,
+    p: u64,
+    image: u64,
+    memory: u64,
+    size: u64,
+    width: u32,
+    height: u32,
+    kind: u32
+) -> Plane eff [Ffi[Wsi], Ffi[LibC]] {
+    let result = p +% INFO_BYTES;
+    // VkImageSubresource selects color, mip zero, layer zero.
+    let subresource = params(COLOR);
+    LibC::memcpy(p, in subresource.as_slice());
+    Wsi::vkGetImageSubresourceLayout(d.device, image, p, result);
+    let offset = read64(result, Field::RowOffset);
+    let stride = read64(result, Field::RowPitch);
+    if !fits(width, height, offset, stride, size) {
+        return empty_plane();
+    }
+    let get = match Wsi::load_vkGetMemoryFdKHR(d.device, in GET_FD.as_bytes()) {
+        Result::Ok(f) => f,
+        Result::Err(_) => return empty_plane(),
+    };
+    let mut info = params(Structure::MemoryFd);
+    info.try_write_u64_le(Field::Memory, memory);
+    info.try_write_u32_le(Field::FdHandleType, kind);
+    LibC::memcpy(p, in info.as_slice());
+    if Wsi::vkGetMemoryFdKHR(get, d.device, p, result) != SUCCESS {
+        return empty_plane();
+    }
+    let fd = wrapping_i32(widen_i64(read32(result, 0)));
+    Plane { fd, width, height, offset: wrapping_u32(offset), stride: wrapping_u32(stride) }
+}
+
+test {
+    fn test_linear_layout_rejects_short_rows_and_out_of_allocation_ranges() -> bool {
+        fits(3, 2, 4, 16, 32)
+            && !fits(3, 2, 4, 16, 31)
+            && !fits(3, 2, 4, 11, 64)
+            && !fits(3, 0, 0, 16, 64)
+            && !fits(3, 2, MAX_WORD +% 1, 16, 0xffffffffffffffff)
+    }
+}

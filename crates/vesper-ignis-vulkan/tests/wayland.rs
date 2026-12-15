@@ -74,6 +74,9 @@ fn gtk_wayland_viewport() {
         renderer.wait(frame, FRAME_TIMEOUT_NS).unwrap();
         renderer.present(frame, &mut chain).unwrap();
         assert_eq!(chain.presents(), 1);
+        if let Some(dir) = std::env::var_os("VESPER_IGNIS_SCENE") {
+            compare_wayland_frame(&device, &scene, std::path::Path::new(&dir));
+        }
         if std::env::var_os("VESPER_IGNIS_VULKAN_REQUIRE_DMA_BUF").is_some() {
             let picture = gtk
                 .get::<unsafe extern "C" fn() -> Object>(b"gtk_picture_new")
@@ -109,4 +112,42 @@ fn gtk_wayland_viewport() {
         assert!(roundtrip(display) >= 0);
     }
     common::assert_clean(&device);
+}
+
+// The compositor owns the presented buffer. Compare the candidate's
+// lighting output before the blit with ash's CPU-readable render of the
+// same scene, independently of successful WSI presentation and roundtrip.
+fn compare_wayland_frame(device: &Device, scene: &Scene, dir: &std::path::Path) {
+    use std::fs;
+
+    let mut renderer = Renderer::new(device, SceneConfig::new(EXTENT.0, EXTENT.1, 1, 1)).unwrap();
+    let frame = renderer.submit(scene, 0.).unwrap();
+    renderer.wait(frame, FRAME_TIMEOUT_NS).unwrap();
+    let mut expected = renderer.pixels(frame).unwrap().to_vec();
+    expected.extend_from_slice(&renderer.farthest_depth(frame).unwrap().to_le_bytes());
+
+    // Empty scene with no instances or triangles at time zero.
+    let input = dir.join("wayland.bin");
+    let output = dir.join("wayland-out.bin");
+    let record = [EXTENT.0, EXTENT.1, 0, 0.0f32.to_bits(), 0].map(u32::to_le_bytes);
+    fs::write(&input, record.concat()).unwrap();
+    let invoke = |missing: bool| {
+        let mut child = common::scene_command(dir, "--scene-wayland", &input, &output);
+        if missing {
+            child
+                .env_remove("WAYLAND_SOCKET")
+                .env("WAYLAND_DISPLAY", dir.join("missing"));
+        }
+        child.status().unwrap()
+    };
+    assert_eq!(invoke(true).code(), Some(1));
+    assert!(!output.exists());
+    assert!(invoke(false).success());
+    let actual = fs::read(&output).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    assert!(
+        actual == expected,
+        "Wayland presentation changed the lighting output"
+    );
+    println!("PASS GTK Wayland viewport, {} exact bytes", actual.len());
 }

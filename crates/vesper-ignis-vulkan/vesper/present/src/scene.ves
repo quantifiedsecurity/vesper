@@ -1,0 +1,1043 @@
+// A slot keeps its mapped buffers, descriptor sets, pipelines and recorded
+// command buffer across submissions. All slots share one device timeline.
+use @vesper/gpu-compute::{
+    Dev, Buf, Kern, Rec, GpuErr, open, open_xlib, open_wayland, open_sync_fd, open_memory_fd,
+    rec_new, rec_submit, close, wait_idle, wait_timeout, kernel_new, kernel_free, buffer_new,
+    buffer_write, buffer_free, image_kernel_new, rec_reusable, rec_replay, rec_free, rec_dispatch,
+    rec_dispatch_image
+};
+use @vesper-std/env::arg_bytes;
+use @vesper-std/fs::{IoError, read_path, read_path_limit, write_path};
+use super::graphics::{Frame, storage_image, supports_plane, frame_new, frame_free, RGBA8_UNORM};
+use super::scene_data::{Data, decode, divide_up, halve, collect, LANES, WORD, PARAM_BYTES};
+use super::wayland::{Viewport, viewport_new, disconnect, roundtrip};
+use super::stream::stream_frames;
+use super::notify::watch_submitted;
+use super::plane::{Plane, empty_plane, export_retired, DMA_BUF, NO_EXPORT, OPAQUE_FD};
+use super::window::{
+    begin_storage, copy_storage, release_plane, PIXEL_BYTES, TIMEOUT_NS, Window, window_new,
+    acquire, acquire_wayland, next_image, supports_blit, blit, scene_matches, show, release
+};
+
+const SCENE_FLAG: Str = "--scene";
+const PRESENT_FLAG: Str = "--scene-present";
+const REPLAY_FLAG: Str = "--scene-sequence";
+const WAYLAND_FLAG: Str = "--scene-wayland";
+const STREAM_FLAG: Str = "--scene-stream";
+const EPOLL_FLAG: Str = "--scene-epoll";
+const SYNC_FD_FLAG: Str = "--scene-syncfd";
+const DMA_FLAG: Str = "--scene-dma-buf";
+const OPAQUE_FLAG: Str = "--scene-opaque-fd";
+const UNAVAILABLE: i64 = 77;
+const EXTENSION_NOT_PRESENT: i64 = -7;
+
+enum PlaneHeader: _ {
+    Width = 0,
+    Height = 4,
+    Offset = 8,
+    Stride = 12,
+    Bytes = 16,
+}
+
+enum SceneMode: _ {
+    Single = 1,
+    Sequence = 2,
+    X11 = 3,
+    Wayland = 4,
+    Stream = 5,
+    Epoll = 6,
+    SyncFd = 7,
+    DmaBuf = 8,
+    OpaqueFd = 9,
+}
+
+pub fn scene_mode(in arg: Slice[u8]) -> u32 {
+    if arg.eq(in SCENE_FLAG.as_bytes()) {
+        SceneMode::Single
+    } else if arg.eq(in REPLAY_FLAG.as_bytes()) {
+        SceneMode::Sequence
+    } else if arg.eq(in PRESENT_FLAG.as_bytes()) {
+        SceneMode::X11
+    } else if arg.eq(in WAYLAND_FLAG.as_bytes()) {
+        SceneMode::Wayland
+    } else if arg.eq(in STREAM_FLAG.as_bytes()) {
+        SceneMode::Stream
+    } else if arg.eq(in EPOLL_FLAG.as_bytes()) {
+        SceneMode::Epoll
+    } else if arg.eq(in SYNC_FD_FLAG.as_bytes()) {
+        SceneMode::SyncFd
+    } else if arg.eq(in DMA_FLAG.as_bytes()) {
+        SceneMode::DmaBuf
+    } else if arg.eq(in OPAQUE_FLAG.as_bytes()) {
+        SceneMode::OpaqueFd
+    } else {
+        0
+    }
+}
+
+const MAX_BATCH_BYTES: u64 = 268435456;
+const MAX_OUTPUT_BYTES: u64 = 268435456;
+const ENTRY: Str = "main";
+const BLOCK: u64 = 8;
+const HIT_BYTES: u64 = 8;
+const FILL_GROUP: u64 = 64;
+const LIGHTING_BINDING: u64 = 4;
+const SAMPLE_BINDING: u64 = 0;
+const INPUT: u64 = 2;
+const OUTPUT: u64 = 3;
+const FIRST_SHADER: u64 = 4;
+const DEFAULT_SLOTS: u64 = 2;
+const MAX_SLOTS: u64 = 8;
+const DIGIT_ZERO: u8 = 48;
+const POLL_NS: u64 = 0;
+
+fn slot_count(in text: Slice[u8]) -> u64 {
+    if text.len() != 1 {
+        return 0;
+    }
+    let digit = text.try_get(0).unwrap_or(0);
+    let count = widen_u64(digit -% DIGIT_ZERO);
+    if count <= MAX_SLOTS { count } else { 0 }
+}
+
+struct Shaders {
+    reduce: ChunkSeq[u8],
+    motion: ChunkSeq[u8],
+    depth: ChunkSeq[u8],
+    visibility: ChunkSeq[u8],
+    cull: ChunkSeq[u8],
+    lighting: ChunkSeq[u8],
+    fill: ChunkSeq[u8],
+    invert: ChunkSeq[u8],
+}
+
+enum Pass: _ {
+    Reduce = 0,
+    Motion = 1,
+    Depth = 2,
+    Visibility = 3,
+    Cull = 4,
+    Lighting = 5,
+    Fill = 6,
+    Invert = 7,
+}
+
+enum Level: _ {
+    Width = 0,
+    Height = 4,
+    Source = 8,
+    Destination = 12
+}
+
+struct Resources {
+    image: Frame,
+    buffers: ChunkSeq[Buf],
+    kernels: ChunkSeq[Kern],
+}
+
+fn allocate(
+    in d: Dev,
+    inout r.{buffers}: Resources,
+    len: u64
+) -> Buf eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let buffer = buffer_new(in d, len);
+    r.buffers.push(buffer);
+    buffer
+}
+
+fn dispatch(
+    in d: Dev,
+    inout r.{kernels}: Resources,
+    inout cmd: Rec,
+    in shader: Slice[u8],
+    pass: u64,
+    in handles: Slice[u64],
+    gx: u64,
+    gy: u64
+) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if pass == Pass::Lighting || pass == Pass::Invert {
+        let sampled = pass == Pass::Invert;
+        let binding = if sampled {
+            SAMPLE_BINDING
+        } else {
+            LIGHTING_BINDING
+        };
+        let image = image_kernel_new(in d, in shader, in ENTRY, handles.len(), binding, sampled);
+        r.kernels.push(image.kernel);
+        rec_dispatch_image(
+            in d,
+            inout cmd,
+            in image,
+            in handles,
+            wrapping_u32(gx),
+            wrapping_u32(gy),
+            1
+        );
+    } else {
+        let k = kernel_new(in d, in shader, in ENTRY, handles.len(), 0);
+        r.kernels.push(k);
+        rec_dispatch(
+            in d,
+            inout cmd,
+            in k,
+            in handles,
+            in "".as_bytes(),
+            wrapping_u32(gx),
+            wrapping_u32(gy),
+            1
+        );
+    }
+}
+
+fn reduce(
+    in d: Dev,
+    inout r: Resources,
+    inout cmd: Rec,
+    in shader: Slice[u8],
+    in data: Data,
+    depth: u64
+) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut width = data.width;
+    let mut height = data.height;
+    if width == 1 && height == 1 {
+        return;
+    }
+    let k = kernel_new(in d, in shader, in ENTRY, 2, 0);
+    r.kernels.push(k);
+    let mut source: u64 = 0;
+    let mut info = ChunkSeq::new[u8]();
+    info.resize(PARAM_BYTES, 0);
+    while width > 1 || height > 1 {
+        let next = source +% width *% height;
+        info.try_write_u32_le(Level::Width, wrapping_u32(width));
+        info.try_write_u32_le(Level::Height, wrapping_u32(height));
+        info.try_write_u32_le(Level::Source, wrapping_u32(source));
+        info.try_write_u32_le(Level::Destination, wrapping_u32(next));
+        let params = allocate(in d, inout r, PARAM_BYTES);
+        buffer_write(in params, 0, in info.as_slice());
+        let mut bindings = ChunkSeq::new[u64]();
+        bindings.push(params.buffer);
+        bindings.push(depth);
+        width = halve(width);
+        height = halve(height);
+        source = next;
+        rec_dispatch(
+            in d,
+            inout cmd,
+            in k,
+            in bindings.as_slice(),
+            in "".as_bytes(),
+            wrapping_u32(divide_up(width, BLOCK)),
+            wrapping_u32(divide_up(height, BLOCK)),
+            1
+        );
+    }
+}
+
+copy struct Targets {
+    frame: Buf,
+    tiles: Buf,
+    triangles: Buf,
+    depth: Buf,
+    rgba: Buf,
+    invert: Buf,
+    fill: Buf,
+}
+
+fn record(
+    in d: Dev,
+    inout r: Resources,
+    inout cmd: Rec,
+    in data: Data,
+    in shaders: Shaders,
+    kind: u32
+) -> Option[Targets] eff [
+    Ffi[Vk],
+    Ffi[Wsi],
+    Ffi[LibC],
+    Fail[GpuErr],
+    Fail[RuntimeError],
+    Fail[ArithOverflow]
+] {
+    let count = data.width *% data.height;
+    let bytes = count *% PIXEL_BYTES;
+    let width = wrapping_u32(data.width);
+    let height = wrapping_u32(data.height);
+    let gx = divide_up(data.width, BLOCK);
+    let gy = divide_up(data.height, BLOCK);
+    let groups = divide_up(data.count, LANES);
+    let frame = allocate(in d, inout r, PARAM_BYTES);
+    let tiles = allocate(in d, inout r, data.tiles.len());
+    let triangles = allocate(in d, inout r, data.triangles.len());
+    let depth = allocate(in d, inout r, data.pyramid *% WORD);
+    let hits = allocate(in d, inout r, count *% HIT_BYTES);
+    let rgba = allocate(in d, inout r, bytes);
+    let invert = if kind == NO_EXPORT {
+        allocate(in d, inout r, bytes)
+    } else {
+        rgba
+    };
+    let fill = allocate(in d, inout r, bytes);
+    if !storage_image(in d, inout r.image, width, height, kind) {
+        return Option::None;
+    }
+    let mut handles = ChunkSeq::new[u64]();
+    handles.push(frame.buffer);
+    handles.push(tiles.buffer);
+    handles.push(triangles.buffer);
+    if groups > 0 {
+        dispatch(
+            in d,
+            inout r,
+            inout cmd,
+            in shaders.motion.as_slice(),
+            Pass::Motion,
+            in handles.as_slice(),
+            groups,
+            1
+        );
+    }
+    handles.push(depth.buffer);
+    dispatch(
+        in d,
+        inout r,
+        inout cmd,
+        in shaders.depth.as_slice(),
+        Pass::Depth,
+        in handles.as_slice(),
+        gx,
+        gy
+    );
+    reduce(in d, inout r, inout cmd, in shaders.reduce.as_slice(), in data, depth.buffer);
+    handles.truncate(2);
+    handles.push(depth.buffer);
+    if groups > 0 {
+        dispatch(
+            in d,
+            inout r,
+            inout cmd,
+            in shaders.cull.as_slice(),
+            Pass::Cull,
+            in handles.as_slice(),
+            groups,
+            1
+        );
+    }
+    handles.truncate(2);
+    handles.push(triangles.buffer);
+    handles.push(hits.buffer);
+    dispatch(
+        in d,
+        inout r,
+        inout cmd,
+        in shaders.visibility.as_slice(),
+        Pass::Visibility,
+        in handles.as_slice(),
+        gx,
+        gy
+    );
+    begin_storage(r.image.base, r.image.image, cmd.cmd);
+    handles.push(r.image.color);
+    dispatch(
+        in d,
+        inout r,
+        inout cmd,
+        in shaders.lighting.as_slice(),
+        Pass::Lighting,
+        in handles.as_slice(),
+        gx,
+        gy
+    );
+    if kind == NO_EXPORT {
+        handles.truncate(0);
+        handles.push(r.image.color);
+        handles.push(invert.buffer);
+        dispatch(
+            in d,
+            inout r,
+            inout cmd,
+            in shaders.invert.as_slice(),
+            Pass::Invert,
+            in handles.as_slice(),
+            gx,
+            gy
+        );
+    }
+    handles.truncate(0);
+    handles.push(fill.buffer);
+    dispatch(
+        in d,
+        inout r,
+        inout cmd,
+        in shaders.fill.as_slice(),
+        Pass::Fill,
+        in handles.as_slice(),
+        divide_up(count, FILL_GROUP),
+        1
+    );
+    copy_storage(r.image.base, r.image.image, cmd.cmd, rgba.buffer, width, height);
+    if kind != NO_EXPORT {
+        release_plane(
+            r.image.base,
+            r.image.image,
+            cmd.cmd,
+            wrapping_u32(d.family),
+            kind == DMA_BUF
+        );
+    }
+    Option::Some(Targets { frame, tiles, triangles, depth, rgba, invert, fill })
+}
+
+copy struct Receipt {
+    value: u64,
+    pending: bool,
+}
+
+struct Slot {
+    cmd: Rec,
+    r: Resources,
+    resident: ChunkSeq[u8],
+    count: u64,
+    receipt: Receipt,
+}
+
+fn current(receipt: Receipt, ticket: u64) -> bool {
+    ticket != 0 && receipt.value == ticket
+}
+
+fn readable(receipt: Receipt, ticket: u64) -> bool {
+    current(receipt, ticket) && !receipt.pending
+}
+
+fn slot_new(
+    in d: Dev
+) -> Slot eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let cmd = rec_reusable(in d);
+    Slot {
+        cmd,
+        r: Resources {
+            image: frame_new(),
+            buffers: ChunkSeq::new[Buf](),
+            kernels: ChunkSeq::new[Kern](),
+        },
+        resident: ChunkSeq::new[u8](),
+        count: 0,
+        receipt: Receipt { value: 0, pending: false },
+    }
+}
+
+fn slot_free(in d: Dev, in slot: Slot) eff [Ffi[Vk], Ffi[Wsi], Ffi[LibC], Fail[RuntimeError]] {
+    if slot.receipt.pending {
+        wait_idle(in d);
+    }
+    rec_free(in d, in slot.cmd);
+    for kernel in slot.r.kernels.as_slice() {
+        kernel_free(in d, in kernel);
+    }
+    for buffer in slot.r.buffers.as_slice() {
+        buffer_free(in d, in buffer);
+    }
+    frame_free(in d, in slot.r.image);
+}
+
+// The first record determines the resolution and allocation capacities.
+// A failed capacity or availability check preserves the previous receipt.
+fn submit_slot(
+    in d: Dev,
+    inout slot: Slot,
+    targets: Targets,
+    in capacity: Data,
+    in input: Slice[u8],
+    previous: u64
+) -> u64 eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if slot.receipt.pending {
+        return 0;
+    }
+    let data = match decode(in input) {
+        Option::Some(value) => value,
+        Option::None => return 0,
+    };
+    if data.width != capacity.width
+        || data.height != capacity.height
+        || data.count > capacity.count
+        || data.triangle_count > capacity.triangle_count
+    {
+        return 0;
+    }
+    slot.receipt.value = 0;
+    // Time changes only the frame block. Preserve resident geometry on a hit.
+    let body = PARAM_BYTES;
+    if data.count != slot.count || !slot.resident.as_slice().eq(in input[body..input.len()]) {
+        slot.resident.truncate(0);
+        buffer_write(in targets.tiles, 0, in data.tiles.as_slice());
+        buffer_write(in targets.triangles, 0, in data.triangles.as_slice());
+        slot.resident.extend(in input[body..input.len()]);
+    }
+    buffer_write(in targets.frame, 0, in input[0..PARAM_BYTES]);
+    let value = rec_replay(in d, inout slot.cmd, previous);
+    slot.count = data.count;
+    slot.receipt = Receipt { value, pending: true };
+    value
+}
+
+enum Retirement: _ {
+    Expired = 0,
+    Pending = 1,
+    Ready = 2,
+}
+
+// Retiring a stale ticket must never clear the replacement's pending flag.
+fn settle(inout receipt: Receipt, ticket: u64, complete: bool) -> u32 {
+    if !current(receipt, ticket) {
+        return Retirement::Expired;
+    }
+    if receipt.pending && !complete {
+        return Retirement::Pending;
+    }
+    receipt.pending = false;
+    Retirement::Ready
+}
+
+fn retire(
+    in d: Dev,
+    inout receipt: Receipt,
+    ticket: u64,
+    timeout_ns: u64
+) -> u32 eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let complete = receipt.pending
+        && current(receipt, ticket)
+        && wait_timeout(in d, ticket, timeout_ns);
+    settle(inout receipt, ticket, complete)
+}
+
+struct Playback {
+    window: Window,
+    view: Viewport,
+    plane: Plane,
+    kind: u32,
+    mode: u32,
+    width: u64,
+    height: u64,
+    previous: u64,
+    capacity: u64,
+}
+
+// The source image is owned by a retired slot and remains alive through
+// this transfer. The blit shares the compute device's submission timeline.
+fn display_frame(
+    in d: Dev,
+    inout state: Playback,
+    source: u64,
+    in rgba: Slice[u8]
+) -> bool eff [
+    Ffi[Vk],
+    Ffi[Wsi],
+    Ffi[Display],
+    Ffi[Wayland],
+    Ffi[LibC],
+    Fail[GpuErr],
+    Fail[RuntimeError],
+    Fail[ArithOverflow]
+] {
+    if state.window.chain == 0 {
+        let ready = if state.mode == SceneMode::Wayland {
+            acquire_wayland(
+                in d,
+                inout state.window,
+                inout state.view,
+                wrapping_u32(state.width),
+                wrapping_u32(state.height)
+            )
+        } else {
+            acquire(in d, inout state.window, false)
+        };
+        if !ready || !supports_blit(in d, in state.window, RGBA8_UNORM) {
+            return false;
+        }
+    } else if !next_image(in d, inout state.window) {
+        return false;
+    }
+    let cmd = rec_new(in d);
+    blit(in state.window, cmd.cmd, source, wrapping_u32(state.width), wrapping_u32(state.height));
+    let ok = handle Fail[GpuErr] in {
+        let value = rec_submit(in d, in cmd, state.previous);
+        state.previous = value;
+        wait_timeout(in d, value, TIMEOUT_NS) && show(in d, in state.window)
+    } with {
+        return accepted => accepted,
+        raise(_, _) => false,
+    };
+    if !ok {
+        wait_idle(in d);
+    }
+    rec_free(in d, in cmd);
+    if state.mode == SceneMode::Wayland {
+        ok && roundtrip(in state.view)
+    } else {
+        ok && scene_matches(in state.window, in rgba, state.width, state.height)
+    }
+}
+
+fn read_frame(
+    in d: Dev,
+    inout state: Playback,
+    in slot: Slot,
+    targets: Targets,
+    ticket: u64,
+    inout bytes: ChunkSeq[u8]
+) -> bool eff [
+    Ffi[Vk],
+    Ffi[Wsi],
+    Ffi[Display],
+    Ffi[Wayland],
+    Ffi[LibC],
+    Fail[GpuErr],
+    Fail[RuntimeError],
+    Fail[ArithOverflow]
+] {
+    if !readable(slot.receipt, ticket)
+        || bytes.len() +% targets.rgba.len +% slot.count +% WORD > MAX_OUTPUT_BYTES
+    {
+        return false;
+    }
+    let result = collect(
+        slot.count,
+        in targets.rgba,
+        in targets.invert,
+        in targets.fill,
+        in targets.tiles,
+        in targets.depth,
+        state.kind == NO_EXPORT
+    );
+    if result.try_get(0) == Option::None {
+        return false;
+    }
+    if (state.mode == SceneMode::X11 || state.mode == SceneMode::Wayland)
+        && !display_frame(in d, inout state, slot.r.image.image, in result[0..targets.rgba.len])
+    {
+        return false;
+    }
+    if state.kind != NO_EXPORT {
+        state
+            .plane = export_retired(
+                in d,
+                slot.r.image.base,
+                slot.r.image.image,
+                slot.r.image.memory,
+                slot.r.image.allocation,
+                wrapping_u32(state.width),
+                wrapping_u32(state.height),
+                state.kind
+            );
+        if state.plane.fd < 0 || result.len() +% PlaneHeader::Bytes > MAX_OUTPUT_BYTES {
+            return false;
+        }
+        // Exports contain exactly one scene. Include the descriptor layout
+        // in the oracle output, never the process-local descriptor number.
+        bytes.resize(PlaneHeader::Bytes, 0);
+        bytes.try_write_u32_le(PlaneHeader::Width, state.plane.width);
+        bytes.try_write_u32_le(PlaneHeader::Height, state.plane.height);
+        bytes.try_write_u32_le(PlaneHeader::Offset, state.plane.offset);
+        bytes.try_write_u32_le(PlaneHeader::Stride, state.plane.stride);
+    }
+    bytes.extend(in result.as_slice());
+    true
+}
+
+// Sequences prefix each unchanged scene payload with its byte length.
+// A truncated or empty record always produces a failed decode.
+fn bounds(in bytes: Slice[u8], at: u64, batch: bool) -> (u64, u64) {
+    if !batch {
+        return (0, bytes.len());
+    }
+    let len = widen_u64(bytes.try_read_u32_le(at).unwrap_or(0));
+    let start = at +% WORD;
+    let end = start +% len;
+    if len == 0 || end > bytes.len() {
+        return (0, 0);
+    }
+    (start, end)
+}
+
+fn play(
+    in d: Dev,
+    inout state: Playback,
+    inout slots: ChunkSeq[Slot],
+    in data: Data,
+    in input: Slice[u8],
+    in shaders: Shaders,
+    batch: bool
+) -> ChunkSeq[u8] eff [
+    Ffi[Vk],
+    Ffi[PulseSys],
+    Ffi[Wsi],
+    Ffi[Display],
+    Ffi[Wayland],
+    Ffi[LibC],
+    Fail[GpuErr],
+    Fail[RuntimeError],
+    Fail[ArithOverflow]
+] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut bindings = ChunkSeq::new[Targets]();
+    for i in 0.. state.capacity {
+        // Install the owner before recording. A failed recording may already
+        // own mapped buffers, shader pipelines or an image.
+        slots.push(slot_new(in d));
+        let targets = match slots.try_get_mut(i) {
+            Option::Some(slot) =>
+                record(in d, inout slot.r, inout slot.cmd, in data, in shaders, state.kind),
+            Option::None => return bytes,
+        };
+        match targets {
+            Option::Some(t) => bindings.push(t),
+            Option::None => return bytes,
+        }
+    }
+    let mut tickets = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    while at < input.len() {
+        tickets.truncate(0);
+        while at < input.len() && tickets.len() < state.capacity {
+            let index = tickets.len();
+            let (start, end) = bounds(in input, at, batch);
+            let targets = bindings[index];
+            let ticket = match slots.try_get_mut(index) {
+                Option::Some(slot) => submit_slot(
+                    in d,
+                    inout slot,
+                    targets,
+                    in data,
+                    in input[start..end],
+                    state.previous
+                ),
+                Option::None => return ChunkSeq::new[u8](),
+            };
+            if ticket == 0 {
+                return ChunkSeq::new[u8]();
+            }
+            tickets.push(ticket);
+            state.previous = ticket;
+            at = end;
+        }
+        // A readiness event has no authority to retire a slot. The usual
+        // receipt checks and waits still run before any readback.
+        if state.mode == SceneMode::SyncFd
+            && !watch_submitted(in d, in tickets.as_slice(), state.previous)
+        {
+            return ChunkSeq::new[u8]();
+        }
+        // Retire in reverse order. Completion of the newest submission
+        // alone does not authorize access to another slot.
+        let mut index = tickets.len();
+        while index != 0 {
+            index = index -% 1;
+            let ticket = tickets[index];
+            let retired = match slots.try_get_mut(index) {
+                Option::Some(slot) => {
+                    let status = retire(in d, inout slot.receipt, ticket, POLL_NS);
+                    if status == Retirement::Pending {
+                        retire(in d, inout slot.receipt, ticket, TIMEOUT_NS)
+                    } else {
+                        status
+                    }
+                }
+                Option::None => return ChunkSeq::new[u8](),
+            };
+            if retired != Retirement::Ready {
+                return ChunkSeq::new[u8]();
+            }
+        }
+        for i in 0..tickets.len() {
+            let ticket = tickets[i];
+            let targets = bindings[i];
+            let ok = match slots.try_get(i) {
+                Option::Some(slot) =>
+                    read_frame(in d, inout state, in slot, targets, ticket, inout bytes),
+                Option::None => false,
+            };
+            if !ok {
+                return ChunkSeq::new[u8]();
+            }
+        }
+    }
+    bytes
+}
+
+fn render_scene(
+    in d: Dev,
+    in data: Data,
+    in input: Slice[u8],
+    in shaders: Shaders,
+    batch: bool,
+    mode: u32,
+    capacity: u64,
+    kind: u32,
+    inout handoff: Option[Plane]
+) -> ChunkSeq[u8] eff [
+    Ffi[Vk],
+    Ffi[PulseSys],
+    Ffi[Wsi],
+    Ffi[Display],
+    Ffi[Wayland],
+    Ffi[LibC],
+    Fail[GpuErr],
+    Fail[RuntimeError],
+    Fail[ArithOverflow]
+] {
+    if kind != NO_EXPORT {
+        if batch || capacity != 1 {
+            return ChunkSeq::new[u8]();
+        }
+        match supports_plane(in d, wrapping_u32(data.width), wrapping_u32(data.height), kind) {
+            Option::Some(true) => {},
+            Option::Some(false) => {
+                handoff = Option::None;
+                return ChunkSeq::new[u8]();
+            }
+            Option::None => return ChunkSeq::new[u8](),
+        }
+    }
+    let mut slots = ChunkSeq::new[Slot]();
+    let mut state = Playback {
+        window: window_new(),
+        view: viewport_new(),
+        plane: empty_plane(),
+        kind,
+        mode,
+        width: data.width,
+        height: data.height,
+        previous: 0,
+        capacity,
+    };
+    let output = handle Fail[GpuErr] in {
+        play(in d, inout state, inout slots, in data, in input, in shaders, batch)
+    } with {
+        return stream => stream,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    if mode == SceneMode::X11 || mode == SceneMode::Wayland {
+        wait_idle(in d);
+        release(in d, in state.window);
+    }
+    handoff = Option::Some(state.plane);
+    let released = disconnect(in state.view);
+    loop {
+        match slots.pop() {
+            Option::Some(slot) => slot_free(in d, in slot),
+            Option::None => break,
+        }
+    }
+    if released {
+        output
+    } else {
+        ChunkSeq::new[u8]()
+    }
+}
+
+fn shader_arg(index: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    match arg_bytes(FIRST_SHADER +% index) {
+        Option::Some(path) => read_path(in path.as_slice()),
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+pub fn scene_main(
+    mode: u32
+) -> i64 eff [
+    Ffi[Vk],
+    Ffi[Wsi],
+    Ffi[Display],
+    Ffi[Wayland],
+    Ffi[LibC],
+    Ffi[StdFs],
+    Ffi[PulseSys],
+    Ffi[StdEnv],
+    Fail[IoError]
+] {
+    let path = match arg_bytes(INPUT) {
+        Option::Some(p) => p,
+        Option::None => return 1,
+    };
+    let output = match arg_bytes(OUTPUT) {
+        Option::Some(p) => p,
+        Option::None => return 1,
+    };
+    let source = read_path_limit(in path.as_slice(), MAX_BATCH_BYTES +% 1);
+    if source.len() > MAX_BATCH_BYTES {
+        return 1;
+    }
+    let stream = mode == SceneMode::Stream || mode == SceneMode::Epoll;
+    let batch = stream
+        || mode == SceneMode::SyncFd
+        || mode == SceneMode::Sequence
+        || mode == SceneMode::X11;
+    let extra = FIRST_SHADER +% Pass::Invert +% 1;
+    let slot_arg = if stream { extra +% 1 } else { extra };
+    let capacity = if batch {
+        match arg_bytes(slot_arg) {
+            Option::Some(text) => slot_count(in text.as_slice()),
+            Option::None => DEFAULT_SLOTS,
+        }
+    } else {
+        1
+    };
+    if capacity == 0 {
+        return 1;
+    }
+    let input = if stream {
+        let assets = match arg_bytes(extra) {
+            Option::Some(file) => file,
+            Option::None => return 1,
+        };
+        stream_frames(
+            in source.as_slice(),
+            in assets.as_slice(),
+            capacity,
+            MAX_BATCH_BYTES,
+            mode == SceneMode::Epoll
+        )
+    } else {
+        source
+    };
+    let (start, end) = bounds(in input.as_slice(), 0, batch);
+    let data = match decode(in input[start..end]) {
+        Option::Some(d) => d,
+        Option::None => return 1,
+    };
+    let shaders = Shaders {
+        reduce: shader_arg(Pass::Reduce),
+        motion: shader_arg(Pass::Motion),
+        depth: shader_arg(Pass::Depth),
+        visibility: shader_arg(Pass::Visibility),
+        cull: shader_arg(Pass::Cull),
+        lighting: shader_arg(Pass::Lighting),
+        fill: shader_arg(Pass::Fill),
+        invert: shader_arg(Pass::Invert),
+    };
+    let kind = if mode == SceneMode::DmaBuf {
+        DMA_BUF
+    } else if mode == SceneMode::OpaqueFd {
+        OPAQUE_FD
+    } else {
+        NO_EXPORT
+    };
+    let mut handoff = Option::Some(empty_plane());
+    let bytes = handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[GpuErr] in {
+                let d = if mode == SceneMode::X11 {
+                    open_xlib(in "")
+                } else if mode == SceneMode::Wayland {
+                    open_wayland(in "")
+                } else if mode == SceneMode::SyncFd {
+                    open_sync_fd(in "")
+                } else if kind != NO_EXPORT {
+                    open_memory_fd(in "", kind == DMA_BUF)
+                } else {
+                    open(in "")
+                };
+                let result = handle Fail[GpuErr] in {
+                    render_scene(
+                        in d,
+                        in data,
+                        in input.as_slice(),
+                        in shaders,
+                        batch,
+                        mode,
+                        capacity,
+                        kind,
+                        inout handoff
+                    )
+                } with {
+                    return bytes => bytes,
+                    raise(_, _) => ChunkSeq::new[u8](),
+                };
+                close(in d);
+                result
+            } with {
+                return bytes => bytes,
+                raise(e, _) => {
+                    if kind != NO_EXPORT && e.code == EXTENSION_NOT_PRESENT {
+                        handoff = Option::None;
+                    }
+                    ChunkSeq::new[u8]()
+                },
+            }
+        } with {
+            return bytes => bytes,
+            raise(_, _) => ChunkSeq::new[u8](),
+        }
+    } with {
+        return bytes => bytes,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    // The caller owns the exported plane after the device is destroyed.
+    if kind != NO_EXPORT {
+        let plane = match handoff {
+            Option::Some(value) => value,
+            Option::None => return UNAVAILABLE,
+        };
+        if plane.fd < 0 {
+            return 1;
+        }
+        let (flags, _) = PulseSys::fcntl(plane.fd, PulseSys::F_GETFL, 0);
+        let (closed, _) = PulseSys::close(plane.fd);
+        if flags < 0 || closed != 0 {
+            return 1;
+        }
+    }
+    if bytes.try_get(0) == Option::None {
+        return 1;
+    }
+    write_path(in output.as_slice(), in bytes.as_slice());
+    0
+}
+
+test {
+    fn test_sizing() -> bool {
+        slot_count(in "1".as_bytes()) == 1
+            && slot_count(in "8".as_bytes()) == MAX_SLOTS
+            && slot_count(in "0".as_bytes()) == 0
+            && slot_count(in "9".as_bytes()) == 0
+            && slot_count(in "10".as_bytes()) == 0
+            && slot_count(in "x".as_bytes()) == 0
+            && slot_count(in "".as_bytes()) == 0
+    }
+
+    fn test_timeout_and_stale_wait_preserve_the_pending_ticket() -> bool {
+        let mut receipt = Receipt { value: 9, pending: true };
+        settle(inout receipt, 9, false) == Retirement::Pending
+            && receipt.pending
+            && settle(inout receipt, 8, true) == Retirement::Expired
+            && receipt.pending
+            && settle(inout receipt, 9, true) == Retirement::Ready
+            && readable(receipt, 9)
+            && settle(inout receipt, 9, false) == Retirement::Ready
+    }
+
+    fn test_receipts_require_independent_retirement_and_expire_on_replay() -> bool {
+        let pending = Receipt { value: 1, pending: true };
+        let done = Receipt { value: 1, pending: false };
+        let replayed = Receipt { value: 3, pending: false };
+        current(pending, 1)
+            && !readable(pending, 1)
+            && readable(done, 1)
+            && !current(done, 0)
+            && !current(replayed, 1)
+            && !readable(replayed, 1)
+            && readable(replayed, 3)
+    }
+
+    fn test_frame_bounds_reject_zero_and_truncated_prefixes() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(8, 0);
+        let (a, b) = bounds(in bytes.as_slice(), 0, true);
+        bytes.try_write_u32_le(0, 4);
+        let (first, end) = bounds(in bytes.as_slice(), 0, true);
+        let (c, d) = bounds(in bytes.as_slice(), 5, true);
+        bytes.try_write_u32_le(0, 5);
+        let (e, f) = bounds(in bytes.as_slice(), 0, true);
+        a == b && first == 4 && end == 8 && c == d && e == f
+    }
+}

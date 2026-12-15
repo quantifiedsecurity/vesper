@@ -1,0 +1,305 @@
+// Bounded positional reads through the same Pulse drivers as AssetStream.
+// A batch reserves each destination in input order. The kernel may complete
+// them in any order, and no batch reaches Vulkan after a short or failed read.
+use @vesper/pulse::{
+    IoCompletion,
+    RequestId,
+    Operation,
+    EpollDriver,
+    UringDriver,
+    epoll_driver_new,
+    epoll_driver_submit,
+    epoll_driver_poll,
+    epoll_driver_close,
+    uring_driver_new,
+    uring_driver_submit,
+    uring_driver_poll,
+    uring_driver_close,
+    uring_driver_pending,
+};
+use @vesper-std/fs::sys::{os_open_nofollow, os_close, os_file_id};
+use super::scene_data::{WORD, lengths};
+
+const OFFSET_BYTES: u64 = 8;
+const MAX_FILE_OFFSET: u64 = 0x7fffffffffffffff;
+
+copy struct Range {
+    offset: u64,
+    start: u64,
+    length: u64,
+    id: u64,
+}
+
+fn valid(offset: u64, length: u64) -> bool {
+    length != 0 && offset <= MAX_FILE_OFFSET && length <= MAX_FILE_OFFSET -% offset
+}
+
+// Each manifest record is a u64 file offset, scene header and instances.
+// Omit the triangles themselves, which are read at the supplied offset.
+fn group(
+    in manifest: Slice[u8],
+    at: u64,
+    capacity: u64,
+    limit: u64,
+    inout requests: ChunkSeq[Range],
+    inout frames: ChunkSeq[u8]
+) -> u64 {
+    requests.truncate(0);
+    let mut cursor = at;
+    while cursor < manifest.len() && requests.len() < capacity {
+        let offset = match manifest.try_read_u64_le(cursor) {
+            Option::Some(n) => n,
+            Option::None => return 0,
+        };
+        cursor = cursor +% OFFSET_BYTES;
+        let (description, packed) = lengths(in manifest[cursor..manifest.len()]);
+        let end = cursor +% description;
+        let record = description +% packed;
+        let prefix = frames.len();
+        let start = prefix +% WORD +% description;
+        if end > manifest.len() || !valid(offset, packed) || start +% packed > limit {
+            return 0;
+        }
+        frames.resize(prefix +% WORD, 0);
+        frames.try_write_u32_le(prefix, wrapping_u32(record));
+        frames.extend(in manifest[cursor..end]);
+        frames.resize(start +% packed, 0);
+        requests.push(Range { offset, start, length: packed, id: 0 });
+        cursor = end;
+    }
+    cursor
+}
+
+// The completion's length alone is insufficient. Pulse truncates the
+// returned arena slice to the number of bytes actually read.
+fn finish(
+    inout requests: ChunkSeq[Range],
+    inout frames: ChunkSeq[u8],
+    in completions: Slice[IoCompletion],
+    in data: Slice[u8]
+) -> bool {
+    for item in completions {
+        let mut range = match requests.try_get(item.token) {
+            Option::Some(r) => r,
+            Option::None => return false,
+        };
+        match item.op {
+            Operation::Read => {},
+            Operation::Write => return false,
+        }
+        if !item.ok
+            || item.id.bits == 0
+            || item.id.bits != range.id
+            || item.bytes != range.length
+            || item.len != range.length
+            || item.start > data.len()
+            || item.len > data.len() -% item.start
+            || range.start > frames.len()
+            || range.length > frames.len() -% range.start
+        {
+            return false;
+        }
+        let copied = handle Fail[RuntimeError] in {
+            frames.copy_from(range.start, in data[item.start..item.start +% item.len]);
+            true
+        } with {
+            return result => result,
+            raise(_, _) => false,
+        };
+        if !copied {
+            return false;
+        }
+        range.id = 0;
+        requests.try_set(item.token, range);
+    }
+    true
+}
+
+fn epoll_group(
+    inout driver: EpollDriver,
+    fd: i32,
+    inout requests: ChunkSeq[Range],
+    inout frames: ChunkSeq[u8]
+) -> bool eff [Ffi[PulseSys]] {
+    for token in 0..requests.len() {
+        let mut range = match requests.try_get(token) {
+            Option::Some(r) => r,
+            Option::None => return false,
+        };
+        range
+            .id = match epoll_driver_submit(
+                inout driver,
+                fd,
+                Operation::Read,
+                in frames[range.start..range.start +% range.length],
+                range.offset,
+                token
+            )
+        {
+            Result::Ok(id) => id.bits,
+            Result::Err(_) => return false,
+        };
+        requests.try_set(token, range);
+    }
+    // Regular files complete inline on this driver.
+    let poll = epoll_driver_poll(inout driver, false);
+    poll.error == 0
+        && poll.completions.len() == requests.len()
+        && finish(
+            inout requests,
+            inout frames,
+            in poll.completions.as_slice(),
+            in poll.data.as_slice()
+        )
+}
+
+fn uring_group(
+    inout driver: UringDriver,
+    fd: i32,
+    inout requests: ChunkSeq[Range],
+    inout frames: ChunkSeq[u8]
+) -> bool eff [Ffi[PulseSys]] {
+    for token in 0..requests.len() {
+        let mut range = match requests.try_get(token) {
+            Option::Some(r) => r,
+            Option::None => return false,
+        };
+        range
+            .id = match uring_driver_submit(
+                inout driver,
+                fd,
+                Operation::Read,
+                in frames[range.start..range.start +% range.length],
+                range.offset,
+                token
+            )
+        {
+            Result::Ok(id) => id.bits,
+            Result::Err(_) => return false,
+        };
+        requests.try_set(token, range);
+    }
+    let mut received: u64 = 0;
+    while uring_driver_pending(in driver) != 0 {
+        let poll = uring_driver_poll(inout driver, true);
+        if poll.error != 0
+            || !finish(
+                inout requests,
+                inout frames,
+                in poll.completions.as_slice(),
+                in poll.data.as_slice()
+            )
+        {
+            return false;
+        }
+        received = received +% poll.completions.len();
+    }
+    received == requests.len()
+}
+
+fn read_file(
+    in manifest: Slice[u8],
+    fd: i32,
+    capacity: u64,
+    limit: u64,
+    epoll_only: bool,
+    inout frames: ChunkSeq[u8]
+) -> bool eff [Ffi[PulseSys]] {
+    let mut requests = ChunkSeq::new[Range]();
+    let mut at: u64 = 0;
+    if !epoll_only {
+        match uring_driver_new(wrapping_u32(capacity)) {
+            Result::Ok(ring) => {
+                let mut driver = ring;
+                while at < manifest.len() {
+                    at = group(in manifest, at, capacity, limit, inout requests, inout frames);
+                    if at == 0 || !uring_group(inout driver, fd, inout requests, inout frames) {
+                        break;
+                    }
+                    if at == manifest.len() {
+                        return uring_driver_close(inout driver) == 0;
+                    }
+                }
+                let _ = uring_driver_close(inout driver);
+                return false;
+            }
+            Result::Err(_) => {}
+        }
+    }
+    let mut driver = match epoll_driver_new(wrapping_u32(capacity)) {
+        Result::Ok(d) => d,
+        Result::Err(_) => return false,
+    };
+    while at < manifest.len() {
+        at = group(in manifest, at, capacity, limit, inout requests, inout frames);
+        if at == 0 || !epoll_group(inout driver, fd, inout requests, inout frames) {
+            let _ = epoll_driver_close(in driver);
+            return false;
+        }
+    }
+    epoll_driver_close(in driver) == 0
+}
+
+pub fn stream_frames(
+    in manifest: Slice[u8],
+    in path: Slice[u8],
+    capacity: u64,
+    limit: u64,
+    epoll_only: bool
+) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[StdFs]] {
+    let mut frames = ChunkSeq::new[u8]();
+    if capacity == 0 || manifest.try_get(0) == Option::None {
+        return frames;
+    }
+    let mut err: u64 = 0;
+    let fd = os_open_nofollow(in path, inout err);
+    if fd < 0 {
+        return frames;
+    }
+    let file = os_file_id(fd, inout err);
+    let ok = file.regular && read_file(in manifest, fd, capacity, limit, epoll_only, inout frames);
+    os_close(fd);
+    if ok { frames } else { ChunkSeq::new[u8]() }
+}
+
+test {
+    fn test_asset_ranges_fit_signed_file_offsets() -> bool {
+        valid(MAX_FILE_OFFSET -% 1, 1)
+            && !valid(MAX_FILE_OFFSET, 1)
+            && !valid(0, 0)
+            && !valid(0xffffffffffffffff, 1)
+    }
+
+    fn test_reordered_completions_keep_their_slots_and_cannot_be_reused() -> bool {
+        let mut requests = ChunkSeq::new[Range]();
+        requests.push(Range { offset: 20, start: 0, length: 2, id: 7 });
+        requests.push(Range { offset: 10, start: 2, length: 2, id: 9 });
+        let mut done = ChunkSeq::new[IoCompletion]();
+        done.push(IoCompletion {
+            id: RequestId { bits: 9 },
+            token: 1,
+            op: Operation::Read,
+            ok: true,
+            bytes: 2,
+            errno: 0,
+            start: 0,
+            len: 2
+        });
+        done.push(IoCompletion {
+            id: RequestId { bits: 7 },
+            token: 0,
+            op: Operation::Read,
+            ok: true,
+            bytes: 2,
+            errno: 0,
+            start: 2,
+            len: 2
+        });
+        let mut frames = ChunkSeq::new[u8]();
+        frames.resize(4, 0);
+        finish(inout requests, inout frames, in done.as_slice(), in "abcd".as_bytes())
+            && frames.as_slice().eq(in "cdab".as_bytes())
+            && !finish(inout requests, inout frames, in done.as_slice(), in "efgh".as_bytes())
+            && frames.as_slice().eq(in "cdab".as_bytes())
+    }
+}

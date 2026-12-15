@@ -1,0 +1,206 @@
+// Decode a compact scene into the std430 buffers used by shaders/scene.
+// All offsets and lengths are bounded by the public scene capacities.
+use @vesper/gpu-compute::{Buf, GpuErr, buffer_read};
+use super::window::PIXEL_BYTES;
+
+pub const LANES: u64 = 16;
+pub const WORD: u64 = 4;
+pub const PARAM_BYTES: u64 = 16;
+const HEADER: u64 = 20;
+const COLUMNS: u64 = 19;
+const VISIBLE: u64 = 18;
+const INPUT_COLUMNS: u64 = 9;
+const VECTORS: u64 = 4;
+const XYZ: u64 = 3;
+const XYZW: u64 = 4;
+const UNIT_FLOAT: u32 = 0x3f800000;
+const NEGATIVE_ZERO: u32 = 0x80000000;
+const MAX_TRIANGLES: u64 = 1048576;
+const MAX_INSTANCES: u64 = 65536;
+const MAX_MESHLET: u64 = 128;
+const MAX_EDGE: u64 = 4096;
+const EXPONENT: u32 = 0x7f800000;
+const FILL_PATTERN: u32 = 0x01010101;
+const COMPLEMENT: u32 = 0xffffffff;
+
+enum Header: _ {
+    Width = 0,
+    Height = 4,
+    Count = 8,
+    Time = 12,
+    Triangles = 16
+}
+
+enum Column: _ {
+    First = 6,
+    Count = 7,
+    Occluder = 8
+}
+
+pub struct Data {
+    pub width: u64,
+    pub height: u64,
+    pub count: u64,
+    pub triangle_count: u64,
+    pub tiles: ChunkSeq[u8],
+    pub triangles: ChunkSeq[u8],
+    pub pyramid: u64,
+}
+
+pub fn divide_up(value: u64, group: u64) -> u64 {
+    if group == 0 {
+        0
+    } else {
+        (value +% group -% 1) / group
+    }
+}
+
+pub fn halve(value: u64) -> u64 {
+    (value +% 1) >> 1
+}
+
+fn cell(index: u64, column: u64) -> u64 {
+    let tile = index / LANES;
+    let lane = index % LANES;
+    ((tile *% COLUMNS +% column) *% LANES +% lane) *% WORD
+}
+
+fn word(in bytes: Slice[u8], at: u64) -> u32 {
+    bytes.try_read_u32_le(at).unwrap_or(0)
+}
+
+pub fn lengths(in bytes: Slice[u8]) -> (u64, u64) {
+    let width = widen_u64(word(in bytes, Header::Width));
+    let height = widen_u64(word(in bytes, Header::Height));
+    let count = widen_u64(word(in bytes, Header::Count));
+    let size = widen_u64(word(in bytes, Header::Triangles));
+    if width == 0
+        || height == 0
+        || width > MAX_EDGE
+        || height > MAX_EDGE
+        || count > MAX_INSTANCES
+        || size > MAX_TRIANGLES
+        || bytes.len() < HEADER
+        || (word(in bytes, Header::Time) & EXPONENT) == EXPONENT
+    {
+        return (0, 0);
+    }
+    (HEADER +% count *% INPUT_COLUMNS *% WORD, size *% VECTORS *% XYZ *% WORD)
+}
+
+pub fn decode(in bytes: Slice[u8]) -> Option[Data] {
+    let (metadata, packed) = lengths(in bytes);
+    if metadata == 0 || bytes.len() != metadata +% packed {
+        return Option::None;
+    }
+    let width = widen_u64(word(in bytes, Header::Width));
+    let height = widen_u64(word(in bytes, Header::Height));
+    let count = widen_u64(word(in bytes, Header::Count));
+    let size = widen_u64(word(in bytes, Header::Triangles));
+    let mut tiles = ChunkSeq::new[u8]();
+    let mut triangles = ChunkSeq::new[u8]();
+    let blocks: u64 = if count == 0 {
+        1
+    } else {
+        divide_up(count, LANES)
+    };
+    let capacity: u64 = if size == 0 { 1 } else { size };
+    tiles.resize(blocks *% COLUMNS *% LANES *% WORD, 0);
+    triangles.resize(capacity *% VECTORS *% XYZW *% WORD, 0);
+    let mut at = HEADER;
+    for i in 0..count {
+        let mut first: u64 = 0;
+        for column in 0..INPUT_COLUMNS {
+            let bits = word(in bytes, at);
+            if column < Column::First && (bits & EXPONENT) == EXPONENT {
+                return Option::None;
+            }
+            if column == Column::First {
+                first = widen_u64(bits);
+            }
+            if column == Column::Count
+                && (bits == 0 || widen_u64(bits) > MAX_MESHLET || first +% widen_u64(bits) > size)
+            {
+                return Option::None;
+            }
+            if column == Column::Occluder && bits > 1 {
+                return Option::None;
+            }
+            tiles.try_write_u32_le(cell(i, column), bits);
+            at = at +% WORD;
+        }
+    }
+    for row in 0..(size *% VECTORS) {
+        for column in 0..XYZ {
+            let bits = word(in bytes, at);
+            let albedo = row % VECTORS == VECTORS -% 1;
+            if (bits & EXPONENT) == EXPONENT
+                || (albedo && bits > UNIT_FLOAT && bits != NEGATIVE_ZERO)
+            {
+                return Option::None;
+            }
+            triangles.try_write_u32_le((row *% XYZW +% column) *% WORD, bits);
+            at = at +% WORD;
+        }
+    }
+    let mut w = width;
+    let mut h = height;
+    let mut pyramid = w *% h;
+    while w > 1 || h > 1 {
+        w = halve(w);
+        h = halve(h);
+        pyramid = pyramid +% w *% h;
+    }
+    Option::Some(Data { width, height, count, triangle_count: size, tiles, triangles, pyramid })
+}
+
+// Return RGBA, visibility for each instance and the pyramid root. Exercise
+// sampled-image and storage-buffer kernels against independent byte checks.
+pub fn collect(
+    count: u64,
+    in rgba: Buf,
+    in inverted: Buf,
+    in filled: Buf,
+    in tiles: Buf,
+    in depth: Buf,
+    sampled: bool
+) -> ChunkSeq[u8] eff [Ffi[LibC], Fail[GpuErr]] {
+    let size = rgba.len;
+    let mut result = ChunkSeq::new[u8]();
+    result.resize(size, 0);
+    buffer_read(in rgba, 0, inout result.as_slice_mut());
+    let mut scratch = ChunkSeq::new[u8]();
+    scratch.resize(size, 0);
+    if sampled {
+        buffer_read(in inverted, 0, inout scratch.as_slice_mut());
+        let mut at: u64 = 0;
+        while at < size {
+            let color = word(in result.as_slice(), at);
+            if word(in scratch.as_slice(), at) != (color ^ COMPLEMENT) {
+                return ChunkSeq::new[u8]();
+            }
+            at = at +% PIXEL_BYTES;
+        }
+    }
+    buffer_read(in filled, 0, inout scratch.as_slice_mut());
+    let mut at: u64 = 0;
+    while at < size {
+        if word(in scratch.as_slice(), at) != FILL_PATTERN {
+            return ChunkSeq::new[u8]();
+        }
+        at = at +% WORD;
+    }
+    scratch.resize(tiles.len, 0);
+    buffer_read(in tiles, 0, inout scratch.as_slice_mut());
+    for i in 0..count {
+        let flag = word(in scratch.as_slice(), cell(i, VISIBLE));
+        if flag > 1 {
+            return ChunkSeq::new[u8]();
+        }
+        result.push(wrapping_u8(flag));
+    }
+    scratch.resize(WORD, 0);
+    buffer_read(in depth, depth.len -% WORD, inout scratch.as_slice_mut());
+    result.extend(in scratch.as_slice());
+    result
+}

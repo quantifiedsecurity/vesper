@@ -8,7 +8,7 @@ mod wgsl;
 use vesper_gpu_compute::shader::ShaderError;
 use vesper_gpu_compute::{Context, GpuError, leaked_submissions, test_context};
 
-/// A pipeline for naga's output (`tests/support/wgsl.rs`).
+/// A pipeline for test modules validated before dispatch.
 fn kernel(
     ctx: &Context,
     spirv: &[u8],
@@ -16,20 +16,12 @@ fn kernel(
     bindings: u32,
     immediate_bytes: u32,
 ) -> Result<vesper_gpu_compute::Kernel, GpuError> {
-    // SAFETY: every module here is naga's SPIR-V for WGSL it validated.
+    // SAFETY: naga validated the WGSL or the Vesper acceptance task checked
+    // these compute-only, storage-buffer modules with spirv-val for Vulkan 1.2.
     unsafe { ctx.kernel_from_spirv(spirv, entry, bindings, immediate_bytes) }
 }
 
-const ADD: &str = "
-struct P { n: u32, add: u32 }
-var<immediate> p: P;
-@group(0) @binding(0) var<storage, read> src: array<u32>;
-@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
-@compute @workgroup_size(64)
-fn add(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x < p.n { dst[id.x] = src[id.x] + p.add; }
-}
-";
+const ADD: &str = include_str!("support/add.wgsl");
 
 #[test]
 fn chained_submissions_complete_in_timeline_order() {
@@ -113,15 +105,28 @@ fn a_forgotten_submission_keeps_its_resources_alive() {
 #[test]
 fn out_of_bounds_kernel_accesses_are_clamped() {
     let Some(ctx) = test_context() else { return };
-    let wild = "@group(0) @binding(0) var<storage, read_write> b: array<u32>;
-        @compute @workgroup_size(1) fn m() { b[1000000u] = 7u; }";
+    let wild = include_str!("support/clamp.wgsl");
     let kernel = kernel(&ctx, &wgsl::spirv(wild, "m"), "m", 1, 0).unwrap();
     let b = ctx.buffer(16).unwrap();
     let mut rec = ctx.record().unwrap();
     rec.dispatch(&kernel, &[&b], &[], [1, 1, 1]).unwrap();
     rec.submit().unwrap().wait().unwrap();
-    // naga's Restrict policy clamps the index to the last element.
+    // The Restrict policy clamps the index to the last element.
     assert_eq!(b.to_u32().unwrap(), vec![0, 0, 0, 7]);
+}
+
+#[test]
+fn nested_indices_clamp_before_read_modify_write() {
+    let Some(ctx) = test_context() else { return };
+    let shader = wgsl::spirv(include_str!("support/nested.wgsl"), "nested");
+    let kernel = kernel(&ctx, &shader, "nested", 1, 0).unwrap();
+    let data = ctx.buffer_from(&[u32::MAX, 0, 11, 7]).unwrap();
+    let mut rec = ctx.record().unwrap();
+    rec.dispatch(&kernel, &[&data], &[], [1, 1, 1]).unwrap();
+    rec.submit().unwrap().wait().unwrap();
+    // The same index clamps to 2 in scratch, 1 in pairs and 1 in both
+    // dimensions of the storage array. The first record is still distinct.
+    assert_eq!(data.to_u32().unwrap(), vec![u32::MAX, 26, 11, 11]);
 }
 
 /// A module with no bounds checks of its own, as a caller may supply: the

@@ -1,26 +1,42 @@
 // Window-system integration on Linux LP64. The reusable command and
 // compute objects belong to @vesper/gpu-compute.
 use @vesper/gpu-compute::{Dev};
+use super::wayland::{Viewport, connect};
 
 pub const EDGE: u32 = 64;
 pub const PIXEL_BYTES: u64 = 4;
-const SUCCESS: i32 = 0;
+pub const SUCCESS: i32 = 0;
 const SUBOPTIMAL: i32 = 1000001003;
-const TIMEOUT_NS: u64 = 30000000000;
+pub const TIMEOUT_NS: u64 = 30000000000;
 const XLIB_SURFACE: u32 = 1000004000;
+const WAYLAND_SURFACE: u32 = 1000006000;
+const CLIENT_EXTENT: u32 = 0xffffffff;
 const SWAPCHAIN: u32 = 1000001000;
 const PRESENT: u32 = 1000001001;
-const FENCE: u32 = 8;
+pub const FENCE: u32 = 8;
 const IMAGE_BARRIER: u32 = 45;
-const BGRA8_UNORM: u32 = 44;
+pub const BGRA8_UNORM: u32 = 44;
 const SRGB_NONLINEAR: u32 = 0;
+pub const TRANSFER_SOURCE: u32 = 1;
+const COLOR_ATTACHMENT: u32 = 0x10;
+pub const COLOR_LAYOUT: u32 = 2;
+pub const DEPTH_LAYOUT: u32 = 3;
+const SOURCE_LAYOUT: u32 = 6;
+const COLOR_OUTPUT: u32 = 0x400;
+const COLOR_WRITE: u32 = 0x100;
+const DEPTH_WRITE: u32 = 0x400;
+const EARLY_AND_LATE_TESTS: u32 = 0x300;
+pub const DEPTH: u32 = 2;
+pub const STENCIL: u32 = 4;
 const TRANSFER_DESTINATION: u32 = 2;
 const OPAQUE: u32 = 1;
 const FIFO: u32 = 2;
 const TRANSFER_LAYOUT: u32 = 7;
 const DISPLAY_LAYOUT: u32 = 1000001002;
-const COLOR: u32 = 1;
+pub const COLOR: u32 = 1;
 const QUEUE_IGNORED: u32 = 0xffffffff;
+const QUEUE_EXTERNAL: u32 = 0xfffffffe;
+const QUEUE_FOREIGN: u32 = 0xfffffffd;
 const COMPUTE: u32 = 0x800;
 const TRANSFER: u32 = 0x1000;
 const BOTTOM: u32 = 0x2000;
@@ -30,6 +46,7 @@ const TRANSFER_READ: u32 = 0x800;
 const MEMORY_BARRIER: u32 = 46;
 const ALL_PLANES: u64 = 0xffffffff;
 const MAX_READBACK_POLLS: u64 = 4096;
+const READBACK_RETRY_US: u32 = 1000;
 const WINDOW_BACKGROUND: u64 = 0;
 const Z_PIXMAP: i32 = 2;
 const ALPHA_OPAQUE: u64 = 0xff000000;
@@ -47,6 +64,10 @@ enum Caps: _ {
     Minimum = 0,
     CurrentWidth = 8,
     CurrentHeight = 12,
+    MinWidth = 16,
+    MinHeight = 20,
+    MaxWidth = 24,
+    MaxHeight = 28,
     Transform = 40,
     Composite = 44,
     Usage = 48
@@ -96,11 +117,11 @@ enum Show: _ {
 
 // One zeroed parameter block, with a disjoint output slot and room for
 // at most 64 surface formats or image handles.
-const INFO_BYTES: u64 = 128;
+pub const INFO_BYTES: u64 = 128;
 const OUTPUT: u64 = 128;
 const LIST: u64 = 144;
 const MAX_ENTRIES: u32 = 64;
-const STRIDE: u64 = 8;
+pub const STRIDE: u64 = 8;
 const TOTAL: u64 = 656;
 const MEMORY: u64 = 80;
 
@@ -113,23 +134,40 @@ pub struct Window {
     pub image: u64,
     pub index: u32,
     pub base: u64,
+    pub width: u32,
+    pub height: u32,
 }
 
-fn params(stype: u32) -> ChunkSeq[u8] {
+pub fn window_new() -> Window {
+    Window {
+        display: 0,
+        window: 0,
+        surface: 0,
+        chain: 0,
+        fence: 0,
+        image: 0,
+        index: 0,
+        base: 0,
+        width: EDGE,
+        height: EDGE,
+    }
+}
+
+pub fn params(stype: u32) -> ChunkSeq[u8] {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.resize(INFO_BYTES, 0);
     bytes.try_write_u32_le(0, stype);
     bytes
 }
 
-fn read32(base: u64, at: u64) -> u32 eff [Ffi[LibC]] {
+pub fn read32(base: u64, at: u64) -> u32 eff [Ffi[LibC]] {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.resize(PIXEL_BYTES, 0);
     LibC::bcopy(base +% at, inout bytes.as_slice_mut());
     bytes.try_read_u32_le(0).unwrap_or(0)
 }
 
-fn read64(base: u64, at: u64) -> u64 eff [Ffi[LibC]] {
+pub fn read64(base: u64, at: u64) -> u64 eff [Ffi[LibC]] {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.resize(STRIDE, 0);
     LibC::bcopy(base +% at, inout bytes.as_slice_mut());
@@ -158,7 +196,19 @@ fn formats(in d: Dev, in w: Window) -> bool eff [Ffi[Wsi], Ffi[LibC]] {
     false
 }
 
-fn make_chain(in d: Dev, inout w: Window) -> bool eff [Ffi[Wsi], Ffi[LibC]] {
+fn fits_extent(base: u64, width: u32, height: u32) -> bool eff [Ffi[LibC]] {
+    let x = read32(base, Caps::CurrentWidth);
+    let y = read32(base, Caps::CurrentHeight);
+    if x != CLIENT_EXTENT || y != CLIENT_EXTENT {
+        return x == width && y == height;
+    }
+    width >= read32(base, Caps::MinWidth)
+        && height >= read32(base, Caps::MinHeight)
+        && width <= read32(base, Caps::MaxWidth)
+        && height <= read32(base, Caps::MaxHeight)
+}
+
+fn make_chain(in d: Dev, inout w: Window, graphics: bool) -> bool eff [Ffi[Wsi], Ffi[LibC]] {
     let p = w.base;
     let result = p +% OUTPUT;
     if Wsi::vkGetPhysicalDeviceSurfaceSupportKHR(
@@ -174,9 +224,13 @@ fn make_chain(in d: Dev, inout w: Window) -> bool eff [Ffi[Wsi], Ffi[LibC]] {
     {
         return false;
     }
-    if read32(p, Caps::CurrentWidth) != EDGE
-        || read32(p, Caps::CurrentHeight) != EDGE
-        || (read32(p, Caps::Usage) & TRANSFER_DESTINATION) == 0
+    let usage = if graphics {
+        COLOR_ATTACHMENT | TRANSFER_SOURCE
+    } else {
+        TRANSFER_DESTINATION
+    };
+    if !fits_extent(p, w.width, w.height)
+        || (read32(p, Caps::Usage) & usage) != usage
         || (read32(p, Caps::Composite) & OPAQUE) == 0
     {
         return false;
@@ -186,10 +240,10 @@ fn make_chain(in d: Dev, inout w: Window) -> bool eff [Ffi[Wsi], Ffi[LibC]] {
     info.try_write_u32_le(Chain::Count, read32(p, Caps::Minimum));
     info.try_write_u32_le(Chain::Format, BGRA8_UNORM);
     info.try_write_u32_le(Chain::ColorSpace, SRGB_NONLINEAR);
-    info.try_write_u32_le(Chain::Width, EDGE);
-    info.try_write_u32_le(Chain::Height, EDGE);
+    info.try_write_u32_le(Chain::Width, w.width);
+    info.try_write_u32_le(Chain::Height, w.height);
     info.try_write_u32_le(Chain::Layers, 1);
-    info.try_write_u32_le(Chain::Usage, TRANSFER_DESTINATION);
+    info.try_write_u32_le(Chain::Usage, usage);
     info.try_write_u32_le(Chain::Transform, read32(p, Caps::Transform));
     info.try_write_u32_le(Chain::Alpha, OPAQUE);
     info.try_write_u32_le(Chain::Mode, FIFO);
@@ -202,7 +256,11 @@ fn make_chain(in d: Dev, inout w: Window) -> bool eff [Ffi[Wsi], Ffi[LibC]] {
     true
 }
 
-pub fn acquire(in d: Dev, inout w: Window) -> bool eff [Ffi[Wsi], Ffi[LibC], Ffi[Display]] {
+pub fn acquire(
+    in d: Dev,
+    inout w: Window,
+    graphics: bool
+) -> bool eff [Ffi[Wsi], Ffi[LibC], Ffi[Display]] {
     w.base = LibC::calloc(TOTAL, 1);
     if w.base == 0 {
         return false;
@@ -232,14 +290,42 @@ pub fn acquire(in d: Dev, inout w: Window) -> bool eff [Ffi[Wsi], Ffi[LibC], Ffi
     let mut create = params(XLIB_SURFACE);
     create.try_write_u64_le(Surface::DisplayPointer, display);
     create.try_write_u64_le(Surface::Window, w.window);
-    let p = w.base;
-    let result = p +% OUTPUT;
-    LibC::memcpy(p, in create.as_slice());
-    if Wsi::vkCreateXlibSurfaceKHR(d.instance, p, 0, result) != SUCCESS {
+    LibC::memcpy(w.base, in create.as_slice());
+    if Wsi::vkCreateXlibSurfaceKHR(d.instance, w.base, 0, w.base +% OUTPUT) != SUCCESS {
         return false;
     }
+    acquire_surface(in d, inout w, graphics)
+}
+
+pub fn acquire_wayland(
+    in d: Dev,
+    inout w: Window,
+    inout view: Viewport,
+    width: u32,
+    height: u32
+) -> bool eff [Ffi[Vk], Ffi[Wayland], Ffi[Wsi], Ffi[LibC]] {
+    // The constructor requires one null new_id argument in zeroed memory.
+    w.base = LibC::calloc(TOTAL, 1);
+    if w.base == 0 || !connect(inout view, w.base) {
+        return false;
+    }
+    let mut create = params(WAYLAND_SURFACE);
+    create.try_write_u64_le(Surface::DisplayPointer, view.display);
+    create.try_write_u64_le(Surface::Window, view.surface);
+    LibC::memcpy(w.base, in create.as_slice());
+    if Wsi::vkCreateWaylandSurfaceKHR(d.instance, w.base, 0, w.base +% OUTPUT) != SUCCESS {
+        return false;
+    }
+    w.width = width;
+    w.height = height;
+    acquire_surface(in d, inout w, false)
+}
+
+fn acquire_surface(in d: Dev, inout w: Window, graphics: bool) -> bool eff [Ffi[Wsi], Ffi[LibC]] {
+    let p = w.base;
+    let result = p +% OUTPUT;
     w.surface = read64(result, 0);
-    if !make_chain(in d, inout w) {
+    if !make_chain(in d, inout w, graphics) {
         return false;
     }
     let fence = params(FENCE);
@@ -248,6 +334,22 @@ pub fn acquire(in d: Dev, inout w: Window) -> bool eff [Ffi[Wsi], Ffi[LibC], Ffi
         return false;
     }
     w.fence = read64(result, 0);
+    next_image(in d, inout w)
+}
+
+// After the first frame, the presentation parameters have overwritten
+// the acquisition scratch block. Restore the fence handle before resetting.
+pub fn next_image(in d: Dev, inout w: Window) -> bool eff [Ffi[Wsi], Ffi[LibC]] {
+    let p = w.base;
+    let result = p +% OUTPUT;
+    if w.image != 0 {
+        let mut args = params(0);
+        args.try_write_u64_le(0, w.fence);
+        LibC::memcpy(result, in args.as_slice());
+        if Wsi::vkResetFences(d.device, 1, result) != SUCCESS {
+            return false;
+        }
+    }
     let rc = Wsi::vkAcquireNextImageKHR(d.device, w.chain, TIMEOUT_NS, 0, w.fence, p);
     if rc != SUCCESS && rc != SUBOPTIMAL {
         return false;
@@ -268,35 +370,201 @@ pub fn acquire(in d: Dev, inout w: Window) -> bool eff [Ffi[Wsi], Ffi[LibC], Ffi
     true
 }
 
-pub fn transfer(in w: Window, cmd: u64, buffer: u64) eff [Ffi[LibC], Ffi[Wsi]] {
+fn barrier(image: u64, aspect: u32) -> ChunkSeq[u8] {
     let mut info = params(IMAGE_BARRIER);
-    info.try_write_u32_le(Barrier::Destination, TRANSFER_WRITE);
-    info.try_write_u32_le(Barrier::New, TRANSFER_LAYOUT);
     info.try_write_u32_le(Barrier::From, QUEUE_IGNORED);
     info.try_write_u32_le(Barrier::To, QUEUE_IGNORED);
-    info.try_write_u64_le(Barrier::Image, w.image);
-    info.try_write_u32_le(Barrier::Aspect, COLOR);
+    info.try_write_u64_le(Barrier::Image, image);
+    info.try_write_u32_le(Barrier::Aspect, aspect);
     info.try_write_u32_le(Barrier::Levels, 1);
     info.try_write_u32_le(Barrier::Layers, 1);
+    info
+}
+
+fn copy_region(aspect: u32, offset: u64, width: u32, height: u32) -> ChunkSeq[u8] {
+    let mut region = params(0);
+    region.try_write_u64_le(0, offset);
+    region.try_write_u32_le(CopyRegion::Aspect, aspect);
+    region.try_write_u32_le(CopyRegion::Layers, 1);
+    region.try_write_u32_le(CopyRegion::Width, width);
+    region.try_write_u32_le(CopyRegion::Height, height);
+    region.try_write_u32_le(CopyRegion::Depth, 1);
+    region
+}
+
+pub fn transfer(in w: Window, cmd: u64, buffer: u64) eff [Ffi[LibC], Ffi[Wsi]] {
+    let mut info = barrier(w.image, COLOR);
+    info.try_write_u32_le(Barrier::Destination, TRANSFER_WRITE);
+    info.try_write_u32_le(Barrier::New, TRANSFER_LAYOUT);
     info.try_write_u32_le(MEMORY, MEMORY_BARRIER);
     info.try_write_u32_le(MEMORY +% Barrier::Source, SHADER_WRITE);
     info.try_write_u32_le(MEMORY +% Barrier::Destination, TRANSFER_READ);
     LibC::memcpy(w.base, in info.as_slice());
     Wsi::vkCmdPipelineBarrier(cmd, COMPUTE, TRANSFER, 0, 1, w.base +% MEMORY, 0, 0, 1, w.base);
-    let mut region = params(0);
-    region.try_write_u32_le(CopyRegion::Aspect, COLOR);
-    region.try_write_u32_le(CopyRegion::Layers, 1);
-    region.try_write_u32_le(CopyRegion::Width, EDGE);
-    region.try_write_u32_le(CopyRegion::Height, EDGE);
-    region.try_write_u32_le(CopyRegion::Depth, 1);
+    let region = copy_region(COLOR, 0, EDGE, EDGE);
     LibC::memcpy(w.base, in region.as_slice());
     Wsi::vkCmdCopyBufferToImage(cmd, buffer, w.image, TRANSFER_LAYOUT, 1, w.base);
+    finish_transfer(in w, cmd);
+}
+
+fn finish_transfer(in w: Window, cmd: u64) eff [Ffi[LibC], Ffi[Wsi]] {
+    let mut info = barrier(w.image, COLOR);
     info.try_write_u32_le(Barrier::Source, TRANSFER_WRITE);
     info.try_write_u32_le(Barrier::Destination, 0);
     info.try_write_u32_le(Barrier::Old, TRANSFER_LAYOUT);
     info.try_write_u32_le(Barrier::New, DISPLAY_LAYOUT);
     LibC::memcpy(w.base, in info.as_slice());
     Wsi::vkCmdPipelineBarrier(cmd, TRANSFER, BOTTOM, 0, 0, 0, 0, 0, 1, w.base);
+}
+
+const BLIT_SOURCE: u32 = 0x400;
+const BLIT_DESTINATION: u32 = 0x800;
+const OPTIMAL_FEATURES: u64 = 4;
+const NEAREST: u32 = 0;
+
+// VkImageBlit comprises two VkImageSubresourceLayers + VkOffset3D[2] pairs.
+enum Blit: _ {
+    Aspect = 0,
+    LayerCount = 12,
+    Right = 28,
+    Bottom = 32,
+    Back = 36,
+    Destination = 40,
+}
+
+pub fn supports_blit(in d: Dev, in w: Window, source: u32) -> bool eff [Ffi[LibC], Ffi[Wsi]] {
+    Wsi::vkGetPhysicalDeviceFormatProperties(d.physical, source, w.base);
+    if (read32(w.base, OPTIMAL_FEATURES) & BLIT_SOURCE) == 0 {
+        return false;
+    }
+    Wsi::vkGetPhysicalDeviceFormatProperties(d.physical, BGRA8_UNORM, w.base);
+    (read32(w.base, OPTIMAL_FEATURES) & BLIT_DESTINATION) != 0
+}
+
+fn extent(inout region: ChunkSeq[u8], at: u64, width: u32, height: u32) {
+    region.try_write_u32_le(at +% Blit::Aspect, COLOR);
+    region.try_write_u32_le(at +% Blit::LayerCount, 1);
+    region.try_write_u32_le(at +% Blit::Right, width);
+    region.try_write_u32_le(at +% Blit::Bottom, height);
+    region.try_write_u32_le(at +% Blit::Back, 1);
+}
+
+// copy_storage leaves the lighting texture in TRANSFER_SRC_OPTIMAL.
+// Discard the previous swapchain contents and convert RGBA to BGRA on device.
+pub fn blit(
+    in w: Window,
+    cmd: u64,
+    source: u64,
+    width: u32,
+    height: u32
+) eff [Ffi[LibC], Ffi[Wsi]] {
+    let mut info = barrier(w.image, COLOR);
+    info.try_write_u32_le(Barrier::Destination, TRANSFER_WRITE);
+    info.try_write_u32_le(Barrier::New, TRANSFER_LAYOUT);
+    LibC::memcpy(w.base, in info.as_slice());
+    Wsi::vkCmdPipelineBarrier(cmd, TOP, TRANSFER, 0, 0, 0, 0, 0, 1, w.base);
+    let mut region = params(0);
+    extent(inout region, 0, width, height);
+    extent(inout region, Blit::Destination, w.width, w.height);
+    LibC::memcpy(w.base, in region.as_slice());
+    Wsi::vkCmdBlitImage(cmd, source, SOURCE_LAYOUT, w.image, TRANSFER_LAYOUT, 1, w.base, NEAREST);
+    finish_transfer(in w, cmd);
+}
+
+pub fn readback(
+    in w: Window,
+    cmd: u64,
+    buffer: u64,
+    depth: u64,
+    bytes: u64
+) eff [Ffi[LibC], Ffi[Wsi]] {
+    let mut color = barrier(w.image, COLOR);
+    color.try_write_u32_le(Barrier::Source, COLOR_WRITE);
+    color.try_write_u32_le(Barrier::Destination, TRANSFER_READ);
+    color.try_write_u32_le(Barrier::Old, COLOR_LAYOUT);
+    color.try_write_u32_le(Barrier::New, SOURCE_LAYOUT);
+    LibC::memcpy(w.base, in color.as_slice());
+    Wsi::vkCmdPipelineBarrier(cmd, COLOR_OUTPUT, TRANSFER, 0, 0, 0, 0, 0, 1, w.base);
+    let region = copy_region(COLOR, 0, EDGE, EDGE);
+    LibC::memcpy(w.base, in region.as_slice());
+    Wsi::vkCmdCopyImageToBuffer(cmd, w.image, SOURCE_LAYOUT, buffer, 1, w.base);
+    color.try_write_u32_le(Barrier::Source, TRANSFER_READ);
+    color.try_write_u32_le(Barrier::Destination, 0);
+    color.try_write_u32_le(Barrier::Old, SOURCE_LAYOUT);
+    color.try_write_u32_le(Barrier::New, DISPLAY_LAYOUT);
+    LibC::memcpy(w.base, in color.as_slice());
+    Wsi::vkCmdPipelineBarrier(cmd, TRANSFER, BOTTOM, 0, 0, 0, 0, 0, 1, w.base);
+    if depth != 0 {
+        let mut planes = barrier(depth, DEPTH | STENCIL);
+        planes.try_write_u32_le(Barrier::Source, DEPTH_WRITE);
+        planes.try_write_u32_le(Barrier::Destination, TRANSFER_READ);
+        planes.try_write_u32_le(Barrier::Old, DEPTH_LAYOUT);
+        planes.try_write_u32_le(Barrier::New, SOURCE_LAYOUT);
+        LibC::memcpy(w.base, in planes.as_slice());
+        Wsi::vkCmdPipelineBarrier(cmd, EARLY_AND_LATE_TESTS, TRANSFER, 0, 0, 0, 0, 0, 1, w.base);
+        let z = copy_region(DEPTH, bytes, EDGE, EDGE);
+        LibC::memcpy(w.base, in z.as_slice());
+        Wsi::vkCmdCopyImageToBuffer(cmd, depth, SOURCE_LAYOUT, buffer, 1, w.base);
+        let s = copy_region(STENCIL, bytes +% bytes, EDGE, EDGE);
+        LibC::memcpy(w.base, in s.as_slice());
+        Wsi::vkCmdCopyImageToBuffer(cmd, depth, SOURCE_LAYOUT, buffer, 1, w.base);
+    }
+}
+
+const TOP: u32 = 1;
+const GENERAL_LAYOUT: u32 = 1;
+const SHADER_READ: u32 = 0x20;
+
+pub fn begin_storage(base: u64, image: u64, cmd: u64) eff [Ffi[LibC], Ffi[Wsi]] {
+    let mut info = barrier(image, COLOR);
+    info.try_write_u32_le(Barrier::Destination, SHADER_WRITE);
+    info.try_write_u32_le(Barrier::New, GENERAL_LAYOUT);
+    LibC::memcpy(base, in info.as_slice());
+    Wsi::vkCmdPipelineBarrier(cmd, TOP, COMPUTE, 0, 0, 0, 0, 0, 1, base);
+}
+
+pub fn copy_storage(
+    base: u64,
+    image: u64,
+    cmd: u64,
+    buffer: u64,
+    width: u32,
+    height: u32
+) eff [Ffi[LibC], Ffi[Wsi]] {
+    let mut info = barrier(image, COLOR);
+    info.try_write_u32_le(Barrier::Source, SHADER_READ | SHADER_WRITE);
+    info.try_write_u32_le(Barrier::Destination, TRANSFER_READ);
+    info.try_write_u32_le(Barrier::Old, GENERAL_LAYOUT);
+    info.try_write_u32_le(Barrier::New, SOURCE_LAYOUT);
+    LibC::memcpy(base, in info.as_slice());
+    Wsi::vkCmdPipelineBarrier(cmd, COMPUTE, TRANSFER, 0, 0, 0, 0, 0, 1, base);
+    let region = copy_region(COLOR, 0, width, height);
+    LibC::memcpy(base, in region.as_slice());
+    Wsi::vkCmdCopyImageToBuffer(cmd, image, SOURCE_LAYOUT, buffer, 1, base);
+}
+
+// Transfer ownership after the final readback. These single-use images
+// cannot return to a slot without an acquire and consumer completion.
+pub fn release_plane(
+    base: u64,
+    image: u64,
+    cmd: u64,
+    family: u32,
+    foreign: bool
+) eff [Ffi[Wsi], Ffi[LibC]] {
+    let mut info = barrier(image, COLOR);
+    let target = if foreign {
+        QUEUE_FOREIGN
+    } else {
+        QUEUE_EXTERNAL
+    };
+    info.try_write_u32_le(Barrier::Source, TRANSFER_READ | SHADER_WRITE);
+    info.try_write_u32_le(Barrier::Old, SOURCE_LAYOUT);
+    info.try_write_u32_le(Barrier::New, GENERAL_LAYOUT);
+    info.try_write_u32_le(Barrier::From, family);
+    info.try_write_u32_le(Barrier::To, target);
+    LibC::memcpy(base, in info.as_slice());
+    Wsi::vkCmdPipelineBarrier(cmd, COMPUTE | TRANSFER, BOTTOM, 0, 0, 0, 0, 0, 1, base);
 }
 
 pub fn show(in d: Dev, in w: Window) -> bool eff [Ffi[Wsi], Ffi[LibC]] {
@@ -316,12 +584,21 @@ pub fn show(in d: Dev, in w: Window) -> bool eff [Ffi[Wsi], Ffi[LibC]] {
 }
 
 // vkQueuePresentKHR can return while X still displays the original black
-// window. Wait for the first pixel to change through bounded round trips.
-// Both triangle colors differ from the background. The full readback is
-// still compared exactly once, including the first pixel.
-fn visible(in w: Window) -> bool eff [Ffi[Display]] {
+// window. The center pixel is covered in each scene. Poll it through
+// bounded round trips, then compare the full window exactly once.
+fn visible(in w: Window) -> bool eff [Ffi[Display], Ffi[LibC]] {
     for _poll in 0..MAX_READBACK_POLLS {
-        let sample = Display::XGetImage(w.display, w.window, 0, 0, 1, 1, ALL_PLANES, Z_PIXMAP);
+        let center = wrapping_i32(wrapping_i64(widen_u64(EDGE) >> 1));
+        let sample = Display::XGetImage(
+            w.display,
+            w.window,
+            center,
+            center,
+            1,
+            1,
+            ALL_PLANES,
+            Z_PIXMAP
+        );
         if sample == 0 {
             return false;
         }
@@ -330,11 +607,16 @@ fn visible(in w: Window) -> bool eff [Ffi[Display]] {
         if color != WINDOW_BACKGROUND {
             return true;
         }
+        let _ = LibC::usleep(READBACK_RETRY_US);
     }
     false
 }
 
-pub fn matches(in w: Window, in pam: Slice[u8], in pixels: Slice[u8]) -> bool eff [Ffi[Display]] {
+pub fn matches(
+    in w: Window,
+    in pam: Slice[u8],
+    in pixels: Slice[u8]
+) -> bool eff [Ffi[Display], Ffi[LibC]] {
     let header = PAM_HEADER.as_bytes();
     if pam.len() != header.len() +% pixels.len() || !pam[0..header.len()].eq(in header) {
         return false;
@@ -371,6 +653,66 @@ pub fn matches(in w: Window, in pam: Slice[u8], in pixels: Slice[u8]) -> bool ef
     }
     let _ = Display::XDestroyImage(image);
     ok
+}
+
+// Nearest sampling maps each destination pixel center to its source texel.
+fn nearest(index: u64, size: u64) -> u64 {
+    let scale = widen_u64(EDGE) << 1;
+    if scale == 0 {
+        return 0;
+    }
+    (((index << 1) +% 1) *% size) / scale
+}
+
+fn check_scene(image: u64, in rgba: Slice[u8], width: u64, height: u64) -> bool eff [Ffi[Display]] {
+    for y in 0..widen_u64(EDGE) {
+        let row = nearest(y, height) *% width;
+        for x in 0..widen_u64(EDGE) {
+            let at = (row +% nearest(x, width)) *% PIXEL_BYTES;
+            let r = widen_u64(rgba.try_get(at).unwrap_or(0));
+            let g = widen_u64(rgba.try_get(at +% 1).unwrap_or(0));
+            let b = widen_u64(rgba.try_get(at +% 2).unwrap_or(0));
+            let rgb = wrapping_shl_u64(r, RED_SHIFT) | wrapping_shl_u64(g, GREEN_SHIFT) | b;
+            let shown = Display::XGetPixel(
+                image,
+                wrapping_i32(wrapping_i64(x)),
+                wrapping_i32(wrapping_i64(y))
+            );
+            if shown != rgb {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Poll the actual window until the entire frame matches. A center-pixel
+// change alone misses motion and occlusion elsewhere on the surface.
+pub fn scene_matches(
+    in w: Window,
+    in rgba: Slice[u8],
+    width: u64,
+    height: u64
+) -> bool eff [Ffi[Display], Ffi[LibC]] {
+    if rgba.len() != width *% height *% PIXEL_BYTES {
+        return false;
+    }
+    let _ = Display::XSync(w.display, 0);
+    for _poll in 0..MAX_READBACK_POLLS {
+        let image = Display::XGetImage(w.display, w.window, 0, 0, EDGE, EDGE, ALL_PLANES, Z_PIXMAP);
+        if image == 0 {
+            return false;
+        }
+        let ok = check_scene(image, in rgba, width, height);
+        let _ = Display::XDestroyImage(image);
+        if ok {
+            return true;
+        }
+        // Presentation is asynchronous. Give the compositor time to publish
+        // the frame before spending another round trip on the previous one.
+        let _ = LibC::usleep(READBACK_RETRY_US);
+    }
+    false
 }
 
 pub fn release(in d: Dev, in w: Window) eff [Ffi[Display], Ffi[Wsi], Ffi[LibC]] {

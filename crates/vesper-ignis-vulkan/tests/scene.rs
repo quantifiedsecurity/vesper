@@ -318,3 +318,343 @@ fn offscreen_occluders_still_cast_shadows() {
     drop(renderer);
     assert_clean(&device);
 }
+
+// Run explicitly through `aspect acceptance test-vulkan-scene`. The candidate
+// is an independently linked Vesper executable using Vesper-generated SPIR-V.
+// This test owns only fixture serialization and the existing ash oracle.
+#[test]
+#[ignore = "requires the Vesper scene CLI and validated SPIR-V directory"]
+fn vesper_scene_matches_ash() {
+    use std::{fs, path::PathBuf};
+
+    const CASES: [f32; 4] = [0., 1., 2., 4.];
+    const TILES_WITH_TAIL: usize = 17;
+    let dir =
+        PathBuf::from(std::env::var_os("VESPER_IGNIS_SCENE").expect("missing scene directory"));
+    let input = dir.join("scene.bin");
+    let output = dir.join("result.bin");
+    const SINGLE: &str = "--scene";
+    const SEQUENCE: &str = "--scene-sequence";
+    const PRESENT: &str = "--scene-present";
+    let invoke = |mode: &str, display: bool| {
+        let mut child = common::scene_command(&dir, mode, &input, &output);
+        if !display {
+            child.env_remove("DISPLAY");
+        }
+        child.status().unwrap()
+    };
+    let dispatch = |mode: &str| invoke(mode, true);
+
+    let device = device().expect("Vulkan device is required");
+    let mut renderer = Renderer::new(
+        &device,
+        SceneConfig::new(WIDTH, HEIGHT, TILES_WITH_TAIL as u32, 2),
+    )
+    .unwrap();
+    let mut tail = [Instance {
+        position: [2., 0., 0.],
+        ..OBJECT
+    }; TILES_WITH_TAIL];
+    tail[0] = WALL;
+    tail[TILES_WITH_TAIL - 1] = OBJECT;
+    let blocker = Instance {
+        position: [-0.125, 0.1875, 0.25],
+        ..OBJECT
+    };
+    let shadow = [WALL, blocker];
+    let mut cases = CASES.map(|time| (&tail[..], time)).to_vec();
+    cases.push((&[], 0.));
+    cases.push((&shadow, 0.));
+    let mut records = Vec::new();
+    let mut frames = Vec::new();
+    for (instances, time) in cases {
+        // One range differs from the rest so a repeated read at offset zero
+        // or reuse of the wrong asset would change the rendered pixels.
+        let mut triangles = [BACK, FRONT];
+        if time == *CASES.last().unwrap() {
+            triangles[0].albedo = [0., 1., 0.];
+        }
+        let scene = Scene::new(instances, &triangles).unwrap();
+        let frame = renderer.submit(&scene, time).unwrap();
+        renderer.wait(frame, TIMEOUT_NS).unwrap();
+        let mut expected = renderer.pixels(frame).unwrap().to_vec();
+        for i in 0..instances.len() {
+            expected.push(u8::from(renderer.visible(frame, i as u32).unwrap()));
+        }
+        expected.extend_from_slice(&renderer.farthest_depth(frame).unwrap().to_le_bytes());
+
+        let mut bytes = Vec::new();
+        for word in [
+            WIDTH,
+            HEIGHT,
+            instances.len() as u32,
+            time.to_bits(),
+            triangles.len() as u32,
+        ] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        for instance in instances {
+            for scalar in instance.position.into_iter().chain(instance.velocity) {
+                bytes.extend_from_slice(&scalar.to_le_bytes());
+            }
+            for word in [instance.first, instance.count, u32::from(instance.occluder)] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        for tri in triangles {
+            for scalar in tri.vertices.into_iter().flatten().chain(tri.albedo) {
+                bytes.extend_from_slice(&scalar.to_le_bytes());
+            }
+        }
+        fs::write(&input, &bytes).unwrap();
+        assert!(dispatch(SINGLE).success(), "Vesper failed at t={time}");
+        let actual = fs::read(&output).unwrap();
+        fs::remove_file(&output).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        if let Some(i) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
+            panic!(
+                "scene t={time}, {} instances, byte {i}: Vesper {} vs ash {}",
+                instances.len(),
+                actual[i],
+                expected[i]
+            );
+        }
+        println!(
+            "PASS scene t={time}, {} instances, {} exact bytes",
+            instances.len(),
+            actual.len()
+        );
+
+        #[cfg(target_os = "linux")]
+        if records.is_empty()
+            && (std::env::var_os("VESPER_IGNIS_VULKAN_CHECK_EXPORTS").is_some()
+                || std::env::var_os("VESPER_IGNIS_VULKAN_REQUIRE_DMA_BUF").is_some())
+        {
+            const UNAVAILABLE: i32 = 77;
+            let check_plane = || {
+                type Header = [[u8; size_of::<u32>()]; 4];
+                let frame = fs::read(&output).unwrap();
+                fs::remove_file(&output).unwrap();
+                let (layout, rendered) = frame.split_at(size_of::<Header>());
+                let words: Header = layout.as_chunks().0.try_into().unwrap();
+                let [width, height, offset, stride] = words.map(u32::from_le_bytes);
+                assert_eq!((width, height), (WIDTH, HEIGHT));
+                assert!(stride >= WIDTH * RGBA_BYTES as u32);
+                assert_eq!(rendered, expected);
+                (offset, stride)
+            };
+            // OPAQUE_FD exercises allocation, layout and surviving device
+            // teardown even where the kernel cannot create a DMA-BUF.
+            assert!(dispatch("--scene-opaque-fd").success());
+            check_plane();
+            println!("PASS opaque memory FD, {} exact bytes", expected.len());
+
+            let result = Renderer::dma_buf(
+                &device,
+                SceneConfig::new(
+                    WIDTH,
+                    HEIGHT,
+                    instances.len() as u32,
+                    triangles.len() as u32,
+                ),
+                &scene,
+                time,
+                None,
+                TIMEOUT_NS,
+            );
+            let status = dispatch("--scene-dma-buf");
+            match result {
+                Err(VulkanError::Unsupported(reason))
+                    if std::env::var_os("VESPER_IGNIS_VULKAN_REQUIRE_DMA_BUF").is_none() =>
+                {
+                    assert_eq!(status.code(), Some(UNAVAILABLE));
+                    assert!(!output.exists());
+                    println!("PASS DMA-BUF refusal matched ash ({reason})");
+                }
+                other => {
+                    let plane = other.unwrap();
+                    assert_eq!((plane.width, plane.height), (WIDTH, HEIGHT));
+                    assert!(plane.stride >= WIDTH * RGBA_BYTES as u32);
+                    assert!(status.success());
+                    assert_eq!(check_plane(), (plane.offset, plane.stride));
+                    println!("PASS DMA-BUF export, {} exact bytes", expected.len());
+                }
+            }
+        }
+
+        let mut record = u32::try_from(bytes.len()).unwrap().to_le_bytes().to_vec();
+        record.extend_from_slice(&bytes);
+        records.push(record);
+        frames.push(expected);
+        bytes.pop();
+        fs::write(&input, &bytes).unwrap();
+        assert_eq!(dispatch(SINGLE).code(), Some(1));
+        assert!(!output.exists());
+    }
+    // Two in-flight slots, each replaying one recorded command buffer.
+    // Geometry changes on the third pair. Repeat the original scene once
+    // more to exercise replacement and the unpaired final retirement.
+    let mut batch = records.concat();
+    batch.extend_from_slice(&records[0]);
+    let mut expected = frames.concat();
+    expected.extend_from_slice(&frames[0]);
+    fs::write(&input, &batch).unwrap();
+    assert!(dispatch(SEQUENCE).success());
+    let actual = fs::read(&output).unwrap();
+    fs::remove_file(&output).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    if let Some(i) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
+        panic!(
+            "scene sequence byte {i}: Vesper {} vs ash {}",
+            actual[i], expected[i]
+        );
+    }
+    println!(
+        "PASS two reusable scene slots, {} exact bytes",
+        actual.len()
+    );
+
+    // Reuse every slot at least twice and end with a partial group for
+    // the largest ring. Compare in submission order after reverse waits.
+    const MAX_SLOTS: usize = 8;
+    const REPLAYS: usize = 3;
+    let repeated = batch.repeat(REPLAYS);
+    fs::write(&input, &repeated).unwrap();
+    let oracle = expected.repeat(REPLAYS);
+    let ring = |slots: &str| {
+        common::scene_command(&dir, SEQUENCE, &input, &output)
+            .arg(slots)
+            .status()
+            .unwrap()
+    };
+    for slots in 1..=MAX_SLOTS {
+        assert!(ring(&slots.to_string()).success(), "{slots} slots");
+        let result = fs::read(&output).unwrap();
+        fs::remove_file(&output).unwrap();
+        assert_eq!(result.len(), oracle.len());
+        assert!(result == oracle, "wrong result with {slots} slots");
+    }
+    for invalid in ["0", "9", "10", "two"] {
+        assert_eq!(ring(invalid).code(), Some(1));
+        assert!(!output.exists());
+    }
+    println!(
+        "PASS all {MAX_SLOTS} ring sizes, {} exact bytes each",
+        oracle.len()
+    );
+    fs::write(&input, &batch).unwrap();
+
+    #[cfg(target_os = "linux")]
+    verify_streamed_assets(&dir, &records, &frames);
+
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("VESPER_IGNIS_VULKAN_REQUIRE_SYNC_FD").is_some() {
+        assert!(dispatch("--scene-syncfd").success());
+        let notified = fs::read(&output).unwrap();
+        fs::remove_file(&output).unwrap();
+        assert!(
+            notified == expected,
+            "SYNC_FD replay changed retired frames"
+        );
+        println!(
+            "PASS native SYNC_FD notifications, {} exact bytes",
+            notified.len()
+        );
+    }
+
+    // Replay the same frames on one window. The candidate compares every X11
+    // pixel with nearest-neighbor sampling of its retired RGBA lighting image.
+    assert_eq!(invoke(PRESENT, false).code(), Some(1));
+    assert!(!output.exists());
+    assert!(dispatch(PRESENT).success());
+    let shown = fs::read(&output).unwrap();
+    fs::remove_file(&output).unwrap();
+    assert_eq!(shown.len(), expected.len());
+    assert!(
+        shown == expected,
+        "presentation changed the retired frame data"
+    );
+    println!(
+        "PASS X11 scene replay, {} frames on one swapchain",
+        records.len() + 1
+    );
+
+    // Fail after a submission is already in flight. No partial output or
+    // teardown of live resources is allowed, even on malformed input.
+    let mut truncated = records[0].clone();
+    truncated.extend_from_slice(&records[1][..records[1].len() - 1]);
+    let mut smaller = records.last().unwrap().clone();
+    smaller.extend_from_slice(&records[0]);
+    let mut changed = records[0].clone();
+    changed.extend_from_slice(&records[0]);
+    let width = records[0].len() + size_of::<u32>();
+    changed[width..width + size_of::<u32>()].copy_from_slice(&(WIDTH + 1).to_le_bytes());
+    let mut bad_color = records[0].clone();
+    let channel = bad_color.len() - size_of::<f32>();
+    bad_color[channel..].copy_from_slice(&1.5f32.to_le_bytes());
+    for invalid in [truncated, smaller, changed, bad_color] {
+        fs::write(&input, invalid).unwrap();
+        assert_eq!(dispatch(SEQUENCE).code(), Some(1));
+        assert!(!output.exists());
+    }
+    drop(renderer);
+    assert_clean(&device);
+}
+
+#[cfg(target_os = "linux")]
+fn verify_streamed_assets(dir: &std::path::Path, records: &[Vec<u8>], frames: &[Vec<u8>]) {
+    use std::fs;
+    const PREFIX: &[u8] = b"scene";
+    const STREAM: &str = "--scene-stream";
+    const EPOLL: &str = "--scene-epoll";
+    const PREFIX_BYTES: usize = size_of::<u32>();
+    const OFFSET_BYTES: usize = size_of::<u64>();
+    const TRIANGLES: usize = 2;
+    const VECTORS: usize = 4;
+    const CHANNELS: usize = 3;
+    const PACKED: usize = TRIANGLES * VECTORS * CHANNELS * size_of::<f32>();
+
+    let manifest = dir.join("stream.bin");
+    let assets = dir.join("triangles.bin");
+    let output = dir.join("stream-out.bin");
+    let mut ranges = Vec::new();
+    let mut data = PREFIX.to_vec();
+    for record in records {
+        let end = record.len() - PACKED;
+        ranges.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        ranges.extend_from_slice(&record[PREFIX_BYTES..end]);
+        data.extend_from_slice(&record[end..]);
+    }
+    fs::write(&assets, &data).unwrap();
+    let load = |mode: &str| {
+        common::scene_command(dir, mode, &manifest, &output)
+            .arg(&assets)
+            .status()
+            .unwrap()
+    };
+    let expected = frames.concat();
+    for mode in [EPOLL, STREAM] {
+        let mut overflow = ranges.clone();
+        overflow[..OFFSET_BYTES].copy_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(&manifest, overflow).unwrap();
+        assert_eq!(load(mode).code(), Some(1));
+        assert!(!output.exists());
+        fs::write(&manifest, &ranges[..ranges.len() - 1]).unwrap();
+        assert_eq!(load(mode).code(), Some(1));
+        assert!(!output.exists());
+
+        // Truncate the final read after earlier completions succeeded.
+        // The stream may be retried after the file is restored.
+        fs::write(&manifest, &ranges).unwrap();
+        fs::write(&assets, &data[..data.len() - 1]).unwrap();
+        assert_eq!(load(mode).code(), Some(1));
+        assert!(!output.exists());
+        fs::write(&assets, &data).unwrap();
+        assert!(load(mode).success(), "stream load failed for {mode}");
+        let actual = fs::read(&output).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual == expected, "streamed frame mismatch for {mode}");
+        fs::remove_file(&output).unwrap();
+        println!("PASS Pulse {mode}, {} exact bytes", actual.len());
+    }
+}

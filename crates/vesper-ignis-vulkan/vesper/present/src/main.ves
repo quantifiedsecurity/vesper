@@ -4,11 +4,19 @@ use @vesper/gpu-compute::{
 };
 use @vesper-std/env::arg_bytes;
 use @vesper-std/fs::{IoError, read_path, write_stdout};
-use self::window::{Window, EDGE, PIXEL_BYTES, acquire, transfer, show, matches, release};
+use self::window::{
+    Window, window_new, EDGE, PIXEL_BYTES, acquire, transfer, show, matches, release
+};
+
+use self::scene::{scene_main, scene_mode};
+use self::graphics::{Frame, frame_new, frame_free, prepare, render, planes_match};
 
 const KERNEL: Str = "triangle";
 const SHADER_ARGUMENT: u64 = 1;
 const GOLDEN_ARGUMENT: u64 = 2;
+const TRIANGLE_ARGUMENT: u64 = 3;
+const DEPTH_ARGUMENT: u64 = 4;
+const DEPTH_GOLDEN: u64 = 5;
 
 fn submit(
     in d: Dev,
@@ -88,9 +96,85 @@ fn draw(
     ok
 }
 
+fn record_draw(
+    in d: Dev,
+    in w: Window,
+    in f: Frame,
+    in pixels: Buf,
+    bytes: u64
+) -> bool eff [
+    Ffi[Vk],
+    Ffi[LibC],
+    Ffi[Wsi],
+    Fail[GpuErr],
+    Fail[RuntimeError],
+    Fail[ArithOverflow]
+] {
+    let recording = rec_new(in d);
+    let ok = handle Fail[GpuErr] in {
+        render(in w, in f, recording.cmd, pixels.buffer, bytes);
+        let done = rec_submit(in d, in recording, 0);
+        wait_value(in d, done);
+        show(in d, in w)
+    } with {
+        return passed => passed,
+        raise(_, _) => false,
+    };
+    wait_idle(in d);
+    rec_free(in d, in recording);
+    ok
+}
+
+fn raster(
+    in d: Dev,
+    in w: Window,
+    in shader: Slice[u8],
+    in golden: Slice[u8],
+    depth: bool
+) -> bool eff [
+    Ffi[Vk],
+    Ffi[LibC],
+    Ffi[Wsi],
+    Ffi[Display],
+    Fail[GpuErr],
+    Fail[RuntimeError],
+    Fail[ArithOverflow]
+] {
+    let count = widen_u64(EDGE) *% widen_u64(EDGE);
+    let bytes = count *% PIXEL_BYTES;
+    let total = if depth {
+        bytes +% bytes +% count
+    } else {
+        bytes
+    };
+    let pixels = buffer_new(in d, total);
+    let mut f = frame_new();
+    let ok = handle Fail[GpuErr] in {
+        let mut data = ChunkSeq::new[u8]();
+        data.resize(total, 0);
+        if prepare(in d, in w, inout f, in shader, depth)
+            && record_draw(in d, in w, in f, in pixels, bytes)
+        {
+            buffer_read(in pixels, 0, inout data.as_slice_mut());
+            matches(in w, in golden, in data[0..bytes])
+                && (!depth || planes_match(in data.as_slice(), bytes))
+        } else {
+            false
+        }
+    } with {
+        return passed => passed,
+        raise(_, _) => false,
+    };
+    frame_free(in d, in f);
+    buffer_free(in d, in pixels);
+    ok
+}
+
 fn run(
     in shader: Slice[u8],
-    in golden: Slice[u8]
+    in golden: Slice[u8],
+    graphics: bool,
+    depth: bool
 ) -> bool eff [
     Ffi[Vk],
     Ffi[LibC],
@@ -101,18 +185,15 @@ fn run(
     Fail[ArithOverflow]
 ] {
     let d = open_xlib(in "");
-    let mut w = Window {
-        display: 0,
-        window: 0,
-        surface: 0,
-        chain: 0,
-        fence: 0,
-        image: 0,
-        index: 0,
-        base: 0,
-    };
+    let mut w = window_new();
     let ok = handle Fail[GpuErr] in {
-        acquire(in d, inout w) && draw(in d, in w, in shader, in golden)
+        if !acquire(in d, inout w, graphics) {
+            false
+        } else if graphics {
+            raster(in d, in w, in shader, in golden, depth)
+        } else {
+            draw(in d, in w, in shader, in golden)
+        }
     } with {
         return value => value,
         raise(_, _) => false,
@@ -122,21 +203,15 @@ fn run(
     ok
 }
 
-fn launch()
-    -> i64 eff [
-        Ffi[Vk],
-        Ffi[LibC],
-        Ffi[Wsi],
-        Ffi[Display],
-        Ffi[StdFs],
-        Ffi[StdEnv],
-        Fail[IoError]
-    ] {
-    let module_path = match arg_bytes(SHADER_ARGUMENT) {
+fn launch(
+    shader: u64,
+    pam: u64
+) -> i64 eff [Ffi[Vk], Ffi[LibC], Ffi[Wsi], Ffi[Display], Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
+    let module_path = match arg_bytes(shader) {
         Option::Some(p) => p,
         Option::None => return 1,
     };
-    let golden_path = match arg_bytes(GOLDEN_ARGUMENT) {
+    let golden_path = match arg_bytes(pam) {
         Option::Some(p) => p,
         Option::None => return 1,
     };
@@ -145,7 +220,12 @@ fn launch()
     let ok = handle Fail[ArithOverflow] in {
         handle Fail[RuntimeError] in {
             handle Fail[GpuErr] in {
-                run(in module.as_slice(), in golden.as_slice())
+                run(
+                    in module.as_slice(),
+                    in golden.as_slice(),
+                    shader != SHADER_ARGUMENT,
+                    shader == DEPTH_ARGUMENT
+                )
             } with {
                 return passed => passed,
                 raise(_, _) => false,
@@ -161,15 +241,56 @@ fn launch()
     if !ok {
         return 1;
     }
-    write_stdout(
-        in "Vulkan compute, swapchain and X11 readback matched all 4096 pixels\n".as_bytes()
-    );
+    if shader == SHADER_ARGUMENT {
+        write_stdout(
+            in "Vulkan compute, swapchain and X11 readback matched all 4096 pixels\n".as_bytes()
+        );
+    } else if shader == TRIANGLE_ARGUMENT {
+        write_stdout(
+            in "Vertex and fragment pipeline matched 4096 triangle pixels and X11\n".as_bytes()
+        );
+    } else {
+        write_stdout(
+            in "Depth and stencil pipeline matched 4096 colors, depths, stencil values and X11\n"
+                .as_bytes()
+        );
+    }
     0
 }
 
-fn main() -> i64 eff [Ffi[Vk], Ffi[LibC], Ffi[Wsi], Ffi[Display], Ffi[StdFs], Ffi[StdEnv]] {
+fn main()
+    -> i64 eff [
+        Ffi[PulseSys],
+        Ffi[Wayland],
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[Wsi],
+        Ffi[Display],
+        Ffi[StdFs],
+        Ffi[StdEnv]
+    ] {
     handle Fail[IoError] in {
-        launch()
+        let mode = match arg_bytes(SHADER_ARGUMENT) {
+            Option::Some(p) => scene_mode(in p.as_slice()),
+            Option::None => 0,
+        };
+        if mode != 0 {
+            scene_main(mode)
+        } else {
+            let mut status = launch(SHADER_ARGUMENT, GOLDEN_ARGUMENT);
+            if status == 0 {
+                match arg_bytes(TRIANGLE_ARGUMENT) {
+                    Option::Some(_) => {
+                        status = launch(TRIANGLE_ARGUMENT, GOLDEN_ARGUMENT);
+                        if status == 0 {
+                            status = launch(DEPTH_ARGUMENT, DEPTH_GOLDEN);
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+            status
+        }
     } with {
         return status => status,
         raise(_, _) => 1,

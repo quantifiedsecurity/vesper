@@ -1,0 +1,270 @@
+// Export an already submitted timeline point through a binary semaphore.
+// Pulse owns the readiness registration until completion. The export fence
+// owns the semaphore lifetime independently of the slot receipt.
+use @vesper/gpu-compute::{Dev, GpuErr, signal_binary, wait_idle};
+use @vesper/pulse::{
+    Operation, EpollDriver, epoll_driver_new, epoll_driver_submit, epoll_driver_poll,
+    epoll_driver_close, wake_pipe_open, wake_pipe_write, WAKE_PIPE_FAILED, WAKE_PIPE_FD_BITS
+};
+use super::window::{params, read32, read64, INFO_BYTES, FENCE, SUCCESS, TIMEOUT_NS};
+
+const SCRATCH_BLOCKS: u64 = 2;
+const EXPORT_INFO_BYTES: u64 = 24;
+const SEMAPHORE: u32 = 9;
+const SEMAPHORE_INFO: u32 = 1000076000;
+const SEMAPHORE_PROPERTIES: u32 = 1000076001;
+const EXPORT_INFO: u32 = 1000077000;
+const GET_FD_INFO: u32 = 1000079001;
+const SYNC_FD: u32 = 0x10;
+const EXPORTABLE: u32 = 1;
+const EINVAL: u32 = 22;
+const GET_FD: Str = "vkGetSemaphoreFdKHR";
+
+// LP64 Vk*Semaphore* structures. Scratch holds two non-overlapping blocks.
+enum Field: _ {
+    Next = 8,
+    HandleType = 16,
+    Semaphore = 16,
+    FdType = 24,
+    Features = 24,
+}
+
+copy struct Watch {
+    semaphore: u64,
+    fence: u64,
+    fd: i32,
+    request: u64,
+    ticket: u64,
+    pipe: bool,
+    ready: bool,
+}
+
+fn supported(in d: Dev, p: u64) -> bool eff [Ffi[LibC], Ffi[Wsi]] {
+    let mut info = params(SEMAPHORE_INFO);
+    info.try_write_u32_le(Field::HandleType, SYNC_FD);
+    let props = params(SEMAPHORE_PROPERTIES);
+    LibC::memcpy(p, in info.as_slice());
+    LibC::memcpy(p +% INFO_BYTES, in props.as_slice());
+    Wsi::vkGetPhysicalDeviceExternalSemaphoreProperties(d.physical, p, p +% INFO_BYTES);
+    (read32(p +% INFO_BYTES, Field::Features) & EXPORTABLE) != 0
+}
+
+// SYNC_FD may return -1 when the signal is already complete. Deliver
+// that case through an immediately readable pipe, still via Pulse.
+fn ready_pipe() -> i32 eff [Ffi[PulseSys]] {
+    let pair = wake_pipe_open();
+    if (pair & WAKE_PIPE_FAILED) != 0 {
+        return -1;
+    }
+    let reader = wrapping_i32(wrapping_i64(pair >> WAKE_PIPE_FD_BITS));
+    let writer = wrapping_i32(wrapping_i64(pair));
+    let rc = wake_pipe_write(writer);
+    let _ = PulseSys::close(writer);
+    if rc != 0 {
+        let _ = PulseSys::close(reader);
+        return -1;
+    }
+    reader
+}
+
+fn submitted_ticket(ticket: u64, submitted: u64) -> bool {
+    ticket != 0 && ticket <= submitted
+}
+
+// Linux sync_file signals readability but has no read method.
+// A pipe must deliver a byte, since EOF would also wake epoll.
+fn signalled(pipe: bool, ok: bool, bytes: u64, errno: u32) -> bool {
+    if pipe {
+        ok && bytes == 1
+    } else {
+        !ok && errno == EINVAL
+    }
+}
+
+fn export(
+    in d: Dev,
+    p: u64,
+    submitted: u64,
+    inout w: Watch
+) -> bool eff [Ffi[Vk], Ffi[Wsi], Ffi[LibC], Ffi[PulseSys]] {
+    if !submitted_ticket(w.ticket, submitted) {
+        return false;
+    }
+    let get = match Wsi::load_vkGetSemaphoreFdKHR(d.device, in GET_FD.as_bytes()) {
+        Result::Ok(f) => f,
+        Result::Err(_) => return false,
+    };
+    let result = p +% INFO_BYTES;
+    let fence = params(FENCE);
+    LibC::memcpy(p, in fence.as_slice());
+    if Wsi::vkCreateFence(d.device, p, 0, result) != SUCCESS {
+        return false;
+    }
+    w.fence = read64(result, 0);
+    let mut info = params(SEMAPHORE);
+    info.try_write_u64_le(Field::Next, result);
+    let mut chain = params(EXPORT_INFO);
+    chain.try_write_u32_le(Field::HandleType, SYNC_FD);
+    LibC::memcpy(p, in info.as_slice());
+    LibC::memcpy(result, in chain.as_slice());
+    let handle_out = result +% EXPORT_INFO_BYTES;
+    if Wsi::vkCreateSemaphore(d.device, p, 0, handle_out) != SUCCESS {
+        return false;
+    }
+    w.semaphore = read64(handle_out, 0);
+    let ok = handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[GpuErr] in {
+                signal_binary(in d, w.ticket, submitted, w.semaphore, w.fence);
+                true
+            } with {
+                return sent => sent,
+                raise(_, _) => false,
+            }
+        } with {
+            return sent => sent,
+            raise(_, _) => false,
+        }
+    } with {
+        return sent => sent,
+        raise(_, _) => false,
+    };
+    if !ok {
+        return false;
+    }
+    let mut query = params(GET_FD_INFO);
+    query.try_write_u64_le(Field::Semaphore, w.semaphore);
+    query.try_write_u32_le(Field::FdType, SYNC_FD);
+    LibC::memcpy(p, in query.as_slice());
+    if Wsi::vkGetSemaphoreFdKHR(get, d.device, p, result) != SUCCESS {
+        return false;
+    }
+    let fd = wrapping_i32(widen_i64(read32(result, 0)));
+    w.pipe = fd == -1;
+    w.fd = if w.pipe { ready_pipe() } else { fd };
+    w.fd >= 0
+}
+
+fn listen(
+    in d: Dev,
+    p: u64,
+    in tickets: Slice[u64],
+    submitted: u64,
+    inout driver: EpollDriver,
+    inout watches: ChunkSeq[Watch]
+) -> bool eff [Ffi[Vk], Ffi[Wsi], Ffi[LibC], Ffi[PulseSys]] {
+    if !supported(in d, p) {
+        return false;
+    }
+    let mut byte = ChunkSeq::new[u8]();
+    byte.push(0);
+    for ticket in tickets {
+        let mut w = Watch {
+            ticket,
+            semaphore: 0,
+            fence: 0,
+            fd: -1,
+            ready: false,
+            pipe: false,
+            request: 0
+        };
+        if export(in d, p, submitted, inout w) {
+            let token = watches.len();
+            w.request = match epoll_driver_submit(
+                inout driver,
+                w.fd,
+                Operation::Read,
+                in byte.as_slice(),
+                0,
+                token
+            ) {
+                Result::Ok(id) => id.bits,
+                Result::Err(_) => 0,
+            };
+        }
+        watches.push(w);
+        if w.request == 0 {
+            return false;
+        }
+    }
+    let mut pending = watches.len();
+    while pending > 0 {
+        let poll = epoll_driver_poll(inout driver, true);
+        if poll.error != 0 {
+            return false;
+        }
+        for event in poll.completions.as_slice() {
+            let mut w = match watches.try_get(event.token) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            if !signalled(w.pipe, event.ok, event.bytes, event.errno)
+                || w.ready
+                || w.request != event.id.bits
+            {
+                return false;
+            }
+            w.ready = true;
+            watches.try_set(event.token, w);
+            pending = pending -% 1;
+        }
+    }
+    for w in watches.as_slice() {
+        let mut pointer = params(0);
+        pointer.try_write_u64_le(0, w.fence);
+        LibC::memcpy(p, in pointer.as_slice());
+        if Wsi::vkWaitForFences(d.device, 1, p, 1, TIMEOUT_NS) != SUCCESS {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn watch_submitted(
+    in d: Dev,
+    in tickets: Slice[u64],
+    submitted: u64
+) -> bool eff [Ffi[Vk], Ffi[Wsi], Ffi[LibC], Ffi[PulseSys]] {
+    let mut driver = match epoll_driver_new(wrapping_u32(tickets.len())) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let mut watches = ChunkSeq::new[Watch]();
+    let p = LibC::calloc(INFO_BYTES, SCRATCH_BLOCKS);
+    let ok = p != 0 && listen(in d, p, in tickets, submitted, inout driver, inout watches);
+    let pending = epoll_driver_close(in driver);
+    if !ok {
+        wait_idle(in d);
+    }
+    for w in watches.as_slice() {
+        if w.fd >= 0 {
+            let _ = PulseSys::close(w.fd);
+        }
+        if w.fence != 0 {
+            Wsi::vkDestroyFence(d.device, w.fence, 0);
+        }
+        if w.semaphore != 0 {
+            Wsi::vkDestroySemaphore(d.device, w.semaphore, 0);
+        }
+    }
+    LibC::free(p);
+    ok && pending == 0
+}
+
+test {
+    fn test_native_export_never_waits_for_future_work() -> bool {
+        !submitted_ticket(0, 2)
+            && submitted_ticket(1, 2)
+            && submitted_ticket(2, 2)
+            && !submitted_ticket(3, 2)
+    }
+
+    fn test_ready_pipe_eof_and_fd_errors_do_not_count_as_signals() -> bool {
+        signalled(true, true, 1, 0)
+            && !signalled(true, true, 0, 0)
+            && !signalled(true, false, 0, EINVAL)
+            && signalled(false, false, 0, EINVAL)
+            && !signalled(false, true, 1, 0)
+            && !signalled(false, false, 0, PulseSys::EBADF_ERR)
+    }
+}

@@ -109,6 +109,21 @@ impl Abi for GpuErr {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImageKernel { pub kernel: Kern, pub binding: u64, pub kind: u32 }
+
+impl Abi for ImageKernel {
+    const WORDS: usize = 7;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.kernel, &mut out[0..]);
+        Abi::put(&self.binding, &mut out[5..]);
+        Abi::put(&self.kind, &mut out[6..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        ImageKernel { kernel: Abi::get(&words[0..]), binding: Abi::get(&words[5..]), kind: Abi::get(&words[6..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Kern { pub set_layout: u64, pub layout: u64, pub pipeline: u64, pub bindings: u64, pub imm: u64 }
 
 impl Abi for Kern {
@@ -219,15 +234,15 @@ impl Abi for TensorKs {
 /// Owned handle of a Vesper `Rec` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_gpu_Rec_drop`.
 pub struct Rec {
-    words: [u64; 4],
+    words: [u64; 6],
 }
 
 impl Rec {
     /// # Safety
     /// `words` must hold a `Rec` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 4];
-        owned.copy_from_slice(&words[..4]);
+        let mut owned = [0u64; 6];
+        owned.copy_from_slice(&words[..6]);
         Self { words: owned }
     }
 
@@ -279,6 +294,14 @@ impl<'a> RecRef<'a> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[3]) }
     }
+    pub fn reusable(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[4..])
+    }
+    pub fn last_value(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[5..])
+    }
 }
 
 const _: () = assert!(<() as Abi>::WORDS == 1);
@@ -288,12 +311,14 @@ const _: () = assert!(<BpRun as Abi>::WORDS == 5);
 const _: () = assert!(<Buf as Abi>::WORDS == 4);
 const _: () = assert!(<Dev as Abi>::WORDS == 11);
 const _: () = assert!(<GpuErr as Abi>::WORDS == 3);
+const _: () = assert!(<ImageKernel as Abi>::WORDS == 7);
 const _: () = assert!(<Kern as Abi>::WORDS == 5);
 const _: () = assert!(<SpirvInterface as Abi>::WORDS == 2);
 const _: () = assert!(<StepModel as Abi>::WORDS == 12);
 const _: () = assert!(<StepSession as Abi>::WORDS == 40);
 const _: () = assert!(<StepShape as Abi>::WORDS == 10);
 const _: () = assert!(<TensorKs as Abi>::WORDS == 30);
+const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u32 as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
@@ -311,6 +336,7 @@ unsafe extern "C" {
     fn vesper_gpu_close(d: *mut u64) -> i64;
     fn vesper_gpu_completed(d: *mut u64, fail: *mut u64) -> i64;
     fn vesper_gpu_device_strings(d: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_gpu_image_kernel_new(result: *mut u64, d: *mut u64, spirv: *mut u64, entry: *mut u64, bindings: i64, binding: i64, sampled: i64, fail: *mut u64) -> i64;
     fn vesper_gpu_kernel_free(d: *mut u64, k: *mut u64) -> i64;
     fn vesper_gpu_kernel_new(result: *mut u64, d: *mut u64, spirv: *mut u64, entry: *mut u64, bindings: i64, imm: i64, fail: *mut u64) -> i64;
     fn vesper_gpu_limit() -> i64;
@@ -318,13 +344,20 @@ unsafe extern "C" {
     fn vesper_gpu_max_buffer_bytes() -> i64;
     fn vesper_gpu_max_immediate_bytes() -> i64;
     fn vesper_gpu_open(result: *mut u64, wanted: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_gpu_open_memory_fd(result: *mut u64, wanted: *mut u64, dma_buf: i64, fail: *mut u64) -> i64;
+    fn vesper_gpu_open_sync_fd(result: *mut u64, wanted: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_gpu_open_wayland(result: *mut u64, wanted: *mut u64, fail: *mut u64) -> i64;
     fn vesper_gpu_open_xlib(result: *mut u64, wanted: *mut u64, fail: *mut u64) -> i64;
     fn vesper_gpu_order_key(bits: i64) -> i64;
     fn vesper_gpu_rec_dispatch(d: *mut u64, r: *mut u64, k: *mut u64, buffers: *mut u64, immediates: *mut u64, gx: i64, gy: i64, gz: i64, fail: *mut u64) -> i64;
+    fn vesper_gpu_rec_dispatch_image(d: *mut u64, r: *mut u64, k: *mut u64, handles: *mut u64, gx: i64, gy: i64, gz: i64, fail: *mut u64) -> i64;
     fn vesper_gpu_rec_free(d: *mut u64, r: *mut u64, fail: *mut u64) -> i64;
     fn vesper_gpu_rec_new(result: *mut u64, d: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_gpu_rec_replay(d: *mut u64, r: *mut u64, previous: i64, fail: *mut u64) -> i64;
+    fn vesper_gpu_rec_reusable(result: *mut u64, d: *mut u64, fail: *mut u64) -> i64;
     fn vesper_gpu_rec_submit(d: *mut u64, r: *mut u64, previous: i64, fail: *mut u64) -> i64;
     fn vesper_gpu_shape() -> i64;
+    fn vesper_gpu_signal_binary(d: *mut u64, ticket: i64, submitted: i64, semaphore: i64, fence: i64, fail: *mut u64) -> i64;
     fn vesper_gpu_spirv_interface(result: *mut u64, spirv: *mut u64, entry: *mut u64, fail: *mut u64) -> i64;
     fn vesper_gpu_tk_attention(d: *mut u64, r: *mut u64, kern: *mut u64, q: *mut u64, keys: *mut u64, values: *mut u64, table: *mut u64, out: *mut u64, query_heads: i64, kv_heads: i64, head_dim: i64, tokens: i64, dry: i64, fail: *mut u64) -> i64;
     fn vesper_gpu_tk_kv_write(d: *mut u64, r: *mut u64, kern: *mut u64, k: *mut u64, v: *mut u64, table: *mut u64, keys: *mut u64, values: *mut u64, position: i64, kv_dim: i64, dry: i64, fail: *mut u64) -> i64;
@@ -337,6 +370,7 @@ unsafe extern "C" {
     fn vesper_gpu_unsupported() -> i64;
     fn vesper_gpu_vulkan() -> i64;
     fn vesper_gpu_wait_idle(d: *mut u64) -> i64;
+    fn vesper_gpu_wait_timeout(d: *mut u64, value: i64, timeout_ns: i64, fail: *mut u64) -> i64;
     fn vesper_gpu_wait_value(d: *mut u64, value: i64, fail: *mut u64) -> i64;
 }
 
@@ -528,6 +562,33 @@ pub fn device_strings(d: Dev) -> Result<Vec<u8>, DeviceStringsError> {
     }
 }
 
+/// The errors `image_kernel_new` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ImageKernelNewError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `image_kernel_new` of the Vesper library `gpu` (`vesper_gpu_image_kernel_new`).
+pub fn image_kernel_new(d: Dev, spirv: &[u8], entry: &str, bindings: u64, binding: u64, sampled: bool) -> Result<ImageKernel, ImageKernelNewError> {
+    let mut result = [0u64; 7];
+    let mut arg_d = [0u64; <Dev as Abi>::WORDS];
+    Abi::put(&d, &mut arg_d);
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_image_kernel_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(spirv, |view_spirv| vesper_port_abi::with_str(entry, |view_entry| unsafe { vesper_gpu_image_kernel_new(result.as_mut_ptr(), arg_d.as_mut_ptr(), view_spirv, view_entry, bindings as i64, binding as i64, sampled as i64, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok(<ImageKernel as Abi>::get(&result[0..])),
+        1 => Err(ImageKernelNewError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(ImageKernelNewError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(ImageKernelNewError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_image_kernel_new"),
+    }
+}
+
 /// Calls `kernel_free` of the Vesper library `gpu` (`vesper_gpu_kernel_free`).
 pub fn kernel_free(d: Dev, k: Kern) -> () {
     let mut arg_d = [0u64; <Dev as Abi>::WORDS];
@@ -629,6 +690,81 @@ pub fn open(wanted: &str) -> Result<Dev, OpenError> {
     }
 }
 
+/// The errors `open_memory_fd` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OpenMemoryFdError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `open_memory_fd` of the Vesper library `gpu` (`vesper_gpu_open_memory_fd`).
+pub fn open_memory_fd(wanted: &str, dma_buf: bool) -> Result<Dev, OpenMemoryFdError> {
+    let mut result = [0u64; 11];
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_open_memory_fd` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(wanted, |view_wanted| unsafe { vesper_gpu_open_memory_fd(result.as_mut_ptr(), view_wanted, dma_buf as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(<Dev as Abi>::get(&result[0..])),
+        1 => Err(OpenMemoryFdError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(OpenMemoryFdError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(OpenMemoryFdError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_open_memory_fd"),
+    }
+}
+
+/// The errors `open_sync_fd` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OpenSyncFdError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `open_sync_fd` of the Vesper library `gpu` (`vesper_gpu_open_sync_fd`).
+pub fn open_sync_fd(wanted: &str) -> Result<Dev, OpenSyncFdError> {
+    let mut result = [0u64; 11];
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_open_sync_fd` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(wanted, |view_wanted| unsafe { vesper_gpu_open_sync_fd(result.as_mut_ptr(), view_wanted, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(<Dev as Abi>::get(&result[0..])),
+        1 => Err(OpenSyncFdError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(OpenSyncFdError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(OpenSyncFdError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_open_sync_fd"),
+    }
+}
+
+/// The errors `open_wayland` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OpenWaylandError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `open_wayland` of the Vesper library `gpu` (`vesper_gpu_open_wayland`).
+pub fn open_wayland(wanted: &str) -> Result<Dev, OpenWaylandError> {
+    let mut result = [0u64; 11];
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_open_wayland` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(wanted, |view_wanted| unsafe { vesper_gpu_open_wayland(result.as_mut_ptr(), view_wanted, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(<Dev as Abi>::get(&result[0..])),
+        1 => Err(OpenWaylandError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(OpenWaylandError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(OpenWaylandError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_open_wayland"),
+    }
+}
+
 /// The errors `open_xlib` can raise, in status order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OpenXlibError {
@@ -691,6 +827,34 @@ pub fn rec_dispatch(d: Dev, r: &mut Rec, k: Kern, buffers: &[u64], immediates: &
     }
 }
 
+/// The errors `rec_dispatch_image` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RecDispatchImageError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `rec_dispatch_image` of the Vesper library `gpu` (`vesper_gpu_rec_dispatch_image`).
+pub fn rec_dispatch_image(d: Dev, r: &mut Rec, k: ImageKernel, handles: &[u64], gx: u32, gy: u32, gz: u32) -> Result<(), RecDispatchImageError> {
+    let mut arg_d = [0u64; <Dev as Abi>::WORDS];
+    Abi::put(&d, &mut arg_d);
+    let mut arg_k = [0u64; <ImageKernel as Abi>::WORDS];
+    Abi::put(&k, &mut arg_k);
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_rec_dispatch_image` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(handles, |view_handles| unsafe { vesper_gpu_rec_dispatch_image(arg_d.as_mut_ptr(), r.words.as_mut_ptr(), arg_k.as_mut_ptr(), view_handles, gx as i64, gy as i64, gz as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(RecDispatchImageError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(RecDispatchImageError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(RecDispatchImageError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_rec_dispatch_image"),
+    }
+}
+
 /// Calls `rec_free` of the Vesper library `gpu` (`vesper_gpu_rec_free`).
 pub fn rec_free(d: Dev, r: &Rec) -> Result<(), vesper_port_abi::RuntimeError> {
     let mut arg_d = [0u64; <Dev as Abi>::WORDS];
@@ -718,7 +882,7 @@ pub enum RecNewError {
 
 /// Calls `rec_new` of the Vesper library `gpu` (`vesper_gpu_rec_new`).
 pub fn rec_new(d: Dev) -> Result<Rec, RecNewError> {
-    let mut result = [0u64; 4];
+    let mut result = [0u64; 6];
     let mut arg_d = [0u64; <Dev as Abi>::WORDS];
     Abi::put(&d, &mut arg_d);
     let mut fail = [0u64; 4];
@@ -732,6 +896,59 @@ pub fn rec_new(d: Dev) -> Result<Rec, RecNewError> {
         2 => Err(RecNewError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
         3 => Err(RecNewError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
         status => panic!("invalid failure status {status} from vesper_gpu_rec_new"),
+    }
+}
+
+/// The errors `rec_replay` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RecReplayError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `rec_replay` of the Vesper library `gpu` (`vesper_gpu_rec_replay`).
+pub fn rec_replay(d: Dev, r: &mut Rec, previous: u64) -> Result<u64, RecReplayError> {
+    let mut arg_d = [0u64; <Dev as Abi>::WORDS];
+    Abi::put(&d, &mut arg_d);
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_rec_replay` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_gpu_rec_replay(arg_d.as_mut_ptr(), r.words.as_mut_ptr(), previous as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(RecReplayError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(RecReplayError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(RecReplayError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_rec_replay"),
+    }
+}
+
+/// The errors `rec_reusable` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RecReusableError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `rec_reusable` of the Vesper library `gpu` (`vesper_gpu_rec_reusable`).
+pub fn rec_reusable(d: Dev) -> Result<Rec, RecReusableError> {
+    let mut result = [0u64; 6];
+    let mut arg_d = [0u64; <Dev as Abi>::WORDS];
+    Abi::put(&d, &mut arg_d);
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_rec_reusable` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_gpu_rec_reusable(result.as_mut_ptr(), arg_d.as_mut_ptr(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(unsafe { Rec::from_words(&result[0..]) }),
+        1 => Err(RecReusableError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(RecReusableError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(RecReusableError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_rec_reusable"),
     }
 }
 
@@ -769,6 +986,32 @@ pub fn shape() -> u32 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_gpu_shape() };
     raw as u32
+}
+
+/// The errors `signal_binary` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SignalBinaryError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `signal_binary` of the Vesper library `gpu` (`vesper_gpu_signal_binary`).
+pub fn signal_binary(d: Dev, ticket: u64, submitted: u64, semaphore: u64, fence: u64) -> Result<(), SignalBinaryError> {
+    let mut arg_d = [0u64; <Dev as Abi>::WORDS];
+    Abi::put(&d, &mut arg_d);
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_signal_binary` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_gpu_signal_binary(arg_d.as_mut_ptr(), ticket as i64, submitted as i64, semaphore as i64, fence as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(SignalBinaryError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(SignalBinaryError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(SignalBinaryError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_signal_binary"),
+    }
 }
 
 /// The errors `spirv_interface` can raise, in status order.
@@ -1076,6 +1319,32 @@ pub fn wait_idle(d: Dev) -> () {
     { let _ = raw; }
 }
 
+/// The errors `wait_timeout` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WaitTimeoutError {
+    GpuErr(GpuErr),
+    RuntimeError(vesper_port_abi::RuntimeError),
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+}
+
+/// Calls `wait_timeout` of the Vesper library `gpu` (`vesper_gpu_wait_timeout`).
+pub fn wait_timeout(d: Dev, value: u64, timeout_ns: u64) -> Result<bool, WaitTimeoutError> {
+    let mut arg_d = [0u64; <Dev as Abi>::WORDS];
+    Abi::put(&d, &mut arg_d);
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_gpu_wait_timeout` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_gpu_wait_timeout(arg_d.as_mut_ptr(), value as i64, timeout_ns as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw != 0),
+        1 => Err(WaitTimeoutError::GpuErr(<GpuErr as Abi>::get(&fail[1..]))),
+        2 => Err(WaitTimeoutError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        3 => Err(WaitTimeoutError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_gpu_wait_timeout"),
+    }
+}
+
 /// The errors `wait_value` can raise, in status order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WaitValueError {
@@ -1106,5 +1375,10 @@ impl Rec {
     /// `rec_new` (`vesper_gpu_rec_new`).
     pub fn new(d: Dev) -> Result<Rec, RecNewError> {
         rec_new(d)
+    }
+
+    /// `rec_reusable` (`vesper_gpu_rec_reusable`).
+    pub fn reusable(d: Dev) -> Result<Rec, RecReusableError> {
+        rec_reusable(d)
     }
 }

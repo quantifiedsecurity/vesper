@@ -1,0 +1,165 @@
+use super::interface::{Compiler, Value, fresh, typecheck};
+use super::lexer::{Bad, Lexer};
+use super::spirv::{
+    F2, F3, F4, U2, B2, B3, OP_CONSTRUCT, OP_FORD_LT, OP_FORD_GT, OP_FORD_LE, OP_FORD_GE, op5,
+    OP_IADD, OP_FADD, OP_ISUB, OP_FSUB, OP_IMUL, OP_FMUL, OP_UDIV, OP_FDIV, OP_UMOD,
+    OP_LOGICAL_EQUAL, OP_LOGICAL_NOT_EQUAL, OP_LOGICAL_OR, OP_LOGICAL_AND, OP_IEQUAL, OP_INOT_EQUAL,
+    OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, OP_ULESS_THAN_EQUAL,
+    OP_SHIFT_RIGHT_LOGICAL, OP_SHIFT_LEFT_LOGICAL, OP_BITWISE_OR, OP_BITWISE_XOR, OP_BITWISE_AND,
+    UINT, FLOAT, BOOL, op4
+};
+
+const PREC_NONE: u32 = 0;
+pub const PREC_OR: u32 = 1;
+const PREC_AND: u32 = 2;
+const PREC_BIT_OR: u32 = 3;
+const PREC_BIT_XOR: u32 = 4;
+const PREC_BIT_AND: u32 = 5;
+const PREC_EQUAL: u32 = 6;
+const PREC_COMPARE: u32 = 7;
+const PREC_SHIFT: u32 = 8;
+const PREC_ADD: u32 = 9;
+const PREC_MUL: u32 = 10;
+pub const PREC_UNARY: u32 = 11;
+
+fn promote(inout c.{body, bound}: Compiler, arg: Value, target: u32) -> Value eff [Fail[Bad]] {
+    let id = fresh(inout c.bound);
+    if (arg.ty == FLOAT && target == F2) || (arg.ty == UINT && target == U2) {
+        op4(inout c.body, OP_CONSTRUCT, target, id, arg.id, arg.id);
+    } else {
+        typecheck(arg.ty == FLOAT && target == F3);
+        op5(inout c.body, OP_CONSTRUCT, target, id, arg.id, arg.id, arg.id);
+    }
+    Value { id, ty: target }
+}
+
+pub fn binary(
+    inout c.{body, bound}: Compiler,
+    opcode: u32,
+    a: Value,
+    b: Value
+) -> Value eff [Fail[Bad]] {
+    let mut lhs = a;
+    let mut rhs = b;
+    let mut op = opcode;
+    if a.ty != b.ty {
+        typecheck(op == OP_IADD || op == OP_ISUB || op == OP_IMUL || op == OP_UDIV);
+        if a.ty == UINT || a.ty == FLOAT {
+            lhs = promote(inout c, a, b.ty);
+        } else {
+            rhs = promote(inout c, b, a.ty);
+        }
+    }
+    let mut ty = lhs.ty;
+    if op == OP_IEQUAL || op == OP_INOT_EQUAL {
+        typecheck(ty == UINT || ty == BOOL);
+        if ty == BOOL {
+            op = if op == OP_IEQUAL {
+                OP_LOGICAL_EQUAL
+            } else {
+                OP_LOGICAL_NOT_EQUAL
+            };
+        }
+        ty = BOOL;
+    } else if op == OP_UGREATER_THAN
+        || op == OP_UGREATER_THAN_EQUAL
+        || op == OP_ULESS_THAN
+        || op == OP_ULESS_THAN_EQUAL
+    {
+        if ty == FLOAT || ty == F2 || ty == F3 {
+            op = if op == OP_UGREATER_THAN {
+                OP_FORD_GT
+            } else if op == OP_UGREATER_THAN_EQUAL {
+                OP_FORD_GE
+            } else if op == OP_ULESS_THAN {
+                OP_FORD_LT
+            } else {
+                OP_FORD_LE
+            };
+        } else {
+            typecheck(ty == UINT || ty == U2);
+        }
+        ty = if ty == F3 {
+            B3
+        } else if ty == F2 || ty == U2 {
+            B2
+        } else {
+            BOOL
+        };
+    } else if ty == FLOAT || ty == F4 || ty == F2 || ty == F3 {
+        op = if op == OP_IADD {
+            OP_FADD
+        } else if op == OP_ISUB {
+            OP_FSUB
+        } else if op == OP_IMUL {
+            OP_FMUL
+        } else if op == OP_UDIV {
+            OP_FDIV
+        } else {
+            Fail::raise(Bad::Type)
+        };
+    } else {
+        typecheck(ty == UINT || ty == U2);
+    }
+    let id = fresh(inout c.bound);
+    op4(inout c.body, op, ty, id, lhs.id, rhs.id);
+    Value { id, ty }
+}
+
+pub fn operator(in lex: Lexer) -> (u32, u32) {
+    if lex.at(in "||") {
+        return (OP_LOGICAL_OR, PREC_OR);
+    }
+    if lex.at(in "&&") {
+        return (OP_LOGICAL_AND, PREC_AND);
+    }
+    if lex.at(in "|") {
+        return (OP_BITWISE_OR, PREC_BIT_OR);
+    }
+    if lex.at(in "^") {
+        return (OP_BITWISE_XOR, PREC_BIT_XOR);
+    }
+    if lex.at(in "&") {
+        return (OP_BITWISE_AND, PREC_BIT_AND);
+    }
+    if lex.at(in "==") {
+        return (OP_IEQUAL, PREC_EQUAL);
+    }
+    if lex.at(in "!=") {
+        return (OP_INOT_EQUAL, PREC_EQUAL);
+    }
+    if lex.at(in "<") {
+        return (OP_ULESS_THAN, PREC_COMPARE);
+    }
+    if lex.at(in ">") {
+        return (OP_UGREATER_THAN, PREC_COMPARE);
+    }
+    if lex.at(in "<=") {
+        return (OP_ULESS_THAN_EQUAL, PREC_COMPARE);
+    }
+    if lex.at(in ">=") {
+        return (OP_UGREATER_THAN_EQUAL, PREC_COMPARE);
+    }
+    if lex.at(in "<<") {
+        return (OP_SHIFT_LEFT_LOGICAL, PREC_SHIFT);
+    }
+    if lex.at(in ">>") {
+        return (OP_SHIFT_RIGHT_LOGICAL, PREC_SHIFT);
+    }
+    if lex.at(in "+") {
+        return (OP_IADD, PREC_ADD);
+    }
+    if lex.at(in "-") {
+        return (OP_ISUB, PREC_ADD);
+    }
+    if lex.at(in "*") {
+        return (OP_IMUL, PREC_MUL);
+    }
+    if lex.at(in "/") {
+        return (OP_UDIV, PREC_MUL);
+    }
+    if lex.at(in "%") {
+        return (OP_UMOD, PREC_MUL);
+    }
+    (0, PREC_NONE)
+}

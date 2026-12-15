@@ -1,0 +1,112 @@
+// Canonical descriptor and host-record layout for a compiled module. Emit
+// offsets from the exact layout used for OpMemberDecorate and ArrayStride.
+use @vesper-std/fmt::write_u64;
+use super::interface::{Compiler, MAX_BINDINGS, Role};
+use super::lexer::{Token, Lexer};
+use super::spirv::{COMPUTE, VERTEX, IMAGE, WRITE_IMAGE, UINT, FLOAT, U2, F2, F3, FIRST_ID};
+
+fn token(inout text: ChunkSeq[u8], in lex: Lexer, name: Token) {
+    let bytes = lex.src.as_slice();
+    text.extend(in bytes[name.start..name.end]);
+}
+
+fn number(inout text: ChunkSeq[u8], n: u32) {
+    write_u64(inout text, widen_u64(n));
+}
+
+fn element(inout text: ChunkSeq[u8], ty: u32) {
+    if ty == FLOAT {
+        text.extend(in "f32".as_bytes());
+    } else if ty == UINT {
+        text.extend(in "u32".as_bytes());
+    } else if ty == U2 {
+        text.extend(in "vec2<u32>".as_bytes());
+    } else if ty == F2 {
+        text.extend(in "vec2<f32>".as_bytes());
+    } else if ty == F3 {
+        text.extend(in "vec3<f32>".as_bytes());
+    } else {
+        text.extend(in "vec4<f32>".as_bytes());
+    }
+}
+
+fn buffer(inout text: ChunkSeq[u8], in c: Compiler, ty: u32, size: u32) {
+    number(inout text, size);
+    if ty < FIRST_ID {
+        text.extend(in " ".as_bytes());
+        element(inout text, ty);
+    }
+    text.extend(in "\n".as_bytes());
+    for field in c.fields.as_slice() {
+        if field.record == ty {
+            text.extend(in "  ".as_bytes());
+            number(inout text, field.offset);
+            text.extend(in " ".as_bytes());
+            token(inout text, in c.lex, field.name);
+            text.extend(in " ".as_bytes());
+            element(inout text, field.ty);
+            if field.array_count != 0 {
+                text.extend(in "[".as_bytes());
+                number(inout text, field.array_count);
+                text.extend(in "] stride ".as_bytes());
+                number(inout text, field.stride);
+            }
+            text.extend(in "\n".as_bytes());
+        }
+    }
+}
+
+pub fn describe(in c: Compiler) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    for entry in c.entries.as_slice() {
+        if entry.stage == COMPUTE {
+            text.extend(in "compute ".as_bytes());
+        } else if entry.stage == VERTEX {
+            text.extend(in "vertex ".as_bytes());
+        } else {
+            text.extend(in "fragment ".as_bytes());
+        }
+        token(inout text, in c.lex, entry.name);
+        if entry.stage == COMPUTE {
+            text.extend(in " ".as_bytes());
+            number(inout text, entry.x);
+            text.extend(in " ".as_bytes());
+            number(inout text, entry.y);
+            text.extend(in " ".as_bytes());
+            number(inout text, entry.z);
+        }
+        text.extend(in "\n".as_bytes());
+    }
+    if c.params != 0 {
+        for symbol in c.symbols.as_slice() {
+            if symbol.role == Role::Record && c.lex.same(symbol.name, c.param_type) {
+                text.extend(in "immediate ".as_bytes());
+                buffer(inout text, in c, symbol.value.ty, symbol.value.id);
+            }
+        }
+    }
+    // Omit unused descriptors. Numeric ordering makes source reordering inert.
+    for slot in 0..widen_u64(MAX_BINDINGS) {
+        for b in c.bindings.as_slice() {
+            if widen_u64(b.slot) == slot {
+                number(inout text, b.slot);
+                if b.ty == IMAGE {
+                    text.extend(in " sampled texture_2d<f32>\n".as_bytes());
+                } else if b.ty == WRITE_IMAGE {
+                    text.extend(in " write texture_storage_2d<rgba8unorm>\n".as_bytes());
+                } else {
+                    if b.writable {
+                        text.extend(in " read_write ".as_bytes());
+                    } else {
+                        text.extend(in " read ".as_bytes());
+                    }
+                    if b.runtime_array {
+                        text.extend(in "array ".as_bytes());
+                    }
+                    buffer(inout text, in c, b.ty, b.size);
+                }
+            }
+        }
+    }
+    text
+}

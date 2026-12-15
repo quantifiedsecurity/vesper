@@ -1,0 +1,123 @@
+// Flatten a vertex return record into the Vulkan position output and
+// location zero. The fragment entry reads its matching interpolated color.
+use super::interface::{Compiler, Role, Value, declare, global, typecheck};
+use super::spirv::{
+    OP_DECORATE, OUTPUT, INPUT, VERTEX_INDEX, INSTANCE_INDEX, BUILTIN, POSITION, LOCATION, UINT, F4,
+    op3
+};
+use super::lexer::{Bad, Lexer, require};
+
+fn channel(
+    inout c.{annotations, bound, declarations, inputs, pointers}: Compiler,
+    storage: u32,
+    kind: u32,
+    value: u32,
+    ty: u32
+) -> u32 {
+    let id = global(inout c, storage, ty);
+    op3(inout c.annotations, OP_DECORATE, id, kind, value);
+    c.inputs.push(id);
+    id
+}
+
+fn attribute(inout lex: Lexer, in kind: Str) eff [Fail[Bad]] {
+    lex.expect(in "@");
+    lex.expect(in kind);
+    lex.expect(in "(");
+}
+
+fn vertex_inputs(inout c: Compiler) eff [Fail[Bad]] {
+    let mut vertex = false;
+    let mut instance = false;
+    loop {
+        if c.lex.take(in ")") {
+            break;
+        }
+        attribute(inout c.lex, in "builtin");
+        let kind = if c.lex.take(in "vertex_index") {
+            require(!vertex);
+            vertex = true;
+            VERTEX_INDEX
+        } else {
+            c.lex.expect(in "instance_index");
+            require(!instance);
+            instance = true;
+            INSTANCE_INDEX
+        };
+        c.lex.expect(in ")");
+        let name = c.lex.ident();
+        c.lex.expect(in ":");
+        c.lex.expect(in "u32");
+        let id = channel(inout c, INPUT, BUILTIN, kind, UINT);
+        declare(in c.lex, inout c.symbols, name, Value { id, ty: UINT }, Role::Invocation, 0);
+        if !c.lex.take(in ",") {
+            c.lex.expect(in ")");
+            break;
+        }
+    }
+}
+
+fn check_record(inout c.{lex, raster.record}: Compiler) eff [Fail[Bad]] {
+    let ty = c.lex.ident();
+    typecheck(c.raster.record.end != 0 && c.lex.same(ty, c.raster.record));
+}
+
+pub fn signature(inout c: Compiler, vertex: bool) eff [Fail[Bad]] {
+    c.inputs.truncate(0);
+    c.lex.expect(in "(");
+    if vertex {
+        vertex_inputs(inout c);
+    } else if !c.lex.take(in ")") {
+        require(c.raster.uses_record);
+        let name = c.lex.ident();
+        c.lex.expect(in ":");
+        check_record(inout c);
+        c.lex.expect(in ")");
+        let id = channel(inout c, INPUT, LOCATION, 0, F4);
+        declare(in c.lex, inout c.symbols, name, Value { id, ty: F4 }, Role::FragmentInput, 0);
+    }
+    c.lex.expect(in "->");
+    c.raster.uses_record = false;
+    if vertex {
+        let position = channel(inout c, OUTPUT, BUILTIN, POSITION, F4);
+        c.raster.result = position;
+        if !c.lex.at(in "@") {
+            check_record(inout c);
+            let color = channel(inout c, OUTPUT, LOCATION, 0, F4);
+            c.raster.varying = color;
+            c.raster.uses_record = true;
+            return;
+        }
+        attribute(inout c.lex, in "builtin");
+        c.lex.expect(in "position");
+    } else {
+        let color = channel(inout c, OUTPUT, LOCATION, 0, F4);
+        c.raster.result = color;
+        attribute(inout c.lex, in "location");
+        require(c.lex.uint() == 0);
+    }
+    c.lex.expect(in ")");
+    c.lex.expect(in "vec4");
+    c.lex.expect(in "<");
+    c.lex.expect(in "f32");
+    c.lex.expect(in ">");
+}
+
+pub fn record_member(
+    inout c.{lex, raster.color, raster.position, raster.result, raster.varying}: Compiler,
+    role: Role,
+    id: u32,
+    writing: bool
+) -> Value eff [Fail[Bad]] {
+    c.lex.expect(in ".");
+    let member = c.lex.ident();
+    if role == Role::FragmentInput {
+        typecheck(!writing && c.lex.same(member, c.raster.color));
+        return Value { id, ty: F4 };
+    }
+    if c.lex.same(member, c.raster.position) {
+        return Value { id: c.raster.result, ty: F4 };
+    }
+    typecheck(c.lex.same(member, c.raster.color));
+    Value { id: c.raster.varying, ty: F4 }
+}
