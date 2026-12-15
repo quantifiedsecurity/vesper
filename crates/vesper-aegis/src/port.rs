@@ -1761,3 +1761,36 @@ fn attest_error(e: vesper::AtErr, b_in: &[u8]) -> AttestError {
         k => unreachable!("AtErr kind {k} from the Vesper port"),
     }
 }
+
+/// SHA-2 digests and ECDSA verification: every primitive is a call of
+/// `@vesper/aegis`'s `sigs` module, which goes through `@vesper/crypto`.
+pub(crate) mod crypto {
+    use super::vesper;
+
+    /// The algorithm codes of the crypto shim (`@vesper/crypto`'s `HashAlg`
+    /// and `EcdsaAlg`), defined once in `vesper-crypto-sys`.
+    pub(crate) use vesper_crypto_sys::ecdsa::{
+        P256_SHA256_FIXED as ECDSA_P256_SHA256_FIXED, P384_SHA384_FIXED as ECDSA_P384_SHA384_FIXED,
+    };
+    pub(crate) use vesper_crypto_sys::hash::{SHA256, SHA384, SHA512};
+    /// The verdict word of a successful call.
+    const OK: u64 = 1;
+    /// The largest digest (SHA-512).
+    const MAX_DIGEST_LEN: usize = 64;
+
+    /// `H(parts[0] || parts[1] || ..)` for a SHA-2 algorithm code.
+    pub(crate) fn digest(alg: u32, parts: &[&[u8]]) -> Vec<u8> {
+        let len = usize::try_from(vesper::digest_len(alg)).expect("digest length fits");
+        assert!(len != 0 && len <= MAX_DIGEST_LEN, "unknown hash code {alg}");
+        let data: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+        let mut out = vec![0u8; len];
+        let ok = vesper::digest(alg, &data, &mut out);
+        assert_eq!(ok, OK, "the crypto shim hashes every SHA-2 input");
+        out
+    }
+
+    /// Whether `sig` verifies `msg` under the SEC1 point `pk`.
+    pub(crate) fn ecdsa_verify(alg: u32, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        vesper::ecdsa_check(alg, pk, msg, sig) == OK
+    }
+}

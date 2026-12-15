@@ -104,6 +104,10 @@ pub mod ecdsa {
     pub const P384_SHA384_FIXED: u32 = 2;
     pub const P256_SHA256_ASN1: u32 = 3;
     pub const P384_SHA384_ASN1: u32 = 4;
+    /// P-256 key, SHA-384 digest, ASN.1 signature (X.509 paths).
+    pub const P256_SHA384_ASN1: u32 = 5;
+    /// P-384 key, SHA-256 digest, ASN.1 signature (X.509 paths).
+    pub const P384_SHA256_ASN1: u32 = 6;
 }
 
 /// RSA verification algorithm codes (ring's algorithms of the same name,
@@ -1131,6 +1135,8 @@ pub unsafe extern "C" fn vcr_ecdsa_verify(
             ecdsa::P384_SHA384_FIXED => &s::ECDSA_P384_SHA384_FIXED,
             ecdsa::P256_SHA256_ASN1 => &s::ECDSA_P256_SHA256_ASN1,
             ecdsa::P384_SHA384_ASN1 => &s::ECDSA_P384_SHA384_ASN1,
+            ecdsa::P256_SHA384_ASN1 => &s::ECDSA_P256_SHA384_ASN1,
+            ecdsa::P384_SHA256_ASN1 => &s::ECDSA_P384_SHA256_ASN1,
             _ => return UNSUPPORTED,
         };
         match s::UnparsedPublicKey::new(a, pk).verify(msg, sig) {

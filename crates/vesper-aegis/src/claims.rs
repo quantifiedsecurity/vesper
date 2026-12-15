@@ -3,7 +3,6 @@
 //! measurement register replay.
 
 use crate::error::ParseError;
-use ring::digest;
 
 pub const ENCLAVE_FLAG_DEBUG_DISABLED: u32 = 1 << 0;
 pub const ENCLAVE_FLAG_SMT_MITIGATED: u32 = 1 << 1;
@@ -99,13 +98,17 @@ impl GuestRuntimeClaims {
     /// The 64-byte report data a Vesper guest requests from hardware:
     /// `SHA-384(REPORT_DATA_DOMAIN || channel_binding || loom || olean) || 0^16`.
     pub fn report_data(&self) -> [u8; REPORT_DATA_LEN] {
-        let mut ctx = digest::Context::new(&digest::SHA384);
-        ctx.update(REPORT_DATA_DOMAIN);
-        ctx.update(&self.channel_binding);
-        ctx.update(&self.loom_lock_blake3);
-        ctx.update(&self.olean_spec_mif);
+        let digest = crate::port::crypto::digest(
+            crate::port::crypto::SHA384,
+            &[
+                REPORT_DATA_DOMAIN,
+                &self.channel_binding,
+                &self.loom_lock_blake3,
+                &self.olean_spec_mif,
+            ],
+        );
         let mut out = [0u8; REPORT_DATA_LEN];
-        out[..SHA384_LEN].copy_from_slice(ctx.finish().as_ref());
+        out[..SHA384_LEN].copy_from_slice(&digest);
         out
     }
 }
@@ -142,11 +145,12 @@ impl RegisterHash {
         false
     }
 
-    pub(crate) fn algorithm(self) -> &'static digest::Algorithm {
+    /// The `@vesper/crypto` hash code.
+    pub(crate) fn hash_code(self) -> u32 {
         match self {
-            RegisterHash::Sha256 => &digest::SHA256,
-            RegisterHash::Sha384 => &digest::SHA384,
-            RegisterHash::Sha512 => &digest::SHA512,
+            RegisterHash::Sha256 => crate::port::crypto::SHA256,
+            RegisterHash::Sha384 => crate::port::crypto::SHA384,
+            RegisterHash::Sha512 => crate::port::crypto::SHA512,
         }
     }
 }
@@ -156,11 +160,14 @@ impl RegisterHash {
 /// 48 bytes for TDX RTMRs and to 64 bytes for CCA REMs. The result has
 /// length `hash.len()`; the caller compares it with the reported register.
 pub fn single_extend(hash: RegisterHash, pad_to: usize, data: &[u8; 32]) -> Vec<u8> {
-    let mut ctx = digest::Context::new(hash.algorithm());
-    ctx.update(&vec![0u8; hash.len()]);
-    ctx.update(data);
-    ctx.update(&vec![0u8; pad_to.saturating_sub(data.len())]);
-    ctx.finish().as_ref().to_vec()
+    crate::port::crypto::digest(
+        hash.hash_code(),
+        &[
+            &vec![0u8; hash.len()],
+            data,
+            &vec![0u8; pad_to.saturating_sub(data.len())],
+        ],
+    )
 }
 
 /// Constant-time byte equality.

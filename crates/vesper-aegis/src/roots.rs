@@ -24,7 +24,6 @@ use crate::chain::TrustRoot;
 use crate::claims::SHA256_LEN;
 use crate::error::AttestError;
 use crate::intel::{HEX_DIGITS_PER_BYTE, NIBBLE_BITS};
-use ring::digest;
 
 /// One pinned certificate.
 #[derive(Debug)]
@@ -40,8 +39,8 @@ pub struct PinnedCert {
 impl PinnedCert {
     /// The DER bytes, after checking they still hash to [`Self::sha256`].
     pub fn der(&self) -> Result<&'static [u8], AttestError> {
-        let got = digest::digest(&digest::SHA256, self.der);
-        if got.as_ref() != self.sha256 {
+        let got = crate::port::crypto::digest(crate::port::crypto::SHA256, &[self.der]);
+        if got != self.sha256 {
             return Err(AttestError::PinnedRootDigestMismatch { name: self.name });
         }
         Ok(self.der)

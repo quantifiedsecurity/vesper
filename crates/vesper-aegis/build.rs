@@ -102,4 +102,42 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
         "if wrapping_sub(reported, prev) > max_step {",
         "if false {",
     ),
+    // sigs: ECDSA verdicts are inverted.
+    (
+        "sigs",
+        "if ecdsa_verify(alg, in pk, in msg, in sig) {",
+        "if !ecdsa_verify(alg, in pk, in msg, in sig) {",
+    ),
+    // pki_revoked: a revoked serial is reported for every other certificate.
+    (
+        "pki_revoked",
+        "    if hit {\n        return E_CERT_REVOKED;",
+        "    if !hit {\n        return E_CERT_REVOKED;",
+    ),
+    // pki_expiry: a CRL is expired exactly while it is current.
+    (
+        "pki_expiry",
+        "if now >= crl_next_update(in w, kb) {",
+        "if now < crl_next_update(in w, kb) {",
+    ),
+    // pki_time: every X.509 time is a year late.
+    (
+        "pki_time",
+        "const DAYS_BEFORE_UNIX_EPOCH_AD: u64 = 719_162;",
+        "const DAYS_BEFORE_UNIX_EPOCH_AD: u64 = 718_797;",
+    ),
+    // pki_ca: an end entity may be a CA.
+    ("pki_ca", "if !is_issuer && is_ca {", "if false {"),
+    // pki_names: a name outside every permitted subtree is accepted.
+    (
+        "pki_nc_permit",
+        "if has_mismatch && !has_match {",
+        "if has_mismatch && has_match {",
+    ),
+    // pki_names: an IP constraint's address bits are never compared.
+    (
+        "pki_nc_ip",
+        "if (name_byte & mask_byte) != (addr_byte & mask_byte) {",
+        "if false {",
+    ),
 ];

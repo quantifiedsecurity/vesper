@@ -639,6 +639,15 @@ fn ecdsa_verifies_ring_signatures() {
         assert_eq!(v(msg), OK, "alg {alg}");
         assert_eq!(v(b"attestation repors"), AUTH, "alg {alg}");
     }
+    // The mixed-digest ASN.1 codes (X.509 paths) are known, so a bad key
+    // is an authentication failure, not an unsupported algorithm.
+    for alg in [ecdsa::P256_SHA384_ASN1, ecdsa::P384_SHA256_ASN1] {
+        assert_eq!(
+            unsafe { vcr_ecdsa_verify(alg, [].as_ptr(), 0, [].as_ptr(), 0, [].as_ptr(), 0) },
+            AUTH,
+            "alg {alg}"
+        );
+    }
     assert_eq!(
         unsafe { vcr_ecdsa_verify(9, [].as_ptr(), 0, [].as_ptr(), 0, [].as_ptr(), 0) },
         UNSUPPORTED

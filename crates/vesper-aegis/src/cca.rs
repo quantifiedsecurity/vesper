@@ -33,7 +33,6 @@ use crate::claims::{
 use crate::corim::COSE_SIGN1_TAG;
 use crate::error::{AttestError, ParseError};
 use crate::port::{CBOR_COSE_SIGN1, CBOR_REASON_MALFORMED_COSE_SIGN1};
-use ring::digest;
 
 pub const CCA_COLLECTION_TAG: u64 = 399;
 /// CMW collection tag (`draft-ffm-rats-cca-token-03`).
@@ -571,19 +570,23 @@ pub fn encode_realm_cose_key(sec1: &[u8]) -> Vec<u8> {
 /// Normalized 48-byte measurement for a CCA RIM:
 /// `SHA-384("vesper-aegis/cca-rim/v1\0" || algo || 0 || rim)`.
 pub fn cca_rim_measurement(hash_algo: RegisterHash, rim: &[u8]) -> [u8; SHA384_LEN] {
-    let mut ctx = digest::Context::new(&digest::SHA384);
-    ctx.update(CCA_RIM_DOMAIN);
-    ctx.update(algo_name(hash_algo).as_bytes());
-    ctx.update(RIM_ALGO_TERMINATOR);
-    ctx.update(rim);
+    let digest = crate::port::crypto::digest(
+        crate::port::crypto::SHA384,
+        &[
+            CCA_RIM_DOMAIN,
+            algo_name(hash_algo).as_bytes(),
+            RIM_ALGO_TERMINATOR,
+            rim,
+        ],
+    );
     let mut out = [0u8; SHA384_LEN];
-    out.copy_from_slice(ctx.finish().as_ref());
+    out.copy_from_slice(&digest);
     out
 }
 
 /// Hash of the realm public key, which the platform challenge must equal.
 pub fn rak_hash(algo: RegisterHash, rak: &[u8]) -> Vec<u8> {
-    digest::digest(algo.algorithm(), rak).as_ref().to_vec()
+    crate::port::crypto::digest(algo.hash_code(), &[rak])
 }
 
 /// A platform attestation key endorsed for one platform instance, as a

@@ -1,13 +1,9 @@
-//! X.509 certificate paths to a configured root (rustls-webpki) and raw
-//! ECDSA verification of hardware signatures (ring).
+//! X.509 certificate paths to a configured root (the Vesper validator of
+//! `pki_*.ves`) and raw ECDSA verification of hardware signatures
+//! (`@vesper/crypto`).
 
 use crate::error::{AttestError, ParseError};
-use ring::signature::{self, UnparsedPublicKey};
-use rustls_pki_types::{
-    AlgorithmIdentifier, CertificateDer, InvalidSignature, SignatureVerificationAlgorithm,
-    UnixTime, alg_id,
-};
-use std::time::Duration;
+use crate::pki;
 
 const SPKI_ERR_OK: u64 = 0;
 const SPKI_ERR_NOT_EC: u64 = 2;
@@ -25,72 +21,6 @@ const SPKI_EC_OUT_CURVE: usize = 0;
 const SPKI_EC_OUT_BITS_START: usize = 1;
 const SPKI_EC_OUT_BITS_END: usize = 2;
 const SPKI_EC_OUT_LEN: usize = 3;
-
-/// Signature algorithms accepted on certificate paths and CRLs. RSA-PSS/
-/// SHA-384 appears twice: once in the DER form webpki knows, and once in the
-/// form AMD's KDS certificates and CRLs actually carry (see
-/// [`AmdRsaPssSha384`]). The real Milan ARK → ASK → VCEK chains in
-/// `tests/vendor_samples.rs` exercise the AMD form.
-static CHAIN_ALGS: &[&dyn SignatureVerificationAlgorithm] = &[
-    webpki::ring::ECDSA_P256_SHA256,
-    webpki::ring::ECDSA_P256_SHA384,
-    webpki::ring::ECDSA_P384_SHA256,
-    webpki::ring::ECDSA_P384_SHA384,
-    webpki::ring::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
-    &AmdRsaPssSha384,
-];
-
-/// RSASSA-PSS with SHA-384, MGF1-SHA-384 and a 48-byte salt, in the exact
-/// `AlgorithmIdentifier` encoding AMD uses for the ARK, ASK, ASVK, VCEK and
-/// VLEK certificates and for the KDS CRLs.
-///
-/// AMD writes the `trailerField [3] INTEGER 1` explicitly. That value is the
-/// ASN.1 DEFAULT, so DER requires it to be omitted, and webpki (which compares
-/// algorithm identifiers byte for byte) does not recognise the AMD form. This
-/// adapter accepts exactly that one encoding, with exactly these parameters,
-/// and delegates the signature check to ring's `RSA_PSS_2048_8192_SHA384`.
-/// No cryptography is implemented here.
-#[derive(Debug)]
-pub struct AmdRsaPssSha384;
-
-/// `AlgorithmIdentifier` contents (without the outer SEQUENCE) of AMD's
-/// RSASSA-PSS parameters, trailer field included.
-const AMD_RSA_PSS_SHA384_ALG_ID: &[u8] = &[
-    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a, // id-RSASSA-PSS
-    0x30, 0x39, // RSASSA-PSS-params
-    0xa0, 0x0f, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05,
-    0x00, // hashAlgorithm sha384
-    0xa1, 0x1c, 0x30, 0x1a, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08, 0x30,
-    0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05,
-    0x00, // maskGenAlgorithm mgf1(sha384)
-    0xa2, 0x03, 0x02, 0x01, 0x30, // saltLength 48
-    0xa3, 0x03, 0x02, 0x01, 0x01, // trailerField 1 (the DEFAULT, written out)
-];
-
-impl SignatureVerificationAlgorithm for AmdRsaPssSha384 {
-    fn verify_signature(
-        &self,
-        public_key: &[u8],
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<(), InvalidSignature> {
-        UnparsedPublicKey::new(&signature::RSA_PSS_2048_8192_SHA384, public_key)
-            .verify(message, signature)
-            .map_err(|_| InvalidSignature)
-    }
-
-    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
-        alg_id::RSA_ENCRYPTION
-    }
-
-    fn signature_alg_id(&self) -> AlgorithmIdentifier {
-        AlgorithmIdentifier::from_slice(AMD_RSA_PSS_SHA384_ALG_ID)
-    }
-
-    fn fips(&self) -> bool {
-        false
-    }
-}
 
 /// Elliptic curves used by hardware attestation keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,10 +58,10 @@ impl Curve {
         }
     }
 
-    fn fixed_alg(self) -> &'static signature::EcdsaVerificationAlgorithm {
+    fn fixed_alg(self) -> u32 {
         match self {
-            Curve::P256 => &signature::ECDSA_P256_SHA256_FIXED,
-            Curve::P384 => &signature::ECDSA_P384_SHA384_FIXED,
+            Curve::P256 => crate::port::crypto::ECDSA_P256_SHA256_FIXED,
+            Curve::P384 => crate::port::crypto::ECDSA_P384_SHA384_FIXED,
         }
     }
 }
@@ -174,16 +104,18 @@ impl EcPublicKey {
     }
 
     /// Verify a fixed-width `r || s` ECDSA signature (SHA-256 for P-256,
-    /// SHA-384 for P-384). The curve-point check is done by ring.
+    /// SHA-384 for P-384). The curve-point check is done by the crypto shim.
     pub fn verify_fixed(
         &self,
         message: &[u8],
         r_s: &[u8],
         what: &'static str,
     ) -> Result<(), AttestError> {
-        UnparsedPublicKey::new(self.curve.fixed_alg(), &self.sec1)
-            .verify(message, r_s)
-            .map_err(|_| AttestError::BadSignature { what })
+        if crate::port::crypto::ecdsa_verify(self.curve.fixed_alg(), &self.sec1, message, r_s) {
+            Ok(())
+        } else {
+            Err(AttestError::BadSignature { what })
+        }
     }
 }
 
@@ -197,9 +129,8 @@ pub struct TrustRoot {
 impl TrustRoot {
     pub fn from_der(der: impl Into<Vec<u8>>) -> Result<Self, AttestError> {
         let der = der.into();
-        let cert = CertificateDer::from(der.as_slice());
-        webpki::anchor_from_trusted_cert(&cert)
-            .map_err(|e| AttestError::CertificateChain(format!("trust root: {e:?}")))?;
+        pki::check_anchor(&der)
+            .map_err(|e| AttestError::CertificateChain(format!("trust root: {}", pki::name(e))))?;
         Ok(TrustRoot { der })
     }
 
@@ -219,8 +150,8 @@ pub fn verify_chain(
     now_ns: u64,
     curve: Curve,
 ) -> Result<EcPublicKey, AttestError> {
-    verify_path(leaf, intermediates, root, now_ns, None)?;
-    leaf_ec_key(leaf, curve)
+    let spki = verify_path(leaf, intermediates, root, now_ns, None)?;
+    leaf_key_from_spki(leaf, spki, curve)
 }
 
 /// How certificate revocation lists apply to a path.
@@ -248,8 +179,8 @@ pub fn verify_chain_with_crls(
     crls: &[&[u8]],
     scope: RevocationScope,
 ) -> Result<EcPublicKey, AttestError> {
-    verify_path(leaf, intermediates, root, now_ns, Some((crls, scope)))?;
-    leaf_ec_key(leaf, curve)
+    let spki = verify_path(leaf, intermediates, root, now_ns, Some((crls, scope)))?;
+    leaf_key_from_spki(leaf, spki, curve)
 }
 
 const CRL_OK: u64 = 0;
@@ -268,88 +199,54 @@ pub fn crl_this_update(der: &[u8]) -> Result<u64, AttestError> {
     }
 }
 
-/// Path validation only; returns nothing about the leaf key. Used for RSA
-/// leaves (AMD intermediates) and by the typed wrappers above.
+/// Path validation only; returns the range of the leaf's
+/// `SubjectPublicKeyInfo` in `leaf`. Used for RSA leaves (AMD intermediates)
+/// and by the typed wrappers above.
 pub fn verify_path(
     leaf: &[u8],
     intermediates: &[Vec<u8>],
     root: &TrustRoot,
     now_ns: u64,
     revocation: Option<(&[&[u8]], RevocationScope)>,
-) -> Result<(), AttestError> {
-    let root_der = CertificateDer::from(root.der.as_slice());
-    let anchor = webpki::anchor_from_trusted_cert(&root_der)
-        .map_err(|e| AttestError::CertificateChain(format!("trust root: {e:?}")))?;
-    let leaf_der = CertificateDer::from(leaf);
-    let ee = webpki::EndEntityCert::try_from(&leaf_der)
-        .map_err(|e| AttestError::CertificateChain(format!("leaf: {e:?}")))?;
-    let inter: Vec<CertificateDer<'_>> = intermediates
-        .iter()
-        .map(|d| CertificateDer::from(d.as_slice()))
-        .collect();
-    let time = UnixTime::since_unix_epoch(Duration::from_nanos(now_ns));
-    let mut parsed = Vec::new();
-    let scope = match revocation {
-        None => None,
-        Some((crls, scope)) => {
-            if crls.is_empty() {
-                return Err(AttestError::MissingCollateral { what: "CRL" });
+) -> Result<(usize, usize), AttestError> {
+    let (crls, scope) = match revocation {
+        None => (&[][..], pki::SCOPE_NONE),
+        Some((crls, RevocationScope::EveryCertificate)) => (crls, pki::SCOPE_EVERY_CERTIFICATE),
+        Some((crls, RevocationScope::IssuedByRoot)) => (crls, pki::SCOPE_ISSUED_BY_ROOT),
+    };
+    let now_secs = now_ns / NANOS_PER_SECOND;
+    pki::verify_path(leaf, intermediates, root.der(), now_secs, crls, scope).map_err(|failure| {
+        match failure {
+            pki::Failure::Anchor(e) => {
+                AttestError::CertificateChain(format!("trust root: {}", pki::name(e)))
             }
-            for der in crls {
-                let crl = webpki::BorrowedCertRevocationList::from_der(der)
-                    .map_err(|e| AttestError::Crl(format!("{e:?}")))?;
-                parsed.push(webpki::CertRevocationList::from(crl));
+            pki::Failure::Leaf(e) => {
+                AttestError::CertificateChain(format!("leaf: {}", pki::name(e)))
             }
-            if scope == RevocationScope::IssuedByRoot
-                && !parsed.iter().any(|c| c.issuer() == anchor.subject.as_ref())
-            {
-                return Err(AttestError::MissingCollateral {
-                    what: "CRL issued by the root",
-                });
-            }
-            Some(scope)
+            pki::Failure::Crl(err) => AttestError::Crl(pki::name(err)),
+            pki::Failure::MissingCrl => AttestError::MissingCollateral { what: "CRL" },
+            pki::Failure::MissingRootCrl => AttestError::MissingCollateral {
+                what: "CRL issued by the root",
+            },
+            pki::Failure::Path(e) => map_path_error(e),
         }
-    };
-    let refs: Vec<&webpki::CertRevocationList<'_>> = parsed.iter().collect();
-    let options = match scope {
-        None => None,
-        Some(scope) => Some(
-            webpki::RevocationOptionsBuilder::new(&refs)
-                .map_err(|_| AttestError::MissingCollateral { what: "CRL" })?
-                .with_depth(webpki::RevocationCheckDepth::Chain)
-                .with_status_policy(match scope {
-                    RevocationScope::EveryCertificate => webpki::UnknownStatusPolicy::Deny,
-                    RevocationScope::IssuedByRoot => webpki::UnknownStatusPolicy::Allow,
-                })
-                .with_expiration_policy(webpki::ExpirationPolicy::Enforce)
-                .build(),
-        ),
-    };
-    ee.verify_for_usage(
-        CHAIN_ALGS,
-        &[anchor],
-        &inter,
-        time,
-        webpki::KeyUsage::client_auth(),
-        options,
-        None,
-    )
-    .map(|_| ())
-    .map_err(map_webpki_error)
+    })
 }
 
-fn map_webpki_error(e: webpki::Error) -> AttestError {
-    match e {
-        webpki::Error::CertRevoked => AttestError::Revoked {
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+fn map_path_error(e: u64) -> AttestError {
+    match pki::code(e) {
+        pki::E_CERT_REVOKED => AttestError::Revoked {
             what: "certificate on the CRL",
         },
-        webpki::Error::UnknownRevocationStatus => AttestError::MissingCollateral {
+        pki::E_UNKNOWN_REVOCATION_STATUS => AttestError::MissingCollateral {
             what: "CRL covering a certificate in the path",
         },
-        webpki::Error::CrlExpired { .. } => AttestError::CollateralExpired { what: "CRL" },
-        webpki::Error::CertExpired { .. } => AttestError::CertificateExpired,
-        webpki::Error::CertNotValidYet { .. } => AttestError::CertificateNotYetValid,
-        other => AttestError::CertificateChain(format!("{other:?}")),
+        pki::E_CRL_EXPIRED => AttestError::CollateralExpired { what: "CRL" },
+        pki::E_CERT_EXPIRED => AttestError::CertificateExpired,
+        pki::E_CERT_NOT_VALID_YET => AttestError::CertificateNotYetValid,
+        _ => AttestError::CertificateChain(pki::name(e)),
     }
 }
 
@@ -382,19 +279,16 @@ pub fn verify_issued_by(child: &[u8], issuer: &[u8]) -> Result<(), AttestError> 
     };
     let key_alg = sequence_contents(i.spki_alg)?;
     let sig_alg = sequence_contents(c.signature_alg)?;
-    let alg = CHAIN_ALGS
-        .iter()
-        .find(|a| {
-            a.signature_alg_id().as_ref() == sig_alg && a.public_key_alg_id().as_ref() == key_alg
-        })
-        .ok_or(AttestError::UnsupportedAlgorithm {
+    match pki::sig_verify(sig_alg, key_alg, key, c.tbs, c.signature) {
+        pki::SigCheck::Valid => Ok(()),
+        pki::SigCheck::Unsupported => Err(AttestError::UnsupportedAlgorithm {
             what: "certificate signature algorithm",
             value: 0,
-        })?;
-    alg.verify_signature(key, c.tbs, c.signature)
-        .map_err(|_| AttestError::BadSignature {
+        }),
+        pki::SigCheck::Bad => Err(AttestError::BadSignature {
             what: "certificate signature",
-        })
+        }),
+    }
 }
 
 /// Borrowed DER pieces of an X.509 certificate.
@@ -542,11 +436,18 @@ pub fn parse_spki_ec_key(spki_der: &[u8]) -> Result<EcPublicKey, AttestError> {
 }
 
 fn leaf_ec_key(leaf: &[u8], curve: Curve) -> Result<EcPublicKey, AttestError> {
-    let leaf_der = CertificateDer::from(leaf);
-    let ee = webpki::EndEntityCert::try_from(&leaf_der)
-        .map_err(|e| AttestError::CertificateChain(format!("leaf: {e:?}")))?;
+    let spki = pki::leaf_spki(leaf)
+        .map_err(|e| AttestError::CertificateChain(format!("leaf: {}", pki::name(e))))?;
+    leaf_key_from_spki(leaf, spki, curve)
+}
+
+fn leaf_key_from_spki(
+    leaf: &[u8],
+    (start, end): (usize, usize),
+    curve: Curve,
+) -> Result<EcPublicKey, AttestError> {
     ec_key_from_spki(
-        ee.subject_public_key_info().as_ref(),
+        &leaf[start..end],
         Some(curve),
         "leaf SubjectPublicKeyInfo",
         "leaf key is not id-ecPublicKey",
@@ -666,7 +567,7 @@ mod der_cert_tests {
 
     #[test]
     fn pem_certificates_matches_rust_reference() {
-        use rustls_pki_types::pem::PemObject;
+        use rustls_pki_types::{CertificateDer, pem::PemObject};
         let c1 = rcgen::generate_simple_self_signed(vec!["a.vesper.test".to_string()]).unwrap();
         let c2 = rcgen::generate_simple_self_signed(vec!["b.vesper.test".to_string()]).unwrap();
         let pem = format!("{}\n{}\n", c1.cert.pem(), c2.cert.pem());

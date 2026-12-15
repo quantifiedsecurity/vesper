@@ -1,0 +1,1087 @@
+// @vesper/aegis::pki_path: X.509 path building and validation to one trust
+// anchor (rustls-webpki 0.103 `verify_cert.rs`, `signed_data.rs` with the
+// `CHAIN_ALGS` of src/chain.rs). The Rust side lends one `blob` (the leaf,
+// the intermediates, the root, then the CRLs), a `meta` word list that says
+// where each lies, and a work buffer of `work_words` words; everything
+// parsed lives in that buffer as offsets into the blob.
+//
+// Narrowing against webpki: the payloads of the `...Context` error variants
+// are not produced.
+use @vesper/crypto::{EcdsaAlg, RsaAlg};
+use self::distrusted::{DISTRUSTED_COUNT, DISTRUSTED_KEY_LEN, distrusted_byte};
+use self::pki_cert::{
+    ABSENT, CERT_WORDS, C_ALG, C_BASIC_CONSTRAINTS, C_TBS, C_EKU, C_ISSUER, C_KEY_USAGE, C_SAN,
+    C_NAME_CONSTRAINTS, C_SERIAL, C_SIG, C_SPKI, C_SUBJECT, C_TBS_FULL, C_VALIDITY, cert_field,
+    has_field, parse_anchor, parse_cert
+};
+use self::pki_names::{check_certificate, constraint_lists};
+use self::pki_crl::{
+    CRL_WORDS, K_ALG, K_ISSUER, K_SIG, K_TBS_END, K_TBS_FULL, crl_authoritative, crl_find_serial,
+    crl_get, crl_next_update, key_usage_crl_sign, parse_crl
+};
+use self::pki_der::{
+    E_BAD_DER, E_CA_USED_AS_END_ENTITY, E_CERT_DISTRUSTED, E_CERT_EXPIRED, E_CERT_NOT_VALID_YET,
+    E_CERT_REVOKED, E_CRL_EXPIRED, E_EMPTY_EKU_EXTENSION, E_END_ENTITY_USED_AS_CA,
+    E_INVALID_CERT_VALIDITY, E_INVALID_CRL_SIGNATURE_FOR_PUBLIC_KEY,
+    E_INVALID_SIGNATURE_FOR_PUBLIC_KEY, E_MAXIMUM_PATH_BUILD_CALLS_EXCEEDED,
+    E_MAXIMUM_PATH_DEPTH_EXCEEDED, E_MAXIMUM_SIGNATURE_CHECKS_EXCEEDED,
+    E_PATH_LEN_CONSTRAINT_VIOLATED, E_REQUIRED_EKU_NOT_FOUND, E_UNKNOWN_ISSUER,
+    E_UNKNOWN_REVOCATION_STATUS, E_UNSUPPORTED_CRL_SIGNATURE_ALGORITHM,
+    E_UNSUPPORTED_CRL_SIGNATURE_ALGORITHM_FOR_PUBLIC_KEY, E_UNSUPPORTED_SIGNATURE_ALGORITHM,
+    E_UNSUPPORTED_SIGNATURE_ALGORITHM_FOR_PUBLIC_KEY, E_OK, TAG_BIT_STRING, TAG_OID, TAG_SEQUENCE,
+    TD_SPKI, TWO_BYTE_DER_SIZE, bit_string_whole, byte_at, err_code, is_fatal, expect,
+    most_specific, optional_bool, small_integer, span_eq, tlv, trailing, unix_time, wget, wset
+};
+use self::sigs::{ecdsa_check, rsa_check};
+
+// `meta` layout.
+const M_NOW: u64 = 0;
+const M_SCOPE: u64 = 1;
+const M_INTERMEDIATES: u64 = 2;
+const M_CRLS: u64 = 3;
+const M_LEAF: u64 = 4;
+const M_ROOT: u64 = 6;
+const M_SPANS: u64 = 8;
+
+// How CRLs apply (`RevocationScope`): none, every certificate (unknown
+// status is an error), or only those a CRL covers (unknown status passes).
+const SCOPE_NONE: u64 = 0;
+const SCOPE_EVERY_CERTIFICATE: u64 = 1;
+const SCOPE_ISSUED_BY_ROOT: u64 = 2;
+
+// What `verify_path` reports in its return value.
+pub const KIND_OK: u64 = 0;
+pub const KIND_ANCHOR: u64 = 1;
+pub const KIND_LEAF: u64 = 2;
+pub const KIND_CRL: u64 = 3;
+pub const KIND_MISSING_CRL: u64 = 4;
+pub const KIND_MISSING_ROOT_CRL: u64 = 5;
+pub const KIND_PATH: u64 = 6;
+
+// `out` words of `verify_path`.
+const OUT_ERR: u64 = 0;
+const OUT_INDEX: u64 = 1;
+const OUT_LEAF_SPKI_START: u64 = 2;
+const OUT_LEAF_SPKI_END: u64 = 3;
+pub const OUT_WORDS: u64 = 4;
+
+// Work buffer: counters, the search stack (five fields of `MAX_DEPTH`
+// levels), then the records.
+const W_SIGNATURES: u64 = 0;
+const W_BUILD_CALLS: u64 = 1;
+const W_NAME_COMPARISONS: u64 = 2;
+const W_STACK: u64 = 8;
+const F_PATH: u64 = 0;
+const F_ERR: u64 = 1;
+const F_CAND: u64 = 2;
+const F_SUB_CA: u64 = 3;
+const F_STAGE: u64 = 4;
+const STACK_FIELDS: u64 = 5;
+const HEADER_WORDS: u64 = 48;
+
+// Header lengths of a TLV by its content length: tag and length byte, one
+// extra length byte, two extra length bytes.
+const DER_SHORT_FORM_LIMIT: u64 = 128;
+const DER_ONE_BYTE_LIMIT: u64 = 256;
+const DER_HEADER_SHORT: u64 = 2;
+const DER_HEADER_ONE_BYTE: u64 = 3;
+const DER_HEADER_TWO_BYTES: u64 = 4;
+
+// Budgets and limits of webpki.
+const MAX_SIGNATURE_CHECKS: u64 = 100;
+const MAX_BUILD_CHAIN_CALLS: u64 = 200_000;
+const MAX_NAME_CONSTRAINT_COMPARISONS: u64 = 250_000;
+// The leaf plus `MAX_SUB_CA_COUNT` intermediates.
+const MAX_SUB_CA_COUNT: u64 = 6;
+const MAX_DEPTH: u64 = 8;
+
+// Search outcomes of one level.
+const ENTER_SUCCESS: u64 = 0;
+const ENTER_BREAK: u64 = 1;
+const ENTER_FAILED: u64 = 2;
+const ENTER_DESCEND: u64 = 3;
+
+// Signature algorithms (`CHAIN_ALGS`).
+const ALG_FIRST: u64 = 1;
+const ALG_LAST: u64 = 6;
+const ALG_ECDSA_P256_SHA256: u64 = 1;
+const ALG_ECDSA_P256_SHA384: u64 = 2;
+const ALG_ECDSA_P384_SHA256: u64 = 3;
+const ALG_ECDSA_P384_SHA384: u64 = 4;
+const ALG_RSA_PSS_SHA384: u64 = 5;
+const ALG_AMD_RSA_PSS_SHA384: u64 = 6;
+
+// `sig_verify` results.
+pub const SIG_OK: u64 = 0;
+pub const SIG_UNSUPPORTED: u64 = 1;
+pub const SIG_BAD: u64 = 2;
+
+// DER contents (without the outer SEQUENCE) of the AlgorithmIdentifiers.
+const ECDSA_ID_LEN: u64 = 10;
+const EC_P256_KEY_ID_LEN: u64 = 19;
+const EC_P384_KEY_ID_LEN: u64 = 16;
+const RSA_KEY_ID_LEN: u64 = 13;
+const RSA_PSS_ID_LEN: u64 = 65;
+const AMD_RSA_PSS_ID_LEN: u64 = 70;
+const CLIENT_AUTH_ID_LEN: u64 = 8;
+const ECDSA_SHA256_ID: [u8; 10] = [6, 8, 42, 134, 72, 206, 61, 4, 3, 2];
+const ECDSA_SHA384_ID: [u8; 10] = [6, 8, 42, 134, 72, 206, 61, 4, 3, 3];
+const EC_P256_KEY_ID: [u8; 19] = [
+    6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7
+];
+const EC_P384_KEY_ID: [u8; 16] = [6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 5, 43, 129, 4, 0, 34];
+const RSA_KEY_ID: [u8; 13] = [6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1, 5, 0];
+const RSA_PSS_SHA384_ID: [u8; 65] = [
+    6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 10, 48, 52, 160, 15, 48, 13, 6, 9, 96, 134, 72, 1, 101,
+    3, 4, 2, 2, 5, 0, 161, 28, 48, 26, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 8, 48, 13, 6, 9, 96,
+    134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 162, 3, 2, 1, 48
+];
+const AMD_RSA_PSS_SHA384_ID: [u8; 70] = [
+    6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 10, 48, 57, 160, 15, 48, 13, 6, 9, 96, 134, 72, 1, 101,
+    3, 4, 2, 2, 5, 0, 161, 28, 48, 26, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 8, 48, 13, 6, 9, 96,
+    134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 162, 3, 2, 1, 48, 163, 3, 2, 1, 1
+];
+// id-kp-clientAuth, 1.3.6.1.5.5.7.3.2.
+const CLIENT_AUTH_ID: [u8; 8] = [43, 6, 1, 5, 5, 7, 3, 2];
+
+// The byte getters below bound `i` with the array's literal length, which
+// is what lets the checker see the index in range; the `*_LEN` constants
+// above are the same lengths for everything else.
+fn ecdsa_sha256_byte(i: u64) -> u64 {
+    if i >= 10 {
+        return 0;
+    }
+    widen_u64(ECDSA_SHA256_ID[i])
+}
+
+fn ecdsa_sha384_byte(i: u64) -> u64 {
+    if i >= 10 {
+        return 0;
+    }
+    widen_u64(ECDSA_SHA384_ID[i])
+}
+
+fn p256_key_byte(i: u64) -> u64 {
+    if i >= 19 {
+        return 0;
+    }
+    widen_u64(EC_P256_KEY_ID[i])
+}
+
+fn p384_key_byte(i: u64) -> u64 {
+    if i >= 16 {
+        return 0;
+    }
+    widen_u64(EC_P384_KEY_ID[i])
+}
+
+fn rsa_key_byte(i: u64) -> u64 {
+    if i >= 13 {
+        return 0;
+    }
+    widen_u64(RSA_KEY_ID[i])
+}
+
+fn pss_byte(i: u64) -> u64 {
+    if i >= 65 {
+        return 0;
+    }
+    widen_u64(RSA_PSS_SHA384_ID[i])
+}
+
+fn amd_pss_byte(i: u64) -> u64 {
+    if i >= 70 {
+        return 0;
+    }
+    widen_u64(AMD_RSA_PSS_SHA384_ID[i])
+}
+
+fn client_auth_byte(i: u64) -> u64 {
+    if i >= 8 {
+        return 0;
+    }
+    widen_u64(CLIENT_AUTH_ID[i])
+}
+
+// The signature AlgorithmIdentifier of `alg`: length, then byte `i`.
+fn sig_id_len(alg: u64) -> u64 {
+    match alg {
+        ALG_RSA_PSS_SHA384 => RSA_PSS_ID_LEN,
+        ALG_AMD_RSA_PSS_SHA384 => AMD_RSA_PSS_ID_LEN,
+        _ => ECDSA_ID_LEN,
+    }
+}
+
+fn sig_id_byte(alg: u64, i: u64) -> u64 {
+    match alg {
+        ALG_ECDSA_P256_SHA256 => ecdsa_sha256_byte(i),
+        ALG_ECDSA_P256_SHA384 => ecdsa_sha384_byte(i),
+        ALG_ECDSA_P384_SHA256 => ecdsa_sha256_byte(i),
+        ALG_ECDSA_P384_SHA384 => ecdsa_sha384_byte(i),
+        ALG_RSA_PSS_SHA384 => pss_byte(i),
+        _ => amd_pss_byte(i),
+    }
+}
+
+// The public-key AlgorithmIdentifier of `alg`.
+fn key_id_len(alg: u64) -> u64 {
+    match alg {
+        ALG_ECDSA_P256_SHA256 => EC_P256_KEY_ID_LEN,
+        ALG_ECDSA_P256_SHA384 => EC_P256_KEY_ID_LEN,
+        ALG_ECDSA_P384_SHA256 => EC_P384_KEY_ID_LEN,
+        ALG_ECDSA_P384_SHA384 => EC_P384_KEY_ID_LEN,
+        _ => RSA_KEY_ID_LEN,
+    }
+}
+
+fn key_id_byte(alg: u64, i: u64) -> u64 {
+    match alg {
+        ALG_ECDSA_P256_SHA256 => p256_key_byte(i),
+        ALG_ECDSA_P256_SHA384 => p256_key_byte(i),
+        ALG_ECDSA_P384_SHA256 => p384_key_byte(i),
+        ALG_ECDSA_P384_SHA384 => p384_key_byte(i),
+        _ => rsa_key_byte(i),
+    }
+}
+
+fn id_matches(in b: Slice[u8], s: u64, e: u64, len: u64, alg: u64, key: bool) -> bool {
+    if wrapping_sub(e, s) != len {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= len {
+            break;
+        }
+        let want = if key {
+            key_id_byte(alg, i)
+        } else {
+            sig_id_byte(alg, i)
+        };
+        if byte_at(in b, wrapping_add(s, i)) != want {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+// Runs the crypto primitive of `alg`: 1 when `sig` verifies `msg` under
+// `key`.
+fn crypto_verify(
+    alg: u64,
+    in key: Slice[u8],
+    in msg: Slice[u8],
+    in sig: Slice[u8]
+) -> u64 eff [Ffi[Crypto]] {
+    match alg {
+        ALG_ECDSA_P256_SHA256 => ecdsa_check(EcdsaAlg::P256Sha256Asn1, in key, in msg, in sig),
+        ALG_ECDSA_P256_SHA384 => ecdsa_check(EcdsaAlg::P256Sha384Asn1, in key, in msg, in sig),
+        ALG_ECDSA_P384_SHA256 => ecdsa_check(EcdsaAlg::P384Sha256Asn1, in key, in msg, in sig),
+        ALG_ECDSA_P384_SHA384 => ecdsa_check(EcdsaAlg::P384Sha384Asn1, in key, in msg, in sig),
+        _ => rsa_check(RsaAlg::PssSha384, in key, in msg, in sig),
+    }
+}
+
+// `verify_signed_data` less the budget: the signature `sg` of `data` made
+// with the algorithm `alg` under the SubjectPublicKeyInfo contents
+// `spki`. `(err)` is an error word.
+fn verify_signed(
+    in b: Slice[u8],
+    spki_s: u64,
+    spki_e: u64,
+    data_s: u64,
+    data_e: u64,
+    alg_s: u64,
+    alg_e: u64,
+    sig_s: u64,
+    sig_e: u64
+) -> u64 eff [Ffi[Crypto]] {
+    let mut invalid_for_key = false;
+    let mut alg: u64 = ALG_FIRST;
+    loop {
+        if alg > ALG_LAST {
+            break;
+        }
+        if id_matches(in b, alg_s, alg_e, sig_id_len(alg), alg, false) {
+            // `verify_signature`: parse the SubjectPublicKeyInfo.
+            let (e1, ks, ke) = expect(in b, spki_s, spki_e, TAG_SEQUENCE);
+            if e1 != E_OK {
+                return e1;
+            }
+            let (e2, bs, be) = bit_string_whole(in b, ke, spki_e);
+            if e2 != E_OK {
+                return e2;
+            }
+            let (_e3, _t3, _s3, bit_end) = tlv(in b, ke, spki_e, TWO_BYTE_DER_SIZE);
+            if bit_end != spki_e {
+                return trailing(TD_SPKI);
+            }
+            if id_matches(in b, ks, ke, key_id_len(alg), alg, true) {
+                let ok = crypto_verify(alg, in b[bs..be], in b[data_s..data_e], in b[sig_s..sig_e]);
+                if ok == 1 {
+                    return E_OK;
+                }
+                return E_INVALID_SIGNATURE_FOR_PUBLIC_KEY;
+            }
+            invalid_for_key = true;
+        }
+        alg = wrapping_add(alg, 1);
+    }
+    if invalid_for_key {
+        return E_UNSUPPORTED_SIGNATURE_ALGORITHM_FOR_PUBLIC_KEY;
+    }
+    E_UNSUPPORTED_SIGNATURE_ALGORITHM
+}
+
+// A raw signature check for the Rust callers that hold the key bits
+// already: `key_alg` and `sig_alg` are AlgorithmIdentifier contents
+// (`b[..]` ranges), `key` the public key bits. `SIG_OK`, `SIG_UNSUPPORTED`
+// when no algorithm has both identifiers, `SIG_BAD` for a bad signature.
+pub fn sig_verify(
+    in b: Slice[u8],
+    sig_alg_s: u64,
+    sig_alg_e: u64,
+    key_alg_s: u64,
+    key_alg_e: u64,
+    key_s: u64,
+    key_e: u64,
+    msg_s: u64,
+    msg_e: u64,
+    sig_s: u64,
+    sig_e: u64
+) -> u64 eff [Ffi[Crypto]] {
+    let mut alg: u64 = ALG_FIRST;
+    loop {
+        if alg > ALG_LAST {
+            break;
+        }
+        if id_matches(in b, sig_alg_s, sig_alg_e, sig_id_len(alg), alg, false)
+            && id_matches(in b, key_alg_s, key_alg_e, key_id_len(alg), alg, true)
+        {
+            let ok = crypto_verify(alg, in b[key_s..key_e], in b[msg_s..msg_e], in b[sig_s..sig_e]);
+            if ok == 1 {
+                return SIG_OK;
+            }
+            return SIG_BAD;
+        }
+        alg = wrapping_add(alg, 1);
+    }
+    SIG_UNSUPPORTED
+}
+
+// One signature check against the budget.
+fn budgeted_verify(
+    in b: Slice[u8],
+    inout w: Slice[u64],
+    spki_s: u64,
+    spki_e: u64,
+    data_s: u64,
+    data_e: u64,
+    alg_s: u64,
+    alg_e: u64,
+    sig_s: u64,
+    sig_e: u64
+) -> u64 eff [Ffi[Crypto]] {
+    let left = wget(in w, W_SIGNATURES);
+    if left == 0 {
+        return E_MAXIMUM_SIGNATURE_CHECKS_EXCEEDED;
+    }
+    wset(inout w, W_SIGNATURES, wrapping_sub(left, 1));
+    verify_signed(in b, spki_s, spki_e, data_s, data_e, alg_s, alg_e, sig_s, sig_e)
+}
+
+// `crl_signature_err`.
+fn crl_error(e: u64) -> u64 {
+    match err_code(e) {
+        E_UNSUPPORTED_SIGNATURE_ALGORITHM => E_UNSUPPORTED_CRL_SIGNATURE_ALGORITHM,
+        E_UNSUPPORTED_SIGNATURE_ALGORITHM_FOR_PUBLIC_KEY => {
+            E_UNSUPPORTED_CRL_SIGNATURE_ALGORITHM_FOR_PUBLIC_KEY
+        }
+        E_INVALID_SIGNATURE_FOR_PUBLIC_KEY => E_INVALID_CRL_SIGNATURE_FOR_PUBLIC_KEY,
+        _ => e,
+    }
+}
+
+// Whether `b[s..e]` is one of the distrusted SubjectPublicKeyInfo contents.
+fn spki_distrusted(in b: Slice[u8], s: u64, e: u64) -> bool {
+    if wrapping_sub(e, s) != DISTRUSTED_KEY_LEN {
+        return false;
+    }
+    let mut k: u64 = 0;
+    loop {
+        if k >= DISTRUSTED_COUNT {
+            break;
+        }
+        let mut same = true;
+        let mut i: u64 = 0;
+        loop {
+            if i >= DISTRUSTED_KEY_LEN {
+                break;
+            }
+            let want = widen_u64(distrusted_byte(wrapping_add(
+                wrapping_mul(k, DISTRUSTED_KEY_LEN),
+                i
+            )));
+            if byte_at(in b, wrapping_add(s, i)) != want {
+                same = false;
+                break;
+            }
+            i = wrapping_add(i, 1);
+        }
+        if same {
+            return true;
+        }
+        k = wrapping_add(k, 1);
+    }
+    false
+}
+
+// `check_issuer_independent_properties` (validity, basicConstraints,
+// extendedKeyUsage requiring clientAuth when present) of the certificate at
+// `base`.
+fn check_properties(
+    in b: Slice[u8],
+    in w: Slice[u64],
+    base: u64,
+    now: u64,
+    is_issuer: bool,
+    sub_ca: u64
+) -> u64 {
+    let (vs, ve) = cert_field(in w, base, C_VALIDITY);
+    let (e1, not_before, p1) = unix_time(in b, vs, ve);
+    if e1 != E_OK {
+        return e1;
+    }
+    let (e2, not_after, p2) = unix_time(in b, p1, ve);
+    if e2 != E_OK {
+        return e2;
+    }
+    if not_before > not_after {
+        return E_INVALID_CERT_VALIDITY;
+    }
+    if now < not_before {
+        return E_CERT_NOT_VALID_YET;
+    }
+    if now > not_after {
+        return E_CERT_EXPIRED;
+    }
+    if p2 != ve {
+        return E_BAD_DER;
+    }
+    let mut is_ca = false;
+    let mut has_len = false;
+    let mut path_len: u64 = 0;
+    let mut bc_end: u64 = 0;
+    let mut bc_pos: u64 = 0;
+    if has_field(in w, base, C_BASIC_CONSTRAINTS) {
+        let (bs, be) = cert_field(in w, base, C_BASIC_CONSTRAINTS);
+        let (e3, ca, p3) = optional_bool(in b, bs, be);
+        if e3 != E_OK {
+            return e3;
+        }
+        is_ca = ca;
+        bc_pos = p3;
+        bc_end = be;
+        if p3 < be {
+            let (e4, len, p4) = small_integer(in b, p3, be);
+            if e4 != E_OK {
+                return e4;
+            }
+            has_len = true;
+            path_len = len;
+            bc_pos = p4;
+        }
+    }
+    if !is_issuer && is_ca {
+        return E_CA_USED_AS_END_ENTITY;
+    }
+    if is_issuer && !is_ca {
+        return E_END_ENTITY_USED_AS_CA;
+    }
+    if is_issuer && is_ca && has_len && sub_ca > path_len {
+        return E_PATH_LEN_CONSTRAINT_VIOLATED;
+    }
+    if bc_pos != bc_end {
+        return E_BAD_DER;
+    }
+    if has_field(in w, base, C_EKU) {
+        let (xs, xe) = cert_field(in w, base, C_EKU);
+        if xs == xe {
+            return E_EMPTY_EKU_EXTENSION;
+        }
+        let mut p = xs;
+        loop {
+            if p >= xe {
+                break;
+            }
+            let (e5, os, oe) = expect(in b, p, xe, TAG_OID);
+            if e5 != E_OK {
+                return e5;
+            }
+            if wrapping_sub(oe, os) == CLIENT_AUTH_ID_LEN {
+                let mut same = true;
+                let mut i: u64 = 0;
+                loop {
+                    if i >= CLIENT_AUTH_ID_LEN {
+                        break;
+                    }
+                    if byte_at(in b, wrapping_add(os, i)) != client_auth_byte(i) {
+                        same = false;
+                        break;
+                    }
+                    i = wrapping_add(i, 1);
+                }
+                if same {
+                    return E_OK;
+                }
+            }
+            p = oe;
+        }
+        return E_REQUIRED_EKU_NOT_FOUND;
+    }
+    E_OK
+}
+
+// The offset of record `i` of the path (`F_PATH` of level `d`).
+fn stack_at(in w: Slice[u64], f: u64, d: u64) -> u64 {
+    wget(in w, wrapping_add(W_STACK, wrapping_add(wrapping_mul(f, MAX_DEPTH), d)))
+}
+
+fn stack_set(inout w: Slice[u64], f: u64, d: u64, v: u64) {
+    wset(inout w, wrapping_add(W_STACK, wrapping_add(wrapping_mul(f, MAX_DEPTH), d)), v);
+}
+
+fn cert_base(i: u64) -> u64 {
+    wrapping_add(HEADER_WORDS, wrapping_mul(i, CERT_WORDS))
+}
+
+// The words one `verify_path` call needs for `n_inter` intermediates and
+// `n_crl` lists.
+pub fn work_words(n_inter: u64, n_crl: u64) -> u64 {
+    let certs = wrapping_add(n_inter, 2);
+    wrapping_add(
+        wrapping_add(HEADER_WORDS, wrapping_mul(certs, CERT_WORDS)),
+        wrapping_add(certs, wrapping_mul(n_crl, CRL_WORDS))
+    )
+}
+
+fn errs_base(n_inter: u64) -> u64 {
+    wrapping_add(cert_base(wrapping_add(n_inter, 2)), 0)
+}
+
+fn crl_base(n_inter: u64, j: u64) -> u64 {
+    wrapping_add(
+        wrapping_add(errs_base(n_inter), wrapping_add(n_inter, 2)),
+        wrapping_mul(j, CRL_WORDS)
+    )
+}
+
+// `RevocationOptions::check` of the certificate at `base` (role
+// `is_issuer`), whose issuer's key is `ispki` and key usage `iku`.
+fn revocation_check(
+    in b: Slice[u8],
+    inout w: Slice[u64],
+    n_inter: u64,
+    n_crl: u64,
+    scope: u64,
+    now: u64,
+    base: u64,
+    is_issuer: bool,
+    ispki_s: u64,
+    ispki_e: u64,
+    iku_s: u64,
+    iku_e: u64
+) -> u64 eff [Ffi[Crypto]] {
+    let mut found = ABSENT;
+    let mut j: u64 = 0;
+    loop {
+        if j >= n_crl {
+            break;
+        }
+        if crl_authoritative(in b, in w, crl_base(n_inter, j), base, is_issuer) {
+            found = j;
+            break;
+        }
+        j = wrapping_add(j, 1);
+    }
+    if found == ABSENT {
+        if scope == SCOPE_ISSUED_BY_ROOT {
+            return E_OK;
+        }
+        return E_UNKNOWN_REVOCATION_STATUS;
+    }
+    let kb = crl_base(n_inter, found);
+    let (ts, _te) = crl_get(in w, kb, K_TBS_FULL);
+    let (te, _unused) = crl_get(in w, kb, K_TBS_END);
+    let (as_, ae) = crl_get(in w, kb, K_ALG);
+    let (gs, ge) = crl_get(in w, kb, K_SIG);
+    let sig_err = budgeted_verify(in b, inout w, ispki_s, ispki_e, ts, te, as_, ae, gs, ge);
+    if sig_err != E_OK {
+        return crl_error(sig_err);
+    }
+    if now >= crl_next_update(in w, kb) {
+        return E_CRL_EXPIRED;
+    }
+    let ku_err = key_usage_crl_sign(in b, iku_s, iku_e);
+    if ku_err != E_OK {
+        return ku_err;
+    }
+    let (ss, se) = cert_field(in w, base, C_SERIAL);
+    let (fe, hit) = crl_find_serial(in b, in w, kb, ss, se);
+    if fe != E_OK {
+        return fe;
+    }
+    if hit {
+        return E_CERT_REVOKED;
+    }
+    E_OK
+}
+
+// `check_signed_chain` for the path `0..=d` under the anchor record
+// `anchor`: every certificate from the head down to the leaf is signed by
+// the one above it, and not revoked.
+fn check_signed_chain(
+    in b: Slice[u8],
+    inout w: Slice[u64],
+    n_inter: u64,
+    n_crl: u64,
+    scope: u64,
+    now: u64,
+    d: u64,
+    anchor: u64
+) -> u64 eff [Ffi[Crypto]] {
+    let (ks0, ke0) = cert_field(in w, cert_base(anchor), C_SPKI);
+    let mut ks = ks0;
+    let mut ke = ke0;
+    let mut ku_s = ABSENT;
+    let mut ku_e: u64 = 0;
+    let mut k = d;
+    loop {
+        let idx = stack_at(in w, F_PATH, k);
+        let base = cert_base(idx);
+        let (_tbs_s, tbs_e) = cert_field(in w, base, C_TBS);
+        let (as_, ae) = cert_field(in w, base, C_ALG);
+        let (gs, ge) = cert_field(in w, base, C_SIG);
+        let full_s = wget(in w, wrapping_add(base, C_TBS_FULL));
+        let e1 = budgeted_verify(in b, inout w, ks, ke, full_s, tbs_e, as_, ae, gs, ge);
+        if e1 != E_OK {
+            return e1;
+        }
+        if scope != SCOPE_NONE {
+            let e2 = revocation_check(
+                in b,
+                inout w,
+                n_inter,
+                n_crl,
+                scope,
+                now,
+                base,
+                k != 0,
+                ks,
+                ke,
+                ku_s,
+                ku_e
+            );
+            if e2 != E_OK {
+                return e2;
+            }
+        }
+        let (ns, ne) = cert_field(in w, base, C_SPKI);
+        ks = ns;
+        ke = ne;
+        let (us, ue) = cert_field(in w, base, C_KEY_USAGE);
+        ku_s = us;
+        ku_e = ue;
+        if k == 0 {
+            break;
+        }
+        k = wrapping_sub(k, 1);
+    }
+    E_OK
+}
+
+// `check_signed_chain_name_constraints` for the path `0..=d` under the
+// anchor record `abase`: each certificate's constraints (the anchor's
+// first) bind the certificates from the one below it down to the leaf, and
+// the anchor's bind the head too.
+fn check_path_names(in b: Slice[u8], inout w: Slice[u64], d: u64, abase: u64) -> u64 {
+    let (as_, ae) = cert_field(in w, abase, C_NAME_CONSTRAINTS);
+    let mut cs = as_;
+    let mut ce = ae;
+    let mut i: u64 = 0;
+    loop {
+        if i > d {
+            break;
+        }
+        let top = wrapping_sub(d, i);
+        if cs != ABSENT {
+            let (e1, ps, pe, xs, xe, rest) = constraint_lists(in b, cs, ce);
+            if e1 != E_OK {
+                return e1;
+            }
+            let mut n = top;
+            loop {
+                let nb = cert_base(stack_at(in w, F_PATH, n));
+                let (ss, se) = cert_field(in w, nb, C_SAN);
+                let r = check_certificate(
+                    in b,
+                    inout w,
+                    W_NAME_COMPARISONS,
+                    ss,
+                    se,
+                    ps,
+                    pe,
+                    xs,
+                    xe
+                );
+                if r != E_OK {
+                    return r;
+                }
+                if n == 0 {
+                    break;
+                }
+                n = wrapping_sub(n, 1);
+            }
+            if rest != ce {
+                return E_BAD_DER;
+            }
+        }
+        let (ns, ne) = cert_field(in w, cert_base(stack_at(in w, F_PATH, top)), C_NAME_CONSTRAINTS);
+        cs = ns;
+        ce = ne;
+        i = wrapping_add(i, 1);
+    }
+    E_OK
+}
+
+// What entering a level reports: `(status, error)`.
+// `ENTER_SUCCESS`: the anchor accepted the path; `ENTER_BREAK`: a fatal
+// error; `ENTER_FAILED`: this head cannot be part of any path; and
+// `ENTER_DESCEND`: try its intermediates, with the error so far.
+fn enter(
+    in b: Slice[u8],
+    inout w: Slice[u64],
+    n_inter: u64,
+    n_crl: u64,
+    scope: u64,
+    now: u64,
+    d: u64
+) -> (u64, u64) eff [Ffi[Crypto]] {
+    let anchor = wrapping_add(n_inter, 1);
+    let idx = stack_at(in w, F_PATH, d);
+    let base = cert_base(idx);
+    let (ss, se) = cert_field(in w, base, C_SPKI);
+    if spki_distrusted(in b, ss, se) {
+        return (ENTER_FAILED, E_CERT_DISTRUSTED);
+    }
+    let props = check_properties(in b, in w, base, now, d != 0, stack_at(in w, F_SUB_CA, d));
+    if props != E_OK {
+        return (ENTER_FAILED, props);
+    }
+    let mut err = E_UNKNOWN_ISSUER;
+    let abase = cert_base(anchor);
+    let (is_, ie) = cert_field(in w, base, C_ISSUER);
+    let (as_, ae) = cert_field(in w, abase, C_SUBJECT);
+    if span_eq(in b, is_, ie, as_, ae) {
+        let (aks, ake) = cert_field(in w, abase, C_SPKI);
+        if spki_distrusted(in b, aks, ake) {
+            err = most_specific(err, E_CERT_DISTRUSTED);
+        } else {
+            let r = check_signed_chain(in b, inout w, n_inter, n_crl, scope, now, d, anchor);
+            if r != E_OK {
+                if is_fatal(r) {
+                    return (ENTER_BREAK, r);
+                }
+                err = most_specific(err, r);
+            } else {
+                let names = check_path_names(in b, inout w, d, abase);
+                if names == E_OK {
+                    return (ENTER_SUCCESS, E_OK);
+                }
+                if is_fatal(names) {
+                    return (ENTER_BREAK, names);
+                }
+                err = most_specific(err, names);
+            }
+        }
+    }
+    (ENTER_DESCEND, err)
+}
+
+// The path search (`build_chain_inner`) as an explicit stack. Returns the
+// error word, `E_OK` when a path to the anchor exists.
+fn search(
+    in b: Slice[u8],
+    inout w: Slice[u64],
+    n_inter: u64,
+    n_crl: u64,
+    scope: u64,
+    now: u64
+) -> u64 eff [Ffi[Crypto]] {
+    let errs = errs_base(n_inter);
+    stack_set(inout w, F_PATH, 0, 0);
+    stack_set(inout w, F_SUB_CA, 0, 0);
+    stack_set(inout w, F_STAGE, 0, 0);
+    let mut d: u64 = 0;
+    loop {
+        if stack_at(in w, F_STAGE, d) == 0 {
+            let (status, e) = enter(in b, inout w, n_inter, n_crl, scope, now, d);
+            if status == ENTER_SUCCESS {
+                return E_OK;
+            }
+            if status == ENTER_BREAK {
+                return e;
+            }
+            if status == ENTER_FAILED {
+                if d == 0 {
+                    return e;
+                }
+                d = wrapping_sub(d, 1);
+                stack_set(inout w, F_ERR, d, most_specific(stack_at(in w, F_ERR, d), e));
+                stack_set(inout w, F_CAND, d, wrapping_add(stack_at(in w, F_CAND, d), 1));
+                continue;
+            }
+            stack_set(inout w, F_ERR, d, e);
+            stack_set(inout w, F_STAGE, d, 1);
+            stack_set(inout w, F_CAND, d, 0);
+        }
+        // The intermediates, from `F_CAND`.
+        let head = cert_base(stack_at(in w, F_PATH, d));
+        let (hi_s, hi_e) = cert_field(in w, head, C_ISSUER);
+        let mut descended = false;
+        loop {
+            let c = stack_at(in w, F_CAND, d);
+            if c >= n_inter {
+                break;
+            }
+            let pe = wget(in w, wrapping_add(errs, wrapping_add(c, 1)));
+            if pe != E_OK {
+                stack_set(inout w, F_ERR, d, most_specific(stack_at(in w, F_ERR, d), pe));
+                stack_set(inout w, F_CAND, d, wrapping_add(c, 1));
+                continue;
+            }
+            let cb = cert_base(wrapping_add(c, 1));
+            let (cs_s, cs_e) = cert_field(in w, cb, C_SUBJECT);
+            if !span_eq(in b, cs_s, cs_e, hi_s, hi_e) {
+                stack_set(
+                    inout w,
+                    F_ERR,
+                    d,
+                    most_specific(stack_at(in w, F_ERR, d), E_UNKNOWN_ISSUER)
+                );
+                stack_set(inout w, F_CAND, d, wrapping_add(c, 1));
+                continue;
+            }
+            // The same key and name already on the path: a loop.
+            let (ck_s, ck_e) = cert_field(in w, cb, C_SPKI);
+            let mut seen = false;
+            let mut k: u64 = 0;
+            loop {
+                if k > d {
+                    break;
+                }
+                let pb = cert_base(stack_at(in w, F_PATH, k));
+                let (pk_s, pk_e) = cert_field(in w, pb, C_SPKI);
+                let (pn_s, pn_e) = cert_field(in w, pb, C_SUBJECT);
+                if span_eq(in b, ck_s, ck_e, pk_s, pk_e) && span_eq(in b, cs_s, cs_e, pn_s, pn_e) {
+                    seen = true;
+                    break;
+                }
+                k = wrapping_add(k, 1);
+            }
+            if seen {
+                stack_set(
+                    inout w,
+                    F_ERR,
+                    d,
+                    most_specific(stack_at(in w, F_ERR, d), E_UNKNOWN_ISSUER)
+                );
+                stack_set(inout w, F_CAND, d, wrapping_add(c, 1));
+                continue;
+            }
+            let sub = if d == 0 {
+                stack_at(in w, F_SUB_CA, d)
+            } else {
+                wrapping_add(stack_at(in w, F_SUB_CA, d), 1)
+            };
+            let calls = wget(in w, W_BUILD_CALLS);
+            if calls == 0 {
+                return E_MAXIMUM_PATH_BUILD_CALLS_EXCEEDED;
+            }
+            wset(inout w, W_BUILD_CALLS, wrapping_sub(calls, 1));
+            if d >= MAX_SUB_CA_COUNT {
+                stack_set(
+                    inout w,
+                    F_ERR,
+                    d,
+                    most_specific(stack_at(in w, F_ERR, d), E_MAXIMUM_PATH_DEPTH_EXCEEDED)
+                );
+                stack_set(inout w, F_CAND, d, wrapping_add(c, 1));
+                continue;
+            }
+            d = wrapping_add(d, 1);
+            stack_set(inout w, F_PATH, d, wrapping_add(c, 1));
+            stack_set(inout w, F_SUB_CA, d, sub);
+            stack_set(inout w, F_STAGE, d, 0);
+            descended = true;
+            break;
+        }
+        if descended {
+            continue;
+        }
+        // Every candidate failed: this level fails with its error.
+        let e = stack_at(in w, F_ERR, d);
+        if d == 0 {
+            return e;
+        }
+        d = wrapping_sub(d, 1);
+        stack_set(inout w, F_ERR, d, most_specific(stack_at(in w, F_ERR, d), e));
+        stack_set(inout w, F_CAND, d, wrapping_add(stack_at(in w, F_CAND, d), 1));
+    }
+    E_UNKNOWN_ISSUER
+}
+
+// `anchor_from_trusted_cert` of the whole of `b`: the error word. `w` needs
+// `work_words(0, 0)` words.
+pub fn anchor_check(in b: Slice[u8], inout w: Slice[u64]) -> u64 {
+    parse_anchor(in b, 0, b.len(), inout w, 0)
+}
+
+// Validates the path of `blob` as `meta` lays it out (see the constants
+// above) and fills `out` (`OUT_WORDS` words): the error word, the index of
+// the list at fault, and the leaf's SubjectPublicKeyInfo TLV range. Returns
+// a `KIND_*`.
+pub fn verify_path(
+    in blob: Slice[u8],
+    in meta: Slice[u64],
+    inout w: Slice[u64],
+    inout r#out: Slice[u64]
+) -> u64 eff [Ffi[Crypto]] {
+    let now = wget(in meta, M_NOW);
+    let scope = wget(in meta, M_SCOPE);
+    let n_inter = wget(in meta, M_INTERMEDIATES);
+    let n_crl = wget(in meta, M_CRLS);
+    let anchor = wrapping_add(n_inter, 1);
+    wset(inout w, W_SIGNATURES, MAX_SIGNATURE_CHECKS);
+    wset(inout w, W_BUILD_CALLS, MAX_BUILD_CHAIN_CALLS);
+    wset(inout w, W_NAME_COMPARISONS, MAX_NAME_CONSTRAINT_COMPARISONS);
+    let ea = parse_anchor(
+        in blob,
+        wget(in meta, wrapping_add(M_ROOT, 0)),
+        wget(in meta, wrapping_add(M_ROOT, 1)),
+        inout w,
+        cert_base(anchor)
+    );
+    if ea != E_OK {
+        wset(inout r#out, OUT_ERR, ea);
+        return KIND_ANCHOR;
+    }
+    let el = parse_cert(
+        in blob,
+        wget(in meta, M_LEAF),
+        wget(in meta, wrapping_add(M_LEAF, 1)),
+        false,
+        inout w,
+        cert_base(0)
+    );
+    if el != E_OK {
+        wset(inout r#out, OUT_ERR, el);
+        return KIND_LEAF;
+    }
+    let spans = wrapping_add(M_SPANS, wrapping_mul(n_inter, 2));
+    if scope != SCOPE_NONE {
+        if n_crl == 0 {
+            return KIND_MISSING_CRL;
+        }
+        let mut j: u64 = 0;
+        let mut root_crl = false;
+        loop {
+            if j >= n_crl {
+                break;
+            }
+            let at = wrapping_add(spans, wrapping_mul(j, 2));
+            let kb = crl_base(n_inter, j);
+            let ec = parse_crl(
+                in blob,
+                wget(in meta, at),
+                wget(in meta, wrapping_add(at, 1)),
+                inout w,
+                kb
+            );
+            if ec != E_OK {
+                wset(inout r#out, OUT_ERR, ec);
+                wset(inout r#out, OUT_INDEX, j);
+                return KIND_CRL;
+            }
+            let (ci_s, ci_e) = crl_get(in w, kb, K_ISSUER);
+            let (as_, ae) = cert_field(in w, cert_base(anchor), C_SUBJECT);
+            if span_eq(in blob, ci_s, ci_e, as_, ae) {
+                root_crl = true;
+            }
+            j = wrapping_add(j, 1);
+        }
+        if scope == SCOPE_ISSUED_BY_ROOT && !root_crl {
+            return KIND_MISSING_ROOT_CRL;
+        }
+    }
+    // The intermediates: parse each, remember what went wrong.
+    let errs = errs_base(n_inter);
+    let mut i: u64 = 0;
+    loop {
+        if i >= n_inter {
+            break;
+        }
+        let at = wrapping_add(M_SPANS, wrapping_mul(i, 2));
+        let e = parse_cert(
+            in blob,
+            wget(in meta, at),
+            wget(in meta, wrapping_add(at, 1)),
+            false,
+            inout w,
+            cert_base(wrapping_add(i, 1))
+        );
+        wset(inout w, wrapping_add(errs, wrapping_add(i, 1)), e);
+        i = wrapping_add(i, 1);
+    }
+    let result = search(in blob, inout w, n_inter, n_crl, scope, now);
+    if result != E_OK {
+        wset(inout r#out, OUT_ERR, result);
+        return KIND_PATH;
+    }
+    // The leaf's SubjectPublicKeyInfo as a TLV: its content is `[ks, ke)`
+    // and the header before it is two to four bytes.
+    let (spki_s, spki_e) = spki_tlv(in w, 0);
+    wset(inout r#out, OUT_LEAF_SPKI_START, spki_s);
+    wset(inout r#out, OUT_LEAF_SPKI_END, spki_e);
+    KIND_OK
+}
+
+// The SubjectPublicKeyInfo of record `i` as a whole TLV: its content is
+// the recorded range, and the header before it is two to four bytes.
+fn spki_tlv(in w: Slice[u64], i: u64) -> (u64, u64) {
+    let (ks, ke) = cert_field(in w, cert_base(i), C_SPKI);
+    let len = wrapping_sub(ke, ks);
+    let header = if len < DER_SHORT_FORM_LIMIT {
+        DER_HEADER_SHORT
+    } else if len < DER_ONE_BYTE_LIMIT {
+        DER_HEADER_ONE_BYTE
+    } else {
+        DER_HEADER_TWO_BYTES
+    };
+    (wrapping_sub(ks, header), ke)
+}
+
+// Parses `der` as a certificate (strictly, as an end entity) and gives its
+// SubjectPublicKeyInfo TLV range in `out[0..2]`. `w` needs
+// `work_words(0, 0)` words. Returns the error word.
+pub fn leaf_spki(in der: Slice[u8], inout w: Slice[u64], inout r#out: Slice[u64]) -> u64 {
+    let e = parse_cert(in der, 0, der.len(), false, inout w, cert_base(0));
+    if e != E_OK {
+        return e;
+    }
+    let (s, t) = spki_tlv(in w, 0);
+    wset(inout r#out, 0, s);
+    wset(inout r#out, 1, t);
+    E_OK
+}

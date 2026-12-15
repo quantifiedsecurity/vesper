@@ -1,0 +1,479 @@
+// @vesper/aegis::pki_names: name constraints of a certification path
+// (rustls-webpki 0.103 `subject_name/mod.rs`, `dns_name.rs` and
+// `ip_address.rs`). A certificate's constraints bind every certificate
+// below it, the leaf included; the trust anchor's bind the whole path.
+// Directory-name and URI constraints are not matched: like webpki, a
+// presented name of those forms fails every permitted subtree and matches
+// every excluded one.
+use self::pki_cert::ABSENT;
+use self::pki_der::{
+    E_BAD_DER, E_INVALID_NETWORK_MASK_CONSTRAINT, E_MALFORMED_DNS_IDENTIFIER,
+    E_MALFORMED_NAME_CONSTRAINT, E_MAXIMUM_NAME_CONSTRAINT_COMPARISONS_EXCEEDED,
+    E_NAME_CONSTRAINT_VIOLATION, E_OK, TAG_SEQUENCE, TD_GENERAL_NAME, TWO_BYTE_DER_SIZE, byte_at,
+    expect, tlv, trailing, wget, wset
+};
+
+// GeneralName tags (RFC 5280 section 4.2.1.6).
+const TAG_OTHER_NAME: u64 = 0xa0;
+const TAG_RFC822_NAME: u64 = 0x81;
+const TAG_DNS_NAME: u64 = 0x82;
+const TAG_X400_ADDRESS: u64 = 0xa3;
+const TAG_DIRECTORY_NAME: u64 = 0xa4;
+const TAG_EDI_PARTY_NAME: u64 = 0xa5;
+const TAG_URI: u64 = 0x86;
+const TAG_IP_ADDRESS: u64 = 0x87;
+const TAG_REGISTERED_ID: u64 = 0x88;
+// The tag number of the forms webpki does not support.
+const TAG_NUMBER_MASK: u64 = 0x1f;
+const UNSUPPORTED_BASE: u64 = 16;
+
+// Subtree lists of nameConstraints.
+const TAG_PERMITTED_SUBTREES: u64 = 0xa0;
+const TAG_EXCLUDED_SUBTREES: u64 = 0xa1;
+
+// The kinds of name a GeneralName can be; unsupported forms are
+// `UNSUPPORTED_BASE` plus their tag number.
+const KIND_DNS: u64 = 1;
+const KIND_DIRECTORY: u64 = 2;
+const KIND_IP: u64 = 3;
+const KIND_URI: u64 = 4;
+
+// What a name did against one subtree.
+const MATCH_SKIP: u64 = 0;
+const MATCH_YES: u64 = 1;
+const MATCH_NO: u64 = 2;
+
+const SUBTREES_PERMITTED: u64 = 0;
+const SUBTREES_EXCLUDED: u64 = 1;
+
+// DNS identifiers.
+const MAX_DNS_NAME_LEN: u64 = 253;
+const MAX_DNS_LABEL_LEN: u64 = 63;
+const MIN_WILDCARD_LABELS: u64 = 3;
+const ASCII_DOT: u64 = 0x2e;
+const ASCII_STAR: u64 = 0x2a;
+const ASCII_HYPHEN: u64 = 0x2d;
+const ASCII_UNDERSCORE: u64 = 0x5f;
+const ASCII_ZERO: u64 = 0x30;
+const ASCII_NINE: u64 = 0x39;
+const ASCII_UPPER_A: u64 = 0x41;
+const ASCII_UPPER_Z: u64 = 0x5a;
+const ASCII_LOWER_A: u64 = 0x61;
+const ASCII_LOWER_Z: u64 = 0x7a;
+const ASCII_CASE_BIT: u64 = 0x20;
+
+// IP addresses (RFC 5280: address, then mask).
+const IPV4_LEN: u64 = 4;
+const IPV6_LEN: u64 = 16;
+const IPV4_CONSTRAINT_LEN: u64 = 8;
+const IPV6_CONSTRAINT_LEN: u64 = 32;
+const BYTE_MASK: u64 = 0xff;
+// A constraint is the address followed by a mask of the same length.
+const HALVES: u64 = 2;
+
+fn ascii_lower(c: u64) -> u64 {
+    if c >= ASCII_UPPER_A && c <= ASCII_UPPER_Z {
+        c | ASCII_CASE_BIT
+    } else {
+        c
+    }
+}
+
+// `is_valid_dns_id`: a presented identifier (`is_nc` false, wildcards
+// allowed) or the base of a name constraint (`is_nc`, no wildcards).
+fn dns_valid(in b: Slice[u8], s: u64, e: u64, is_nc: bool, allow_wild: bool) -> bool {
+    let n = wrapping_sub(e, s);
+    if n > MAX_DNS_NAME_LEN {
+        return false;
+    }
+    if is_nc && n == 0 {
+        return true;
+    }
+    let mut p = s;
+    let mut dot_count: u64 = 0;
+    let mut label_len: u64 = 0;
+    let mut all_numeric = false;
+    let mut ends_hyphen = false;
+    let is_wild = allow_wild && n != 0 && byte_at(in b, s) == ASCII_STAR;
+    let mut is_first = !is_wild;
+    if is_wild {
+        p = wrapping_add(p, 1);
+        if p >= e || byte_at(in b, p) != ASCII_DOT {
+            return false;
+        }
+        p = wrapping_add(p, 1);
+        dot_count = 1;
+    }
+    loop {
+        if p >= e {
+            return false;
+        }
+        let c = byte_at(in b, p);
+        p = wrapping_add(p, 1);
+        if c == ASCII_HYPHEN {
+            if label_len == 0 {
+                return false;
+            }
+            all_numeric = false;
+            ends_hyphen = true;
+            label_len = wrapping_add(label_len, 1);
+        } else if c >= ASCII_ZERO && c <= ASCII_NINE {
+            if label_len == 0 {
+                all_numeric = true;
+            }
+            ends_hyphen = false;
+            label_len = wrapping_add(label_len, 1);
+        } else if (c >= ASCII_UPPER_A && c <= ASCII_UPPER_Z)
+            || (c >= ASCII_LOWER_A && c <= ASCII_LOWER_Z)
+            || c == ASCII_UNDERSCORE
+        {
+            all_numeric = false;
+            ends_hyphen = false;
+            label_len = wrapping_add(label_len, 1);
+        } else if c == ASCII_DOT {
+            dot_count = wrapping_add(dot_count, 1);
+            if label_len == 0 && (!is_nc || !is_first) {
+                return false;
+            }
+            if ends_hyphen {
+                return false;
+            }
+            label_len = 0;
+        } else {
+            return false;
+        }
+        if label_len > MAX_DNS_LABEL_LEN {
+            return false;
+        }
+        is_first = false;
+        if p >= e {
+            break;
+        }
+    }
+    if label_len == 0 || ends_hyphen || all_numeric {
+        return false;
+    }
+    if is_wild && wrapping_add(dot_count, 1) < MIN_WILDCARD_LABELS {
+        return false;
+    }
+    true
+}
+
+// `presented_id_matches_reference_id` with a name-constraint reference:
+// `(error, matches)`. `permitted` is the subtree list the constraint is in.
+fn dns_matches(
+    in b: Slice[u8],
+    ps: u64,
+    pe: u64,
+    rs: u64,
+    re: u64,
+    permitted: bool
+) -> (u64, bool) {
+    if !dns_valid(in b, ps, pe, false, true) {
+        return (E_MALFORMED_DNS_IDENTIFIER, false);
+    }
+    if !dns_valid(in b, rs, re, true, false) {
+        return (E_MALFORMED_NAME_CONSTRAINT, false);
+    }
+    let plen = wrapping_sub(pe, ps);
+    let rlen = wrapping_sub(re, rs);
+    let mut pp = ps;
+    let mut rp = rs;
+    if plen > rlen {
+        if rlen == 0 {
+            return (E_OK, true);
+        }
+        if byte_at(in b, rs) == ASCII_DOT {
+            pp = wrapping_add(ps, wrapping_sub(plen, rlen));
+        } else {
+            pp = wrapping_add(ps, wrapping_sub(wrapping_sub(plen, rlen), 1));
+            if byte_at(in b, pp) != ASCII_DOT {
+                return (E_OK, false);
+            }
+            pp = wrapping_add(pp, 1);
+        }
+    }
+    if pp < pe && byte_at(in b, pp) == ASCII_STAR && !permitted {
+        pp = wrapping_add(pp, 1);
+        loop {
+            if rp >= re {
+                return (E_OK, false);
+            }
+            rp = wrapping_add(rp, 1);
+            if rp < re && byte_at(in b, rp) == ASCII_DOT {
+                break;
+            }
+        }
+    }
+    loop {
+        if pp >= pe || rp >= re {
+            return (E_OK, false);
+        }
+        let pc = byte_at(in b, pp);
+        let rc = byte_at(in b, rp);
+        pp = wrapping_add(pp, 1);
+        rp = wrapping_add(rp, 1);
+        if ascii_lower(pc) != ascii_lower(rc) {
+            return (E_OK, false);
+        }
+        if pp >= pe {
+            if pc == ASCII_DOT {
+                return (E_MALFORMED_DNS_IDENTIFIER, false);
+            }
+            break;
+        }
+    }
+    if rp < re {
+        return (E_OK, false);
+    }
+    (E_OK, true)
+}
+
+// Whether `m` is a run of one bits then a run of zero bits.
+fn mask_byte_ok(m: u64) -> bool {
+    let mut v = BYTE_MASK;
+    loop {
+        if m == v {
+            return true;
+        }
+        if v == 0 {
+            return false;
+        }
+        v = (v << 1) & BYTE_MASK;
+    }
+    false
+}
+
+// `ip_address::presented_id_matches_constraint`: `(error, matches)`.
+fn ip_matches(in b: Slice[u8], ns: u64, ne: u64, cs: u64, ce: u64) -> (u64, bool) {
+    let nl = wrapping_sub(ne, ns);
+    let cl = wrapping_sub(ce, cs);
+    if (nl == IPV4_LEN && cl == IPV4_CONSTRAINT_LEN)
+        || (nl == IPV6_LEN && cl == IPV6_CONSTRAINT_LEN)
+    {
+        let half = cl / HALVES;
+        let mut seen_zero = false;
+        let mut i: u64 = 0;
+        loop {
+            let name_byte = byte_at(in b, wrapping_add(ns, i));
+            let addr_byte = byte_at(in b, wrapping_add(cs, i));
+            let mask_byte = byte_at(in b, wrapping_add(wrapping_add(cs, half), i));
+            if !mask_byte_ok(mask_byte) {
+                return (E_INVALID_NETWORK_MASK_CONSTRAINT, false);
+            }
+            if seen_zero && mask_byte != 0 {
+                return (E_INVALID_NETWORK_MASK_CONSTRAINT, false);
+            }
+            if mask_byte != BYTE_MASK {
+                seen_zero = true;
+            }
+            if (name_byte & mask_byte) != (addr_byte & mask_byte) {
+                return (E_OK, false);
+            }
+            i = wrapping_add(i, 1);
+            if i >= nl {
+                break;
+            }
+        }
+        return (E_OK, true);
+    }
+    if (nl == IPV4_LEN && cl == IPV6_CONSTRAINT_LEN)
+        || (nl == IPV6_LEN && cl == IPV4_CONSTRAINT_LEN)
+    {
+        return (E_OK, false);
+    }
+    if nl == IPV4_LEN || nl == IPV6_LEN {
+        return (E_INVALID_NETWORK_MASK_CONSTRAINT, false);
+    }
+    (E_BAD_DER, false)
+}
+
+// `GeneralName::from_der`'s classification of a tag: `(error, kind)`.
+fn general_kind(tag: u64) -> (u64, u64) {
+    match tag {
+        TAG_DNS_NAME => (E_OK, KIND_DNS),
+        TAG_DIRECTORY_NAME => (E_OK, KIND_DIRECTORY),
+        TAG_IP_ADDRESS => (E_OK, KIND_IP),
+        TAG_URI => (E_OK, KIND_URI),
+        TAG_OTHER_NAME => (E_OK, wrapping_add(UNSUPPORTED_BASE, tag & TAG_NUMBER_MASK)),
+        TAG_RFC822_NAME => (E_OK, wrapping_add(UNSUPPORTED_BASE, tag & TAG_NUMBER_MASK)),
+        TAG_X400_ADDRESS => (E_OK, wrapping_add(UNSUPPORTED_BASE, tag & TAG_NUMBER_MASK)),
+        TAG_EDI_PARTY_NAME => (E_OK, wrapping_add(UNSUPPORTED_BASE, tag & TAG_NUMBER_MASK)),
+        TAG_REGISTERED_ID => (E_OK, wrapping_add(UNSUPPORTED_BASE, tag & TAG_NUMBER_MASK)),
+        _ => (E_BAD_DER, 0),
+    }
+}
+
+// One name against one subtree list (`cs..ce`, `cs` absent when the list
+// is): a permitted list needs one match when any base is of the name's
+// kind, an excluded list must have none.
+fn check_subtrees(
+    in b: Slice[u8],
+    inout w: Slice[u64],
+    budget: u64,
+    which: u64,
+    kind: u64,
+    vs: u64,
+    ve: u64,
+    cs: u64,
+    ce: u64
+) -> u64 {
+    if cs == ABSENT {
+        return E_OK;
+    }
+    let permitted = which == SUBTREES_PERMITTED;
+    let mut has_match = false;
+    let mut has_mismatch = false;
+    let mut p = cs;
+    loop {
+        if p >= ce {
+            break;
+        }
+        let left = wget(in w, budget);
+        if left == 0 {
+            return E_MAXIMUM_NAME_CONSTRAINT_COMPARISONS_EXCEEDED;
+        }
+        wset(inout w, budget, wrapping_sub(left, 1));
+        let (e1, ss, se) = expect(in b, p, ce, TAG_SEQUENCE);
+        if e1 != E_OK {
+            return e1;
+        }
+        p = se;
+        let (e2, base_tag, bs, be) = tlv(in b, ss, se, TWO_BYTE_DER_SIZE);
+        if e2 != E_OK {
+            return e2;
+        }
+        let (e3, base_kind) = general_kind(base_tag);
+        if e3 != E_OK {
+            return e3;
+        }
+        if be != se {
+            return trailing(TD_GENERAL_NAME);
+        }
+        let mut outcome = MATCH_SKIP;
+        if kind == KIND_DNS {
+            if base_kind == KIND_DNS {
+                let (e4, hit) = dns_matches(in b, vs, ve, bs, be, permitted);
+                if e4 != E_OK {
+                    return e4;
+                }
+                outcome = if hit { MATCH_YES } else { MATCH_NO };
+            }
+        } else if kind == KIND_IP {
+            if base_kind == KIND_IP {
+                let (e5, hit) = ip_matches(in b, vs, ve, bs, be);
+                if e5 != E_OK {
+                    return e5;
+                }
+                outcome = if hit { MATCH_YES } else { MATCH_NO };
+            }
+        } else if kind == KIND_DIRECTORY || kind == KIND_URI {
+            // Not implemented, so fail closed.
+            if base_kind == kind {
+                outcome = if permitted { MATCH_NO } else { MATCH_YES };
+            }
+        } else if base_kind == kind {
+            return E_NAME_CONSTRAINT_VIOLATION;
+        }
+        if outcome == MATCH_YES {
+            if permitted {
+                has_match = true;
+            } else {
+                return E_NAME_CONSTRAINT_VIOLATION;
+            }
+        } else if outcome == MATCH_NO && permitted {
+            has_mismatch = true;
+        }
+    }
+    if has_mismatch && !has_match {
+        return E_NAME_CONSTRAINT_VIOLATION;
+    }
+    E_OK
+}
+
+fn check_presented(
+    in b: Slice[u8],
+    inout w: Slice[u64],
+    budget: u64,
+    kind: u64,
+    vs: u64,
+    ve: u64,
+    ps: u64,
+    pe: u64,
+    xs: u64,
+    xe: u64
+) -> u64 {
+    let e1 = check_subtrees(in b, inout w, budget, SUBTREES_PERMITTED, kind, vs, ve, ps, pe);
+    if e1 != E_OK {
+        return e1;
+    }
+    check_subtrees(in b, inout w, budget, SUBTREES_EXCLUDED, kind, vs, ve, xs, xe)
+}
+
+// Splits the value of a nameConstraints extension: `(error, permitted
+// start, end, excluded start, end, rest)`, a start of `ABSENT` for a list
+// that is not there. `rest` is where the lists end: webpki reports bytes
+// left over there only after the names were checked.
+pub fn constraint_lists(in b: Slice[u8], cs: u64, ce: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let mut p = cs;
+    let mut ps = ABSENT;
+    let mut pe: u64 = 0;
+    let mut xs = ABSENT;
+    let mut xe: u64 = 0;
+    if p < ce && byte_at(in b, p) == TAG_PERMITTED_SUBTREES {
+        let (e1, vs, ve) = expect(in b, p, ce, TAG_PERMITTED_SUBTREES);
+        if e1 != E_OK {
+            return (e1, ps, pe, xs, xe, p);
+        }
+        ps = vs;
+        pe = ve;
+        p = ve;
+    }
+    if p < ce && byte_at(in b, p) == TAG_EXCLUDED_SUBTREES {
+        let (e2, vs, ve) = expect(in b, p, ce, TAG_EXCLUDED_SUBTREES);
+        if e2 != E_OK {
+            return (e2, ps, pe, xs, xe, p);
+        }
+        xs = vs;
+        xe = ve;
+        p = ve;
+    }
+    (E_OK, ps, pe, xs, xe, p)
+}
+
+// The subjectAltName names `sans..sane` (`sans` absent for none) and the
+// directory name every certificate presents, against the lists.
+pub fn check_certificate(
+    in b: Slice[u8],
+    inout w: Slice[u64],
+    budget: u64,
+    sans: u64,
+    sane: u64,
+    ps: u64,
+    pe: u64,
+    xs: u64,
+    xe: u64
+) -> u64 {
+    if sans != ABSENT {
+        let mut p = sans;
+        loop {
+            if p >= sane {
+                break;
+            }
+            let (e1, tag, vs, ve) = tlv(in b, p, sane, TWO_BYTE_DER_SIZE);
+            if e1 != E_OK {
+                return e1;
+            }
+            let (e2, kind) = general_kind(tag);
+            if e2 != E_OK {
+                return e2;
+            }
+            p = ve;
+            let r = check_presented(in b, inout w, budget, kind, vs, ve, ps, pe, xs, xe);
+            if r != E_OK {
+                return r;
+            }
+        }
+    }
+    check_presented(in b, inout w, budget, KIND_DIRECTORY, 0, 0, ps, pe, xs, xe)
+}

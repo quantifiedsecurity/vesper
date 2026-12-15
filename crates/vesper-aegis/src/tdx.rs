@@ -22,7 +22,6 @@ use crate::claims::{
 };
 use crate::error::{AttestError, ParseError};
 use crate::intel::{TdxCollateral, VerifiedTdxQuote, verify_tdx_collateral};
-use ring::digest;
 
 pub const TDX_QUOTE_VERSION: u16 = 4;
 pub const TDX_QUOTE_VERSION_5: u16 = 5;
@@ -394,11 +393,12 @@ impl TdxQuote {
         attestation_key: &[u8; 64],
         qe_auth_data: &[u8],
     ) -> [u8; REPORT_DATA_LEN] {
-        let mut ctx = digest::Context::new(&digest::SHA256);
-        ctx.update(attestation_key);
-        ctx.update(qe_auth_data);
+        let digest = crate::port::crypto::digest(
+            crate::port::crypto::SHA256,
+            &[attestation_key, qe_auth_data],
+        );
         let mut out = [0u8; REPORT_DATA_LEN];
-        out[..SHA256_LEN].copy_from_slice(ctx.finish().as_ref());
+        out[..SHA256_LEN].copy_from_slice(&digest);
         out
     }
 }
