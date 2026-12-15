@@ -101,6 +101,33 @@ fn check(source: &str) -> ffi::Outcome {
     ffi::check_copy(&package(), &[(LIB, source)])
 }
 
+#[test]
+fn bridge_slice_probe_preserves_conformances() {
+    const BYTES: &str = r#"sys library Bridge (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "dynamic", name = "c",
+    artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    fn write(fd: i32, nocapture in data: CSlice[u8]) -> ForeignVal[i64];
+}"#;
+    const SEND: &str =
+        "fn send(in bytes: Slice[u8]) -> i64 eff [Ffi[Bridge]] { Bridge::write(1, in bytes) }";
+    let check_source =
+        |source: &str| ffi::check_copy(&package(), &[("sys/bridge.vsys", BYTES), (LIB, source)]);
+    for implementation in [
+        "impl Eq for Key {}",
+        "trait Read { fn read(in self) -> u64; } impl Read for Key { fn read(in self) -> u64 { self.id } }",
+    ] {
+        let source = format!("struct Key {{ id: u64 }}\n{implementation}\n{SEND}");
+        let valid = check_source(&source);
+        assert!(valid.ok, "{source}\n{}", valid.text);
+        let bad_argument = check_source(&source.replace("Slice[u8]", "Slice[u32]"));
+        assert!(!bad_argument.ok, "accepted the wrong slice element type");
+        let bad_result = check_source(&source.replace("-> i64", "-> bool"));
+        assert!(!bad_result.ok, "accepted the wrong foreign result type");
+    }
+}
+
 /// `source` is refused and the diagnostic contains `needle`.
 fn refused(source: &str, needle: &str) {
     let outcome = check(source);

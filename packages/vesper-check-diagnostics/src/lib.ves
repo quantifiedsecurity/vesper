@@ -6913,6 +6913,59 @@ fn checked_package(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
     checked_of(in source, in a, true, inout d)
 }
 
+// Build the same span-preserving module for the package checker and the
+// Bridge argument probe. Only the full checker decides whether it is valid.
+fn merge_package_prelude(
+    in a: Ast,
+    in injection: ModuleInjection,
+    sink lowered: Ast
+) -> (Ast, u64) {
+    let (extra, extra_from) = lowered_injection(sink lowered, in injection.spans);
+    let mut scratch = String::new();
+    let mut own = ast_clone_in_heap(in a, inout scratch);
+    own.m_items = request_free_items(in a);
+    let own_items = own.m_items.len();
+    let mut modules = ChunkSeq::new[Ast]();
+    modules.push(sink own);
+    modules.push(sink extra);
+    let mut merged = ast_merge(in modules);
+    ast_merge_public(inout merged, in a.names, in a.m_public);
+    // A prelude with no `Ordering` item (the `Telemetrable` trait alone)
+    // has no builtin items.
+    let builtin_from = if extra_from == NO_BUILTINS {
+        NO_BUILTINS
+    } else {
+        own_items +% extra_from
+    };
+    (merged, builtin_from)
+}
+
+// Bridge needs argument types before it can rewrite slice parameters.
+// Keep the first pass's source alongside the AST so appended declarations
+// never shift any of the original expression spans.
+pub fn bridge_conformance_probe(in source: Str, in a: Ast) -> Option[(Ast, String)] {
+    match builtins_in_module(in source, in a) {
+        ModuleBuiltins::NotInjected => {
+            let first = pact_pass1_ast(in source, in a, NO_BUILTINS)?;
+            let mut text = String::new();
+            text.push_str(in source);
+            Option::Some((first, text))
+        },
+        ModuleBuiltins::Rejected(_) => Option::None,
+        ModuleBuiltins::Injected(injection) => {
+            let ShellLowering::Lowered(lowered) = lowered_standalone_with_limit(
+                in injection.padded.as_str(),
+                injection.padded.len()
+            ) else {
+                return Option::None;
+            };
+            let (merged, builtin_from) = merge_package_prelude(in a, in injection, sink lowered);
+            let first = pact_pass1_ast(in injection.text.as_str(), in merged, builtin_from)?;
+            Option::Some((first, injection.text))
+        },
+    }
+}
+
 // `checked_injected` for a merged module: the builtin items are lowered
 // apart (behind blanks, so their spans are in `injection.text`) and merged
 // after the module's own items, which lose their builtin requests.
@@ -6924,23 +6977,7 @@ fn checked_package_injected(
     let text = injection.text.as_str();
     match lowered_standalone_with_limit(in injection.padded.as_str(), injection.padded.len()) {
         ShellLowering::Lowered(lowered) => {
-            let (extra, extra_from) = lowered_injection(sink lowered, in injection.spans);
-            let mut scratch = String::new();
-            let mut own = ast_clone_in_heap(in a, inout scratch);
-            own.m_items = request_free_items(in a);
-            let own_items = own.m_items.len();
-            let mut modules = ChunkSeq::new[Ast]();
-            modules.push(sink own);
-            modules.push(sink extra);
-            let mut merged = ast_merge(in modules);
-            ast_merge_public(inout merged, in a.names, in a.m_public);
-            // A prelude with no `Ordering` item (the `Telemetrable` trait alone)
-            // has no builtin items.
-            let builtin_from = if extra_from == NO_BUILTINS {
-                NO_BUILTINS
-            } else {
-                wrapping_add(own_items, extra_from)
-            };
+            let (merged, builtin_from) = merge_package_prelude(in a, in injection, sink lowered);
             let reason = checked_core_tensors(
                 in text,
                 in merged,
