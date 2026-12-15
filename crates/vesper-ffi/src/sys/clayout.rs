@@ -282,18 +282,34 @@ mod port_differential {
             "ok_name",
             "_123",
         ];
+        let mut differences = 0u64;
         for s in cases {
-            assert_eq!(
-                c_ident(s),
-                c_ident_reference(s),
-                "c_ident mismatch for {s:?}"
-            );
-            assert_eq!(
-                parser::header(s),
-                parser::header_reference(s),
-                "header mismatch for {s:?}"
-            );
+            differences += u64::from(c_ident(s) != c_ident_reference(s));
+            differences += u64::from(parser::header(s) != parser::header_reference(s));
         }
+        // Every one- and two-byte string over the bytes that decide the verdicts.
+        let alphabet = [b'a', b'Z', b'0', b'_', b'-', b'.', b'/', b' ', 0x80];
+        let mut exhaustive = 0u64;
+        for first in alphabet {
+            for second in alphabet {
+                for bytes in [vec![first], vec![first, second]] {
+                    let Ok(s) = std::str::from_utf8(&bytes) else {
+                        continue;
+                    };
+                    exhaustive += 1;
+                    differences += u64::from(c_ident(s) != c_ident_reference(s));
+                    differences += u64::from(parser::header(s) != parser::header_reference(s));
+                }
+            }
+        }
+        println!(
+            "flip-gate differential differences={differences} cases={}",
+            cases.len() as u64 + exhaustive
+        );
+        assert_eq!(
+            differences, 0,
+            "c_ident or header differ from the Rust reference"
+        );
     }
 
     #[test]
@@ -317,13 +333,32 @@ mod port_differential {
             "vesper-c-layout/1\nsize 16\nalign 8\nfield a 0 8 extra\n".to_owned(),
             huge,
         ];
+        let mut differences = 0u64;
         for out in &outputs {
-            assert_eq!(
-                desc.check_c_layout(out),
-                desc.check_c_layout_reference(out),
-                "check_c_layout mismatch for {out:?}"
-            );
+            differences +=
+                u64::from(desc.check_c_layout(out) != desc.check_c_layout_reference(out));
         }
+        println!(
+            "flip-gate differential differences={differences} cases={}",
+            outputs.len()
+        );
+        assert_eq!(
+            differences, 0,
+            "check_c_layout differs from the Rust reference"
+        );
+    }
+
+    /// Epochs of the ABBA schedule (the flip gate wants at least six).
+    const ABBA_EPOCHS: usize = 12;
+    /// Calls in one timed window.
+    const ABBA_WINDOW_CALLS: usize = 1000;
+
+    fn window(f: impl Fn()) -> u64 {
+        let start = std::time::Instant::now();
+        for _ in 0..ABBA_WINDOW_CALLS {
+            f();
+        }
+        (start.elapsed().as_nanos() as u64).max(1)
     }
 
     #[test]
@@ -331,20 +366,20 @@ mod port_differential {
     fn abba_check_c_layout() {
         let desc = test_descriptor();
         let probe = "vesper-c-layout/1\nsize 16\nalign 8\nfield a 0 8\nfield b 8 8\n";
-        let rounds = 1000;
-        let t0 = std::time::Instant::now();
-        for _ in 0..rounds {
+        let rust = || {
             let _ = std::hint::black_box(desc.check_c_layout_reference(probe));
-        }
-        let rust_ns = t0.elapsed().as_nanos();
-        let t1 = std::time::Instant::now();
-        for _ in 0..rounds {
+        };
+        let vesper = || {
             let _ = std::hint::black_box(desc.check_c_layout(probe));
+        };
+        rust();
+        vesper();
+        let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+        for _ in 0..ABBA_EPOCHS {
+            // Rust, Vesper, Vesper, Rust: each side's two windows are summed.
+            let (r1, v1, v2, r2) = (window(rust), window(vesper), window(vesper), window(rust));
+            pairs.push(format!("{}:{}", r1 + r2, v1 + v2));
         }
-        let vesper_ns = t1.elapsed().as_nanos();
-        eprintln!(
-            "check_c_layout ABBA ({rounds}x): rust={rust_ns}ns vesper={vesper_ns}ns ratio={:.3}x",
-            vesper_ns as f64 / rust_ns as f64
-        );
+        println!("flip-gate pairs check_c_layout {}", pairs.join(" "));
     }
 }
