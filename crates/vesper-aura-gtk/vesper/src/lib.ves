@@ -138,6 +138,9 @@ pub copy enum UiFault {
     Unsupported,
     // GTK could not be initialized (no display).
     NoDisplay,
+    // A decoration does not fit the node it names (a layout on a
+    // non-container) or is out of range.
+    StyleMismatch,
     // GTK disagreed with the shadow at this patch; now poisoned.
     Desynchronized(u64),
     Poisoned
@@ -193,6 +196,20 @@ pub linear struct Gtk {
     pend_text: ChunkSeq[u8],
     // The first pending signal `next_event` has not returned.
     pend_head: u64,
+    // Host decorations by Aura key: the layout words, and the classes as one
+    // sorted, NUL-separated run of `deco_text` (start, length).
+    deco_key: ChunkSeq[u64],
+    deco_layout: ChunkSeq[u64],
+    deco_spacing: ChunkSeq[u64],
+    deco_column_spacing: ChunkSeq[u64],
+    deco_columns: ChunkSeq[u64],
+    deco_start: ChunkSeq[u64],
+    deco_len: ChunkSeq[u64],
+    deco_text: ChunkSeq[u8],
+    // Per widget serial: the classes last applied (start, length in `applied_text`).
+    applied_start: ChunkSeq[u64],
+    applied_len: ChunkSeq[u64],
+    applied_text: ChunkSeq[u8],
     // The text of the event `next_event` returned last.
     event_text_bytes: ChunkSeq[u8]
 }
@@ -275,6 +292,17 @@ pub fn open(
         pend_len: ChunkSeq::new[u64](),
         pend_text: ChunkSeq::new[u8](),
         pend_head: 0,
+        deco_key: ChunkSeq::new[u64](),
+        deco_layout: ChunkSeq::new[u64](),
+        deco_spacing: ChunkSeq::new[u64](),
+        deco_column_spacing: ChunkSeq::new[u64](),
+        deco_columns: ChunkSeq::new[u64](),
+        deco_start: ChunkSeq::new[u64](),
+        deco_len: ChunkSeq::new[u64](),
+        deco_text: ChunkSeq::new[u8](),
+        applied_start: ChunkSeq::new[u64](),
+        applied_len: ChunkSeq::new[u64](),
+        applied_text: ChunkSeq::new[u8](),
         event_text_bytes: ChunkSeq::new[u8]()
     })
 }
@@ -311,6 +339,17 @@ pub fn close(
         pend_len,
         pend_text,
         pend_head,
+        deco_key,
+        deco_layout,
+        deco_spacing,
+        deco_column_spacing,
+        deco_columns,
+        deco_start,
+        deco_len,
+        deco_text,
+        applied_start,
+        applied_len,
+        applied_text,
         event_text_bytes
     } = ui;
     AuraGtk::gtk_window_set_child(window, NULL);
@@ -971,6 +1010,9 @@ pub fn render(
     if !supported(in ops.as_slice(), in words, in offsets, in text) {
         return Result::Err(UiFault::Unsupported);
     }
+    if has_tree && !decorations_fit(in ui, in words, in offsets) {
+        return Result::Err(UiFault::StyleMismatch);
+    }
     let mut patch: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_mul(
         ops.len(),
         PATCH_WORDS
@@ -991,6 +1033,7 @@ pub fn render(
         i = wrapping_add(i, 1);
     }
     reconciler_adopt(inout ui.core, in p);
+    redecorate(inout ui);
     Result::Ok(next)
 }
 
@@ -1019,10 +1062,7 @@ fn collect(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
         }
         let start = ui.pend_text.len();
         if word(in ui.sub_event.as_slice(), subscription) == EVENT_CHANGED {
-            let w = word(
-                in ui.widget.as_slice(),
-                word(in ui.sub_widget.as_slice(), subscription)
-            );
+            let w = word(in ui.widget.as_slice(), word(in ui.sub_widget.as_slice(), subscription));
             if let Option::Some(t) = AuraGtk::gtk_editable_get_text(w) {
                 ui.pend_text.extend(in t.as_slice());
             }
@@ -1115,7 +1155,10 @@ pub fn click(inout ui: Gtk, key: u64) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], 
             }
             // What a user click ends in: the button emits `clicked`.
             let w = word(in ui.widget.as_slice(), serial);
-            let emitted = match AuraGobject::g_signal_emit_by_name(w, in SIGNAL_CLICKED.as_bytes()) {
+            let emitted = match AuraGobject::g_signal_emit_by_name(
+                w,
+                in SIGNAL_CLICKED.as_bytes()
+            ) {
                 Result::Ok(_) => true,
                 Result::Err(_) => false,
             };
@@ -1128,7 +1171,11 @@ pub fn click(inout ui: Gtk, key: u64) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], 
 
 // Type `text` into the entry mounted for `key`, as a user edit (it emits
 // `changed`). False if there is no such entry.
-pub fn type_text(inout ui: Gtk, key: u64, in text: Slice[u8]) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
+pub fn type_text(
+    inout ui: Gtk,
+    key: u64,
+    in text: Slice[u8]
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
     match reconciler_widget(in ui.core, key) {
         Option::Some(serial) => {
             if word(in ui.kind.as_slice(), serial) != KIND_INPUT {
@@ -1139,6 +1186,438 @@ pub fn type_text(inout ui: Gtk, key: u64, in text: Slice[u8]) -> bool eff [Ffi[A
             ok
         },
         Option::None => false,
+    }
+}
+
+// ---- decorations: layouts and CSS classes ---------------------------------
+
+// How a container arranges its children (`Layout.kind`).
+pub const LAYOUT_NONE: u64 = 0;
+pub const LAYOUT_VSTACK: u64 = 1;
+pub const LAYOUT_HSTACK: u64 = 2;
+pub const LAYOUT_GRID: u64 = 3;
+pub const MAX_SPACING: u64 = 1024;
+pub const MAX_GRID_COLUMNS: u64 = 256;
+pub const MAX_CLASSES: u64 = 16;
+pub const MAX_CLASS_LEN: u64 = 64;
+// Class names are passed as one run separated by this byte.
+pub const CLASS_SEPARATOR: u8 = 0;
+const ORIENTATION_HORIZONTAL: i32 = 0;
+const ORIENTATION_VERTICAL: i32 = 1;
+const TYPE_BOX_LAYOUT: Str = "GtkBoxLayout";
+const TYPE_GRID_LAYOUT: Str = "GtkGridLayout";
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_Z: u8 = 122;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_DIGIT_0: u8 = 48;
+const ASCII_DIGIT_9: u8 = 57;
+const ASCII_UNDERSCORE: u8 = 95;
+const ASCII_HYPHEN: u8 = 45;
+// Grid cells and spacings must fit GTK's i32.
+const CELL_MAX: u64 = 2147483647;
+
+// `kind` is a `LAYOUT_*` word. `spacing` is a stack's spacing or a grid's row
+// spacing; `column_spacing` and `columns` are a grid's.
+pub copy struct Layout {
+    kind: u64,
+    spacing: u64,
+    column_spacing: u64,
+    columns: u64
+}
+
+pub fn layout_none() -> Layout {
+    Layout { kind: LAYOUT_NONE, spacing: 0, column_spacing: 0, columns: 0 }
+}
+
+fn layout_valid(l: Layout) -> bool {
+    if l.kind == LAYOUT_NONE {
+        return true;
+    }
+    if l.kind == LAYOUT_VSTACK || l.kind == LAYOUT_HSTACK {
+        return l.spacing <= MAX_SPACING;
+    }
+    l.kind == LAYOUT_GRID
+        && l.columns != 0
+        && l.columns <= MAX_GRID_COLUMNS
+        && l.spacing <= MAX_SPACING
+        && l.column_spacing <= MAX_SPACING
+}
+
+fn class_byte_first(b: u8) -> bool {
+    (b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z)
+        || (b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z)
+        || b == ASCII_UNDERSCORE
+}
+
+fn class_byte_rest(b: u8) -> bool {
+    class_byte_first(b) || (b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9) || b == ASCII_HYPHEN
+}
+
+// A CSS class name: `[A-Za-z_][A-Za-z0-9_-]*`, at most MAX_CLASS_LEN bytes.
+fn class_valid(in name: Slice[u8]) -> bool {
+    if name.len() == 0 || name.len() > MAX_CLASS_LEN {
+        return false;
+    }
+    for i in 0..name.len() {
+        let b = match name.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => return false,
+        };
+        let ok = if i == 0 {
+            class_byte_first(b)
+        } else {
+            class_byte_rest(b)
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn bytes_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        let x = word_byte(in a, i);
+        let y = word_byte(in b, i);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
+fn word_byte(in b: Slice[u8], i: u64) -> u8 {
+    match b.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// Normalize `classes` (names separated by CLASS_SEPARATOR): every name valid,
+// sorted, duplicates dropped, at most MAX_CLASSES. None when invalid.
+fn normalize_classes(in classes: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut joined: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if classes.len() == 0 {
+        return Option::Some(joined);
+    }
+    // Name ranges in sorted order, built by insertion.
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    loop {
+        let mut end = at;
+        while end < classes.len() && word_byte(in classes, end) != CLASS_SEPARATOR {
+            end = wrapping_add(end, 1);
+        }
+        let name = classes[at..end];
+        if !class_valid(in name) {
+            return Option::None;
+        }
+        let mut place = starts.len();
+        let mut duplicate = false;
+        for i in 0..starts.len() {
+            let other = classes[word(in starts.as_slice(), i)..word(in ends.as_slice(), i)];
+            if bytes_eq(in other, in name) {
+                duplicate = true;
+            }
+        }
+        if !duplicate {
+            for i in 0..starts.len() {
+                let other = classes[word(in starts.as_slice(), i)..word(in ends.as_slice(), i)];
+                if place == starts.len() && bytes_less(in name, in other) {
+                    place = i;
+                }
+            }
+            insert_word(inout starts, place, at);
+            insert_word(inout ends, place, end);
+        }
+        if end >= classes.len() {
+            break;
+        }
+        at = wrapping_add(end, 1);
+    }
+    if starts.len() > MAX_CLASSES {
+        return Option::None;
+    }
+    for i in 0..starts.len() {
+        if i != 0 {
+            joined.push(CLASS_SEPARATOR);
+        }
+        joined.extend(in classes[word(in starts.as_slice(), i)..word(in ends.as_slice(), i)]);
+    }
+    Option::Some(joined)
+}
+
+fn insert_word(inout t: ChunkSeq[u64], at: u64, v: u64) {
+    t.push(0);
+    let mut i = t.len();
+    while i > at {
+        let prev = word(in t.as_slice(), wrapping_sub(i, 1));
+        let _ = t.try_set(i, prev);
+        i = wrapping_sub(i, 1);
+    }
+    let _ = t.try_set(at, v);
+}
+
+// The index of the decoration for `key`, or `deco_key.len()`.
+fn deco_index(in ui: Gtk, key: u64) -> u64 {
+    for i in 0..ui.deco_key.len() {
+        if word(in ui.deco_key.as_slice(), i) == key {
+            return i;
+        }
+    }
+    ui.deco_key.len()
+}
+
+// Decorate `key` with `layout` and `classes` (names separated by
+// CLASS_SEPARATOR): now if it is mounted, and after every later commit.
+// Nothing changes on an error. A layout is only valid on a container.
+pub fn set_style(
+    inout ui: Gtk,
+    key: u64,
+    layout: Layout,
+    in classes: Slice[u8]
+) -> Result[Unit, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    if !layout_valid(layout) {
+        return Result::Err(UiFault::Unsupported);
+    }
+    let normalized = match normalize_classes(in classes) {
+        Option::Some(n) => n,
+        Option::None => return Result::Err(UiFault::Unsupported),
+    };
+    if layout.kind != LAYOUT_NONE {
+        match reconciler_widget(in ui.core, key) {
+            Option::Some(serial) => {
+                if word(in ui.kind.as_slice(), serial) != KIND_CONTAINER {
+                    return Result::Err(UiFault::StyleMismatch);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    let at = deco_index(in ui, key);
+    let start = ui.deco_text.len();
+    ui.deco_text.extend(in normalized.as_slice());
+    if layout.kind == LAYOUT_NONE && normalized.len() == 0 {
+        // The default style is no decoration.
+        if at < ui.deco_key.len() {
+            put(inout ui.deco_layout, at, LAYOUT_NONE);
+            put(inout ui.deco_spacing, at, 0);
+            put(inout ui.deco_column_spacing, at, 0);
+            put(inout ui.deco_columns, at, 0);
+            put(inout ui.deco_start, at, 0);
+            put(inout ui.deco_len, at, 0);
+        }
+    } else {
+        put(inout ui.deco_key, at, key);
+        put(inout ui.deco_layout, at, layout.kind);
+        put(inout ui.deco_spacing, at, layout.spacing);
+        put(inout ui.deco_column_spacing, at, layout.column_spacing);
+        put(inout ui.deco_columns, at, layout.columns);
+        put(inout ui.deco_start, at, start);
+        put(inout ui.deco_len, at, normalized.len());
+    }
+    if at < ui.deco_key.len() {
+        redecorate(inout ui);
+    }
+    Result::Ok(())
+}
+
+// Every stored decoration fits the tree about to be mounted: a layout only on
+// a container.
+fn decorations_fit(in ui: Gtk, in words: Slice[u64], in offsets: ChunkSeq[u64]) -> bool {
+    for d in 0..ui.deco_key.len() {
+        if word(in ui.deco_layout.as_slice(), d) == LAYOUT_NONE {
+            continue;
+        }
+        let key = word(in ui.deco_key.as_slice(), d);
+        for node in 0..offsets.len() {
+            let at = word(in offsets.as_slice(), node);
+            if word(in words, wrapping_add(at, NODE_KEY)) == key
+                && word(in words, wrapping_add(at, NODE_KIND)) != KIND_CONTAINER
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Apply every stored decoration to the widgets now mounted, then recompute
+// grid cells.
+fn redecorate(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    for d in 0..ui.deco_key.len() {
+        let key = word(in ui.deco_key.as_slice(), d);
+        let serial = match reconciler_widget(in ui.core, key) {
+            Option::Some(s) => s,
+            Option::None => continue,
+        };
+        let w = word(in ui.widget.as_slice(), serial);
+        if w == NULL {
+            continue;
+        }
+        apply_classes(inout ui, serial, w, d);
+        if word(in ui.kind.as_slice(), serial) == KIND_CONTAINER {
+            install_layout(w, in ui, d);
+            relayout(w, in ui, d);
+        }
+    }
+}
+
+// Make `w` carry exactly the decoration's classes: remove the ones applied
+// before that are gone, add the current ones.
+fn apply_classes(inout ui: Gtk, serial: u64, w: u64, d: u64) eff [Ffi[AuraGtk]] {
+    let want_at = word(in ui.deco_start.as_slice(), d);
+    let want_len = word(in ui.deco_len.as_slice(), d);
+    let want = ui.deco_text.as_slice()[want_at..wrapping_add(want_at, want_len)];
+    let had_at = word(in ui.applied_start.as_slice(), serial);
+    let had_len = word(in ui.applied_len.as_slice(), serial);
+    let had = ui.applied_text.as_slice()[had_at..wrapping_add(had_at, had_len)];
+    if same_bytes(in had, in want) {
+        return;
+    }
+    let nothing: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for_each_class(in had, w, false, in want);
+    for_each_class(in want, w, true, in nothing.as_slice());
+    let start = ui.applied_text.len();
+    ui.applied_text.extend(in want);
+    put(inout ui.applied_start, serial, start);
+    put(inout ui.applied_len, serial, want_len);
+}
+
+// The two byte ranges hold the same bytes.
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut at: u64 = 0;
+    while at < a.len() {
+        if word_byte(in a, at) != word_byte(in b, at) {
+            return false;
+        }
+        at = wrapping_add(at, 1);
+    }
+    true
+}
+
+// Add (or, with `add` false, remove) each class of `names` on `w`, skipping
+// removals that `keep` still lists.
+fn for_each_class(in names: Slice[u8], w: u64, add: bool, in keep: Slice[u8]) eff [Ffi[AuraGtk]] {
+    if names.len() == 0 {
+        return;
+    }
+    let mut at: u64 = 0;
+    loop {
+        let mut end = at;
+        while end < names.len() && word_byte(in names, end) != CLASS_SEPARATOR {
+            end = wrapping_add(end, 1);
+        }
+        let name = names[at..end];
+        if add {
+            let _ = AuraGtk::gtk_widget_add_css_class(w, in name);
+        } else if !contains_class(in keep, in name) {
+            let _ = AuraGtk::gtk_widget_remove_css_class(w, in name);
+        }
+        if end >= names.len() {
+            return;
+        }
+        at = wrapping_add(end, 1);
+    }
+}
+
+fn contains_class(in names: Slice[u8], in name: Slice[u8]) -> bool {
+    if names.len() == 0 {
+        return false;
+    }
+    let mut at: u64 = 0;
+    loop {
+        let mut end = at;
+        while end < names.len() && word_byte(in names, end) != CLASS_SEPARATOR {
+            end = wrapping_add(end, 1);
+        }
+        if bytes_eq(in names[at..end], in name) {
+            return true;
+        }
+        if end >= names.len() {
+            return false;
+        }
+        at = wrapping_add(end, 1);
+    }
+}
+
+// Whether `manager` is a GObject of the type named `want`.
+fn manager_is(manager: u64, want: Str) -> bool eff [Ffi[AuraGobject]] {
+    if manager == NULL {
+        return false;
+    }
+    match AuraGobject::g_type_name_from_instance(manager) {
+        Option::Some(name) => bytes_eq(in name.as_slice(), in want.as_bytes()),
+        Option::None => false,
+    }
+}
+
+// Give container `w` the decoration's layout manager (a vertical stack with
+// no spacing when it has none).
+fn install_layout(w: u64, in ui: Gtk, d: u64) eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    let kind = word(in ui.deco_layout.as_slice(), d);
+    let spacing = word(in ui.deco_spacing.as_slice(), d);
+    if kind == LAYOUT_GRID {
+        let mut grid = AuraGtk::gtk_widget_get_layout_manager(w);
+        if !manager_is(grid, TYPE_GRID_LAYOUT) {
+            grid = AuraGtk::gtk_grid_layout_new();
+            AuraGtk::gtk_widget_set_layout_manager(w, grid);
+        }
+        AuraGtk::gtk_grid_layout_set_row_spacing(grid, wrapping_u32(spacing));
+        AuraGtk::gtk_grid_layout_set_column_spacing(
+            grid,
+            wrapping_u32(word(in ui.deco_column_spacing.as_slice(), d))
+        );
+        return;
+    }
+    let orientation = if kind == LAYOUT_HSTACK {
+        ORIENTATION_HORIZONTAL
+    } else {
+        ORIENTATION_VERTICAL
+    };
+    let mut manager = AuraGtk::gtk_widget_get_layout_manager(w);
+    if !manager_is(manager, TYPE_BOX_LAYOUT) {
+        manager = AuraGtk::gtk_box_layout_new(orientation);
+        AuraGtk::gtk_widget_set_layout_manager(w, manager);
+    }
+    // GtkBox keeps its own orientation and spacing mirror: set both.
+    AuraGtk::gtk_orientable_set_orientation(w, orientation);
+    AuraGtk::gtk_box_set_spacing(w, wrapping_i32(spacing));
+    AuraGtk::gtk_orientable_set_orientation(manager, orientation);
+    AuraGtk::gtk_box_layout_set_spacing(manager, wrapping_u32(spacing));
+}
+
+// Child `i` of a grid goes to column `i % columns`, row `i / columns`.
+fn relayout(w: u64, in ui: Gtk, d: u64) eff [Ffi[AuraGtk]] {
+    if word(in ui.deco_layout.as_slice(), d) != LAYOUT_GRID {
+        return;
+    }
+    let columns = word(in ui.deco_columns.as_slice(), d);
+    let manager = AuraGtk::gtk_widget_get_layout_manager(w);
+    if manager == NULL || columns == 0 {
+        return;
+    }
+    let mut child = AuraGtk::gtk_widget_get_first_child(w);
+    let mut column: u64 = 0;
+    let mut row: u64 = 0;
+    while child != NULL {
+        let cell = AuraGtk::gtk_layout_manager_get_layout_child(manager, child);
+        if cell != NULL && row <= CELL_MAX {
+            AuraGtk::gtk_grid_layout_child_set_column(cell, wrapping_i32(column));
+            AuraGtk::gtk_grid_layout_child_set_row(cell, wrapping_i32(row));
+        }
+        child = AuraGtk::gtk_widget_get_next_sibling(child);
+        column = wrapping_add(column, 1);
+        if column == columns {
+            column = 0;
+            row = wrapping_add(row, 1);
+        }
     }
 }
 
@@ -1271,6 +1750,100 @@ pub fn audit(
         }
         if child != NULL && kind == KIND_CONTAINER {
             return false;
+        }
+    }
+    decorations_audit(in ui)
+}
+
+// GTK carries each mounted decoration: its classes, layout manager, spacing
+// and grid cells.
+fn decorations_audit(in ui: Gtk) -> bool eff [Ffi[AuraGtk]] {
+    for d in 0..ui.deco_key.len() {
+        let serial = match reconciler_widget(in ui.core, word(in ui.deco_key.as_slice(), d)) {
+            Option::Some(s) => s,
+            Option::None => continue,
+        };
+        let w = word(in ui.widget.as_slice(), serial);
+        let at = word(in ui.deco_start.as_slice(), d);
+        let classes = ui.deco_text
+            .as_slice()[at..wrapping_add(at, word(in ui.deco_len.as_slice(), d))];
+        if !has_classes(w, in classes) {
+            return false;
+        }
+        let kind = word(in ui.deco_layout.as_slice(), d);
+        if kind == LAYOUT_NONE {
+            continue;
+        }
+        let spacing = word(in ui.deco_spacing.as_slice(), d);
+        let manager = AuraGtk::gtk_widget_get_layout_manager(w);
+        if kind == LAYOUT_GRID {
+            if AuraGtk::gtk_grid_layout_get_row_spacing(manager) != wrapping_u32(spacing)
+                || AuraGtk::gtk_grid_layout_get_column_spacing(manager)
+                    != wrapping_u32(word(in ui.deco_column_spacing.as_slice(), d))
+                || !grid_cells_right(w, manager, word(in ui.deco_columns.as_slice(), d))
+            {
+                return false;
+            }
+            continue;
+        }
+        let orientation = if kind == LAYOUT_HSTACK {
+            ORIENTATION_HORIZONTAL
+        } else {
+            ORIENTATION_VERTICAL
+        };
+        if AuraGtk::gtk_orientable_get_orientation(w) != orientation
+            || AuraGtk::gtk_orientable_get_orientation(manager) != orientation
+            || AuraGtk::gtk_box_get_spacing(w) != wrapping_i32(spacing)
+            || AuraGtk::gtk_box_layout_get_spacing(manager) != wrapping_u32(spacing)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Every name of `names` is a CSS class of `w`.
+fn has_classes(w: u64, in names: Slice[u8]) -> bool eff [Ffi[AuraGtk]] {
+    if names.len() == 0 {
+        return true;
+    }
+    let mut at: u64 = 0;
+    loop {
+        let mut end = at;
+        while end < names.len() && word_byte(in names, end) != CLASS_SEPARATOR {
+            end = wrapping_add(end, 1);
+        }
+        match AuraGtk::gtk_widget_has_css_class(w, in names[at..end]) {
+            Result::Ok(has) => {
+                if has == 0 {
+                    return false;
+                }
+            },
+            Result::Err(_) => return false,
+        }
+        if end >= names.len() {
+            return true;
+        }
+        at = wrapping_add(end, 1);
+    }
+}
+
+fn grid_cells_right(w: u64, manager: u64, columns: u64) -> bool eff [Ffi[AuraGtk]] {
+    let mut child = AuraGtk::gtk_widget_get_first_child(w);
+    let mut column: u64 = 0;
+    let mut row: u64 = 0;
+    while child != NULL {
+        let cell = AuraGtk::gtk_layout_manager_get_layout_child(manager, child);
+        if AuraGtk::gtk_grid_layout_child_get_column(cell) != wrapping_i32(column)
+            || AuraGtk::gtk_grid_layout_child_get_row(cell) != wrapping_i32(row)
+        {
+            return false;
+        }
+        child = AuraGtk::gtk_widget_get_next_sibling(child);
+        column = wrapping_add(column, 1);
+        if column == columns {
+            column = 0;
+            row = wrapping_add(row, 1);
         }
     }
     true
