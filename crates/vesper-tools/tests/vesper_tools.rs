@@ -8848,10 +8848,24 @@ fn packages() -> PathBuf {
     ] {
         let dir = base.join("packages");
         if dir.is_dir() {
-            return fs::canonicalize(dir).unwrap();
+            return without_verbatim_prefix(fs::canonicalize(dir).unwrap());
         }
     }
     panic!("no packages directory beside the test")
+}
+
+/// What Windows puts before a canonical path (`\\?\D:\x`); the compiler does
+/// not read package paths spelled with it.
+const VERBATIM_PREFIX: &str = r"\\?\";
+
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    match path
+        .to_str()
+        .and_then(|text| text.strip_prefix(VERBATIM_PREFIX))
+    {
+        Some(plain) => PathBuf::from(plain),
+        None => path,
+    }
 }
 
 /// The tools that link `@vesper/crypto`, whose C library the build must be
@@ -9278,6 +9292,18 @@ mod golden {
     }
 }
 
+/// The environment variable that limits a run to some tools (comma
+/// separated names), for a quick loop on one tool or a host that cannot
+/// build every fixture (Windows rejects `we:ird.ves`).
+const ONLY_ENV: &str = "VESPER_TOOLS_ONLY";
+
+fn selected(tool: &str) -> bool {
+    match std::env::var(ONLY_ENV) {
+        Ok(list) => list.split(',').any(|name| name == tool),
+        Err(_) => true,
+    }
+}
+
 /// Run `exe` on `case` inside the fresh directory `dir`.
 fn run(exe: &Path, case: &Case, dir: &Path) -> Outcome {
     let _ = fs::remove_dir_all(dir);
@@ -9353,6 +9379,9 @@ fn vesper_tools_match_their_answers() {
     let dir = scratch("differential");
     let mut differences = vec![];
     for tool in TOOLS {
+        if !selected(tool.name) {
+            continue;
+        }
         let exe = dir.join(format!(
             "vesper-{}{}",
             tool.name,

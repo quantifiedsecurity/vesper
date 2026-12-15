@@ -15,9 +15,7 @@ fn run(exe: &str, args: &[&str]) -> std::process::Output {
 fn every_tool_prints_its_usage() {
     for (exe, usage) in [
         (env!("CARGO_BIN_EXE_vesper-bench"), "vesper bench"),
-        (env!("CARGO_BIN_EXE_vesper-fuzz"), "fuzz"),
         (env!("CARGO_BIN_EXE_vesper-migrate"), "migrate"),
-        (env!("CARGO_BIN_EXE_vesper-refute"), "refute"),
     ] {
         let out = run(exe, &["--help"]);
         assert!(out.status.success(), "{exe}: {out:?}");

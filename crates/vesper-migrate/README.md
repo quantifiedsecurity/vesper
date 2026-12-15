@@ -39,11 +39,11 @@ After retirement both release configurations passed. The gate compared declarati
 
 ## Strict hardware shadowing
 
-Use the Rust CLI with `vesper-fuzz` built alongside it. The native Stage 2 CLI still delegates `tool-facts fuzz-serve` and cannot host the JIT campaign. This restriction does not apply to the library harness. Pick distinct functions with matching scalar signatures. The replacement must be trusted and must never call the legacy implementation, directly or indirectly.
+Use the shipped `vesper`, which carries `vesper-fuzz` (the Vesper tool) beside it. This restriction does not apply to the library harness. Pick distinct functions with matching scalar signatures. The replacement must be trusted and must never call the legacy implementation, directly or indirectly.
 
 ```text
-cargo +1.100.0 build --locked -p vesper --bin vesper -p vesper-tools --bin vesper-fuzz
-target/debug/vesper fuzz tests/fixtures/sim_fibers/shadow.ves --target replacement --differential legacy --mpk --execs 2
+bazel build //:vesper_shipped
+bazel-bin/shipped/vesper fuzz tests/fixtures/sim_fibers/shadow.ves --target replacement --differential legacy --mpk --execs 2
 cargo +1.100.0 test --locked --release -p vesper-migrate --test shadow -- --test-threads=1
 cargo +1.100.0 test --locked --release -p vesper-migrate --test shadow hardware_required_live_overhead -- --ignored --nocapture --test-threads=1
 ```

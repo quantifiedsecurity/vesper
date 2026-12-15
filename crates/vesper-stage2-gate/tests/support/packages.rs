@@ -626,15 +626,15 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-tool-fuzz",
-        "@vesper/tool-fuzz, `vesper-fuzz` in Vesper (#7074, part of #6647): the command line, corpus and regression files over @vesper/tool-fuzz-kit, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs against the compiler's `tool-facts fuzz-serve`; its Stage 2 build is the next slice",
+        "@vesper/tool-fuzz, `vesper-fuzz` in Vesper (#7074, part of #6647): the command line, corpus and regression files over @vesper/tool-fuzz-kit, built by the shipped compiler (`//:vesper_shipped` carries it) and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs against the compiler's `tool-facts fuzz-serve`",
     ),
     (
         "vesper-tool-fuzz-kit",
-        "@vesper/tool-fuzz-kit, what `vesper-fuzz` and `vesper-refute` in Vesper share (#7074): the client of `vesper tool-facts fuzz-serve`, the choice source and probe, the campaign and shrink loops over @vesper/crucible's step machines and the regression writer; run through those tools by crates/vesper-tools/tests/vesper_tools.rs",
+        "@vesper/tool-fuzz-kit, what `vesper-fuzz` and `vesper-refute` in Vesper share (#7074): the client of `vesper tool-facts fuzz-serve`, the choice source and probe, the campaign and shrink loops over @vesper/crucible's step machines and the regression writer; run through those tools by crates/vesper-tools/tests/vesper_tools.rs and crates/vesper-cli-tests/tests/fuzz_cli.rs",
     ),
     (
         "vesper-tool-refute",
-        "@vesper/tool-refute, `vesper-refute` in Vesper (#7074, part of #6647): the search for a counterexample to a bool contract over @vesper/tool-fuzz-kit, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+        "@vesper/tool-refute, `vesper-refute` in Vesper (#7074, part of #6647): the search for a counterexample to a bool contract over @vesper/tool-fuzz-kit, built by the shipped compiler (`//:vesper_shipped` carries it) and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs",
     ),
     (
         "vesper-tool-grammar",
@@ -662,7 +662,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-tool-audit",
-        "@vesper/tool-audit, `vesper-audit` in Vesper (#6647, #6810): the offline dependency audit over @vesper/loom-audit with serde_json-exact readers, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+        "@vesper/tool-audit, `vesper-audit` in Vesper (#6647, #6810): the offline dependency audit over @vesper/loom-audit with serde_json-exact readers, built by the shipped compiler (`//:vesper_shipped` carries it) and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs",
     ),
     (
         "vesper-loom-admission",
@@ -718,7 +718,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-tool-cas",
-        "@vesper/tool-cas, `vesper-cas` in Vesper (#6808, #6647): put-blob, put-tree, verify and materialize over @vesper/cas-store; built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+        "@vesper/tool-cas, `vesper-cas` in Vesper (#6808, #6647): put-blob, put-tree, verify and materialize over @vesper/cas-store; built by the shipped compiler (`//:vesper_shipped` carries it) and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs",
     ),
     (
         "vesper-tool-chrono",
@@ -734,7 +734,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-tool-resolve",
-        "@vesper/tool-resolve, `vesper-resolve` in Vesper (#6807): offline Loom resolution and locked validation over @vesper/loom-calculus and @vesper/loom-solver, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+        "@vesper/tool-resolve, `vesper-resolve` in Vesper (#6807): offline Loom resolution and locked validation over @vesper/loom-calculus and @vesper/loom-solver, built by the shipped compiler (`//:vesper_shipped` carries it) and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs",
     ),
     (
         "vesper-tool-simd",

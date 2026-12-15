@@ -282,8 +282,6 @@ fn differential_fuzzing_finds_the_magic_divergence() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn native_fuzzing_compares_the_jit_with_the_evaluator() {
     let file = fixture();
     let o = vesper(&[
