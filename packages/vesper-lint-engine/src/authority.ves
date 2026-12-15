@@ -101,17 +101,17 @@ fn effect_item(in name: Slice[u8], in item: Str) -> bool {
     if name.len() <= suffix.len() {
         return name.eq(in suffix);
     }
-    let at = wrapping_sub(name.len(), suffix.len());
+    let at = name.len() -% suffix.len();
     let separator = QUALIFIER_SEPARATOR.as_bytes();
     if at < MIN_QUALIFIER_BYTES
         || !name[at..name.len()].eq(in suffix)
-        || !name[wrapping_sub(at, separator.len())..at].eq(in separator)
+        || !name[at -% separator.len()..at].eq(in separator)
     {
         return false;
     }
-    for i in 1..wrapping_sub(at, wrapping_add(separator.len(), 1)) {
+    for i in 1..(at -% (separator.len() +% 1)) {
         if name.try_get(i) == Option::Some(UNDERSCORE)
-            && name.try_get(wrapping_sub(i, 1)) == Option::Some(UNDERSCORE)
+            && name.try_get(i -% 1) == Option::Some(UNDERSCORE)
         {
             return true;
         }
@@ -172,13 +172,27 @@ pub fn collect_authority(
 // Ffi tag, even if its implementation uses the OS.
 fn record_bridge(in checked: Ast, name: u32, inout used: ChunkSeq[bool]) {
     let host = lint_name_bytes(in checked, name);
-    if effect_item(in host.as_slice(), in "StdFs") {
+    record_library(in host.as_slice(), inout used);
+}
+
+// Bridge rewrites Ffi[Library] to a nominal effect in the checked AST.
+const BRIDGE_PREFIX: Str = "Ffi$";
+
+fn record_lowered_bridge(in tag: Slice[u8], inout used: ChunkSeq[bool]) {
+    let prefix = BRIDGE_PREFIX.as_bytes();
+    if tag.len() > prefix.len() && tag[0..prefix.len()].eq(in prefix) {
+        record_library(in tag[prefix.len()..tag.len()], inout used);
+    }
+}
+
+fn record_library(in host: Slice[u8], inout used: ChunkSeq[bool]) {
+    if effect_item(in host, in "StdFs") {
         let _ = used.try_set(widen_u64(FS_CAPABILITY), true);
         let _ = used.try_set(widen_u64(STD_FS), true);
-    } else if effect_item(in host.as_slice(), in "StdNet") {
+    } else if effect_item(in host, in "StdNet") {
         let _ = used.try_set(widen_u64(NET_CAPABILITY), true);
         let _ = used.try_set(widen_u64(STD_NET), true);
-    } else if effect_item(in host.as_slice(), in "StdEnv") {
+    } else if effect_item(in host, in "StdEnv") {
         let _ = used.try_set(widen_u64(ENV_CAPABILITY), true);
         let _ = used.try_set(widen_u64(STD_ENV), true);
     }
@@ -250,8 +264,8 @@ fn resolve_bridge(
     let mut concrete = false;
     while at < pending.len() {
         let slot = pending.try_get(at).unwrap_or(root);
-        at = wrapping_add(at, 1);
-        work = wrapping_add(work, wrapping_add(checked.exprs.len(), checked.m_public.len()));
+        at = at +% 1;
+        work = work +% checked.exprs.len() +% checked.m_public.len();
         if work > MAX_BRIDGE_WORK {
             return false;
         }
@@ -265,7 +279,7 @@ fn resolve_bridge(
         for i in 0..checked.exprs.len() {
             let expr = expr_at(in checked, wrapping_u32(i));
             if expr.kind == EX_NAME && expr.a == slot.name {
-                references = wrapping_add(references, 1);
+                references = references +% 1;
             }
             if expr.kind != EX_CALL {
                 continue;
@@ -277,7 +291,7 @@ fn resolve_bridge(
             if list_len(in checked, expr.b) != slot.count {
                 return false;
             }
-            calls = wrapping_add(calls, 1);
+            calls = calls +% 1;
             let arg = type_at(in checked, list_at(in checked, expr.b, slot.index));
             if arg.kind != TYPE_NAMED || arg.a == none() || list_len(in checked, arg.b) != 0 {
                 return false;
@@ -287,7 +301,7 @@ fn resolve_bridge(
                 concrete = true;
                 continue;
             }
-            work = wrapping_add(work, wrapping_add(checked.m_items.len(), pending.len()));
+            work = work +% checked.m_items.len() +% pending.len();
             if work > MAX_BRIDGE_WORK {
                 return false;
             }
@@ -319,7 +333,7 @@ fn resolve_bridge(
 // A plain type, variable or import named Fs is not a capability reference.
 fn authority_closure(in checked: Ast) -> Option[ChunkSeq[bool]] {
     let mut used = ChunkSeq::new[bool]();
-    used.resize(wrapping_add(widen_u64(MAX_CAPABILITY), 1), false);
+    used.resize(widen_u64(MAX_CAPABILITY) +% 1, false);
     let mut variables = ChunkSeq::new[bool]();
     for i in 0..checked.generics.len() {
         let generic = checked.generics.get(idx_from_raw[GenericNode](wrapping_u32(i)))?;
@@ -328,7 +342,7 @@ fn authority_closure(in checked: Ast) -> Option[ChunkSeq[bool]] {
             return Option::None;
         }
         if sym >= variables.len() {
-            variables.resize(wrapping_add(sym, 1), false);
+            variables.resize(sym +% 1, false);
         }
         let _ = variables.try_set(sym, true);
     }
@@ -349,7 +363,7 @@ fn authority_closure(in checked: Ast) -> Option[ChunkSeq[bool]] {
                 return Option::None;
             }
             if variables.try_get(widen_u64(arg.a)).unwrap_or(false) {
-                work = wrapping_add(work, checked.m_items.len());
+                work = work +% checked.m_items.len();
                 if work > MAX_BRIDGE_WORK {
                     return Option::None;
                 }
@@ -361,6 +375,7 @@ fn authority_closure(in checked: Ast) -> Option[ChunkSeq[bool]] {
                 record_bridge(in checked, arg.a, inout used);
             }
         }
+        record_lowered_bridge(in name.as_slice(), inout used);
         if code != NO_CAPABILITY {
             let _ = used.try_set(widen_u64(code), true);
         }
@@ -369,7 +384,7 @@ fn authority_closure(in checked: Ast) -> Option[ChunkSeq[bool]] {
 }
 
 pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudit {
-    if manifest.len() == 0 {
+    if manifest.is_empty() {
         return unavailable();
     }
     let doc = parse(in manifest);
@@ -415,6 +430,21 @@ pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudi
 
 test {
     use @vesper/ast::{ast_new};
+
+    fn test_lowered_bridge_preserves_only_nominal_capabilities() -> bool {
+        let mut used = ChunkSeq::new[bool]();
+        used.resize(widen_u64(MAX_CAPABILITY) +% 1, false);
+        record_lowered_bridge(in "Ffi$StdFs".as_bytes(), inout used);
+        record_lowered_bridge(in "Ffi$vesper__env__StdEnv".as_bytes(), inout used);
+        record_lowered_bridge(in "Ffi$NotStdNet".as_bytes(), inout used);
+        record_lowered_bridge(in "NotFfi$StdNet".as_bytes(), inout used);
+        used.try_get(widen_u64(STD_FS)) == Option::Some(true)
+            && used.try_get(widen_u64(FS_CAPABILITY)) == Option::Some(true)
+            && used.try_get(widen_u64(STD_ENV)) == Option::Some(true)
+            && used.try_get(widen_u64(ENV_CAPABILITY)) == Option::Some(true)
+            && used.try_get(widen_u64(STD_NET)) == Option::Some(false)
+            && used.try_get(widen_u64(NET_CAPABILITY)) == Option::Some(false)
+    }
 
     fn test_audit_qualified_authority() -> bool {
         effect_capability(in "test__storage__Fs".as_bytes()) == FS_CAPABILITY

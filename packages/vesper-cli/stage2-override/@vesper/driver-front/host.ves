@@ -2426,13 +2426,36 @@ pub fn lint_foreign_sources(in sessions: Slice[HostSession]) -> Option[ChunkSeq[
     Option::Some(ChunkSeq::new[ChunkSeq[u8]]())
 }
 
+// Direct exports can mirror a manifest library for standalone builds.
+// Pair identical bodies one-for-one after target and ABI substitution.
+// Different declarations and duplicates within one source still reach Bridge.
+fn take_mirror(
+    in body: Slice[u8],
+    in imports: Slice[ChunkSeq[u8]],
+    inout paired: Slice[bool]
+) -> bool {
+    let mut i: u64 = 0;
+    for candidate in imports {
+        if !paired.try_get(i).unwrap_or(true) && candidate.as_slice().eq(in body) {
+            return paired.try_set(i, true);
+        }
+        i = wrapping_add(i, 1);
+    }
+    false
+}
+
 fn session_vsys_sources(in s: HostSession) -> Option[ChunkSeq[ChunkSeq[u8]]] {
     let imports = graph_vsys_sources(in s.graph.as_slice(), s.vsys_target)?;
     if s.inline_vsys.len() == 0 {
         return Option::Some(imports);
     }
     let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut paired = ChunkSeq::with_capacity[bool](imports.len());
+    paired.resize(imports.len(), false);
     for body in s.inline_vsys.as_slice() {
+        if take_mirror(in body.as_slice(), in imports.as_slice(), inout paired.as_slice_mut()) {
+            continue;
+        }
         let mut text = ChunkSeq::new[u8]();
         text.extend(in body.as_slice());
         texts.push(sink text);
@@ -2934,6 +2957,26 @@ test {
         }
         let root = compiler_root_source(in graph.as_slice());
         count == 2 && overrides && at == table.len() && root.as_slice().eq(in "module".as_bytes())
+    }
+
+    fn test_bridge_mirrors_match_once_and_keep_conflicting_declarations() -> bool {
+        let mut imports = ChunkSeq::new[ChunkSeq[u8]]();
+        let mut body = ChunkSeq::new[u8]();
+        body.extend(in "direct".as_bytes());
+        imports.push(sink body);
+        let mut paired = ChunkSeq::new[bool]();
+        paired.push(false);
+        !take_mirror(in "different".as_bytes(), in imports.as_slice(), inout paired.as_slice_mut())
+            && take_mirror(
+                in "direct".as_bytes(),
+                in imports.as_slice(),
+                inout paired.as_slice_mut()
+            )
+            && !take_mirror(
+                in "direct".as_bytes(),
+                in imports.as_slice(),
+                inout paired.as_slice_mut()
+            )
     }
 
     fn test_bridge_source_uses_selected_target_only() -> bool {
