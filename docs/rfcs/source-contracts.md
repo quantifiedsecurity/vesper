@@ -126,6 +126,16 @@ support literal predicate indices such as `t[0]`. Symbolic reads and
 writes in the body use a finite choice among in-bounds elements and
 preserve all other fields on each path.
 
+A refinement may sit under `Option`: `Option[{ v: u64 | v != 0 }]` is proved as
+a pair of whether the option holds a value and its payload. `Some(e)` must
+establish the predicate for `e`, `None` has no obligation, and the arm of a
+`match` that binds `n` in `Some(n)` (the other arm is `None`) sees the
+predicate for `n`. A parameter or result of that type works the same way,
+at calls and at returns. Such an option may not be `inout`, `let mut` or a
+struct field, and the payload must be a scalar. Lowering removes the
+annotation once the checker has accepted the module, so `run` and `emit`
+read `Option[u64]`. Niche packing into one word is separate work (#8153).
+
 An owned box carries its payload in the symbolic heap. For example,
 `inout b: Box[u8] ~> { v: Box[u8] | match v { Box(n) => n == 6 } }`
 checks the replacement payload. A match on `b` in that predicate still
