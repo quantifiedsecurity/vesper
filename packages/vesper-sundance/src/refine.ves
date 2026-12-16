@@ -83,7 +83,7 @@ pub struct Outcome {
 }
 
 fn outcome(verdict: u64, why: u64) -> Outcome {
-    Outcome { verdict: verdict, why: why }
+    Outcome { verdict, why }
 }
 
 // Only VALID admits an obligation. INVALID and UNKNOWN reject it.
@@ -123,10 +123,10 @@ pub fn list_push(inout list: TermList, in t: Term) {
     list.wires.extend(in t.bits.as_slice());
 }
 
-fn copy_range(in xs: ChunkSeq[u64], start: u64, len: u64) -> ChunkSeq[u64] {
+fn copy_range(in xs: Slice[u64], start: u64, len: u64) -> ChunkSeq[u64] {
     let mut copied = ChunkSeq::new[u64]();
     for i in 0..len {
-        copied.push(xs.try_get(wrapping_add(start, i)).unwrap_or(0));
+        copied.push(xs.try_get(start +% i).unwrap_or(0));
     }
     copied
 }
@@ -136,7 +136,7 @@ pub fn list_get(in list: TermList, index: u64) -> Option[Term] {
     let width = list.widths.try_get(index)?;
     let defined = list.defined.try_get(index)?;
     let start = list.starts.try_get(index)?;
-    let bits = copy_range(in list.wires, start, width);
+    let bits = copy_range(in list.wires.as_slice(), start, width);
     Option::Some(term(kind, sink bits, defined))
 }
 
@@ -221,17 +221,9 @@ pub fn declare(
     Option::Some(index)
 }
 
-fn same_wires(
-    in a: ChunkSeq[u64],
-    a_start: u64,
-    in b: ChunkSeq[u64],
-    b_start: u64,
-    len: u64
-) -> bool {
+fn same_wires(in a: Slice[u64], a_start: u64, in b: Slice[u64], b_start: u64, len: u64) -> bool {
     for i in 0..len {
-        if a.try_get(wrapping_add(a_start, i)).unwrap_or(0)
-            != b.try_get(wrapping_add(b_start, i)).unwrap_or(1)
-        {
+        if a.try_get(a_start +% i).unwrap_or(0) != b.try_get(b_start +% i).unwrap_or(1) {
             return false;
         }
     }
@@ -256,9 +248,9 @@ pub fn apply(
     }
     let mut defined = truth(in ctx);
     for i in 0..arity {
-        let declared_kind = fs.arg_kind.try_get(wrapping_add(first, i)).unwrap_or(0);
-        let declared_width = fs.arg_width.try_get(wrapping_add(first, i)).unwrap_or(0);
-        if args.kinds.try_get(i).unwrap_or(wrapping_add(declared_kind, 1)) != declared_kind
+        let declared_kind = fs.arg_kind.try_get(first +% i).unwrap_or(0);
+        let declared_width = fs.arg_width.try_get(first +% i).unwrap_or(0);
+        if args.kinds.try_get(i).unwrap_or(declared_kind +% 1) != declared_kind
             || args.widths.try_get(i).unwrap_or(0) != declared_width
         {
             return Option::None;
@@ -275,9 +267,9 @@ pub fn apply(
     for app in 0..fs.app_func.len() {
         if fs.app_func.try_get(app).unwrap_or(0) == f
             && same_wires(
-                in fs.arg_wires,
+                in fs.arg_wires.as_slice(),
                 fs.app_arg_start.try_get(app).unwrap_or(0),
-                in args.wires,
+                in args.wires.as_slice(),
                 0,
                 args.wires.len()
             )
@@ -287,7 +279,7 @@ pub fn apply(
     }
     if let Option::Some(app) = shared {
         let start = fs.app_result_start.try_get(app)?;
-        let bits = copy_range(in fs.result_wires, start, result_width);
+        let bits = copy_range(in fs.result_wires.as_slice(), start, result_width);
         return Option::Some(term(result_kind, sink bits, defined));
     }
     if fs.app_func.len() >= limits.max_applications {
@@ -310,7 +302,7 @@ fn congruence(inout ctx: Context, in fs: Functions) -> Option[u64] {
     let mut all = truth(in ctx);
     let count = fs.app_func.len();
     for i in 0..count {
-        for j in wrapping_add(i, 1)..count {
+        for j in i +% 1..count {
             if fs.app_func.try_get(i).unwrap_or(0) != fs.app_func.try_get(j).unwrap_or(1) {
                 continue;
             }
@@ -324,21 +316,21 @@ fn congruence(inout ctx: Context, in fs: Functions) -> Option[u64] {
             let mut offset: u64 = 0;
             let mut same_args = truth(in ctx);
             for k in 0..arity {
-                let arg_width = fs.arg_width.try_get(wrapping_add(first, k)).unwrap_or(0);
-                let arg_i = copy_range(in fs.arg_wires, wrapping_add(start_i, offset), arg_width);
-                let arg_j = copy_range(in fs.arg_wires, wrapping_add(start_j, offset), arg_width);
+                let arg_width = fs.arg_width.try_get(first +% k).unwrap_or(0);
+                let arg_i = copy_range(in fs.arg_wires.as_slice(), start_i +% offset, arg_width);
+                let arg_j = copy_range(in fs.arg_wires.as_slice(), start_j +% offset, arg_width);
                 let equal = predicate(inout ctx.g, in arg_i, in arg_j, false)?;
                 same_args = lit_and(inout ctx, same_args, equal)?;
-                offset = wrapping_add(offset, arg_width);
+                offset = offset +% arg_width;
             }
             let width = fs.result_width.try_get(f).unwrap_or(0);
             let res_i = copy_range(
-                in fs.result_wires,
+                in fs.result_wires.as_slice(),
                 fs.app_result_start.try_get(i).unwrap_or(0),
                 width
             );
             let res_j = copy_range(
-                in fs.result_wires,
+                in fs.result_wires.as_slice(),
                 fs.app_result_start.try_get(j).unwrap_or(0),
                 width
             );
@@ -557,7 +549,7 @@ pub fn inference(in c: Candidates, in limits: Limits) -> Inference {
     alive.resize(c.shape.len(), 1);
     let truncated = c.truncated;
     Inference {
-        alive: alive,
+        alive,
         rounds: 0,
         changed: true,
         status: if truncated { GAVE_UP } else { INFERRING },
@@ -591,7 +583,7 @@ pub fn alive_count(in inf: Inference) -> u64 {
     let mut n: u64 = 0;
     for i in 0..inf.alive.len() {
         if inf.alive.try_get(i).unwrap_or(0) == 1 {
-            n = wrapping_add(n, 1);
+            n = n +% 1;
         }
     }
     n
@@ -620,7 +612,7 @@ pub fn next_round(inout inf: Inference, in limits: Limits) -> bool {
         inf.why = WHY_ROUND_LIMIT;
         return false;
     }
-    inf.rounds = wrapping_add(inf.rounds, 1);
+    inf.rounds = inf.rounds +% 1;
     inf.changed = false;
     true
 }
@@ -663,7 +655,7 @@ pub fn retire_unproved_under(
         };
         if !proved {
             retire(inout inf, i);
-            retired = wrapping_add(retired, 1);
+            retired = retired +% 1;
         }
     }
     retired
