@@ -152,6 +152,38 @@ shared heap aliases. Interface and native library exports reject signatures whos
 contracts they cannot preserve. To invoke a function with an input
 contract from a host, use a Vesper entry point that establishes it.
 
+### Solver pipeline (`@vesper/sundance::refine`, #8146)
+
+The Vesper solver answers refinement queries through one interface. A query
+over bit-vector terms and uninterpreted functions (QF_UFBV) ends in `VALID`,
+`INVALID` (a counterexample exists) or `UNKNOWN`, and only `VALID` admits an
+obligation (`admits`). `UNKNOWN` carries its reason: a query past
+`Limits::max_gates`, a search that spent `Limits::proof_budget`, a term outside
+the logic (wrong sort, width or arity), more applications than
+`Limits::max_applications`, or an exhausted inference limit. Every limit is a
+count, so a run is deterministic.
+
+Uninterpreted functions reduce to bit-vectors by Ackermann's construction: an
+application is a fresh result word, applications to identical wires share it,
+and each query adds one congruence implication per pair of applications of a
+function. No quantifier enters the query, so a `VALID` answer still rests on the
+replayed refutation of the underlying certified solver.
+
+Invariant inference is separate from validity queries. A finite candidate set
+(`add_bounds`, `add_relations`, `add_flag`, at most `Limits::max_qualifiers`) is
+filtered by Houdini rounds: `retire_unproved` drops every candidate that is not
+proved at loop entry, and then every candidate not proved after one iteration
+from the survivors, until a round retires nothing. The surviving conjunction is
+inductive because each member was proved, so inference needs no trust, and a
+candidate lost to `UNKNOWN` only weakens the invariant. A truncated candidate
+set or `Limits::max_rounds` exhausted before convergence answers `UNKNOWN`
+instead of a partial invariant. The caller runs the symbolic body once per
+round (`assume_alive` on the pre-state, `retire_unproved` on the post-state), so
+the pipeline does not depend on how the body is evaluated.
+
+The default proof budget is 131,072. The 16,384 of plain `prove` leaves even
+`i < n => i + 1 <= n` over two free `u8` words unknown.
+
 ## Self-hosted diagnostics
 
 The portable `@vesper/check-diagnostics` package has no process capability.

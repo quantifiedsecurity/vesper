@@ -1,0 +1,1164 @@
+// The refinement solver pipeline of manuscript §4.5 over the certified word
+// builders of `terms`: quantifier-free bit-vectors with uninterpreted
+// functions (QF_UFBV), explicit work limits, rejection on every answer that
+// is not a proof, and bounded-qualifier invariant inference.
+//
+// Uninterpreted functions are reduced to bit-vectors by Ackermann's
+// construction. An application is a fresh result word, and a query adds one
+// congruence implication per pair of applications of the same function:
+// equal arguments imply equal results. The reduction is complete for
+// QF_UFBV and adds no quantifiers, so a VALID answer still rests on the
+// replayed refutation of `terms::prove_within`.
+//
+// A query ends in one of three verdicts. VALID is the only one a checker may
+// treat as a proof: INVALID carries a counterexample, and UNKNOWN covers a
+// query past its gate limit, a search that spent its budget, a term outside
+// the logic (a sort or width mismatch, a wrong arity) and any exhausted
+// limit of the pipeline. `admits` is the one place that decides.
+//
+// Invariant inference is separate from validity queries, as the manuscript
+// asks. A finite candidate set is generated from the loop's variables and
+// constants under `Limits`; Houdini rounds then retire every candidate the
+// solver cannot prove at loop entry or after one iteration from the others,
+// until nothing changes. The surviving conjunction is inductive because each
+// member was proved, so inference never needs to be trusted: a candidate
+// retired on UNKNOWN only weakens the invariant. Past `max_qualifiers` or
+// `max_rounds` the inference answers UNKNOWN instead of a partial invariant.
+use self::terms::{
+    Context, Term, KIND_BOOL, KIND_UNSIGNED, MAX_TERM_WIDTH, MAX_QUERY_GATES, PROOF_BUDGET, PROVED,
+    REFUTED, TOO_LARGE, DEFAULT_INPUT_BITS, Op, term, fresh, constant, binary, holds, prove_within,
+    lit_and, lit_implies, assume_literal, truth, logical_not, context, boolean
+};
+use self::word_proof::{predicate};
+
+pub const VALID: u64 = 0;
+// A counterexample exists.
+pub const INVALID: u64 = 1;
+pub const UNKNOWN: u64 = 2;
+
+pub const WHY_NONE: u64 = 0;
+// A term the logic does not cover: a wrong sort, width, arity or function.
+pub const WHY_UNSUPPORTED: u64 = 1;
+// The query grew past `Limits::max_gates` or the builder refused a gate.
+pub const WHY_QUERY_TOO_LARGE: u64 = 2;
+// The search spent `Limits::proof_budget` without a verdict.
+pub const WHY_PROOF_BUDGET: u64 = 3;
+// More applications of uninterpreted functions than `Limits::max_applications`.
+pub const WHY_APPLICATION_LIMIT: u64 = 4;
+// More candidate invariants than `Limits::max_qualifiers`.
+pub const WHY_QUALIFIER_LIMIT: u64 = 5;
+// Inference still changed after `Limits::max_rounds` rounds.
+pub const WHY_ROUND_LIMIT: u64 = 6;
+
+pub const DEFAULT_PROOF_BUDGET: u64 = 131072;
+pub const DEFAULT_MAX_APPLICATIONS: u64 = 32;
+pub const DEFAULT_MAX_QUALIFIERS: u64 = 64;
+// Every round that changes anything retires a candidate, so inference over
+// `n` candidates converges within `n + 1` rounds.
+pub const DEFAULT_MAX_ROUNDS: u64 = 65;
+pub const MAX_ARITY: u64 = 8;
+
+pub struct Limits {
+    pub max_gates: u64,
+    pub proof_budget: u64,
+    pub max_applications: u64,
+    pub max_qualifiers: u64,
+    pub max_rounds: u64,
+}
+
+pub fn default_limits() -> Limits {
+    Limits {
+        max_gates: MAX_QUERY_GATES,
+        proof_budget: DEFAULT_PROOF_BUDGET,
+        max_applications: DEFAULT_MAX_APPLICATIONS,
+        max_qualifiers: DEFAULT_MAX_QUALIFIERS,
+        max_rounds: DEFAULT_MAX_ROUNDS,
+    }
+}
+
+pub struct Outcome {
+    pub verdict: u64,
+    pub why: u64,
+}
+
+fn outcome(verdict: u64, why: u64) -> Outcome {
+    Outcome { verdict: verdict, why: why }
+}
+
+// Only VALID admits an obligation. INVALID and UNKNOWN reject it.
+pub fn admits(in o: Outcome) -> bool {
+    o.verdict == VALID
+}
+
+// Terms stored without nesting a sequence in a sequence: the sort of each,
+// the literal for its definedness, and its wires back to back.
+pub struct TermList {
+    kinds: ChunkSeq[u64],
+    widths: ChunkSeq[u64],
+    defined: ChunkSeq[u64],
+    starts: ChunkSeq[u64],
+    wires: ChunkSeq[u64],
+}
+
+pub fn term_list() -> TermList {
+    TermList {
+        kinds: ChunkSeq::new[u64](),
+        widths: ChunkSeq::new[u64](),
+        defined: ChunkSeq::new[u64](),
+        starts: ChunkSeq::new[u64](),
+        wires: ChunkSeq::new[u64](),
+    }
+}
+
+pub fn list_len(in list: TermList) -> u64 {
+    list.kinds.len()
+}
+
+pub fn list_push(inout list: TermList, in t: Term) {
+    list.kinds.push(t.kind);
+    list.widths.push(t.bits.len());
+    list.defined.push(t.defined);
+    list.starts.push(list.wires.len());
+    list.wires.extend(in t.bits.as_slice());
+}
+
+fn copy_range(in xs: ChunkSeq[u64], start: u64, len: u64) -> ChunkSeq[u64] {
+    let mut copied = ChunkSeq::new[u64]();
+    for i in 0..len {
+        copied.push(xs.try_get(wrapping_add(start, i)).unwrap_or(0));
+    }
+    copied
+}
+
+pub fn list_get(in list: TermList, index: u64) -> Option[Term] {
+    let kind = list.kinds.try_get(index)?;
+    let width = list.widths.try_get(index)?;
+    let defined = list.defined.try_get(index)?;
+    let start = list.starts.try_get(index)?;
+    let bits = copy_range(in list.wires, start, width);
+    Option::Some(term(kind, sink bits, defined))
+}
+
+// ---- Uninterpreted functions ---------------------------------------------
+
+pub struct Functions {
+    arity: ChunkSeq[u64],
+    first_arg: ChunkSeq[u64],
+    arg_kind: ChunkSeq[u64],
+    arg_width: ChunkSeq[u64],
+    result_kind: ChunkSeq[u64],
+    result_width: ChunkSeq[u64],
+    app_func: ChunkSeq[u64],
+    app_arg_start: ChunkSeq[u64],
+    app_arg_len: ChunkSeq[u64],
+    app_result_start: ChunkSeq[u64],
+    arg_wires: ChunkSeq[u64],
+    result_wires: ChunkSeq[u64],
+    // Set when an application was refused for `max_applications`, so that a
+    // later query rejects instead of reasoning about a dropped application.
+    overflowed: bool,
+}
+
+pub fn functions() -> Functions {
+    Functions {
+        arity: ChunkSeq::new[u64](),
+        first_arg: ChunkSeq::new[u64](),
+        arg_kind: ChunkSeq::new[u64](),
+        arg_width: ChunkSeq::new[u64](),
+        result_kind: ChunkSeq::new[u64](),
+        result_width: ChunkSeq::new[u64](),
+        app_func: ChunkSeq::new[u64](),
+        app_arg_start: ChunkSeq::new[u64](),
+        app_arg_len: ChunkSeq::new[u64](),
+        app_result_start: ChunkSeq::new[u64](),
+        arg_wires: ChunkSeq::new[u64](),
+        result_wires: ChunkSeq::new[u64](),
+        overflowed: false,
+    }
+}
+
+pub fn application_count(in fs: Functions) -> u64 {
+    fs.app_func.len()
+}
+
+fn sort_ok(kind: u64, width: u64) -> bool {
+    if width == 0 || width > MAX_TERM_WIDTH {
+        return false;
+    }
+    kind != KIND_BOOL || width == 1
+}
+
+// Declare a function by the sorts of its arguments and result. The answer is
+// its index, or None for a sort outside the logic or an arity past MAX_ARITY.
+// `args` holds one placeholder term per argument: only its sort is read.
+pub fn declare(
+    inout fs: Functions,
+    in args: TermList,
+    result_kind: u64,
+    result_width: u64
+) -> Option[u64] {
+    let arity = list_len(in args);
+    if arity > MAX_ARITY || !sort_ok(result_kind, result_width) {
+        return Option::None;
+    }
+    for i in 0..arity {
+        let kind = args.kinds.try_get(i).unwrap_or(0);
+        let width = args.widths.try_get(i).unwrap_or(0);
+        if !sort_ok(kind, width) {
+            return Option::None;
+        }
+    }
+    let index = fs.arity.len();
+    fs.arity.push(arity);
+    fs.first_arg.push(fs.arg_kind.len());
+    for i in 0..arity {
+        fs.arg_kind.push(args.kinds.try_get(i).unwrap_or(0));
+        fs.arg_width.push(args.widths.try_get(i).unwrap_or(0));
+    }
+    fs.result_kind.push(result_kind);
+    fs.result_width.push(result_width);
+    Option::Some(index)
+}
+
+fn same_wires(
+    in a: ChunkSeq[u64],
+    a_start: u64,
+    in b: ChunkSeq[u64],
+    b_start: u64,
+    len: u64
+) -> bool {
+    for i in 0..len {
+        if a.try_get(wrapping_add(a_start, i)).unwrap_or(0)
+            != b.try_get(wrapping_add(b_start, i)).unwrap_or(1)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Apply function `f` to `args`. The answer is None for a function that was
+// not declared, a wrong arity, a sort that does not match the declaration, or
+// an application past `limits.max_applications` (which also makes every later
+// query UNKNOWN). Two applications to the same wires share one result.
+pub fn apply(
+    inout ctx: Context,
+    inout fs: Functions,
+    f: u64,
+    in args: TermList,
+    in limits: Limits
+) -> Option[Term] {
+    let arity = fs.arity.try_get(f)?;
+    let first = fs.first_arg.try_get(f)?;
+    if list_len(in args) != arity {
+        return Option::None;
+    }
+    let mut defined = truth(in ctx);
+    for i in 0..arity {
+        let declared_kind = fs.arg_kind.try_get(wrapping_add(first, i)).unwrap_or(0);
+        let declared_width = fs.arg_width.try_get(wrapping_add(first, i)).unwrap_or(0);
+        if args.kinds.try_get(i).unwrap_or(wrapping_add(declared_kind, 1)) != declared_kind
+            || args.widths.try_get(i).unwrap_or(0) != declared_width
+        {
+            return Option::None;
+        }
+        let joined = match lit_and(inout ctx, defined, args.defined.try_get(i).unwrap_or(0)) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        defined = joined;
+    }
+    let result_kind = fs.result_kind.try_get(f)?;
+    let result_width = fs.result_width.try_get(f)?;
+    let mut shared: Option[u64] = Option::None;
+    for app in 0..fs.app_func.len() {
+        if fs.app_func.try_get(app).unwrap_or(0) == f
+            && same_wires(
+                in fs.arg_wires,
+                fs.app_arg_start.try_get(app).unwrap_or(0),
+                in args.wires,
+                0,
+                args.wires.len()
+            )
+        {
+            shared = Option::Some(app);
+        }
+    }
+    if let Option::Some(app) = shared {
+        let start = fs.app_result_start.try_get(app)?;
+        let bits = copy_range(in fs.result_wires, start, result_width);
+        return Option::Some(term(result_kind, sink bits, defined));
+    }
+    if fs.app_func.len() >= limits.max_applications {
+        fs.overflowed = true;
+        return Option::None;
+    }
+    let result = fresh(inout ctx, result_kind, result_width)?;
+    fs.app_func.push(f);
+    fs.app_arg_start.push(fs.arg_wires.len());
+    fs.app_arg_len.push(args.wires.len());
+    fs.app_result_start.push(fs.result_wires.len());
+    fs.arg_wires.extend(in args.wires.as_slice());
+    fs.result_wires.extend(in result.bits.as_slice());
+    Option::Some(term(result_kind, sink result.bits, defined))
+}
+
+// The literal that holds when every pair of applications of one function
+// with equal arguments has equal results.
+fn congruence(inout ctx: Context, in fs: Functions) -> Option[u64] {
+    let mut all = truth(in ctx);
+    let count = fs.app_func.len();
+    for i in 0..count {
+        for j in wrapping_add(i, 1)..count {
+            if fs.app_func.try_get(i).unwrap_or(0) != fs.app_func.try_get(j).unwrap_or(1) {
+                continue;
+            }
+            let f = fs.app_func.try_get(i).unwrap_or(0);
+            // Each argument is at most 64 bits wide, the limit of an equality
+            // circuit, so compare them one by one and conjoin the answers.
+            let first = fs.first_arg.try_get(f).unwrap_or(0);
+            let arity = fs.arity.try_get(f).unwrap_or(0);
+            let start_i = fs.app_arg_start.try_get(i).unwrap_or(0);
+            let start_j = fs.app_arg_start.try_get(j).unwrap_or(0);
+            let mut offset: u64 = 0;
+            let mut same_args = truth(in ctx);
+            for k in 0..arity {
+                let arg_width = fs.arg_width.try_get(wrapping_add(first, k)).unwrap_or(0);
+                let arg_i = copy_range(in fs.arg_wires, wrapping_add(start_i, offset), arg_width);
+                let arg_j = copy_range(in fs.arg_wires, wrapping_add(start_j, offset), arg_width);
+                let equal = predicate(inout ctx.g, in arg_i, in arg_j, false)?;
+                same_args = lit_and(inout ctx, same_args, equal)?;
+                offset = wrapping_add(offset, arg_width);
+            }
+            let width = fs.result_width.try_get(f).unwrap_or(0);
+            let res_i = copy_range(
+                in fs.result_wires,
+                fs.app_result_start.try_get(i).unwrap_or(0),
+                width
+            );
+            let res_j = copy_range(
+                in fs.result_wires,
+                fs.app_result_start.try_get(j).unwrap_or(0),
+                width
+            );
+            let same_result = predicate(inout ctx.g, in res_i, in res_j, false)?;
+            let implied = lit_implies(inout ctx, same_args, same_result)?;
+            all = lit_and(inout ctx, all, implied)?;
+        }
+    }
+    Option::Some(all)
+}
+
+// ---- Validity queries ----------------------------------------------------
+
+// Does `goal` hold wherever the context's assumptions hold, for every
+// interpretation of the declared functions? Only a VALID answer is a proof.
+pub fn check(inout ctx: Context, in fs: Functions, in goal: Term, in limits: Limits) -> Outcome {
+    if goal.kind != KIND_BOOL {
+        return outcome(UNKNOWN, WHY_UNSUPPORTED);
+    }
+    if fs.overflowed {
+        return outcome(UNKNOWN, WHY_APPLICATION_LIMIT);
+    }
+    let congruent = match congruence(inout ctx, in fs) {
+        Option::Some(v) => v,
+        Option::None => return outcome(UNKNOWN, WHY_QUERY_TOO_LARGE),
+    };
+    let saved = ctx.assumed;
+    let joined = match lit_and(inout ctx, saved, congruent) {
+        Option::Some(v) => v,
+        Option::None => return outcome(UNKNOWN, WHY_QUERY_TOO_LARGE),
+    };
+    ctx.assumed = joined;
+    let status = prove_within(inout ctx, in goal, limits.max_gates, limits.proof_budget);
+    ctx.assumed = saved;
+    if status == PROVED {
+        outcome(VALID, WHY_NONE)
+    } else if status == REFUTED {
+        outcome(INVALID, WHY_NONE)
+    } else if status == TOO_LARGE {
+        outcome(UNKNOWN, WHY_QUERY_TOO_LARGE)
+    } else {
+        outcome(UNKNOWN, WHY_PROOF_BUDGET)
+    }
+}
+
+// ---- Bounded invariant inference -----------------------------------------
+
+pub const SHAPE_LE_CONST: u64 = 0;
+pub const SHAPE_GE_CONST: u64 = 1;
+pub const SHAPE_EQ_CONST: u64 = 2;
+pub const SHAPE_LE_VAR: u64 = 3;
+pub const SHAPE_LT_VAR: u64 = 4;
+pub const SHAPE_EQ_VAR: u64 = 5;
+pub const SHAPE_NE_VAR: u64 = 6;
+pub const SHAPE_FLAG_SET: u64 = 7;
+pub const SHAPE_FLAG_CLEAR: u64 = 8;
+
+// A finite qualifier set: each candidate is a shape over variable indices
+// of the loop state and, for the constant shapes, the low bits of a constant.
+pub struct Candidates {
+    shape: ChunkSeq[u64],
+    left: ChunkSeq[u64],
+    right: ChunkSeq[u64],
+    // Set when a candidate was refused for `max_qualifiers`.
+    truncated: bool,
+}
+
+pub fn candidates() -> Candidates {
+    Candidates {
+        shape: ChunkSeq::new[u64](),
+        left: ChunkSeq::new[u64](),
+        right: ChunkSeq::new[u64](),
+        truncated: false,
+    }
+}
+
+pub fn candidate_count(in c: Candidates) -> u64 {
+    c.shape.len()
+}
+
+fn add_candidate(inout c: Candidates, shape: u64, left: u64, right: u64, in limits: Limits) {
+    if c.shape.len() >= limits.max_qualifiers {
+        c.truncated = true;
+        return;
+    }
+    c.shape.push(shape);
+    c.left.push(left);
+    c.right.push(right);
+}
+
+// `var <= k`, `var >= k` and `var == k` for each constant, in that order.
+pub fn add_bounds(inout c: Candidates, var: u64, in constants: ChunkSeq[u64], in limits: Limits) {
+    for i in 0..constants.len() {
+        let k = constants.try_get(i).unwrap_or(0);
+        add_candidate(inout c, SHAPE_LE_CONST, var, k, in limits);
+        add_candidate(inout c, SHAPE_GE_CONST, var, k, in limits);
+        add_candidate(inout c, SHAPE_EQ_CONST, var, k, in limits);
+    }
+}
+
+// `a <= b`, `a < b`, `a == b` and `a != b`.
+pub fn add_relations(inout c: Candidates, a: u64, b: u64, in limits: Limits) {
+    add_candidate(inout c, SHAPE_LE_VAR, a, b, in limits);
+    add_candidate(inout c, SHAPE_LT_VAR, a, b, in limits);
+    add_candidate(inout c, SHAPE_EQ_VAR, a, b, in limits);
+    add_candidate(inout c, SHAPE_NE_VAR, a, b, in limits);
+}
+
+// `flag` and `!flag` for a Boolean state variable.
+pub fn add_flag(inout c: Candidates, flag: u64, in limits: Limits) {
+    add_candidate(inout c, SHAPE_FLAG_SET, flag, 0, in limits);
+    add_candidate(inout c, SHAPE_FLAG_CLEAR, flag, 0, in limits);
+}
+
+fn compare(inout ctx: Context, op: Op, in vars: TermList, left: u64, right: u64) -> Option[Term] {
+    let a = list_get(in vars, left)?;
+    let b = list_get(in vars, right)?;
+    binary(inout ctx, op, in a, in b)
+}
+
+fn against_constant(
+    inout ctx: Context,
+    op: Op,
+    in vars: TermList,
+    left: u64,
+    k: u64
+) -> Option[Term] {
+    let a = list_get(in vars, left)?;
+    let b = constant(in ctx, a.kind, a.bits.len(), k)?;
+    binary(inout ctx, op, in a, in b)
+}
+
+// Candidate `index` over the state `vars`. None when it does not apply to
+// the sorts of the variables it names.
+pub fn instantiate(
+    inout ctx: Context,
+    in c: Candidates,
+    index: u64,
+    in vars: TermList
+) -> Option[Term] {
+    let shape = c.shape.try_get(index)?;
+    let left = c.left.try_get(index)?;
+    let right = c.right.try_get(index)?;
+    if shape == SHAPE_LE_CONST {
+        return against_constant(inout ctx, Op::TermLe, in vars, left, right);
+    }
+    if shape == SHAPE_GE_CONST {
+        return against_constant(inout ctx, Op::TermGe, in vars, left, right);
+    }
+    if shape == SHAPE_EQ_CONST {
+        return against_constant(inout ctx, Op::TermEq, in vars, left, right);
+    }
+    if shape == SHAPE_LE_VAR {
+        return compare(inout ctx, Op::TermLe, in vars, left, right);
+    }
+    if shape == SHAPE_LT_VAR {
+        return compare(inout ctx, Op::TermLt, in vars, left, right);
+    }
+    if shape == SHAPE_EQ_VAR {
+        return compare(inout ctx, Op::TermEq, in vars, left, right);
+    }
+    if shape == SHAPE_NE_VAR {
+        return compare(inout ctx, Op::TermNe, in vars, left, right);
+    }
+    if shape == SHAPE_FLAG_SET {
+        let flag = list_get(in vars, left)?;
+        if flag.kind != KIND_BOOL {
+            return Option::None;
+        }
+        return Option::Some(flag);
+    }
+    if shape == SHAPE_FLAG_CLEAR {
+        let flag = list_get(in vars, left)?;
+        return logical_not(in flag);
+    }
+    Option::None
+}
+
+pub const INFERRING: u64 = 0;
+pub const CONVERGED: u64 = 1;
+pub const GAVE_UP: u64 = 2;
+
+pub struct Inference {
+    alive: ChunkSeq[u64],
+    rounds: u64,
+    changed: bool,
+    status: u64,
+    why: u64,
+}
+
+// Start with every candidate alive. A set that `candidates` truncated is
+// already exhausted: its invariant could silently miss a needed qualifier.
+pub fn inference(in c: Candidates, in limits: Limits) -> Inference {
+    let mut alive = ChunkSeq::new[u64]();
+    alive.resize(c.shape.len(), 1);
+    let truncated = c.truncated;
+    Inference {
+        alive: alive,
+        rounds: 0,
+        changed: true,
+        status: if truncated { GAVE_UP } else { INFERRING },
+        why: if truncated {
+            WHY_QUALIFIER_LIMIT
+        } else {
+            WHY_NONE
+        },
+    }
+}
+
+pub fn is_alive(in inf: Inference, index: u64) -> bool {
+    inf.alive.try_get(index).unwrap_or(0) == 1
+}
+
+pub fn alive_count(in inf: Inference) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..inf.alive.len() {
+        if inf.alive.try_get(i).unwrap_or(0) == 1 {
+            n = wrapping_add(n, 1);
+        }
+    }
+    n
+}
+
+pub fn retire(inout inf: Inference, index: u64) {
+    if inf.alive.try_get(index).unwrap_or(0) == 1 {
+        let cleared = inf.alive.try_set(index, 0);
+        inf.changed = true;
+    }
+}
+
+// Whether another round must run. Call once before each round: it closes the
+// inference when the previous round retired nothing (CONVERGED) or when the
+// round limit is spent (GAVE_UP).
+pub fn next_round(inout inf: Inference, in limits: Limits) -> bool {
+    if inf.status != INFERRING {
+        return false;
+    }
+    if !inf.changed {
+        inf.status = CONVERGED;
+        return false;
+    }
+    if inf.rounds >= limits.max_rounds {
+        inf.status = GAVE_UP;
+        inf.why = WHY_ROUND_LIMIT;
+        return false;
+    }
+    inf.rounds = wrapping_add(inf.rounds, 1);
+    inf.changed = false;
+    true
+}
+
+// Retire every alive candidate that the context's assumptions do not prove
+// over `vars`. At loop entry `vars` is the entry state; in a round it is the
+// state after the body, run from a pre-state that `assume_alive` constrained.
+// A candidate retired on UNKNOWN only weakens the result. The answer is how
+// many were retired.
+pub fn retire_unproved(
+    inout inf: Inference,
+    inout ctx: Context,
+    in fs: Functions,
+    in c: Candidates,
+    in vars: TermList,
+    in limits: Limits
+) -> u64 {
+    let mut retired: u64 = 0;
+    for i in 0..c.shape.len() {
+        if !is_alive(in inf, i) {
+            continue;
+        }
+        let proved = match instantiate(inout ctx, in c, i, in vars) {
+            Option::Some(q) => admits(check(inout ctx, in fs, in q, in limits)),
+            Option::None => false,
+        };
+        if !proved {
+            retire(inout inf, i);
+            retired = wrapping_add(retired, 1);
+        }
+    }
+    retired
+}
+
+// Assume every alive candidate over `vars`: the loop-head fact of a round,
+// and the fact after the loop exits.
+pub fn assume_alive(
+    inout inf: Inference,
+    inout ctx: Context,
+    in c: Candidates,
+    in vars: TermList
+) -> bool {
+    for i in 0..c.shape.len() {
+        if !is_alive(in inf, i) {
+            continue;
+        }
+        let q = match instantiate(inout ctx, in c, i, in vars) {
+            Option::Some(v) => v,
+            Option::None => {
+                retire(inout inf, i);
+                continue;
+            },
+        };
+        let wire = match holds(inout ctx, in q) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !assume_literal(inout ctx, wire) {
+            return false;
+        }
+    }
+    true
+}
+
+// VALID once the rounds converged, UNKNOWN with the exhausted limit before.
+pub fn conclude(in inf: Inference) -> Outcome {
+    if inf.status == CONVERGED {
+        outcome(VALID, WHY_NONE)
+    } else {
+        outcome(UNKNOWN, inf.why)
+    }
+}
+
+test {
+    const WIDTH: u64 = 8;
+    const LOOP_BOUND_CONSTANT: u64 = 10;
+
+    fn start() -> Option[Context] {
+        context(DEFAULT_INPUT_BITS)
+    }
+
+    fn word(inout ctx: Context) -> Term {
+        match fresh(inout ctx, KIND_UNSIGNED, WIDTH) {
+            Option::Some(v) => v,
+            Option::None => boolean(in ctx, false),
+        }
+    }
+
+    fn num(in ctx: Context, value: u64) -> Term {
+        match constant(in ctx, KIND_UNSIGNED, WIDTH, value) {
+            Option::Some(v) => v,
+            Option::None => boolean(in ctx, false),
+        }
+    }
+
+    fn rel(inout ctx: Context, op: Op, in a: Term, in b: Term) -> Term {
+        match binary(inout ctx, op, in a, in b) {
+            Option::Some(v) => v,
+            Option::None => boolean(in ctx, false),
+        }
+    }
+
+    fn one_argument(in t: Term) -> TermList {
+        let mut args = term_list();
+        list_push(inout args, in t);
+        args
+    }
+
+    fn test_equal_arguments_give_equal_results() -> bool {
+        let limits = default_limits();
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let mut fs = functions();
+        let mut sig = term_list();
+        let x = word(inout ctx);
+        let y = word(inout ctx);
+        list_push(inout sig, in x);
+        let f = match declare(inout fs, in sig, KIND_UNSIGNED, WIDTH) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let fx = match apply(inout ctx, inout fs, f, in one_argument(in x), in limits) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let fy = match apply(inout ctx, inout fs, f, in one_argument(in y), in limits) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let same_result = rel(inout ctx, Op::TermEq, in fx, in fy);
+        // Different arguments may give different results.
+        if check(inout ctx, in fs, in same_result, in limits).verdict != INVALID {
+            return false;
+        }
+        let same_argument = rel(inout ctx, Op::TermEq, in x, in y);
+        let same_wire = match holds(inout ctx, in same_argument) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !assume_literal(inout ctx, same_wire) {
+            return false;
+        }
+        admits(check(inout ctx, in fs, in same_result, in limits))
+    }
+
+    fn assume_equal(inout ctx: Context, in a: Term, in b: Term) -> bool {
+        let same = rel(inout ctx, Op::TermEq, in a, in b);
+        let wire = match holds(inout ctx, in same) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        assume_literal(inout ctx, wire)
+    }
+
+    fn wide_word(inout ctx: Context) -> Term {
+        match fresh(inout ctx, KIND_UNSIGNED, MAX_TERM_WIDTH) {
+            Option::Some(v) => v,
+            Option::None => boolean(in ctx, false),
+        }
+    }
+
+    fn pair(in a: Term, in b: Term) -> TermList {
+        let mut args = term_list();
+        list_push(inout args, in a);
+        list_push(inout args, in b);
+        args
+    }
+
+    // Two 64-bit arguments are 128 bits of equality, wider than one circuit.
+    fn test_wide_signatures_compare_each_argument() -> bool {
+        let limits = default_limits();
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let mut fs = functions();
+        let x = wide_word(inout ctx);
+        let y = wide_word(inout ctx);
+        let x2 = wide_word(inout ctx);
+        let y2 = wide_word(inout ctx);
+        let f = match declare(inout fs, in pair(in x, in y), KIND_UNSIGNED, WIDTH) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let first = match apply(inout ctx, inout fs, f, in pair(in x, in y), in limits) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let copy = match apply(inout ctx, inout fs, f, in pair(in x2, in y2), in limits) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let same_result = rel(inout ctx, Op::TermEq, in first, in copy);
+        // Unequal arguments: the results may differ.
+        if check(inout ctx, in fs, in same_result, in limits).verdict != INVALID {
+            return false;
+        }
+        // Only one argument matches: still no congruence.
+        if !assume_equal(inout ctx, in x, in x2) {
+            return false;
+        }
+        if check(inout ctx, in fs, in same_result, in limits).verdict != INVALID {
+            return false;
+        }
+        if !assume_equal(inout ctx, in y, in y2) {
+            return false;
+        }
+        admits(check(inout ctx, in fs, in same_result, in limits))
+    }
+
+    fn test_identical_applications_share_one_result() -> bool {
+        let limits = default_limits();
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let mut fs = functions();
+        let mut sig = term_list();
+        let x = word(inout ctx);
+        list_push(inout sig, in x);
+        let f = match declare(inout fs, in sig, KIND_UNSIGNED, WIDTH) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let first = match apply(inout ctx, inout fs, f, in one_argument(in x), in limits) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let second = match apply(inout ctx, inout fs, f, in one_argument(in x), in limits) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let same = rel(inout ctx, Op::TermEq, in first, in second);
+        application_count(in fs) == 1 && admits(check(inout ctx, in fs, in same, in limits))
+    }
+
+    fn test_distinct_functions_are_unrelated() -> bool {
+        let limits = default_limits();
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let mut fs = functions();
+        let mut sig = term_list();
+        let x = word(inout ctx);
+        list_push(inout sig, in x);
+        let f = match declare(inout fs, in sig, KIND_UNSIGNED, WIDTH) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let g = match declare(inout fs, in sig, KIND_UNSIGNED, WIDTH) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let fx = match apply(inout ctx, inout fs, f, in one_argument(in x), in limits) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let gx = match apply(inout ctx, inout fs, g, in one_argument(in x), in limits) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let same = rel(inout ctx, Op::TermEq, in fx, in gx);
+        check(inout ctx, in fs, in same, in limits).verdict == INVALID
+    }
+
+    fn test_ill_sorted_applications_are_refused() -> bool {
+        let limits = default_limits();
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let mut fs = functions();
+        let mut sig = term_list();
+        let x = word(inout ctx);
+        list_push(inout sig, in x);
+        let f = match declare(inout fs, in sig, KIND_UNSIGNED, WIDTH) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        // No arguments, two arguments, an unknown function and a Boolean.
+        let none = term_list();
+        let mut two = term_list();
+        list_push(inout two, in x);
+        list_push(inout two, in x);
+        let flag = boolean(in ctx, true);
+        let wrong = one_argument(in flag);
+        let refused_arity = match apply(inout ctx, inout fs, f, in none, in limits) {
+            Option::Some(_) => false,
+            Option::None => true,
+        };
+        let refused_extra = match apply(inout ctx, inout fs, f, in two, in limits) {
+            Option::Some(_) => false,
+            Option::None => true,
+        };
+        let refused_function = match apply(
+            inout ctx,
+            inout fs,
+            7,
+            in one_argument(in x),
+            in limits
+        ) {
+            Option::Some(_) => false,
+            Option::None => true,
+        };
+        let refused_sort = match apply(inout ctx, inout fs, f, in wrong, in limits) {
+            Option::Some(_) => false,
+            Option::None => true,
+        };
+        refused_arity
+            && refused_extra
+            && refused_function
+            && refused_sort
+            && application_count(in fs) == 0
+    }
+
+    fn test_application_limit_rejects_every_later_query() -> bool {
+        let mut limits = default_limits();
+        limits.max_applications = 1;
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let mut fs = functions();
+        let mut sig = term_list();
+        let x = word(inout ctx);
+        let y = word(inout ctx);
+        list_push(inout sig, in x);
+        let f = match declare(inout fs, in sig, KIND_UNSIGNED, WIDTH) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let fx = match apply(inout ctx, inout fs, f, in one_argument(in x), in limits) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let second = match apply(inout ctx, inout fs, f, in one_argument(in y), in limits) {
+            Option::Some(_) => return false,
+            Option::None => true,
+        };
+        // A tautology is still rejected: the pipeline no longer models `fs`.
+        let tautology = rel(inout ctx, Op::TermEq, in fx, in fx);
+        let verdict = check(inout ctx, in fs, in tautology, in limits);
+        second && !admits(verdict) && verdict.why == WHY_APPLICATION_LIMIT
+    }
+
+    fn test_exhausted_work_limits_reject() -> bool {
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let fs = functions();
+        let x = word(inout ctx);
+        let y = word(inout ctx);
+        let forward = match binary(inout ctx, Op::TermWrapMul, in x, in y) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let backward = match binary(inout ctx, Op::TermWrapMul, in y, in x) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let commutes = rel(inout ctx, Op::TermEq, in forward, in backward);
+        let mut starved = default_limits();
+        starved.proof_budget = 1;
+        let starved_verdict = check(inout ctx, in fs, in commutes, in starved);
+        let mut small = default_limits();
+        small.max_gates = 1;
+        let small_verdict = check(inout ctx, in fs, in commutes, in small);
+        !admits(starved_verdict)
+            && starved_verdict.verdict == UNKNOWN
+            && starved_verdict.why == WHY_PROOF_BUDGET
+            && !admits(small_verdict)
+            && small_verdict.why == WHY_QUERY_TOO_LARGE
+    }
+
+    fn test_cheap_claims_are_decided_within_default_limits() -> bool {
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let fs = functions();
+        let x = word(inout ctx);
+        let y = word(inout ctx);
+        let masked = match binary(inout ctx, Op::TermBitAnd, in x, in y) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let below = rel(inout ctx, Op::TermLe, in masked, in x);
+        let above = rel(inout ctx, Op::TermGe, in masked, in x);
+        admits(check(inout ctx, in fs, in below, in default_limits()))
+            && check(inout ctx, in fs, in above, in default_limits()).verdict == INVALID
+    }
+
+    fn test_non_boolean_goal_is_unsupported() -> bool {
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let fs = functions();
+        let x = word(inout ctx);
+        let verdict = check(inout ctx, in fs, in x, in default_limits());
+        verdict.verdict == UNKNOWN && verdict.why == WHY_UNSUPPORTED
+    }
+
+    // `i = 0; while i < n { i = i + 1 }`: candidates include bounds on `i`
+    // and its relations to `n`. Only `i <= n` (and `i >= 0`) are inductive.
+    fn counter_state(in i: Term, in n: Term) -> TermList {
+        let mut vars = term_list();
+        list_push(inout vars, in i);
+        list_push(inout vars, in n);
+        vars
+    }
+
+    fn counter_candidates(in limits: Limits) -> Candidates {
+        let mut c = candidates();
+        let mut constants = ChunkSeq::new[u64]();
+        constants.push(0);
+        constants.push(LOOP_BOUND_CONSTANT);
+        add_bounds(inout c, 0, in constants, in limits);
+        add_relations(inout c, 0, 1, in limits);
+        c
+    }
+
+    // Entry: i = 0 and n is free.
+    fn retire_at_entry(
+        inout inf: Inference,
+        in fs: Functions,
+        in c: Candidates,
+        in limits: Limits
+    ) -> bool {
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let n = word(inout ctx);
+        let i = num(in ctx, 0);
+        let vars = counter_state(in i, in n);
+        retire_unproved(inout inf, inout ctx, in fs, in c, in vars, in limits);
+        true
+    }
+
+    // 0 when inference converges on `i <= n` and the exit facts hold, else the
+    // step that failed.
+    fn counter_inference() -> u64 {
+        let limits = default_limits();
+        let fs = functions();
+        let c = counter_candidates(in limits);
+        let mut inf = inference(in c, in limits);
+        if !retire_at_entry(inout inf, in fs, in c, in limits) {
+            return 1;
+        }
+        while next_round(inout inf, in limits) {
+            let mut ctx = match start() {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let n = word(inout ctx);
+            let i = word(inout ctx);
+            let pre = counter_state(in i, in n);
+            if !assume_alive(inout inf, inout ctx, in c, in pre) {
+                return 2;
+            }
+            let guard = rel(inout ctx, Op::TermLt, in i, in n);
+            let guard_wire = match holds(inout ctx, in guard) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            if !assume_literal(inout ctx, guard_wire) {
+                return 3;
+            }
+            let one = num(in ctx, 1);
+            let next = match binary(inout ctx, Op::TermAdd, in i, in one) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let post = counter_state(in next, in n);
+            retire_unproved(inout inf, inout ctx, in fs, in c, in post, in limits);
+        }
+        if !admits(conclude(in inf)) {
+            return 4;
+        }
+        // At exit `!(i < n)` plus the invariant forces `i == n`; the
+        // candidate set cannot prove a false exit value.
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let n = word(inout ctx);
+        let i = word(inout ctx);
+        let exit = counter_state(in i, in n);
+        if !assume_alive(inout inf, inout ctx, in c, in exit) {
+            return 5;
+        }
+        let guard = rel(inout ctx, Op::TermLt, in i, in n);
+        let not_guard = match logical_not(in guard) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let not_guard_wire = match holds(inout ctx, in not_guard) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !assume_literal(inout ctx, not_guard_wire) {
+            return 6;
+        }
+        let at_bound = rel(inout ctx, Op::TermEq, in i, in n);
+        let one = num(in ctx, 1);
+        let past = match binary(inout ctx, Op::TermWrapAdd, in n, in one) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let beyond = rel(inout ctx, Op::TermEq, in i, in past);
+        if !admits(check(inout ctx, in fs, in at_bound, in limits)) {
+            return 7;
+        }
+        if check(inout ctx, in fs, in beyond, in limits).verdict != INVALID {
+            return 8;
+        }
+        // Candidate 0 is `i <= 0`, which the first iteration breaks.
+        if is_alive(in inf, 0) {
+            return 9;
+        }
+        0
+    }
+
+    fn test_inference_finds_the_counter_invariant() -> bool {
+        counter_inference() == 0
+    }
+
+    fn test_candidate_limit_rejects_instead_of_truncating() -> bool {
+        let mut limits = default_limits();
+        limits.max_qualifiers = 3;
+        let c = counter_candidates(in limits);
+        let mut inf = inference(in c, in limits);
+        let verdict = conclude(in inf);
+        candidate_count(in c) == 3
+            && !next_round(inout inf, in limits)
+            && !admits(verdict)
+            && verdict.why == WHY_QUALIFIER_LIMIT
+    }
+
+    fn test_round_limit_rejects_unfinished_inference() -> bool {
+        let mut limits = default_limits();
+        limits.max_rounds = 1;
+        let mut c = candidates();
+        add_relations(inout c, 0, 1, in limits);
+        let mut inf = inference(in c, in limits);
+        if !next_round(inout inf, in limits) {
+            return false;
+        }
+        retire(inout inf, 0);
+        let more = next_round(inout inf, in limits);
+        let verdict = conclude(in inf);
+        !more && !admits(verdict) && verdict.why == WHY_ROUND_LIMIT
+    }
+
+    fn test_candidates_over_ill_sorted_variables_retire() -> bool {
+        let limits = default_limits();
+        let fs = functions();
+        let mut c = candidates();
+        add_flag(inout c, 0, in limits);
+        let mut inf = inference(in c, in limits);
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        // Variable 0 is a word, so the flag candidates do not apply.
+        let x = word(inout ctx);
+        let mut vars = term_list();
+        list_push(inout vars, in x);
+        let retired = retire_unproved(inout inf, inout ctx, in fs, in c, in vars, in limits);
+        retired == 2 && alive_count(in inf) == 0
+    }
+}
