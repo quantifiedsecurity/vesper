@@ -1,9 +1,14 @@
-use @vesper/ast::{Ast, ExprNode, EX_NAME, EX_CALL, EX_UNARY, EX_BINARY, expr_at, list_len, none};
+use @vesper/ast::{
+    Ast, ExprNode, EX_NAME, EX_CALL, EX_UNARY, EX_BINARY, expr_at, list_at, list_len, none,
+    GHOST_LET_OPERATOR
+};
+use @vesper/check-data::types::{TyPass};
 use @vesper/check-data::util::{n32};
 use self::modal_flow::{EX_INDEX, EX_TRY, EX_ASSIGN, EX_HANDLE, EX_LOOP, EX_FOR};
 use self::linear::{WRAPPING_ADD, WRAPPING_SUB, WRAPPING_MUL};
 use self::modes_4axis::{symbol};
-use self::unknown_types::{fn_node};
+use self::unknown_types::{fn_node, param_node};
+use self::ghost::{erased, marked};
 use self::modal_resolve::{function_named};
 
 pub fn intrinsic(in a: Ast, name: u32) -> bool {
@@ -22,6 +27,46 @@ pub fn pure_signature(in a: Ast, id: u32) -> bool {
         return row.tail == none() && list_len(in a, row.instances) == 0;
     }
     true
+}
+
+// A function whose result is erased but whose body is runtime code: it writes
+// a caller place (`inout`/`out`) or carries effects, so only its result is
+// ghost and the body is checked as ordinary code (§3.4: the ban on runtime
+// effects covers erased computations, not a runtime function that returns a
+// ghost value, #8176).
+pub fn ghost_result_of_runtime(in a: Ast, id: u32) -> bool {
+    let f = fn_node(in a, id);
+    if f.body == none() || !erased(in a, f.result) {
+        return false;
+    }
+    if !pure_signature(in a, id) {
+        return true;
+    }
+    for j in 0..list_len(in a, f.params) {
+        let p = param_node(in a, list_at(in a, f.params, j));
+        if (p.pass == TyPass::Inout || p.pass == TyPass::Out) && !erased(in a, p.ty) {
+            return true;
+        }
+    }
+    false
+}
+
+// `value` is `ghost <call>` of a runtime function that returns a ghost value:
+// the call runs, only the pattern bound to its result is ghost (#8176).
+pub fn runtime_ghost_call(in a: Ast, value: u32) -> bool {
+    if !marked(in a, value, GHOST_LET_OPERATOR) {
+        return false;
+    }
+    let call = expr_at(in a, expr_at(in a, value).b);
+    if call.kind != EX_CALL {
+        return false;
+    }
+    let target = expr_at(in a, call.a);
+    if target.kind != EX_NAME {
+        return false;
+    }
+    let f = function_named(in a, target.a);
+    f != none() && ghost_result_of_runtime(in a, f)
 }
 
 // Only total, acyclic calls can disappear. Check transitively, including

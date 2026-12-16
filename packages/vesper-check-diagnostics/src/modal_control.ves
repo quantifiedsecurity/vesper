@@ -1,6 +1,6 @@
 use @vesper/ast::{
-    Ast, GHOST_EXPR_OPERATOR, expr_at, list_at, list_len, ExprNode, GHOST_LET_OPERATOR,
-    PAT_CONSTRUCTOR, type_at, TYPE_NAMED, pat_at
+    Ast, GHOST_EXPR_OPERATOR, EX_CALL, none, expr_at, list_at, list_len, ExprNode,
+    GHOST_LET_OPERATOR, PAT_CONSTRUCTOR, type_at, TYPE_NAMED, pat_at
 };
 use @vesper/front::parse::{MODE_LIFO_BIT};
 use @vesper/check-data::types::{TyPass};
@@ -10,6 +10,7 @@ use @vesper/check-data::util::{u64_at};
 use self::modal_usage::{leave};
 use self::modal_flow::{visit};
 use self::ghost::{marked};
+use self::ghost_purity::{runtime_ghost_call};
 use self::modes_4axis::{annotation};
 use self::modal_patterns::{PAT_BIND, pattern};
 use self::modal_state::{Value, Flow, fail, plain, typed};
@@ -28,7 +29,24 @@ pub fn block(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNode, ghost: 
         let outer = s.closed_ghost;
         s.closed_ghost = outer || (!binding && marked(in a, st.value, GHOST_EXPR_OPERATOR));
         let proof = ghost || s.closed_ghost || marked(in a, st.value, GHOST_LET_OPERATOR);
-        let mut v = visit(in a, in g, inout s, st.value, proof, TyPass::Sink);
+        // `let ghost P = f(..)` of a runtime function runs the call; only `P` is ghost.
+        let runs = !ghost && !s.closed_ghost && runtime_ghost_call(in a, st.value);
+        let saved_start = s.ghost_call_start;
+        let saved_end = s.ghost_call_end;
+        s.ghost_call_start = none();
+        s.ghost_call_end = none();
+        if runs {
+            let c = expr_at(in a, expr_at(in a, st.value).b);
+            s.ghost_call_start = c.start;
+            s.ghost_call_end = c.end;
+        } else if !binding && !proof && expr_at(in a, st.value).kind == EX_CALL {
+            let c = expr_at(in a, st.value);
+            s.ghost_call_start = c.start;
+            s.ghost_call_end = c.end;
+        }
+        let mut v = visit(in a, in g, inout s, st.value, proof && !runs, TyPass::Sink);
+        s.ghost_call_start = saved_start;
+        s.ghost_call_end = saved_end;
         s.closed_ghost = outer;
         if s.returned {
             break;
@@ -64,7 +82,7 @@ pub fn block(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNode, ghost: 
     let v = if s.returned {
         plain(0)
     } else {
-        visit(in a, in g, inout s, e.b, ghost, TyPass::Sink)
+        visit(in a, in g, inout s, e.b, ghost || e.b == s.ghost_tail, TyPass::Sink)
     };
     if s.stack.len() != 0 && u64_at(in s.stack, wrapping_sub(s.stack.len(), 1)) >= mark {
         fail(inout s, GateReason::Lifo, e);

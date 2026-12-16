@@ -18,11 +18,13 @@ use @vesper/ast::generators::{
     EX_ASSIGN, EX_RETURN, EX_INDEX, EX_STRUCT, EX_MATCH, INFERRED_TYPE, PAT_BIND, PAT_TUPLE,
     PAT_WILD, STMT_LET, EX_CLOSURE, EX_TRY
 };
-use @vesper/ast::{EX_TUPLE};
+use @vesper/ast::{EX_TUPLE, GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR};
 use @vesper/check-collect::{word32};
 use @vesper/check-collect::codes::{I_FN};
 use @vesper/check-data::names::{PULSE_SCOPE};
 use self::pact_ast::{NO_BUILTINS};
+use self::ghost::{marked, erased};
+use self::ghost_purity::{runtime_ghost_call};
 use @vesper/ast::lower::{fold_integer_suffix_kind};
 use @vesper/check-data::types::{TyPass};
 use @vesper-std/arena::{idx_from_raw};
@@ -2457,6 +2459,34 @@ fn block_value(
             }
             continue;
         }
+        // Ghost statements are about no runtime value. `let ghost P = f(..)` of a
+        // runtime function still runs the call (#8176).
+        if marked(in a, stmt.value, GHOST_EXPR_OPERATOR)
+            || (marked(in a, stmt.value, GHOST_LET_OPERATOR)
+                && !runtime_ghost_call(in a, stmt.value))
+        {
+            // Skipped for what it computes, not for what it demands: a call to a
+            // function with a contract inside it still owes its obligations.
+            let site = expr_at(in a, stmt.value);
+            if obligation_within(in a, site.start, site.end)
+                || (stmt.kind == STMT_LET && refined_type(in a, stmt.ty))
+            {
+                return unknown();
+            }
+            continue;
+        }
+        if runtime_ghost_call(in a, stmt.value) {
+            // The ghost result is not modeled, so a refined binding of it cannot be proved.
+            if stmt.kind == STMT_LET && refined_type(in a, stmt.ty) {
+                return unknown();
+            }
+            let call = expr_at(in a, stmt.value).b;
+            let _ = evaluate(in a, inout p, inout fr, in entry, call, unknown_shape(), depth);
+            if p.declined {
+                return unknown();
+            }
+            continue;
+        }
         if stmt.kind != STMT_LET {
             let v = evaluate(in a, inout p, inout fr, in entry, stmt.value, unknown_shape(), depth);
             if p.declined {
@@ -2622,6 +2652,16 @@ fn call_value(
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
+        // A ghost parameter has no runtime value to prove anything about.
+        if erased(in a, pm.ty) {
+            let site = expr_at(in a, arg.expr);
+            if obligation_within(in a, site.start, site.end) {
+                return unknown();
+            }
+            old.push(Local { name: pm.name, val: unit() });
+            moved.push(false);
+            continue;
+        }
         let s = type_shape(in a, before(in a, pm.ty));
         if !supported(s)
             || pm.pass != arg.pass
@@ -2748,7 +2788,7 @@ fn call_value(
             }
         }
     }
-    if unit_type(in a, f.result) {
+    if unit_type(in a, f.result) || erased(in a, f.result) {
         return unit();
     }
     let result = fresh_typed(in a, inout p, f.result, 0);
@@ -3294,6 +3334,39 @@ fn refined_signature(in a: Ast, f: FnNode) -> bool {
                 || before(in a, pm.ty) != pm.ty
             {
                 return true;
+            }
+        }
+    }
+    false
+}
+
+// A call of a function with a source contract, or a refined local, inside
+// `start..end`: code the prover skips must owe nothing.
+fn obligation_within(in a: Ast, start: u32, end: u32) -> bool {
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind != EX_CALL || e.start < start || e.end > end {
+            continue;
+        }
+        let callee = expr_at(in a, e.a);
+        if callee.kind != EX_NAME {
+            continue;
+        }
+        for j in 0..a.fns.len() {
+            if let Option::Some(g) = a.fns.at(j) {
+                if g.name == callee.a && refined_signature(in a, g) {
+                    return true;
+                }
+            }
+        }
+    }
+    for i in 0..a.stmts.len() {
+        if let Option::Some(stmt) = a.stmts.get(idx_from_raw[StmtNode](wrapping_u32(i))) {
+            if stmt.kind == STMT_LET && refined_type(in a, stmt.ty) {
+                let site = expr_at(in a, stmt.value);
+                if site.start >= start && site.end <= end {
+                    return true;
+                }
             }
         }
     }

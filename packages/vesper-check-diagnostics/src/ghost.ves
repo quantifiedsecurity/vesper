@@ -1,9 +1,9 @@
 use @vesper/ast::{
     Ast, EX_BLOCK, EX_CALL, EX_UNARY, EX_BINARY, MODE_SPEC_TYPE_NAME, GHOST_EXPR_OPERATOR, expr_at,
     list_at, list_len, none, ArgNode, ExprNode, TypeNode, GHOST_ARG_OPERATOR, GHOST_DECL_NAME,
-    GHOST_INDEX_BOUND_NAME, GHOST_LET_OPERATOR, ast_clone_in_heap, TYPE_FUNCTION
+    GHOST_INDEX_BOUND_NAME, GHOST_LET_OPERATOR, ast_clone_in_heap, TYPE_FUNCTION, StmtNode
 };
-use self::unknown_types::{param_node, stmt_node};
+use self::unknown_types::{param_node, stmt_node, fn_node};
 use @vesper/check-data::util::{n32, u32_at};
 use @vesper/ast::merge::{reachable_module};
 use @vesper-std/arena::{idx_from_raw};
@@ -13,16 +13,27 @@ use self::modes_4axis::{ERASED, symbol, has_indices, needs_capsule, annotation};
 use self::ghost_indices::{project_indices};
 use self::capsule::{capsule_prelude, representation, transfer};
 use self::ghost_items::{kept_fields, erase_items};
+use self::ghost_purity::{ghost_result_of_runtime, runtime_ghost_call};
 
 // Build two projections of the same syntax tree. The proof projection
 // retains all obligations for ordinary type, effect and ownership checking.
 // Only the runtime projection may supply the executable lowering.
 
 pub const EX_STRUCT: u8 = 4;
+const STMT_EXPR: u8 = 2;
 pub const PAIR_WORDS: u64 = 2;
 pub fn marked(in a: Ast, e: u32, in op: Str) -> bool {
     let ex = expr_at(in a, e);
     ex.kind == EX_UNARY && ex.a == symbol(in a, op)
+}
+
+fn contains(in ids: ChunkSeq[u32], id: u32) -> bool {
+    for i in 0..ids.len() {
+        if ids.try_get(i) == Option::Some(id) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn erased(in a: Ast, ty: u32) -> bool {
@@ -91,14 +102,36 @@ pub fn project(in a: Ast, end: u64, runtime: bool) -> Ast {
     if runtime {
         erase_items(in a, inout b);
     }
+    // The bodies of runtime functions that return a ghost value lose their tail.
+    let mut ghost_bodies = ChunkSeq::new[u32]();
+    if runtime {
+        for i in 0..a.fns.len() {
+            if ghost_result_of_runtime(in a, n32(i)) {
+                ghost_bodies.push(fn_node(in a, n32(i)).body);
+            }
+        }
+    }
     for i in 0..a.exprs.len() {
         let mut e = stripped(in a, n32(i), runtime);
+        if runtime && e.kind == EX_BLOCK && contains(in ghost_bodies, n32(i)) {
+            e.b = none();
+        }
         if runtime && e.kind == EX_BLOCK {
             let mut ids = ChunkSeq::new[u32]();
             for j in 0..list_len(in a, e.a) {
                 let id = list_at(in a, e.a, j);
-                let v = stmt_node(in a, id).value;
-                if !marked(in a, v, GHOST_LET_OPERATOR) && !marked(in a, v, GHOST_EXPR_OPERATOR) {
+                let st = stmt_node(in a, id);
+                let v = st.value;
+                if runtime_ghost_call(in a, v) {
+                    // The call stays, as a statement; its ghost result is dropped.
+                    b.stmts.set(
+                        idx_from_raw[StmtNode](id),
+                        StmtNode { kind: STMT_EXPR, pat: 0, ty: 0, value: v, mutable: false }
+                    );
+                    ids.push(id);
+                } else if !marked(in a, v, GHOST_LET_OPERATOR)
+                    && !marked(in a, v, GHOST_EXPR_OPERATOR)
+                {
                     ids.push(id);
                 }
             }
