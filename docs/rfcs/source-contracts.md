@@ -194,6 +194,37 @@ the pipeline does not depend on how the body is evaluated.
 The default proof budget is 131,072. The 16,384 of plain `prove` leaves even
 `i < n => i + 1 <= n` over two free `u8` words unknown.
 
+## Surface forms of §4.5 (#8152)
+
+Three spellings from the manuscript reach the proof pass by rewriting, so the
+solver, the call-site obligations and the erasure that follows all stay the
+ones above. `refine_surface.ves` runs on a clone before the refinement gate:
+
+- `T is lo..=hi` becomes `{ v: T | v >= lo && v <= hi }`. A bound is an
+  integer literal, possibly negative, or a primitive limit such as `u64::MAX`
+  or `i8::MIN`. The form is accepted wherever a type is: parameters, results,
+  `let` annotations and `type` aliases (`type Port = u16 is 1..=65535;`).
+- `fn f(a: T, b: U) where P, Q` conjoins `P && Q` to the precondition of the
+  first parameter passed by value or `inout`. A parameter predicate may name
+  every other parameter and a call checks all of them against one snapshot of
+  the arguments, so `where a < b` relates two parameters. A function without a
+  value parameter, or a generic one, keeps the E1599 answer.
+- A refined alias (`type Small = { v: u8 | v < 10 };`) is expanded in the
+  erased copy, so a parameter, result or `let` of that type checks and a
+  strong update through it (`inout x: Small ~> { v: u8 | v == x +% 1 }`) is
+  proved. Aliases of unrefined types still decline with `type-validity`.
+
+- Predicates may name `usize` and `isize` (modelled at 64 bits, the width of
+  every natively built target today) and module constants with an integer
+  value (`const MAX_LEN: u64 = 4096;`), including as range bounds
+  (`n: usize is 1..=MAX_LEN`).
+
+`ensures` is not rewritten: `@vesper/verify-source` reads `requires` and
+`ensures` from the signature, proves them (the result is `result`, the entry
+value `old(x)`) and erases them before the checker runs. Type-level index
+strong updates (`Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]`) and
+non-literal pattern refinements are not implemented.
+
 ## Self-hosted diagnostics
 
 The portable `@vesper/check-diagnostics` package has no process capability.

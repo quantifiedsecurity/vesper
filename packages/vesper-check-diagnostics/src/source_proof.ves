@@ -68,6 +68,10 @@ const WRAP_MINUS_ASSIGN: Str = "-%=";
 const WRAP_TIMES_ASSIGN: Str = "*%=";
 const BOOL_NAME: Str = "bool";
 const U8_NAME: Str = "u8";
+// Pointer-sized integers are modelled at 64 bits, the width of every target
+// that Stage 2 builds natively today.
+const USIZE_NAME: Str = "usize";
+const ISIZE_NAME: Str = "isize";
 const U16_NAME: Str = "u16";
 const U32_NAME: Str = "u32";
 const U64_NAME: Str = "u64";
@@ -251,7 +255,7 @@ fn spelled_shape(in a: Ast, sym: u32) -> Shape {
     if named(in a, sym, in U32_NAME) {
         return integer(KIND_UNSIGNED, SINGLE_BITS);
     }
-    if named(in a, sym, in U64_NAME) {
+    if named(in a, sym, in U64_NAME) || named(in a, sym, in USIZE_NAME) {
         return integer(KIND_UNSIGNED, DOUBLE_BITS);
     }
     if named(in a, sym, in I8_NAME) {
@@ -263,7 +267,7 @@ fn spelled_shape(in a: Ast, sym: u32) -> Shape {
     if named(in a, sym, in I32_NAME) {
         return integer(KIND_SIGNED, SINGLE_BITS);
     }
-    if named(in a, sym, in I64_NAME) {
+    if named(in a, sym, in I64_NAME) || named(in a, sym, in ISIZE_NAME) {
         return integer(KIND_SIGNED, DOUBLE_BITS);
     }
     unknown_shape()
@@ -1871,6 +1875,47 @@ fn place_shape(
     unknown_shape()
 }
 
+// The value of a module constant with an integer value, which a predicate may
+// name like a literal. A typed constant's use is lowered to a call of its
+// `const$NAME` function, so the constant is found by that function's name.
+fn constant_term(in a: Ast, inout p: Prover, e: ExprNode, want: Shape) -> Option[Term] {
+    let callee = expr_at(in a, e.a);
+    if callee.kind != EX_NAME || list_len(in a, e.c) != 0 {
+        return Option::None;
+    }
+    for i in 0..a.constants.len() {
+        let c = a.constants.try_get(i)?;
+        let getter = a.fns.get(idx_from_raw[FnNode](c.function))?;
+        if getter.name != callee.a {
+            continue;
+        }
+        if c.literal == none() || lit_at(in a, c.literal).kind != LIT_INT {
+            return Option::None;
+        }
+        let value = ExprNode {
+            kind: EX_LITERAL,
+            start: e.start,
+            end: e.end,
+            a: c.literal,
+            b: none(),
+            c: none(),
+            d: none(),
+            e: none()
+        };
+        let declared = type_shape(in a, c.ty);
+        let s = if typed(declared) { declared } else { want };
+        let v = fit(inout p, literal_value(in a, value), s);
+        return term_of(in p, v);
+    }
+    Option::None
+}
+
+// Whether `sym` is `usize` or `isize`, which model as 64-bit words but are
+// distinct types from `u64` and `i64`.
+fn pointer_sized(in a: Ast, sym: u32) -> bool {
+    named(in a, sym, in USIZE_NAME) || named(in a, sym, in ISIZE_NAME)
+}
+
 // A predicate over the binder and the entry values, as a term whose
 // definedness covers every checked operation in it.
 fn encode(
@@ -1893,6 +1938,14 @@ fn encode(
         if s.kind != KIND_UNSIGNED && s.kind != KIND_SIGNED {
             return Option::None;
         }
+        // A suffix names a type of its own: `1u64` does not bound a `usize`
+        // even though both model as 64-bit words.
+        if pred.ty != none()
+            && type_name(in a, pred.ty) != suffix
+            && (pointer_sized(in a, suffix) || pointer_sized(in a, type_name(in a, pred.ty)))
+        {
+            return Option::None;
+        }
         let inner = expr_at(in a, e.b);
         if inner.kind != EX_LITERAL {
             return Option::None;
@@ -1907,6 +1960,9 @@ fn encode(
         }
         let v = fit(inout p, literal_value(in a, e), want);
         return term_of(in p, v);
+    }
+    if e.kind == EX_CALL {
+        return constant_term(in a, inout p, e, want);
     }
     if e.kind == EX_NAME || e.kind == EX_FIELD || e.kind == EX_INDEX {
         return term_of(in p, place_value(in a, in p, in pred, value, in old, id));
@@ -2521,10 +2577,25 @@ fn within(f: FnNode, start: u32, end: u32) -> bool {
     start >= f.start && end <= f.end
 }
 
+// Whether any struct field or enum payload of the module has a predicate.
+fn module_refines_fields(in a: Ast) -> bool {
+    for i in 0..a.fields.len() {
+        if let Option::Some(f) = a.fields.at(i) {
+            if refined_type(in a, f.ty) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Rust verifies a function that has a contract of its own, calls one, or
 // binds a refined local. The others are not stepped at all.
 fn relevant(in a: Ast, f: FnNode) -> bool {
-    if refined_signature(in a, f) {
+    // Erasure drops a refined field's predicate everywhere, so every function
+    // that could build or change one is stepped (and declines what the prover
+    // cannot model, such as enum payloads).
+    if refined_signature(in a, f) || module_refines_fields(in a) {
         return true;
     }
     for i in 0..a.exprs.len() {
@@ -2693,6 +2764,68 @@ fn encode_ok(in a: Ast, inout p: Prover, in pred: Pred, v: Val, in entry: ChunkS
         Option::Some(_) => true,
         Option::None => false,
     }
+}
+
+fn mark_placed(inout placed: ChunkSeq[bool], node: u32) {
+    let _ = placed.try_set(widen_u64(node), true);
+}
+
+// Whether every refined type of the module sits where a proof reads it: a
+// parameter, a result, a `let` annotation or an alias declaration. Erasure
+// drops every predicate, so one anywhere else (a tuple element, a generic
+// argument, a field the prover does not model) would pass unchecked.
+pub fn refinements_placed(in a: Ast) -> bool {
+    let mut placed = ChunkSeq::new[bool]();
+    for _ in 0..a.types.len() {
+        placed.push(false);
+    }
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(alias) = a.type_aliases.at(i) {
+            // A generic parameter that spells an alias would be expanded as
+            // the alias: no scope is consulted.
+            for j in 0..a.generics.len() {
+                if let Option::Some(g) = a.generics.at(j) {
+                    if g.name == alias.name {
+                        return false;
+                    }
+                }
+            }
+            mark_placed(inout placed, alias.ty);
+        }
+    }
+    // Only the parameters of declared functions are proved: a closure's
+    // parameters share the arena but no proof reads them.
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            for j in 0..list_len(in a, f.params) {
+                if let Option::Some(pm) = a.params
+                    .get(idx_from_raw[ParamNode](list_at(in a, f.params, j)))
+                {
+                    mark_placed(inout placed, pm.ty);
+                    mark_placed(inout placed, before(in a, pm.ty));
+                    mark_placed(inout placed, after(in a, pm.ty));
+                }
+            }
+        }
+    }
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            mark_placed(inout placed, f.result);
+        }
+    }
+    for i in 0..a.stmts.len() {
+        if let Option::Some(stmt) = a.stmts.at(i) {
+            if stmt.kind == STMT_LET {
+                mark_placed(inout placed, stmt.ty);
+            }
+        }
+    }
+    for i in 0..a.types.len() {
+        if refined_type(in a, wrapping_u32(i)) && !placed.try_get(i).unwrap_or(false) {
+            return false;
+        }
+    }
+    true
 }
 
 // Every function Rust would verify is proved symbolically, or the answer is

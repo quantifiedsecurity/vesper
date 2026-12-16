@@ -1,0 +1,545 @@
+// Chapter 4's refinement surface forms (#8152), rewritten to the subset
+// refinements `source_contracts` and `source_proof` already verify:
+//
+//   `T is lo..=hi`     becomes `{ $range: T | $range >= lo && $range <= hi }`
+//   `fn f(..) where P` conjoins `P` to the first value parameter's
+//                      precondition (a parameter's predicate may name every
+//                      other parameter, and a call checks them together)
+//
+// `ensures` is not rewritten here: `@vesper/verify-source` reads `requires` and
+// `ensures` clauses from the signature, proves them and erases them before the
+// checker runs, so the clause never reaches this pass.
+//
+// The rewrite runs on a clone before the refinement gate, so a form this pass
+// cannot place (a `where` on a function without a value parameter, a range
+// bound that is not a literal or a primitive `MIN`/`MAX`) keeps the gate's
+// E1599 answer. Every rewrite replaces a type node in place, so no parameter,
+// function or list that points at it changes.
+use @vesper/ast::{
+    Ast, BoundNode, ExprNode, FnNode, Lit, ListRef, ParamNode, PatNode, TraitRefNode, TypeNode,
+    EX_BINARY, EX_LITERAL, EX_NAME, LIT_INT, PAT_CONSTRUCTOR, PAT_RANGE,
+    PATTERN_REFINEMENT_TYPE_NAME, STRONG_UPDATE_TYPE_NAME, SUBSET_REFINEMENT_TYPE_NAME, TYPE_NAMED,
+    TYPE_PART_I_EXPR, WHERE_PREDICATE_NAME, ast_clone_in_heap, list_at, list_len, lit_at, none,
+    pat_at, type_at, type_name
+};
+use @vesper/ast::generators::{INFERRED_TYPE};
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{n32};
+use @vesper-std/arena::{idx_from_raw};
+use self::source_proof::{resolve};
+
+// The binder of the predicate a range or `where` clause introduces.
+const RANGE_BINDER: Str = "$range";
+const WHERE_BINDER: Str = "$where";
+// The name a `where` predicate's trait reference takes once its predicate has
+// moved onto a parameter, so the bound gate no longer sees it.
+const DISCHARGED_WHERE: Str = "$where_discharged";
+const AND_OPERATOR: Str = "&&";
+const AT_LEAST_OPERATOR: Str = ">=";
+const AT_MOST_OPERATOR: Str = "<=";
+// A subset refinement's arguments: base type, binder, predicate.
+const SUBSET_ARGS: u64 = 3;
+const BASE_ARG: u64 = 0;
+// A strong update's arguments: the type before, the type after.
+const BEFORE_ARG: u64 = 0;
+const STRONG_UPDATE_ARGS: u64 = 2;
+// A `where` predicate's trait reference holds the predicate as its one argument.
+const WHERE_ARG: u64 = 0;
+const BINDER_ARG: u64 = 1;
+const PREDICATE_ARG: u64 = 2;
+// A pattern refinement's arguments: base type, pattern.
+const PATTERN_REFINEMENT_ARGS: u64 = 2;
+const PATTERN_ARG: u64 = 1;
+// A literal pattern (`PatNode::kind`).
+const PAT_LITERAL: u8 = 3;
+
+// The inclusive limits of the primitive integers that `u8::MAX` and
+// `i8::MIN` name in a range bound.
+const U8_MAX: u64 = 255;
+const U16_MAX: u64 = 65535;
+const U32_MAX: u64 = 4294967295;
+const U64_MAX: u64 = 18446744073709551615;
+const I8_MAX: u64 = 127;
+const I16_MAX: u64 = 32767;
+const I32_MAX: u64 = 2147483647;
+const I64_MAX: u64 = 9223372036854775807;
+const I8_MIN_MAGNITUDE: u64 = 128;
+const I16_MIN_MAGNITUDE: u64 = 32768;
+const I32_MIN_MAGNITUDE: u64 = 2147483648;
+const I64_MIN_MAGNITUDE: u64 = 9223372036854775808;
+
+fn spelled(in a: Ast, in spelling: Str) -> u32 {
+    match a.names.lookup(in spelling) {
+        Option::Some(symbol) => symbol.id(),
+        Option::None => none(),
+    }
+}
+
+// Whether the module spells any of the forms this pass rewrites.
+fn has_surface(in a: Ast) -> bool {
+    spelled(in a, in PATTERN_REFINEMENT_TYPE_NAME) != none()
+        || spelled(in a, in WHERE_PREDICATE_NAME) != none()
+}
+
+fn list_of_three(inout w: Ast, x: u32, y: u32, z: u32) -> u32 {
+    let first = n32(w.pool.len());
+    w.pool.push(x);
+    w.pool.push(y);
+    w.pool.push(z);
+    let list = w.lists.alloc(ListRef { first: first, len: n32(SUBSET_ARGS) });
+    list.raw()
+}
+
+fn type_node(inout w: Ast, kind: u8, a: u32, b: u32) -> u32 {
+    let node = w.types.alloc(TypeNode { kind: kind, a: a, b: b, c: 0, d: 0 });
+    node.raw()
+}
+
+fn expression(inout w: Ast, kind: u8, start: u32, end: u32, a: u32, b: u32, c: u32) -> u32 {
+    let node = w.exprs.alloc(ExprNode {
+        kind: kind,
+        start: start,
+        end: end,
+        a: a,
+        b: b,
+        c: c,
+        d: none(),
+        e: none()
+    });
+    node.raw()
+}
+
+fn binary(inout w: Ast, in operator: Str, start: u32, end: u32, left: u32, right: u32) -> u32 {
+    let symbol = w.names.intern(in operator).id();
+    expression(inout w, EX_BINARY, start, end, symbol, left, right)
+}
+
+// `{ binder: <the node at ty> | predicate }`, written over the node at `ty`.
+// The node's old contents move to a fresh node that the subset points at.
+fn wrap_subset(inout w: Ast, ty: u32, binder: u32, predicate: u32) {
+    let moved = w.types.alloc(type_at(in w, ty)).raw();
+    let binder_type = type_node(inout w, TYPE_NAMED, binder, 0);
+    let args = list_of_three(inout w, moved, binder_type, predicate);
+    let name = w.names.intern(in SUBSET_REFINEMENT_TYPE_NAME).id();
+    w.types.set(
+        idx_from_raw[TypeNode](ty),
+        TypeNode { kind: TYPE_NAMED, a: name, b: args, c: 0, d: 0 }
+    );
+}
+
+fn is_subset(in w: Ast, ty: u32) -> bool {
+    let name = spelled(in w, in SUBSET_REFINEMENT_TYPE_NAME);
+    name != none()
+        && type_name(in w, ty) == name
+        && list_len(in w, type_at(in w, ty).b) == SUBSET_ARGS
+}
+
+// A primitive integer type and the paths of its limits.
+const U8_NAME: Str = "u8";
+const U16_NAME: Str = "u16";
+const U32_NAME: Str = "u32";
+const U64_NAME: Str = "u64";
+const I8_NAME: Str = "i8";
+const I16_NAME: Str = "i16";
+const I32_NAME: Str = "i32";
+const I64_NAME: Str = "i64";
+const U8_MAX_PATH: Str = "u8::MAX";
+const U16_MAX_PATH: Str = "u16::MAX";
+const U32_MAX_PATH: Str = "u32::MAX";
+const U64_MAX_PATH: Str = "u64::MAX";
+const I8_MAX_PATH: Str = "i8::MAX";
+const I16_MAX_PATH: Str = "i16::MAX";
+const I32_MAX_PATH: Str = "i32::MAX";
+const I64_MAX_PATH: Str = "i64::MAX";
+const U8_MIN_PATH: Str = "u8::MIN";
+const U16_MIN_PATH: Str = "u16::MIN";
+const U32_MIN_PATH: Str = "u32::MIN";
+const U64_MIN_PATH: Str = "u64::MIN";
+const I8_MIN_PATH: Str = "i8::MIN";
+const I16_MIN_PATH: Str = "i16::MIN";
+const I32_MIN_PATH: Str = "i32::MIN";
+const I64_MIN_PATH: Str = "i64::MIN";
+
+// A primitive limit path: the type it belongs to and the literal it names.
+copy struct Limit {
+    ty: u32,
+    value: Lit
+}
+
+// `name` as one limit of a type: `max` and `min` are the type's two paths and
+// `min_magnitude` is 0 for an unsigned type.
+fn limit_of(
+    in w: Ast,
+    name: u32,
+    in ty: Str,
+    in max_path: Str,
+    in min_path: Str,
+    max: u64,
+    min_magnitude: u64
+) -> Option[Limit] {
+    if name == spelled(in w, in max_path) {
+        let value = Lit { kind: LIT_INT, neg: false, bits: max, hi: 0 };
+        return Option::Some(Limit { ty: spelled(in w, in ty), value: value });
+    }
+    if name == spelled(in w, in min_path) {
+        let value = Lit { kind: LIT_INT, neg: min_magnitude != 0, bits: min_magnitude, hi: 0 };
+        return Option::Some(Limit { ty: spelled(in w, in ty), value: value });
+    }
+    Option::None
+}
+
+// The type and value a primitive limit path such as `u64::MAX` names.
+fn limit_path(in w: Ast, name: u32) -> Option[Limit] {
+    let candidates = [
+        limit_of(in w, name, in U8_NAME, in U8_MAX_PATH, in U8_MIN_PATH, U8_MAX, 0),
+        limit_of(in w, name, in U16_NAME, in U16_MAX_PATH, in U16_MIN_PATH, U16_MAX, 0),
+        limit_of(in w, name, in U32_NAME, in U32_MAX_PATH, in U32_MIN_PATH, U32_MAX, 0),
+        limit_of(in w, name, in U64_NAME, in U64_MAX_PATH, in U64_MIN_PATH, U64_MAX, 0),
+        limit_of(in w, name, in I8_NAME, in I8_MAX_PATH, in I8_MIN_PATH, I8_MAX, I8_MIN_MAGNITUDE),
+        limit_of(
+            in w,
+            name,
+            in I16_NAME,
+            in I16_MAX_PATH,
+            in I16_MIN_PATH,
+            I16_MAX,
+            I16_MIN_MAGNITUDE
+        ),
+        limit_of(
+            in w,
+            name,
+            in I32_NAME,
+            in I32_MAX_PATH,
+            in I32_MIN_PATH,
+            I32_MAX,
+            I32_MIN_MAGNITUDE
+        ),
+        limit_of(
+            in w,
+            name,
+            in I64_NAME,
+            in I64_MAX_PATH,
+            in I64_MIN_PATH,
+            I64_MAX,
+            I64_MIN_MAGNITUDE
+        )
+    ];
+    for candidate in candidates {
+        if let Option::Some(limit) = candidate {
+            return Option::Some(limit);
+        }
+    }
+    Option::None
+}
+
+// The literal expression for a range bound: an integer literal pattern or a
+// primitive limit path.
+fn bound_expression(inout w: Ast, bound: PatNode, base_name: u32) -> Option[u32] {
+    if bound.kind == PAT_LITERAL {
+        // A suffixed bound (`1u16`) names a type of its own that the subset's
+        // predicate would drop, so only a bare literal is rewritten.
+        if lit_at(in w, bound.a).kind != LIT_INT || bound.b != none() {
+            return Option::None;
+        }
+        return Option::Some(expression(
+            inout w,
+            EX_LITERAL,
+            bound.start,
+            bound.end,
+            bound.a,
+            none(),
+            none()
+        ));
+    }
+    if bound.kind == PAT_CONSTRUCTOR && list_len(in w, bound.b) == 0 {
+        // `u8::MAX` bounds a `u8`: another base would be silently retyped.
+        if let Option::Some(limit) = limit_path(in w, bound.a) {
+            if limit.ty != base_name {
+                return Option::None;
+            }
+            let value = w.lits.alloc(limit.value);
+            return Option::Some(expression(
+                inout w,
+                EX_LITERAL,
+                bound.start,
+                bound.end,
+                value.raw(),
+                none(),
+                none()
+            ));
+        }
+    }
+    Option::None
+}
+
+// `T is lo..=hi` at type node `ty`, rewritten to a subset refinement.
+fn rewrite_range(inout w: Ast, ty: u32) -> bool {
+    let args = type_at(in w, ty).b;
+    if list_len(in w, args) != PATTERN_REFINEMENT_ARGS {
+        return false;
+    }
+    let pattern_type = type_at(in w, list_at(in w, args, PATTERN_ARG));
+    let range = pat_at(in w, pattern_type.a);
+    if range.kind != PAT_RANGE {
+        return false;
+    }
+    // A plain alias of the base is looked through: the subset keeps the type
+    // the alias names.
+    let base = resolve(in w, list_at(in w, args, BASE_ARG));
+    let base_name = type_name(in w, base);
+    let low = match bound_expression(inout w, pat_at(in w, range.a), base_name) {
+        Option::Some(e) => e,
+        Option::None => return false,
+    };
+    let high = match bound_expression(inout w, pat_at(in w, range.b), base_name) {
+        Option::Some(e) => e,
+        Option::None => return false,
+    };
+    let binder = w.names.intern(in RANGE_BINDER).id();
+    let value = expression(inout w, EX_NAME, range.start, range.end, binder, none(), none());
+    let above = binary(inout w, in AT_LEAST_OPERATOR, range.start, range.end, value, low);
+    let value = expression(inout w, EX_NAME, range.start, range.end, binder, none(), none());
+    let below = binary(inout w, in AT_MOST_OPERATOR, range.start, range.end, value, high);
+    let both = binary(inout w, in AND_OPERATOR, range.start, range.end, above, below);
+    let predicate = type_node(inout w, TYPE_PART_I_EXPR, both, 0);
+    let binder_type = type_node(inout w, TYPE_NAMED, binder, 0);
+    let subset_args = list_of_three(inout w, base, binder_type, predicate);
+    let name = w.names.intern(in SUBSET_REFINEMENT_TYPE_NAME).id();
+    w.types.set(
+        idx_from_raw[TypeNode](ty),
+        TypeNode { kind: TYPE_NAMED, a: name, b: subset_args, c: 0, d: 0 }
+    );
+    true
+}
+
+fn within(f: FnNode, start: u32, end: u32) -> bool {
+    start >= f.start && end <= f.end
+}
+
+// The expression of a `where` bound's predicate, if `bound` is one.
+fn where_predicate(in w: Ast, bound: BoundNode) -> Option[u32] {
+    let marker = spelled(in w, in WHERE_PREDICATE_NAME);
+    let reference = match w.trait_refs.get(idx_from_raw[TraitRefNode](bound.trait_ref)) {
+        Option::Some(r) => r,
+        Option::None => return Option::None,
+    };
+    if marker == none() || reference.name != marker {
+        return Option::None;
+    }
+    let node = type_at(in w, list_at(in w, reference.args, WHERE_ARG));
+    if node.kind != TYPE_PART_I_EXPR {
+        return Option::None;
+    }
+    Option::Some(node.a)
+}
+
+// Whether a parameter of `f` other than the one at `host` carries `name`.
+fn names_parameter(in w: Ast, f: FnNode, host: u64, name: u32) -> bool {
+    for i in 0..list_len(in w, f.params) {
+        if i == host {
+            continue;
+        }
+        if let Option::Some(pm) = w.params
+            .get(idx_from_raw[ParamNode](list_at(in w, f.params, i)))
+        {
+            if pm.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The type a parameter's precondition reads: the `before` of `before ~> after`.
+fn precondition_type(in w: Ast, ty: u32) -> u32 {
+    let strong = spelled(in w, in STRONG_UPDATE_TYPE_NAME);
+    if strong != none() && type_name(in w, ty) == strong {
+        list_at(in w, type_at(in w, ty).b, BEFORE_ARG)
+    } else {
+        ty
+    }
+}
+
+// The first parameter a `where` predicate can attach to: one passed by value
+// or `inout`, whose precondition type is a node of its own. A precondition
+// that is already a subset hosts the predicate under its own binder, so a
+// binder that spells another parameter would capture that name: such a
+// parameter is skipped.
+fn host_parameter(in w: Ast, f: FnNode) -> Option[ParamNode] {
+    for i in 0..list_len(in w, f.params) {
+        if let Option::Some(pm) = w.params
+            .get(idx_from_raw[ParamNode](list_at(in w, f.params, i)))
+        {
+            if (pm.pass == TyPass::In || pm.pass == TyPass::Inout)
+                && type_at(in w, pm.ty).kind != INFERRED_TYPE
+            {
+                let resolved = resolve(in w, precondition_type(in w, pm.ty));
+                if is_subset(in w, resolved) {
+                    let binder = type_name(
+                        in w,
+                        list_at(in w, type_at(in w, resolved).b, BINDER_ARG)
+                    );
+                    if names_parameter(in w, f, i, binder) {
+                        continue;
+                    }
+                }
+                return Option::Some(pm);
+            }
+        }
+    }
+    Option::None
+}
+
+// `T` as `T ~> T` at the node `ty`, so a predicate added to the `before` type
+// leaves the postcondition (the `after` type) as it was written.
+fn split_update(inout w: Ast, ty: u32) {
+    if precondition_type(in w, ty) != ty {
+        return;
+    }
+    let strong = w.names.intern(in STRONG_UPDATE_TYPE_NAME).id();
+    let node = type_at(in w, ty);
+    let before = w.types.alloc(node).raw();
+    let after = w.types.alloc(node).raw();
+    let first = n32(w.pool.len());
+    w.pool.push(before);
+    w.pool.push(after);
+    let args = w.lists.alloc(ListRef { first: first, len: n32(STRONG_UPDATE_ARGS) }).raw();
+    w.types.set(
+        idx_from_raw[TypeNode](ty),
+        TypeNode { kind: TYPE_NAMED, a: strong, b: args, c: 0, d: 0 }
+    );
+}
+
+// Conjoins `predicate` to the precondition of `host`. The node of the
+// precondition is rewritten in place: a refined alias is copied first, so the
+// alias and its other uses keep their own predicate.
+fn attach(inout w: Ast, host: ParamNode, predicate: u32, start: u32, end: u32) {
+    // An `inout` parameter's precondition and postcondition are one type
+    // unless it is a strong update: the `where` clause is a precondition only.
+    if host.pass == TyPass::Inout {
+        split_update(inout w, host.ty);
+    }
+    let target = precondition_type(in w, host.ty);
+    let resolved = resolve(in w, target);
+    if is_subset(in w, resolved) {
+        let args = type_at(in w, resolved).b;
+        let existing = type_at(in w, list_at(in w, args, PREDICATE_ARG));
+        let conjoined = binary(inout w, in AND_OPERATOR, start, end, existing.a, predicate);
+        let wrapped = type_node(inout w, TYPE_PART_I_EXPR, conjoined, 0);
+        let fresh = list_of_three(
+            inout w,
+            list_at(in w, args, BASE_ARG),
+            list_at(in w, args, BINDER_ARG),
+            wrapped
+        );
+        let name = w.names.intern(in SUBSET_REFINEMENT_TYPE_NAME).id();
+        w.types.set(
+            idx_from_raw[TypeNode](target),
+            TypeNode { kind: TYPE_NAMED, a: name, b: fresh, c: 0, d: 0 }
+        );
+        return;
+    }
+    if resolved != target {
+        w.types.set(idx_from_raw[TypeNode](target), type_at(in w, resolved));
+    }
+    let wrapped = type_node(inout w, TYPE_PART_I_EXPR, predicate, 0);
+    let binder = w.names.intern(in WHERE_BINDER).id();
+    wrap_subset(inout w, target, binder, wrapped);
+}
+
+// Moves every `where` predicate of every function onto a parameter.
+fn rewrite_where(inout w: Ast) -> bool {
+    let marker = spelled(in w, in WHERE_PREDICATE_NAME);
+    if marker == none() {
+        return false;
+    }
+    let mut changed = false;
+    let mut kept = ChunkSeq::new[u32]();
+    let mut moved = ChunkSeq::new[u32]();
+    for slot in 0..w.m_bounds.len() {
+        let id = w.m_bounds.try_get(slot).unwrap_or(none());
+        let bound = match w.bounds.get(idx_from_raw[BoundNode](id)) {
+            Option::Some(b) => b,
+            Option::None => continue,
+        };
+        let predicate = match where_predicate(in w, bound) {
+            Option::Some(p) => p,
+            Option::None => {
+                kept.push(id);
+                continue;
+            },
+        };
+        let mut placed = false;
+        for i in 0..w.fns.len() {
+            let f = match w.fns.at(i) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            if !within(f, bound.start, bound.end) || list_len(in w, f.generics) != 0 {
+                continue;
+            }
+            if let Option::Some(host) = host_parameter(in w, f) {
+                attach(inout w, host, predicate, bound.start, bound.end);
+                placed = true;
+            }
+        }
+        if placed {
+            moved.push(id);
+            changed = true;
+        } else {
+            kept.push(id);
+        }
+    }
+    if !changed {
+        return false;
+    }
+    // A moved predicate no longer names a bound: the trait reference takes a
+    // harmless name and the bound leaves the module's list.
+    let discharged = w.names.intern(in DISCHARGED_WHERE).id();
+    for slot in 0..moved.len() {
+        let id = moved.try_get(slot).unwrap_or(none());
+        if let Option::Some(bound) = w.bounds.get(idx_from_raw[BoundNode](id)) {
+            let at = idx_from_raw[TraitRefNode](bound.trait_ref);
+            if let Option::Some(reference) = w.trait_refs.get(at) {
+                let mut renamed = reference;
+                renamed.name = discharged;
+                w.trait_refs.set(at, renamed);
+            }
+        }
+    }
+    w.m_bounds.clear();
+    for slot in 0..kept.len() {
+        w.m_bounds.push(kept.try_get(slot).unwrap_or(none()));
+    }
+    true
+}
+
+// The module with `is` ranges and `where` predicates rewritten to subset refinements, or None when it has none the pass can
+// place.
+pub fn refine_surface(in a: Ast) -> Option[Ast] {
+    if !has_surface(in a) {
+        return Option::None;
+    }
+    let mut scratch = String::new();
+    let mut w = ast_clone_in_heap(in a, inout scratch);
+    let pattern = spelled(in w, in PATTERN_REFINEMENT_TYPE_NAME);
+    let mut changed = false;
+    for i in 0..w.types.len() {
+        let ty = n32(i);
+        let name = type_name(in w, ty);
+        if name == none() {
+            continue;
+        }
+        if name == pattern && rewrite_range(inout w, ty) {
+            changed = true;
+        }
+    }
+    if rewrite_where(inout w) {
+        changed = true;
+    }
+    if changed {
+        Option::Some(w)
+    } else {
+        Option::None
+    }
+}
