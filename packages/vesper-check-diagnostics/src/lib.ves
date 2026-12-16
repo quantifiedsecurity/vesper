@@ -110,6 +110,7 @@ use self::modal_check::{check_modal};
 use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destinations};
 use self::refinements::{check_refinements};
 use self::refine_surface::{refine_surface};
+use self::index_typestate::{typestate, Typestate, surface_and_typestate};
 use self::type_alias::{ALIAS_ERROR_CODE, ALIAS_RELATED, AliasExpansion, expand_type_aliases};
 use self::fission::{Fission, elaborate, fission_message};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
@@ -1331,8 +1332,16 @@ pub fn has_source_contracts(in a: Ast) -> bool {
     // `where` predicates and `is` ranges become subset refinements first; a
     // module whose contracts are already erased spells none of them.
     match refine_surface(in a) {
-        Option::Some(rewritten) => spells_contract(in rewritten),
-        Option::None => spells_contract(in a),
+        Option::Some(rewritten) => spells_contract(in rewritten) || typestated(in rewritten),
+        Option::None => spells_contract(in a) || typestated(in a),
+    }
+}
+
+// Whether the module writes an index typestate that is still to be erased.
+fn typestated(in a: Ast) -> bool {
+    match typestate(in a) {
+        Typestate::TypestateErased(_) => true,
+        _ => false,
     }
 }
 
@@ -1349,7 +1358,7 @@ fn spells_contract(in a: Ast) -> bool {
 // for lowering: the checker has already accepted it, so each contract is a
 // proof that no runtime check repeats. None when a contract does not verify.
 pub fn contract_free_module(in a: Ast) -> Option[Ast] {
-    match refine_surface(in a) {
+    match surface_and_typestate(in a) {
         Option::Some(rewritten) => verified_without_contracts(in rewritten),
         Option::None => verified_without_contracts(in a),
     }
@@ -4452,8 +4461,37 @@ fn checked_expanded(
 ) -> ChunkSeq[u8] {
     match refine_surface(in a) {
         Option::Some(rewritten) =>
-            checked_gated(in source, in rewritten, standalone, builtin_from, scan_len, inout d),
-        Option::None => checked_gated(in source, in a, standalone, builtin_from, scan_len, inout d),
+            checked_indexed(in source, in rewritten, standalone, builtin_from, scan_len, inout d),
+        Option::None =>
+            checked_indexed(in source, in a, standalone, builtin_from, scan_len, inout d),
+    }
+}
+
+// Index typestate (`T[@a] ~> T[@(a + 1)]`) is followed once, here, and erased
+// for the gates: a call that finds a local in the wrong state is E1597.
+fn checked_indexed(
+    in source: Str,
+    in a: Ast,
+    standalone: bool,
+    builtin_from: u64,
+    scan_len: u64,
+    inout d: Diags
+) -> ChunkSeq[u8] {
+    match typestate(in a) {
+        Typestate::TypestateErased(erased) =>
+            checked_gated(in source, in erased, standalone, builtin_from, scan_len, inout d),
+        Typestate::TypestateViolation(start, end) => {
+            let row = new_diag(
+                inout d,
+                in gate_code(GateReason::GhostIndex).as_bytes(),
+                in gate_message(GateReason::GhostIndex).as_bytes(),
+                start,
+                end
+            );
+            d.rows.push(row);
+            ChunkSeq::new[u8]()
+        },
+        _ => checked_gated(in source, in a, standalone, builtin_from, scan_len, inout d),
     }
 }
 

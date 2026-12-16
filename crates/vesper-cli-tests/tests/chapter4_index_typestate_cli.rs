@@ -1,0 +1,268 @@
+//! Index typestate (§4.5, #8152): `inout s: T[@a, @n] ~> T[@a, @(n + 1)]`. The
+//! checker follows the index state of each local through straight-line calls
+//! (`index_typestate.ves`), reports E1597 where a call finds a local in the
+//! wrong state, and erases the indices for the later passes, so an accepted
+//! program also runs. A shape the walk does not model declines.
+mod support;
+use serde_json::Value;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// The diagnostic of an index that does not match.
+const INDEX: &str = "E1597";
+
+/// A scratch file holding the program, removed on drop.
+struct Source {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Source {
+    fn new(source: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "vesper-chapter4-index-typestate-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("main.ves");
+        fs::write(&path, source).unwrap();
+        Self { dir, path }
+    }
+
+    /// `vesper check --json`: whether it accepted, and the diagnostic codes.
+    fn codes(&self) -> (bool, Vec<String>) {
+        let out = support::vesper()
+            .arg("check")
+            .arg(&self.path)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let rows: Vec<Value> = if stdout.trim().is_empty() {
+            vec![]
+        } else {
+            serde_json::from_str(stdout.trim()).unwrap_or_default()
+        };
+        let codes = rows
+            .iter()
+            .map(|row| row["code"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        (out.status.success(), codes)
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The type, its advancing function and a plain function that needs state 2.
+const PRELUDE: &str = "struct Stats[@slot: u32, @n: u32] { pkts: u64 }
+fn bump[@slot: u32, @n: u32](inout s: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]) {
+    s.pkts = s.pkts +% 1;
+}
+fn keep[@slot: u32, @n: u32](inout s: Stats[@slot, @n]) { s.pkts = s.pkts +% 100; }
+fn at_two(inout s: Stats[@7, @2]) { s.pkts = s.pkts +% 10; }
+";
+
+fn program(body: &str) -> String {
+    format!(
+        "{PRELUDE}fn main() -> u64 {{\n    let mut s: Stats[@7, @0] = Stats {{ pkts: 0 }};\n{body}\n    s.pkts\n}}\n"
+    )
+}
+
+fn accept(source: &str) {
+    let (ok, codes) = Source::new(source).codes();
+    assert!(ok && codes.is_empty(), "{source}\n{codes:?}");
+}
+
+fn reject(source: &str) {
+    let (ok, codes) = Source::new(source).codes();
+    assert!(
+        !ok && codes.iter().any(|code| code == INDEX),
+        "{source}\n{codes:?}"
+    );
+}
+
+/// The checker answers neither way: the shape is outside the walk.
+fn declines(source: &str) {
+    let out = support::vesper()
+        .arg("check")
+        .arg(&Source::new(source).path)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{source}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("declined"),
+        "{source}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn runs_to(source: &str, expected: &str) {
+    let source = Source::new(source);
+    let out = support::vesper()
+        .arg("run")
+        .arg(&source.path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+}
+
+#[test]
+fn calls_advance_the_index_state_of_a_local() {
+    let chained = program(
+        "    bump[@7, @0](inout s);
+    bump[@7, @1](inout s);
+    at_two(inout s);",
+    );
+    accept(&chained);
+    runs_to(&chained, "12");
+    // A call that does not change the index leaves the state alone.
+    accept(&program(
+        "    bump[@7, @0](inout s);
+    keep[@7, @1](inout s);
+    bump[@7, @1](inout s);
+    at_two(inout s);",
+    ));
+}
+
+#[test]
+fn a_call_in_the_wrong_state_is_rejected() {
+    reject(&program("    at_two(inout s);"));
+    // The first bump left state 1, not 0.
+    reject(&program(
+        "    bump[@7, @0](inout s);
+    bump[@7, @0](inout s);",
+    ));
+    // One bump short of state 2.
+    reject(&program(
+        "    bump[@7, @0](inout s);
+    at_two(inout s);",
+    ));
+    // The slot index is part of the state.
+    reject(&program("    bump[@8, @0](inout s);"));
+}
+
+#[test]
+fn generic_functions_follow_their_own_binders() {
+    let relay = format!(
+        "{PRELUDE}fn relay[@slot: u32, @n: u32](inout s: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]) {{
+    keep[@slot, @n](inout s);
+    bump[@slot, @n](inout s);
+}}
+fn main() -> u64 {{
+    let mut s: Stats[@7, @0] = Stats {{ pkts: 0 }};
+    relay[@7, @0](inout s);
+    bump[@7, @1](inout s);
+    at_two(inout s);
+    s.pkts
+}}
+"
+    );
+    accept(&relay);
+    runs_to(&relay, "112");
+    // Inside `relay` the state is `n` until its own bump.
+    reject(&relay.replace(
+        "    keep[@slot, @n](inout s);\n    bump",
+        "    bump[@slot, @n](inout s);\n    keep[@slot, @n](inout s);\n    bump",
+    ));
+}
+
+#[test]
+fn locals_keep_separate_states() {
+    accept(&program(
+        "    let mut t: Stats[@7, @2] = Stats { pkts: 0 };
+    bump[@7, @0](inout s);
+    bump[@7, @1](inout s);
+    at_two(inout s);
+    at_two(inout t);",
+    ));
+    reject(&program(
+        "    let mut t: Stats[@7, @1] = Stats { pkts: 0 };
+    bump[@7, @0](inout s);
+    at_two(inout t);",
+    ));
+}
+
+#[test]
+fn shapes_the_walk_does_not_follow_decline() {
+    // A branch may or may not advance the state.
+    declines(&program(
+        "    if s.pkts == 0 {
+        bump[@7, @0](inout s);
+    }",
+    ));
+    // A closure holds the local.
+    declines(&program(
+        "    let f = || s.pkts;
+    bump[@7, @0](inout s);",
+    ));
+    // A bare use of the local moves it out of the walk.
+    declines(&program(
+        "    let t = s;
+    bump[@7, @0](inout s);",
+    ));
+}
+
+#[test]
+fn several_locals_may_be_passed_in_any_order() {
+    accept(
+        "struct Stats[@slot: u32, @n: u32] { pkts: u64 }
+fn pair(inout a: Stats[@7, @1], inout b: Stats[@7, @0]) { a.pkts = b.pkts; }
+fn main() -> u64 {
+    let mut s: Stats[@7, @0] = Stats { pkts: 0 };
+    let mut t: Stats[@7, @1] = Stats { pkts: 0 };
+    pair(inout t, inout s);
+    s.pkts
+}
+",
+    );
+}
+
+#[test]
+fn indices_are_validated_before_they_are_erased() {
+    // 300 does not fit the `u8` binder.
+    reject(
+        "struct S[@n: u8] { value: u64 }
+fn f(inout s: S[@300] ~> S[@301]) {}
+fn main() -> u64 { 0 }
+",
+    );
+}
+
+#[test]
+fn a_strong_update_needs_an_exclusive_parameter() {
+    declines(
+        "struct S[@n: u32] { value: u64 }
+fn f[@n: u32](in s: S[@n] ~> S[@(n + 1)]) {}
+fn main() -> u64 {
+    let mut s: S[@0] = S { value: 0 };
+    f[@0](in s);
+    0
+}
+",
+    );
+}
+
+#[test]
+fn types_with_ordinary_generics_are_not_followed() {
+    declines(
+        "struct C[T, @n: u32] { value: T }
+fn f[T, @n: u32](inout c: C[T, @n] ~> C[T, @(n + 1)]) {}
+fn main() -> u64 { 0 }
+",
+    );
+}

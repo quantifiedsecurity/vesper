@@ -234,9 +234,37 @@ ones above. `refine_surface.ves` runs on a clone before the refinement gate:
 
 `ensures` is not rewritten: `@vesper/verify-source` reads `requires` and
 `ensures` from the signature, proves them (the result is `result`, the entry
-value `old(x)`) and erases them before the checker runs. Type-level index
-strong updates (`Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]`) and
-other pattern refinements are not implemented.
+value `old(x)`) and erases them before the checker runs. Non-literal pattern
+refinements are not implemented.
+
+## Index typestate
+
+A struct with index generics (`struct Stats[@slot: u32, @n: u32]`) can appear
+on both sides of a strong update:
+`inout s: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]`. `index_typestate.ves`
+follows the index state of each local of such a type, one linear term per
+index (`7`, `n + 1`):
+
+- a parameter starts in its declared (pre) state, a `let` in the state its
+  annotation writes (`let mut s: Stats[@7, @0] = ..`);
+- a call to a function of the module passes the local whole and gives every
+  generic of the callee an explicit argument (`bump[@7, @0](inout s)`, a
+  literal or a binder of the caller). The parameter's pre state, with the
+  arguments substituted, must equal the local's state, or the argument is
+  E1597; a `~>` parameter then replaces the state by its post state;
+- terms are sums of names and constants, compared as bags (`n + 1` equals
+  `1 + n`).
+
+The callee's body is trusted to perform the transition: an index is ghost, and
+the manuscript does not say how it relates to runtime fields, so nothing ties
+`@n` to `pkts`. Only straight-line code is followed. A mention of the local
+anywhere the walk does not account for (a branch, a loop, a closure, a method
+receiver, a bare use, a return), a stateful type written anywhere but a
+parameter or a `let` annotation, or an argument that is not a term the walk can
+add, leaves the module undecided and it declines as it did before. Once the
+walk accepts, every index argument of those types becomes `@0` and each `~>`
+becomes its pre type, so the ordinary index and mode gates, `run`, `emit` and
+`build` see plain types.
 
 ## Sharing boundaries and atomic cells (#8148)
 
