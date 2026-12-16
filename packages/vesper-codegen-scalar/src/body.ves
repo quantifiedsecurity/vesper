@@ -582,6 +582,31 @@ const RUNTIME_GROWS: u64 = 1;
 const RUNTIME_EMPTY_HEADER: u64 = 2;
 // The body allocates a `Box` (`vesper_box_alloc`, #3987).
 const RUNTIME_BOX: u64 = 8;
+// The body is a tail-modulo-cons loop (§4.4, #8208): the emitter's
+// `RUNTIME_TMC`.
+const RUNTIME_TMC: u64 = 32;
+// Whether the planner marks tail-modulo-cons steps. Off until a native
+// probe builds a million-deep list in constant stack.
+const TMC_ENABLED: bool = true;
+// The emitter's `INST_TMC_ARGS`, `TMC_BOX` and `TMC_FINISH`.
+pub const INST_TMC_ARGS: u64 = 160;
+const TMC_BOX: u64 = 70368744177664;
+const TMC_FINISH: u64 = 140737488355328;
+// The part an instruction plays in a step: the self call (whose arguments
+// the jump takes), the box that holds the next node, the constructor that
+// ends the step, or the `Exit` after it, which the plan drops.
+const TMC_CALL: u64 = 1;
+const TMC_BOX_ROLE: u64 = 2;
+const TMC_NODE: u64 = 3;
+const TMC_DROPPED: u64 = 4;
+const TMC_ROLE_WORDS: u64 = 2;
+// A `Jump`'s words: the target, the value count, then the values.
+const JUMP_WORDS_ONE_VALUE: u64 = 3;
+const JUMP_COUNT_AT: u64 = 1;
+const JUMP_VALUE_AT: u64 = 2;
+// An `Exit`'s operands: the value and the owner function.
+const EXIT_OPERANDS: u64 = 2;
+const EXIT_OWNER_AT: u64 = 1;
 // The pool label of a `Box::new` (`FipOp::BoxNew`).
 const BOX_NEW_LABEL: Str = "BoxNew";
 // A vtable stub's name starts `vtable$` (`dyn_trait::VTABLE_STUB`).
@@ -1625,7 +1650,11 @@ impl Gen {
             let v = self.layouts.lvariant(add(widen_u64(node.a), variant));
             // A niche enum stores no tag: `Some` is its payload word and
             // `None` is the zeroed word, so both build as products.
-            tag = if node.kind == L_NICHE { NO_TAG } else { variant };
+            tag = if node.kind == L_NICHE {
+                NO_TAG
+            } else {
+                variant
+            };
             field_base = widen_u64(v.fa);
             field_count = widen_u64(v.fc);
         }
@@ -6535,9 +6564,9 @@ impl Gen {
         // `Fail::raise` too, but only when its own type is `Never`; a raise
         // inlined from a callee has the callee's result type, and the walk
         // goes on in the failure exit's dead block alone.
-        let mut kind_word = kind;
+        let mut kind_word = kind | self.tmc_flag;
         if i.op == Op::Call && self.body_never(i.ty) {
-            kind_word = kind | NEVER_CALL;
+            kind_word = kind_word | NEVER_CALL;
         }
         let location = source_location(i.s0, i.s1);
         // An indirect call's dispatch reads the operands, then the call
@@ -10481,6 +10510,11 @@ impl Gen {
             self.why = why_of(WHY_TRAILER, 0);
             return false;
         }
+        self.body_tmc_plan(f, in h);
+        if releases.len() != 0 {
+            // A step leaves the box's drops to nobody.
+            self.tmc = ChunkSeq::new[u64]();
+        }
         self.body_fused_reads(in h, fi);
         self.wide_divisions = 0;
         let first = self.program.block(f.b0).i0;
@@ -10513,7 +10547,16 @@ impl Gen {
                     }
                 }
             }
-            block_words.push(add(add(row.ic, self.body_temps_in(bi, NONE64)), released));
+            let mut dropped: u64 = 0;
+            for ii in 0..row.ic {
+                if self.tmc_role(add(row.i0, ii)) == TMC_DROPPED {
+                    dropped = inc(dropped);
+                }
+            }
+            block_words.push(wrapping_sub(
+                add(add(row.ic, self.body_temps_in(bi, NONE64)), released),
+                dropped
+            ));
             let mut replayed: u64 = 0;
             for ii in 0..row.ic {
                 let mut armed: u64 = 0;
@@ -10526,6 +10569,9 @@ impl Gen {
                     replayed = add(replayed, armed);
                 }
                 let x = add(row.i0, ii);
+                if self.tmc_role(x) == TMC_DROPPED {
+                    continue;
+                }
                 let inst_op = self.program.inst(x).op;
                 if inst_op == Op::Call {
                     let replay = self.body_receiver_replay(f, x);
@@ -10678,10 +10724,256 @@ impl Gen {
                 let counted = at(in block_words, count_at);
                 set(inout block_words, count_at, add(counted, replayed));
             }
-            if !self.body_terminator(in h, f, bi, inout block_words) {
+            if self.tmc_ends_block(f, bi) {
+                // The step's jump already left the block.
+                block_words.push(TERM_UNREACHABLE);
+            } else if !self.body_terminator(in h, f, bi, inout block_words) {
                 self.why = why_of(WHY_TERMINATOR, widen_u64(row.term));
                 return false;
             }
+        }
+        true
+    }
+
+    // The role instruction `x` plays in a tail-modulo-cons step, or 0.
+    fn tmc_role(in self, x: u64) -> u64 {
+        let mut k: u64 = 0;
+        while k < self.tmc.len() {
+            if u64_at(in self.tmc, k) == x {
+                return u64_at(in self.tmc, inc(k));
+            }
+            k = add(k, TMC_ROLE_WORDS);
+        }
+        0
+    }
+
+    // Whether instruction `x` ends a step: the block's terminator is then
+    // the jump the step made.
+    fn tmc_ends_block(in self, f: FnRow, bi: u64) -> bool {
+        let row = self.program.block(add(f.b0, bi));
+        for ii in 0..row.ic {
+            if self.tmc_role(add(row.i0, ii)) == TMC_NODE {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Whether the value `value` that block `start` ends with reaches a
+    // `return`, directly or through blocks that only pass it on.
+    fn tmc_returns(in self, f: FnRow, start: u64, value: u64) -> bool {
+        let mut block = start;
+        let mut current = value;
+        for _ in 0..inc(f.bc) {
+            let b = self.program.block(add(f.b0, block));
+            if b.term == Term::Return && b.tn == 1 {
+                return self.program.op(b.ta) == current;
+            }
+            if b.term == Term::Jump
+                && b.tn == JUMP_WORDS_ONE_VALUE
+                && self.program.op(add(b.ta, JUMP_COUNT_AT)) == 1
+                && self.program.op(add(b.ta, JUMP_VALUE_AT)) == current
+            {
+                let target = self.program.op(b.ta);
+                let next = self.program.block(add(f.b0, target));
+                let params = self.body_params_at(next.ha);
+                if next.ic == 0 && self.program.op(params) == 1 {
+                    block = target;
+                    current = self.program.op(inc(params));
+                    continue;
+                }
+            }
+            return false;
+        }
+        false
+    }
+
+    // Whether value `v` is a one-word scalar.
+    fn tmc_scalar(inout self, in h: Header, v: u64) -> bool {
+        let index = self.body_value(in h, v);
+        if index == NONE64 {
+            return false;
+        }
+        let ty = n32(u64_at(in h.vty, index));
+        let word = default_type(inout self.ctx.types, ty);
+        self.body_lane(ty) == LANE_I64 && self.body_kind(word) == 0
+    }
+
+    // The tail-modulo-cons steps of `f` (§4.4): in each block with a self
+    // call, the call, the `Box::new` of its result and the constructor that
+    // holds the box, followed only by the return of that constructor.
+    // Records the role of each instruction in `self.tmc`; leaves it empty
+    // for a function that has any other self call.
+    fn body_tmc_plan(inout self, f: FnRow, in h: Header) {
+        self.tmc = ChunkSeq::new[u64]();
+        if !TMC_ENABLED
+            || self.nested_depth != 0
+            || h.fails.len() != 0
+            || !h.plain
+            || self.drops.len() != 0
+            || self.temps.len() != 0
+            || self.body_lane(h.result) != LANE_PRODUCT
+            || self.enums.returns(self.fi) != 0
+        {
+            return;
+        }
+        // Every parameter is a one-word integer taken by value.
+        for k in 0..h.params.len() {
+            let ty = n32(u64_at(in h.pty, k));
+            let word = default_type(inout self.ctx.types, ty);
+            if u64_at(in h.ppass, k) == PASS_INOUT
+                || self.body_lane(ty) != LANE_I64
+                || self.body_kind(word) != 0
+            {
+                return;
+            }
+        }
+        let result = default_type(inout self.ctx.types, h.result);
+        let mut roles: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut steps: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            let end = add(row.i0, row.ic);
+            let mut at = row.i0;
+            while at < end {
+                let call = self.program.inst(at);
+                if call.op != Op::Call || n32(self.program.op(call.a)) != f.name {
+                    at = inc(at);
+                    continue;
+                }
+                if call.fallible != 0
+                    || self.program.op(inc(call.a)) != h.params.len()
+                    || default_type(inout self.ctx.types, call.ty) != result
+                {
+                    return;
+                }
+                for k in 0..h.params.len() {
+                    let arg = add(add(call.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+                    let pass = self.program.op(arg);
+                    if (pass != PASS_IN && pass != PASS_SINK)
+                        || !self.tmc_scalar(in h, self.program.op(inc(arg)))
+                    {
+                        return;
+                    }
+                }
+                // What follows the call: scalar work, the box, the
+                // constructor, and the exit of the function.
+                let mut body_end = end;
+                let last = self.program.inst(wrapping_sub(end, 1));
+                let mut exit_at = NONE64;
+                if last.op == Op::Exit
+                    && last.n == EXIT_OPERANDS
+                    && n32(self.program.op(add(last.a, EXIT_OWNER_AT))) == f.name
+                {
+                    exit_at = wrapping_sub(end, 1);
+                    body_end = exit_at;
+                }
+                let current = widen_u64(call.dest);
+                let mut box_at = NONE64;
+                let mut box_dest: u64 = NONE64;
+                let mut node_at = NONE64;
+                let mut x = inc(at);
+                while x < body_end {
+                    let next = self.program.inst(x);
+                    if next.fallible != 0 {
+                        return;
+                    }
+                    if next.op == Op::Fip {
+                        let pool = self.program.pool_row(self.program.op(next.a));
+                        if box_at != NONE64
+                            || !self.ctx.names.spells(pool.label, in BOX_NEW_LABEL.as_bytes())
+                            || self.program.op(inc(next.a)) != 1
+                            || self.program.op(inc(add(next.a, CALL_ARGS))) != current
+                        {
+                            return;
+                        }
+                        box_at = x;
+                        box_dest = widen_u64(next.dest);
+                    } else if next.op == Op::Data {
+                        if box_at == NONE64
+                            || node_at != NONE64
+                            || default_type(inout self.ctx.types, next.ty) != result
+                        {
+                            return;
+                        }
+                        let count = self.program.op(inc(next.a));
+                        let mut holes: u64 = 0;
+                        for k in 0..count {
+                            let pair = add(
+                                add(next.a, DATA_HEADER_WORDS),
+                                wrapping_mul(k, DATA_PAIR_WORDS)
+                            );
+                            let value = self.program.op(inc(pair));
+                            if value == box_dest {
+                                holes = inc(holes);
+                            } else if !self.tmc_scalar(in h, value) {
+                                return;
+                            }
+                        }
+                        if holes != 1 {
+                            return;
+                        }
+                        node_at = x;
+                    } else if (next.op == Op::Read
+                        || next.op == Op::Const
+                        || next.op == Op::Binary
+                        || next.op == Op::Unary
+                        || next.op == Op::Unit)
+                        && self.tmc_scalar(in h, widen_u64(next.dest))
+                    {
+                        // Work that needs only the parameters.
+                    } else {
+                        return;
+                    }
+                    x = inc(x);
+                }
+                if node_at == NONE64 || inc(node_at) != body_end {
+                    return;
+                }
+                let finish = widen_u64(self.program.inst(node_at).dest);
+                if exit_at != NONE64 && self.program.op(self.program.inst(exit_at).a) != finish {
+                    return;
+                }
+                if !self.tmc_returns(f, bi, finish) {
+                    return;
+                }
+                roles.push(at);
+                roles.push(TMC_CALL);
+                roles.push(box_at);
+                roles.push(TMC_BOX_ROLE);
+                roles.push(node_at);
+                roles.push(TMC_NODE);
+                if exit_at != NONE64 {
+                    roles.push(exit_at);
+                    roles.push(TMC_DROPPED);
+                }
+                steps = inc(steps);
+                break;
+            }
+        }
+        if steps != 0 {
+            self.tmc = roles;
+        }
+    }
+
+    // The record of a self call a step replaces: its arguments, which the
+    // step's jump takes as the parameters.
+    fn body_tmc_args(inout self, in h: Header, i: InstRow, inout o: ChunkSeq[u64]) -> bool {
+        let n = self.program.op(inc(i.a));
+        let mut ops: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for k in 0..n {
+            let arg = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+            if !self.body_operand(in h, inc(arg), inout ops) {
+                return false;
+            }
+        }
+        o.push(INST_TMC_ARGS);
+        o.push(0);
+        o.push(0);
+        o.push(source_location(i.s0, i.s1));
+        o.push(ops.len());
+        for k in 0..ops.len() {
+            o.push(u64_at(in ops, k));
         }
         true
     }
@@ -10712,6 +11004,17 @@ impl Gen {
         self.handle_base = at(in slots.bases, off);
         let inst = self.program.inst(x);
         self.site_inst = x;
+        let role = self.tmc_role(x);
+        if role == TMC_CALL {
+            return self.body_tmc_args(in h, inst, inout block_words);
+        }
+        self.tmc_flag = if role == TMC_BOX_ROLE {
+            TMC_BOX | NO_READ
+        } else if role == TMC_NODE {
+            TMC_FINISH
+        } else {
+            0
+        };
         self.site_target = if inst.op == Op::Indirect {
             site_target(
                 in self.program,
@@ -10724,9 +11027,17 @@ impl Gen {
         } else {
             0
         };
-        if !self
-            .body_inst(in h, f.name, inst, planned, call, inout builtin_calls, inout block_words)
-        {
+        let planned_ok = self.body_inst(
+            in h,
+            f.name,
+            inst,
+            planned,
+            call,
+            inout builtin_calls,
+            inout block_words
+        );
+        self.tmc_flag = 0;
+        if !planned_ok {
             if self.why == WHY_NONE {
                 let detail = if inst.op == Op::Seq {
                     self.body_seq_why(in h, inst)
@@ -11084,6 +11395,7 @@ impl Gen {
             } else {
                 0
             }
+            | if self.tmc.len() != 0 { RUNTIME_TMC } else { 0 }
         );
         // The values built in a field of a later constructor (#2924).
         if !self.body_field_homes(f, in h, inout o) {

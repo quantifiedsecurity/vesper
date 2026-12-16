@@ -524,6 +524,18 @@ const RUNTIME_EMPTY_HEADER: u64 = 2;
 // The body allocates a `Box` (#3987): `vesper_box_alloc`, which the walk
 // imports in a JIT and defines in a hosted object.
 const RUNTIME_BOX: u64 = 8;
+// The body is a tail-modulo-cons loop (§4.4): the result pointer is a cursor
+// and a self call with a boxed constructor jumps back to the entry.
+const RUNTIME_TMC: u64 = 32;
+// The planner's `INST_TMC_ARGS`: a self call's arguments, kept for the jump
+// that replaces the call.
+const INST_TMC_ARGS: u64 = 160;
+// A `Box::new` whose payload is the next node: allocate only, and remember
+// the block as the cursor's next position.
+const TMC_BOX: u64 = 70368744177664;
+// The constructor that ends the step: store at the cursor, advance it and
+// the parameters, and jump to the loop header.
+const TMC_FINISH: u64 = 140737488355328;
 const BOX_ALLOC: Str = "vesper_box_alloc";
 const BOX_FREE: Str = "vesper_box_free";
 // `Codegen::fip_box_alloc`'s least block size.
@@ -2119,6 +2131,18 @@ pub struct Body {
     wide_divs: ChunkSeq[u64],
     // Pulse/Source session emission state.
     session: SessionEmit,
+    // Tail-modulo-cons state: the cursor variable (the result pointer
+    // advanced node by node), the loop header block, the parameters'
+    // variables, the self call's argument values, the block the step
+    // allocated for its hole, and whether the step's jump ended the block.
+    tmc_cursor: u32,
+    tmc_header: u32,
+    tmc_params: ChunkSeq[u32],
+    // The local of each parameter: the loop redefines its home slot too.
+    tmc_locals: ChunkSeq[u64],
+    tmc_args: ChunkSeq[u32],
+    tmc_hole: u32,
+    tmc_done: bool,
 }
 
 impl Body {
@@ -7320,6 +7344,13 @@ impl Body {
         } else {
             none
         };
+        if kind == INST_TMC_ARGS {
+            self.tmc_args = ChunkSeq::new[u32]();
+            for k in 0..n {
+                self.tmc_args.push(self.value(at64(in ops, k)).id);
+            }
+            return true;
+        }
         let v = if kind == INST_PLANNED {
             let request = w.next();
             let a = w.next();
@@ -8947,7 +8978,13 @@ impl Body {
             for k in 0..n {
                 temps.push(temp(inout b, self.value(at64(in ops, k))).id);
             }
-            let home = self.home_pointer(inout b, in m, dest);
+            // A step's constructor is written at the cursor, whatever the
+            // plan homed it in.
+            let home = if (kind_word & TMC_FINISH) != 0 {
+                self.result_address(inout b)
+            } else {
+                self.home_pointer(inout b, in m, dest)
+            };
             let ptr = if !is_invalid(home) {
                 home
             } else {
@@ -9039,12 +9076,21 @@ impl Body {
             // else the coerced word).
             let size = w.next();
             let store = w.next();
-            let value = self.value(at64(in ops, 0));
+            let hole = (kind_word & TMC_BOX) != 0;
+            let value = if hole {
+                none
+            } else {
+                self.value(at64(in ops, 0))
+            };
             let ptr = self.box_alloc(inout b, inout m, size);
             if is_invalid(ptr) {
                 return false;
             }
-            if store >= STORE_AGGREGATE {
+            if hole {
+                // The payload is the next node, which the step writes
+                // through the cursor once it has the block.
+                self.tmc_hole = ptr.id;
+            } else if store >= STORE_AGGREGATE {
                 let bytes = wrapping_sub(store, STORE_AGGREGATE);
                 let mut off: u64 = 0;
                 loop {
@@ -9528,6 +9574,9 @@ impl Body {
         if !replayed {
             def_var(inout b, var_at(in self.registers, dest), v);
         }
+        if (kind_word & TMC_FINISH) != 0 && !self.tmc_finish(inout b) {
+            return false;
+        }
         if never_call && self.optimize {
             // The call returns `Never`: what follows is unreachable (the
             // raise's trap above, for a call).
@@ -9535,6 +9584,42 @@ impl Body {
             let dead = create_block(inout b);
             switch_to_block(inout b, dead);
         }
+        true
+    }
+
+    // The result pointer: the cursor of a tail-modulo-cons loop, else the
+    // caller's result pointer.
+    fn result_address(inout self, inout b: Builder) -> Value {
+        if self.tmc_cursor != invalid() {
+            return use_var(inout b, Var { id: self.tmc_cursor });
+        }
+        Value { id: self.sret }
+    }
+
+    // The jump that replaces a self call under a constructor: the next
+    // block is the cursor, the call's arguments the parameters, and the loop
+    // header the target.
+    fn tmc_finish(inout self, inout b: Builder) -> bool {
+        if self.tmc_header == invalid()
+            || self.tmc_hole == invalid()
+            || self.tmc_args.len() != self.tmc_params.len()
+            || self.tmc_locals.len() != self.tmc_params.len()
+        {
+            return false;
+        }
+        def_var(inout b, Var { id: self.tmc_cursor }, Value { id: self.tmc_hole });
+        for k in 0..self.tmc_params.len() {
+            // On the unoptimized path a parameter is read from its home
+            // slot, so the slot is stored as well as the variable.
+            self.def_local(
+                inout b,
+                at64(in self.tmc_locals, k),
+                Value { id: at32(in self.tmc_args, k) }
+            );
+        }
+        let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        ins_jump(inout b, Block { id: self.tmc_header }, in none.as_slice());
+        self.tmc_done = true;
         true
     }
 
@@ -9604,13 +9689,26 @@ impl Body {
             order.push(w.next());
             seal.push(w.next());
         }
+        // Only the function's own graph has a loop header: a nested graph
+        // emitted inside it must not make a second one.
+        let owns_header = self.tmc_cursor != invalid() && self.tmc_header == invalid();
+        if owns_header {
+            // The entry block cannot be a jump target: the body's first
+            // block becomes a loop header the entry jumps to, left unsealed
+            // until the step's back edge exists.
+            let header = create_block(inout b);
+            let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            ins_jump(inout b, header, in none.as_slice());
+            self.tmc_header = header.id;
+            let ok = self.blocks.try_set(0, header.id);
+        }
         for k in 0..nb {
             let bi = at64(in order, k);
             let blk = self.block(bi);
             if current_block(inout b).id != blk.id {
                 switch_to_block(inout b, blk);
             }
-            if at64(in seal, k) != 0 {
+            if at64(in seal, k) != 0 && blk.id != self.tmc_header {
                 seal_block(inout b, blk);
             }
             // The block's parameters define their registers.
@@ -9694,6 +9792,9 @@ impl Body {
             if !self.terminator(inout b, inout m, inout w) {
                 return false;
             }
+        }
+        if owns_header {
+            seal_block(inout b, Block { id: self.tmc_header });
         }
         true
     }
@@ -10983,7 +11084,7 @@ impl Body {
             } else {
                 self.value(i)
             };
-            let to = Value { id: self.sret };
+            let to = self.result_address(inout b);
             let mut offset: u64 = 0;
             loop {
                 if offset >= size {
@@ -11059,6 +11160,12 @@ impl Body {
 
     fn terminator(inout self, inout b: Builder, inout m: Module, inout w: Words) -> bool {
         let code = w.next();
+        if self.tmc_done {
+            // The step's jump ended the block: its planned terminator is
+            // the unreachable the plan wrote in its place.
+            self.tmc_done = false;
+            return code == TERM_UNREACHABLE;
+        }
         let mut ops: ChunkSeq[u64] = ChunkSeq::new[u64]();
         if code == TERM_RETURN {
             let i = w.next();
@@ -11292,6 +11399,8 @@ pub const DECLINE_VTABLE_BY_VALUE: u64 = 6;
 pub const DECLINE_GROWS_FREESTANDING: u64 = 7;
 pub const DECLINE_GROWS_NO_RUNTIME: u64 = 8;
 pub const DECLINE_NO_CALLEE: u64 = 9;
+// A tail-modulo-cons body the emitter cannot loop: no result pointer.
+pub const DECLINE_TMC: u64 = 13;
 pub const DECLINE_FREES_FREESTANDING: u64 = 10;
 pub const DECLINE_FREES_NO_RUNTIME: u64 = 11;
 pub const DECLINE_INLINE_CALL: u64 = 12;
@@ -11721,6 +11830,13 @@ fn emit_body_words_why_divs_session(
         discard: invalid(),
         wide_divs: ChunkSeq::new[u64](),
         session: session,
+        tmc_cursor: invalid(),
+        tmc_header: invalid(),
+        tmc_params: ChunkSeq::new[u32](),
+        tmc_locals: ChunkSeq::new[u64](),
+        tmc_args: ChunkSeq::new[u32](),
+        tmc_hole: invalid(),
+        tmc_done: false,
     };
     // A drop slot's free calls the sequence runtime: the JIT's, or the
     // object's own, which the first free defines when the request gives
@@ -11819,6 +11935,34 @@ fn emit_body_words_why_divs_session(
     s.views = views;
     s.nviews = nviews;
     s.pre_views = pre_views;
+    if (runtime & RUNTIME_TMC) != 0 {
+        // The result pointer, a cursor variable, and the parameters' own
+        // variables the loop redefines.
+        if sret == invalid() || result_words != 0 || fail_lane != 0 {
+            why = DECLINE_TMC;
+            return DECLINED;
+        }
+        let cursor = declare_var(inout b, ty_i64());
+        def_var(inout b, cursor, Value { id: sret });
+        s.tmc_cursor = cursor.id;
+        for p in 0..np {
+            let var = wrapping_u32(w.arg(wrapping_add(wrapping_add(ARG_PARAMS, 1), p)));
+            s.tmc_params.push(var);
+            // The parameter's local: the one whose variable is the parameter.
+            let mut local = s.locals.len();
+            for k in 0..s.locals.len() {
+                if var_at(in s.locals, k).id == var {
+                    local = k;
+                    break;
+                }
+            }
+            if local == s.locals.len() {
+                why = DECLINE_TMC;
+                return DECLINED;
+            }
+            s.tmc_locals.push(local);
+        }
+    }
     if !s.graph_rest(inout b, inout m, inout w, nb) {
         why = w.at;
         return BODY_ERROR;
