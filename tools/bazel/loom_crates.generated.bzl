@@ -413,7 +413,10 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
-            deps = ["//packages/vesper-std/hash:package"],
+            deps = [
+                "//packages/vesper-std/hash:package",
+                "//packages/vesper-vsys:package",
+            ],
         ),
     ],
     "crates/vesper-flux": [

@@ -1,6 +1,8 @@
 // Pure-logic validation, C-layout probe verification and artifact digests for
 // `vesper-ffi`.
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper/vsys::{parse_and_encode};
+use @vesper/vsys::lexer::{VsysError};
 
 const MAX_PROBE_OUTPUT: u64 = 65536;
 const SCHEMA_LINE_TEXT: Str = "vesper-c-layout/1";
@@ -1127,4 +1129,46 @@ pub fn ffi_compile_layout(in names: Slice[u8], in meta: Slice[u64]) -> ChunkSeq[
     result.push(LAYOUT_OK);
     result.extend(in layout.as_slice());
     result
+}
+
+// ---------------------------------------------------------------------------
+// `.vsys` parsing (`sys::parse`): the canonical bytes of a library, or the
+// error `@vesper/vsys` found.
+
+// First byte of a `ffi_vsys_parse` result: the canonical bytes follow, or an
+// error record follows (kind, start, end, code).
+const VSYS_PARSED: u8 = 0;
+const VSYS_REFUSED: u8 = 1;
+const VSYS_POSITION_BYTES: u64 = 8;
+const VSYS_CODE_BYTES: u64 = 4;
+const BITS_PER_BYTE: u64 = 8;
+const BYTE_MASK: u64 = 255;
+
+fn push_le(inout bytes: ChunkSeq[u8], value: u64, width: u64) {
+    let mut rest = value;
+    for _ in 0..width {
+        bytes.push(wrapping_u8(rest & BYTE_MASK));
+        rest = wrapping_shr_u64(rest, BITS_PER_BYTE);
+    }
+}
+
+pub fn ffi_vsys_parse(in source: Slice[u8]) -> ChunkSeq[u8] {
+    handle Fail[VsysError] in {
+        let canonical = parse_and_encode(in source);
+        let mut result: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        result.push(VSYS_PARSED);
+        result.extend(in canonical.as_slice());
+        result
+    } with {
+        return v => v,
+        raise(err, _) => {
+            let mut result: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            result.push(VSYS_REFUSED);
+            result.push(err.kind);
+            push_le(inout result, err.start, VSYS_POSITION_BYTES);
+            push_le(inout result, err.end, VSYS_POSITION_BYTES);
+            push_le(inout result, widen_u64(err.code), VSYS_CODE_BYTES);
+            result
+        }
+    }
 }

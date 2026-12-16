@@ -1267,7 +1267,7 @@ fn c_identifier(n: &str) -> bool {
 }
 /// The first parameter of a callback type's call: the pointer.
 pub const CALLEE: &str = "callee";
-fn scalar(name: &str) -> Option<Scalar> {
+pub(super) fn scalar(name: &str) -> Option<Scalar> {
     Some(match name {
         "u8" => Scalar::U8,
         "i8" => Scalar::I8,
@@ -1281,7 +1281,7 @@ fn scalar(name: &str) -> Option<Scalar> {
         _ => return None,
     })
 }
-fn float(name: &str) -> Option<Float> {
+pub(super) fn float(name: &str) -> Option<Float> {
     Some(match name {
         "f32" => Float::F32,
         "f64" => Float::F64,

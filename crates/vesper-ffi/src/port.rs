@@ -367,3 +367,54 @@ fn read_layout(words: &[u64], at: &mut usize, names: &[u8]) -> WireLayout {
         fields,
     }
 }
+
+/// The `.vsys` parser entry point is exercised by the differential tests until
+/// the Rust parser's error texts are derived from its refusal codes.
+#[cfg(test)]
+pub(crate) use vsys::parse_canonical;
+
+#[cfg(test)]
+mod vsys {
+    /// Result of `ffi_vsys_parse`: the first byte, then the payload.
+    const VSYS_PARSED: u8 = 0;
+    /// Bytes of the `u64` start and end positions of an error record.
+    const VSYS_POSITION_BYTES: usize = 8;
+    /// Bytes of the `u32` code of an error record.
+    const VSYS_CODE_BYTES: usize = 4;
+    /// Offsets inside an error record `[1, kind, start, end, code]`.
+    const VSYS_AT_KIND: usize = 1;
+    const VSYS_AT_START: usize = 2;
+    const VSYS_AT_END: usize = VSYS_AT_START + VSYS_POSITION_BYTES;
+    const VSYS_AT_CODE: usize = VSYS_AT_END + VSYS_POSITION_BYTES;
+
+    /// Why the Vesper `.vsys` parser refused a library: its error kind, the byte
+    /// range it blames and the site's code.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct VsysRefusal {
+        pub(crate) kind: u8,
+        pub(crate) start: u64,
+        pub(crate) end: u64,
+        pub(crate) code: u32,
+    }
+
+    fn le_word(bytes: &[u8], at: usize, width: usize) -> u64 {
+        bytes.get(at..at + width).map_or(0, |b| {
+            b.iter().rev().fold(0, |n, &byte| n << 8 | u64::from(byte))
+        })
+    }
+
+    /// The canonical bytes of the library `source`, parsed by `@vesper/vsys`.
+    pub(crate) fn parse_canonical(source: &str) -> Result<Vec<u8>, VsysRefusal> {
+        let mut bytes = super::binding::ffi_vsys_parse(source.as_bytes());
+        if bytes.first() == Some(&VSYS_PARSED) {
+            bytes.remove(0);
+            return Ok(bytes);
+        }
+        Err(VsysRefusal {
+            kind: bytes.get(VSYS_AT_KIND).copied().unwrap_or(0),
+            start: le_word(&bytes, VSYS_AT_START, VSYS_POSITION_BYTES),
+            end: le_word(&bytes, VSYS_AT_END, VSYS_POSITION_BYTES),
+            code: le_word(&bytes, VSYS_AT_CODE, VSYS_CODE_BYTES) as u32,
+        })
+    }
+}

@@ -5,6 +5,10 @@
 //! Calls must still cross an appropriately authorized, unsafe foreign boundary.
 mod assume;
 mod clayout;
+// The decoder serves the Vesper parser (`@vesper/vsys`), which is checked
+// against the Rust parser by the differential tests until it is the default.
+#[cfg(test)]
+mod decode;
 mod foreign;
 mod parser;
 pub use parser::CALLEE;
@@ -28,6 +32,54 @@ const CANONICAL_LENGTH_BYTES: usize = size_of::<u32>();
 /// Canonical tags of a nullable and a non-null pointer or slice.
 const CANONICAL_OPTION: &str = "option";
 const CANONICAL_NONNULL: &str = "nonnull";
+/// Canonical tags: the spellings `canonicalize` writes and the decoder reads.
+const CANONICAL_VALUE: &str = "value";
+const CANONICAL_SLICE: &str = "nocapture-slice";
+const CANONICAL_SLICE_2: &str = "nocapture-slice/2";
+const CANONICAL_POINTER: &str = "nocapture-pointer";
+const CANONICAL_EXTERN_HANDLE: &str = "extern-handle";
+const CANONICAL_CSTR_PARAM: &str = "nocapture-cstr";
+const CANONICAL_CWSTR_PARAM: &str = "nocapture-cwstr";
+const CANONICAL_CSTR_LIST: &str = "nocapture-cstr-list";
+const CANONICAL_CALLBACK_FUNCTION: &str = "callback-function";
+const CANONICAL_RETAIN: &str = "retain";
+const CANONICAL_NOCAPTURE: &str = "nocapture";
+const CANONICAL_PINNED: &str = "pinned-buffer";
+const CANONICAL_MAPPING_LENGTH: &str = "mapping/length-from";
+const CANONICAL_ERRNO: &str = "errno/after-call";
+const CANONICAL_VARIADIC: &str = "variadic/from";
+const CANONICAL_LINK_NAME: &str = "link-name";
+const CANONICAL_UNIT: &str = "unit";
+const CANONICAL_FLOAT: &str = "float";
+const CANONICAL_BOOL: &str = "bool-u8";
+const CANONICAL_ENUM: &str = "enum";
+const CANONICAL_NULLABLE_ADDRESS: &str = "nullable-address";
+const CANONICAL_ADDRESS: &str = "address";
+const CANONICAL_NULLABLE_HANDLE: &str = "nullable-handle";
+const CANONICAL_HANDLE: &str = "handle";
+const CANONICAL_NONNULL_HANDLE: &str = "nonnull-handle";
+const CANONICAL_NULLABLE_CSTR: &str = "nullable-cstr-copy";
+const CANONICAL_NULLABLE_CWSTR: &str = "nullable-cwstr-copy";
+const CANONICAL_DATA_MODEL: &str = "pointer64-little-endian";
+const CANONICAL_STATIC: &str = "static";
+const CANONICAL_DYNAMIC: &str = "dynamic";
+const CANONICAL_SOME: &str = "some";
+const CANONICAL_NONE: &str = "none";
+const CANONICAL_CALLBACKS: &str = "callbacks";
+const CANONICAL_WIRE_STRUCTS: &str = "wire-structs";
+const CANONICAL_EXTERN_TYPES: &str = "extern-types";
+const CANONICAL_DROP_IMPORTS: &str = "drop-imports";
+const CANONICAL_MAPPINGS: &str = "mappings";
+const CANONICAL_CONSTS: &str = "consts";
+const CANONICAL_INTEGER: &str = "integer";
+const CANONICAL_SIGNED: &str = "i";
+const CANONICAL_UNSIGNED: &str = "u";
+const CANONICAL_ENDIAN_NATIVE: &str = "native";
+const CANONICAL_ENDIAN_LITTLE: &str = "le";
+const CANONICAL_ENDIAN_BIG: &str = "be";
+const CANONICAL_BYTES: &str = "bytes";
+const CANONICAL_ZERO_PAD: &str = "zero-pad";
+const CANONICAL_STRUCT: &str = "struct";
 /// Canonical tags of a scalar and a `wire struct` pointee or element.
 const CANONICAL_SCALAR: &str = "scalar";
 const CANONICAL_WIRE_STRUCT: &str = "wire-struct";
@@ -1006,7 +1058,11 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
             self.bytes(&(count as u64).to_le_bytes())
         }
         fn optional(&mut self, text: Option<&str>) -> Result<(), Error> {
-            self.text(if text.is_some() { "some" } else { "none" })?;
+            self.text(if text.is_some() {
+                CANONICAL_SOME
+            } else {
+                CANONICAL_NONE
+            })?;
             if let Some(t) = text {
                 self.text(t)?;
             }
@@ -1022,7 +1078,7 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
                 e.text(&p.name)?;
                 match &p.ty {
                     ParameterType::Value(t) => {
-                        e.text("value")?;
+                        e.text(CANONICAL_VALUE)?;
                         e.value(t)?;
                     }
                     ParameterType::Slice {
@@ -1034,12 +1090,12 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
                         match (element, nullable) {
                             // The original form keeps its exact canonical bytes.
                             (Pointee::Scalar(s), false) => {
-                                e.text("nocapture-slice")?;
+                                e.text(CANONICAL_SLICE)?;
                                 e.text(access)?;
                                 e.text(s.name())?;
                             }
                             _ => {
-                                e.text("nocapture-slice/2")?;
+                                e.text(CANONICAL_SLICE_2)?;
                                 e.text(access)?;
                                 e.text(if *nullable {
                                     CANONICAL_OPTION
@@ -1064,7 +1120,7 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
                         access,
                         nullable,
                     } => {
-                        e.text("nocapture-pointer")?;
+                        e.text(CANONICAL_POINTER)?;
                         e.text(access.keyword())?;
                         e.text(if *nullable {
                             CANONICAL_OPTION
@@ -1083,20 +1139,24 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
                         }
                     }
                     ParameterType::Handle { handle, access } => {
-                        e.text("extern-handle")?;
+                        e.text(CANONICAL_EXTERN_HANDLE)?;
                         e.text(access.keyword())?;
                         e.text(handle.name())?;
                     }
-                    ParameterType::CStr => e.text("nocapture-cstr")?,
-                    ParameterType::CWStr => e.text("nocapture-cwstr")?,
-                    ParameterType::CStrList => e.text("nocapture-cstr-list")?,
+                    ParameterType::CStr => e.text(CANONICAL_CSTR_PARAM)?,
+                    ParameterType::CWStr => e.text(CANONICAL_CWSTR_PARAM)?,
+                    ParameterType::CStrList => e.text(CANONICAL_CSTR_LIST)?,
                     ParameterType::Function { callback, retain } => {
-                        e.text("callback-function")?;
-                        e.text(if *retain { "retain" } else { "nocapture" })?;
+                        e.text(CANONICAL_CALLBACK_FUNCTION)?;
+                        e.text(if *retain {
+                            CANONICAL_RETAIN
+                        } else {
+                            CANONICAL_NOCAPTURE
+                        })?;
                         e.text(callback.name())?;
                     }
                     ParameterType::Pinned { element, access } => {
-                        e.text("pinned-buffer")?;
+                        e.text(CANONICAL_PINNED)?;
                         e.text(access.keyword())?;
                         e.text(element.name())?;
                     }
@@ -1105,61 +1165,61 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
             e.value(&f.result)?;
             // Appended only when declared, like `errno`.
             if let Some(length) = f.mapping_length {
-                e.text("mapping/length-from")?;
+                e.text(CANONICAL_MAPPING_LENGTH)?;
                 e.count(length)?;
             }
             // Appended only when declared, so other functions keep their bytes.
             if f.errno {
-                e.text("errno/after-call")?;
+                e.text(CANONICAL_ERRNO)?;
             }
             if let Some(first) = f.variadic {
-                e.text("variadic/from")?;
+                e.text(CANONICAL_VARIADIC)?;
                 e.count(first)?;
             }
             if let Some(link) = &f.link_name {
-                e.text("link-name")?;
+                e.text(CANONICAL_LINK_NAME)?;
                 e.text(link)?;
             }
             Ok(())
         }
         fn value(&mut self, t: &ValueType) -> Result<(), Error> {
             match t {
-                ValueType::Unit => self.text("unit"),
+                ValueType::Unit => self.text(CANONICAL_UNIT),
                 ValueType::Scalar(s) => {
                     self.text(CANONICAL_SCALAR)?;
                     self.text(s.name())
                 }
                 ValueType::Float(f) => {
-                    self.text("float")?;
+                    self.text(CANONICAL_FLOAT)?;
                     self.text(f.name())
                 }
-                ValueType::Bool => self.text("bool-u8"),
+                ValueType::Bool => self.text(CANONICAL_BOOL),
                 ValueType::Enum(e) => {
-                    self.text("enum")?;
+                    self.text(CANONICAL_ENUM)?;
                     self.text(e.name())
                 }
                 ValueType::Address { pointee, nullable } => {
                     self.text(if *nullable {
-                        "nullable-address"
+                        CANONICAL_NULLABLE_ADDRESS
                     } else {
-                        "address"
+                        CANONICAL_ADDRESS
                     })?;
                     self.text(pointee.name())
                 }
                 ValueType::Handle { handle, nullable } => {
                     self.text(if *nullable {
-                        "nullable-handle"
+                        CANONICAL_NULLABLE_HANDLE
                     } else {
-                        "handle"
+                        CANONICAL_HANDLE
                     })?;
                     self.text(handle.name())
                 }
                 ValueType::NonNullHandle { handle } => {
-                    self.text("nonnull-handle")?;
+                    self.text(CANONICAL_NONNULL_HANDLE)?;
                     self.text(handle.name())
                 }
-                ValueType::CStr => self.text("nullable-cstr-copy"),
-                ValueType::CWStr => self.text("nullable-cwstr-copy"),
+                ValueType::CStr => self.text(CANONICAL_NULLABLE_CSTR),
+                ValueType::CWStr => self.text(CANONICAL_NULLABLE_CWSTR),
             }
         }
     }
@@ -1171,10 +1231,10 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
     e.text(&library.name)?;
     e.text(library.target.triple())?;
     e.text(library.target.convention().name())?;
-    e.text("pointer64-little-endian")?;
+    e.text(CANONICAL_DATA_MODEL)?;
     e.text(match library.link.mode {
-        LinkMode::Static => "static",
-        LinkMode::Dynamic => "dynamic",
+        LinkMode::Static => CANONICAL_STATIC,
+        LinkMode::Dynamic => CANONICAL_DYNAMIC,
     })?;
     e.text(&library.link.name)?;
     e.bytes(&library.link.artifact_blake3)?;
@@ -1201,7 +1261,7 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
     // Appended only when present, so other libraries keep their bytes: each
     // callback's call, whose first parameter is the pointer itself.
     if !callbacks.is_empty() {
-        e.text("callbacks")?;
+        e.text(CANONICAL_CALLBACKS)?;
         e.count(callbacks.len())?;
         for f in callbacks {
             e.function(f)?;
@@ -1210,7 +1270,7 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
     // Appended only when present, so descriptors without wire structs keep
     // the exact canonical bytes (and identities) of the earlier schema.
     if !library.wire_structs.is_empty() {
-        e.text("wire-structs")?;
+        e.text(CANONICAL_WIRE_STRUCTS)?;
         e.count(library.wire_structs.len())?;
         for w in &library.wire_structs {
             let d = w.declaration();
@@ -1222,25 +1282,29 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
                 e.text(&field.name)?;
                 match &field.ty {
                     crate::WireType::Integer(i) => {
-                        e.text("integer")?;
-                        e.text(if i.signed { "i" } else { "u" })?;
+                        e.text(CANONICAL_INTEGER)?;
+                        e.text(if i.signed {
+                            CANONICAL_SIGNED
+                        } else {
+                            CANONICAL_UNSIGNED
+                        })?;
                         e.bytes(&i.bits.to_le_bytes())?;
                         e.text(match i.endian {
-                            crate::Endian::Native => "native",
-                            crate::Endian::Little => "le",
-                            crate::Endian::Big => "be",
+                            crate::Endian::Native => CANONICAL_ENDIAN_NATIVE,
+                            crate::Endian::Little => CANONICAL_ENDIAN_LITTLE,
+                            crate::Endian::Big => CANONICAL_ENDIAN_BIG,
                         })?;
                     }
                     crate::WireType::ByteArray(n) => {
-                        e.text("bytes")?;
+                        e.text(CANONICAL_BYTES)?;
                         e.bytes(&(*n as u64).to_le_bytes())?;
                     }
                     crate::WireType::ZeroPad(n) => {
-                        e.text("zero-pad")?;
+                        e.text(CANONICAL_ZERO_PAD)?;
                         e.bytes(&(*n as u64).to_le_bytes())?;
                     }
                     crate::WireType::Struct(n) => {
-                        e.text("struct")?;
+                        e.text(CANONICAL_STRUCT)?;
                         e.text(n)?;
                     }
                     other => {
@@ -1262,7 +1326,7 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
         .filter(|t| t.linearity != Linearity::Callback)
         .collect();
     if !externs.is_empty() {
-        e.text("extern-types")?;
+        e.text(CANONICAL_EXTERN_TYPES)?;
         e.count(externs.len())?;
         for t in &externs {
             e.text(t.name())?;
@@ -1271,7 +1335,7 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
         // Appended only when declared, so libraries without drop imports
         // keep their canonical bytes.
         if externs.iter().any(|t| t.drop.is_some()) {
-            e.text("drop-imports")?;
+            e.text(CANONICAL_DROP_IMPORTS)?;
             for t in &externs {
                 e.text(t.drop.as_deref().unwrap_or(""))?;
             }
@@ -1279,7 +1343,7 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
         // Appended only when declared, so libraries without mappings keep
         // their canonical bytes.
         if library.extern_types.iter().any(|t| t.mapping.is_some()) {
-            e.text("mappings")?;
+            e.text(CANONICAL_MAPPINGS)?;
             for t in &library.extern_types {
                 e.text(t.mapping.map_or("", Scalar::name))?;
             }
@@ -1288,7 +1352,7 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
     // Appended only when declared, so libraries without constants keep their
     // canonical bytes and descriptor identities.
     if !library.consts.is_empty() {
-        e.text("consts")?;
+        e.text(CANONICAL_CONSTS)?;
         e.count(library.consts.len())?;
         for c in &library.consts {
             e.text(c.name())?;
