@@ -52,6 +52,12 @@ pub use crate::binding::wit_vesper;
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::binding::{GeneratedWit, wit_bindings};
 
+/// Return the first missing interface or function of the selected world.
+/// An empty result means the export names and kinds matched. This lookup
+/// does not execute startup or validate signatures. Link before calling.
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::binding::wit_missing_export;
+
 /// A source, token, declaration, nesting or output limit was reached.
 pub const WIT_TOO_LARGE: u64 = 1;
 /// A declaration was malformed or a referenced name was missing.
@@ -62,6 +68,8 @@ pub const WIT_WORLD: u64 = 3;
 pub const WIT_UNSUPPORTED: u64 = 4;
 /// Multiple declarations would produce the same name.
 pub const WIT_COLLISION: u64 = 5;
+/// The component uses an unsupported or malformed export namespace.
+pub const WIT_COMPONENT: u64 = 6;
 
 /// Largest WIT source [`generate`] accepts.
 pub const MAX_WIT_BYTES: usize = 1 << 20;

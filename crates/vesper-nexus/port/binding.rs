@@ -5245,6 +5245,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_validate_core(bytes: *mut u64) -> i64;
     fn vesper_nexus_wasm_values(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64, results: *mut u64) -> i64;
     fn vesper_nexus_wit_bindings(result: *mut u64, source: *mut u64, world: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wit_missing_export(source: *mut u64, world: *mut u64, guest: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_rust(source: *mut u64, world: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_table(result: *mut u64, issuer: i64, capacity: i64, max_generation: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_table_begin(t: *mut u64, tenant: i64, token: *mut u64, fail: *mut u64) -> i64;
@@ -6255,6 +6256,20 @@ pub fn wit_bindings(source: &[u8], world: &str) -> Result<GeneratedWit, u64> {
         0 => Ok(unsafe { GeneratedWit::from_words(&result[0..]) }),
         1 => Err(<u64 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_nexus_wit_bindings"),
+    }
+}
+
+/// Calls `wit_missing_export` of the Vesper library `nexus` (`vesper_nexus_wit_missing_export`).
+pub fn wit_missing_export(source: &[u8], world: &str, guest: &[u8]) -> Result<Vec<u8>, u64> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wit_missing_export` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(source, |view_source| vesper_port_abi::with_str(world, |view_world| vesper_port_abi::with_slice(guest, |view_guest| unsafe { vesper_nexus_wit_missing_export(view_source, view_world, view_guest, fail.as_mut_ptr()) })));
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wit_missing_export"),
     }
 }
 

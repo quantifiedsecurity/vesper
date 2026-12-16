@@ -1,0 +1,329 @@
+// Match the namespace consulted by generated Exports::new. Export
+// lookup never runs guest startup or grants access to a function.
+// The component linker separately checks signatures and the canonical ABI.
+use self::binary::{
+    Cursor, COMPONENT, CUSTOM, MAX_IMPORTS, INVALID, header, span, custom, read, read_name, index,
+    require
+};
+use self::component::{
+    CORE_MODULE, CORE_INSTANCES, ALIASES, TYPES, IMPORTS, EXPORTS, CANON, CORE_KIND, TYPE_KIND,
+    INSTANCE_KIND, FUNCTION_KIND, IMPORT_NAME, SUB_RESOURCE, INSTANCE_EXPORT, CORE_EXPORT,
+    INSTANTIATE, FROM_EXPORTS, SYNC, LIFT, LOWER, RESOURCE_DROP, POST_RETURN_OPTION, INFERRED_TYPE,
+    EXPLICIT_TYPE, NO_TYPE, expect
+};
+use self::kv::{NESTED, INSTANCES, EQUALITY, MEMORY_OPTION};
+use self::module::{same};
+use self::component_text::{encode, binary_input};
+use self::wit::{Document, parse, scope, item, FUNCTION, EXPORT_FUNC, full_name, empty};
+use self::wit_types::{raw, text};
+use self::wit_emit::{Plan, prepare};
+
+const BAD_COMPONENT: u64 = 6;
+
+copy struct Entry {
+    name: Cursor,
+    kind: u8,
+    members: Cursor
+}
+
+struct Catalog {
+    functions: u64,
+    instances: ChunkSeq[Cursor],
+    definitions: ChunkSeq[Cursor],
+    fields: ChunkSeq[Entry],
+    exports: ChunkSeq[Entry]
+}
+
+fn count(in b: Slice[u8], inout c: Cursor) -> u64 eff [Fail[u64]] {
+    let n = index(in b, inout c);
+    require(n <= MAX_IMPORTS);
+    n
+}
+
+fn add(in b: Slice[u8], inout list: ChunkSeq[Entry], base: u64, value: Entry) eff [Fail[u64]] {
+    require(list.len() -% base < MAX_IMPORTS);
+    for i in base..list.len() {
+        if let Option::Some(previous) = list.try_get(i) {
+            require(!same(in b, previous.name, value.name));
+        }
+    }
+    list.push(value);
+}
+
+fn reference(in b: Slice[u8], inout c: Cursor) -> u8 eff [Fail[u64]] {
+    let kind = read(in b, inout c);
+    require(kind == TYPE_KIND || kind == FUNCTION_KIND || kind == INSTANCE_KIND);
+    if kind == TYPE_KIND {
+        let bounds = read(in b, inout c);
+        if bounds == SUB_RESOURCE {
+            return kind;
+        }
+        require(bounds == EQUALITY);
+    }
+    let _ = index(in b, inout c);
+    kind
+}
+
+fn external(in b: Slice[u8], inout c: Cursor, in catalog: Catalog) -> Entry eff [Fail[u64]] {
+    expect(in b, inout c, IMPORT_NAME);
+    let name = read_name(in b, inout c);
+    let kind = read(in b, inout c);
+    let id = index(in b, inout c);
+    let mut members = empty();
+    if kind == INSTANCE_KIND {
+        members = match catalog.instances.try_get(id) {
+            Option::Some(range) => range,
+            Option::None => return Fail::raise(INVALID),
+        };
+        // Imported instances have no local export definition.
+        require(members.pos != NO_TYPE);
+    } else if kind == FUNCTION_KIND {
+        require(id < catalog.functions);
+    } else {
+        require(kind == TYPE_KIND);
+    }
+    Entry { name, kind, members }
+}
+
+fn instance(in b: Slice[u8], inout c: Cursor, inout catalog: Catalog) eff [Fail[u64]] {
+    let mode = read(in b, inout c);
+    if mode == INSTANTIATE {
+        let id = index(in b, inout c);
+        let members = match catalog.definitions.try_get(id) {
+            Option::Some(range) => range,
+            Option::None => return Fail::raise(INVALID),
+        };
+        let n = count(in b, inout c);
+        for i in 0..n {
+            let _ = read_name(in b, inout c);
+            let kind = read(in b, inout c);
+            require(kind == FUNCTION_KIND || kind == TYPE_KIND);
+            let target = index(in b, inout c);
+            require(kind != FUNCTION_KIND || target < catalog.functions);
+        }
+        catalog.instances.push(members);
+    } else {
+        require(mode == FROM_EXPORTS);
+        let base = catalog.fields.len();
+        let n = count(in b, inout c);
+        for i in 0..n {
+            let field = external(in b, inout c, in catalog);
+            require(field.kind != INSTANCE_KIND);
+            add(in b, inout catalog.fields, base, field);
+        }
+        catalog.instances.push(Cursor { pos: base, end: catalog.fields.len() });
+    }
+}
+
+fn canonical(in b: Slice[u8], inout c: Cursor, inout catalog: Catalog) eff [Fail[u64]] {
+    let mode = read(in b, inout c);
+    if mode == RESOURCE_DROP {
+        let _ = index(in b, inout c);
+        return;
+    }
+    require(mode == LIFT || mode == LOWER);
+    expect(in b, inout c, SYNC);
+    let id = index(in b, inout c);
+    require(mode != LOWER || id < catalog.functions);
+    let n = count(in b, inout c);
+    for i in 0..n {
+        let option = read(in b, inout c);
+        require(option <= POST_RETURN_OPTION);
+        if option >= MEMORY_OPTION {
+            let _ = index(in b, inout c);
+        }
+    }
+    if mode == LIFT {
+        let _ = index(in b, inout c);
+        catalog.functions = catalog.functions +% 1;
+    }
+}
+
+fn section(in b: Slice[u8], inout c: Cursor, tag: u8, inout catalog: Catalog) eff [Fail[u64]] {
+    let n = count(in b, inout c);
+    for i in 0..n {
+        if tag == IMPORTS {
+            expect(in b, inout c, IMPORT_NAME);
+            let _ = read_name(in b, inout c);
+            let kind = reference(in b, inout c);
+            if kind == INSTANCE_KIND {
+                catalog.instances.push(Cursor { pos: NO_TYPE, end: NO_TYPE });
+            } else if kind == FUNCTION_KIND {
+                catalog.functions = catalog.functions +% 1;
+            }
+        } else if tag == INSTANCES {
+            instance(in b, inout c, inout catalog);
+        } else if tag == ALIASES {
+            let kind = read(in b, inout c);
+            if kind == CORE_KIND {
+                let _ = read(in b, inout c);
+                expect(in b, inout c, CORE_EXPORT);
+                let _ = index(in b, inout c);
+            } else {
+                require(kind == TYPE_KIND || kind == FUNCTION_KIND);
+                expect(in b, inout c, INSTANCE_EXPORT);
+                require(index(in b, inout c) < catalog.instances.len());
+                if kind == FUNCTION_KIND {
+                    catalog.functions = catalog.functions +% 1;
+                }
+            }
+            let _ = read_name(in b, inout c);
+        } else if tag == CANON {
+            canonical(in b, inout c, inout catalog);
+        } else {
+            let entry = external(in b, inout c, in catalog);
+            let annotation = read(in b, inout c);
+            if annotation == EXPLICIT_TYPE {
+                require(reference(in b, inout c) == entry.kind);
+            } else {
+                require(annotation == INFERRED_TYPE);
+            }
+            add(in b, inout catalog.exports, 0, entry);
+            if entry.kind == INSTANCE_KIND {
+                catalog.instances.push(entry.members);
+            } else if entry.kind == FUNCTION_KIND {
+                catalog.functions = catalog.functions +% 1;
+            }
+        }
+        require(catalog.functions <= MAX_IMPORTS && catalog.instances.len() <= MAX_IMPORTS);
+    }
+    require(c.pos == c.end);
+}
+
+fn scan(in b: Slice[u8], file: Cursor, nested: bool) -> Catalog eff [Fail[u64]] {
+    let mut catalog = Catalog {
+        functions: 0,
+        instances: ChunkSeq::new[Cursor](),
+        definitions: ChunkSeq::new[Cursor](),
+        fields: ChunkSeq::new[Entry](),
+        exports: ChunkSeq::new[Entry]()
+    };
+    let mut input = file;
+    header(in b, inout input, COMPONENT);
+    while input.pos < input.end {
+        let tag = read(in b, inout input);
+        let mut c = span(in b, inout input);
+        if tag == CUSTOM {
+            custom(in b, c);
+        } else if tag == NESTED {
+            require(!nested && catalog.definitions.len() < MAX_IMPORTS);
+            let child = scan(in b, c, true);
+            let base = catalog.fields.len();
+            catalog.fields.extend(in child.exports.as_slice());
+            catalog.definitions.push(Cursor { pos: base, end: catalog.fields.len() });
+        } else if tag != CORE_MODULE && tag != CORE_INSTANCES && tag != TYPES {
+            require(
+                tag == IMPORTS
+                    || tag == INSTANCES
+                    || tag == ALIASES
+                    || tag == CANON
+                    || tag == EXPORTS
+            );
+            section(in b, inout c, tag, inout catalog);
+        }
+    }
+    catalog
+}
+
+fn locate(in b: Slice[u8], in list: Slice[Entry], in key: Slice[u8], kind: u8) -> Option[Cursor] {
+    for entry in list {
+        let name = entry.name;
+        if kind != entry.kind || key.len() != name.end -% name.pos {
+            continue;
+        }
+        let mut matches = true;
+        for j in 0..key.len() {
+            if b.try_get(name.pos +% j) != key.try_get(j) {
+                matches = false;
+                break;
+            }
+        }
+        if matches {
+            return Option::Some(entry.members);
+        }
+    }
+    Option::None
+}
+
+fn missing(
+    in source: Slice[u8],
+    in doc: Document,
+    in p: Plan,
+    in b: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[u64]] {
+    let catalog = scan(in b, Cursor { pos: 0, end: b.len() }, false);
+    // Generated bindings look up all qualified interfaces before
+    // checking any top-level function or individual interface member.
+    let mut ranges = ChunkSeq::new[Cursor]();
+    for id in p.exports.as_slice() {
+        let s = scope(in doc, id);
+        if s.world {
+            ranges.push(empty());
+        } else {
+            let mut key = ChunkSeq::new[u8]();
+            full_name(in source, in doc, s, inout key);
+            match locate(in b, in catalog.exports.as_slice(), in key.as_slice(), INSTANCE_KIND) {
+                Option::Some(range) => ranges.push(range),
+                Option::None => return key,
+            }
+        }
+    }
+    for i in 0..p.exports.len() {
+        let s = scope(in doc, p.exports.try_get(i).unwrap_or(doc.selected));
+        let range = ranges.try_get(i).unwrap_or(empty());
+        for j in s.members.pos..s.members.end {
+            let m = item(in doc, j);
+            if m.kind == FUNCTION || m.kind == EXPORT_FUNC {
+                let found = if s.world {
+                    locate(
+                        in b,
+                        in catalog.exports.as_slice(),
+                        in source[m.name.pos..m.name.end],
+                        FUNCTION_KIND
+                    )
+                } else {
+                    locate(
+                        in b,
+                        in catalog.fields[range.pos..range.end],
+                        in source[m.name.pos..m.name.end],
+                        FUNCTION_KIND
+                    )
+                };
+                if found.is_none() {
+                    let mut key = ChunkSeq::new[u8]();
+                    if !s.world {
+                        full_name(in source, in doc, s, inout key);
+                        text(inout key, in "#");
+                    }
+                    raw(in source, m.name, inout key);
+                    return key;
+                }
+            }
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+pub fn lookup(
+    in source: Slice[u8],
+    in world: Str,
+    in guest: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[u64]] {
+    let doc = parse(in source, in world);
+    let p = prepare(in source, in doc);
+    let result: Result[ChunkSeq[u8], u64] = handle Fail[u64] in {
+        if binary_input(in guest) {
+            missing(in source, in doc, in p, in guest)
+        } else {
+            let b = encode(in guest);
+            missing(in source, in doc, in p, in b.as_slice())
+        }
+    } with {
+        return name => Result::Ok(name),
+        raise(status, _) => Result::Err(status),
+    };
+    match result {
+        Result::Ok(name) => name,
+        Result::Err(_) => Fail::raise(BAD_COMPONENT),
+    }
+}
