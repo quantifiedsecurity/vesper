@@ -9,6 +9,9 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(vesper_port)]
+pub mod vesper;
+
 use crate::bundle::{Bundle, BundleError, BundleKey, BundleLimits};
 use crate::lineage::{
     HopKind, LineageError, ObligationHop, ObligationId, ObligationLineage, Provenance,
@@ -401,10 +404,14 @@ impl ReplaySession {
 impl Drop for ReplaySession {
     fn drop(&mut self) {
         if !self.closed {
-            LEAKED_SESSIONS.fetch_add(1, Ordering::Relaxed);
-            if cfg!(debug_assertions) && !std::thread::panicking() {
-                panic!("ReplaySession dropped without close()");
-            }
+            report_leak();
         }
+    }
+}
+
+fn report_leak() {
+    LEAKED_SESSIONS.fetch_add(1, Ordering::Relaxed);
+    if cfg!(debug_assertions) && !std::thread::panicking() {
+        panic!("ReplaySession dropped without close()");
     }
 }

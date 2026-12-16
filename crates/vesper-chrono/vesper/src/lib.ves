@@ -23,6 +23,12 @@ use self::timeline::{
 };
 use self::lineage::{HopKind, hop_from_record, hop_to_record, hop_mint};
 use @vesper/chrono-bundle::ring::record_obligation_internal;
+use self::replay::{
+    ReplayBundle, ReplaySession, ReplayWindow, from_bundle_detail, plan_replay_window, seek,
+    reverse_watch_inout, query_linear_lineage_into
+};
+use self::wire::TraceCursor;
+use self::lineage::status as obligation_status;
 
 use self::ipt_flow::{PtFlowError, reconstruct_pt};
 use self::ipt::{PtError, PtPacketAt, decode_packets, decode_packets_from_psb};
@@ -589,6 +595,164 @@ pub copy struct JournalHeader {
     tag: u8,
     value: u64,
     len: u64
+}
+
+// Keep the authenticated bundle, timeline and obligation chains in the
+// session. Only callback arguments cross the native boundary during replay.
+pub copy enum ReplayOpenFault {
+    BundleRejected(u32, u64),
+    IndexRejected(u32)
+}
+
+pub fn chrono_replay_open(
+    in bytes: Slice[u8],
+    in key: Slice[u8],
+    limits: BundleLimits,
+    inout index_detail: ChunkSeq[u64]
+) -> ReplaySession eff [Fail[ReplayOpenFault]] {
+    let mut detail: u64 = 0;
+    let bundle = match open_bundle_detail(in bytes, in key, limits, inout detail) {
+        Result::Err(code) => return Fail::raise(ReplayOpenFault::BundleRejected(code, detail)),
+        Result::Ok(value) => value,
+    };
+    let records = ReplayBundle {
+        first_seq: bundle.first_seq,
+        next_seq: bundle.next_seq,
+        evicted_records: bundle.evicted_records,
+        records: bundle.records,
+        snapshots: bundle.snapshots,
+        redactions: bundle.redactions
+    };
+    match from_bundle_detail(sink records, inout index_detail) {
+        Result::Ok(session) => session,
+        Result::Err(code) => Fail::raise(ReplayOpenFault::IndexRejected(code)),
+    }
+}
+
+pub fn chrono_replay_cursor(in session: ReplaySession) -> TraceCursor {
+    session.cursor
+}
+
+pub fn chrono_replay_first(in session: ReplaySession) -> u64 {
+    session.bundle.first_seq
+}
+
+pub fn chrono_replay_seek(inout session: ReplaySession, seq: u64) -> Result[TraceCursor, u32] {
+    seek(inout session, seq)
+}
+
+pub fn chrono_replay_reverse(inout session: ReplaySession, place: u64) -> Result[TraceCursor, u32] {
+    reverse_watch_inout(inout session, place)
+}
+
+pub fn chrono_replay_lineage(
+    in session: ReplaySession,
+    id: u64,
+    capacity: u64
+) -> ChunkSeq[u8] eff [Fail[u32]] {
+    match query_linear_lineage_into(in session, id, capacity) {
+        Result::Ok(bytes) => bytes,
+        // The replay query groups missing and truncated chains together.
+        // The lineage index distinguishes them for native callers.
+        Result::Err(code) => match obligation_status(in session.lineage, id) {
+            Result::Err(reason) => Fail::raise(reason),
+            Result::Ok(_) => Fail::raise(code),
+        },
+    }
+}
+
+pub fn chrono_replay_plan(
+    in session: ReplaySession,
+    seq: u64,
+    snapshots: bool,
+    inout image: ChunkSeq[u8]
+) -> ReplayWindow {
+    let plan = plan_replay_window(in session, seq, snapshots);
+    // A snapshot restore must run before reporting a gap in retained
+    // records. The planner leaves from_seq zero for a redacted snapshot.
+    if plan.has_snapshot && plan.from_seq != 0 {
+        match session.bundle.snapshots.try_get(plan.snapshot_idx) {
+            Option::Some(entry) =>
+                image = checkpoint_frame(in entry.image.as_slice(), 0, entry.image.len()),
+            Option::None => (),
+        }
+    }
+    plan
+}
+
+pub copy struct ReplayEvent {
+    payload_len: u64,
+    fiber_id: u64,
+    time_ns: u64,
+    effect_id: u16,
+    op_tag: u16,
+    digest: bool,
+    redacted: bool
+}
+
+const REDACT_RECORD: u8 = 0;
+
+fn record_redacted(in session: ReplaySession, seq: u64) -> bool {
+    let entries = session.bundle.redactions.as_slice();
+    for i in 0..entries.len() {
+        match entries.try_get(i) {
+            Option::Some(entry) => {
+                if entry.target_tag == REDACT_RECORD && entry.target_val == seq {
+                    return true;
+                }
+            },
+            Option::None => break,
+        }
+    }
+    false
+}
+
+// Amortize the native callback bridge. Bound temporary storage by the
+// greater of the batch limit and one already-validated record.
+const REPLAY_RECORDS: u64 = 64;
+const REPLAY_BYTES: u64 = 65536;
+
+fn replay_copy(inout dst: Slice[u8], at: u64, in src: Slice[u8]) {
+    dst.try_copy_from(at, in src);
+}
+
+pub fn chrono_replay_batch(
+    in session: ReplaySession,
+    start: u64,
+    last: u64,
+    inout payload: ChunkSeq[u8]
+) -> ChunkSeq[ReplayEvent] {
+    let mut events = ChunkSeq::new[ReplayEvent]();
+    payload = ChunkSeq::new[u8]();
+    if start < session.bundle.first_seq || last >= session.bundle.next_seq {
+        return events;
+    }
+    let mut seq = start;
+    while seq <= last && events.len() < REPLAY_RECORDS && payload.len() < REPLAY_BYTES {
+        match session.bundle.records.try_get(seq -% session.bundle.first_seq) {
+            Option::None => break,
+            Option::Some(record) => {
+                let at = payload.len();
+                let len = record.payload.len();
+                if at != 0 && len > REPLAY_BYTES -% at {
+                    break;
+                }
+                payload.resize(at +% len, 0);
+                replay_copy(inout payload.as_slice_mut(), at, in record.payload.as_slice());
+                events.push(ReplayEvent {
+                    payload_len: len,
+                    fiber_id: record.fiber_id,
+                    time_ns: record.time_ns,
+                    effect_id: record.effect_id,
+                    op_tag: record.op_tag,
+                    digest: record.digest,
+                    redacted: record_redacted(in session, seq)
+                });
+            },
+        }
+        seq = seq +% 1;
+    }
+    events
 }
 
 pub fn chrono_bundle_limits() -> BundleLimits {

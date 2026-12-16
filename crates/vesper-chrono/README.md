@@ -245,6 +245,40 @@ frame sizes, the rebuilt park and stack words, then checks relocation.
 The native fiber ABI still owns parking, stack reservation, cancellation
 and resumption. `restore` continues to use the Rust checks.
 
+## Replay from checkpoints
+
+`replay::vesper::ReplaySession::open_bundle` authenticates the recording,
+builds the timeline and indexes obligation chains in Vesper. Pass the
+sealed bytes, the 32-byte bundle key and `replay::vesper::bundle_limits()`
+or narrower limits. Call `close()` when done. The session owns the decoded
+recording and drops it on close.
+
+Use `seek`, `reverse_watch_inout` and `query_linear_lineage_into` to navigate
+the recording. `state_at` restores the nearest usable snapshot and runs the
+caller's `Replayer` callbacks. `state_at_from` can instead start at sequence
+one. `step_back` commits the cursor move only after successful callbacks.
+The native bridge transfers up to 64 events and 64 KiB per batch, or one
+larger record within the configured payload limit. Rust dispatches the
+callbacks in sequence and stops before applying a redacted or digest-only
+event for an effect the caller models.
+
+The SimPulse differential compares both replay strategies at every cursor
+position, including reverse writes, lineage and step-back. The regression
+suite checks history gaps, redaction, malformed images, callback failure,
+payload boundaries and authentication failures. The default Rust
+`ReplaySession` continues to support returning the opened bundle on close
+and querying full ancestry.
+
+On CPU 6, `port_differential::abba_checkpoint_replay` measured a median
+Vesper/Rust time ratio of 28.554 over 30 release ABBA pairs with the
+standalone Stage 2 compiler. The 95% interval was wide at 26.907–80.034.
+Each operation restored 32 snapshots and replayed 64 events of 32 bytes
+after each snapshot. The measurement includes transfer to the Rust
+callbacks and excludes authentication and index construction. Replay
+performance remains open under #4582.
+
+## Write tracking
+
 The [write-watch host](vesper/write-watch/README.md) uses the same Linux
 registration and scan code as the opt-in tracked arena. The shared
 `@vesper/chrono-arena` library merges pending and newly dirty shards and

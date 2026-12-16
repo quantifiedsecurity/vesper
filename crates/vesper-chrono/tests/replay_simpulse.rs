@@ -251,8 +251,12 @@ fn config() -> RecorderConfig {
     }
 }
 
+fn key_bytes() -> [u8; blake3::KEY_LEN] {
+    *blake3::hash(b"chrono replay test key").as_bytes()
+}
+
 fn key() -> BundleKey {
-    BundleKey::new(*blake3::hash(b"chrono replay test key").as_bytes())
+    BundleKey::new(key_bytes())
 }
 
 fn record_live() -> (Outcome, Vec<RecordedEvent>, Vec<u8>) {
@@ -407,6 +411,57 @@ fn lineage_reverse_watch_and_step_back_over_the_recording() {
     }
     assert_eq!(steps, end - 1);
     let _ = session.close();
+}
+
+#[test]
+fn vesper_replays_simpulse_and_navigates_its_timeline() {
+    use vesper_chrono::replay::vesper;
+    use vesper_chrono::wire::OBLIGATION_HOP_BYTES;
+
+    let (live, _, bytes) = record_live();
+    let mut oracle = ReplaySession::open_bundle(&bytes, &key(), &BundleLimits::default()).unwrap();
+    let mut session =
+        vesper::ReplaySession::open_bundle(&bytes, &key_bytes(), vesper::bundle_limits()).unwrap();
+    let end = oracle.bundle().next_seq;
+    assert_eq!(session.cursor(), oracle.cursor());
+    for id in [live.leaked[0], u64::MAX] {
+        for capacity in [0, OBLIGATION_HOP_BYTES, 3 * OBLIGATION_HOP_BYTES] {
+            let mut actual = vec![0x5a; capacity];
+            let mut expected = actual.clone();
+            assert_eq!(
+                session.query_linear_lineage_into(id, &mut actual),
+                oracle.query_linear_lineage_into(id, &mut expected),
+            );
+            assert_eq!(actual, expected);
+        }
+    }
+    for place in [place_of(2), u64::MAX] {
+        loop {
+            let expected = oracle.reverse_watch_inout(place);
+            assert_eq!(session.reverse_watch_inout(place), expected);
+            assert_eq!(session.cursor(), oracle.cursor());
+            if expected.is_err() {
+                break;
+            }
+        }
+    }
+    for seq in [0, 1, end + 1, end] {
+        assert_eq!(session.seek(seq), oracle.seek(seq));
+        assert_eq!(session.cursor(), oracle.cursor());
+    }
+    for seq in 0..=end {
+        for snapshots in [false, true] {
+            assert_eq!(
+                session.state_at_from(&Delivered, seq, snapshots),
+                oracle.state_at_from(&Delivered, seq, snapshots),
+                "seq {seq} snapshots {snapshots}"
+            );
+        }
+        assert_eq!(session.step_back(&Delivered), oracle.step_back(&Delivered));
+        assert_eq!(session.cursor(), oracle.cursor());
+    }
+    session.close();
+    let _ = oracle.close();
 }
 
 #[test]

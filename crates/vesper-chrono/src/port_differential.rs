@@ -503,6 +503,78 @@ fn batch_benchmark() -> RunConfig {
     }
 }
 
+#[test]
+#[ignore = "benchmark; run in release with --ignored --nocapture"]
+fn abba_checkpoint_replay() {
+    use crate::replay::vesper;
+    use crate::{
+        Bundle, BundleKey, BundleLimits, FlightEvent, FlightRecorder, RecorderConfig,
+        RedactionPolicy, ReplaySession, Replayer,
+    };
+    const EPOCHS: usize = 32;
+    const STEPS: usize = 64;
+    const PAYLOAD: usize = 32;
+    const EFFECT: u16 = 1;
+    const KEY: [u8; 32] = [7; 32];
+    struct Total;
+    impl Replayer for Total {
+        type State = u64;
+        fn initial(&self) -> Self::State {
+            0
+        }
+        fn restore(&self, image: &[u8]) -> Result<Self::State, String> {
+            Ok(u64::from_le_bytes(image.try_into().unwrap()))
+        }
+        fn apply(&self, state: &mut Self::State, event: &FlightEvent<'_>) -> Result<(), String> {
+            *state += u64::from(event.payload[0]);
+            Ok(())
+        }
+    }
+    let mut recorder = FlightRecorder::new(RecorderConfig {
+        ring_bytes: 1 << 18,
+        max_records: EPOCHS * (STEPS + 1),
+        max_payload: PAYLOAD,
+        snapshot_slots: EPOCHS,
+        snapshot_image_bytes: size_of::<u64>(),
+    })
+    .unwrap();
+    let mut rng = Rng(0x1234_5678);
+    let mut targets = Vec::new();
+    let mut total = 0u64;
+    for _ in 0..EPOCHS {
+        recorder.capture_snapshot(0, &total.to_le_bytes()).unwrap();
+        for _ in 0..STEPS {
+            let value = rng.next() as u8;
+            total += u64::from(value);
+            recorder
+                .record_effect(1, 0, EFFECT, 0, &[value; PAYLOAD])
+                .unwrap();
+        }
+        targets.push(recorder.next_seq() - 1);
+    }
+    let key = BundleKey::new(KEY);
+    let bytes = Bundle::export(&recorder, &RedactionPolicy::new(), b"", &key).unwrap();
+    let rust = ReplaySession::open_bundle(&bytes, &key, &BundleLimits::default()).unwrap();
+    let port = vesper::ReplaySession::open_bundle(&bytes, &KEY, vesper::bundle_limits()).unwrap();
+    let baseline = || {
+        black_box(&targets)
+            .iter()
+            .map(|&seq| rust.state_at(&Total, seq).unwrap())
+            .sum::<u64>()
+    };
+    let candidate = || {
+        black_box(&targets)
+            .iter()
+            .map(|&seq| port.state_at(&Total, seq).unwrap())
+            .sum::<u64>()
+    };
+    assert_eq!(baseline(), candidate());
+    assert_eq!(port.state_at(&Total, recorder.next_seq() - 1), Ok(total));
+    report("checkpoint_replay", batch_benchmark(), baseline, candidate);
+    port.close();
+    let _ = rust.close();
+}
+
 fn pt_ip(kind: ipt::IpPacketKind, ip: Option<u64>) -> ipt::PtPacket {
     ipt::PtPacket::Ip {
         kind,
@@ -992,6 +1064,21 @@ fn authenticated_epochs_match_retention_and_limits() {
     let mut rng = Rng(0xceed);
     let limits = CheckpointLimits::default();
     let key = BundleKey::new(KEY);
+    struct Restore;
+    impl crate::Replayer for Restore {
+        type State = Option<checkpoint::ActivationCheckpoint>;
+        fn initial(&self) -> Self::State {
+            None
+        }
+        fn restore(&self, image: &[u8]) -> Result<Self::State, String> {
+            vesper::decode(image, &CheckpointLimits::default())
+                .map(Some)
+                .map_err(|error| error.to_string())
+        }
+        fn apply(&self, _: &mut Self::State, _: &crate::FlightEvent<'_>) -> Result<(), String> {
+            Err("snapshot marker replayed after restoring its image".into())
+        }
+    }
     let mut epochs = Vec::new();
     for time in 1..=16 {
         let cp = activation(&mut rng);
@@ -1001,6 +1088,14 @@ fn authenticated_epochs_match_retention_and_limits() {
         let mut bytes =
             v::chrono_export_recording(&native, &v::chrono_policy(), &[], &KEY).unwrap();
         let opened = Bundle::open(&bytes, &key, &BundleLimits::default()).unwrap();
+        let replay = crate::replay::vesper::ReplaySession::open_bundle(
+            &bytes,
+            &KEY,
+            vesper::bundle_limits(),
+        )
+        .unwrap();
+        assert_eq!(replay.state_at(&Restore, opened.next_seq - 1), Ok(Some(cp)));
+        replay.close();
         for &epoch in &epochs {
             let actual = vesper::open_epoch(&bytes, &KEY, vesper::bundle_limits(), epoch, &limits);
             let expected = checkpoint::checkpoint_from_bundle(&opened, epoch, &limits);
