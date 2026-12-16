@@ -39,6 +39,7 @@
 mod binding;
 
 mod artifact;
+pub mod foreign;
 mod fs_determinism;
 mod host;
 mod policy;

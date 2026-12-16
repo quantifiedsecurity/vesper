@@ -151,6 +151,15 @@ pub const RECEIPT_CHECK: Str = "Ffi$StdProcess::vstd_check_receipt";
 pub const RECEIPT_INTERFACE: Str = "vesper:certificate/kernel@0.1.0";
 pub const RECEIPT_INPUTS: u64 = 3;
 const LIST_WORDS: u64 = 2;
+// A WASI component calls a native library through `vesper:run/foreign` (#8174):
+// `exchange` sends one request frame (a list of bytes) and answers the byte
+// length of the reply it leaves pending; `next` answers the pending reply's next
+// eight bytes. `@vesper/run-host` spells them `RunHost::exchange` and
+// `RunHost::next`.
+pub const HOST_FOREIGN: u8 = 14;
+pub const FOREIGN_EXCHANGE: Str = "Ffi$RunHost::exchange";
+pub const FOREIGN_NEXT: Str = "Ffi$RunHost::next";
+pub const FOREIGN_INTERFACE: Str = "vesper:run/foreign@0.1.0";
 
 // The operations, by index (`op_index`).
 pub const ENV_ARG_COUNT: u64 = 0;
@@ -413,6 +422,8 @@ pub struct Host {
     p3: AsyncIo,
     command_status_global: u32,
     i_receipt: u32,
+    i_foreign: u32,
+    i_foreign_next: u32,
     i_clock: u32,
     clock_slot: u32,
     trace_slot: u32,
@@ -551,6 +562,8 @@ pub fn host_none() -> Host {
         p3: async_io(false),
         command_status_global: NONE32,
         i_receipt: NONE32,
+        i_foreign: NONE32,
+        i_foreign_next: NONE32,
         i_clock: NONE32,
         clock_slot: NONE32,
         trace_slot: NONE32,
@@ -783,6 +796,21 @@ pub fn host_new(
                         in i32s(wrapping_mul(RECEIPT_INPUTS, LIST_WORDS)),
                         in i32s(1)
                     );
+                } else if code == HOST_FOREIGN {
+                    host.i_foreign = builder.import(
+                        in FOREIGN_INTERFACE.as_bytes(),
+                        in "exchange".as_bytes(),
+                        in i32s(LIST_WORDS),
+                        in i32s(1)
+                    );
+                    let mut words = ChunkSeq::new[ValTy]();
+                    words.push(vt(VT_I64));
+                    host.i_foreign_next = builder.import(
+                        in FOREIGN_INTERFACE.as_bytes(),
+                        in "next".as_bytes(),
+                        in no_vals(),
+                        in words
+                    );
                 } else if code == HOST_COMMAND_STATUS {
                     host.command_status_global = builder.global(0);
                 } else if code == HOST_TRACE {
@@ -888,7 +916,7 @@ pub fn host_new(
         host.trace = trace_imports(inout builder);
     }
     if !host.env && !host.fs && !stdin && !(wasip3 && stdout) {
-        if wide && (stdout || trace || host.i_receipt != NONE32) {
+        if wide && (stdout || trace || host.i_receipt != NONE32 || host.i_foreign != NONE32) {
             host.ret_area = builder.data(in zeros(RET_AREA_BYTES));
             abi_window(inout host, inout builder, wide);
         }
@@ -1126,7 +1154,11 @@ pub fn wit_imports(in host: Host) -> Str {
 }
 
 pub fn active(in host: Host) -> bool {
-    host.env || host.fs || host.i_receipt != NONE32 || host.i_stdin != NONE32
+    host.env
+        || host.fs
+        || host.i_receipt != NONE32
+        || host.i_foreign != NONE32
+        || host.i_stdin != NONE32
 }
 
 // The canonical ABI window of a wide heap (`abi_window`): a host call

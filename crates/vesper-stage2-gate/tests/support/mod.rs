@@ -408,7 +408,22 @@ pub fn run_stage2_wasmtime_cli_with_heap(
 /// component (`vesper:cranelift/vcl`, including `doc --wcsd-stack`) and the
 /// receipt checker (`vesper:certificate/kernel`, which only `verify`
 /// reaches). Each function of them is defined as a trap.
-const UNCOMPOSED_IMPORTS: &[&str] = &["vesper:cranelift/", "vesper:certificate/"];
+const UNCOMPOSED_IMPORTS: &[&str] = &[
+    "vesper:cranelift/",
+    "vesper:certificate/",
+    FOREIGN_IMPORT_PREFIX,
+];
+
+/// The native-library host import (#8174). The gate provides no libraries:
+/// it answers like `tools/foreign-denied`, whose `hello` says "allowed 0", so
+/// a `.vsys` run declines with the refusal text a stock host gets.
+const FOREIGN_IMPORT_PREFIX: &str = "vesper:run/foreign";
+/// The length of the denied `hello` reply: status u32, version u32, allowed u8.
+const DENIED_HELLO_BYTES: u32 = 9;
+/// The first reply word of the denied `hello`: status 0, version 1.
+const DENIED_HELLO_FIRST_WORD: u64 = 1 << 32;
+const FOREIGN_EXCHANGE: &str = "exchange";
+const FOREIGN_NEXT: &str = "next";
 
 /// Defines every function of the component's [`UNCOMPOSED_IMPORTS`] as a
 /// trap, so a component that imports them still instantiates.
@@ -427,7 +442,31 @@ pub fn stub_uncomposed_imports(
             continue;
         }
         let mut scope = linker.instance(name).map_err(|e| format!("{e:?}"))?;
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         for (export, export_item) in instance.exports(engine) {
+            if name.starts_with(FOREIGN_IMPORT_PREFIX) && export == FOREIGN_EXCHANGE {
+                let served = served.clone();
+                scope
+                    .func_new(export, move |_, _, _, results| {
+                        served.store(false, std::sync::atomic::Ordering::SeqCst);
+                        results[0] = wasmtime::component::Val::U32(DENIED_HELLO_BYTES);
+                        Ok(())
+                    })
+                    .map_err(|e| format!("{e:?}"))?;
+                continue;
+            }
+            if name.starts_with(FOREIGN_IMPORT_PREFIX) && export == FOREIGN_NEXT {
+                let served = served.clone();
+                scope
+                    .func_new(export, move |_, _, _, results| {
+                        let again = served.swap(true, std::sync::atomic::Ordering::SeqCst);
+                        let word = if again { 0 } else { DENIED_HELLO_FIRST_WORD };
+                        results[0] = wasmtime::component::Val::U64(word);
+                        Ok(())
+                    })
+                    .map_err(|e| format!("{e:?}"))?;
+                continue;
+            }
             if let ComponentItem::ComponentFunc(_) = export_item.ty {
                 let what = format!("{name}#{export} is not composed in");
                 scope

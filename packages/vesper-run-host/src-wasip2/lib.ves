@@ -1,47 +1,595 @@
-// @vesper/run-host on wasm32-wasip2 (#6632): the same interface as src/. A
-// WASI component cannot load a native library or call a C function by
-// address, so every operation of a library is refused. The `RunHost` library
-// of run-host-wasip2-wasm32.vsys declares no functions; the Wasm backend
-// lowers `Ffi[RunHost]` to nothing.
+// @vesper/run-host on wasm32-wasip2 (#6632, #8174): the same interface as src/.
+// A WASI component has its own linear memory and cannot load a native library,
+// so it asks its host to. Every operation of a library becomes a request frame
+// that `RunHost::exchange` hands to the host's `vesper:run/foreign` import; the
+// host owns the native memory, copies each buffer in, calls the function,
+// and answers the result and the buffers C wrote, which `RunHost::next` reads
+// eight bytes at a time. The frames are documented in
+// crates/vesper-loom-sandbox/src/foreign.rs.
+//
+// A host that does not allow native libraries answers `hello` with allowed 0,
+// and a run over `.vsys` libraries is declined as it always was.
 
-use @vesper/run::{RunOutput, RUN_DECLINED};
+use @vesper/check-data::util::{add, inc, u64_at, u8_at};
+use @vesper/run::{
+    ForeignCall, M, RunOutput, RUN_DECLINED, RUN_ERROR, RUN_OK, STOP_CALL, answer_foreign_call,
+    begin_foreign, call_is_indirect, call_symbol, fail_foreign, foreign_message, function_name,
+    library_is_static, library_link_name, library_name, result_declares_cstr, result_declares_cwstr,
+    library_count, library_is_isolated, library_symbols, run_foreign, take_foreign_call
+};
 
-// The reason a wasm32-wasip2 build gives for a `run` over `.vsys` libraries.
+// The reason a wasm32-wasip2 build gives for a `run` over `.vsys` libraries
+// when its host allows no native libraries.
 const REFUSED: Str = "`vesper run` of a package with .vsys imports is not available in a wasm32-wasip2 build: a WASI component cannot call a native library";
 
-pub struct HostState {
-    search: ChunkSeq[ChunkSeq[u8]],
+// The protocol of crates/vesper-loom-sandbox/src/foreign.rs.
+const PROTOCOL_VERSION: u32 = 1;
+const OP_HELLO: u32 = 0;
+const OP_OPEN: u32 = 1;
+const OP_BIND: u32 = 2;
+const OP_CALL: u32 = 3;
+const OP_STDOUT_ASIDE: u32 = 4;
+const STATUS_OK: u32 = 0;
+const STATUS_INVALID: u32 = 2;
+const STATUS_NOT_FOUND: u32 = 3;
+const TARGET_SYMBOL: u8 = 0;
+const TARGET_ADDRESS: u8 = 1;
+const NO_BUFFER: u32 = 4294967295;
+const BUFFER_WRITTEN: u8 = 1;
+const BUFFER_STRING_LIST: u8 = 2;
+const RESULT_WORD: u8 = 0;
+const RESULT_CSTR: u8 = 1;
+const RESULT_CWSTR: u8 = 2;
+// Bytes of a `u32` and of a `u64` in a frame, and of a reply word.
+const U32_BYTES: u64 = 4;
+const U64_BYTES: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const BITS_PER_BYTE: u64 = 8;
+// Where a reply's fields start: after the status.
+const REPLY_BODY: u64 = 4;
+// The native backend defines these operations without a shared library.
+const CPU_LINK_NAME: Str = "vesper_std_cpu";
+// A word that is a plain value, not a buffer's address.
+const NONE_BUFFER: u64 = 18446744073709551615;
+// How `FfiError` shows a failure of the evaluator or of a host call.
+const ERROR_PREFIX: Str = "Codegen: ";
+const NO_INDEX: u64 = 18446744073709551615;
+
+// A list of strings kept flat: string `i` is `data[starts[i]..ends[i]]`.
+pub struct Strings {
+    data: ChunkSeq[u8],
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
 }
 
-pub fn jit_host_new() -> HostState {
-    host_new()
+fn strings_new() -> Strings {
+    Strings { data: ChunkSeq::new[u8](), starts: ChunkSeq::new[u64](), ends: ChunkSeq::new[u64]() }
+}
+
+impl Strings {
+    fn count(in self) -> u64 {
+        self.starts.len()
+    }
+
+    fn start(in self, i: u64) -> u64 {
+        u64_at(in self.starts, i)
+    }
+
+    fn end(in self, i: u64) -> u64 {
+        u64_at(in self.ends, i)
+    }
+
+    fn push(inout self, in text: Slice[u8]) {
+        self.starts.push(self.data.len());
+        self.data.extend(in text);
+        self.ends.push(self.data.len());
+    }
+}
+
+// What the guest remembers of the host's tables: the libraries opened (their
+// link names, host indices and files), the symbols bound (library, name and
+// host index), and the `--link-search` directories.
+pub struct HostState {
+    names: Strings,
+    indices: ChunkSeq[u64],
+    paths: Strings,
+    symbol_libs: ChunkSeq[u64],
+    symbols: Strings,
+    symbol_ids: ChunkSeq[u64],
+    search: Strings,
+    checked_object_providers: bool,
 }
 
 pub fn host_new() -> HostState {
-    HostState { search: ChunkSeq::new[ChunkSeq[u8]]() }
+    HostState {
+        names: strings_new(),
+        indices: ChunkSeq::new[u64](),
+        paths: strings_new(),
+        symbol_libs: ChunkSeq::new[u64](),
+        symbols: strings_new(),
+        symbol_ids: ChunkSeq::new[u64](),
+        search: strings_new(),
+        checked_object_providers: false,
+    }
 }
 
+// The package JIT checks the full manifest graph for linked objects before
+// dispatch (see src/lib.ves).
+pub fn jit_host_new() -> HostState {
+    let mut host = host_new();
+    host.checked_object_providers = true;
+    host
+}
+
+// A directory `--link-search` names, tried before the system's path.
 pub fn add_search_dir(inout host: HostState, in dir: Slice[u8]) {
-    let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    copy.extend(in dir);
-    host.search.push(sink copy);
+    host.search.push(in dir);
 }
 
+fn put32(inout frame: ChunkSeq[u8], value: u32) {
+    let at = frame.len();
+    frame.resize(add(at, U32_BYTES), 0);
+    let _ = frame.try_write_u32_le(at, value);
+}
+
+fn put64(inout frame: ChunkSeq[u8], value: u64) {
+    let at = frame.len();
+    frame.resize(add(at, U64_BYTES), 0);
+    let _ = frame.try_write_u64_le(at, value);
+}
+
+fn put_bytes(inout frame: ChunkSeq[u8], in data: Slice[u8]) {
+    put32(inout frame, wrapping_u32(data.len()));
+    frame.extend(in data);
+}
+
+fn get32(in bytes: Slice[u8], at: u64) -> u32 {
+    bytes.try_read_u32_le(at).unwrap_or(0)
+}
+
+fn get64(in bytes: Slice[u8], at: u64) -> u64 {
+    bytes.try_read_u64_le(at).unwrap_or(0)
+}
+
+// One request and its reply: `RunHost::exchange` answers the reply's length
+// and `RunHost::next` reads it, eight bytes at a time.
+fn exchange(in request: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[RunHost]] {
+    let length = RunHost::exchange(in request);
+    let mut reply = ChunkSeq::new[u8]();
+    reply.resize(length, 0);
+    let mut at: u64 = 0;
+    while at < length {
+        let word = RunHost::next();
+        let left = wrapping_sub(length, at);
+        if left >= U64_BYTES {
+            let _ = reply.try_write_u64_le(at, word);
+        } else {
+            for k in 0..left {
+                let shift = wrapping_u32(wrapping_mul(k, BITS_PER_BYTE));
+                let _ = reply.try_set(add(at, k), wrapping_u8((word >> shift) & BYTE_MASK));
+            }
+        }
+        at = add(at, U64_BYTES);
+    }
+    reply
+}
+
+fn status_of(in reply: Slice[u8]) -> u32 {
+    if reply.len() < REPLY_BODY {
+        return STATUS_INVALID;
+    }
+    get32(in reply, 0)
+}
+
+// The text a failed reply carries after its status.
+fn message_of(in reply: Slice[u8]) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    let size = get32(in reply, REPLY_BODY);
+    let from = add(REPLY_BODY, U32_BYTES);
+    let to = add(from, widen_u64(size));
+    if reply.len() >= to {
+        text.extend(in reply[from..to]);
+    }
+    text
+}
+
+// Whether the host allows native libraries.
+fn allowed() -> bool eff [Ffi[RunHost]] {
+    let mut frame = ChunkSeq::new[u8]();
+    put32(inout frame, OP_HELLO);
+    let reply = exchange(in frame.as_slice());
+    status_of(in reply.as_slice()) == STATUS_OK
+        && get32(in reply.as_slice(), REPLY_BODY) == PROTOCOL_VERSION
+        && u8_at(in reply, add(REPLY_BODY, U32_BYTES)) != 0
+}
+
+fn open_error(in lib: Slice[u8], in link: Slice[u8], in reason: Slice[u8]) -> ChunkSeq[u8] {
+    let mut why = ChunkSeq::new[u8]();
+    why.extend(in "run: library ".as_bytes());
+    why.extend(in lib);
+    why.extend(in " links '".as_bytes());
+    why.extend(in link);
+    why.extend(in "', which could not be loaded (".as_bytes());
+    why.extend(in reason);
+    why.extend(in "); link it into an executable with `vesper build`".as_bytes());
+    why
+}
+
+// The index of the library of link name `name` in the host's table, opening
+// it the first time, or the loader's reason.
+fn open_library(
+    inout host: HostState,
+    in name: Slice[u8]
+) -> Result[u64, ChunkSeq[u8]] eff [Ffi[RunHost]] {
+    for i in 0..host.names.count() {
+        if host.names.data[host.names.start(i)..host.names.end(i)].eq(in name) {
+            return Result::Ok(u64_at(in host.indices, i));
+        }
+    }
+    let mut frame = ChunkSeq::new[u8]();
+    put32(inout frame, OP_OPEN);
+    put_bytes(inout frame, in name);
+    put32(inout frame, wrapping_u32(host.search.count()));
+    for i in 0..host.search.count() {
+        put_bytes(inout frame, in host.search.data[host.search.start(i)..host.search.end(i)]);
+    }
+    let reply = exchange(in frame.as_slice());
+    if status_of(in reply.as_slice()) != STATUS_OK {
+        return Result::Err(message_of(in reply.as_slice()));
+    }
+    let index = widen_u64(get32(in reply.as_slice(), REPLY_BODY));
+    let size = widen_u64(get32(in reply.as_slice(), add(REPLY_BODY, U32_BYTES)));
+    let from = add(REPLY_BODY, wrapping_mul(2, U32_BYTES));
+    host.names.push(in name);
+    host.indices.push(index);
+    host.paths.push(in reply[from..add(from, size)]);
+    Result::Ok(index)
+}
+
+// How a symbol bind went: the host's index, a missing symbol, or a refusal
+// with the host's text.
+enum RunBound {
+    RunBoundId(u64),
+    RunBoundMissing,
+    RunBoundRefused(ChunkSeq[u8]),
+}
+
+fn bind(
+    inout host: HostState,
+    library: u64,
+    in symbol: Slice[u8],
+    check: bool
+) -> RunBound eff [Ffi[RunHost]] {
+    for i in 0..host.symbols.count() {
+        if u64_at(in host.symbol_libs, i) == library
+            && host.symbols.data[host.symbols.start(i)..host.symbols.end(i)].eq(in symbol)
+        {
+            return RunBound::RunBoundId(u64_at(in host.symbol_ids, i));
+        }
+    }
+    let mut frame = ChunkSeq::new[u8]();
+    put32(inout frame, OP_BIND);
+    put32(inout frame, wrapping_u32(library));
+    frame.push(if check { 1 } else { 0 });
+    put_bytes(inout frame, in symbol);
+    let reply = exchange(in frame.as_slice());
+    let status = status_of(in reply.as_slice());
+    if status == STATUS_NOT_FOUND {
+        return RunBound::RunBoundMissing;
+    }
+    if status != STATUS_OK {
+        return RunBound::RunBoundRefused(message_of(in reply.as_slice()));
+    }
+    let id = widen_u64(get32(in reply.as_slice(), REPLY_BODY));
+    host.symbol_libs.push(library);
+    host.symbols.push(in symbol);
+    host.symbol_ids.push(id);
+    RunBound::RunBoundId(id)
+}
+
+// The id of an already bound symbol of any library, or NO_INDEX.
+fn bound_symbol(in host: HostState, in symbol: Slice[u8]) -> u64 {
+    for i in 0..host.symbols.count() {
+        if host.symbols.data[host.symbols.start(i)..host.symbols.end(i)].eq(in symbol) {
+            return u64_at(in host.symbol_ids, i);
+        }
+    }
+    NO_INDEX
+}
+
+fn show_library(in host: HostState, in link: Slice[u8], inout why: ChunkSeq[u8]) {
+    for i in 0..host.names.count() {
+        if host.names.data[host.names.start(i)..host.names.end(i)].eq(in link) {
+            let path = host.paths.data[host.paths.start(i)..host.paths.end(i)];
+            if path.len() != 0 {
+                why.extend(in path);
+                return;
+            }
+        }
+    }
+    why.extend(in "the process (link name '".as_bytes());
+    why.extend(in link);
+    why.extend(in "')".as_bytes());
+}
+
+// Resolve the entire selected set before executing even the first
+// instruction (see src/lib.ves).
+fn bind_libraries(inout host: HostState, in machine: M) -> ChunkSeq[u8] eff [Ffi[RunHost]] {
+    let mut why = ChunkSeq::new[u8]();
+    for lib in 0..library_count(in machine) {
+        if library_is_isolated(in machine, lib) {
+            why.extend(in "run: isolated(mpk) requires a native build".as_bytes());
+            return why;
+        }
+    }
+    for lib in 0..library_count(in machine) {
+        let link = library_link_name(in machine, lib);
+        if link.as_slice().eq(in CPU_LINK_NAME.as_bytes()) {
+            continue;
+        }
+        let name = library_name(in machine, lib);
+        let handle = match open_library(inout host, in link.as_slice()) {
+            Result::Ok(h) => h,
+            Result::Err(reason) => {
+                return open_error(in name.as_slice(), in link.as_slice(), in reason.as_slice());
+            },
+        };
+        let symbols = library_symbols(in machine, lib);
+        for i in 0..symbols.len() {
+            if let Option::Some(symbol) = symbols.try_get(i) {
+                match bind(inout host, handle, in symbol.as_slice(), true) {
+                    RunBound::RunBoundId(_) => {},
+                    RunBound::RunBoundMissing => {
+                        why.extend(in "run: ".as_bytes());
+                        why.extend(in name.as_slice());
+                        why.extend(in "::".as_bytes());
+                        why.extend(in symbol.as_slice());
+                        why.extend(in " is not a symbol of ".as_bytes());
+                        show_library(in host, in link.as_slice(), inout why);
+                        return why;
+                    },
+                    RunBound::RunBoundRefused(text) => {
+                        why.extend(in text.as_slice());
+                        return why;
+                    },
+                }
+            }
+        }
+    }
+    why
+}
+
+// The call frame of `call` for the callee `target` (a host symbol index, or
+// an address for an indirect call; the callee is not one of the words then).
+fn call_frame(in machine: M, in call: ForeignCall, indirect: bool, target: u64) -> ChunkSeq[u8] {
+    let mut frame = ChunkSeq::new[u8]();
+    put32(inout frame, OP_CALL);
+    frame.push(
+        if indirect {
+            TARGET_ADDRESS
+        } else {
+            TARGET_SYMBOL
+        }
+    );
+    put64(inout frame, target);
+    let first: u64 = if indirect { 1 } else { 0 };
+    put32(inout frame, wrapping_u32(wrapping_sub(call.words.len(), first)));
+    for i in first..call.words.len() {
+        put64(inout frame, u64_at(in call.words, i));
+        let buffer = u64_at(in call.word_bufs, i);
+        put32(
+            inout frame,
+            if buffer == NONE_BUFFER {
+                NO_BUFFER
+            } else {
+                wrapping_u32(buffer)
+            }
+        );
+    }
+    put32(inout frame, wrapping_u32(call.buf_starts.len()));
+    for i in 0..call.buf_starts.len() {
+        let mut flags: u8 = 0;
+        if call.buf_written.try_get(i) == Option::Some(true) {
+            flags = flags | BUFFER_WRITTEN;
+        }
+        for k in 0..call.string_lists.len() {
+            if u64_at(in call.string_lists, k) == i {
+                flags = flags | BUFFER_STRING_LIST;
+            }
+        }
+        frame.push(flags);
+        put_bytes(
+            inout frame,
+            in call.buf_data[u64_at(in call.buf_starts, i)..u64_at(in call.buf_ends, i)]
+        );
+    }
+    // The host reads a string result itself, before the call's buffers are
+    // freed, so the kind comes from the declared type: `call.raw` is not
+    // known yet.
+    frame.push(
+        if result_declares_cstr(in machine, call) {
+            RESULT_CSTR
+        } else if result_declares_cwstr(in machine, call) {
+            RESULT_CWSTR
+        } else {
+            RESULT_WORD
+        }
+    );
+    frame
+}
+
+// Makes `call` through the host: binds the symbol, sends the buffers and
+// words, and reads back the result and the buffers C wrote. The text of the
+// error when the call cannot be made.
+fn host_call(
+    inout host: HostState,
+    in machine: M,
+    inout call: ForeignCall
+) -> ChunkSeq[u8] eff [Ffi[RunHost]] {
+    let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let link = library_link_name(in machine, call.lib);
+    let symbol = call_symbol(in machine, call);
+    let indirect = call_is_indirect(in machine, call);
+    let lib_text = library_name(in machine, call.lib);
+    let fun_text = function_name(in machine, call);
+    let mut target: u64 = 0;
+    if indirect {
+        target = u64_at(in call.words, 0);
+    } else if host.checked_object_providers {
+        target = bound_symbol(in host, in symbol.as_slice());
+        if target == NO_INDEX {
+            why.extend(in "run: unbound foreign symbol ".as_bytes());
+            why.extend(in symbol.as_slice());
+            return why;
+        }
+    } else {
+        // Assembly objects are linked by `vesper build` only.
+        if library_is_static(in machine, call.lib) {
+            why.extend(in "run: library ".as_bytes());
+            why.extend(in lib_text.as_slice());
+            why.extend(
+                in " is provided by the objects of its package, which only `vesper build` links; build an executable instead"
+                    .as_bytes()
+            );
+            return why;
+        }
+        let handle = match open_library(inout host, in link.as_slice()) {
+            Result::Ok(h) => h,
+            Result::Err(reason) => {
+                return open_error(in lib_text.as_slice(), in link.as_slice(), in reason.as_slice());
+            },
+        };
+        match bind(inout host, handle, in symbol.as_slice(), false) {
+            RunBound::RunBoundId(id) => target = id,
+            RunBound::RunBoundMissing => {
+                why.extend(in "run: ".as_bytes());
+                why.extend(in lib_text.as_slice());
+                why.extend(in "::".as_bytes());
+                why.extend(in fun_text.as_slice());
+                why.extend(in " is not a symbol of the library".as_bytes());
+                return why;
+            },
+            RunBound::RunBoundRefused(text) => {
+                return text;
+            },
+        }
+    }
+    let frame = call_frame(in machine, in call, indirect, target);
+    let reply = exchange(in frame.as_slice());
+    let status = status_of(in reply.as_slice());
+    if status != STATUS_OK {
+        return message_of(in reply.as_slice());
+    }
+    call.raw = get64(in reply.as_slice(), REPLY_BODY);
+    call.os_error = widen_u64(get32(in reply.as_slice(), add(REPLY_BODY, U64_BYTES)));
+    let mut at = add(REPLY_BODY, add(U64_BYTES, U32_BYTES));
+    let written = get32(in reply.as_slice(), at);
+    at = add(at, U32_BYTES);
+    for _k in 0..widen_u64(written) {
+        let index = widen_u64(get32(in reply.as_slice(), at));
+        let size = widen_u64(get32(in reply.as_slice(), add(at, U32_BYTES)));
+        let from = add(at, wrapping_mul(2, U32_BYTES));
+        let start = u64_at(in call.buf_starts, index);
+        for k in 0..size {
+            let _ = call.buf_data.try_set(add(start, k), u8_at(in reply, add(from, k)));
+        }
+        at = add(from, size);
+    }
+    if u8_at(in reply, at) != 0 {
+        let size = widen_u64(get32(in reply.as_slice(), inc(at)));
+        let from = add(at, add(1, U32_BYTES));
+        call.text.resize(size, 0);
+        for k in 0..size {
+            let _ = call.text.try_set(k, u8_at(in reply, add(from, k)));
+        }
+        call.has_text = true;
+    }
+    why
+}
+
+// Runs the entry of `bytes` (`@vesper/run`'s input) over `libraries` (the
+// descriptors' words), answering every operation of a library through the
+// host: the status and the text of `evaluate`.
 pub fn evaluate_with_host(
-    in _bytes: Slice[u8],
-    in _libraries: Slice[u64],
-    inout _host: HostState
+    in bytes: Slice[u8],
+    in libraries: Slice[u64],
+    inout host: HostState
 ) -> RunOutput eff [Ffi[RunHost]] {
+    if !allowed() {
+        let mut refusal: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        refusal.extend(in REFUSED.as_bytes());
+        return RunOutput { status: RUN_DECLINED, message: refusal };
+    }
+    let mut machine = begin_foreign(in bytes, in libraries);
+    if host.checked_object_providers && !machine.declined && !machine.failed {
+        let why = bind_libraries(inout host, in machine);
+        if why.len() != 0 {
+            fail_foreign(inout machine, in why);
+        }
+    }
+    loop {
+        if machine.failed || machine.declined {
+            break;
+        }
+        let stop = run_foreign(inout machine);
+        if stop != STOP_CALL {
+            break;
+        }
+        let mut call = take_foreign_call(inout machine);
+        if machine.failed || machine.declined {
+            break;
+        }
+        if !call.refused {
+            let why = host_call(inout host, in machine, inout call);
+            if why.len() != 0 {
+                fail_foreign(inout machine, in why);
+                break;
+            }
+        }
+        answer_foreign_call(inout machine, in call);
+        if machine.failed || machine.declined {
+            break;
+        }
+    }
+    let status = if machine.declined {
+        RUN_DECLINED
+    } else if machine.failed {
+        RUN_ERROR
+    } else {
+        RUN_OK
+    };
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    message.extend(in REFUSED.as_bytes());
-    RunOutput { status: RUN_DECLINED, message: message }
+    if status == RUN_ERROR {
+        // `ForeignChecked::evaluate` shows every failure as `FfiError`'s
+        // `Codegen: <text>`.
+        message.extend(in ERROR_PREFIX.as_bytes());
+    }
+    let text = foreign_message(in machine);
+    message.extend(in text.as_slice());
+    RunOutput { status: status, message: message }
 }
 
-// The refusal of `evaluate_with_host` leaves nothing to set aside.
+// Points the host process's standard output at its standard error, or back.
+fn stdout_aside(on: bool) eff [Ffi[RunHost]] {
+    let mut frame = ChunkSeq::new[u8]();
+    put32(inout frame, OP_STDOUT_ASIDE);
+    frame.push(if on { 1 } else { 0 });
+    let _ = exchange(in frame.as_slice());
+}
+
+// `evaluate_with_host` with the host's standard output pointing at its
+// standard error for the run, so what a test's libraries print cannot mix
+// with a report on stdout (#7964).
 pub fn evaluate_with_host_stdout_aside(
     in bytes: Slice[u8],
     in libraries: Slice[u64],
     inout host: HostState
 ) -> RunOutput eff [Ffi[RunHost]] {
-    evaluate_with_host(in bytes, in libraries, inout host)
+    if !allowed() {
+        return evaluate_with_host(in bytes, in libraries, inout host);
+    }
+    stdout_aside(true);
+    let answer = evaluate_with_host(in bytes, in libraries, inout host);
+    stdout_aside(false);
+    answer
 }

@@ -228,6 +228,9 @@ def _compose(ctx, core, path, out):
     if ctx.file.receipt_checker:
         plug.add("--plug", ctx.file.receipt_checker)
         plugins.append(ctx.file.receipt_checker)
+    if ctx.file.foreign_stub:
+        plug.add("--plug", ctx.file.foreign_stub)
+        plugins.append(ctx.file.foreign_stub)
     plug.add("-o", out)
     ctx.actions.run(
         executable = ctx.executable._wac,
@@ -244,6 +247,11 @@ stage2_port_builder = rule(
     attrs = {
         "compiler": attr.label(providers = [Stage2CompilerInfo], mandatory = True),
         "receipt_checker": attr.label(allow_single_file = [".wasm"], doc = "Checked receipt kernel for the standalone CLI."),
+        "foreign_stub": attr.label(
+            allow_single_file = [".wasm"],
+            doc = "A vesper:run/foreign provider composed into the CLI so stock hosts can run it (#8174). " +
+                  "Leave it out for a CLI that vesper-wasi-host runs, which can call native libraries.",
+        ),
         "package": attr.label(providers = [VesperPackageInfo], mandatory = True),
         "heap_pages": attr.int(
             default = 0,
