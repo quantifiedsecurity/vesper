@@ -50,7 +50,7 @@ The WasmFX profile supports the Nexus Yield handler. A declared producer with no
 
 `wasm_plugin` links the resource operations of the blob plugin world. It checks the component's types, aliases, canonical lifts and lowers, core imports, instance and export. It needs two persistent, tenant-private arrays of vacant slots and tickets. The host discards an instance after a trap. See `tests/interpreter.rs` for the differential against the Wasmtime plugin fixture.
 
-The blob plugin host checks fuel after charging each guest function entry and on each loop header. A straight-line return can finish with zero remaining fuel. If the core module declares a start function, the host charges a module initializer entry once, even when startup spans several slices. One-shot, resumable and reusable calls use the same accounting. Explicit core execution and filter calls keep their per-instruction budget.
+The blob, handles and KV component hosts check fuel after charging each guest function entry and on each loop header. A straight-line return can finish with zero remaining fuel. Each post-return callback must pass its own entry check. If the core module declares a start function, the blob host charges a module initializer entry once, even when startup spans several slices. The typed KV binding measures the cost of guest startup above the cost of bare instantiation. One-shot, resumable and reusable calls use the same accounting. Explicit core execution and filter calls keep their per-instruction budget.
 
 The comparison covers 972 budgets and scenarios across the twelve blob operations, 269 budgets on a stateful guest and 148 budgets on a guest whose initializer can yield. The tests compare startup, status, return values, fuel and teardown against Wasmtime.
 

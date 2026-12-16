@@ -45,4 +45,6 @@ The [WIT export lookup](src/wit_lookup.ves) checks the blob, handles, KV, KV sto
 
 The original component texts are `BLOB_PLUGIN`, `KV_GUEST`, `CTOR_THEN_TRAP` and `CTOR_NO_RUN`. A new guest exercises all three exports of the handles world against its generated host bindings. A stateful component with memory, a table, an active data segment and a start function runs directly from text, from the Vesper binary and from the Rust binary. The test compares one-shot results, fuel, resumable jobs and the full scheduling trace. The suite also checks persistent guest state, startup rollback, private tables, resource transfer, the full KV store fixture with cursors, and resumable batches of different compiled guests. Acceptance of these worlds does not imply support for arbitrary nested components or all canonical ABI options.
 
+The typed component tests compare 26 calls with borrowed and owned handles, 66 KV calls with and without post-return cleanup, and 12 initializer budgets against the generated Wasmtime bindings. They check fuel consumption, returned values, dropped handles, logged bytes, host calls and rejection of further calls after a KV trap.
+
 Production still needs the broader host APIs, automatic cleanup guarantees, package resolution and general Wasm profiles above. Keep the Rust engines and generator available while those gaps remain.

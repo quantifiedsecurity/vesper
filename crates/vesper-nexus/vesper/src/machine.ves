@@ -792,6 +792,14 @@ fn indirect(
     slot
 }
 
+// Bound component calls charge the guest work above bare instantiation.
+// Plugin execution includes the host's module initializer entry as well.
+pub copy enum FuelMode {
+    EveryInstruction,
+    GuestEntry,
+    PluginEntry
+}
+
 pub struct Timer {
     quantum: u64,
     paused: bool,
@@ -853,7 +861,11 @@ pub fn execute(
         inout mem,
         budget,
         inout consumed,
-        component,
+        if component {
+            FuelMode::PluginEntry
+        } else {
+            FuelMode::EveryInstruction
+        },
         tenant,
         inout slots,
         inout tickets,
@@ -897,7 +909,7 @@ pub fn resume_guest(
     inout mem: Slice[u8],
     budget: u64,
     inout consumed: u64,
-    blob_host: bool,
+    fuel: FuelMode,
     tenant: u64,
     inout slots: Slice[BlobSlot],
     inout tickets: Slice[BlobSlot],
@@ -911,7 +923,7 @@ pub fn resume_guest(
         inout mem,
         budget,
         inout consumed,
-        blob_host,
+        fuel,
         tenant,
         inout slots,
         inout tickets,
@@ -973,11 +985,11 @@ fn host_args(
 fn charge_entry(
     inout charged: u64,
     budget: u64,
-    blob_host: bool,
+    component_host: bool,
     inout consumed: u64
 ) eff [Fail[u64]] {
     charge(inout charged, budget, ENTRY_COST, inout consumed);
-    if blob_host && charged == budget {
+    if component_host && charged == budget {
         consumed = charged;
         Fail::raise(OUT_OF_FUEL);
     }
@@ -990,7 +1002,7 @@ fn run(
     inout mem: Slice[u8],
     budget: u64,
     inout consumed: u64,
-    blob_host: bool,
+    fuel: FuelMode,
     tenant: u64,
     inout slots: Slice[BlobSlot],
     inout tickets: Slice[BlobSlot],
@@ -1002,6 +1014,10 @@ fn run(
 ) -> u64 eff [Fail[u64]] {
     let entry = function_at(in module, module.entry);
     let sig = entry.signature;
+    let component_host = match fuel {
+        FuelMode::EveryInstruction => false,
+        _ => true,
+    };
     // Host words can represent external identities, never guest objects.
     if !timer.paused && timer.phase != START_ONLY {
         for i in 0..sig.arity {
@@ -1034,10 +1050,10 @@ fn run(
         // A trap drops the active stack, never partial guest state.
         swap(inout vm, inout storage.idle);
         let first = if initializing {
-            // The blob host also pays for entering the module initializer.
+            // The plugin host also pays for entering the module initializer.
             // Resuming a suspended start bypasses this entire branch.
-            if blob_host {
-                charge_entry(inout charged, budget, blob_host, inout consumed);
+            if let FuelMode::PluginEntry = fuel {
+                charge_entry(inout charged, budget, component_host, inout consumed);
             }
             // Module startup calls the guest's start function. Wasmtime
             // meters that call separately from the guest's entry cost.
@@ -1055,7 +1071,7 @@ fn run(
             );
             module.entry
         };
-        charge_entry(inout charged, budget, blob_host, inout consumed);
+        charge_entry(inout charged, budget, component_host, inout consumed);
         enter(in module, in program, first, inout vm)
     };
     let mut token = timer.token;
@@ -1087,7 +1103,7 @@ fn run(
                                 vm.stack.push(value);
                                 vm.stack.push(value);
                                 timer.phase = POST_RETURN;
-                                charge_entry(inout charged, budget, blob_host, inout consumed);
+                                charge_entry(inout charged, budget, component_host, inout consumed);
                                 active = enter(in module, in program, module.post, inout vm);
                                 continue;
                             }
@@ -1104,7 +1120,7 @@ fn run(
                                 inout storage
                             );
                             active = enter(in module, in program, module.entry, inout vm);
-                            charge_entry(inout charged, budget, blob_host, inout consumed);
+                            charge_entry(inout charged, budget, component_host, inout consumed);
                             continue;
                         },
                     };
@@ -1131,10 +1147,10 @@ fn run(
         let op = inst.op;
         let mut checkpoint = op == LOOP;
         active.pc = active.pc +% 1;
-        // Wasmtime batches scalar costs between fuel checks. A plugin can
+        // Wasmtime batches scalar costs between fuel checks. A component can
         // finish a straight-line block at zero remaining fuel. Guest entries
         // and loop headers check the counter before executing another block.
-        if blob_host {
+        if component_host {
             charged = fuel_charge(budget -% charged, charged, cost(op)).consumed;
         } else {
             charge(inout charged, budget, cost(op), inout consumed);
@@ -1400,7 +1416,7 @@ fn run(
         } else if op == RESUME {
             let mut next = claim(inout dormant, pop(inout vm.stack), inout gc.scratch);
             if !next.started {
-                charge_entry(inout charged, budget, blob_host, inout consumed);
+                charge_entry(inout charged, budget, component_host, inout consumed);
             }
             retained = retained -% weight(in next.fiber);
             swap(inout active, inout next.fiber.active);
@@ -1547,7 +1563,7 @@ fn run(
                     checkpoint = true;
                     let callee = inst.arg -% module.imports.len();
                     active = enter(in module, in program, callee, inout vm);
-                    charge_entry(inout charged, budget, blob_host, inout consumed);
+                    charge_entry(inout charged, budget, component_host, inout consumed);
                 },
             }
         } else if op == SIMD {
@@ -1679,7 +1695,7 @@ fn run(
             let a = pop(inout vm.stack);
             vm.stack.push(binary(op, a, b));
         }
-        if blob_host && checkpoint && charged == budget {
+        if component_host && checkpoint && charged == budget {
             consumed = charged;
             return Fail::raise(OUT_OF_FUEL);
         }

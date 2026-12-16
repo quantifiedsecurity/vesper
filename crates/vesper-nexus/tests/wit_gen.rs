@@ -1219,6 +1219,27 @@ impl kv_bindings::store::Host for KvHost {
 const KV_BUDGET: u64 = 50_000;
 
 #[cfg(not(target_arch = "wasm32"))]
+fn check_fuel<T>(reference: wasmtime::Result<T>, status: u64, budget: u64) -> Option<T> {
+    use vesper_nexus::interpreter::{OK, OUT_OF_FUEL};
+    use wasmtime::Trap;
+    match reference {
+        Ok(value) => {
+            assert_eq!(status, OK, "budget {budget}");
+            Some(value)
+        }
+        Err(error) => {
+            assert_eq!(
+                error.downcast_ref::<Trap>(),
+                Some(&Trap::OutOfFuel),
+                "{error:?}"
+            );
+            assert_eq!(status, OUT_OF_FUEL, "budget {budget}");
+            None
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 mod handles_runtime {
     use super::*;
     use handles_bindings::host::{self, Blob, Pair};
@@ -1325,6 +1346,41 @@ mod handles_runtime {
             let actual = wasm_call_handles(&mut guest, op, blob, right, BUDGET, &mut second);
             assert_eq!(actual.status, OK);
             assert_eq!((actual, second), (binary, first));
+        }
+    }
+
+    #[test]
+    fn handles_fuel_matches_across_borrow_and_drop() {
+        const MAX_BUDGET: u64 = 12;
+        let bytes = wat::parse_str(GUEST).unwrap();
+        for name in ["inspect", "unpack"] {
+            for budget in 0..=MAX_BUDGET {
+                let (mut store, exports) = instantiate_bytes(&bytes);
+                store.set_fuel(budget).unwrap();
+                let mut guest = wasm_open_handles(&bytes, 4).unwrap();
+                let mut dropped = [0; 4];
+                let actual = wasm_call_handles(&mut guest, name, 7, 0, budget, &mut dropped);
+                let expected = if name == "inspect" {
+                    exports
+                        .inspect
+                        .call(&mut store, (Resource::new_borrow(7),))
+                        .map(|(value,)| Some(value))
+                } else {
+                    let pair = Pair {
+                        left: Resource::new_own(7),
+                        right: 0,
+                    };
+                    exports
+                        .unpack
+                        .call(&mut store, (pair,))
+                        .map(|(blob,)| blob.map(|b| b.rep()))
+                };
+                if let Some(value) = check_fuel(expected, actual.status, budget) {
+                    assert_eq!(actual.present.get().then_some(actual.value.get()), value);
+                }
+                assert_eq!(actual.consumed, budget - store.get_fuel().unwrap());
+                assert_eq!(&dropped[..actual.dropped as usize], &store.data().dropped);
+            }
         }
     }
 
@@ -1578,6 +1634,37 @@ mod canonical_cleanup {
                 r#"(core func $i "run") (memory $memory)"#,
                 &format!(r#"(core func $i "step") (memory $memory) {CALLBACK}"#),
             )
+    }
+
+    #[test]
+    fn kv_fuel_matches_at_entry_and_post_return() {
+        const MAX_BUDGET: u64 = 32;
+        for source in [KV_GUEST.to_owned(), source()] {
+            let bytes = wat::parse_str(&source).unwrap();
+            for budget in 0..=MAX_BUDGET {
+                let (mut store, exports) = kv_instance_bytes(&bytes);
+                store.set_fuel(budget).unwrap();
+                let mut guest = wasm_open_kv(&bytes).unwrap();
+                let mut log = [0; 2];
+                let expected = exports.run.call(&mut store, (4,));
+                let actual = wasm_call_kv(&mut guest, "run", &[4], budget, 0, 0, &mut log);
+                if let Some((result,)) = check_fuel(expected, actual.status, budget) {
+                    assert_eq!(result, Ok(actual.value));
+                    assert!(!actual.failed.get());
+                } else {
+                    assert_eq!(
+                        wasm_call_kv(&mut guest, "run", &[4], KV_BUDGET, 0, 0, &mut []).status,
+                        POISONED
+                    );
+                }
+                assert_eq!(actual.consumed, budget - store.get_fuel().unwrap());
+                assert_eq!(actual.floors, u64::from(store.data().floors));
+                assert_eq!(
+                    &log[..actual.written as usize],
+                    store.data().logged.concat().as_bytes()
+                );
+            }
+        }
     }
 
     #[test]
@@ -1852,13 +1939,7 @@ fn kv_instance(source: &str) -> (Store<KvHost>, kv_bindings::Exports) {
 
 fn open_kv_instance(source: &[u8]) -> (Store<KvHost>, wasmtime::component::Instance) {
     let engine = Engine::new(wasmtime::Config::new().consume_fuel(true)).unwrap();
-    let mut linker: Linker<KvHost> = Linker::new(&engine);
-    kv_bindings::store::add_to_linker(&mut linker, |s| s as &mut dyn kv_bindings::store::Host)
-        .unwrap();
-    kv_bindings::plugin_kv::add_to_linker(&mut linker, |s| {
-        s as &mut dyn kv_bindings::plugin_kv::Host
-    })
-    .unwrap();
+    let linker = kv_linker(&engine);
     let component = Component::new(&engine, source).unwrap();
     let mut store = Store::new(&engine, KvHost::default());
     store.set_fuel(KV_BUDGET).unwrap();
@@ -1870,6 +1951,17 @@ fn kv_instance_bytes(source: &[u8]) -> (Store<KvHost>, kv_bindings::Exports) {
     let (mut store, instance) = open_kv_instance(source);
     let exports = kv_bindings::Exports::new(&mut store, &instance).unwrap();
     (store, exports)
+}
+
+fn kv_linker(engine: &Engine) -> Linker<KvHost> {
+    let mut linker: Linker<KvHost> = Linker::new(engine);
+    kv_bindings::store::add_to_linker(&mut linker, |s| s as &mut dyn kv_bindings::store::Host)
+        .unwrap();
+    kv_bindings::plugin_kv::add_to_linker(&mut linker, |s| {
+        s as &mut dyn kv_bindings::plugin_kv::Host
+    })
+    .unwrap();
+    linker
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2235,6 +2327,25 @@ fn kv_reuses_startup_globals_memory_and_canonical_results() {
         start.consumed,
         baseline.get_fuel().unwrap() - store.get_fuel().unwrap()
     );
+    // The binding meters guest startup above the price of bare instantiation.
+    let baseline_cost = KV_BUDGET - baseline.get_fuel().unwrap();
+    let engine = store.engine();
+    let linker = kv_linker(engine);
+    let component = Component::new(engine, &bytes).unwrap();
+    for budget in 0..=start.consumed + 1 {
+        let mut started = Store::new(engine, KvHost::default());
+        started.set_fuel(baseline_cost + budget).unwrap();
+        let expected = linker.instantiate(&mut started, &component);
+        let mut fresh = wasm_open_kv(&bytes).unwrap();
+        let mut messages = [0; 2];
+        let actual = wasm_start_kv(&mut fresh, budget, 0, 0, &mut messages);
+        let _ = check_fuel(expected, actual.status, budget);
+        assert_eq!(actual.consumed, budget - started.get_fuel().unwrap());
+        assert_eq!(
+            &messages[..actual.written as usize],
+            started.data().logged.concat().as_bytes()
+        );
+    }
     assert_eq!(
         &log[..start.written as usize],
         store.data().logged[0].as_bytes()
