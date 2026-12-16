@@ -19,7 +19,7 @@ use @vesper/aura-gtk::{
     image_width, load_png, save_png, screenshot, set_program_name, tolerance_exact, DispatchFault,
     Dispatcher, dispatch_channel, dispatcher_drop, dispatcher_from_word, dispatcher_is_open,
     dispatcher_send, dispatcher_word, inbox_close, inbox_closed, inbox_dispatcher, inbox_drop,
-    inbox_len, inbox_poll_batch, inbox_stats, inbox_try_recv
+    inbox_len, inbox_poll_batch, inbox_stats, inbox_try_recv, focus_widget
 };
 
 const SUCCESS_MARKER: Str = "GTK mount, update, reorder, events, rejection and unmount passed\n";
@@ -193,12 +193,16 @@ fn node(inout b: TreeBuf, key: u64, kind: u64, props: u64, subs: u64, kids: u64)
 }
 
 fn text_prop(inout b: TreeBuf, property: u64, in s: Str) {
+    text_bytes(inout b, property, in s.as_bytes());
+}
+
+fn text_bytes(inout b: TreeBuf, property: u64, in s: Slice[u8]) {
     b.words.push(property);
     b.words.push(TAG_TEXT);
     b.words.push(0);
     b.words.push(b.text.len());
-    b.words.push(s.as_bytes().len());
-    b.text.extend(in s.as_bytes());
+    b.words.push(s.len());
+    b.text.extend(in s);
 }
 
 fn int_prop(inout b: TreeBuf, property: u64, value: u64) {
@@ -1593,6 +1597,590 @@ fn check_dispatch_threads() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs
     true
 }
 
+// ---- tree sessions: the keyed reconcile cases of the Rust gtk_tree tests ----
+
+const RECONCILE_SESSION: u64 = 5;
+const KEYED_SESSION: u64 = 6;
+const CALLBACK_SESSION: u64 = 7;
+const FOCUS_SESSION: u64 = 8;
+const NUL_SESSION: u64 = 9;
+const NO_PROPERTY: u64 = 2;
+// The probe's exit statuses for the groups after the first session.
+const EXIT_DISPATCH: i64 = 8;
+const EXIT_TREE: i64 = 9;
+const NO_HANDLER: u64 = 0;
+const NO_WIDTH: u64 = 0;
+const KEY_BASE: u64 = 1;
+const KEY_LIMIT: u64 = 5;
+const PREFIX_CYCLE: u64 = 5;
+const SOLO_ROOT: u64 = 9;
+const FRESH_HANDLER: u64 = 200;
+const HELLO: Str = "hello";
+const HELLO_LEN: u64 = 5;
+const FROM_PLAN: Str = "from plan";
+const RECONCILE_CREATED: u64 = 8;
+// Nodes and live widgets of each reconcile plan.
+const PLAN_ONE_NODES: u64 = 4;
+const PLAN_TWO_NODES: u64 = 5;
+const PLAN_THREE_NODES: u64 = 5;
+const PLAN_FOUR_NODES: u64 = 1;
+// The keyed passes: every permutation, then prefixes of the permutations.
+const KEYED_PASSES: u64 = 2;
+const PASS_PREFIXES: u64 = 1;
+const SMALL_TREE_NODES: u64 = 3;
+const BARE_TREE_NODES: u64 = 2;
+const NUL_TEXT: Str = "a\0b";
+
+// The body of a tree under construction: nodes only; `finish` adds the header.
+fn body() -> TreeBuf {
+    TreeBuf { words: ChunkSeq::new[u64](), text: ChunkSeq::new[u8]() }
+}
+
+fn finish(root: u64, count: u64, in b: TreeBuf) -> TreeBuf {
+    let mut out_tree = TreeBuf { words: ChunkSeq::new[u64](), text: ChunkSeq::new[u8]() };
+    out_tree.words.push(root);
+    out_tree.words.push(count);
+    out_tree.words.extend(in b.words.as_slice());
+    out_tree.text.extend(in b.text.as_slice());
+    out_tree
+}
+
+fn keys1(a: u64) -> ChunkSeq[u64] {
+    let mut k: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    k.push(a);
+    k
+}
+
+fn column(inout b: TreeBuf, key: u64, in kids: Slice[u64]) {
+    node(inout b, key, KIND_CONTAINER, 0, 0, kids.len());
+    for i in 0..kids.len() {
+        b.words.push(slot(in kids, i));
+    }
+}
+
+fn label_node(inout b: TreeBuf, key: u64, in s: Str, width: u64) {
+    let props = if width == NO_WIDTH { 1 } else { 2 };
+    node(inout b, key, KIND_TEXT, props, 0, 0);
+    text_prop(inout b, PROP_TEXT, in s);
+    if width != NO_WIDTH {
+        int_prop(inout b, PROP_WIDTH, width);
+    }
+}
+
+// A button; `enabled` is 0, 1 or NO_PROPERTY; `click` and `focus` are handler
+// keys, or NO_HANDLER for no subscription.
+fn button_node(inout b: TreeBuf, key: u64, in s: Str, enabled: u64, click: u64, focus: u64) {
+    let props = if enabled == NO_PROPERTY { 1 } else { 2 };
+    let mut subs: u64 = 0;
+    if click != NO_HANDLER {
+        subs = wrapping_add(subs, 1);
+    }
+    if focus != NO_HANDLER {
+        subs = wrapping_add(subs, 1);
+    }
+    node(inout b, key, KIND_BUTTON, props, subs, 0);
+    text_prop(inout b, PROP_TEXT, in s);
+    if enabled != NO_PROPERTY {
+        bool_prop(inout b, PROP_ENABLED, enabled);
+    }
+    if click != NO_HANDLER {
+        sub(inout b, EVENT_CLICK, click);
+    }
+    if focus != NO_HANDLER {
+        sub(inout b, EVENT_FOCUSED, focus);
+    }
+}
+
+fn input_node(inout b: TreeBuf, key: u64, in placeholder: Str, in value: Str, change: u64) {
+    let subs = if change == NO_HANDLER { 0 } else { 1 };
+    node(inout b, key, KIND_INPUT, 2, subs, 0);
+    text_prop(inout b, PROP_TEXT, in placeholder);
+    text_prop(inout b, PROP_VALUE, in value);
+    if change != NO_HANDLER {
+        sub(inout b, EVENT_CHANGED, change);
+    }
+}
+
+fn keys2(a: u64, b: u64) -> ChunkSeq[u64] {
+    let mut k: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    k.push(a);
+    k.push(b);
+    k
+}
+
+fn keys3(a: u64, b: u64, c: u64) -> ChunkSeq[u64] {
+    let mut k = keys2(a, b);
+    k.push(c);
+    k
+}
+
+fn keys4(a: u64, b: u64, c: u64, d: u64) -> ChunkSeq[u64] {
+    let mut k = keys3(a, b, c);
+    k.push(d);
+    k
+}
+
+fn mount_clean(
+    inout ui: Gtk,
+    in t: TreeBuf,
+    in what: Str
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    if !mount(inout ui, in t) {
+        return failure(in what);
+    }
+    true
+}
+
+// Four plans in sequence: a mount, a reorder with a changed property and a new
+// node, a reparent with a kind change, and a replaced root. Widgets keep their
+// identity across the reorder and the reparent (the creation count proves it).
+fn reconcile_plans(
+    inout ui: Gtk
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    let mut one = body();
+    column(inout one, 0, in keys3(1, 2, 3).as_slice());
+    label_node(inout one, 1, in "title", NO_WIDTH);
+    button_node(inout one, 2, in "ok", NO_PROPERTY, NO_HANDLER, NO_HANDLER);
+    input_node(inout one, 3, in "name", in "Ada", NO_HANDLER);
+    if !mount_clean(
+        inout ui,
+        in finish(0, PLAN_ONE_NODES, in one),
+        in "the first plan did not audit"
+    ) {
+        return false;
+    }
+    if live_widgets(in ui) != PLAN_ONE_NODES {
+        return failure(in "the first plan made the wrong number of widgets");
+    }
+    let mut two = body();
+    column(inout two, 0, in keys4(3, 2, 4, 1).as_slice());
+    label_node(inout two, 1, in "renamed", NO_WIDTH);
+    button_node(inout two, 2, in "ok", 0, NO_HANDLER, NO_HANDLER);
+    input_node(inout two, 3, in "name", in "Ada", NO_HANDLER);
+    label_node(inout two, 4, in "new", WIDTH);
+    if !mount_clean(
+        inout ui,
+        in finish(0, PLAN_TWO_NODES, in two),
+        in "the reorder plan did not audit"
+    ) {
+        return false;
+    }
+    let mut three = body();
+    column(inout three, 0, in keys2(5, 1).as_slice());
+    column(inout three, 5, in keys2(2, 3).as_slice());
+    button_node(inout three, 1, in "was text", NO_PROPERTY, NO_HANDLER, NO_HANDLER);
+    button_node(inout three, 2, in "ok", NO_PROPERTY, NO_HANDLER, NO_HANDLER);
+    input_node(inout three, 3, in "name", in "Grace", NO_HANDLER);
+    if !mount_clean(
+        inout ui,
+        in finish(0, PLAN_THREE_NODES, in three),
+        in "the reparent plan did not audit"
+    ) {
+        return false;
+    }
+    if live_widgets(in ui) != PLAN_THREE_NODES {
+        return failure(in "the reparent plan left the wrong number of widgets");
+    }
+    let mut four = body();
+    label_node(inout four, SOLO_ROOT, in "solo", NO_WIDTH);
+    if !mount_clean(
+        inout ui,
+        in finish(SOLO_ROOT, PLAN_FOUR_NODES, in four),
+        in "the new root did not audit"
+    ) {
+        return false;
+    }
+    live_widgets(in ui) == PLAN_FOUR_NODES
+}
+
+fn reconcile_session()
+    -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    let l = limits();
+    let mut ui = match open(RECONCILE_SESSION, in l.as_slice()) {
+        Result::Ok(ui) => ui,
+        Result::Err(_) => return failure(in "GTK could not open the reconcile window"),
+    };
+    let passed = reconcile_plans(inout ui);
+    let report = close(sink ui);
+    if !passed {
+        return false;
+    }
+    if report.still_alive != 0 || report.created != RECONCILE_CREATED {
+        return failure(in "the reconcile teardown left widgets alive or re-created some");
+    }
+    true
+}
+
+// Whether `key` is one of the first `len` of `order`.
+fn listed(in order: Slice[u64], len: u64, key: u64) -> bool {
+    for i in 0..len {
+        if slot(in order, i) == key {
+            return true;
+        }
+    }
+    false
+}
+
+// One keyed list of `len` buttons, the first `len` of `order`.
+fn keyed_tree(in order: Slice[u64], len: u64) -> TreeBuf {
+    let mut b = body();
+    let mut kids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..len {
+        kids.push(slot(in order, i));
+    }
+    column(inout b, 0, in kids.as_slice());
+    for i in 0..len {
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        name.extend(in ITEM_PREFIX.as_bytes());
+        decimal(inout name, slot(in order, i));
+        node(inout b, slot(in order, i), KIND_BUTTON, 1, 0, 0);
+        text_bytes(inout b, PROP_TEXT, in name.as_slice());
+    }
+    finish(0, wrapping_add(len, 1), in b)
+}
+
+// Every permutation of four keys and then prefixes of them, applied in
+// sequence to one container, audit against the shadow each time; a key keeps
+// its widget while it stays mounted, so the widgets created are exactly the
+// container plus every key that was newly listed.
+fn keyed_transitions(
+    inout ui: Gtk
+) -> u64 eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    let mut previous: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut created: u64 = 1;
+    let mut cycle: u64 = 0;
+    let mut pass: u64 = 0;
+    let mut transitions: u64 = 0;
+    while pass < KEYED_PASSES {
+        for a in KEY_BASE..KEY_LIMIT {
+            for b in KEY_BASE..KEY_LIMIT {
+                for c in KEY_BASE..KEY_LIMIT {
+                    for d in KEY_BASE..KEY_LIMIT {
+                        let order = keys4(a, b, c, d);
+                        let distinct = a != b && a != c && a != d && b != c && b != d && c != d;
+                        if !distinct {
+                            continue;
+                        }
+                        // The first pass lists all four, the second a prefix whose
+                        // length cycles through 0..4.
+                        let mut len: u64 = KEY_LIMIT - KEY_BASE;
+                        if pass == PASS_PREFIXES {
+                            len = cycle;
+                            cycle = wrapping_add(cycle, 1);
+                            if cycle == PREFIX_CYCLE {
+                                cycle = 0;
+                            }
+                        }
+                        let t = keyed_tree(in order.as_slice(), len);
+                        if !mount(inout ui, in t) {
+                            let _ = failure(in "a keyed list did not audit");
+                            return 0;
+                        }
+                        for i in 0..len {
+                            let key = slot(in order.as_slice(), i);
+                            if !listed(in previous.as_slice(), previous.len(), key) {
+                                created = wrapping_add(created, 1);
+                            }
+                        }
+                        previous = ChunkSeq::new[u64]();
+                        for i in 0..len {
+                            previous.push(slot(in order.as_slice(), i));
+                        }
+                        transitions = wrapping_add(transitions, 1);
+                    }
+                }
+            }
+        }
+        pass = wrapping_add(pass, 1);
+    }
+    let _ = transitions;
+    created
+}
+
+fn keyed_session()
+    -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    let l = limits();
+    let mut ui = match open(KEYED_SESSION, in l.as_slice()) {
+        Result::Ok(ui) => ui,
+        Result::Err(_) => return failure(in "GTK could not open the keyed window"),
+    };
+    let expected = keyed_transitions(inout ui);
+    let report = close(sink ui);
+    if expected == 0 {
+        return false;
+    }
+    if report.still_alive != 0 || report.created != expected {
+        return failure(in "a keyed list re-created widgets it should have kept");
+    }
+    true
+}
+
+// A button and an entry with handlers; `value` is the entry's text.
+fn handler_tree(click: u64, in value: Str) -> TreeBuf {
+    let mut b = body();
+    column(inout b, 0, in keys2(1, 2).as_slice());
+    button_node(inout b, 1, in "go", NO_PROPERTY, click, NO_HANDLER);
+    input_node(inout b, 2, in "type here", in value, CHANGE_HANDLER);
+    finish(0, SMALL_TREE_NODES, in b)
+}
+
+fn expect_events(
+    inout ui: Gtk,
+    clicks: u64,
+    handler: u64
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[StdFs]] {
+    pump(inout ui);
+    let mut seen: u64 = 0;
+    loop {
+        match next_event(inout ui) {
+            Option::Some(e) => {
+                if e.handler != handler {
+                    return failure(in "an event reached the wrong handler");
+                }
+                seen = wrapping_add(seen, 1);
+            },
+            Option::None => break,
+        }
+    }
+    if seen != clicks {
+        return failure(in "the wrong number of events arrived");
+    }
+    true
+}
+
+fn callback_routing(
+    inout ui: Gtk
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    if !mount_clean(
+        inout ui,
+        in handler_tree(CLICK_HANDLER, in ""),
+        in "the handler tree did not audit"
+    ) {
+        return false;
+    }
+    if !click(inout ui, 1) || !click(inout ui, 1) {
+        return failure(in "a click was refused");
+    }
+    if !type_text(inout ui, 2, in HELLO.as_bytes()) {
+        return failure(in "the edit was refused");
+    }
+    // Two clicks, then the edit, in the order they were made.
+    match next_event(inout ui) {
+        Option::Some(e) => {
+            if e.handler != CLICK_HANDLER {
+                return failure(in "the first click went to the wrong handler");
+            }
+        },
+        Option::None => return failure(in "the first click was lost"),
+    }
+    match next_event(inout ui) {
+        Option::Some(e) => {
+            if e.handler != CLICK_HANDLER {
+                return failure(in "the second click went to the wrong handler");
+            }
+        },
+        Option::None => return failure(in "the second click was lost"),
+    }
+    match next_event(inout ui) {
+        Option::Some(e) => {
+            if e.handler != CHANGE_HANDLER || e.text_len != HELLO_LEN {
+                return failure(in "the edit reached the wrong handler or lost its text");
+            }
+        },
+        Option::None => return failure(in "the edit was lost"),
+    }
+    if next_event(inout ui).is_some() {
+        return failure(in "an extra event arrived");
+    }
+    // A change made by the plan is not a user edit.
+    if !mount_clean(
+        inout ui,
+        in handler_tree(CLICK_HANDLER, in FROM_PLAN),
+        in "the plan edit did not audit"
+    ) {
+        return false;
+    }
+    if !expect_events(inout ui, 0, CLICK_HANDLER) {
+        return false;
+    }
+    // A click made before the handler changed never reaches either handler;
+    // the click after it routes to the new one.
+    if !click(inout ui, 1) {
+        return failure(in "the click before the handler change was refused");
+    }
+    if !mount_clean(
+        inout ui,
+        in handler_tree(FRESH_HANDLER, in FROM_PLAN),
+        in "the handler change did not audit"
+    ) {
+        return false;
+    }
+    if !click(inout ui, 1) {
+        return failure(in "the click after the handler change was refused");
+    }
+    if !expect_events(inout ui, 1, FRESH_HANDLER) {
+        return false;
+    }
+    // Without its subscription a button routes nothing.
+    let mut bare = body();
+    column(inout bare, 0, in keys1(1).as_slice());
+    button_node(inout bare, 1, in "go", NO_PROPERTY, NO_HANDLER, NO_HANDLER);
+    if !mount_clean(
+        inout ui,
+        in finish(0, BARE_TREE_NODES, in bare),
+        in "the unsubscribed button did not audit"
+    ) {
+        return false;
+    }
+    if !click(inout ui, 1) {
+        return failure(in "the unsubscribed click was refused");
+    }
+    expect_events(inout ui, 0, CLICK_HANDLER)
+}
+
+fn callback_session()
+    -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    let l = limits();
+    let mut ui = match open(CALLBACK_SESSION, in l.as_slice()) {
+        Result::Ok(ui) => ui,
+        Result::Err(_) => return failure(in "GTK could not open the callback window"),
+    };
+    let passed = callback_routing(inout ui);
+    let report = close(sink ui);
+    if !passed {
+        return false;
+    }
+    if report.still_alive != 0 {
+        return failure(in "the callback teardown left GTK widgets alive");
+    }
+    true
+}
+
+fn focus_tree(subscribed: bool) -> TreeBuf {
+    let mut b = body();
+    column(inout b, 0, in keys2(1, 2).as_slice());
+    let handler = if subscribed {
+        FOCUS_HANDLER
+    } else {
+        NO_HANDLER
+    };
+    button_node(inout b, 1, in "focus me", NO_PROPERTY, NO_HANDLER, handler);
+    input_node(inout b, 2, in "other", in "", NO_HANDLER);
+    finish(0, SMALL_TREE_NODES, in b)
+}
+
+// Grabbing focus delivers the focus subscription; once it is removed, focus
+// moving to another widget and back to the button delivers nothing.
+fn focus_routing(
+    inout ui: Gtk
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    if !mount_clean(inout ui, in focus_tree(true), in "the focus tree did not audit") {
+        return false;
+    }
+    present(in ui);
+    pump(inout ui);
+    if !focus_widget(inout ui, 1) {
+        return failure(in "the button refused the focus");
+    }
+    if !expect_events(inout ui, 1, FOCUS_HANDLER) {
+        return false;
+    }
+    if !mount_clean(
+        inout ui,
+        in focus_tree(false),
+        in "the unsubscribed focus tree did not audit"
+    ) {
+        return false;
+    }
+    // Move the focus away and back: the second grab is a fresh focus `enter`.
+    if !focus_widget(inout ui, 2) || !focus_widget(inout ui, 1) {
+        return failure(in "the focus could not move between widgets");
+    }
+    expect_events(inout ui, 0, FOCUS_HANDLER)
+}
+
+fn focus_session()
+    -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    let l = limits();
+    let mut ui = match open(FOCUS_SESSION, in l.as_slice()) {
+        Result::Ok(ui) => ui,
+        Result::Err(_) => return failure(in "GTK could not open the focus window"),
+    };
+    let passed = focus_routing(inout ui);
+    let report = close(sink ui);
+    if !passed {
+        return false;
+    }
+    if report.still_alive != 0 {
+        return failure(in "the focus teardown left GTK widgets alive");
+    }
+    true
+}
+
+// A text with an embedded NUL is refused before GTK sees any of the plan, and
+// the tree that was mounted still audits.
+fn nul_refused(
+    inout ui: Gtk
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    let mut base = body();
+    column(inout base, 0, in keys2(1, 2).as_slice());
+    label_node(inout base, 1, in "a", NO_WIDTH);
+    button_node(inout base, 2, in "b", NO_PROPERTY, NO_HANDLER, NO_HANDLER);
+    let good = finish(0, SMALL_TREE_NODES, in base);
+    if !mount_clean(inout ui, in good, in "the base tree did not audit") {
+        return false;
+    }
+    let mut bad = body();
+    column(inout bad, 0, in keys2(1, 2).as_slice());
+    label_node(inout bad, 1, in NUL_TEXT, NO_WIDTH);
+    button_node(inout bad, 2, in "b", NO_PROPERTY, NO_HANDLER, NO_HANDLER);
+    let refused = finish(0, SMALL_TREE_NODES, in bad);
+    match render(inout ui, true, in refused.words.as_slice(), in refused.text.as_slice()) {
+        Result::Ok(_) => return failure(in "a text with a NUL was accepted"),
+        Result::Err(fault) => match fault {
+            UiFault::Unsupported => (),
+            _ => return failure(in "the NUL text was refused for the wrong reason"),
+        },
+    }
+    pump(inout ui);
+    if !audit(in ui, in good.words.as_slice(), in good.text.as_slice()) {
+        return failure(in "a refused plan changed the native tree");
+    }
+    // The session still works afterwards.
+    let mut next = body();
+    column(inout next, 0, in keys2(1, 2).as_slice());
+    label_node(inout next, 1, in "c", NO_WIDTH);
+    button_node(inout next, 2, in "b", NO_PROPERTY, NO_HANDLER, NO_HANDLER);
+    mount_clean(
+        inout ui,
+        in finish(0, SMALL_TREE_NODES, in next),
+        in "the session was unusable after a refusal"
+    )
+}
+
+fn nul_session()
+    -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    let l = limits();
+    let mut ui = match open(NUL_SESSION, in l.as_slice()) {
+        Result::Ok(ui) => ui,
+        Result::Err(_) => return failure(in "GTK could not open the refusal window"),
+    };
+    let passed = nul_refused(inout ui);
+    let report = close(sink ui);
+    if !passed {
+        return false;
+    }
+    if report.still_alive != 0 {
+        return failure(in "the refusal teardown left GTK widgets alive");
+    }
+    true
+}
+
+fn tree_sessions()
+    -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    reconcile_session() && keyed_session() && callback_session() && focus_session() && nul_session()
+}
+
 fn atspi_session()
     -> bool eff [
         Ffi[AuraGtk],
@@ -1704,7 +2292,10 @@ fn main()
         return 7;
     }
     if !check_dispatch() {
-        return 8;
+        return EXIT_DISPATCH;
+    }
+    if !tree_sessions() {
+        return EXIT_TREE;
     }
     handle Fail[IoError] in {
         write_stdout(in SUCCESS_MARKER.as_bytes());
