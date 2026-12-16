@@ -7,8 +7,8 @@ use @vesper/prism-h3-warp::protected::PacketIo;
 use @vesper/prism-h3-warp::{packet_client_poll, packet_server_poll, packet_datagram};
 use @vesper/prism-h3-endpoint::{Endpoint, ORIGINAL_PATH, scheduled_send_to};
 use @vesper/warp-tls::{
-    QuicTls, ConnectionPhase, mux_connected, RawPath, raw_send, raw_event, LaunchQueue,
-    ListenerSlot, launch_send
+    QuicTls, ConnectionPhase, mux_connected, RawPath, raw_send, LaunchQueue, ListenerSlot,
+    launch_send
 };
 use @vesper/warp-tls::closing::expired;
 use @vesper/warp-tls::mux::Mux;
@@ -18,7 +18,7 @@ use @vesper/warp-tls::launch::launch_send_prepared;
 use @vesper/warp-tls::raw::raw_send_prepared;
 use @vesper/warp-tls::channel::{Channel, ChannelError, Progress, channel_send};
 use @vesper/warp-tls::ids::RouteError;
-use @vesper/warp-tls::recovery::{RecoveryError, EVENT_ACKED, EVENT_LOST};
+use @vesper/warp-tls::recovery::{RecoveryError, EVENT_ACKED, EVENT_LOST, recovery_event};
 use @vesper/warp-tls::route::Routed;
 use @vesper/crypto::CryptoError;
 use @vesper/warp-crypto::WcErr;
@@ -27,7 +27,9 @@ use @vesper/warp-udp::{
     BoundSocket, DatagramError, UdpPeer, ReceivedDatagram, udp_descriptor, udp_send_to,
     udp_poll_from
 };
-use @vesper/warp-xdp::{FRAME_SIZE, Lease, Socket, xdp_complete, xdp_read, xdp_submit, xdp_retire};
+use @vesper/warp-xdp::{
+    FRAME_SIZE, Lease, Socket, xdp_complete, xdp_read, xdp_submit, xdp_retire, xdp_retire_owner
+};
 use @vesper/warp-xdp-codec::datagram::xdp_capacity;
 
 pub struct Pending {
@@ -320,9 +322,46 @@ pub fn retire_raw(
     inout socket: Socket,
     owner: u64
 ) -> u64 eff [Fail[RecoveryError]] {
+    retire_path(inout pending, in raw.path, inout socket, owner)
+}
+
+fn check_owner(in pending: Pending, owner: u64) eff [Fail[DatagramError]] {
+    if let Option::Some(id) = pending.lease {
+        if id.owner != owner {
+            Fail::raise(DatagramError::BadAddress);
+        }
+    }
+}
+
+// Drain after each authenticated receive or timer turn. Once the
+// connection closes, no further ACK can be required from the peer.
+pub fn retire_packet(
+    inout pending: Pending,
+    in c: Channel,
+    in e: Endpoint,
+    inout socket: Socket,
+    owner: u64
+) -> u64 eff [Fail[RecoveryError], Fail[DatagramError]] {
+    check_owner(in pending, owner);
+    if e.io.path.life.phase != ConnectionPhase::Connected || c.progress == Progress::ChannelFailed {
+        if pending.lease != Option::None {
+            discard(inout pending);
+            pending.suppressed = pending.suppressed +% 1;
+        }
+        return xdp_retire_owner(inout socket, owner);
+    }
+    retire_path(inout pending, in e.io.path, inout socket, owner)
+}
+
+fn retire_path(
+    inout pending: Pending,
+    in path: Mux,
+    inout socket: Socket,
+    owner: u64
+) -> u64 eff [Fail[RecoveryError]] {
     let mut count: u64 = 0;
-    for i in 0..raw.path.recovery.state.n_events {
-        let event = raw_event(in raw, i);
+    for i in 0..path.recovery.state.n_events {
+        let event = recovery_event(in path.recovery, i);
         if event.kind == EVENT_ACKED || event.kind == EVENT_LOST {
             let id = Lease { owner, pn: event.pn };
             if pending.lease == Option::Some(id) {
@@ -470,6 +509,41 @@ pub fn prepare_packet(
             );
     }
     pending.packet
+}
+
+// Park only a new in-flight application packet. Handshake packets,
+// CONNECTION_CLOSE and pure ACKs have no application recovery lease.
+// The pending copy keeps its original packet number on a blocked retry.
+pub fn prepare_packet_leased(
+    inout pending: Pending,
+    inout c: Channel,
+    inout e: Endpoint,
+    in tls: QuicTls,
+    owner: u64,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[DatagramError]
+] {
+    check_owner(in pending, owner);
+    let pn = e.io.path.next_pn;
+    let flight = e.io.path.recovery.state.bytes_in_flight;
+    let packet = prepare_packet(inout pending, inout c, inout e, in tls, now_ns);
+    if packet.len != 0
+        && e.io.path.next_pn != pn
+        && e.io.path.recovery.state.bytes_in_flight > flight
+    {
+        pending.lease = Option::Some(Lease { owner, pn });
+    }
+    packet
 }
 
 // Also use this to abandon a stale datagram. The ordinary loss timer

@@ -443,6 +443,20 @@ For the handshake before attachment, use the individual packet operations.
    `channel_receive`, `channel_receive_client` or `scheduled_receive_from`.
    Continue driving scheduler deadlines while waiting for I/O.
 
+To keep a scheduled endpoint's XDP frames through recovery, assign a
+unique owner per connection on the socket. Use `turn::send_xdp_leased`
+or `prepare_packet_leased` and `flush_xdp`. Call `retire_packet` with
+the same pending buffer, channel, endpoint, socket and owner after each
+receive, explicit timeout or close, before the next recovery event batch.
+The leased send turn handles its own timers. Blocked retries reuse the
+sealed packet number. A retransmission receives a fresh packet number
+and lease. Only in-flight application packets need leases. Acknowledgments
+and loss retire them, and closing retires all remaining leases for that
+owner. Frame reuse also requires TX completion. Leave capacity for probes
+even when all outstanding packets are lost, or send probes from a
+separate buffer. When abandoning a connection, discard pending output
+and call `xdp_retire_owner` before disposing the endpoint.
+
 For the direct HTTP/3 driver, use `prepare_h3_client` or `prepare_h3_server`
 with the connection's `PacketIo`, keys, driver and HTTP core. These helpers
 return the outstanding packet until it is flushed or discarded. Use
@@ -495,7 +509,9 @@ that the stalled packet stays pending and delivers it after completion.
 The scheduled test continues on the connection used for the 64 echoes.
 It runs the dedicated transport turns, checks that foreign UDP and
 mapped sources are ignored and retries a blocked send on the same packet
-number. The shared listener test duplicates an encrypted datagram, then
+number. Mapped replay verifies both lease retirement orders and drops a
+request packet. The original frame stays held until the peer acknowledges
+the retransmission. The shared listener test duplicates an encrypted datagram, then
 reuses its destination CID and slot before dispatching the second copy.
 The stale copy cannot wake the new owner.
 It rotates the traffic keys, routes a POST larger than the initial

@@ -1,7 +1,10 @@
 // One readiness turn for a scheduled connection. Use a dedicated socket
 // or queue. Shared listeners must dispatch by CID before delivering bytes.
 // Call only between application turns, when the endpoint owns the streams.
-use self::{Pending, prepare_packet, flush_udp, poll_udp, flush_xdp, poll_xdp};
+use self::{
+    Pending, prepare_packet, prepare_packet_leased, retire_packet, flush_udp, poll_udp, flush_xdp,
+    poll_xdp
+};
 use @vesper/prism-h3-endpoint::{
     Endpoint, endpoint_current, scheduled_deadline, scheduled_timeout, scheduled_receive_from
 };
@@ -258,6 +261,49 @@ pub fn send_xdp(
     Fail[RouteError]
 ] {
     let p = next_packet(inout pending, inout c, inout e, in tls, now_ns);
+    if p.len == 0 {
+        return Tx::Idle;
+    }
+    if !flush_xdp(inout pending, path, inout socket, in local, in remote) {
+        return Tx::Blocked;
+    }
+    Tx::Sent(p.len)
+}
+
+// Use one stable owner per connection on the socket. The application
+// also calls retire_packet after each receive, before the next batch.
+pub fn send_xdp_leased(
+    inout pending: Pending,
+    inout c: Channel,
+    inout e: Endpoint,
+    in tls: QuicTls,
+    inout socket: Socket,
+    owner: u64,
+    path: u64,
+    in local: Slice[u8],
+    in remote: Slice[u8],
+    now_ns: u64
+) -> Tx eff [
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[DatagramError],
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[RouteError]
+] {
+    let _ = retire_packet(inout pending, in c, in e, inout socket, owner);
+    let due = scheduled_deadline(in c, in e);
+    if due != NO_DEADLINE && due <= now_ns {
+        let _ = scheduled_timeout(inout c, inout e, now_ns);
+        let _ = retire_packet(inout pending, in c, in e, inout socket, owner);
+    }
+    let p = prepare_packet_leased(inout pending, inout c, inout e, in tls, owner, now_ns);
     if p.len == 0 {
         return Tx::Idle;
     }

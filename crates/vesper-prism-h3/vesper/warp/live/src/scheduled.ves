@@ -44,7 +44,7 @@ use @vesper/warp-tls::mux::NO_DEADLINE;
 use @vesper/warp-tls::update::{Prepared, install, prepare, close_prepared};
 use @vesper/warp-tls::launch::launch_open_prepared;
 use @vesper/warp-tls::ids::RouteError;
-use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::recovery::{RecoveryError, recovery_event, EVENT_ACKED, EVENT_LOST};
 use @vesper/warp-tls::space::SpaceError;
 use @vesper/warp-tls::params::TransportParameterError;
 use @vesper/warp-tls::receive::ReceiveError;
@@ -52,26 +52,28 @@ use @vesper/warp-tls::wire::WireError;
 use @vesper/prism-h3::TransportError;
 use @vesper/prism-h3-warp::streams::WarpError;
 use @vesper/prism-h3-endpoint::{
-    Endpoint, EndpointConfig, ORIGINAL_PATH, scheduled_attach, scheduled_deadline, endpoint_phase,
-    endpoint_ready, endpoint_open, endpoint_write, endpoint_queue, endpoint_take, endpoint_dispose,
-    endpoint_set_key_interval, endpoint_generation, endpoint_reason, CloseReason
+    Endpoint, EndpointConfig, ORIGINAL_PATH, scheduled_attach, scheduled_deadline,
+    scheduled_timeout, scheduled_receive, endpoint_phase, endpoint_ready, endpoint_open,
+    endpoint_write, endpoint_queue, endpoint_take, endpoint_dispose, endpoint_set_key_interval,
+    endpoint_generation, endpoint_reason, CloseReason
 };
 use @vesper/prism-h3-linux::{
     Pending, pending_new, prepare_handshake, prepare_packet, prepare_launch, prepare_launch_cached,
-    prepare_raw_leased, prepare_raw_cached, retire_raw, flush_udp, flush_xdp, poll_udp, poll_xdp
+    prepare_packet_leased, retire_packet, discard, prepare_raw_leased, prepare_raw_cached,
+    retire_raw, flush_udp, flush_xdp, poll_udp, poll_xdp
 };
 use @vesper/prism-h3-linux::shared::{
     inbox_new, sender_new, read_udp, read_xdp, deliver_udp, deliver_xdp, write_udp, write_xdp
 };
 use @vesper/prism-h3-linux::turn::{
-    Tx, Rx, Target, Targets, send_udp, send_xdp, receive_udp, receive_xdp
+    Tx, Rx, send_xdp_leased, Target, Targets, send_udp, send_xdp, receive_udp, receive_xdp
 };
 use @vesper/warp-udp::{
     udp_send_to, DatagramError, BoundSocket, udp_descriptor, udp_local, udp_same_peer
 };
 use @vesper/warp-xdp::{
-    Socket, ENTRIES, xdp_fill, xdp_counts, xdp_complete, xdp_close, xdp_send, xdp_replay_socket,
-    xdp_retire_owner
+    Socket, Lease, ENTRIES, xdp_fill, xdp_counts, xdp_complete, xdp_close, xdp_send,
+    xdp_replay_socket, xdp_retire_owner
 };
 use @vesper/warp-xdp::queue::{replay_forward, replay_leases};
 
@@ -86,6 +88,8 @@ const PACKET_COPIES: u64 = 2;
 const LAUNCH_CAPACITY: u64 = 1;
 const RAW_CLIENT: u64 = 1;
 const RAW_SERVER: u64 = 2;
+const CLIENT_OWNER: u64 = 3;
+const SERVER_OWNER: u64 = 4;
 const RAW_DATA: Str = "raw";
 const BACKLOG: Str = "busy";
 // Two-byte QUIC variable integer missing its second byte.
@@ -374,11 +378,13 @@ fn drain(
 fn block_stream(
     inout p: Peer,
     inout e: Endpoint,
+    owner: u64,
     now: u64
 ) eff [
     Ffi[Crypto],
     Fail[CryptoError],
     Fail[WcErr],
+    Fail[DatagramError],
     Fail[HdrErr],
     Fail[FrameErr],
     Fail[AckErr],
@@ -390,7 +396,21 @@ fn block_stream(
 ] {
     let id = endpoint_open(inout e, true);
     verified(endpoint_write(inout e, id, in RAW_DATA.as_bytes()) == RAW_DATA.len());
-    let tx = prepare_packet(inout p.pending, inout p.channel, inout e, in p.tls, now);
+    let tx = if p.replay {
+        let pn = e.io.path.next_pn;
+        let packet = prepare_packet_leased(
+            inout p.pending,
+            inout p.channel,
+            inout e,
+            in p.tls,
+            owner,
+            now
+        );
+        verified(p.pending.lease == Option::Some(Lease { owner, pn }));
+        packet
+    } else {
+        prepare_packet(inout p.pending, inout p.channel, inout e, in p.tls, now)
+    };
     verified(tx.len > 0 && p.pending.suppressed == 0);
     // Staging a second write proves that the first left the one-frame
     // stream buffer. Neither the sealed packet nor this write may escape.
@@ -524,6 +544,150 @@ fn cleaned(in socket: Socket) -> bool {
         && frames.tx == 0
         && frames.held == 0
         && frames.leased == 0
+}
+
+copy enum LeaseCase {
+    AckFirst,
+    CompleteFirst,
+    Timeout,
+    LeasedClose,
+}
+
+// The single TX descriptor must survive both completion orders. The
+// first request packet is lost and only the PTO copy reaches HTTP/3.
+fn leased_delivery(
+    inout a: Peer,
+    inout b: Peer,
+    inout tx: Socket,
+    inout rx: Socket,
+    inout c: Endpoint,
+    inout s: Endpoint,
+    inout now: u64,
+    scenario: LeaseCase
+) eff [
+    Ffi[Crypto],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError]
+] {
+    let original = match a.pending.lease {
+        Option::Some(id) => id.pn,
+        Option::None => c.io.path.next_pn,
+    };
+    let sent = send_xdp_leased(
+        inout a.pending,
+        inout a.channel,
+        inout c,
+        in a.tls,
+        inout tx,
+        CLIENT_OWNER,
+        ORIGINAL_PATH,
+        in a.address.as_slice(),
+        in b.address.as_slice(),
+        now
+    );
+    let mut n = match sent {
+        Tx::Sent(size) => size,
+        _ => Fail::raise(LinkError::MissingFlight),
+    };
+    verified(xdp_counts(in tx).leased == 1 && replay_forward(in tx, in rx));
+    verified(xdp_retire_owner(inout tx, SERVER_OWNER) == 0);
+    if scenario != LeaseCase::AckFirst {
+        verified(xdp_complete(inout tx) && xdp_counts(in tx).held == 1);
+    }
+    let mut peer = zeros(a.address.len());
+    verified(
+        poll_xdp(
+            inout rx,
+            in b.address.as_slice(),
+            inout peer.as_slice_mut(),
+            inout b.buffer.as_slice_mut()
+        )
+            == n
+    );
+    if scenario == LeaseCase::Timeout {
+        // Probe from a separate buffer while the original frame is held.
+        verified(c.io.path.recovery.state.has_timer);
+        now = c.io.path.recovery.state.timer_deadline_ns;
+        let timeout = scheduled_timeout(inout a.channel, inout c, now);
+        verified(timeout.packets != 0 && c.io.path.probes != 0);
+        verified(retire_packet(inout a.pending, in a.channel, in c, inout tx, CLIENT_OWNER) == 0);
+        let pn = c.io.path.next_pn;
+        let probe = prepare_packet_leased(
+            inout a.pending,
+            inout a.channel,
+            inout c,
+            in a.tls,
+            CLIENT_OWNER,
+            now
+        );
+        verified(pn != original && probe.len > 0);
+        verified(a.pending.lease == Option::Some(Lease { owner: CLIENT_OWNER, pn }));
+        n = probe.len;
+        b.buffer.try_copy_from(0, in a.pending.wire[0..n]);
+        discard(inout a.pending);
+    }
+    now = now +% STEP_NS;
+    scheduled_receive(inout b.channel, inout s, inout b.tls, inout b.buffer[0..n], now);
+    if scenario == LeaseCase::LeasedClose {
+        return;
+    }
+    now = now +% ACK_DELAY_NS +% STEP_NS;
+    let reply = prepare_packet_leased(
+        inout b.pending,
+        inout b.channel,
+        inout s,
+        in b.tls,
+        SERVER_OWNER,
+        now
+    );
+    verified(reply.len != 0 && b.pending.lease == Option::None);
+    now = now +% STEP_NS;
+    scheduled_receive(
+        inout a.channel,
+        inout c,
+        inout a.tls,
+        inout b.pending.wire[0..reply.len],
+        now
+    );
+    discard(inout b.pending);
+    let expected = if scenario == LeaseCase::Timeout {
+        EVENT_LOST
+    } else {
+        EVENT_ACKED
+    };
+    let mut found = false;
+    for i in 0..c.io.path.recovery.state.n_events {
+        let event = recovery_event(in c.io.path.recovery, i);
+        if event.pn == original && event.kind == expected {
+            found = true;
+        }
+    }
+    verified(found);
+    verified(retire_packet(inout a.pending, in a.channel, in c, inout tx, CLIENT_OWNER) == 1);
+    verified(retire_packet(inout a.pending, in a.channel, in c, inout tx, CLIENT_OWNER) == 0);
+    if scenario == LeaseCase::AckFirst {
+        let frames = xdp_counts(in tx);
+        verified(frames.tx == 1 && frames.free == 0 && frames.leased == 0);
+        verified(xdp_complete(inout tx));
+    }
+    verified(cleaned(in tx));
 }
 
 fn raw_transfer(
@@ -1291,24 +1455,44 @@ fn datagram_turns(
                     in b.address.as_slice(),
                     in BACKLOG.as_bytes()
                 ));
-                let sent = send_xdp(
+                let pn = c.io.path.next_pn;
+                let sent = send_xdp_leased(
                     inout a.pending,
                     inout a.channel,
                     inout c,
                     in a.tls,
                     inout left,
+                    CLIENT_OWNER,
                     ORIGINAL_PATH,
                     in a.address.as_slice(),
                     in b.address.as_slice(),
                     now
                 );
                 verified(sent == Tx::Blocked && a.pending.packet.len > 0);
+                let wrong_owner = handle Fail[DatagramError] in {
+                    let _ = retire_packet(
+                        inout a.pending,
+                        in a.channel,
+                        in c,
+                        inout left,
+                        SERVER_OWNER
+                    );
+                    false
+                } with {
+                    return ok => ok,
+                    raise(err, _) => err == DatagramError::BadAddress,
+                };
+                verified(
+                    wrong_owner
+                        && a.pending.lease == Option::Some(Lease { owner: CLIENT_OWNER, pn })
+                );
                 let next = c.io.path.next_pn;
-                let retry = prepare_packet(
+                let retry = prepare_packet_leased(
                     inout a.pending,
                     inout a.channel,
                     inout c,
                     in a.tls,
+                    CLIENT_OWNER,
                     now
                 );
                 verified(retry.len != 0 && c.io.path.next_pn == next);
@@ -1364,6 +1548,22 @@ fn datagram_turns(
                     verified(received == expected);
                 }
             }
+        }
+        if a.replay && (i == 1 || i == widen_u64(ENTRIES)) {
+            leased_delivery(
+                inout a,
+                inout b,
+                inout left,
+                inout right,
+                inout c,
+                inout s,
+                inout now,
+                if i == 1 {
+                    LeaseCase::CompleteFirst
+                } else {
+                    LeaseCase::AckFirst
+                }
+            );
         }
         drain(
             inout a,
@@ -1474,6 +1674,18 @@ fn service_roundtrip(
         Result::Err(_) => return false,
     };
     verified(service_client_poll(inout outgoing, inout client_core));
+    if a.replay {
+        leased_delivery(
+            inout a,
+            inout b,
+            inout left,
+            inout right,
+            inout outgoing.endpoint,
+            inout incoming.endpoint,
+            inout now,
+            LeaseCase::Timeout
+        );
+    }
     pump(
         inout a,
         inout b,
@@ -1595,20 +1807,33 @@ fn service_roundtrip(
     verified(next_event(inout data).kind == EventKind::NoEvent);
     // The transport accepts opaque datagrams. The H3 receiver rejects a
     // truncated quarter stream ID and reports H3_DATAGRAM_ERROR at both ends.
-    block_stream(inout b, inout incoming.endpoint, now);
+    block_stream(inout b, inout incoming.endpoint, SERVER_OWNER, now);
     endpoint_queue(inout outgoing.endpoint, in TRUNCATED_QUARTER_ID.as_bytes());
-    drain(
-        inout a,
-        inout b,
-        in client,
-        in server,
-        inout left,
-        inout right,
-        inout outgoing.endpoint,
-        inout incoming.endpoint,
-        inout now
-    );
-    block_stream(inout a, inout outgoing.endpoint, now);
+    if a.replay {
+        leased_delivery(
+            inout a,
+            inout b,
+            inout left,
+            inout right,
+            inout outgoing.endpoint,
+            inout incoming.endpoint,
+            inout now,
+            LeaseCase::LeasedClose
+        );
+    } else {
+        drain(
+            inout a,
+            inout b,
+            in client,
+            in server,
+            inout left,
+            inout right,
+            inout outgoing.endpoint,
+            inout incoming.endpoint,
+            inout now
+        );
+    }
+    block_stream(inout a, inout outgoing.endpoint, CLIENT_OWNER, now);
     verified(service_begin(inout incoming, now));
     verified(service_server_poll(inout incoming, inout server_core));
     verified(
@@ -1616,6 +1841,19 @@ fn service_roundtrip(
     );
     // The stale stream must give way to the local CONNECTION_CLOSE.
     // A second poll retains that close with no new packet number.
+    if b.replay {
+        verified(
+            retire_packet(
+                inout b.pending,
+                in b.channel,
+                in incoming.endpoint,
+                inout right,
+                SERVER_OWNER
+            )
+                == 0
+        );
+        verified(b.pending.lease == Option::None && b.pending.suppressed == 1);
+    }
     let close_packet = prepare_packet(
         inout b.pending,
         inout b.channel,
@@ -1653,6 +1891,20 @@ fn service_roundtrip(
     );
     verified(!service_begin(inout outgoing, now) && !service_begin(inout incoming, now));
     // The peer is draining and must suppress every outstanding send.
+    if a.replay {
+        verified(
+            retire_packet(
+                inout a.pending,
+                in a.channel,
+                in outgoing.endpoint,
+                inout left,
+                CLIENT_OWNER
+            )
+                == 1
+        );
+        verified(cleaned(in left));
+        verified(a.pending.lease == Option::None && a.pending.suppressed == 1);
+    }
     let quiet = prepare_packet(
         inout a.pending,
         inout a.channel,
