@@ -313,6 +313,11 @@ const CLI_ENGINES_OVERRIDE: &str =
 const DRIVER_ENGINES_MODULE: &str = "packages/vesper-driver-engines/src/engines.ves";
 /// Where a public function's signature starts.
 const PUB_FN: &str = "pub fn ";
+/// Where a flattened signature's effect row starts.
+const EFFECT_ROW: &str = "eff[";
+/// The only kind of effect the override may add to a row: the foreign
+/// libraries its own Stage 2 body calls.
+const FFI_EFFECT: &str = "Ffi[";
 
 /// The public function signatures of a Vesper module, each from `pub fn`
 /// to its body's `{`, with whitespace removed and the `_` that marks an
@@ -331,25 +336,78 @@ fn pub_signatures(text: &str) -> Vec<String> {
     out
 }
 
+/// A flattened signature split into everything before its effect row and
+/// the row's effects (none when it has no row).
+fn split_row(sig: &str) -> (String, Vec<String>) {
+    let Some(at) = sig.find(EFFECT_ROW) else {
+        return (sig.to_string(), Vec::new());
+    };
+    let row = &sig[at + EFFECT_ROW.len()..sig.rfind(']').unwrap_or(sig.len())];
+    let mut effects = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    for (i, ch) in row.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            ',' if depth == 0 => {
+                effects.push(row[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < row.len() {
+        effects.push(row[start..].to_string());
+    }
+    (sig[..at].to_string(), effects)
+}
+
 /// The override declares every public function of the module it replaces,
 /// with the same parameters, result and row, so @vesper/driver-engines'
 /// lib.ves (`pub use self::engines::{..}`) and its callers build against
-/// either one.
+/// either one. Its row may also name the foreign libraries its own body
+/// calls (`Ffi[RunHost]` for `test_run`), which @vesper/driver-engines does
+/// not import and so cannot declare.
 #[test]
 fn cli_engines_override_matches_the_engines_module() {
     let read = |rel: &str| {
         std::fs::read_to_string(repo().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
     };
-    let ours = pub_signatures(&read(CLI_ENGINES_OVERRIDE));
-    let theirs = pub_signatures(&read(DRIVER_ENGINES_MODULE));
+    let rows = |rel: &str| {
+        let mut sigs: Vec<_> = pub_signatures(&read(rel))
+            .iter()
+            .map(|s| split_row(s))
+            .collect();
+        sigs.sort();
+        sigs
+    };
+    let ours = rows(CLI_ENGINES_OVERRIDE);
+    let theirs = rows(DRIVER_ENGINES_MODULE);
     assert!(
         !theirs.is_empty(),
         "{DRIVER_ENGINES_MODULE} has no public functions"
     );
+    let heads =
+        |sigs: &[(String, Vec<String>)]| sigs.iter().map(|s| s.0.clone()).collect::<Vec<_>>();
     assert_eq!(
-        ours, theirs,
+        heads(&ours),
+        heads(&theirs),
         "{CLI_ENGINES_OVERRIDE} must declare {DRIVER_ENGINES_MODULE}'s public functions"
     );
+    for ((head, our_row), (_, their_row)) in ours.iter().zip(&theirs) {
+        for effect in their_row {
+            assert!(
+                our_row.contains(effect),
+                "{CLI_ENGINES_OVERRIDE}: {head} drops {effect} from its row"
+            );
+        }
+        for effect in our_row {
+            assert!(
+                their_row.contains(effect) || effect.starts_with(FFI_EFFECT),
+                "{CLI_ENGINES_OVERRIDE}: {head} adds {effect}, which is not a foreign library"
+            );
+        }
+    }
 }
 
 #[test]
