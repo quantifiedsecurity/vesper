@@ -272,6 +272,16 @@ const CLOSURE_RECORD_HEAD: u64 = 3;
 const TAG_VAR: u64 = 1099511627776;
 const INST_CLOSURE: u64 = 142;
 const INST_CLOSURE_CALL: u64 = 143;
+// Marks a capture local or a closure graph's capture name that a lent closure
+// writes (§4.2): its record keeps the caller's own variable rather than a copy
+// (@vesper/codegen-scalar `CAPTURE_LENT`).
+const CAPTURE_LENT: u64 = 2305843009213693952;
+// A lent capture's home in `closure_homes`: the closure record, the capture's
+// index and the variable of the address the caller's local is stored through
+// (or `invalid`).
+const CLOSURE_HOME_WORDS: u64 = 3;
+const CLOSURE_HOME_INDEX: u64 = 1;
+const CLOSURE_HOME_ADDRESS: u64 = 2;
 // `dispatch_trap`'s code at the end of `invoke_tag`'s chain.
 const INDIRECT_TRAP: u32 = 3;
 // The mark a plan puts on a call slot in its builtin list when the slot is an
@@ -883,6 +893,12 @@ const PNODE_BORROWED_BOX: u64 = 8;
 // A discarded fresh owning tuple, followed by its full drop tree.
 const PNODE_DROP: u64 = 9;
 const PNODE_NICHE: u64 = 10;
+// A scalar name of a `match inout` arm (§4.3): its local and lane; the local
+// names the scrutinee's own field (@vesper/codegen-scalar `PNODE_PLACE`).
+const PNODE_PLACE: u64 = 11;
+// Set in a field's or a box's lane word when its binding is a place: the
+// pattern hands over the address rather than the loaded value.
+const LANE_PLACE: u64 = 256;
 
 // Sub-operations of `INST_WIDE_UNARY`.
 pub const WUN_BNOT: u64 = 1;
@@ -2007,6 +2023,8 @@ pub struct Body {
     // The closures made so far, each as its instruction, its capture count,
     // its tag and the variable of each captured word.
     closures: ChunkSeq[u64],
+    // The homes of the lent captures of `closures`, `CLOSURE_HOME_WORDS` each.
+    closure_homes: ChunkSeq[u64],
     // The callee value of the indirect call being emitted (`INST_INDIRECT`):
     // the tag of the closure it calls.
     callee: u32,
@@ -2631,9 +2649,11 @@ impl Body {
     // then `load`, which leaves a product field at its address.
     fn pattern_field(inout self, inout b: Builder, inout w: Words, base: Value) -> Value {
         let off = w.next();
-        let lane = w.next();
+        let word = w.next();
+        let place = (word & LANE_PLACE) != 0;
+        let lane = word & ~LANE_PLACE;
         let ptr = ins_iadd_imm(inout b, base, wrapping_i64(off));
-        if lane == LANE_PRODUCT {
+        if lane == LANE_PRODUCT || place {
             ptr
         } else {
             ins_load(inout b, lane_type(lane), PLAIN, ptr, 0)
@@ -2655,6 +2675,20 @@ impl Body {
         if node == PNODE_DROP {
             self.ensure_runtime(inout b, inout m);
             emit_drop_tree_words(in w.args.as_slice(), inout w.at, inout b, inout m, v);
+            return true;
+        }
+        if node == PNODE_PLACE {
+            // A `match inout` arm's name (§4.3): `v` is the address of the
+            // scrutinee's field. The local holds the field's value, and its
+            // home is the field itself, so a write reaches the scrutinee.
+            let local = w.next();
+            let lane = w.next();
+            let element = ins_load(inout b, lane_type(lane), PLAIN, v, 0);
+            def_var(inout b, var_at(in self.locals, local), element);
+            let pointer_ty = value_type(inout b, v);
+            let address = declare_var(inout b, pointer_ty);
+            def_var(inout b, address, v);
+            let _ok = self.addresses.try_set(local, address.id);
             return true;
         }
         if node == PNODE_BOX || node == PNODE_BORROWED_BOX {
@@ -7892,13 +7926,30 @@ impl Body {
             self.closures.push(captured);
             self.closures.push(self.tags);
             let mut infos: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            for _ in 0..captured {
-                let word = self.use_local(inout b, w.next());
-                let ty = value_type(inout b, word);
-                let var = declare_var(inout b, ty);
-                def_var(inout b, var, word);
-                self.closures.push(widen_u64(var.id));
-                infos.push(self.tag_record(word.id));
+            for k in 0..captured {
+                let raw = w.next();
+                if (raw & CAPTURE_LENT) != 0 {
+                    // A lent capture keeps the caller's variable itself, which
+                    // the closure's calls write back to (and through its slot
+                    // address when the local has one).
+                    let local = raw & ~CAPTURE_LENT;
+                    let (home, _) = self.narrow_home(local);
+                    if home != invalid() {
+                        return false;
+                    }
+                    self.closures.push(widen_u64(var_at(in self.locals, local).id));
+                    infos.push(0);
+                    self.closure_homes.push(record);
+                    self.closure_homes.push(k);
+                    self.closure_homes.push(widen_u64(at32(in self.addresses, local)));
+                } else {
+                    let word = self.use_local(inout b, raw);
+                    let ty = value_type(inout b, word);
+                    let var = declare_var(inout b, ty);
+                    def_var(inout b, var, word);
+                    self.closures.push(widen_u64(var.id));
+                    infos.push(self.tag_record(word.id));
+                }
             }
             self.closures.extend(in infos.as_slice());
             let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(self.tags));
@@ -7941,8 +7992,28 @@ impl Body {
             swap(inout outer_names, inout self.snames);
             swap(inout outer_slots, inout self.sslots);
             for k in 0..captured {
+                let name = at64(in names, k);
+                if (name & CAPTURE_LENT) != 0 {
+                    // The record's own variable is the caller's: only the
+                    // creation the callee's tag names may be used. The
+                    // graph's name shares that variable and its slot address,
+                    // so a write reaches the caller at once, even when the
+                    // graph then leaves by a failure.
+                    if !exact && self.closure_made_before(site, record) {
+                        return false;
+                    }
+                    let var = wrapping_u32(at64(
+                        in self.closures,
+                        wrapping_add(wrapping_add(record, CLOSURE_RECORD_HEAD), k)
+                    ));
+                    let slot = self.new_slot(var, 0, self.closure_home(record, k), false);
+                    let _ = self.sbound.try_set(slot, 1);
+                    self.snames.push(name & ~CAPTURE_LENT);
+                    self.sslots.push(slot);
+                    continue;
+                }
                 let word = self.closure_capture(inout b, site, record, k, exact);
-                self.bind_param(inout b, at64(in names, k), word);
+                self.bind_param(inout b, name, word);
                 let kept = at64(
                     in self.closures,
                     wrapping_add(
@@ -9726,6 +9797,45 @@ impl Body {
             );
         }
         found
+    }
+
+    // Whether the literal at instruction `site` was made before the record at
+    // `latest` too.
+    fn closure_made_before(in self, site: u64, latest: u64) -> bool {
+        let mut at: u64 = 0;
+        loop {
+            if at >= latest {
+                return false;
+            }
+            if at64(in self.closures, at) == site {
+                return true;
+            }
+            let captured = at64(in self.closures, wrapping_add(at, 1));
+            at = wrapping_add(
+                wrapping_add(at, CLOSURE_RECORD_HEAD),
+                wrapping_add(captured, captured)
+            );
+        }
+    }
+
+    // The variable of the slot address the caller's local behind lent capture
+    // `k` of `record` is stored through, or `invalid` when it has none.
+    fn closure_home(in self, record: u64, k: u64) -> u32 {
+        let mut at: u64 = 0;
+        loop {
+            if at >= self.closure_homes.len() {
+                return invalid();
+            }
+            if at64(in self.closure_homes, at) == record
+                && at64(in self.closure_homes, wrapping_add(at, CLOSURE_HOME_INDEX)) == k
+            {
+                return wrapping_u32(at64(
+                    in self.closure_homes,
+                    wrapping_add(at, CLOSURE_HOME_ADDRESS)
+                ));
+            }
+            at = wrapping_add(at, CLOSURE_HOME_WORDS);
+        }
     }
 
     // The word captured `k`-th by the closure made at instruction `site`
@@ -11560,6 +11670,7 @@ fn emit_body_words_why_divs_session(
         early_temps: ChunkSeq::new[u32](),
         tags: 0,
         closures: ChunkSeq::new[u64](),
+        closure_homes: ChunkSeq::new[u64](),
         callee: 0,
         tag_records: ChunkSeq::new[u64](),
         join_tag: 0,
