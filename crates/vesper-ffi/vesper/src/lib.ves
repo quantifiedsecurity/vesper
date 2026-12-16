@@ -427,3 +427,704 @@ pub fn ffi_blake3(in data: Slice[u8]) -> ChunkSeq[u8] {
     digest_bytes(blake3(in data), inout digest);
     digest
 }
+
+// ---- wire layout compiler (`Registry::new` and `Registry::compile`) ----------
+//
+// Declarations arrive as a name blob and a word table:
+//   meta[0]                   declaration count
+//   meta[1], meta[2]          the root declaration's name (start, length in the blob)
+//   then, per declaration:    name start, name length, field count,
+//                             then per field `LAYOUT_FIELD_WORDS` words:
+//                             name start, name length, type tag, p0, p1, p2.
+// A type's payload words: an integer is bits, signed, endian; a byte array or
+// zero padding is its size; a struct is the target name (start, length); an
+// unsupported type is the text (start, length). Bool and sparse enum have no
+// payload.
+const LAYOUT_DECL_COUNT: u64 = 0;
+const LAYOUT_ROOT_START: u64 = 1;
+const LAYOUT_ROOT_LEN: u64 = 2;
+const LAYOUT_FIRST_DECL: u64 = 3;
+const LAYOUT_DECL_HEADER_WORDS: u64 = 3;
+// Word offsets inside a declaration header: name start, name length, field count.
+const LAYOUT_DECL_NAME_START: u64 = 0;
+const LAYOUT_DECL_NAME_LEN: u64 = 1;
+const LAYOUT_DECL_FIELD_COUNT: u64 = 2;
+const LAYOUT_FIELD_WORDS: u64 = 6;
+const FIELD_NAME_START: u64 = 0;
+const FIELD_NAME_LEN: u64 = 1;
+const FIELD_TAG: u64 = 2;
+const FIELD_P0: u64 = 3;
+const FIELD_P1: u64 = 4;
+const FIELD_P2: u64 = 5;
+
+const TY_INTEGER: u64 = 0;
+const TY_BYTE_ARRAY: u64 = 1;
+const TY_ZERO_PAD: u64 = 2;
+const TY_STRUCT: u64 = 3;
+const TY_BOOL: u64 = 4;
+const TY_SPARSE_ENUM: u64 = 5;
+const TY_UNSUPPORTED: u64 = 6;
+
+const ENDIAN_NATIVE: u64 = 0;
+
+// The result: `[LAYOUT_OK, layouts...]` or an error record.
+const LAYOUT_OK: u64 = 0;
+const LAYOUT_ERROR: u64 = 1;
+const ERR_DUPLICATE_DECLARATION: u64 = 1;
+const ERR_DUPLICATE_FIELD: u64 = 2;
+const ERR_EMPTY_NAME: u64 = 3;
+const ERR_UNKNOWN_STRUCT: u64 = 4;
+const ERR_RECURSIVE_STRUCT: u64 = 5;
+const ERR_DEPTH_LIMIT: u64 = 6;
+const ERR_COMPLEXITY_LIMIT: u64 = 7;
+const ERR_INVALID_INTEGER_WIDTH: u64 = 8;
+const ERR_UNSUPPORTED_TYPE: u64 = 9;
+const ERR_IMPLICIT_PADDING: u64 = 10;
+const ERR_SIZE_OVERFLOW: u64 = 11;
+// What an `ERR_UNSUPPORTED_TYPE` record's first payload word says.
+const UNSUPPORTED_TEXT: u64 = 0;
+const UNSUPPORTED_BOOL: u64 = 1;
+const UNSUPPORTED_SPARSE_ENUM: u64 = 2;
+
+// A field's layout kind in the result.
+const KIND_INTEGER: u64 = 0;
+const KIND_BYTES: u64 = 1;
+const KIND_PADDING: u64 = 2;
+const KIND_STRUCT: u64 = 3;
+
+const MAX_LAYOUT_DEPTH: u64 = 128;
+const LAYOUT_FIELD_BUDGET: u64 = 65536;
+const BITS_BYTE: u64 = 8;
+const BITS_SHORT: u64 = 16;
+const BITS_WORD: u64 = 32;
+const BITS_LONG: u64 = 64;
+const WIDTH_BYTE: u64 = 1;
+const WIDTH_SHORT: u64 = 2;
+const WIDTH_WORD: u64 = 4;
+const WIDTH_LONG: u64 = 8;
+const U64_MAX: u64 = 18446744073709551615;
+const NO_DECL: u64 = 18446744073709551615;
+
+// The words of a layout header: name start, name length, size, alignment, fields.
+const LAYOUT_HEADER_NAME_START: u64 = 0;
+const LAYOUT_HEADER_NAME_LEN: u64 = 1;
+const LAYOUT_HEADER_SIZE: u64 = 2;
+const LAYOUT_HEADER_ALIGN: u64 = 3;
+
+// The start of each declaration in `meta`.
+fn decl_starts(in meta: Slice[u64]) -> ChunkSeq[u64] {
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut at = LAYOUT_FIRST_DECL;
+    for _ in 0..u64_at(in meta, LAYOUT_DECL_COUNT) {
+        starts.push(at);
+        let fields = decl_fields(in meta, at);
+        at = at +% LAYOUT_DECL_HEADER_WORDS +% fields *% LAYOUT_FIELD_WORDS;
+    }
+    starts
+}
+
+fn decl_name_start(in meta: Slice[u64], at: u64) -> u64 {
+    u64_at(in meta, at +% LAYOUT_DECL_NAME_START)
+}
+
+fn decl_name_len(in meta: Slice[u64], at: u64) -> u64 {
+    u64_at(in meta, at +% LAYOUT_DECL_NAME_LEN)
+}
+
+fn decl_fields(in meta: Slice[u64], at: u64) -> u64 {
+    u64_at(in meta, at +% LAYOUT_DECL_FIELD_COUNT)
+}
+
+// The table index of field `f` of the declaration at `at`.
+fn field_at(at: u64, f: u64) -> u64 {
+    at +% LAYOUT_DECL_HEADER_WORDS +% f *% LAYOUT_FIELD_WORDS
+}
+
+// Names are ordered and searched through an index sorted by name, as the Rust
+// reference uses a BTreeMap/BTreeSet, so large registries stay O(n log n).
+const RANGE_WORDS: u64 = 2;
+const RANGE_START: u64 = 0;
+const RANGE_LEN: u64 = 1;
+const ORD_LESS: u64 = 0;
+const ORD_EQUAL: u64 = 1;
+const ORD_GREATER: u64 = 2;
+const HALVES: u64 = 2;
+
+fn compare_ranges(in names: Slice[u8], a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> u64 {
+    let shared = if a_len < b_len { a_len } else { b_len };
+    for i in 0..shared {
+        let x = byte_at(in names, a_start +% i);
+        let y = byte_at(in names, b_start +% i);
+        if x < y {
+            return ORD_LESS;
+        }
+        if x > y {
+            return ORD_GREATER;
+        }
+    }
+    if a_len < b_len {
+        ORD_LESS
+    } else if a_len > b_len {
+        ORD_GREATER
+    } else {
+        ORD_EQUAL
+    }
+}
+
+// Compares item `a` with item `b` of a `[start, len]` range table.
+fn compare_items(in names: Slice[u8], in ranges: Slice[u64], a: u64, b: u64) -> u64 {
+    compare_ranges(
+        in names,
+        u64_at(in ranges, a *% RANGE_WORDS +% RANGE_START),
+        u64_at(in ranges, a *% RANGE_WORDS +% RANGE_LEN),
+        u64_at(in ranges, b *% RANGE_WORDS +% RANGE_START),
+        u64_at(in ranges, b *% RANGE_WORDS +% RANGE_LEN),
+    )
+}
+
+fn smaller(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// Item indices ordered by name, equal names in index order (a stable merge sort).
+fn sort_items(in names: Slice[u8], in ranges: Slice[u64], count: u64) -> ChunkSeq[u64] {
+    let mut cur: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..count {
+        cur.push(i);
+    }
+    let mut width: u64 = 1;
+    loop {
+        if width >= count {
+            break;
+        }
+        let mut next: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut lo: u64 = 0;
+        loop {
+            if lo >= count {
+                break;
+            }
+            let mid = smaller(lo +% width, count);
+            let hi = smaller(mid +% width, count);
+            let mut i = lo;
+            let mut j = mid;
+            loop {
+                if i >= mid && j >= hi {
+                    break;
+                }
+                let left = u64_at(in cur.as_slice(), i);
+                let right = u64_at(in cur.as_slice(), j);
+                let take_left = if j >= hi {
+                    true
+                } else if i >= mid {
+                    false
+                } else {
+                    compare_items(in names, in ranges, left, right) != ORD_GREATER
+                };
+                if take_left {
+                    next.push(left);
+                    i = i +% 1;
+                } else {
+                    next.push(right);
+                    j = j +% 1;
+                }
+            }
+            lo = hi;
+        }
+        cur = next;
+        width = width *% HALVES;
+    }
+    cur
+}
+
+// The smallest item index whose name an earlier item already has, or NO_DECL.
+fn first_duplicate(in names: Slice[u8], in ranges: Slice[u64], in order: Slice[u64]) -> u64 {
+    let mut first = NO_DECL;
+    for k in 1..order.len() {
+        let before = u64_at(in order, k -% 1);
+        let item = u64_at(in order, k);
+        if compare_items(in names, in ranges, before, item) == ORD_EQUAL {
+            first = smaller(first, item);
+        }
+    }
+    first
+}
+
+// The `[start, len]` table of every declaration name, in declaration order.
+fn decl_ranges(in meta: Slice[u64], in starts: Slice[u64]) -> ChunkSeq[u64] {
+    let mut ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for d in 0..starts.len() {
+        let at = u64_at(in starts, d);
+        ranges.push(decl_name_start(in meta, at));
+        ranges.push(decl_name_len(in meta, at));
+    }
+    ranges
+}
+
+// The `[start, len]` table of the field names of the declaration at `at`.
+fn field_ranges(in meta: Slice[u64], at: u64) -> ChunkSeq[u64] {
+    let mut ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for f in 0..decl_fields(in meta, at) {
+        let base = field_at(at, f);
+        ranges.push(u64_at(in meta, base +% FIELD_NAME_START));
+        ranges.push(u64_at(in meta, base +% FIELD_NAME_LEN));
+    }
+    ranges
+}
+
+// A declaration by name (binary search over `order`), or NO_DECL.
+fn find_decl(
+    in names: Slice[u8],
+    in ranges: Slice[u64],
+    in order: Slice[u64],
+    start: u64,
+    len: u64
+) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi: u64 = order.len();
+    loop {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo +% (hi -% lo) / HALVES;
+        let item = u64_at(in order, mid);
+        let got = compare_ranges(
+            in names,
+            start,
+            len,
+            u64_at(in ranges, item *% RANGE_WORDS +% RANGE_START),
+            u64_at(in ranges, item *% RANGE_WORDS +% RANGE_LEN),
+        );
+        if got == ORD_EQUAL {
+            return item;
+        }
+        if got == ORD_LESS {
+            hi = mid;
+        } else {
+            lo = mid +% 1;
+        }
+    }
+    NO_DECL
+}
+
+// An error record: kind, the record's name, the field's name (when `has_field`),
+// three payload words and no cycle.
+fn fail(
+    inout err: ChunkSeq[u64],
+    kind: u64,
+    rec_start: u64,
+    rec_len: u64,
+    has_field: bool,
+    f_start: u64,
+    f_len: u64,
+    a: u64,
+    b: u64,
+    c: u64
+) -> bool {
+    err.clear();
+    err.push(LAYOUT_ERROR);
+    err.push(kind);
+    err.push(rec_start);
+    err.push(rec_len);
+    err.push(if has_field { 1 } else { 0 });
+    err.push(f_start);
+    err.push(f_len);
+    err.push(a);
+    err.push(b);
+    err.push(c);
+    err.push(0);
+    false
+}
+
+// `Registry::new`'s checks: `[LAYOUT_OK]`, or the first empty or duplicate name.
+pub fn ffi_registry_check(in names: Slice[u8], in meta: Slice[u64]) -> ChunkSeq[u64] {
+    let starts = decl_starts(in meta);
+    let ranges = decl_ranges(in meta, in starts.as_slice());
+    let order = sort_items(in names, in ranges.as_slice(), starts.len());
+    let duplicate = first_duplicate(in names, in ranges.as_slice(), in order.as_slice());
+    let mut err: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for d in 0..starts.len() {
+        let at = u64_at(in starts.as_slice(), d);
+        let start = decl_name_start(in meta, at);
+        let len = decl_name_len(in meta, at);
+        if len == 0 {
+            let _ = fail(inout err, ERR_EMPTY_NAME, start, len, false, 0, 0, 0, 0, 0);
+            return err;
+        }
+        if d == duplicate {
+            let _ = fail(
+                inout err,
+                ERR_DUPLICATE_DECLARATION,
+                start,
+                len,
+                false,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+            return err;
+        }
+    }
+    let mut ok: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    ok.push(LAYOUT_OK);
+    ok
+}
+
+fn integer_width(bits: u64) -> u64 {
+    if bits == BITS_BYTE {
+        return WIDTH_BYTE;
+    }
+    if bits == BITS_SHORT {
+        return WIDTH_SHORT;
+    }
+    if bits == BITS_WORD {
+        return WIDTH_WORD;
+    }
+    if bits == BITS_LONG {
+        return WIDTH_LONG;
+    }
+    0
+}
+
+// Alignments are powers of two, so `size % align` is a mask.
+fn misaligned(size: u64, align: u64) -> bool {
+    (size & (align -% 1)) != 0
+}
+
+fn padding_needed(size: u64, align: u64) -> u64 {
+    align -% (size & (align -% 1))
+}
+
+// Lay out declaration `d`, appending its layout to `dst`: a header (name start
+// and length, size, alignment), then per field its name, offset, size,
+// alignment, kind, integer bits, signedness and endianness, a nested struct's
+// layout following its field. `rec_*` names the declaration as the caller
+// wrote it, for the unknown-struct error.
+fn visit(
+    in names: Slice[u8],
+    in meta: Slice[u64],
+    in starts: Slice[u64],
+    in ranges: Slice[u64],
+    in order: Slice[u64],
+    rec_start: u64,
+    rec_len: u64,
+    inout visiting: ChunkSeq[u64],
+    inout budget: u64,
+    inout dst: ChunkSeq[u64],
+    inout err: ChunkSeq[u64]
+) -> bool {
+    let d = find_decl(in names, in ranges, in order, rec_start, rec_len);
+    if d != NO_DECL {
+        for i in 0..visiting.len() {
+            if u64_at(in visiting.as_slice(), i) == d {
+                let _ = fail(
+                    inout err,
+                    ERR_RECURSIVE_STRUCT,
+                    rec_start,
+                    rec_len,
+                    false,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+                // The cycle: every declaration being visited, then this one again.
+                let _ = err.pop();
+                err.push(visiting.len() +% 1);
+                for k in 0..visiting.len() {
+                    let at = u64_at(in starts, u64_at(in visiting.as_slice(), k));
+                    err.push(decl_name_start(in meta, at));
+                    err.push(decl_name_len(in meta, at));
+                }
+                err.push(rec_start);
+                err.push(rec_len);
+                return false;
+            }
+        }
+    }
+    if visiting.len() >= MAX_LAYOUT_DEPTH {
+        return fail(inout err, ERR_DEPTH_LIMIT, rec_start, rec_len, false, 0, 0, 0, 0, 0);
+    }
+    if d == NO_DECL {
+        return fail(inout err, ERR_UNKNOWN_STRUCT, rec_start, rec_len, false, 0, 0, 0, 0, 0);
+    }
+    let at = u64_at(in starts, d);
+    visiting.push(d);
+    let field_count = decl_fields(in meta, at);
+    let header = dst.len();
+    dst.push(decl_name_start(in meta, at));
+    dst.push(decl_name_len(in meta, at));
+    dst.push(0);
+    dst.push(0);
+    dst.push(field_count);
+    let mut size: u64 = 0;
+    let mut alignment: u64 = 1;
+    let name_start = decl_name_start(in meta, at);
+    let name_len = decl_name_len(in meta, at);
+    let field_names = field_ranges(in meta, at);
+    let field_order = sort_items(in names, in field_names.as_slice(), field_count);
+    let duplicate_field = first_duplicate(
+        in names,
+        in field_names.as_slice(),
+        in field_order.as_slice(),
+    );
+    for f in 0..field_count {
+        let base = field_at(at, f);
+        let f_start = u64_at(in meta, base +% FIELD_NAME_START);
+        let f_len = u64_at(in meta, base +% FIELD_NAME_LEN);
+        if budget == 0 {
+            return fail(
+                inout err,
+                ERR_COMPLEXITY_LIMIT,
+                name_start,
+                name_len,
+                true,
+                f_start,
+                f_len,
+                0,
+                0,
+                0,
+            );
+        }
+        budget = budget -% 1;
+        if f_len == 0 {
+            return fail(
+                inout err,
+                ERR_EMPTY_NAME,
+                name_start,
+                name_len,
+                true,
+                f_start,
+                f_len,
+                0,
+                0,
+                0,
+            );
+        }
+        if f == duplicate_field {
+            return fail(
+                inout err,
+                ERR_DUPLICATE_FIELD,
+                name_start,
+                name_len,
+                true,
+                f_start,
+                f_len,
+                0,
+                0,
+                0,
+            );
+        }
+        let tag = u64_at(in meta, base +% FIELD_TAG);
+        let p0 = u64_at(in meta, base +% FIELD_P0);
+        let p1 = u64_at(in meta, base +% FIELD_P1);
+        let p2 = u64_at(in meta, base +% FIELD_P2);
+        let mut field_size: u64 = 0;
+        let mut field_align: u64 = 1;
+        let mut kind: u64 = KIND_BYTES;
+        let mut int_bits: u64 = 0;
+        let mut int_signed: u64 = 0;
+        let mut int_endian: u64 = 0;
+        let mut nested: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if tag == TY_INTEGER {
+            let width = integer_width(p0);
+            if width == 0 {
+                return fail(
+                    inout err,
+                    ERR_INVALID_INTEGER_WIDTH,
+                    name_start,
+                    name_len,
+                    true,
+                    f_start,
+                    f_len,
+                    p0,
+                    0,
+                    0,
+                );
+            }
+            field_size = width;
+            field_align = if p2 == ENDIAN_NATIVE { width } else { 1 };
+            kind = KIND_INTEGER;
+            int_bits = p0;
+            int_signed = p1;
+            int_endian = p2;
+        } else if tag == TY_BYTE_ARRAY {
+            field_size = p0;
+        } else if tag == TY_ZERO_PAD {
+            field_size = p0;
+            kind = KIND_PADDING;
+        } else if tag == TY_STRUCT {
+            if !visit(
+                in names,
+                in meta,
+                in starts,
+                in ranges,
+                in order,
+                p0,
+                p1,
+                inout visiting,
+                inout budget,
+                inout nested,
+                inout err,
+            ) {
+                return false;
+            }
+            field_size = u64_at(in nested.as_slice(), LAYOUT_HEADER_SIZE);
+            field_align = u64_at(in nested.as_slice(), LAYOUT_HEADER_ALIGN);
+            kind = KIND_STRUCT;
+        } else if tag == TY_BOOL {
+            return fail(
+                inout err,
+                ERR_UNSUPPORTED_TYPE,
+                name_start,
+                name_len,
+                true,
+                f_start,
+                f_len,
+                UNSUPPORTED_BOOL,
+                0,
+                0,
+            );
+        } else if tag == TY_SPARSE_ENUM {
+            return fail(
+                inout err,
+                ERR_UNSUPPORTED_TYPE,
+                name_start,
+                name_len,
+                true,
+                f_start,
+                f_len,
+                UNSUPPORTED_SPARSE_ENUM,
+                0,
+                0,
+            );
+        } else {
+            return fail(
+                inout err,
+                ERR_UNSUPPORTED_TYPE,
+                name_start,
+                name_len,
+                true,
+                f_start,
+                f_len,
+                UNSUPPORTED_TEXT,
+                p0,
+                p1,
+            );
+        }
+        if misaligned(size, field_align) {
+            return fail(
+                inout err,
+                ERR_IMPLICIT_PADDING,
+                name_start,
+                name_len,
+                true,
+                f_start,
+                f_len,
+                size,
+                field_align,
+                padding_needed(size, field_align)
+            );
+        }
+        let offset = size;
+        if field_size > U64_MAX -% size {
+            return fail(
+                inout err,
+                ERR_SIZE_OVERFLOW,
+                name_start,
+                name_len,
+                true,
+                f_start,
+                f_len,
+                0,
+                0,
+                0,
+            );
+        }
+        size = size +% field_size;
+        if field_align > alignment {
+            alignment = field_align;
+        }
+        dst.push(f_start);
+        dst.push(f_len);
+        dst.push(offset);
+        dst.push(field_size);
+        dst.push(field_align);
+        dst.push(kind);
+        dst.push(int_bits);
+        dst.push(int_signed);
+        dst.push(int_endian);
+        dst.extend(in nested.as_slice());
+    }
+    if misaligned(size, alignment) {
+        return fail(
+            inout err,
+            ERR_IMPLICIT_PADDING,
+            name_start,
+            name_len,
+            false,
+            0,
+            0,
+            size,
+            alignment,
+            padding_needed(size, alignment)
+        );
+    }
+    let _ = visiting.pop();
+    set_word(inout dst, header +% LAYOUT_HEADER_SIZE, size);
+    set_word(inout dst, header +% LAYOUT_HEADER_ALIGN, alignment);
+    true
+}
+
+// Replace word `at` of `words`: the words after it move out and back.
+fn set_word(inout words: ChunkSeq[u64], at: u64, value: u64) {
+    let mut tail: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in at..words.len() {
+        tail.push(words.pop().unwrap_or(0));
+    }
+    // `tail` holds the words from the last down to `at`.
+    let _ = tail.pop();
+    words.push(value);
+    for _ in 0..tail.len() {
+        words.push(tail.pop().unwrap_or(0));
+    }
+}
+
+/// Lays out the root declaration (`Registry::compile`): `[LAYOUT_OK, layout...]`
+/// where each layout is a header `[name start, name length, size, alignment,
+/// field count]` followed per field by `[name start, name length, offset, size,
+/// alignment, kind, bits, signed, endian]` (and the nested layout after a
+/// struct field), or an error record `[LAYOUT_ERROR, kind, record start, record
+/// length, has field, field start, field length, a, b, c, cycle count, cycle
+/// (start, length) pairs...]`.
+pub fn ffi_compile_layout(in names: Slice[u8], in meta: Slice[u64]) -> ChunkSeq[u64] {
+    let starts = decl_starts(in meta);
+    let ranges = decl_ranges(in meta, in starts.as_slice());
+    let order = sort_items(in names, in ranges.as_slice(), starts.len());
+    let mut visiting: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut budget = LAYOUT_FIELD_BUDGET;
+    let mut layout: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut err: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let ok = visit(
+        in names,
+        in meta,
+        in starts.as_slice(),
+        in ranges.as_slice(),
+        in order.as_slice(),
+        u64_at(in meta, LAYOUT_ROOT_START),
+        u64_at(in meta, LAYOUT_ROOT_LEN),
+        inout visiting,
+        inout budget,
+        inout layout,
+        inout err
+    );
+    if !ok {
+        return err;
+    }
+    let mut result: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    result.push(LAYOUT_OK);
+    result.extend(in layout.as_slice());
+    result
+}

@@ -14,7 +14,9 @@ unsafe extern "C" {
     fn vesper_ffi_ffi_blake3(data: *mut u64) -> i64;
     fn vesper_ffi_ffi_c_ident(s: *mut u64) -> i64;
     fn vesper_ffi_ffi_check_c_layout(output: *mut u64, wire_names: *mut u64, wire_meta: *mut u64, wire_size: i64, wire_align: i64) -> i64;
+    fn vesper_ffi_ffi_compile_layout(names: *mut u64, meta: *mut u64) -> i64;
     fn vesper_ffi_ffi_header_valid(s: *mut u64) -> i64;
+    fn vesper_ffi_ffi_registry_check(names: *mut u64, meta: *mut u64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `ffi`.
@@ -56,6 +58,15 @@ pub fn ffi_check_c_layout(output: &[u8], wire_names: &[u8], wire_meta: &[u64], w
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
 
+/// Calls `ffi_compile_layout` of the Vesper library `ffi` (`vesper_ffi_ffi_compile_layout`).
+pub fn ffi_compile_layout(names: &[u8], meta: &[u64]) -> Vec<u64> {
+    // SAFETY: `vesper_ffi_ffi_compile_layout` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(names, |view_names| vesper_port_abi::with_slice(meta, |view_meta| unsafe { vesper_ffi_ffi_compile_layout(view_names, view_meta) }));
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
 /// Calls `ffi_header_valid` of the Vesper library `ffi` (`vesper_ffi_ffi_header_valid`).
 pub fn ffi_header_valid(s: &[u8]) -> bool {
     // SAFETY: `vesper_ffi_ffi_header_valid` has exactly this signature in the export ABI; every
@@ -63,4 +74,13 @@ pub fn ffi_header_valid(s: &[u8]) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(s, |view_s| unsafe { vesper_ffi_ffi_header_valid(view_s) });
     raw != 0
+}
+
+/// Calls `ffi_registry_check` of the Vesper library `ffi` (`vesper_ffi_ffi_registry_check`).
+pub fn ffi_registry_check(names: &[u8], meta: &[u64]) -> Vec<u64> {
+    // SAFETY: `vesper_ffi_ffi_registry_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(names, |view_names| vesper_port_abi::with_slice(meta, |view_meta| unsafe { vesper_ffi_ffi_registry_check(view_names, view_meta) }));
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
