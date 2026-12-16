@@ -33,8 +33,8 @@ use @vesper/check-lower-input::{
     TensorModule, checked_all, checked_all_of, checked_all_for_graph, emit_ir_input_words_of,
     lean_lower_input_words_lowered_of, lean_lower_input_words_of, lean_lower_input_words_pact,
     optimizer_types, optimizer_types_pact, pact_lowering_module, pact_with_module, recheck_pact_run,
-    TYPING_DETAIL_BASE, optimizer_types_lowered, run_lower_input_words_of,
-    run_lower_input_words_pact, tensor_diagnostics_debug, tensor_module_of
+    TYPING_DETAIL_BASE, optimizer_types_lowered, run_lowering_of, RunLowering,
+    record_checked_effect_arguments, run_lowering_pact, tensor_diagnostics_debug, tensor_module_of
 };
 use @vesper/check-collect::{
     TYPING_BOUNDS, TYPING_CONFORMANCE, TYPING_GENERATOR, TYPING_MODEL_USES, TYPING_OTHER_FRONTEND,
@@ -1125,7 +1125,7 @@ pub fn dh_run_pure_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
 // A package can need Pact through an imported conformance or bounded
 // helper even when the entry has no generics. Use the checked module and
 // the source its spans index together, including after an AST rewrite.
-fn pact_package_run(in s: HostSession) -> Option[(String, Ast, ChunkSeq[u64])] {
+fn pact_package_run(in s: HostSession) -> Option[(String, Ast, RunLowering)] {
     if !s.packaged || s.include_tests {
         return Option::None;
     }
@@ -1136,7 +1136,7 @@ fn pact_package_run(in s: HostSession) -> Option[(String, Ast, ChunkSeq[u64])] {
     }
 }
 
-fn pact_run_of(in text: Str, in a: Ast, optimize: bool) -> Option[(String, Ast, ChunkSeq[u64])] {
+fn pact_run_of(in text: Str, in a: Ast, optimize: bool) -> Option[(String, Ast, RunLowering)] {
     if !typing_declined(in text, in a) || has_generator(in a) {
         return Option::None;
     }
@@ -1166,8 +1166,8 @@ fn pact_run_of(in text: Str, in a: Ast, optimize: bool) -> Option[(String, Ast, 
     } else {
         first
     };
-    let words = run_lower_input_words_pact(in resolved)?;
-    Option::Some((resolved.text, resolved.module, words))
+    let run = run_lowering_pact(in resolved)?;
+    Option::Some((resolved.text, resolved.module, run))
 }
 
 fn run_program_with(
@@ -1181,7 +1181,7 @@ fn run_program_with(
     } else {
         pact_package_run(in s)
     };
-    let (text, parsed, words) = match elaborated {
+    let (text, parsed, run) = match elaborated {
         Option::Some(run) => run,
         Option::None => {
             let (text, parsed) = match lowering_module(in s) {
@@ -1189,8 +1189,8 @@ fn run_program_with(
                 Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
                 Lowering::LowerDeclined => return declined(inout s, WHY_RUN_LOWERING_DECLINED),
             };
-            let words = run_lower_input_words_of(in text.as_str(), in parsed);
-            (text, parsed, words)
+            let run = run_lowering_of(in text.as_str(), in parsed);
+            (text, parsed, run)
         },
     };
     // The collected world gives the entry's error; a module it declines (an
@@ -1216,17 +1216,18 @@ fn run_program_with(
             }
         },
     }
-    if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
+    if run.words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
         return declined(inout s, WHY_RUN_INPUT_NOT_PRODUCED);
     }
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    push_word_bytes(inout bytes, in words, 1);
+    push_word_bytes(inout bytes, in run.words, 1);
     let mut reader = Reader { pos: 0 };
-    let ctx = read_ctx(inout reader, in bytes.as_slice());
+    let mut ctx = read_ctx(inout reader, in bytes.as_slice());
     let mut ast = read_ast(inout reader, in bytes.as_slice(), in ctx);
     if !expand_source_matches(inout ast, in ctx.names) {
         return declined(inout s, WHY_RUN_SOURCE_MATCHES);
     }
+    record_checked_effect_arguments(inout ast, inout ctx, in run.calls);
     let mut l = l_new(sink ctx, sink ast);
     lower_all(inout l);
     if l.skipped != 0 || (s.ir_optimize && optimize_program(inout l) != IrStatus::Ok) {
@@ -3017,7 +3018,7 @@ test {
         let parsed = lower_source(in source);
         for i in 0..2 {
             match pact_run_of(in source, in parsed.ast, i == 1) {
-                Option::Some((_, _, words)) if words.try_get(0)
+                Option::Some((_, _, run)) if run.words.try_get(0)
                     == Option::Some(INPUT_PRODUCED) =>
                 {},
                 _ => return false,

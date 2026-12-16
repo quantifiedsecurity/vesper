@@ -117,7 +117,8 @@ use @vesper/check-world::{
 };
 use @vesper/ir-check::{standalone_ir_check};
 use @vesper/place-ir::{Op, Program, program_new, put_names, put_program, put_types};
-use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
+use @vesper/place-ir-lower::ast::{Ast as IrAst, expand_source_matches, read_ast};
+use @vesper/place-ir-lower::effect_args::{record_effect_arguments};
 use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
 use self::chroma::{collect_chroma};
 use self::atomics::{
@@ -273,21 +274,39 @@ pub fn lower_input_words(in source: Str) -> ChunkSeq[u64] {
     lower_input(in source).words
 }
 
+// A run input: the lowering input words after `PRODUCED` (or a decline
+// code), and `calls_words` of the checker that typed it, which
+// `record_checked_effect_arguments` reads before the words are lowered.
+pub struct RunLowering {
+    pub words: ChunkSeq[u64],
+    pub calls: ChunkSeq[u64]
+}
+
 // The run input of `a`. Element views (`match xs.try_get_mut(i)`, `xs[? i] = v`)
 // reach the evaluator as `SITE_ELEMENT_BIND` rows, which @vesper/run-input
 // derives from the lowered program.
-pub fn run_lower_input_words_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
-    lower_input_of(in source, in a).words
+pub fn run_lowering_of(in source: Str, in a: Ast) -> RunLowering {
+    let input = lower_input_of(in source, in a);
+    RunLowering { words: input.words, calls: input.calls }
+}
+
+// Gives the effect operation calls of `ast`, read from a run input, the
+// type arguments the checker inferred for them (`calls`, the run input's
+// `RunLowering.calls`), so that each asks for its own instance's handler.
+pub fn record_checked_effect_arguments(inout ast: IrAst, inout ctx: Ctx, in calls: ChunkSeq[u64]) {
+    let effect_calls = calls_in_read_ids(in calls, in ctx);
+    record_effect_arguments(inout ast, in ctx.names, inout ctx.types, in effect_calls);
 }
 
 // A module the front end typed after pass 2 (bounded generics, `dyn`
 // parameters): the source its spans index, and the run input it lowers to.
 pub struct PassTwoRun {
     pub text: String,
-    pub words: ChunkSeq[u64]
+    pub words: ChunkSeq[u64],
+    pub calls: ChunkSeq[u64]
 }
 
-// `run_lower_input_words_of` for the module the front end typed last when
+// `run_lowering_of` for the module the front end typed last when
 // that is pass 2's (instances in place of the bounded functions), or None:
 // the front end did not type the module cleanly, or typed it as written.
 pub fn run_lower_input_pass_two_of(in source: Str, in a: Ast) -> Option[PassTwoRun] {
@@ -298,14 +317,14 @@ pub fn run_lower_input_pass_two_of(in source: Str, in a: Ast) -> Option[PassTwoR
     if !m.second {
         return Option::None;
     }
-    let words = run_lower_input_words_pact(in m)?;
-    Option::Some(PassTwoRun { text: m.text, words })
+    let run = run_lowering_pact(in m)?;
+    Option::Some(PassTwoRun { text: m.text, words: run.words, calls: run.calls })
 }
 
 // The checked Pact module carries its elaborated calls and their source
 // offsets. Lower those calls after optimization using the same injected
 // answers as the front end. Unresolved dispatch cannot be interpreted.
-pub fn run_lower_input_words_pact(in m: InjectedModule) -> Option[ChunkSeq[u64]] {
+pub fn run_lowering_pact(in m: InjectedModule) -> Option[RunLowering] {
     if !m.second && !m.plain {
         return Option::None;
     }
@@ -315,7 +334,7 @@ pub fn run_lower_input_words_pact(in m: InjectedModule) -> Option[ChunkSeq[u64]]
     if input.element_views || input.views.len() != 0 {
         return Option::None;
     }
-    Option::Some(input.words)
+    Option::Some(RunLowering { words: input.words, calls: input.calls })
 }
 
 // The input of the driver's `vesper emit --emit ir` (`emit_ir_json` of
@@ -1794,6 +1813,37 @@ fn lowered_world_from(
     )
 }
 
+// A `calls_words` row: start, end and variable count, then (name, type)
+// pairs; an id with no entry in the read context's maps.
+const CALL_HEAD_WORDS: u64 = 3;
+const CALL_VAR_COUNT_OFFSET: u64 = 2;
+const CALL_PAIR_WORDS: u64 = 2;
+const NONE32_WORD: u32 = 4294967295;
+
+// `calls_words` of the checker (its own name and type ids) in the ids of
+// `ctx`, the context read back from the lowering input (`nmap`, `tmap`).
+fn calls_in_read_ids(in calls: ChunkSeq[u64], in ctx: Ctx) -> ChunkSeq[u64] {
+    let mut mapped = ChunkSeq::new[u64]();
+    let count = word_at(in calls, 0);
+    mapped.push(count);
+    let mut at: u64 = 1;
+    for _ in 0..count {
+        let vars = word_at(in calls, at +% CALL_VAR_COUNT_OFFSET);
+        for k in 0..CALL_HEAD_WORDS {
+            mapped.push(word_at(in calls, at +% k));
+        }
+        at = at +% CALL_HEAD_WORDS;
+        for _ in 0..vars {
+            let name = word_at(in calls, at);
+            let ty = word_at(in calls, at +% 1);
+            mapped.push(widen_u64(ctx.nmap.try_get(name).unwrap_or(NONE32_WORD)));
+            mapped.push(widen_u64(ctx.tmap.try_get(ty).unwrap_or(NONE32_WORD)));
+            at = at +% CALL_PAIR_WORDS;
+        }
+    }
+    mapped
+}
+
 fn lower_input_world(
     in lowering: LowerInput,
     verification_matches: bool,
@@ -1810,12 +1860,13 @@ fn lower_input_world(
     let buf = le_bytes(in lowering.words, 1);
     let bytes = buf.as_slice();
     let mut reader = Reader { pos: 0 };
-    let ctx = read_ctx(inout reader, in bytes);
+    let mut ctx = read_ctx(inout reader, in bytes);
     let mut ast = read_ast(inout reader, in bytes, in ctx);
     if !expand_source_matches(inout ast, in ctx.names) {
         code = DECLINED_LOWERING;
         return Option::None;
     }
+    record_checked_effect_arguments(inout ast, inout ctx, in lowering.calls);
     let mut l = l_new(sink ctx, sink ast);
     l.verification_matches = verification_matches;
     l.verification_regions = verification_regions;
@@ -1994,11 +2045,12 @@ fn check_lowered(inout t: Typed, with_program: bool, check_local_returns: bool) 
     let buf = le_bytes(in lowering.words, 1);
     let bytes = buf.as_slice();
     let mut reader = Reader { pos: 0 };
-    let ctx = read_ctx(inout reader, in bytes);
+    let mut ctx = read_ctx(inout reader, in bytes);
     let mut ast = read_ast(inout reader, in bytes, in ctx);
     if !expand_source_matches(inout ast, in ctx.names) {
         return status(DECLINED_LOWERING);
     }
+    record_checked_effect_arguments(inout ast, inout ctx, in lowering.calls);
     let world_fns = ast.fns.len();
     let mut l = l_new(sink ctx, sink ast);
     lower_all(inout l);

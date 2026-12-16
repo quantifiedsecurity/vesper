@@ -1,0 +1,230 @@
+// Effect operation calls written without type arguments (`Probe::probe()`)
+// take the ones the checker inferred for the call, so that every back end
+// asks for that instance (`$effect:Probe[u64]`) before the innermost
+// handler of the effect by name, as the checker's `active_cap` chose it.
+// Both front ends run this before lowering: Stage 2 over its typecheck's
+// call rows, the checked frontend over core typing's.
+
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{TyKind, Types, default_type};
+use @vesper/check-data::util::{n32, w};
+use self::ast::{Ast, Ef, Ex, X_CALL, X_NAME};
+
+const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
+const COLON: u8 = 58;
+// Bytes in the `::` between an effect and its operation.
+const PATH_SEPARATOR_WIDTH: u64 = 2;
+// A call row's words before its variables: start, end, variable count.
+const CALL_ROW_HEAD: u64 = 3;
+const CALL_ROW_END: u64 = 1;
+const CALL_ROW_VAR_COUNT: u64 = 2;
+// A variable's words: its name, then its type.
+const CALL_VAR_WORDS: u64 = 2;
+
+fn word(in words: ChunkSeq[u64], i: u64) -> u64 {
+    words.try_get(i).unwrap_or(0)
+}
+
+// The first word of each row of `calls` (`calls_words`: the row count,
+// then per call its start, end, variable count and (name, type) pairs,
+// sorted by span).
+fn call_row_starts(in calls: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut starts = ChunkSeq::new[u64]();
+    let count = word(in calls, 0);
+    let mut at: u64 = 1;
+    for _ in 0..count {
+        starts.push(at);
+        let vars = word(in calls, at +% CALL_ROW_VAR_COUNT);
+        at = at +% CALL_ROW_HEAD +% vars *% CALL_VAR_WORDS;
+    }
+    starts
+}
+
+// The first word of the row of the call at (s0, s1), or NONE64.
+fn find_call_row(in calls: ChunkSeq[u64], in starts: ChunkSeq[u64], s0: u64, s1: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = starts.len();
+    loop {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo +% (hi -% lo) / 2;
+        let row = word(in starts, mid);
+        let r0 = word(in calls, row);
+        let r1 = word(in calls, row +% CALL_ROW_END);
+        if r0 < s0 || (r0 == s0 && r1 < s1) {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo >= starts.len() {
+        return NONE64;
+    }
+    let row = word(in starts, lo);
+    if word(in calls, row) == s0 && word(in calls, row +% CALL_ROW_END) == s1 {
+        row
+    } else {
+        NONE64
+    }
+}
+
+// The type the call row at `row` gives the variable `name`, or NONE32.
+fn row_var(in calls: ChunkSeq[u64], row: u64, name: u32) -> u32 {
+    let count = word(in calls, row +% CALL_ROW_VAR_COUNT);
+    for k in 0..count {
+        let at = row +% CALL_ROW_HEAD +% k *% CALL_VAR_WORDS;
+        if n32(word(in calls, at)) == name {
+            return n32(word(in calls, at +% 1));
+        }
+    }
+    NONE32
+}
+
+// The effect declaring the operation `callee` (`Effect::op`), if any.
+fn op_effect(in a: Ast, in names: Names, callee: u32) -> Option[Ef] {
+    let size = names.size(callee);
+    let mut sep = NONE64;
+    for i in 1..size {
+        if names.byte(callee, i -% 1) == COLON && names.byte(callee, i) == COLON {
+            sep = i -% 1;
+        }
+    }
+    if sep == NONE64 {
+        return Option::None;
+    }
+    let mut qual = ChunkSeq::new[u8]();
+    let mut op = ChunkSeq::new[u8]();
+    for i in 0..size {
+        let byte = names.byte(callee, i);
+        if i < sep {
+            qual.push(byte);
+        } else if i >= sep +% PATH_SEPARATOR_WIDTH {
+            op.push(byte);
+        }
+    }
+    let effect = a.effect_index(names.lookup(in qual.as_slice()));
+    let op_name = names.lookup(in op.as_slice());
+    if effect == NONE64 || op_name == NONE32 {
+        return Option::None;
+    }
+    let ef = a.effect_decl(effect);
+    for j in 0..ef.op_count {
+        if a.eop(ef.op_start +% j).name == op_name {
+            return Option::Some(ef);
+        }
+    }
+    Option::None
+}
+
+// Whether `ty` is not yet a closed type (an inference variable, a row or
+// a function type somewhere in it).
+fn open_type(in types: Types, ty: u32) -> bool {
+    if ty == NONE32 {
+        return true;
+    }
+    let k = types.kind(ty);
+    if k == TyKind::Infer || k == TyKind::Row || k == TyKind::Fn {
+        return true;
+    }
+    if k == TyKind::Named || k == TyKind::Tuple {
+        for i in 0..types.arity(ty) {
+            if open_type(in types, types.arg(ty, i)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether `ty` names one of `generics` (a function's type parameter).
+fn mentions_generic(in types: Types, in generics: ChunkSeq[u32], ty: u32) -> bool {
+    let k = types.kind(ty);
+    if k != TyKind::Named && k != TyKind::Tuple {
+        return false;
+    }
+    if k == TyKind::Named && types.arity(ty) == 0 {
+        for i in 0..generics.len() {
+            if generics.try_get(i).unwrap_or(NONE32) == types.name(ty) {
+                return true;
+            }
+        }
+    }
+    for i in 0..types.arity(ty) {
+        if mentions_generic(in types, in generics, types.arg(ty, i)) {
+            return true;
+        }
+    }
+    false
+}
+
+// Gives each effect operation call without type arguments the closed
+// ones `calls` (`calls_words`) records for its span. A call whose
+// arguments are open or name a function's type parameter keeps the
+// lookup by name.
+pub fn record_effect_arguments(
+    inout a: Ast,
+    in names: Names,
+    inout types: Types,
+    in calls: ChunkSeq[u64]
+) {
+    let starts = call_row_starts(in calls);
+    let mut generics = ChunkSeq::new[u32]();
+    for i in 0..a.gens.len() {
+        match a.gens.try_get(i) {
+            Option::Some(g) => generics.push(g.name),
+            Option::None => {},
+        }
+    }
+    for id in 0..a.exs.len() {
+        let e: Ex = match a.exs.try_get(id) {
+            Option::Some(e) => e,
+            Option::None => continue,
+        };
+        if e.kind != X_CALL || e.m != 0 {
+            continue;
+        }
+        let callee: Ex = match a.exs.try_get(e.a) {
+            Option::Some(c) => c,
+            Option::None => continue,
+        };
+        if callee.kind != X_NAME || a.fn_index(n32(callee.a)) != NONE64 {
+            continue;
+        }
+        let ef = match op_effect(in a, in names, n32(callee.a)) {
+            Option::Some(ef) => ef,
+            Option::None => continue,
+        };
+        if ef.generic_count == 0 {
+            continue;
+        }
+        let row = find_call_row(in calls, in starts, e.s0, e.s1);
+        if row == NONE64 {
+            continue;
+        }
+        let mut tys = ChunkSeq::new[u32]();
+        for i in 0..ef.generic_count {
+            let ty = row_var(in calls, row, a.egen(ef.generic_start +% i));
+            if ty == NONE32 {
+                break;
+            }
+            let resolved = default_type(inout types, ty);
+            if open_type(in types, resolved) || mentions_generic(in types, in generics, resolved) {
+                break;
+            }
+            tys.push(resolved);
+        }
+        if tys.len() != ef.generic_count {
+            continue;
+        }
+        let start = a.xs.len();
+        for i in 0..tys.len() {
+            a.xs.push(w(tys.try_get(i).unwrap_or(NONE32)));
+        }
+        let mut annotated = e;
+        annotated.c = start;
+        annotated.m = tys.len();
+        let _ = a.exs.try_set(id, annotated);
+    }
+}
