@@ -5,8 +5,9 @@
 //! call: `in` when it only reads the name, `inout` when its body writes it
 //! (an assignment, an `inout` argument or an `inout` receiver). The checker
 //! accepts such a closure over a `let mut` local or an `inout` parameter and
-//! the evaluator writes through to the caller's place. Native and Wasm
-//! builds decline these closures until their backends carry captured places.
+//! the evaluator writes through to the caller's place. The Wasm backend
+//! passes each written capture as a cell that the call writes back; native
+//! builds decline these closures until their backend carries captured places.
 
 mod support;
 use std::{
@@ -453,4 +454,60 @@ fn main() -> i64 {
         !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "41",
         "declining is the only safe answer here"
     );
+}
+
+/// The Wasm backend builds a lent closure that writes a capture: the word in
+/// its capture block is a cell the call writes back (checked against the
+/// evaluator by running the component, `wasmtime run --invoke 'main()'`).
+#[test]
+fn wasm_builds_a_writer() {
+    wasm_builds(
+        r#"fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn main() -> u64 {
+    let mut t = 7;
+    let r = apply(|x: u64| { t = wrapping_add(t, x); t });
+    wrapping_add(wrapping_mul(r, 2), t) % 250
+}
+"#,
+    );
+}
+
+/// An `inout` parameter captured by a writer is passed on as its own cell.
+#[test]
+fn wasm_builds_a_writer_over_inout_parameters() {
+    wasm_builds(
+        r#"struct S { n: u64, v: ChunkSeq[u64] }
+fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn go(inout s: S, inout k: u64) -> u64 {
+    let r = apply(|x: u64| { s.n = wrapping_add(s.n, x); s.v.push(x); k = wrapping_add(k, 10); k });
+    wrapping_add(wrapping_add(r, s.n), s.v.len())
+}
+fn main() -> u64 {
+    let mut s = S { n: 1, v: ChunkSeq::new[u64]() };
+    let mut k = 5;
+    let a = go(inout s, inout k);
+    wrapping_add(wrapping_add(a, k), s.n)
+}
+"#,
+    );
+}
+
+/// `vesper build --target wasm32-wasip2` of `source` succeeds.
+fn wasm_builds(source: &str) {
+    let temp = Temp::new(source);
+    let out = temp.0.join("out.wasm");
+    let built = support::vesper()
+        .arg("build")
+        .arg(temp.source())
+        .args(["--target", "wasm32-wasip2", "-o"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+    assert!(out.exists(), "no component was written");
 }

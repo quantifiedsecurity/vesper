@@ -6,6 +6,7 @@
 // effect modes. Non-tail handlers in StackSwitching mode use WasmFX.
 
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, STREAM_END_BORROW, Term};
+use @vesper/place-ir::{READ_PASS_AT};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u8_at, u32_at, u64_at, w};
 use @vesper/check-data::names::{GENERATOR_FRAME_PREFIX, function_region_lookup, OUT_STORAGE};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
@@ -148,6 +149,8 @@ const K_ENTRY: u8 = 1;
 const K_LIMIT: u8 = 2;
 const K_INVALID: u8 = 3;
 const K_NOT_PORTED: u8 = 5;
+// The refusal site of a `match inout e` that binds the whole scrutinee (§4.3).
+const WRITABLE_MATCH_SITE: u64 = 37;
 const E_CPS_LOOP_REENTRY: u64 = 54;
 const U_FUNCTION_VALUE: u8 = 0;
 const U_STRING: u8 = 1;
@@ -320,6 +323,18 @@ copy struct LoopRoot {
 
 const BUFFER_CAP_SHIFT: i64 = 32;
 
+// A closure literal lent to a call that writes a captured name (§4.2): its
+// capture word at `offset` of the capture block holds a cell for `name`
+// that the call that takes the closure fills in and writes back.
+copy struct LentCapture {
+    value: u64,
+    offset: u64,
+    name: u32,
+}
+
+// The value id that marks a `LentCapture` already placed by its call.
+const LENT_PLACED: u64 = 18446744073709551615;
+
 // One function body under construction (`Emit`).
 pub struct Em {
     inst: Inst,
@@ -341,6 +356,8 @@ pub struct Em {
     // cells in the heap instead (a tail call never pops them).
     cell_saved: u32,
     cells_in_heap: bool,
+    // The lent closures made so far whose written captures a call still places.
+    lent_captures: ChunkSeq[LentCapture],
     // The body calls `stage2_heap_reset` or `stage2_heap_swap`, so the heap
     // at a return is not this function's own to rewind.
     heap_moves: bool,
@@ -406,6 +423,7 @@ fn em_new(inst: Inst, info: FnInfo, wide: bool) -> Em {
         heap_mark: NONE32,
         cell_saved: NONE32,
         cells_in_heap: false,
+        lent_captures: ChunkSeq::new[LentCapture](),
         heap_moves: false,
         frames: ChunkSeq::new[u64](),
         structured: false,
@@ -437,6 +455,7 @@ fn em_reset(inout em: Em, inst: Inst, info: FnInfo, wide: bool) {
     em.heap_mark = NONE32;
     em.cell_saved = NONE32;
     em.cells_in_heap = false;
+    em.lent_captures.clear();
     em.heap_moves = false;
     em.frames.clear();
     em.structured = false;
@@ -3646,6 +3665,122 @@ impl L {
         }
     }
 
+    // Whether the value `vid` is the place an `inout` `Read` produced (the
+    // scrutinee of a `match inout`, §4.3).
+    fn binds_inout_read(in self, vid: u64) -> bool {
+        let row = self.ctx.ir.place_definition(self.cur_fn.info, vid);
+        if row == 0 {
+            return false;
+        }
+        let read = self.ctx.ir.program.inst(w(wrapping_sub(row, 1)));
+        read.op == Op::Read
+            && self.ctx.ir.word(add(read.a, READ_PASS_AT)) == widen_u64(TyPass::Inout)
+    }
+
+    // `bind` of a `match inout`: the scrutinee `val` (type `ty`, read from the
+    // place `vid` was) is detached with copy-on-write, as a field write would,
+    // and the pattern's names become cells inside the copy, so a write through
+    // one reaches the scrutinee and no other holder of the old block.
+    fn bind_writable(inout self, at: u64, val: u32, ty: u32, vid: u64) eff [Fail[WErr]] {
+        let kind = self.ctx.ir.word(at);
+        if kind != Pat::Tuple && kind != Pat::Constructor {
+            // The whole scrutinee bound to a name has no cell of its own.
+            Fail::raise(werr(K_NOT_PORTED, 0, WRITABLE_MATCH_SITE));
+        }
+        let row = self.ctx.ir.place_definition(self.cur_fn.info, vid);
+        let read = self.ctx.ir.program.inst(w(wrapping_sub(row, 1)));
+        let root = n32(self.ctx.ir.word(read.a));
+        let segs = self.path_names(self.ctx.ir.word(inc(read.a)));
+        let detached = self.detach_pattern(at, val, ty);
+        self.bind_places(at, detached, ty);
+        self.write_place(root, in segs, detached);
+    }
+
+    // A private copy of the block `val` that the tuple or constructor pattern
+    // at `at` destructures: its variant's slots, the tag first for an enum.
+    fn detach_pattern(inout self, at: u64, val: u32, ty: u32) -> u32 eff [Fail[WErr]] {
+        let slots = if self.ctx.ir.word(at) == Pat::Tuple {
+            let tuple_ty = self.ctx.default_ty(ty);
+            if self.ctx.types.kind(tuple_ty) != TyKind::Tuple {
+                Fail::raise(werr(K_INVALID, 0, 172));
+            }
+            self.ctx.arity(tuple_ty)
+        } else {
+            let name = n32(self.ctx.ir.word(add(at, PATTERN_HEADER_WORDS)));
+            let (index, is_enum, shape) = self.ctx.variant_of(ty, name);
+            add(self.ctx.field_count(shape, index), if is_enum { 1 } else { 0 })
+        };
+        self.shallow_aggregate_copy(val, slots)
+    }
+
+    // The names of the pattern at `at` as cells at their slots of `val`, a
+    // private copy (`detach_pattern`); nested tuples and constructors are
+    // detached and stored back into it first.
+    fn bind_places(inout self, at: u64, val: u32, ty: u32) eff [Fail[WErr]] {
+        let kind = self.ctx.ir.word(at);
+        if kind == Pat::Tuple {
+            let tuple_ty = self.ctx.default_ty(ty);
+            let n = self.ctx.ir.word(add(at, PATTERN_HEADER_WORDS));
+            let n_elems = self.ctx.arity(tuple_ty);
+            let mut pat_at = add(at, inc(PATTERN_HEADER_WORDS));
+            for i in 0..n {
+                if i >= n_elems {
+                    break;
+                }
+                let elem_ty = self.ctx.tuple_elem(tuple_ty, i);
+                self.bind_slot(pat_at, val, wrapping_mul(ABI_SLOT_BYTES, i), elem_ty);
+                pat_at = pattern_end(in self.ctx.ir.program.ops, pat_at, 0);
+            }
+        } else if kind == Pat::Constructor {
+            let name = n32(self.ctx.ir.word(add(at, PATTERN_HEADER_WORDS)));
+            let (index, is_enum, shape) = self.ctx.variant_of(ty, name);
+            let n = self.ctx.ir.word(add(at, CONSTRUCTOR_FIELD_COUNT));
+            let mut pat_at = add(at, inc(CONSTRUCTOR_FIELD_COUNT));
+            for k in 0..n {
+                let fname = n32(self.ctx.ir.word(pat_at));
+                let field_idx = self.ctx.field_index(shape, index, fname);
+                if field_idx == NONE64 {
+                    Fail::raise(werr(K_INVALID, 0, 173));
+                }
+                let slot = add(field_idx, if is_enum { 1 } else { 0 });
+                let (field_name, elem_ty) = self.ctx.variant_field(shape, index, field_idx);
+                self.bind_slot(inc(pat_at), val, wrapping_mul(ABI_SLOT_BYTES, slot), elem_ty);
+                pat_at = pattern_end(in self.ctx.ir.program.ops, inc(pat_at), 0);
+            }
+        }
+    }
+
+    // The sub-pattern at `at` against the slot at byte `offset` of the private
+    // block `val`: a name is a cell at that address, a nested tuple or
+    // constructor is detached into the slot and bound the same way.
+    fn bind_slot(inout self, at: u64, val: u32, offset: u64, ty: u32) eff [Fail[WErr]] {
+        let kind = self.ctx.ir.word(at);
+        if kind == Pat::Bind {
+            let bind_name = n32(self.ctx.ir.word(add(at, PATTERN_BIND_SYM)));
+            let slot_pos = self.slot_index(bind_name);
+            if slot_pos == NONE64 {
+                Fail::raise(werr(K_INVALID, 0, WRITABLE_MATCH_SITE));
+            }
+            set64(inout self.cur_fn.elem_names, wrapping_u32(slot_pos), 0);
+            let address = if offset == 0 {
+                val
+            } else {
+                let step = self.const_local(offset);
+                self.add_locals(val, step)
+            };
+            let ok = self.cur_fn
+                .names
+                .try_set(slot_pos, NameSlot { name: bind_name, local: address, cell: true });
+        } else if kind == Pat::Tuple || kind == Pat::Constructor {
+            let elem = self.local();
+            self.load(val, offset);
+            self.cur_fn.code.set(elem);
+            let nested = self.detach_pattern(at, elem, ty);
+            self.store(val, offset, nested);
+            self.bind_places(at, nested, ty);
+        }
+    }
+
     // `constant_bits` of literal (kind, lo, hi) at type `ty`.
     fn constant_bits(inout self, kind: u64, lo: u64, hi: u64, ty: u32) -> i64 eff [Fail[WErr]] {
         if kind == Lit::Int {
@@ -3841,7 +3976,12 @@ impl L {
             let val_ty = self.vty(vid);
             self.cur_fn.binding = dest_val;
             self.cur_fn.next_box = 0;
-            self.bind(inc(operands), val, val_ty);
+            if self.binds_inout_read(vid) {
+                // `match inout e`: the names are places inside the scrutinee.
+                self.bind_writable(inc(operands), val, val_ty, vid);
+            } else {
+                self.bind(inc(operands), val, val_ty);
+            }
             let elem_entry = if vid < self.cur_fn.elems.len() {
                 u64_at(in self.cur_fn.elems, vid)
             } else {
@@ -4255,11 +4395,28 @@ impl L {
             let vars = self.plan.vars(self.cur_fn.inst);
             let function = instance_name(inout self.ctx, fact.fn_, in vars);
             let slot = self.trampoline(function, caps.len());
+            let nested = self.ctx.ir.find(fact.fn_);
+            if nested == 0 {
+                Fail::raise(werr(K_INVALID, 0, 43));
+            }
+            let nested_info = self.ctx.ir.info(wrapping_sub(nested, 1));
             let mut values = ChunkSeq::new[u32]();
             for k in 0..caps.len() {
                 let alias = alias_of(in self.ctx, aliases_at, n_aliases, u32_at(in caps, k));
                 if alias == NONE32 {
                     Fail::raise(werr(K_INVALID, 0, 199));
+                }
+                // A lent closure that writes a capture borrows the caller's
+                // place (§4.2): the word is a cell the call that takes the
+                // closure places, so none is read here.
+                if self.ctx.ir.param(add(nested_info.p0, k)).pass == TyPass::Inout {
+                    self.cur_fn.lent_captures.push(LentCapture {
+                        value: dest_val,
+                        offset: wrapping_mul(ABI_SLOT_BYTES, k),
+                        name: alias,
+                    });
+                    values.push(self.const_local(0));
+                    continue;
                 }
                 values.push(self.read_name(alias));
             }
@@ -4745,6 +4902,49 @@ impl L {
         Option::Some(cell)
     }
 
+    // The cells of the lent closure `value` (block `closure`) that the call
+    // taking it fills in: each written capture's word is the address of its
+    // name's own cell when the name is an `inout` parameter, else of a new
+    // cell holding the name's value that `writeback` stores back.
+    fn place_lent_captures(
+        inout self,
+        value: u64,
+        closure: u32,
+        inout cells: ChunkSeq[Cell]
+    ) eff [Fail[WErr]] {
+        for i in 0..self.cur_fn.lent_captures.len() {
+            let lent = match self.cur_fn.lent_captures.try_get(i) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            if lent.value != value {
+                continue;
+            }
+            let placed = LentCapture { value: LENT_PLACED, offset: lent.offset, name: lent.name };
+            let ok = self.cur_fn.lent_captures.try_set(i, placed);
+            let caps = self.local();
+            self.load(closure, C_CAPTURES);
+            self.cur_fn.code.set(caps);
+            let slot = self.name_slot(lent.name);
+            if slot.cell {
+                self.store(caps, lent.offset, slot.local);
+                continue;
+            }
+            let val = self.read_name(lent.name);
+            let cell = self.cell_alloc();
+            self.store(cell, 0, val);
+            self.store(caps, lent.offset, cell);
+            cells.push(Cell {
+                cell: cell,
+                root: lent.name,
+                path: NONE64,
+                index_local: NONE32,
+                elem_entry: 0,
+                orig: val,
+            });
+        }
+    }
+
     // `call_args` of the arguments at `ops[at]` (n, n x (pass, value,
     // root, path)): values, or cells for `inout` places.
     fn call_args(
@@ -4769,6 +4969,7 @@ impl L {
             };
             if !(pass == 1 || pinout) {
                 let arg_val = self.value(vid);
+                self.place_lent_captures(vid, arg_val, inout cells);
                 if i < tys.len() {
                     // A `String` passed as a `Str` is its whole view.
                     let param_ty = u32_at(in tys, i);
