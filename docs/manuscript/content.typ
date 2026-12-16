@@ -1011,6 +1011,8 @@ For `[T-StrongUpdate]` post-state facts, introduce a fresh logical snapshot $x_(
 
 At a sharing boundary, `[M-ContendStrip]` retains only consequences justified under every allowed mutable-state replacement. That is a semantic proof obligation; the production checker does not yet implement the full heap-refinement calculus.
 
+*Trusted Axioms:* A declaration marked `@trusted` states a fact the verifier assumes rather than proves. It has an empty body, no result type, no effect row, at least one `ensures` clause, and optionally a `where` clause as its precondition; it is erased like a ghost function and emits no code. A trusted declaration is admitted only when the BLAKE3 digest of its exact source is pinned, in the `[verify] trusted` list of its package's `Loom.toml` or with `vesper verify --allow-trusted`. Editing the declaration changes its digest, and an unpinned declaration rejects the module, naming the digest a reviewer would pin. Verification reports and proof receipts list every admitted and denied axiom with its digest and span. Calling a trusted axiom as a ghost statement, which would check its precondition and assume its postcondition with the arguments substituted, is supported only for Boolean claims; other calls are rejected. A trusted axiom is part of the package's trusted computing base: a false axiom makes every proof that uses it unsound, so a checked Lean proof is preferred wherever one is practical.
+
 === 4.6 End-to-End Showcase: Parallel DMA Staging with Ghost Permissions
 <ch-4-6>
 

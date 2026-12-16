@@ -3284,8 +3284,18 @@ pub fn file_report_with_batch(
     }
     let mut r#out = ChunkSeq::new[u8]();
     let mut evidence = self::premise_core::premises(false);
-    check_file_components(
-        in source,
+    // Typed trusted axioms pinned with --allow-trusted are assumed, not
+    // checked. Unpinned ones stay for the boolean `@trusted` path.
+    let erased = self::trusted_axiom::erase_pinned(in source.as_bytes(), inout batch.trust_policy);
+    for declaration in batch.trust_policy.admitted {
+        @vesper/coma::receipt_stream::bind_trusted_declaration(inout receipts, declaration.digest);
+    }
+    let text = match String::from_utf8(in erased.text.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return unlocated(INVALID),
+    };
+    let report = check_file_components(
+        in text.as_str(),
         in "",
         true,
         budget,
@@ -3295,7 +3305,23 @@ pub fn file_report_with_batch(
         inout capture,
         inout evidence,
         inout batch
-    )
+    );
+    // Name the digest of an unpinned typed axiom the boolean path could not
+    // read, so the report says what a reviewer would pin.
+    if report.status != VERIFIED && batch.trust_policy.denied == Option::None {
+        if let Option::Some(axiom) = erased.unpinned.try_get(0) {
+            batch
+                .trust_policy
+                .denied = Option::Some(
+                    self::trusted::TrustedDeclaration {
+                        digest: axiom.digest,
+                        start: axiom.start,
+                        end: axiom.end
+                    }
+                );
+        }
+    }
+    report
 }
 
 pub fn file_premises(
@@ -3546,6 +3572,39 @@ pub fn prepare_for_compilation(in bytes: Slice[u8], budget: u64) -> Preparation 
 pub fn prepare_stage2(in bytes: Slice[u8], budget: u64) -> Preparation {
     let mut ignored = ChunkSeq::new[u8]();
     prepare_source(in bytes, budget, true, false, false, inout ignored)
+}
+
+// `prepare_stage2` admitting the typed trusted axioms `policy` pins, the
+// package's `[verify] trusted` list. A declaration with the axiom shape that
+// no pin names rejects the module; `policy.denied` then holds the first one
+// so the caller can name its digest.
+pub fn prepare_stage2_trusted(
+    in bytes: Slice[u8],
+    budget: u64,
+    inout policy: self::trusted::TrustPolicy
+) -> Preparation {
+    let erased = self::trusted_axiom::erase_pinned(in bytes, inout policy);
+    if let Option::Some(axiom) = erased.unpinned.try_get(0) {
+        policy
+            .denied = Option::Some(
+                self::trusted::TrustedDeclaration {
+                    digest: axiom.digest,
+                    start: axiom.start,
+                    end: axiom.end
+                }
+            );
+        return Preparation::RejectedContract;
+    }
+    if erased.admitted == 0 {
+        return prepare_stage2(in bytes, budget);
+    }
+    match prepare_stage2(in erased.text.as_slice(), budget) {
+        Preparation::OrdinarySource => match String::from_utf8(in erased.text.as_slice()) {
+            Option::Some(text) => Preparation::CheckedExecutable(text),
+            Option::None => Preparation::RejectedContract,
+        },
+        other => other,
+    }
 }
 
 // `prepare_for_compilation`, publishing obligations only when every

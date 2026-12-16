@@ -1,0 +1,78 @@
+use @vesper/verify-source::boolean_contract::{file_report_with_batch, Report};
+use @vesper/verify-source::component_cache::{Batch, empty};
+use @vesper/verify-source::replay::Capture;
+use @vesper/verify-source::trusted_axiom::{scan, digest};
+use @vesper/coma::receipt_stream::disabled;
+use @vesper/coma::contract::VERIFIED;
+
+const TYPED_BUDGET: u64 = 4096;
+const TYPED_AXIOM: Str = "@trusted\npub fn ne_swap_axiom[T: copy + Eq](a: T, b: T)\n    where a != b\n    ensures b != a\n{}\n";
+const CHECKED_TAIL: Str = "pub fn identity(x:bool)->bool ensures result==x {x}";
+const EDITED_AXIOM: Str = "@trusted\npub fn ne_swap_axiom[T: copy + Eq](a: T, b: T)\n    where a != b\n    ensures a != b\n{}\n";
+
+fn with_tail(in axiom: Str) -> String {
+    let mut text = String::new();
+    text.push_str(in axiom);
+    text.push_str(in CHECKED_TAIL);
+    text
+}
+
+fn report(in source: Str, inout batch: Batch) -> Report {
+    let mut receipts = disabled();
+    let mut capture = Capture::Disabled;
+    file_report_with_batch(in source, TYPED_BUDGET, inout receipts, inout capture, inout batch)
+}
+
+test {
+    fn test_unpinned_typed_axiom_names_its_digest() -> bool {
+        let source = with_tail(in TYPED_AXIOM);
+        let mut batch = empty();
+        let first = report(in source.as_str(), inout batch);
+        let expected = digest(in TYPED_AXIOM.as_bytes(), 0, wrapping_sub(TYPED_AXIOM.len(), 1));
+        first.status != VERIFIED && match batch.trust_policy.denied {
+            Option::Some(decl) => decl.digest == expected && decl.start == 0,
+            Option::None => false,
+        }
+    }
+
+    fn test_pinned_typed_axiom_is_assumed_and_audited() -> bool {
+        let source = with_tail(in TYPED_AXIOM);
+        let mut batch = empty();
+        let _ = report(in source.as_str(), inout batch);
+        let pin = match batch.trust_policy.denied {
+            Option::Some(decl) => decl.digest,
+            Option::None => return false,
+        };
+        batch.trust_policy.pins.push(pin);
+        report(in source.as_str(), inout batch).status == VERIFIED
+            && batch.trust_policy.admitted.len() == 1
+            && batch.trust_policy.denied == Option::None
+    }
+
+    fn test_edited_typed_axiom_needs_a_new_pin() -> bool {
+        let mut batch = empty();
+        let original = with_tail(in TYPED_AXIOM);
+        let _ = report(in original.as_str(), inout batch);
+        let pin = match batch.trust_policy.denied {
+            Option::Some(decl) => decl.digest,
+            Option::None => return false,
+        };
+        batch.trust_policy.pins.push(pin);
+        let edited = with_tail(in EDITED_AXIOM);
+        report(in edited.as_str(), inout batch).status != VERIFIED
+            && batch.trust_policy.admitted.len() == 0
+    }
+
+    fn test_axiom_shape_requires_empty_unit_body_with_ensures() -> bool {
+        scan(in TYPED_AXIOM.as_bytes()).len() == 1
+            && scan(in "@trusted fn f[T: copy](a: T) -> bool ensures result {true}".as_bytes())
+                .len()
+                == 0
+            && scan(in "@trusted fn f[T: copy](a: T) ensures true { let _ = a; }".as_bytes()).len()
+                == 0
+            && scan(in "@trusted fn f[T: copy](a: T) where a == a {}".as_bytes()).len() == 0
+            && scan(in "@trusted fn f[T: copy](a: T) eff [Fail] ensures true {}".as_bytes()).len()
+                == 0
+            && scan(in "fn f[T: copy](a: T) ensures true {}".as_bytes()).len() == 0
+    }
+}

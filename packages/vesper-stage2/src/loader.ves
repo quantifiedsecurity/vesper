@@ -96,30 +96,77 @@ fn contains_word(in source: Slice[u8], in word: Str) -> bool {
     false
 }
 
-fn prepare_contracts(inout source: ChunkSeq[u8]) -> bool {
+const INVALID_TRUSTED_PIN: Str = ": invalid [verify] trusted digest in Loom.toml";
+
+// Verify and erase the contracts of `source`, admitting the trusted axioms
+// `pins` (the package's `[verify] trusted` list) names. On rejection, `why`
+// gains the reason to print after the path, if there is one.
+fn prepare_contracts(
+    inout source: ChunkSeq[u8],
+    in pins: ChunkSeq[ChunkSeq[u8]],
+    inout why: ChunkSeq[u8]
+) -> bool {
+    let mut denied: Option[@vesper/verify-source::trusted::TrustedDeclaration] = Option::None;
+    let mut bad_pin = false;
     let scratch = stage2_heap_mark();
-    let accepted = match @vesper/verify-source::boolean_contract::prepare_stage2(
-        in source.as_slice(),
-        @vesper/verify-source::DEFAULT_SEARCH_BUDGET
-    ) {
-        @vesper/verify-source::boolean_contract::Preparation::OrdinarySource => true,
-        @vesper/verify-source::boolean_contract::Preparation::RejectedContract => false,
-        @vesper/verify-source::boolean_contract::Preparation::CheckedExecutable(text) => {
-            let fits = text.len() == source.len();
-            if fits {
-                // Retain the original allocation across the scratch reset.
-                let bytes = text.as_bytes();
-                for i in 0..bytes.len() {
-                    source.try_set(i, byte_at(in bytes, i));
-                }
+    let mut policy = @vesper/verify-source::trusted::empty();
+    for i in 0..pins.len() {
+        if let Option::Some(pin) = pins.try_get(i) {
+            match @vesper/verify-source::trusted::parse_pin(in pin.as_slice()) {
+                Option::Some(digest) => policy.pins.push(digest),
+                Option::None => bad_pin = true,
             }
-            fits
-        },
+        }
+    }
+    let accepted = if bad_pin {
+        false
+    } else {
+        match @vesper/verify-source::boolean_contract::prepare_stage2_trusted(
+            in source.as_slice(),
+            @vesper/verify-source::DEFAULT_SEARCH_BUDGET,
+            inout policy
+        ) {
+            @vesper/verify-source::boolean_contract::Preparation::OrdinarySource => true,
+            @vesper/verify-source::boolean_contract::Preparation::RejectedContract => false,
+            @vesper/verify-source::boolean_contract::Preparation::CheckedExecutable(text) => {
+                let fits = text.len() == source.len();
+                if fits {
+                    // Retain the original allocation across the scratch reset.
+                    let bytes = text.as_bytes();
+                    for i in 0..bytes.len() {
+                        source.try_set(i, byte_at(in bytes, i));
+                    }
+                }
+                fits
+            },
+        }
     };
+    if !accepted {
+        denied = policy.denied;
+    }
     if scratch != 0 {
         stage2_heap_reset(scratch);
     }
+    if bad_pin {
+        why.extend(in INVALID_TRUSTED_PIN.as_bytes());
+    } else if let Option::Some(d) = denied {
+        @vesper/verify-source::trusted_axiom::describe_unpinned(
+            in @vesper/verify-source::trusted_axiom::Axiom {
+                digest: d.digest,
+                start: d.start,
+                end: d.end
+            },
+            inout why
+        );
+    }
     accepted
+}
+
+fn package_pins(in pkgs: ChunkSeq[PkgNode], pkg: u64) -> ChunkSeq[ChunkSeq[u8]] {
+    match pkgs.try_get(pkg) {
+        Option::Some(p) => copy_byte_seqs(in p.trusted_pins),
+        Option::None => ChunkSeq::new[ChunkSeq[u8]](),
+    }
 }
 
 fn try_read_file(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
@@ -291,6 +338,10 @@ struct DepSpec {
 }
 
 const OBJECT_LIST_END: u8 = 93;
+// `parse_manifest`'s section number for `[verify]`.
+const MANIFEST_VERIFY_SECTION: u8 = 3;
+const MANIFEST_VERIFY_HEADER: Str = "[verify]";
+const MANIFEST_TRUSTED_KEY: Str = "trusted";
 const OBJECT_COMMENT: u8 = 35;
 const QUOTE_BYTE: u8 = 34;
 // The bytes and the length of the `_f32` / `_f64` suffix of a transcendental
@@ -317,6 +368,9 @@ struct Manifest {
     // `[package] objects`: the C and assembly sources and objects that
     // provide the package's static libraries (§16.3), as written.
     objects: ChunkSeq[ChunkSeq[u8]],
+    // `[verify] trusted`: the hex digests of the trusted axioms the
+    // package's sources may state (§4.5).
+    trusted: ChunkSeq[ChunkSeq[u8]],
 }
 
 // Whether `a` sorts before `b` byte by byte (a prefix sorts first), the
@@ -408,6 +462,7 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
     let mut dependency_names = ChunkSeq::new[ChunkSeq[u8]]();
     let mut vsys = ChunkSeq::new[ChunkSeq[u8]]();
     let mut objects = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut trusted = ChunkSeq::new[ChunkSeq[u8]]();
     let mut sec: u8 = 0;
     let mut pos: u64 = 0;
     loop {
@@ -426,6 +481,8 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                 sec = 1;
             } else if eq_bytes(in line, in "[dependencies]".as_bytes()) {
                 sec = 2;
+            } else if eq_bytes(in line, in MANIFEST_VERIFY_HEADER.as_bytes()) {
+                sec = MANIFEST_VERIFY_SECTION;
             } else {
                 sec = 0;
             }
@@ -458,6 +515,14 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                     // A list of quoted paths that may span lines: up to
                     // its closing bracket, `#` comments skipped.
                     pos = read_object_list(in text, wrapping_add(eq, 1), inout objects);
+                }
+            }
+        } else if sec == MANIFEST_VERIFY_SECTION {
+            let eq = find_byte(in text, la, lz, 61);
+            if eq < lz {
+                let (ka, kz) = trim_range(in text, la, eq);
+                if eq_bytes(in text[ka..kz], in MANIFEST_TRUSTED_KEY.as_bytes()) {
+                    pos = read_object_list(in text, wrapping_add(eq, 1), inout trusted);
                 }
             }
         } else if sec == 2 {
@@ -508,7 +573,8 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
         deps: deps,
         dependency_names: dependency_names,
         vsys: vsys,
-        objects: objects
+        objects: objects,
+        trusted: trusted
     }
 }
 
@@ -627,6 +693,8 @@ struct PkgNode {
     // The `[package] objects` paths the manifest names, joined to the
     // package directory, with `@TARGET@`, `@OS@` and `@ARCH@` kept.
     object_paths: ChunkSeq[ChunkSeq[u8]],
+    // The manifest's `[verify] trusted` digests, as written.
+    trusted_pins: ChunkSeq[ChunkSeq[u8]],
 }
 
 pub struct PackageGraph {
@@ -680,6 +748,7 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
                     vsys_types: copy_byte_seqs(in p.vsys_types),
                     vsys_paths: copy_byte_seqs(in p.vsys_paths),
                     object_paths: copy_byte_seqs(in p.object_paths),
+                    trusted_pins: copy_byte_seqs(in p.trusted_pins),
                 });
             },
             Option::None => {},
@@ -1058,7 +1127,8 @@ fn load_pkg_graph(
         dep_indices: ChunkSeq::new[u64](),
         vsys_types: ChunkSeq::new[ChunkSeq[u8]](),
         vsys_paths: ChunkSeq::new[ChunkSeq[u8]](),
-        object_paths: ChunkSeq::new[ChunkSeq[u8]]()
+        object_paths: ChunkSeq::new[ChunkSeq[u8]](),
+        trusted_pins: ChunkSeq::new[ChunkSeq[u8]]()
     });
     let mut dep_names = ChunkSeq::new[ChunkSeq[u8]]();
     let mut dep_indices = ChunkSeq::new[u64]();
@@ -1093,7 +1163,8 @@ fn load_pkg_graph(
             dep_indices: dep_indices,
             vsys_types: vsys_types,
             vsys_paths: vsys_paths,
-            object_paths: object_paths
+            object_paths: object_paths,
+            trusted_pins: manifest.trusted
         }
     );
     Option::Some(idx)
@@ -4042,9 +4113,12 @@ fn encode_graph_with_overlays(
                 let mut t = t0;
                 if pi == 0 && root_extra.len() != 0 {
                     // Generated ABI wrappers are outside the user's proof module.
-                    if !prepare_contracts(inout t) {
+                    let pins = package_pins(in pkgs, pi);
+                    let mut why = ChunkSeq::new[u8]();
+                    if !prepare_contracts(inout t, in pins, inout why) {
                         detail.extend(in CONTRACT_FAILURE.as_bytes());
                         detail.extend(in lib_p.as_slice());
+                        detail.extend(in why.as_slice());
                         return Option::None;
                     }
                     t.push(ROOT_EXTRA_BREAK);
@@ -4135,12 +4209,18 @@ fn encode_graph_with_overlays(
         if scan_idx >= mods.len() {
             break;
         }
+        let pins = match mods.try_get(scan_idx) {
+            Option::Some(m) => package_pins(in pkgs, m.pkg),
+            Option::None => return Option::None,
+        };
+        let mut why = ChunkSeq::new[u8]();
         match mods.try_get_mut(scan_idx) {
-            Option::Some(m) => if !prepare_contracts(inout m.text) {
+            Option::Some(m) => if !prepare_contracts(inout m.text, in pins, inout why) {
                 detail.extend(in CONTRACT_FAILURE.as_bytes());
                 if let Option::Some(file) = files.try_get(m.file) {
                     detail.extend(in file.display.as_slice());
                 }
+                detail.extend(in why.as_slice());
                 return Option::None;
             },
             Option::None => return Option::None,
@@ -4211,7 +4291,8 @@ pub fn standalone_lint_graph(
     }
     let mut text = ChunkSeq::new[u8]();
     text.extend(in source);
-    if !prepare_contracts(inout text) {
+    let mut why = ChunkSeq::new[u8]();
+    if !prepare_contracts(inout text, in ChunkSeq::new[ChunkSeq[u8]](), inout why) {
         return Option::None;
     }
     let mut name = ChunkSeq::new[u8]();
@@ -4224,7 +4305,8 @@ pub fn standalone_lint_graph(
         dep_indices: ChunkSeq::new[u64](),
         vsys_types: ChunkSeq::new[ChunkSeq[u8]](),
         vsys_paths: ChunkSeq::new[ChunkSeq[u8]](),
-        object_paths: ChunkSeq::new[ChunkSeq[u8]]()
+        object_paths: ChunkSeq::new[ChunkSeq[u8]](),
+        trusted_pins: ChunkSeq::new[ChunkSeq[u8]]()
     });
     let mut files = ChunkSeq::new[FileEntry]();
     let mut display = ChunkSeq::new[u8]();
@@ -5715,7 +5797,9 @@ test {
         let good = "pub fn identity(x:bool)->bool ensures result==x {x}";
         let mut source = ChunkSeq::new[u8]();
         source.extend(in good.as_bytes());
-        if !prepare_contracts(inout source)
+        let none = ChunkSeq::new[ChunkSeq[u8]]();
+        let mut why = ChunkSeq::new[u8]();
+        if !prepare_contracts(inout source, in none, inout why)
             || source.len() != good.len()
             || !source
                 .as_slice()
@@ -5725,7 +5809,43 @@ test {
         }
         source.truncate(0);
         source.extend(in "pub fn bad(x:bool)->bool ensures result!=x {x}".as_bytes());
-        !prepare_contracts(inout source)
+        !prepare_contracts(inout source, in none, inout why)
+    }
+
+    fn test_module_contract_preparation_admits_only_pinned_axioms() -> bool {
+        let axiom = "@trusted\npub fn ne_swap_axiom[T: copy + Eq](a: T, b: T)\n    where a != b\n    ensures b != a\n{}\n";
+        let found = @vesper/verify-source::trusted_axiom::scan(in axiom.as_bytes());
+        let pin = match found.try_get(0) {
+            Option::Some(a) => @vesper/verify-source::trusted_axiom::pin_hex(in a),
+            Option::None => return false,
+        };
+        let mut pins = ChunkSeq::new[ChunkSeq[u8]]();
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(in axiom.as_bytes());
+        let mut why = ChunkSeq::new[u8]();
+        if found.len() != 1
+            || prepare_contracts(inout source, in pins, inout why)
+            || !contains_word(in why.as_slice(), in pin.as_str())
+        {
+            return false;
+        }
+        let mut written = ChunkSeq::new[u8]();
+        written.extend(in pin.as_bytes());
+        pins.push(sink written);
+        why.clear();
+        if !prepare_contracts(inout source, in pins, inout why) || source.len() != axiom.len() {
+            return false;
+        }
+        for i in 0..source.len() {
+            let b = byte_at(in source.as_slice(), i);
+            if b != byte_at(in axiom.as_bytes(), i) && b != b' ' {
+                return false;
+            }
+            if b != b' ' && b != b'\n' {
+                return false;
+            }
+        }
+        true
     }
 
     fn normalizes_to(in base: Str, in rel: Str, in want: Str) -> bool {
@@ -5774,7 +5894,8 @@ test {
             dep_indices: ChunkSeq::new[u64](),
             vsys_types: ChunkSeq::new[ChunkSeq[u8]](),
             vsys_paths: ChunkSeq::new[ChunkSeq[u8]](),
-            object_paths: ChunkSeq::new[ChunkSeq[u8]]()
+            object_paths: ChunkSeq::new[ChunkSeq[u8]](),
+            trusted_pins: ChunkSeq::new[ChunkSeq[u8]]()
         }
     }
 
