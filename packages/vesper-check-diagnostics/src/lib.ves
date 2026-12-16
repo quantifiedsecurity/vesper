@@ -41,7 +41,7 @@
 use @vesper/ast::{
     FnNode, Ast, ArgNode, ExprNode, ItemNode, ParamNode, PatNode, StmtNode, TraitNode, UseNode,
     EX_BINARY, EX_BLOCK, EX_FIELD, EX_LITERAL, EX_UNARY, PAT_RANGE, ast_clone_in_heap, ast_new,
-    expr_at, list_at, list_len, none, SUBSET_REFINEMENT_TYPE_NAME
+    expr_at, list_at, list_len, none, SUBSET_REFINEMENT_TYPE_NAME, symbol_eq
 };
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::region_calls::{
@@ -49,8 +49,8 @@ use @vesper/ast::region_calls::{
     region_source_shift
 };
 use @vesper/ast::try_option::{
-    FACT_ELEMENT, FACT_INTERVAL, FACT_RECEIVER, desugar_element_paths, desugar_option_tries,
-    desugar_view_args, functions_end, push_element_fact
+    FACT_ELEMENT, FACT_INTERVAL, FACT_RECEIVER, FACT_SEQ_RECEIVER, desugar_element_paths,
+    desugar_option_tries, desugar_view_args, functions_end, is_distinct_name, push_element_fact
 };
 use @vesper/check-collect::{
     collected_of, name_is, name_text, plain_conformance_module, telemetrable_injected,
@@ -1440,6 +1440,28 @@ pub fn view_args_lowering_module(in source: Str, in a: Ast) -> Option[Ast] {
     desugar_view_args(in a, in ck.view_sites, after)
 }
 
+// The module Rust lowers in place of `a`, where a call borrows two elements of
+// one sequence or swaps two (`element_paths::distinct_groups`, `seq_swap`): the
+// indices bound to a distinct group and checked before the call, spans from the
+// first one past the module. None when no call needs that, or when the rewrite
+// cannot be taken.
+pub fn element_group_lowering_module(in source: Str, in a: Ast) -> Option[Ast] {
+    if !calls_borrow_elements(in a) {
+        return Option::None;
+    }
+    let words = checked_typing_input_words_of(in source, in a);
+    if u64_at(in words, 0) != STREAM_BUILT {
+        return Option::None;
+    }
+    let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
+    let answers = ChunkSeq::new[u64]();
+    let texts = ChunkSeq::new[u8]();
+    let (typed, _) = typed_run(in bytes, in answers, in texts, true);
+    let mut ck = typed;
+    let after = option_try_after(in a, in ck);
+    element_path_module(in a, inout ck, after)
+}
+
 // The first span past every function and typed expression of `a`, where the
 // spans of Rust's `for_sequences::desugar` start, for a module whose loops
 // are lowered before any other rewrite. NONE64 for a module with a rewrite
@@ -1679,7 +1701,9 @@ const MAX_CALL_ELEMENTS: u64 = 1;
 // rewrite, when a chain's base is unsettled, or when one call borrows two
 // elements.
 fn element_path_module(in a: Ast, inout ck: Ck, after: u64) -> Option[Ast] {
-    if !rewrites_element_paths(in ck) || element_chain_unsettled(in ck) {
+    if (!rewrites_element_paths(in ck) && !calls_borrow_elements(in a))
+        || element_chain_unsettled(in ck)
+    {
         return Option::None;
     }
     let mut facts = ChunkSeq::new[u64]();
@@ -1719,6 +1743,15 @@ fn element_path_module(in a: Ast, inout ck: Ck, after: u64) -> Option[Ast] {
             let callee = ck.ex(ex.x);
             if callee.kind == E_FIELD {
                 let ty = ex_type(in ck, callee.x);
+                if ty != NONE32 && is_seq_or_slice(in ck, ty) && name_place(in ck, callee.x) {
+                    push_element_fact(
+                        inout facts,
+                        FACT_SEQ_RECEIVER,
+                        widen_u64(ex.start),
+                        widen_u64(ex.end),
+                        NO_FACT_VALUE
+                    );
+                }
                 if ty != NONE32 {
                     let mut pass = builtin_receiver_pass(in ck, ty, callee.y, ex.n);
                     if pass == NO_RECEIVER_PASS {
@@ -5736,11 +5769,70 @@ fn has_element_chain(in a: Ast) -> bool {
                 {
                     return true;
                 }
+                if node.kind == AST_EX_CALL && call_borrows_elements(in a, node) {
+                    return true;
+                }
             },
             Option::None => {},
         }
     }
     false
+}
+
+// The most operands `xs.swap(i, j)` takes, and the fewest element borrows of
+// one call that `distinct_groups` rewrites.
+const SEQUENCE_SWAP_OPERANDS: u64 = 2;
+const MIN_ELEMENT_BORROWS: u64 = 2;
+const SWAP_METHOD_NAME: Str = "swap";
+
+// Whether some call of `a` may be rewritten by `distinct_groups` or `seq_swap`.
+fn calls_borrow_elements(in a: Ast) -> bool {
+    for i in 0..a.exprs.len() {
+        if let Option::Some(node) = a.exprs.at(i) {
+            if node.kind == AST_EX_CALL && call_borrows_elements(in a, node) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the call `node` may be what `distinct_groups` or `seq_swap`
+// rewrites: `xs.swap(i, j)`, or at least two element arguments one of which
+// is not `in`, with an index that is no literal and no group's name.
+fn call_borrows_elements(in a: Ast, node: ExprNode) -> bool {
+    let callee = expr_at(in a, node.a);
+    let total = list_len(in a, node.c);
+    if callee.kind == AST_EX_FIELD
+        && total == SEQUENCE_SWAP_OPERANDS
+        && symbol_eq(in a, callee.b, in SWAP_METHOD_NAME)
+    {
+        return true;
+    }
+    let mut borrows: u64 = 0;
+    let mut writes = false;
+    let mut dynamic = false;
+    let mut grouped = false;
+    for i in 0..total {
+        let arg_id = list_at(in a, node.c, i);
+        if let Option::Some(arg) = a.args.get(idx_from_raw[ArgNode](arg_id)) {
+            let e = expr_at(in a, arg.expr);
+            if arg.explicit && e.kind == AST_EX_INDEX {
+                let index = expr_at(in a, e.b);
+                borrows = wrapping_add(borrows, 1);
+                if arg.pass != PASS_IN {
+                    writes = true;
+                }
+                if index.kind != EX_LITERAL {
+                    dynamic = true;
+                }
+                if index.kind == AST_EX_NAME && is_distinct_name(in a, index.a) {
+                    grouped = true;
+                }
+            }
+        }
+    }
+    borrows >= MIN_ELEMENT_BORROWS && writes && dynamic && !grouped
 }
 
 // The module Rust checks in place of `a` where its first typing run answers no

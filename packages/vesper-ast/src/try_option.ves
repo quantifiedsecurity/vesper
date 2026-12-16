@@ -21,11 +21,11 @@
 use self::{
     Ast, ArgNode, ClauseNode, ConfNode, ExprNode, FnNode, ImplNode, ItemNode, ListRef, ParamNode,
     PatNode, StmtNode, TraitNode, TypeNode, TYPE_NAMED, TYPE_TUPLE, ast_clone_in_heap, expr_at,
-    list_at, list_len, none, EX_LITERAL, EX_NAME, PAT_CONSTRUCTOR
+    list_at, list_len, none, EX_LITERAL, EX_NAME, PAT_CONSTRUCTOR, push_symbol, symbol_eq
 };
 use self::lower::{push_decimal};
 use @vesper-std/arena::{idx_from_raw};
-use @vesper/check-data::util::{n32, u64_at};
+use @vesper/check-data::util::{inc, n32, u64_at};
 
 const EX_TUPLE: u8 = 3;
 const EX_STRUCT: u8 = 4;
@@ -1340,6 +1340,15 @@ fn wrap_element_sites(
 // `Rewriter::rewrite` for an assignment, and for a call whose receiver or
 // explicit argument is a path through an element.
 fn rewrite_element_anchor(inout r: Rewrite, id: u32, node: ExprNode) {
+    if node.kind == EX_CALL {
+        if is_sequence_swap(in r, node) {
+            rewrite_sequence_swap(inout r, id, node);
+            return;
+        }
+        if distinct_groups(inout r, id, node) {
+            return;
+        }
+    }
     let mut sites = ChunkSeq::new[u32]();
     let mut passes = ChunkSeq::new[u8]();
     if node.kind == EX_ASSIGN {
@@ -1376,6 +1385,377 @@ fn rewrite_element_anchor(inout r: Rewrite, id: u32, node: ExprNode) {
     if sites.len() != 0 {
         wrap_element_sites(inout r, id, node, in sites, in passes);
     }
+}
+
+// ----- distinct groups and `xs.swap(i, j)` (`Rewriter::distinct_groups`, `seq_swap`) --
+//
+// Two element borrows of one sequence place in one call, one of them `inout`,
+// are disjoint when their indices are distinct integer literals. Otherwise the
+// indices are bound to the names of one distinct group (`$ixK_0`, `$ixK_1`,
+// ..), checked pairwise unequal first, and the checker treats two names of one
+// group as distinct elements. `xs.swap(i, j)` becomes
+// `{ let a = i; let b = j; if a == b { if a >= xs.len() { raise } } else
+// { swap(inout xs[a], inout xs[b]) } }`.
+
+// A method call whose receiver is a sequence or slice place.
+pub const FACT_SEQ_RECEIVER: u64 = 4;
+const DISTINCT_PREFIX: Str = "$ix";
+const GROUP_SEPARATOR: Str = "x";
+const MEMBER_SEPARATOR: Str = "_";
+const STMT_EXPR: u8 = 2;
+const OP_EQUAL: Str = "==";
+const OP_EITHER: Str = "||";
+const OP_PAST: Str = ">=";
+const LEN_METHOD: Str = "len";
+const SWAP_NAME: Str = "swap";
+const MIN_GROUP_MEMBERS: u64 = 2;
+const SWAP_OPERANDS: u64 = 2;
+const NOT_TAKEN: u8 = 0;
+const TAKEN: u8 = 1;
+
+// Whether the symbol `sym` is spelled like a distinct group's index.
+pub fn is_distinct_name(in a: Ast, sym: u32) -> bool {
+    let mut bytes = ChunkSeq::new[u8]();
+    push_symbol(in a, sym, inout bytes);
+    let prefix = DISTINCT_PREFIX.as_bytes();
+    if bytes.len() < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if bytes.try_get(i).unwrap_or(0) != prefix.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the place expressions `x` and `y` are the same name or field path.
+fn place_equal(in a: Ast, x: u32, y: u32) -> bool {
+    let mut p = x;
+    let mut q = y;
+    for _ in 0..a.exprs.len() {
+        let m = expr_at(in a, p);
+        let n = expr_at(in a, q);
+        if m.kind != n.kind {
+            return false;
+        }
+        if m.kind == EX_NAME {
+            return m.a == n.a;
+        }
+        if m.kind != EX_FIELD || m.b != n.b {
+            return false;
+        }
+        p = m.a;
+        q = n.a;
+    }
+    false
+}
+
+// A copy of the place expression `e` with fresh spans.
+fn respan_place(inout r: Rewrite, e: u32) -> u32 {
+    let n = expr_at(in r.ast, e);
+    if n.kind == EX_FIELD {
+        let base = respan_place(inout r, n.a);
+        let at = fresh(inout r);
+        return alloc_expr(inout r, EX_FIELD, at, wrapping_add(at, FRESH_WIDTH), base, n.b, n.c);
+    }
+    name_use(inout r, n.a)
+}
+
+// The index expression `site` of the argument `arg` when it lends an element
+// `xs[i]` of a sequence or slice place, else none.
+fn element_argument(in r: Rewrite, arg: ArgNode) -> u32 {
+    if !arg.explicit || arg.pass == SINK_PASS {
+        return none();
+    }
+    let e = expr_at(in r.ast, arg.expr);
+    if e.kind != EX_INDEX || place_root(in r.ast, e.a) == none() {
+        return none();
+    }
+    if element_fact(in r, FACT_ELEMENT, e.start, e.end) == NO_FACT
+        || element_fact(in r, FACT_INTERVAL, e.start, e.end) != NO_FACT
+    {
+        return none();
+    }
+    arg.expr
+}
+
+// The text of a member name: `$ix`, the pass, `x`, the group count, `_` and
+// the member's position.
+fn group_member(inout r: Rewrite, group: u64, member: u64) -> u32 {
+    let mut text = String::new();
+    text.push_str(in DISTINCT_PREFIX);
+    push_decimal(inout text, r.pass);
+    text.push_str(in GROUP_SEPARATOR);
+    push_decimal(inout text, group);
+    text.push_str(in MEMBER_SEPARATOR);
+    push_decimal(inout text, member);
+    r.ast.names.intern(in text).id()
+}
+
+// An expression of `kind` whose span runs from the start of `first` to one
+// byte past the end of `last`: it encloses both, as the checker's loan scan
+// reads a name inside an argument by span.
+fn cover(inout r: Rewrite, kind: u8, first: u32, last: u32, a: u32, b: u32, c: u32) -> u32 {
+    let start = widen_u64(expr_at(in r.ast, first).start);
+    let end = wrapping_add(widen_u64(expr_at(in r.ast, last).end), 1);
+    if r.next < end {
+        r.next = end;
+    }
+    alloc_expr(inout r, kind, start, end, a, b, c)
+}
+
+fn binary_node(inout r: Rewrite, in op: Str, left: u32, right: u32) -> u32 {
+    let operator = r.ast.names.intern(in op).id();
+    cover(inout r, EX_BINARY, left, right, operator, left, right)
+}
+
+fn index_type_node(inout r: Rewrite) -> u32 {
+    let u64_name = r.ast.names.intern(in INDEX_TYPE).id();
+    alloc_type(inout r, TYPE_NAMED, u64_name, 0)
+}
+
+fn expression_statement(inout r: Rewrite, value: u32) -> u32 {
+    r.ast
+        .stmts
+        .alloc(StmtNode { kind: STMT_EXPR, pat: none(), ty: none(), value: value, mutable: false })
+        .raw()
+}
+
+// `Rewriter::distinct_groups` for the call `node` at `id`: the indices of the
+// elements it borrows from one sequence (at least two, one of them `inout`, not
+// all distinct literals) are bound to a distinct group checked before the call.
+// Whether it rewrote the call.
+fn distinct_groups(inout r: Rewrite, id: u32, node: ExprNode) -> bool {
+    let total = list_len(in r.ast, node.c);
+    let mut sites = ChunkSeq::new[u32]();
+    let mut passes = ChunkSeq::new[u8]();
+    for i in 0..total {
+        let arg_id = list_at(in r.ast, node.c, i);
+        if let Option::Some(arg) = r.ast.args.get(idx_from_raw[ArgNode](arg_id)) {
+            let site = element_argument(in r, arg);
+            if site != none() {
+                sites.push(site);
+                passes.push(arg.pass);
+            }
+        }
+    }
+    if sites.len() < MIN_GROUP_MEMBERS {
+        return false;
+    }
+    let mut taken = ChunkSeq::new[u8]();
+    for _ in 0..sites.len() {
+        taken.push(NOT_TAKEN);
+    }
+    let mut lets = ChunkSeq::new[u32]();
+    // The argument position of each `let`, to evaluate the indices in
+    // argument order whatever their groups.
+    let mut positions = ChunkSeq::new[u64]();
+    let mut checks = ChunkSeq::new[u32]();
+    for k in 0..sites.len() {
+        if taken.try_get(k).unwrap_or(TAKEN) == TAKEN {
+            continue;
+        }
+        let lead = expr_at(in r.ast, sites.try_get(k).unwrap_or(none()));
+        let mut members = ChunkSeq::new[u64]();
+        for j in k..sites.len() {
+            let other = expr_at(in r.ast, sites.try_get(j).unwrap_or(none()));
+            if taken.try_get(j).unwrap_or(TAKEN) == NOT_TAKEN
+                && place_equal(in r.ast, lead.a, other.a)
+            {
+                members.push(j);
+                let marked = taken.try_set(j, TAKEN);
+            }
+        }
+        if members.len() < MIN_GROUP_MEMBERS {
+            continue;
+        }
+        let mut writes = false;
+        let mut dynamic = false;
+        let mut grouped = false;
+        for m in 0..members.len() {
+            let at = u64_at(in members, m);
+            let element = expr_at(in r.ast, sites.try_get(at).unwrap_or(none()));
+            let index = expr_at(in r.ast, element.b);
+            if passes.try_get(at).unwrap_or(IN_PASS) != IN_PASS {
+                writes = true;
+            }
+            if index.kind != EX_LITERAL {
+                dynamic = true;
+            }
+            if index.kind == EX_NAME && is_distinct_name(in r.ast, index.a) {
+                grouped = true;
+            }
+        }
+        // All `in`, all literals (distinct ones are disjoint, equal ones stay
+        // refused) and an already checked group are left as they are.
+        if !writes || !dynamic || grouped {
+            continue;
+        }
+        r.count = wrapping_add(r.count, 1);
+        let group = r.count;
+        let mut names = ChunkSeq::new[u32]();
+        for m in 0..members.len() {
+            let at = u64_at(in members, m);
+            let site = sites.try_get(at).unwrap_or(none());
+            let element = expr_at(in r.ast, site);
+            let name = group_member(inout r, group, m);
+            names.push(name);
+            let ty = index_type_node(inout r);
+            lets.push(element_let(inout r, name, ty, element.b));
+            positions.push(at);
+            let use_at = name_use(inout r, name);
+            let changed = r.ast.exprs.set(
+                idx_from_raw[ExprNode](site),
+                ExprNode {
+                    kind: element.kind,
+                    start: element.start,
+                    end: element.end,
+                    a: element.a,
+                    b: use_at,
+                    c: element.c,
+                    d: element.d,
+                    e: element.e
+                }
+            );
+        }
+        for x in 0..names.len() {
+            for y in inc(x)..names.len() {
+                let left = name_use(inout r, names.try_get(x).unwrap_or(none()));
+                let right = name_use(inout r, names.try_get(y).unwrap_or(none()));
+                checks.push(binary_node(inout r, in OP_EQUAL, left, right));
+            }
+        }
+    }
+    if checks.len() == 0 {
+        return false;
+    }
+    let mut condition = checks.try_get(0).unwrap_or(none());
+    for c in 1..checks.len() {
+        condition = binary_node(
+            inout r,
+            in OP_EITHER,
+            condition,
+            checks.try_get(c).unwrap_or(none())
+        );
+    }
+    // A stable insertion sort of the `let`s by argument position.
+    for x in 1..lets.len() {
+        let mut y = x;
+        while y > 0 {
+            let before = positions.try_get(wrapping_sub(y, 1)).unwrap_or(0);
+            let here = positions.try_get(y).unwrap_or(0);
+            if before <= here {
+                break;
+            }
+            let held = lets.try_get(y).unwrap_or(none());
+            let moved = lets.try_get(wrapping_sub(y, 1)).unwrap_or(none());
+            let set_here = lets.try_set(y, moved);
+            let set_before = lets.try_set(wrapping_sub(y, 1), held);
+            let key_here = positions.try_set(y, before);
+            let key_before = positions.try_set(wrapping_sub(y, 1), here);
+            y = wrapping_sub(y, 1);
+        }
+    }
+    let raise = element_raise(inout r, widen_u64(node.start), widen_u64(node.end));
+    let guard_at = fresh(inout r);
+    let guard = alloc_expr(
+        inout r,
+        EX_IF,
+        guard_at,
+        wrapping_add(guard_at, FRESH_WIDTH),
+        condition,
+        raise,
+        none()
+    );
+    lets.push(expression_statement(inout r, guard));
+    let call = r.ast.exprs.alloc(node).raw();
+    let at = fresh(inout r);
+    let statements = alloc_list(inout r, in lets);
+    let block = alloc_expr(
+        inout r,
+        EX_BLOCK,
+        at,
+        wrapping_add(at, FRESH_WIDTH),
+        statements,
+        call,
+        none()
+    );
+    let outer = expr_at(in r.ast, block);
+    let installed = r.ast.exprs.set(idx_from_raw[ExprNode](id), outer);
+    true
+}
+
+// Whether `node` is `xs.swap(i, j)` on a sequence or slice place.
+fn is_sequence_swap(in r: Rewrite, node: ExprNode) -> bool {
+    let callee = expr_at(in r.ast, node.a);
+    if callee.kind != EX_FIELD || list_len(in r.ast, node.c) != SWAP_OPERANDS {
+        return false;
+    }
+    if !symbol_eq(in r.ast, callee.b, in SWAP_NAME) || place_root(in r.ast, callee.a) == none() {
+        return false;
+    }
+    element_fact(in r, FACT_SEQ_RECEIVER, node.start, node.end) != NO_FACT
+}
+
+// `Rewriter::seq_swap`.
+fn rewrite_sequence_swap(inout r: Rewrite, id: u32, node: ExprNode) {
+    let callee = expr_at(in r.ast, node.a);
+    let base = callee.a;
+    r.count = wrapping_add(r.count, 1);
+    let group = r.count;
+    let begin = fresh(inout r);
+    let mut lets = ChunkSeq::new[u32]();
+    let mut names = ChunkSeq::new[u32]();
+    for m in 0..SWAP_OPERANDS {
+        let arg_id = list_at(in r.ast, node.c, m);
+        let value = match r.ast.args.get(idx_from_raw[ArgNode](arg_id)) {
+            Option::Some(arg) => arg.expr,
+            Option::None => none(),
+        };
+        let name = group_member(inout r, group, m);
+        names.push(name);
+        let ty = index_type_node(inout r);
+        lets.push(element_let(inout r, name, ty, value));
+    }
+    let first = names.try_get(0).unwrap_or(none());
+    let second = names.try_get(1).unwrap_or(none());
+    let left = name_use(inout r, first);
+    let right = name_use(inout r, second);
+    let equal = binary_node(inout r, in OP_EQUAL, left, right);
+    // `if a >= base.len() { raise }`
+    let bound = name_use(inout r, first);
+    let len_base = respan_place(inout r, base);
+    let len_name = r.ast.names.intern(in LEN_METHOD).id();
+    let len_callee = cover(inout r, EX_FIELD, len_base, len_base, len_base, len_name, none());
+    let len = cover(inout r, EX_CALL, len_callee, len_callee, len_callee, 0, 0);
+    let past = binary_node(inout r, in OP_PAST, bound, len);
+    let raise = element_raise(inout r, widen_u64(node.start), widen_u64(node.end));
+    let check = cover(inout r, EX_IF, past, past, past, raise, none());
+    // `swap(inout base[a], inout base[b])`
+    let swap_name = r.ast.names.intern(in SWAP_NAME).id();
+    let swap_callee = name_use(inout r, swap_name);
+    let mut swap_args = ChunkSeq::new[u32]();
+    let mut last = swap_callee;
+    for m in 0..SWAP_OPERANDS {
+        let element_base = respan_place(inout r, base);
+        let index = name_use(inout r, names.try_get(m).unwrap_or(none()));
+        let element = cover(inout r, EX_INDEX, element_base, index, element_base, index, none());
+        last = element;
+        let arg = r.ast
+            .args
+            .alloc(ArgNode { pass: INOUT_PASS, explicit: true, expr: element, projections: 0 })
+            .raw();
+        swap_args.push(arg);
+    }
+    let swap_list = alloc_list(inout r, in swap_args);
+    let swap = cover(inout r, EX_CALL, swap_callee, last, swap_callee, 0, swap_list);
+    let branch = cover(inout r, EX_IF, equal, swap, equal, check, swap);
+    let end = r.next;
+    let statements = alloc_list(inout r, in lets);
+    let block = alloc_expr(inout r, EX_BLOCK, begin, end, statements, branch, none());
+    let outer = expr_at(in r.ast, block);
+    let installed = r.ast.exprs.set(idx_from_raw[ExprNode](id), outer);
 }
 
 // The names of the methods of `list` (methods of an impl, trait or

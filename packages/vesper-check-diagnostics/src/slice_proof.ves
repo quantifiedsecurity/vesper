@@ -20,10 +20,11 @@
 // engine is this small graph so that a general solver can take its place
 // behind `disjoint_intervals` (#8146).
 
-use @vesper/check-core-typing::exprs::{Ck, Ex, Stmt, ex_site, fn_index};
+use @vesper/check-core-typing::exprs::{Ck, Ex, Stmt, ex_site, fn_index, same_distinct_group};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
 use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
 use self::linear::{ex_type};
+use @vesper/check-data::types::{TyKind};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -71,6 +72,8 @@ const BIAS: u64 = 1099511627776;
 const BOUND_COUNT: u64 = 4;
 // The number of arguments of `wrapping_add` and `wrapping_sub`.
 const WRAP_ARGUMENTS: u32 = 2;
+// The bounds of one view in `disjoint_intervals`: its `lo` and its `hi`.
+const BOUNDS_PER_VIEW: u64 = 2;
 const WRAPPING_ADD: Str = "wrapping_add";
 const WRAPPING_SUB: Str = "wrapping_sub";
 const LEN_METHOD: Str = "len";
@@ -247,10 +250,13 @@ fn binding_of(in ck: Ck, sym: u32, site: u64) -> (u8, u32) {
     (BIND_NONE, NONE32)
 }
 
-// Whether `callee` names the intrinsic `want` (not shadowed by a function).
-fn names_intrinsic(in ck: Ck, callee: Ex, want: Str) -> bool {
+// Whether `callee_id` names the intrinsic `want`: neither a function of that
+// name nor a local binding (a closure or function parameter) shadows it.
+fn names_intrinsic(in ck: Ck, callee_id: u32, want: Str) -> bool {
+    let callee = ck.ex(callee_id);
     callee.kind == E_NAME
         && callee.y == 0
+        && ex_site(in ck, callee_id) == NONE64
         && fn_index(in ck, callee.x) == NONE32
         && is_method(in ck, callee.x, want)
 }
@@ -416,9 +422,8 @@ fn parse(inout g: Graph, in ck: Ck, e: u32, depth: u64, top: bool, live: bool) -
         return length(inout g, in ck, e);
     }
     if ex.kind == E_CALL && top && ex.n == WRAP_ARGUMENTS {
-        let callee = ck.ex(ex.x);
-        let adds = names_intrinsic(in ck, callee, WRAPPING_ADD);
-        if !adds && !names_intrinsic(in ck, callee, WRAPPING_SUB) {
+        let adds = names_intrinsic(in ck, ex.x, WRAPPING_ADD);
+        if !adds && !names_intrinsic(in ck, ex.x, WRAPPING_SUB) {
             return bad();
         }
         let first = match ck.args.try_get(widen_u64(ex.a)) {
@@ -475,6 +480,18 @@ fn negated(op: u32) -> u32 {
     B_EQ
 }
 
+// Whether the operand `e` is typed as something other than an integer (a
+// float, where `!(x < y)` does not mean `x >= y`): its comparison gives no
+// difference constraint.
+fn non_integer(in ck: Ck, e: u32) -> bool {
+    let ty = ex_type(in ck, e);
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named && !ck.ctx.world.k.is_integer(node.name)
+}
+
 // The facts of the condition `e` when it is `truth`.
 fn add_condition(inout g: Graph, in ck: Ck, e: u32, truth: bool, depth: u64) {
     if depth > MAX_DEPTH || widen_u64(e) >= ck.exs.len() {
@@ -497,7 +514,7 @@ fn add_condition(inout g: Graph, in ck: Ck, e: u32, truth: bool, depth: u64) {
         return;
     }
     let op = if truth { ex.y } else { negated(ex.y) };
-    if op < B_EQ || op > B_GE {
+    if op < B_EQ || op > B_GE || non_integer(in ck, ex.x) || non_integer(in ck, ex.z) {
         return;
     }
     let l = parse(inout g, in ck, ex.x, depth +% 1, false, false);
@@ -728,11 +745,21 @@ pub fn disjoint_intervals(in ck: Ck, call: Ex, a_lo: u32, a_hi: u32, b_lo: u32, 
     let mut anchor_offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut term_nodes: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut term_offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // Whether each view has a bound with a `wrapping_add` term.
+    let mut first_wrapped = false;
+    let mut second_wrapped = false;
     for i in 0..BOUND_COUNT {
         let before = g.guard_nodes.len();
         let t = parse(inout g, in ck, bound_id(i, a_lo, a_hi, b_lo, b_hi), 0, true, true);
         if !t.ok {
             return false;
+        }
+        if g.guard_nodes.len() != before {
+            if i < BOUNDS_PER_VIEW {
+                first_wrapped = true;
+            } else {
+                second_wrapped = true;
+            }
         }
         term_nodes.push(t.node);
         term_offs.push(t.off);
@@ -753,12 +780,24 @@ pub fn disjoint_intervals(in ck: Ck, call: Ex, a_lo: u32, a_hi: u32, b_lo: u32, 
     let ahi = term_at(in term_nodes, in term_offs, 1);
     let blo = term_at(in term_nodes, in term_offs, 2);
     let bhi = term_at(in term_nodes, in term_offs, 3);
-    // Each view checks `lo <= hi` before the call lends anything.
-    le_edge(inout g, alo, ahi, BIAS);
-    le_edge(inout g, blo, bhi, BIAS);
+    // Each view checks `lo <= hi` before the call lends anything. A view
+    // with a wrapped bound proves its sum did not wrap only through the other
+    // facts, so its own edge is added after the guards hold.
+    if !first_wrapped {
+        le_edge(inout g, alo, ahi, BIAS);
+    }
+    if !second_wrapped {
+        le_edge(inout g, blo, bhi, BIAS);
+    }
     collect(inout g, in ck, call);
     if !guards_hold(in g, in anchor_nodes, in anchor_offs) {
         return false;
+    }
+    if first_wrapped {
+        le_edge(inout g, alo, ahi, BIAS);
+    }
+    if second_wrapped {
+        le_edge(inout g, blo, bhi, BIAS);
     }
     proves_le(in g, ahi, blo) || proves_le(in g, bhi, alo)
 }
@@ -787,6 +826,18 @@ fn known_different(in g: Graph, a: Lin, b: Lin) -> bool {
 // a `wrapping_add` index is trusted only when its operand is the other index
 // or a literal's anchor.
 pub fn distinct_indices(in ck: Ck, call: Ex, a: u32, b: u32) -> bool {
+    // Two indices of one distinct group were checked unequal before the call
+    // (`element_paths::distinct_indices`).
+    let first = ck.ex(a);
+    let second = ck.ex(b);
+    if first.kind == E_NAME
+        && second.kind == E_NAME
+        && first.y == 0
+        && second.y == 0
+        && same_distinct_group(in ck, first.x, second.x)
+    {
+        return true;
+    }
     let mut g = graph_new();
     let mut anchor_nodes: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut anchor_offs: ChunkSeq[u64] = ChunkSeq::new[u64]();

@@ -402,6 +402,8 @@ pub struct M {
     arg_paths: ChunkSeq[u64],
     // An `inout` argument that lends a sequence element (`element_place`): the
     // cell holding the sequence + 1 (0 for none) and the element's segment.
+    // `ARG_DYNAMIC_ELEMENT` instead marks a fixed-array element at a dynamic
+    // index: the segment extends the argument's place (`arg_roots`, `arg_paths`).
     arg_elems: ChunkSeq[u64],
     arg_elem_segs: ChunkSeq[u32],
     // The pass of each collected call argument; empty when `arg_vals` was set up by hand.
@@ -1468,12 +1470,16 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
                 for k in 0..path_row.n {
                     place_segs.push(machine.program.path_name(path, k));
                 }
+                if u64_at(in machine.arg_elems, j) == ARG_DYNAMIC_ELEMENT {
+                    place_segs.push(u32_at(in machine.arg_elem_segs, j));
+                }
             }
         }
         let elem = u64_at(in machine.arg_elems, j);
         if cell == NONE64
             && born == NONE64
             && elem != 0
+            && elem != ARG_DYNAMIC_ELEMENT
             && u64_at(in machine.arg_passes, j) == PASS_INOUT
         {
             elem_flag = 1;
@@ -3534,6 +3540,18 @@ fn child(in machine: M, value: Val, seg: u32, inout err: u64) -> u64 {
 const ELEMENT_WRITE_PREFIX: Str = "[]";
 const ELEMENT_WRITE_PREFIX_LEN: u64 = 2;
 
+// An `inout` argument that is a fixed-array element at a dynamic index has this
+// in `arg_elems`; `element_place` answers `DYNAMIC_ELEMENT_CELL` for it.
+const ARG_DYNAMIC_ELEMENT: u64 = 18446744073709551615;
+const DYNAMIC_ELEMENT_CELL: u64 = 18446744073709551614;
+
+// The path segment of fixed-array element `i`: its decimal tuple field name.
+fn array_segment(inout machine: M, i: u64) -> u32 {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_decimal(inout text, i);
+    machine.ctx.names.intern(in text[0..text.len()])
+}
+
 // The path segment of sequence element `i` (`element_segment`): `#i`.
 fn element_segment(inout machine: M, i: u64) -> u32 {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -4925,33 +4943,66 @@ fn collect_args(inout machine: M, args_at: u64) -> u64 {
         machine.arg_passes.push(machine.program.op(arg_at));
         let value = get(inout machine, machine.program.op(inc(arg_at)));
         machine.arg_vals.push(value);
-        machine.arg_roots.push(machine.program.op(add(arg_at, 2)));
-        machine.arg_paths.push(machine.program.op(add(arg_at, 3)));
+        let mut arg_root = machine.program.op(add(arg_at, 2));
+        let mut arg_path = machine.program.op(add(arg_at, 3));
         let mut elem_seg: u32 = 0;
         let mut elem_cell = NONE64;
         if machine.program.op(arg_at) == PASS_INOUT && !machine.failed {
             elem_cell = element_place(
                 inout machine,
                 machine.program.op(inc(arg_at)),
-                inout elem_seg
+                inout elem_seg,
+                inout arg_root,
+                inout arg_path
             );
         }
-        machine.arg_elems.push(
-            if elem_cell == NONE64 {
-                0
-            } else {
-                inc(elem_cell)
-            }
-        );
+        machine.arg_roots.push(arg_root);
+        machine.arg_paths.push(arg_path);
+        let mut arg_elem = if elem_cell == NONE64 {
+            0
+        } else {
+            inc(elem_cell)
+        };
+        if elem_cell == DYNAMIC_ELEMENT_CELL {
+            // The array element's place is its array's place and the segment.
+            arg_elem = ARG_DYNAMIC_ELEMENT;
+        }
+        machine.arg_elems.push(arg_elem);
         machine.arg_elem_segs.push(elem_seg);
     }
     n
 }
 
+// The instruction in the running function that reads a place into `value_id`,
+// or NONE64.
+fn defining_read(in machine: M, value_id: u64) -> u64 {
+    let fn_row = machine.program.function(machine.frame.func_index);
+    for block_index in 0..fn_row.bc {
+        let block = machine.program.block(add(fn_row.b0, block_index));
+        for inst_index in 0..block.ic {
+            let inst_id = add(block.i0, inst_index);
+            let inst = machine.program.inst(inst_id);
+            if w(inst.dest) == value_id {
+                if inst.op == Op::Read {
+                    return inst_id;
+                }
+                return NONE64;
+            }
+        }
+    }
+    NONE64
+}
+
 // The place an `inout` argument lends when it is the element `s[i]` of a
 // sequence (`element_ref`, §13): a cell holding the sequence, and the element's
 // segment, or NONE64 when the argument's value is no such element.
-fn element_place(inout machine: M, value_id: u64, inout seg: u32) -> u64 {
+fn element_place(
+    inout machine: M,
+    value_id: u64,
+    inout seg: u32,
+    inout root: u64,
+    inout path: u64
+) -> u64 {
     let fn_row = machine.program.function(machine.frame.func_index);
     for block_index in 0..fn_row.bc {
         let block = machine.program.block(add(fn_row.b0, block_index));
@@ -4960,6 +5011,24 @@ fn element_place(inout machine: M, value_id: u64, inout seg: u32) -> u64 {
             let inst = machine.program.inst(inst_id);
             if w(inst.dest) != value_id {
                 continue;
+            }
+            if inst.op == Op::Index {
+                // `a[i]` of a fixed array lent `inout`: the index was checked
+                // when the value was computed; its decimal segment names the
+                // element under the array's place.
+                let index = get(inout machine, machine.program.op(inc(inst.a)));
+                if machine.failed || index.tag > K_I32 {
+                    return NONE64;
+                }
+                let read = defining_read(in machine, machine.program.op(inst.a));
+                if read == NONE64 {
+                    return NONE64;
+                }
+                let read_at = machine.program.inst(read).a;
+                root = inc(machine.program.op(read_at));
+                path = machine.program.op(inc(read_at));
+                seg = array_segment(inout machine, index.payload);
+                return DYNAMIC_ELEMENT_CELL;
             }
             if inst.op != Op::Seq {
                 return NONE64;
@@ -5221,6 +5290,9 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
                     for j in 0..path_row.n {
                         machine.segs.push(machine.program.path_name(path, j));
                     }
+                    if u64_at(in machine.arg_elems, i) == ARG_DYNAMIC_ELEMENT {
+                        machine.segs.push(u32_at(in machine.arg_elem_segs, i));
+                    }
                     slots.push(En {
                         name: param_row.name,
                         cell: env_entry.cell,
@@ -5231,7 +5303,7 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
                 }
             }
             let elem = u64_at(in machine.arg_elems, i);
-            if !found && elem != 0 {
+            if !found && elem != 0 && elem != ARG_DYNAMIC_ELEMENT {
                 // An element view: the sequence's cell and the element's segment.
                 let seg_start = machine.segs.len();
                 machine.segs.push(u32_at(in machine.arg_elem_segs, i));
@@ -6778,6 +6850,9 @@ fn write_receiver(inout machine: M, updated: Val) {
     for j in 0..machine.program.path(path).n {
         machine.path.push(machine.program.path_name(path, j));
     }
+    if u64_at(in machine.arg_elems, 0) == ARG_DYNAMIC_ELEMENT {
+        machine.path.push(u32_at(in machine.arg_elem_segs, 0));
+    }
     write_path(inout machine, env_entry.cell, updated);
 }
 
@@ -6788,7 +6863,7 @@ pub fn write_arg_place(inout machine: M, index: u64, updated: Val) {
         return;
     }
     let elem = u64_at(in machine.arg_elems, index);
-    if elem != 0 {
+    if elem != 0 && elem != ARG_DYNAMIC_ELEMENT {
         machine.path.clear();
         machine.path.push(u32_at(in machine.arg_elem_segs, index));
         write_path(inout machine, wrapping_sub(elem, 1), updated);
@@ -6809,6 +6884,9 @@ pub fn write_arg_place(inout machine: M, index: u64, updated: Val) {
     let path = u64_at(in machine.arg_paths, index);
     for j in 0..machine.program.path(path).n {
         machine.path.push(machine.program.path_name(path, j));
+    }
+    if elem == ARG_DYNAMIC_ELEMENT {
+        machine.path.push(u32_at(in machine.arg_elem_segs, index));
     }
     write_path(inout machine, env_entry.cell, updated);
 }

@@ -1,0 +1,104 @@
+// Chapter 4, §4.3 `[T-CallProj]` on fixed arrays: an element at a dynamic
+// index is lent `inout` after the index is checked once, and the callee's
+// writes land in that element of the array, a field path of it, or a nested
+// array's field. An index past the end raises `IndexOutOfBounds` before the
+// call. Run with `vesper test --engines all` (tests/vesper/README.md).
+
+copy struct Quad {
+    items: [u64; 4],
+    tag: u64,
+}
+
+fn bump(inout x: u64) {
+    x = wrapping_add(x, 1);
+}
+
+fn add_ten(inout x: u64) {
+    x = wrapping_add(x, 10);
+}
+
+fn at(inout xs: [u64; 4], i: usize) eff [Fail[RuntimeError]] {
+    bump(inout xs[i]);
+}
+
+fn in_struct(inout q: Quad, i: usize) eff [Fail[RuntimeError]] {
+    add_ten(inout q.items[i]);
+}
+
+// Bumps element `i` of `[1, 2, 3, 4]` once and element 1 of a `Quad` by ten,
+// both through index `i`; the digits of the array and the quad's items, with
+// 1000000 added when an index raised.
+fn run(i: usize) -> u64 {
+    let mut xs: [u64; 4] = [1, 2, 3, 4];
+    let mut q = Quad { items: [5, 6, 7, 8], tag: 9 };
+    let raised = handle Fail[RuntimeError] in {
+        at(inout xs, i);
+        in_struct(inout q, i);
+        0
+    } with {
+        return x => x,
+        raise(e, k) => 1000000,
+    };
+    let seen = handle Fail[RuntimeError] in {
+        let head = wrapping_add(wrapping_mul(xs[0], 1000), wrapping_mul(xs[1], 100));
+        let tail = wrapping_add(wrapping_mul(xs[2], 10), xs[3]);
+        let items = wrapping_add(
+            wrapping_mul(q.items[0], 1000),
+            wrapping_add(
+                wrapping_mul(q.items[1], 100),
+                wrapping_add(wrapping_mul(q.items[2], 10), q.items[3])
+            )
+        );
+        wrapping_add(wrapping_mul(wrapping_add(head, tail), 10000), items)
+    } with {
+        return x => x,
+        raise(e, k) => 0,
+    };
+    wrapping_add(raised, seen)
+}
+
+test {
+    @test
+    fn middle_element() -> bool {
+        // xs ends as [1, 3, 3, 4] (digits 1334) and q.items as [5, 16, 7, 8].
+        run(1) == 1334 * 10000 + 5000 + 1600 + 70 + 8
+    }
+
+    @test
+    fn last_element() -> bool {
+        run(3) == 1235 * 10000 + 5000 + 600 + 70 + 18
+    }
+
+    @test
+    fn replace_takes_the_old_element() -> bool {
+        let mut xs: [u64; 4] = [1, 2, 3, 4];
+        let old = handle Fail[RuntimeError] in {
+            replace(inout xs[2], 9)
+        } with {
+            return x => x,
+            raise(e, k) => 100,
+        };
+        old == 3 && xs[2] == 9
+    }
+
+    @test
+    fn swap_with_a_local() -> bool {
+        let mut xs: [u64; 4] = [1, 2, 3, 4];
+        let mut y: u64 = 7;
+        let i: usize = 1;
+        handle Fail[RuntimeError] in {
+            swap(inout xs[i], inout y)
+        } with {
+            return x => x,
+            raise(e, k) => (),
+        };
+        xs[1] == 7 && y == 2
+    }
+
+    @test
+    fn past_the_end_raises_and_writes_nothing() -> bool {
+        // The index is checked before the first call lends anything, so both
+        // arrays keep their values.
+        run(4) == 1000000 + 1234 * 10000 + 5678
+    }
+}
