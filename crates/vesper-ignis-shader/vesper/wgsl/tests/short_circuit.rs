@@ -12,5 +12,5 @@ fn short_circuit_skips_storage_writes() {
     let mut rec = ctx.record().unwrap();
     rec.dispatch(&kernel, &[&counts], &[], [1, 1, 1]).unwrap();
     rec.submit().unwrap().wait().unwrap();
-    assert_eq!(counts.to_u32().unwrap(), [0, 0, 1, 1, 2, 2, 4, 1234]);
+    assert_eq!(counts.to_u32().unwrap(), [0, 0, 1, 6, 2, 2, 4, 1234]);
 }

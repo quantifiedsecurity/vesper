@@ -309,9 +309,12 @@ impl Compiler {
         self.body.truncate(at);
         label(inout self, body);
         let outer = self.step;
+        let previous = self.saw_continue;
+        self.saw_continue = false;
         self.step = step;
         self.block(end);
         self.step = outer;
+        self.saw_continue = previous;
         branch(inout self, step);
         self.body.extend(in tail.as_slice());
         label(inout self, end);
@@ -319,15 +322,74 @@ impl Compiler {
     }
 
     fn block(inout self, exit: u32) eff [Fail[Bad]] {
+        self.statements(exit, 0, 0);
+    }
+
+    fn explicit_loop(inout self) eff [Fail[Bad]] {
+        let head = fresh(inout self.bound);
+        let body = fresh(inout self.bound);
+        let step = fresh(inout self.bound);
+        let end = fresh(inout self.bound);
+        branch(inout self, head);
+        label(inout self, head);
+        op3(inout self.body, OP_LOOP_MERGE, end, step, 0);
+        branch(inout self, body);
+        label(inout self, body);
+        let outer = self.step;
+        let previous = self.saw_continue;
+        self.step = step;
+        self.saw_continue = false;
+        self.statements(end, head, 0);
+        self.saw_continue = previous;
+        self.step = outer;
+        label(inout self, end);
+    }
+
+    // Only the immediate loop body may open a continuing block. Only
+    // that block's final statement may branch conditionally to the header.
+    fn statements(inout self, exit: u32, head: u32, back: u32) eff [Fail[Bad]] {
         enter(inout self.depth);
         let saved = self.symbols.len();
         self.lex.expect(in OPEN_BLOCK);
+        let mut visible = saved;
         loop {
+            if head != 0 && !self.saw_continue {
+                visible = self.symbols.len();
+            }
+            if head != 0 && (self.lex.at(in CLOSE_BLOCK) || self.lex.at(in "continuing")) {
+                let step = self.step;
+                branch(inout self, step);
+                label(inout self, step);
+                if self.lex.take(in "continuing") {
+                    // A continue can skip later declarations. Preserve their
+                    // names to prevent fallback to shadowed module resources.
+                    while visible < self.symbols.len() {
+                        match self.symbols.try_get_mut(visible) {
+                            Option::Some(s) => {
+                                s.role = Role::Bypassed;
+                            },
+                            Option::None => Fail::raise(Bad::Name),
+                        };
+                        visible = visible +% 1;
+                    }
+                    let enclosing = self.in_continuing;
+                    self.in_continuing = true;
+                    self.step = 0;
+                    self.statements(exit, 0, head);
+                    self.step = step;
+                    self.in_continuing = enclosing;
+                }
+                branch(inout self, head);
+                self.lex.expect(in CLOSE_BLOCK);
+                break;
+            }
             if self.lex.take(in CLOSE_BLOCK) {
                 break;
             }
             require(!self.terminated);
-            if self.lex.take(in "if") {
+            if self.lex.take(in "loop") {
+                self.explicit_loop();
+            } else if self.lex.take(in "if") {
                 self.conditional(exit);
             } else if self.lex.take(in "for") {
                 self.loop_body(true);
@@ -336,6 +398,7 @@ impl Compiler {
             } else if self.lex.take(in "continue") {
                 let step = self.step;
                 require(step != 0);
+                self.saw_continue = true;
                 branch(inout self, step);
                 self.lex.expect(in ";");
             } else if self.lex.take(in "textureStore") {
@@ -354,6 +417,7 @@ impl Compiler {
             } else if self.lex.take(in "var") {
                 self.local(true);
             } else if self.lex.take(in "return") {
+                require(!self.in_continuing);
                 if self.raster.result != 0 {
                     if self.raster.uses_record {
                         let name = self.lex.ident();
@@ -375,7 +439,16 @@ impl Compiler {
                 self.lex.expect(in ";");
             } else if self.lex.take(in "break") {
                 require(exit != 0);
-                branch(inout self, exit);
+                if back != 0 {
+                    self.lex.expect(in "if");
+                    let cond = self.expression(PREC_OR);
+                    typecheck(cond.ty == BOOL);
+                    op3(inout self.body, OP_BRANCH_CONDITIONAL, cond.id, exit, back);
+                    self.terminated = true;
+                } else {
+                    require(self.step != 0);
+                    branch(inout self, exit);
+                }
                 self.lex.expect(in ";");
             } else if self.lex.take(in "workgroupBarrier") {
                 self.lex.expect(in "(");

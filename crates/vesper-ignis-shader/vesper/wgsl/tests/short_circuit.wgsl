@@ -26,6 +26,22 @@ fn short_circuit() {
     if taken && (skipped || (tick(2u) != 0u)) {
         counts[3u] += 1u;
     }
+    var round = 0u;
+    loop {
+        let next = round + 1u;
+        if round == 1u {
+            continue;
+        }
+        let increment = next;
+        loop {
+            counts[3u] += increment;
+            break;
+        }
+        continuing {
+            round = next;
+            break if round >= 3u && (tick(3u) != 0u);
+        }
+    }
     for (var i = 0u; i < 2u && (tick(4u) != 0u); i++) {
         var each: u32;
         var pair: vec2<u32>;
