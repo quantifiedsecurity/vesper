@@ -295,6 +295,14 @@ so erasure removes a followed type's method binders and their bounds together
 with the indices, as it does for the types. A method call on a receiver the
 walk does not follow may not write index arguments of such a method.
 
+Ordinary type arguments may sit beside the indices (`struct Tagged[T, @n:
+u32]`). Only the index positions are state: erasure turns them into `@0` and
+keeps the others, a `~>` update may not change an ordinary argument, and a
+call to a function that has ordinary generics too writes its generics in full
+(the ordinary ones cannot be read off the states); erasure keeps those and
+gives each index binder `@0`. An `impl[T] Tagged[T]` whose generics are all
+ordinary is followed like a plain impl. Index binders on an impl itself are not.
+
 ## Sharing boundaries and atomic cells (#8148)
 
 `[M-ContendStrip]` (manuscript 4.5) says that at a sharing boundary a

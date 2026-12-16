@@ -263,14 +263,77 @@ fn main() -> u64 {
     );
 }
 
+const TAGGED: &str = "struct Tagged[T, @n: u32] { v: T }
+fn bump[T, @n: u32](inout b: Tagged[T, @n] ~> Tagged[T, @(n + 1)]) {}
+fn twice[@n: u32](inout b: Tagged[u8, @n] ~> Tagged[u8, @(n + 2)]) {
+    bump[u8, @n](inout b);
+    bump[u8, @(n + 1)](inout b);
+}
+fn size[T, @n: u32](in b: Tagged[T, @n]) -> u8 { 1 }
+";
+
+fn tagged(body: &str) -> String {
+    format!(
+        "{TAGGED}fn main() -> u8 {{\n    let mut b: Tagged[u8, @0] = Tagged {{ v: 5 }};\n{body}\n}}\n"
+    )
+}
+
 #[test]
-fn types_with_ordinary_generics_are_not_followed() {
-    declines(
-        "struct C[T, @n: u32] { value: T }
-fn f[T, @n: u32](inout c: C[T, @n] ~> C[T, @(n + 1)]) {}
-fn main() -> u64 { 0 }
+fn ordinary_type_arguments_stay_beside_the_indices() {
+    runs_to(
+        &tagged("    bump[u8, @0](inout b);\n    twice[@1](inout b);\n    size[u8, @3](in b)"),
+        "1",
+    );
+    reject(&tagged(
+        "    bump[u8, @0](inout b);\n    size[u8, @2](in b)",
+    ));
+    reject(&tagged(
+        "    twice[@0](inout b);\n    bump[u8, @1](inout b)",
+    ));
+}
+
+#[test]
+fn ordinary_generics_of_a_callee_are_written_in_full() {
+    // The ordinary arguments cannot be read off the states here.
+    not_accepted(&tagged("    bump(inout b);\n    size[u8, @1](in b)"));
+}
+
+#[test]
+fn an_update_may_not_change_an_ordinary_argument() {
+    not_accepted(
+        "struct Tagged[T, @n: u32] { v: T }
+fn widen[@n: u32](inout b: Tagged[u8, @n] ~> Tagged[u16, @(n + 1)]) {}
+fn main() -> u8 {
+    let mut b: Tagged[u8, @0] = Tagged { v: 5 };
+    widen[@0](inout b);
+    1
+}
 ",
     );
+}
+
+#[test]
+fn methods_of_a_generic_impl_follow_the_state() {
+    let program = |tail: &str| {
+        format!(
+            "struct Tagged[T, @n: u32] {{ v: T }}
+impl[T] Tagged[T] {{
+    fn bump[@n: u32](inout self: Tagged[T, @n] ~> Tagged[T, @(n + 1)]) {{}}
+    fn peek[@n: u32](in self: Tagged[T, @n]) -> u8 {{ 1 }}
+}}
+fn at_one[T](in b: Tagged[T, @1]) -> u8 {{ 1 }}
+fn main() -> u8 {{
+    let mut b: Tagged[u8, @0] = Tagged {{ v: 5 }};
+{tail}
+}}
+"
+        )
+    };
+    runs_to(&program("    b.bump();\n    b.bump();\n    b.peek()"), "1");
+    runs_to(&program("    b.bump();\n    at_one[u8](in b)"), "1");
+    reject(&program(
+        "    b.bump();\n    b.bump();\n    at_one[u8](in b)",
+    ));
 }
 
 #[test]

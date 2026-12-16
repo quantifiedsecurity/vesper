@@ -53,6 +53,9 @@ const ZERO_INDEX: Str = "0";
 const METHOD_SEPARATOR: Str = "::";
 // The largest constant a term may hold: sums stay far from u64 overflow.
 const MAX_TERM_CONSTANT: u64 = 4294967295;
+// A call rewrite's count word at or above this names the callee instead (a
+// function with ordinary generics beside its index binders).
+const MIXED_CALL: u64 = 4294967296;
 // A strong update's two arguments.
 const BEFORE_ARG: u64 = 0;
 const AFTER_ARG: u64 = 1;
@@ -210,12 +213,41 @@ fn is_indexed_adt(in a: Ast, name: u32) -> bool {
     false
 }
 
-// Whether every generic of `name` is an index binder. An ordinary type
-// argument would be erased with the indices, so such a type is not followed.
-fn only_index_generics(in a: Ast, name: u32) -> bool {
-    let generics = adt_generics(in a, name);
-    for i in 0..list_len(in a, generics) {
-        if index_type(in a, name, generic_name(in a, generics, i)) == none() {
+// Whether argument `i` of type `name` is an index (an ordinary type argument
+// keeps its place and is not part of the state).
+fn is_index_arg(in a: Ast, name: u32, i: u64) -> bool {
+    index_type(in a, name, generic_name(in a, adt_generics(in a, name), i)) != none()
+}
+
+// How many generics `name` declares.
+fn arity_of(in a: Ast, name: u32) -> u64 {
+    list_len(in a, adt_generics(in a, name))
+}
+
+// Whether two ordinary type arguments are the same type (named types and
+// tuples only; any other form is not compared).
+fn same_type(in a: Ast, x: u32, y: u32) -> bool {
+    let tx = type_at(in a, x);
+    let ty = type_at(in a, y);
+    if tx.kind != ty.kind {
+        return false;
+    }
+    if tx.kind == TYPE_TUPLE {
+        if list_len(in a, tx.a) != list_len(in a, ty.a) {
+            return false;
+        }
+        for i in 0..list_len(in a, tx.a) {
+            if !same_type(in a, list_at(in a, tx.a, i), list_at(in a, ty.a, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if tx.kind != TYPE_NAMED || tx.a != ty.a || list_len(in a, tx.b) != list_len(in a, ty.b) {
+        return false;
+    }
+    for i in 0..list_len(in a, tx.b) {
+        if !same_type(in a, list_at(in a, tx.b, i), list_at(in a, ty.b, i)) {
             return false;
         }
     }
@@ -240,13 +272,28 @@ fn impl_index_of(in a: Ast, f: FnNode) -> u64 {
     a.impls.len()
 }
 
-// Whether `f` is a method of an impl that declares no generics of its own.
-fn plain_impl_method(in a: Ast, f: FnNode) -> bool {
-    let at = impl_index_of(in a, f);
+// Whether impl number `at` declares only ordinary generics (no index binder
+// of its own: those would be bounds of its methods).
+fn impl_ordinary_at(in a: Ast, at: u64) -> bool {
     match a.impls.at(at) {
-        Option::Some(imp) => list_len(in a, imp.generics) == 0,
+        Option::Some(imp) => {
+            for j in 0..list_len(in a, imp.methods) {
+                let scope = scope_of(in a, fn_node(in a, list_at(in a, imp.methods, j)));
+                for g in 0..list_len(in a, imp.generics) {
+                    if index_type(in a, scope.name, generic_name(in a, imp.generics, g)) != none() {
+                        return false;
+                    }
+                }
+            }
+            true
+        },
         Option::None => false,
     }
+}
+
+// Whether `f` is a method of an impl whose generics are all ordinary.
+fn plain_impl_method(in a: Ast, f: FnNode) -> bool {
+    impl_ordinary_at(in a, impl_index_of(in a, f))
 }
 
 // `f` as the index checks scope it: the binders of a method belong to
@@ -274,7 +321,7 @@ fn scope_of(in a: Ast, f: FnNode) -> FnNode {
 fn method_named(in a: Ast, adt: u32, name: u32) -> u32 {
     for i in 0..a.impls.len() {
         if let Option::Some(imp) = a.impls.at(i) {
-            if type_name(in a, imp.ty) != adt || list_len(in a, imp.generics) != 0 {
+            if type_name(in a, imp.ty) != adt {
                 continue;
             }
             for j in 0..list_len(in a, imp.methods) {
@@ -555,7 +602,16 @@ fn follow(in a: Ast, inout w: Walk, name: u32, ty: u32) {
     let first = w.pool.len();
     let mut enc = ChunkSeq::new[u64]();
     let none_yet = empty_sub();
+    let mut indices: u64 = 0;
+    if list_len(in a, t.b) != arity_of(in a, t.a) {
+        unsupported(inout w);
+        return;
+    }
     for i in 0..list_len(in a, t.b) {
+        if !is_index_arg(in a, t.a, i) {
+            continue;
+        }
+        indices = wrapping_add(indices, 1);
         if !encode(in a, list_at(in a, t.b, i), in none_yet, inout enc) {
             unsupported(inout w);
             return;
@@ -567,7 +623,7 @@ fn follow(in a: Ast, inout w: Walk, name: u32, ty: u32) {
     w.names.push(widen_u64(name));
     w.adts.push(widen_u64(t.a));
     w.firsts.push(first);
-    w.counts.push(list_len(in a, t.b));
+    w.counts.push(indices);
     w.ever.push(widen_u64(name));
     w.placed = wrapping_add(w.placed, 1);
 }
@@ -590,12 +646,14 @@ fn infer(in a: Ast, in w: Walk, f: FnNode, in touched: ChunkSeq[u64], inout sub:
         k = wrapping_add(k, PAIR_WORDS);
         let p = param_node(in a, list_at(in a, f.params, position));
         let pre = type_at(in a, pre_of(in a, p.ty));
-        let counts = u64_at(in w.counts, slot);
-        if pre.kind != TYPE_NAMED || list_len(in a, pre.b) != counts {
+        if pre.kind != TYPE_NAMED || list_len(in a, pre.b) != arity_of(in a, pre.a) {
             return false;
         }
         let mut at = u64_at(in w.firsts, slot);
-        for j in 0..counts {
+        for j in 0..list_len(in a, pre.b) {
+            if !is_index_arg(in a, pre.a, j) {
+                continue;
+            }
             let arg = type_at(in a, list_at(in a, pre.b, j));
             if arg.kind == TYPE_NAMED
                 && contains(in sub.all, widen_u64(arg.a))
@@ -726,7 +784,11 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id_expr: u32, e: Exp
             unsupported(inout w);
             return;
         }
-        if only_index_binders(in a, scope) {
+        if !only_index_binders(in a, scope) {
+            // Written in full (ordinary arguments cannot be inferred here).
+            w.rewrites.push(widen_u64(id_expr));
+            w.rewrites.push(wrapping_add(MIXED_CALL, widen_u64(id)));
+        } else {
             w.rewrites.push(widen_u64(id_expr));
             // Erasure strips a method's binders; a function keeps its own.
             w.rewrites.push(
@@ -758,7 +820,6 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id_expr: u32, e: Exp
         }
         let p = param_node(in a, list_at(in a, f.params, position));
         let pre = type_at(in a, pre_of(in a, p.ty));
-        let counts = u64_at(in w.counts, slot);
         // A strong update needs an exclusive parameter and argument.
         if is_update(in a, p.ty) && (p.pass != PASS_INOUT || arg_pass != PASS_INOUT) {
             unsupported(inout w);
@@ -766,13 +827,16 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id_expr: u32, e: Exp
         }
         if pre.kind != TYPE_NAMED
             || widen_u64(pre.a) != u64_at(in w.adts, slot)
-            || list_len(in a, pre.b) != counts
+            || list_len(in a, pre.b) != arity_of(in a, pre.a)
         {
             unsupported(inout w);
             return;
         }
         let mut at = u64_at(in w.firsts, slot);
-        for j in 0..counts {
+        for j in 0..list_len(in a, pre.b) {
+            if !is_index_arg(in a, pre.a, j) {
+                continue;
+            }
             let mut enc = ChunkSeq::new[u64]();
             if !encode(in a, list_at(in a, pre.b, j), in sub, inout enc) {
                 unsupported(inout w);
@@ -789,7 +853,10 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id_expr: u32, e: Exp
         account(inout w, shown.a);
         if is_update(in a, p.ty) {
             let post = type_at(in a, post_of(in a, p.ty));
-            if post.kind != TYPE_NAMED || post.a != pre.a || list_len(in a, post.b) != counts {
+            if post.kind != TYPE_NAMED
+                || post.a != pre.a
+                || list_len(in a, post.b) != list_len(in a, pre.b)
+            {
                 unsupported(inout w);
                 return;
             }
@@ -797,7 +864,15 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id_expr: u32, e: Exp
             let mut enc = ChunkSeq::new[u64]();
             let mut old = u64_at(in w.firsts, slot);
             let mut moves = false;
-            for j in 0..counts {
+            for j in 0..list_len(in a, post.b) {
+                if !is_index_arg(in a, post.a, j) {
+                    // The erasure keeps this argument: the update may not change it.
+                    if !same_type(in a, list_at(in a, pre.b, j), list_at(in a, post.b, j)) {
+                        unsupported(inout w);
+                        return;
+                    }
+                    continue;
+                }
                 let mut one = ChunkSeq::new[u64]();
                 if !encode(in a, list_at(in a, post.b, j), in sub, inout one) {
                     unsupported(inout w);
@@ -1174,8 +1249,14 @@ fn stateful(in a: Ast) -> Option[ChunkSeq[u64]] {
             {
                 return Option::None;
             }
-            if !only_index_generics(in a, pre.a) {
-                return Option::None;
+            // The erasure keeps ordinary type arguments, so an update may not
+            // change one.
+            for k in 0..list_len(in a, pre.b) {
+                if !is_index_arg(in a, pre.a, k)
+                    && !same_type(in a, list_at(in a, pre.b, k), list_at(in a, post.b, k))
+                {
+                    return Option::None;
+                }
             }
             if !contains(in states, widen_u64(pre.a)) {
                 states.push(widen_u64(pre.a));
@@ -1356,8 +1437,13 @@ fn erase(in a: Ast, in states: ChunkSeq[u64], in rewrites: ChunkSeq[u64]) -> Ast
             continue;
         }
         let mut ids = ChunkSeq::new[u32]();
-        for _ in 0..list_len(in w, t.b) {
-            ids.push(zero_type);
+        for k in 0..list_len(in w, t.b) {
+            // An ordinary type argument stays; only the indices are erased.
+            if is_index_arg(in a, t.a, k) {
+                ids.push(zero_type);
+            } else {
+                ids.push(list_at(in w, t.b, k));
+            }
         }
         let list = list_new(inout w, in ids);
         w.types.set(
@@ -1372,12 +1458,25 @@ fn erase(in a: Ast, in states: ChunkSeq[u64], in rewrites: ChunkSeq[u64]) -> Ast
         let id = n32(u64_at(in rewrites, r));
         let count = u64_at(in rewrites, wrapping_add(r, 1));
         r = wrapping_add(r, PAIR_WORDS);
+        let e = expr_at(in w, id);
         let mut ids = ChunkSeq::new[u32]();
-        for _ in 0..count {
-            ids.push(zero_type);
+        if count >= MIXED_CALL {
+            // A callee with ordinary generics too: its written arguments
+            // keep the ordinary ones and give each index binder `@0`.
+            let callee = scope_of(in a, fn_node(in a, n32(wrapping_sub(count, MIXED_CALL))));
+            for k in 0..list_len(in a, e.b) {
+                if index_type(in a, callee.name, generic_name(in a, callee.generics, k)) != none() {
+                    ids.push(zero_type);
+                } else {
+                    ids.push(list_at(in a, e.b, k));
+                }
+            }
+        } else {
+            for _ in 0..count {
+                ids.push(zero_type);
+            }
         }
         let list = list_new(inout w, in ids);
-        let e = expr_at(in w, id);
         w.exprs.set(
             idx_from_raw[ExprNode](id),
             ExprNode {
@@ -1399,7 +1498,7 @@ fn erase(in a: Ast, in states: ChunkSeq[u64], in rewrites: ChunkSeq[u64]) -> Ast
     for i in 0..a.impls.len() {
         if let Option::Some(imp) = a.impls.at(i) {
             if !contains(in states, widen_u64(type_name(in a, imp.ty)))
-                || list_len(in a, imp.generics) != 0
+                || !impl_ordinary_at(in a, i)
             {
                 continue;
             }
@@ -1422,7 +1521,10 @@ fn erase(in a: Ast, in states: ChunkSeq[u64], in rewrites: ChunkSeq[u64]) -> Ast
         for i in 0..a.m_bounds.len() {
             let id = u32_at(in a.m_bounds, i);
             let owned = match a.bounds.at(widen_u64(id)) {
-                Option::Some(b) => contains(in stripped, widen_u64(b.owner)),
+                Option::Some(b) => {
+                    contains(in stripped, widen_u64(b.owner))
+                        && index_type(in a, b.owner, b.param) != none()
+                },
                 Option::None => false,
             };
             if !owned {
@@ -1469,9 +1571,16 @@ pub fn typestate(in a: Ast) -> Typestate {
     // The target of an impl without generics is a place erasure handles.
     for i in 0..a.impls.len() {
         if let Option::Some(imp) = a.impls.at(i) {
+            let target = type_at(in a, imp.ty);
+            let mut ordinary_target = true;
+            for k in 0..list_len(in a, target.b) {
+                if is_index_arg(in a, target.a, k) {
+                    ordinary_target = false;
+                }
+            }
             if contains(in states, widen_u64(type_name(in a, imp.ty)))
-                && list_len(in a, imp.generics) == 0
-                && list_len(in a, type_at(in a, imp.ty).b) == 0
+                && impl_ordinary_at(in a, i)
+                && ordinary_target
             {
                 placed = wrapping_add(placed, 1);
             }
