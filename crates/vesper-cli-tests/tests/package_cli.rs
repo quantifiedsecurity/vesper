@@ -93,6 +93,54 @@ fn source_interfaces_classify_body_changes_modes_and_new_effects() {
         assert_eq!(report["classification"], classification);
     }
 }
+/// Chapter 6.7: adding a `reap` declaration or lowering a quarantine grade is
+/// Minor; removing the `reap` or raising its ceiling is Major.
+#[test]
+fn reap_declarations_and_quarantine_grades_classify_by_semver_variance() {
+    let f = Fixture::new();
+    let txn = "linear struct Txn { id: u64 } fn open(id: u64) -> Txn { Txn { id } } \
+               fn close(sink t: Txn) -> u64 { let Txn { id } = t; id }";
+    let reaped = |io: u64, escrow: u64| {
+        format!(
+            "linear struct Txn {{ id: u64, reap(sink self) eff [IoReap @ <= {io}] {{ let Txn {{ id }} = self; }} }} \
+             fn open(id: u64) -> Txn {{ Txn {{ id }} }} \
+             fn close(sink t: Txn) -> u64 {{ let Txn {{ id }} = t; id }} \
+             fn run(x: u64) -> u64 eff [EscrowMem @ <= {escrow}] {{ x }}"
+        )
+    };
+    f.write("plain.ves", txn);
+    f.write("high.ves", &reaped(2, 64));
+    f.write("low.ves", &reaped(1, 32));
+    for (source, output) in [
+        ("plain.ves", "plain.vhir"),
+        ("high.ves", "high.vhir"),
+        ("low.ves", "low.vhir"),
+    ] {
+        f.export(source, output);
+    }
+    let high: Value = serde_json::from_slice(&fs::read(f.0.join("high.vhir")).unwrap()).unwrap();
+    let capability =
+        &high["exports"]["@example/lib::fn::run"]["signature"]["effects"]["capabilities"][0];
+    assert_eq!(capability["effect"], "std/core::effect::EscrowMem");
+    assert_eq!(capability["ceiling"], 64);
+    assert_eq!(capability["grade_relation"], "upper_bound");
+    for (old, new, classification, success) in [
+        ("plain.vhir", "low.vhir", "minor", true),
+        ("high.vhir", "low.vhir", "minor", true),
+        ("low.vhir", "high.vhir", "major", false),
+        ("low.vhir", "plain.vhir", "major", false),
+    ] {
+        let result = f.run(&["semver", old, new, "--json"]);
+        assert_eq!(
+            result.status.success(),
+            success,
+            "{old} -> {new}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["classification"], classification, "{old} -> {new}");
+    }
+}
 #[test]
 fn unsupported_and_malformed_interfaces_never_certify() {
     let f = Fixture::new();

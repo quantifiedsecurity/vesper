@@ -2,16 +2,20 @@
 use @vesper/check-lower-input::{lowered_from_source};
 use @vesper/coma::contract::{INVALID, REFUTED, UNKNOWN, VERIFIED};
 use @vesper/front::{Tokens};
+use @vesper/check-data::names::{ESCROW_MEM, REAPER_GRADES, reaper_grade};
 use @vesper/front::kinds::{
-    k_at, k_eof, k_fn, k_int, k_l_brace, k_l_bracket, k_l_paren, k_le, k_lower, k_r_brace,
-    k_r_bracket, k_r_paren, k_semi, k_whitespace
+    k_at, k_comma, k_eof, k_fn, k_int, k_l_brace, k_l_bracket, k_l_paren, k_le, k_lower, k_r_brace,
+    k_r_bracket, k_r_paren, k_semi, k_upper, k_whitespace
 };
-use @vesper/front::lex::{token_end, trivia_kind};
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::{
+    lex_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end, trivia_kind
+};
 use @vesper/front::parse::{integer_word};
 use @vesper/front::util::{w32};
 use @vesper/verified-codegen::stack::{verified_unix_stack_of_program};
 use self::boolean_contract::{
-    Parser, Report, advance, erase_span, kind, take, take_word, token_spells, unlocated
+    Parser, Report, advance, erase_span, kind, spells, take, take_word, token_spells, unlocated
 };
 use self::word_effects::{EFFECT_ROW};
 
@@ -113,10 +117,63 @@ fn body_end(inout p: Parser) -> bool {
     false
 }
 
-fn ceiling(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
-    if !take_word(inout p, in src, in EFFECT_ROW)
-        || !take(inout p, k_l_bracket())
-        || !take_word(inout p, in src, in STACK)
+// The Stack ceiling, and the part of the row the stack check erases. A
+// row may follow the ceiling with Chapter 6 quarantine grades. Those stay
+// in the source for the ordinary checker, which owns their bounds.
+copy struct Ceiling {
+    bytes: u64,
+    erase_start: u64,
+    erase_end: u64,
+    first_token: u64,
+    last_token: u64
+}
+
+fn quarantine_grade(in p: Parser, in src: Slice[u8]) -> bool {
+    if kind(in p) != k_upper() {
+        return false;
+    }
+    if spells(in p, in src, in ESCROW_MEM) {
+        return true;
+    }
+    for i in 0..REAPER_GRADES {
+        if spells(in p, in src, in reaper_grade(i)) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether token `i` spells EscrowMem or a reaper grade.
+fn quarantine_token(in tokens: Tokens, in src: Slice[u8], i: u64) -> bool {
+    if token_spells(in tokens, i, in src, in ESCROW_MEM) {
+        return true;
+    }
+    for g in 0..REAPER_GRADES {
+        if token_spells(in tokens, i, in src, in reaper_grade(g)) {
+            return true;
+        }
+    }
+    false
+}
+
+// One `Name @ <= N` entry. The checker validates the bound itself.
+fn quarantine_entry(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !quarantine_grade(in p, in src) {
+        return false;
+    }
+    advance(inout p);
+    take(inout p, k_at()) && take(inout p, k_le()) && take(inout p, k_int())
+}
+
+fn ceiling(inout p: Parser, in src: Slice[u8]) -> Option[Ceiling] {
+    let row_start = w32(in p.tokens.start, p.pos);
+    let row_token = p.pos;
+    if !take_word(inout p, in src, in EFFECT_ROW) || !take(inout p, k_l_bracket()) {
+        return Option::None;
+    }
+    let entry_start = w32(in p.tokens.start, p.pos);
+    let entry_token = p.pos;
+    if !take_word(inout p, in src, in STACK)
         || !take(inout p, k_at())
         || !take(inout p, k_le())
         || kind(in p) != k_int()
@@ -129,15 +186,90 @@ fn ceiling(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
         token_end(in p.tokens, p.pos)
     );
     advance(inout p);
-    if valid && take(inout p, k_r_bracket()) {
-        Option::Some(bytes)
-    } else {
-        Option::None
+    if !valid {
+        return Option::None;
+    }
+    if take(inout p, k_r_bracket()) {
+        return Option::Some(Ceiling {
+            bytes: bytes,
+            erase_start: row_start,
+            erase_end: p.last_end,
+            first_token: row_token,
+            last_token: p.pos
+        });
+    }
+    let separator = p.pos;
+    if !take(inout p, k_comma()) {
+        return Option::None;
+    }
+    let entry = Ceiling {
+        bytes: bytes,
+        erase_start: entry_start,
+        erase_end: p.last_end,
+        first_token: entry_token,
+        last_token: separator +% 1
+    };
+    loop {
+        if !quarantine_entry(inout p, in src) {
+            return Option::None;
+        }
+        if take(inout p, k_r_bracket()) {
+            return Option::Some(entry);
+        }
+        if !take(inout p, k_comma()) {
+            return Option::None;
+        }
+        if take(inout p, k_r_bracket()) {
+            return Option::Some(entry);
+        }
     }
 }
 
+// Whether a Chapter 6 quarantine bound, `Name @ <= N`, starts at token `i`.
+fn quarantine_at(in tokens: Tokens, in src: Slice[u8], i: u64) -> bool {
+    let grade = next(in tokens, i);
+    let bound = next(in tokens, grade);
+    at(in tokens, i) == k_upper()
+        && quarantine_token(in tokens, in src, i)
+        && at(in tokens, grade) == k_at()
+        && at(in tokens, bound) == k_le()
+        && at(in tokens, next(in tokens, bound)) == k_int()
+}
+
+// The program the verifier lowers. Quarantine bounds limit detached reaper
+// custody, never a frame, and the verifier's lowering does not elaborate
+// continuation fission, so each bound and its following comma are blanked.
+// Offsets stay put, and the ordinary checker still reads the bounds from
+// the source it is handed.
+pub fn frame_source(in source: Slice[u8]) -> ChunkSeq[u8] {
+    let mut frames = ChunkSeq::new[u8]();
+    frames.extend(in source);
+    let mut diagnostics = diags_new();
+    let tokens = lex_with_limits(
+        in source,
+        inout diagnostics,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    for i in 0..tokens.kind.len() {
+        if !quarantine_at(in tokens, in source, i) {
+            continue;
+        }
+        let bound = next(in tokens, next(in tokens, next(in tokens, i)));
+        let mut end = token_end(in tokens, bound);
+        let after = next(in tokens, bound);
+        if at(in tokens, after) == k_comma() {
+            end = token_end(in tokens, after);
+        }
+        erase_span(inout frames, w32(in tokens.start, i), end);
+    }
+    frames
+}
+
 fn measure(in source: Slice[u8], in entry: Str) -> Option[u64] {
-    let text = match String::from_utf8(in source) {
+    let frames = frame_source(in source);
+    let text = match String::from_utf8(in frames.as_slice()) {
         Option::Some(s) => s,
         Option::None => return Option::None,
     };
@@ -167,7 +299,6 @@ pub fn attached_grade(
     p.pos = grade;
     let limit = ceiling(inout p, in src);
     let after = p.pos;
-    let end = p.last_end;
     let clause = token_spells(in p.tokens, after, in src, in REQUIRES)
         || token_spells(in p.tokens, after, in src, in ENSURES);
     p.pos = saved_pos;
@@ -175,14 +306,13 @@ pub fn attached_grade(
     if !clause {
         return Option::None;
     }
-    let bound = limit?;
-    let start = w32(in p.tokens.start, grade);
+    let found = limit?;
     // Keep byte and token offsets stable for the ordinary contract parser.
-    erase_span(inout erased, start, end);
-    for token in grade..after {
+    erase_span(inout erased, found.erase_start, found.erase_end);
+    for token in found.first_token..found.last_token {
         let changed = p.tokens.kind.try_set(token, k_whitespace());
     }
-    Option::Some(Attached { start: start, end: end, limit: bound })
+    Option::Some(Attached { start: found.erase_start, end: found.erase_end, limit: found.bytes })
 }
 
 pub fn check_attached(grade: Attached, in source: Slice[u8], end: u64, in entry: Str) -> Report {
@@ -226,21 +356,19 @@ pub fn check(
         Option::None => return Option::Some((String::new(), unlocated(INVALID))),
     };
     p.pos = grade;
-    let start = w32(in p.tokens.start, grade);
-    let limit = match ceiling(inout p, in src) {
+    let found = match ceiling(inout p, in src) {
         Option::Some(v) => v,
         Option::None => return Option::Some((name, unlocated(INVALID))),
     };
-    let end = p.last_end;
     if !body_end(inout p) {
         return Option::Some((name, unlocated(INVALID)));
     }
-    erase_span(inout erased, start, end);
+    erase_span(inout erased, found.erase_start, found.erase_end);
     let bytes = erased.as_slice();
     let report = {
         let entry = name.as_str();
         check_attached(
-            Attached { start: start, end: end, limit: limit },
+            Attached { start: found.erase_start, end: found.erase_end, limit: found.bytes },
             in bytes,
             p.last_end,
             in entry

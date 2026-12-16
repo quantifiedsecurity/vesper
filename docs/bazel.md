@@ -67,8 +67,8 @@ On Linux x86-64 with io_uring enabled, run
 support `O_TMPFILE` and `O_DIRECT`. Install `cc` on PATH. Put Bitwuzla
 on PATH or set `BITWUZLA` to its absolute path. The task builds the standalone
 CLI, compiles all three continuation examples to Wasm components and checks
-that each returns 42. It then runs the continuation-fission suite, including
-the opt-in tests for blocked-read cancellation and direct reads.
+that each returns 42. It then runs the continuation-fission suite in
+`tests/vesper/continuation_fission` on every engine.
 
 ### Profiling the standalone semantic checker
 

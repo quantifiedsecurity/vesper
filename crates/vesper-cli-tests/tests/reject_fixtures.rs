@@ -27,6 +27,7 @@ const FIXTURE_ROOT: &str = "tests/reject";
 /// the count, as `converted.json` does for tests/vesper.
 const FAMILIES: &[(&str, usize)] = &[
     ("bounded_generics", 18),
+    ("continuation_fission", 39),
     ("dyn_box", 12),
     ("dyn_effects", 3),
     ("dyn_fn", 13),

@@ -1,27 +1,42 @@
 """Exercise standalone continuation workers with real Linux io_uring."""
 
-load("./lib/process.axl", "capture", "check", "scratch_dir")
+load("./lib/process.axl", "capture", "check", "command", "exit_code", "scratch_dir")
 
 _CLI = "bazel-bin/vesper-cli.wasm"
-_THREADS = 2
+_SUITE = "tests/vesper/continuation_fission"
 _EXAMPLES = ["continuation_fission", "continuation_fission_batch", "continuation_fission_record"]
 _EXPECTED_MAIN = "42"
+# Pulse::with_escrow_pool packages: one whose fibers' escrow cells fit the
+# pool, which runs, and one whose cells overflow it, which the checker rejects.
+_POOL_FITS = "tests/escrow_pool/fits"
+_POOL_UNDERSIZED = "tests/escrow_pool/undersized"
+_POOL_REJECTION = "E0406"
+_BUILD_FAILURE = 1
+
+def _build_argv(work, source, component):
+    return [
+        "run", "--dir", ".::.", "--dir", work + "::/out",
+        "--env", "VESPER_BUILD_UI=simple", "--argv0", "vesper", _CLI,
+        "build", source, "--target", "wasm32-wasip2", "-o", "/out/" + component,
+    ]
+
+def _check_answer(ctx, root, wasmtime, work, source, component):
+    check(ctx, wasmtime, _build_argv(work, source, component), root)
+    answer = capture(ctx, wasmtime, [
+        "run", "--invoke", "main()", work + "/" + component,
+    ], root).strip()
+    if answer != _EXPECTED_MAIN:
+        fail("%s returned %s, expected %s" % (source, answer, _EXPECTED_MAIN))
 
 def _check_components(ctx, root, wasmtime):
     work = scratch_dir(ctx, "vesper-fission-")
     for example in _EXAMPLES:
-        component = example + ".wasm"
-        check(ctx, wasmtime, [
-            "run", "--dir", ".::.", "--dir", work + "::/out",
-            "--env", "VESPER_BUILD_UI=simple", "--argv0", "vesper", _CLI,
-            "build", "examples/" + example + ".ves", "--target", "wasm32-wasip2",
-            "-o", "/out/" + component,
-        ], root)
-        answer = capture(ctx, wasmtime, [
-            "run", "--invoke", "main()", work + "/" + component,
-        ], root).strip()
-        if answer != _EXPECTED_MAIN:
-            fail("%s returned %s, expected %s" % (example, answer, _EXPECTED_MAIN))
+        _check_answer(ctx, root, wasmtime, work, "examples/" + example + ".ves", example + ".wasm")
+    _check_answer(ctx, root, wasmtime, work, _POOL_FITS, "pool_fits.wasm")
+    rejected = command(ctx, wasmtime, _build_argv(work, _POOL_UNDERSIZED, "pool_undersized.wasm"), root) \
+        .stdout("piped").stderr("piped").spawn().wait_with_output()
+    if exit_code(rejected.status) != _BUILD_FAILURE or _POOL_REJECTION not in rejected.stderr + rejected.stdout:
+        fail("%s built, but its escrow pool is too small" % _POOL_UNDERSIZED)
 
 def _run(ctx):
     if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
@@ -35,14 +50,10 @@ def _run(ctx):
     wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
     check(ctx, "bazel", ["build", "//:cli_wasm", "--remote_download_toplevel"], root)
     _check_components(ctx, root, wasmtime)
-    check(ctx, "cargo", [
-        "test", "--locked", "-p", "vesper", "--test", "continuation_fission",
-        "--", "--include-ignored", "--nocapture", "--test-threads=%d" % _THREADS,
-    ], root, {
-        "BITWUZLA": solver,
-        "VESPER_PORT_WASMTIME": wasmtime,
-        "VESPER_STAGE2_CLI": root + "/" + _CLI,
-    })
+    check(ctx, wasmtime, [
+        "run", "--dir", ".::.", "--env", "VESPER_BUILD_UI=simple", "--argv0", "vesper", _CLI,
+        "test", _SUITE, "--engines", "all", "--no-cache",
+    ], root)
     return 0
 
 hardware = task(

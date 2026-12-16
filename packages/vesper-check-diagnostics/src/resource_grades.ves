@@ -4,9 +4,7 @@ use @vesper/ast::{
 };
 use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
 use @vesper/ast::lower::{lower_source};
-
-pub const ESCROW_MEM: Str = "EscrowMem";
-pub const IO_REAP: Str = "IoReap";
+pub use @vesper/check-data::names::{ESCROW_MEM, REAPER_GRADES, reaper_grade};
 
 pub fn symbol(in a: Ast, in name: Str) -> u32 {
     match a.names.lookup(in name) {
@@ -62,42 +60,71 @@ pub fn ceiling(in a: Ast, row: u32, in name: Str) -> u64 {
     0
 }
 
-pub fn quarantine_rows(in a: Ast, inout result: Option[GateDiagnostic]) -> bool {
-    let memory = symbol(in a, in ESCROW_MEM);
-    let io = symbol(in a, in IO_REAP);
-    if memory == none() && io == none() {
-        return false;
+// EscrowMem and every reaper grade are quarantine grades: fission
+// proves them, so they never reach the ordinary resource-grade gate.
+pub fn quarantine_name(in a: Ast, name: u32) -> bool {
+    match quarantine_index(in a, name) {
+        Option::Some(_) => true,
+        Option::None => false,
     }
+}
+
+// The quarantine grade a name spells: a reaper grade's index, or
+// REAPER_GRADES for EscrowMem.
+fn quarantine_index(in a: Ast, name: u32) -> Option[u64] {
+    if name == none() {
+        return Option::None;
+    }
+    if name == symbol(in a, in ESCROW_MEM) {
+        return Option::Some(REAPER_GRADES);
+    }
+    for i in 0..REAPER_GRADES {
+        if name == symbol(in a, in reaper_grade(i)) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+// Whether some reaper grade in the row has a positive ceiling.
+pub fn reaps(in a: Ast, row: u32) -> bool {
+    for i in 0..REAPER_GRADES {
+        if ceiling(in a, row, in reaper_grade(i)) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn quarantine_rows(in a: Ast, inout result: Option[GateDiagnostic]) -> bool {
     let marker = symbol(in a, in BOUNDED_EFFECT_GRADE_NAME);
     let mut found = false;
     for i in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.at(i) {
             if let Option::Some(row) = a.effects.at(widen_u64(f.effects)) {
-                let mut seen_mem = false;
-                let mut seen_io = false;
+                // One bit per quarantine grade already seen in this row.
+                let mut seen: u64 = 0;
                 for j in 0..list_len(in a, row.instances) {
                     let index = list_at(in a, row.instances, j);
                     if let Option::Some(effect) = a.effect_nodes.at(widen_u64(index)) {
-                        if effect.name != memory && effect.name != io {
-                            continue;
-                        }
-                        found = true;
-                        let mem = effect.name == memory;
-                        let duplicate = if mem { seen_mem } else { seen_io };
-                        seen_mem = seen_mem || mem;
-                        seen_io = seen_io || !mem;
-                        if !duplicate {
-                            if let Option::Some(_) = bound(in a, effect, marker) {
-                                continue;
+                        if let Option::Some(grade) = quarantine_index(in a, effect.name) {
+                            found = true;
+                            let bit = 1u64 << grade;
+                            let duplicate = (seen & bit) != 0;
+                            seen = seen | bit;
+                            if !duplicate {
+                                if let Option::Some(_) = bound(in a, effect, marker) {
+                                    continue;
+                                }
                             }
+                            let reason = if grade == REAPER_GRADES {
+                                GateReason::InvalidEscrowMem
+                            } else {
+                                GateReason::InvalidReapGrade
+                            };
+                            reject_gate(inout result, reason, widen_u64(f.start), widen_u64(f.end));
+                            return true;
                         }
-                        let reason = if mem {
-                            GateReason::InvalidEscrowMem
-                        } else {
-                            GateReason::InvalidIoReap
-                        };
-                        reject_gate(inout result, reason, widen_u64(f.start), widen_u64(f.end));
-                        return true;
                     }
                 }
             }
@@ -110,6 +137,8 @@ test {
     // @case valid(in "fn worker() eff [EscrowMem @ <= 4096, IoReap @ <= 1] {}", true, false)
     // @case duplicate(in "fn worker() eff [IoReap @ <= 1, IoReap @ <= 2] {}", true, true)
     // @case negative(in "fn worker() eff [EscrowMem @ <= -1] {}", true, true)
+    // @case rdma(in "fn worker() eff [RdmaReap @ <= 1, IoReap @ <= 1] {}", true, false)
+    // @case rdma_duplicate(in "fn worker() eff [RdmaReap @ <= 1, RdmaReap @ <= 1] {}", true, true)
     // @case other(in "fn worker() eff [Stack @ <= 8] {}", false, false)
     fn test_quarantine_bounds(in source: Str, expected: bool, rejected: bool) -> bool {
         let lowered = lower_source(in source);

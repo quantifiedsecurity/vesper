@@ -10,6 +10,12 @@ use @vesper/ast::{
 use @vesper/check-collect::{name_is, name_text};
 use @vesper/ast::{EX_LITERAL, LIT_INT, LIT_BOOL, Lit, lit_at, type_at};
 use @vesper/check-data::names::{HANDLER_SELECTION, PULSE_WORKER, PULSE_POST, PULSE_RESUME};
+use @vesper/check-data::names::{
+    PULSE_ESCROW_POOL, POOL_BYTES_ARG, POOL_FIBERS_ARG, POOL_WORKER_ARG
+};
+use @vesper/sundance::terms::{
+    Op, KIND_UNSIGNED, MAX_TERM_WIDTH, PROVED, binary, constant, context, prove
+};
 use @vesper/ast::{ItemNode};
 use @vesper/check-data::types::{TyPass};
 use @vesper/check-data::util::{n32, u32_at};
@@ -17,9 +23,14 @@ use @vesper-std/arena::{idx_from_raw};
 use self::gate_diagnostic::{GateDiagnostic, GateReason, gate_message, reject_gate};
 use self::pact_ast::{clone_expr, cloner_new};
 use @vesper/ast::lower::{push_decimal};
-use self::resource_grades::{ESCROW_MEM, IO_REAP, ceiling, quarantine_rows, symbol};
+use self::resource_grades::{
+    ESCROW_MEM, REAPER_GRADES, ceiling, quarantine_name, quarantine_rows, reaper_grade, reaps,
+    symbol
+};
 
 const REAPER: Str = "$reap$";
+// The pool proof has no free inputs; the solver still needs one wire.
+const POOL_PROOF_INPUTS: u64 = 1;
 const RESUME: Str = "resume";
 const REAP: Str = "reap";
 const SELF_NAME: Str = "self";
@@ -54,6 +65,7 @@ const FUNCTION_ITEM: u8 = 2;
 const CELL_NAME: Str = "$pulse_cell";
 const CAPTURE_NAME: Str = "$pulse_capture";
 const RESUME_STATE: Str = "$resume_state";
+const TAIL_RESULT: Str = "$tail_result";
 const WORD_TYPE: Str = "u64";
 const HALF_BYTES: u64 = 2;
 const WORD_BYTES: u64 = 4;
@@ -189,8 +201,8 @@ fn declaration(in a: Ast, f: FnNode, inout p: Proof) {
             }
             for j in 1..list_len(in a, f.params) {
                 let q = param(in a, f.params, j);
-                if q.pass == TyPass::Escrow && ceiling(in a, f.effects, in IO_REAP) == 0 {
-                    fail(inout p, at, GateReason::MissingIoReap);
+                if q.pass == TyPass::Escrow && !reaps(in a, f.effects) {
+                    fail(inout p, at, GateReason::MissingReapGrade);
                 }
                 if q.pass == TyPass::Out
                     || q.pass == TyPass::Sink
@@ -207,10 +219,7 @@ fn declaration(in a: Ast, f: FnNode, inout p: Proof) {
                     if let Option::Some(e) = a.effect_nodes
                         .at(widen_u64(list_at(in a, row.instances, j)))
                     {
-                        if !name_is(in a, e.name, in ESCROW_MEM)
-                            && !name_is(in a, e.name, in IO_REAP)
-                            && !linear_effect(in a, e.name)
-                        {
+                        if !quarantine_name(in a, e.name) && !linear_effect(in a, e.name) {
                             fail(inout p, at, GateReason::AbortableReap);
                         }
                     }
@@ -334,12 +343,16 @@ pub fn fission_message(in a: Ast, reason: GateReason) -> String {
             text.push_str(in name_text(in a, ticket).as_str());
             text.push_str(in "'");
         },
-        GateReason::QuarantinePeak(mem, used, declared) => {
-            if mem {
-                text.push_str(in ESCROW_MEM);
-            } else {
-                text.push_str(in IO_REAP);
-            }
+        GateReason::PoolExceeded(fibers, cell, pool) => {
+            push_decimal(inout text, fibers);
+            text.push_str(in " fibers with EscrowMem ");
+            push_decimal(inout text, cell);
+            text.push_str(in " need more than the escrow pool's ");
+            push_decimal(inout text, pool);
+            text.push_str(in " bytes");
+        },
+        GateReason::QuarantinePeak(grade, used, declared) => {
+            text.push_str(in name_text(in a, grade).as_str());
             text.push_str(in " requires ");
             push_decimal(inout text, used);
             text.push_str(in ", exceeding the declared bound ");
@@ -501,27 +514,129 @@ fn add_grade(inout p: Proof, at: ExprNode, left: u64, right: u64) -> u64 {
 
 // Only obligations simultaneously live at this cut add. Checking each
 // peak independently implements join (max) at control-flow merges.
-fn charge(in a: Ast, inout p: Proof, at: ExprNode, f: FnNode, floor: u64, bytes: u64, io: u64) {
-    let mut mem = bytes;
-    let mut ops = io;
+// `row` is the effect row of the call that opens the cut, if any: its
+// own quarantine grades count beside the live tickets' reapers, `scale`
+// times over. A pooled call keeps its escrow cells in its own pool, so
+// its EscrowMem does not reach the caller.
+fn charge(
+    in a: Ast,
+    inout p: Proof,
+    at: ExprNode,
+    f: FnNode,
+    floor: u64,
+    row: u32,
+    scale: u64,
+    pooled: bool
+) {
+    let mut mem = if pooled {
+        0
+    } else {
+        scaled(inout p, at, ceiling(in a, row, in ESCROW_MEM), scale)
+    };
     for i in floor..p.live.len() {
         if let Option::Some(t) = p.live.try_get(i) {
             if t.active {
                 mem = add_grade(inout p, at, mem, t.bytes);
                 if let Option::Some(r) = function(in a, reaper(in a, t.owner)) {
                     mem = add_grade(inout p, at, mem, ceiling(in a, r.effects, in ESCROW_MEM));
-                    ops = add_grade(inout p, at, ops, ceiling(in a, r.effects, in IO_REAP));
                 }
             }
         }
     }
     let memory = ceiling(in a, f.effects, in ESCROW_MEM);
-    let operations = ceiling(in a, f.effects, in IO_REAP);
     if mem > memory {
-        fail(inout p, at, GateReason::QuarantinePeak(true, mem, memory));
-    } else if ops > operations {
-        fail(inout p, at, GateReason::QuarantinePeak(false, ops, operations));
+        fail(inout p, at, GateReason::QuarantinePeak(symbol(in a, in ESCROW_MEM), mem, memory));
+        return;
     }
+    for g in 0..REAPER_GRADES {
+        let grade = reaper_grade(g);
+        let mut ops = scaled(inout p, at, ceiling(in a, row, in grade), scale);
+        for i in floor..p.live.len() {
+            if let Option::Some(t) = p.live.try_get(i) {
+                if t.active {
+                    if let Option::Some(r) = function(in a, reaper(in a, t.owner)) {
+                        ops = add_grade(inout p, at, ops, ceiling(in a, r.effects, in grade));
+                    }
+                }
+            }
+        }
+        let operations = ceiling(in a, f.effects, in grade);
+        if ops > operations {
+            fail(inout p, at, GateReason::QuarantinePeak(symbol(in a, in grade), ops, operations));
+            return;
+        }
+    }
+}
+
+fn scaled(inout p: Proof, at: ExprNode, value: u64, scale: u64) -> u64 {
+    let product = value *% scale;
+    if scale != 0 && product / scale != value {
+        fail(inout p, at, GateReason::GradeExceeded);
+    }
+    product
+}
+
+// A nonnegative integer literal that fits in a word.
+fn literal_word(in a: Ast, id: u32) -> Option[u64] {
+    if id == none() {
+        return Option::None;
+    }
+    let x = expr_at(in a, id);
+    if x.kind != EX_LITERAL {
+        return Option::None;
+    }
+    let number = lit_at(in a, x.a);
+    if number.kind != LIT_INT || number.neg || number.hi != 0 {
+        return Option::None;
+    }
+    Option::Some(number.bits)
+}
+
+// Prove `fibers * cell <= pool` over 64-bit words, where the product
+// must not wrap: the bit-vector question Chapter 6.4 gives Bitwuzla.
+fn pool_fits(fibers: u64, cell: u64, pool: u64) -> bool {
+    pool_proof(fibers, cell, pool).unwrap_or(false)
+}
+
+fn pool_proof(fibers: u64, cell: u64, pool: u64) -> Option[bool] {
+    let mut ctx = context(POOL_PROOF_INPUTS)?;
+    let n = constant(in ctx, KIND_UNSIGNED, MAX_TERM_WIDTH, fibers)?;
+    let c = constant(in ctx, KIND_UNSIGNED, MAX_TERM_WIDTH, cell)?;
+    let m = constant(in ctx, KIND_UNSIGNED, MAX_TERM_WIDTH, pool)?;
+    let need = binary(inout ctx, Op::TermMul, in n, in c)?;
+    let goal = binary(inout ctx, Op::TermLe, in need, in m)?;
+    Option::Some(prove(inout ctx, in goal) == PROVED)
+}
+
+// `Pulse::with_escrow_pool(N, fibers, worker)` runs its fibers at once,
+// so each may detach up to the worker's ceilings. Their escrow cells
+// come from the pool, so fibers times the worker's EscrowMem must fit in
+// N; the reaper grades still reach the caller, once per fiber.
+fn escrow_pool(in a: Ast, inout p: Proof, f: FnNode, x: ExprNode) {
+    let worker = expr_at(in a, arg(in a, x.c, POOL_WORKER_ARG).expr);
+    let fibers = literal_word(in a, arg(in a, x.c, POOL_FIBERS_ARG).expr);
+    let pool = literal_word(in a, arg(in a, x.c, POOL_BYTES_ARG).expr);
+    let g = if worker.kind == EX_NAME {
+        function(in a, worker.a)
+    } else {
+        Option::None
+    };
+    if let Option::Some(n) = fibers {
+        if let Option::Some(size) = pool {
+            if let Option::Some(w) = g {
+                let cell = ceiling(in a, w.effects, in ESCROW_MEM);
+                if !pool_fits(n, cell, size) {
+                    fail(inout p, x, GateReason::PoolExceeded(n, cell, size));
+                    return;
+                }
+                if reaps(in a, w.effects) {
+                    charge(in a, inout p, x, f, 0, w.effects, n, true);
+                }
+                return;
+            }
+        }
+    }
+    fail(inout p, x, GateReason::PoolUnknown);
 }
 
 fn bind_ticket(in a: Ast, inout p: Proof, id: u32, binding: u32, owner: u32, bytes: u64) {
@@ -559,15 +674,16 @@ fn call(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
     } else {
         none()
     };
+    if name_is(in a, name, in PULSE_ESCROW_POOL) {
+        escrow_pool(in a, inout p, f, x);
+    }
     let mut params = 0;
     let mut owner = none();
     if let Option::Some(g) = function(in a, name) {
         params = g.params;
         owner = type_name(in a, g.result);
-        let mem = ceiling(in a, g.effects, in ESCROW_MEM);
-        let io = ceiling(in a, g.effects, in IO_REAP);
-        if mem != 0 || io != 0 {
-            charge(in a, inout p, x, f, 0, mem, io);
+        if ceiling(in a, g.effects, in ESCROW_MEM) != 0 || reaps(in a, g.effects) {
+            charge(in a, inout p, x, f, 0, g.effects, 1, false);
         }
     } else {
         walk(in a, inout p, f, x.a, none());
@@ -1531,7 +1647,7 @@ fn sole_callee(in a: Ast, tail: u32, effect: u32) -> Option[u32] {
             let e = a.effect_nodes.at(widen_u64(list_at(in a, row.instances, j)))?;
             if e.name == effect && list_len(in a, e.args) == 0 {
                 forwards = true;
-            } else if !name_is(in a, e.name, in ESCROW_MEM) && !name_is(in a, e.name, in IO_REAP) {
+            } else if !quarantine_name(in a, e.name) {
                 return Option::None;
             }
         }
@@ -1777,7 +1893,7 @@ fn lower_segment(
                 return;
             }
             walk(in a, inout p, f, x.a, none());
-            charge(in a, inout p, x, f, floor, 0, 0);
+            charge(in a, inout p, x, f, floor, none(), 1, false);
             walk(in a, inout p, f, op.body, none());
             let cut = Cut {
                 floor,
@@ -1838,7 +1954,7 @@ fn lower_segment(
                     let state = fresh(inout p, EX_NAME, initial.a, none(), none());
                     before.push(let_stmt(inout p, list_at(in a, op.pats, n), none(), state));
                 }
-                charge(in a, inout p, x, f, floor, 0, 0);
+                charge(in a, inout p, x, f, floor, none(), 1, false);
                 walk(in a, inout p, f, op.body, none());
                 let mut cut = Cut {
                     floor,
@@ -2043,7 +2159,7 @@ fn discharge(in a: Ast, inout p: Proof) {
             for j in 0..list_len(in a, row.instances) {
                 let id = list_at(in a, row.instances, j);
                 if let Option::Some(e) = a.effect_nodes.at(widen_u64(id)) {
-                    if name_is(in a, e.name, in ESCROW_MEM) || name_is(in a, e.name, in IO_REAP) {
+                    if quarantine_name(in a, e.name) {
                         let grade = list_at(in a, e.args, 0);
                         if type_name(in a, grade) == symbol(in a, in BOUNDED_EFFECT_GRADE_NAME) {
                             p.ast.types.set(
@@ -2146,6 +2262,110 @@ fn elaborate_mode(in a: Ast, after: u64, check_only: bool, native: bool) -> Fiss
     if !grades && !relevant(in a) {
         return Fission::FissionOrdinary;
     }
+    if tail_suspension(in a) {
+        let mut source = String::new();
+        let anchored = anchor_tails(in a, inout source);
+        return elaborate_ast(in anchored, after, check_only, native);
+    }
+    elaborate_ast(in a, after, check_only, native)
+}
+
+// The handled operation a projecting handler suspends at its body's tail,
+// where no statement exists to cut the continuation at.
+fn tail_operation(in a: Ast, h: ExprNode) -> bool {
+    if h.kind != EX_HANDLE || list_len(in a, h.e) != PAIR {
+        return false;
+    }
+    let body = expr_at(in a, h.d);
+    if body.kind != EX_BLOCK || body.b == none() {
+        return false;
+    }
+    let op = clause(in a, h.e, 1);
+    let tail = expr_at(in a, body.b);
+    let callee = expr_at(in a, tail.a);
+    if tail.kind != EX_CALL || callee.kind != EX_NAME || !projects(in a, op) {
+        return false;
+    }
+    if let Option::Some(_) = operation(in a, h.a, op.name, callee.a) {
+        return true;
+    }
+    false
+}
+
+fn tail_suspension(in a: Ast) -> bool {
+    for i in 0..a.exprs.len() {
+        if tail_operation(in a, expr_at(in a, n32(i))) {
+            return true;
+        }
+    }
+    false
+}
+
+// Name a tail suspension's result, `{ s; op() }` to `{ s; let r = op(); r }`,
+// so the segment lowering cuts at a statement like any other suspension.
+fn anchor_tails(in a: Ast, inout scratch: String) -> Ast {
+    let mut t = ast_clone_in_heap(in a, inout scratch);
+    for i in 0..a.exprs.len() {
+        let h = expr_at(in a, n32(i));
+        if !tail_operation(in a, h) {
+            continue;
+        }
+        let body = expr_at(in a, h.d);
+        let tail = expr_at(in a, body.b);
+        let mut text = String::new();
+        text.push_str(in TAIL_RESULT);
+        push_decimal(inout text, i);
+        let name = t.names.intern(in text.as_str()).id();
+        let pat = t.pats
+            .alloc(PatNode {
+                kind: BIND,
+                start: tail.start,
+                end: tail.end,
+                a: name,
+                b: none(),
+                c: none()
+            })
+            .raw();
+        let stmt = t.stmts
+            .alloc(StmtNode { kind: LET, pat, ty: none(), value: body.b, mutable: false })
+            .raw();
+        let count = list_len(in a, body.a);
+        let first = n32(t.pool.len());
+        for j in 0..count {
+            t.pool.push(list_at(in a, body.a, j));
+        }
+        t.pool.push(stmt);
+        let list = t.lists.alloc(ListRef { first, len: n32(count) +% 1 }).raw();
+        let result = t.exprs
+            .alloc(ExprNode {
+                kind: EX_NAME,
+                start: tail.end,
+                end: tail.end +% 1,
+                a: name,
+                b: none(),
+                c: none(),
+                d: none(),
+                e: none()
+            })
+            .raw();
+        t.exprs.set(
+            idx_from_raw[ExprNode](h.d),
+            ExprNode {
+                kind: EX_BLOCK,
+                start: body.start,
+                end: body.end,
+                a: list,
+                b: result,
+                c: none(),
+                d: none(),
+                e: none()
+            }
+        );
+    }
+    t
+}
+
+fn elaborate_ast(in a: Ast, after: u64, check_only: bool, native: bool) -> Fission {
     let mut scratch = String::new();
     let mut p = Proof {
         ast: ast_clone_in_heap(in a, inout scratch),

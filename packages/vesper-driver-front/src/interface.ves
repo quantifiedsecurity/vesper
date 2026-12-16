@@ -25,6 +25,13 @@ const T_TUPLE: u64 = 1;
 const T_FUNCTION: u64 = 2;
 const T_ROW: u64 = 3;
 
+// Builtin meters export under `std/core`, like `Fail`.
+const BUILTIN_PACKAGE: Str = "std/core";
+const EFFECT_PATH: Str = "::effect::";
+const DIGIT_ZERO: u64 = 48;
+const DIGIT_NINE: u64 = 57;
+const DECIMAL_RADIX: u64 = 10;
+
 const E_ADT: u64 = 0;
 const E_EFFECT: u64 = 1;
 const E_TRAIT: u64 = 2;
@@ -160,14 +167,74 @@ fn mode_name(m: u64) -> Str {
     }
 }
 
+// The stream's pass numbers (`TyPass`): 0 in, 1 inout, 2 sink, 4 escrow.
+const PASS_IN: u64 = 0;
+const PASS_INOUT: u64 = 1;
+const PASS_ESCROW: u64 = 4;
+
 fn pass_name(p: u64) -> Str {
-    if p == 0 {
+    if p == PASS_IN {
         "in"
-    } else if p == 1 {
+    } else if p == PASS_INOUT {
         "inout"
+    } else if p == PASS_ESCROW {
+        "escrow"
     } else {
         "sink"
     }
+}
+
+// The grade types a builtin meter's single argument names (@vesper/ast).
+const BOUNDED_GRADE: Str = "$effect_grade_bounded";
+const EQUALITY_GRADE: Str = "$effect_grade_equality";
+const EXACT_GRADE: Str = "$effect_grade_exact";
+const GRADE_UPPER_BOUND: Str = "upper_bound";
+const GRADE_EXACT: Str = "exact";
+
+// A builtin meter (`Stack`, `Fuel`, `EscrowMem`, `IoReap`, ...) declares no
+// effect: its one argument is its grade. The collector spells a literal
+// grade value as a named type of its decimal digits.
+copy struct Meter {
+    graded: bool,
+    exact: bool,
+    has_ceiling: bool,
+    ceiling: u64
+}
+
+// The meter whose arguments start at `p` (their count), if they are one grade.
+fn meter(in b: Slice[u8], p: u64) -> Meter {
+    let none_meter = Meter { graded: false, exact: false, has_ceiling: false, ceiling: 0 };
+    let mut q = p;
+    if num(in b, inout q) != 1 || num(in b, inout q) != T_NAMED {
+        return none_meter;
+    }
+    let (s, l) = text(in b, inout q);
+    let bounded = is_name(in b, s, l, BOUNDED_GRADE);
+    if !bounded && !is_name(in b, s, l, EQUALITY_GRADE) && !is_name(in b, s, l, EXACT_GRADE) {
+        return none_meter;
+    }
+    if num(in b, inout q) != 1 {
+        return none_meter;
+    }
+    let mut m = Meter { graded: true, exact: !bounded, has_ceiling: false, ceiling: 0 };
+    if num(in b, inout q) != T_NAMED {
+        return m;
+    }
+    let (ds, dl) = text(in b, inout q);
+    if dl == 0 {
+        return m;
+    }
+    let mut v: u64 = 0;
+    for i in 0..dl {
+        let c = byte_at(in b, ds +% i);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return m;
+        }
+        v = v *% DECIMAL_RADIX +% (c -% DIGIT_ZERO);
+    }
+    m.has_ceiling = true;
+    m.ceiling = v;
+    m
 }
 
 fn resumption_name(linear: bool) -> Str {
@@ -783,7 +850,14 @@ fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64) -> Str {
         let (s, l) = text(in b, inout q);
         let e = eff_find(in b, in x, s, l);
         if e == NONE {
-            return "unresolved effect declaration";
+            if !meter(in b, q).graded {
+                return "unresolved effect declaration";
+            }
+            let args = num(in b, inout q);
+            for _ in 0..args {
+                skip_ty(in b, inout q);
+            }
+            continue;
         }
         let args = num(in b, inout q);
         if word(in x.eff_generics, e) != args {
@@ -812,25 +886,49 @@ fn effects(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
     let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut args_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut linear: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut meters: ChunkSeq[Meter] = ChunkSeq::new[Meter]();
     let n = num(in b, inout p);
     for _ in 0..n {
         num(in b, inout p);
         let (s, l) = text(in b, inout p);
         let e = eff_find(in b, in x, s, l);
-        linear.push(word(in x.eff_linear, e));
+        let m = if e == NONE {
+            meter(in b, p)
+        } else {
+            Meter { graded: false, exact: false, has_ceiling: false, ceiling: 0 }
+        };
+        meters.push(m);
+        // A meter never aborts the computation it measures.
+        linear.push(
+            if m.graded {
+                1
+            } else {
+                word(in x.eff_linear, e)
+            }
+        );
         args_at.push(p);
         let args = num(in b, inout p);
         // The identity: the effect and the compact JSON of the arguments.
         let start = pool.len();
         ids.push(start);
-        put_id(inout pool, in b, in x, "effect", s, l);
+        if m.graded {
+            pool.extend(in BUILTIN_PACKAGE.as_bytes());
+            pool.extend(in EFFECT_PATH.as_bytes());
+            pool.extend(in b[s..s +% l]);
+        } else {
+            put_id(inout pool, in b, in x, "effect", s, l);
+        }
         ids.push(pool.len());
         pool.push(58);
         let mut c = writer(false);
         begin_array(inout c);
         for _ in 0..args {
-            elem(inout c);
-            ty(inout c, in b, in x, inout p, gp);
+            if m.graded {
+                skip_ty(in b, inout p);
+            } else {
+                elem(inout c);
+                ty(inout c, in b, in x, inout p, gp);
+            }
         }
         end_array(inout c);
         pool.extend(in c.r#out.as_slice());
@@ -856,14 +954,36 @@ fn effects(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
         bytes_value(inout j, in pool.as_slice(), id_start, wrapping_sub(id_end, id_start));
         key(inout j, "arguments");
         begin_array(inout j);
+        let m = meters
+            .try_get(i)
+            .unwrap_or(Meter { graded: false, exact: false, has_ceiling: false, ceiling: 0 });
         let mut q = word(in args_at, i);
         let args = num(in b, inout q);
-        for _ in 0..args {
-            elem(inout j);
-            ty(inout j, in b, in x, inout q, gp);
+        if !m.graded {
+            for _ in 0..args {
+                elem(inout j);
+                ty(inout j, in b, in x, inout q, gp);
+            }
         }
         end_array(inout j);
         member(inout j, "resumption", resumption_name(word(in linear, i) == 1));
+        if m.graded {
+            key(inout j, "ceiling");
+            if m.has_ceiling {
+                write_u64(inout j.r#out, m.ceiling);
+            } else {
+                j.r#out.extend(in "null".as_bytes());
+            }
+            member(
+                inout j,
+                "grade_relation",
+                if m.exact {
+                    GRADE_EXACT
+                } else {
+                    GRADE_UPPER_BOUND
+                }
+            );
+        }
         end_object(inout j);
     }
     end_array(inout j);

@@ -1,0 +1,69 @@
+// A disk read and an RDMA window are live across one suspension. Each
+// reaper grade keeps its own ceiling, so one operation of each fits
+// IoReap @<= 1 and RdmaReap @<= 1, while both loans add to EscrowMem.
+effect Checkpoint {
+    fn poll() -> u64;
+}
+
+linear struct ReadTicket {
+    sqe: u64,
+    reap(sink self, escrow page: u64) eff [IoReap @<= 1] {
+        let ReadTicket { sqe } = self;
+    }
+}
+
+linear struct WindowTicket {
+    rkey: u64,
+    reap(sink self, escrow window: u64) eff [RdmaReap @<= 1] {
+        let WindowTicket { rkey } = self;
+    }
+}
+
+fn submit(escrow page: u64) -> ReadTicket {
+    ReadTicket { sqe: 3 }
+}
+
+fn bind(escrow window: u64) -> WindowTicket {
+    WindowTicket { rkey: 4 }
+}
+
+fn read(sink ticket: ReadTicket, escrow page: u64) -> u64 {
+    let ReadTicket { sqe } = ticket;
+    sqe
+}
+
+fn ack(sink ticket: WindowTicket, escrow window: u64) -> u64 {
+    let WindowTicket { rkey } = ticket;
+    rkey
+}
+
+fn example(cancel: bool) -> u64 eff [IoReap @<= 1, RdmaReap @<= 1, EscrowMem @<= 16] {
+    handle Checkpoint in {
+        let page = 0u64;
+        let disk = submit(escrow page);
+        let window = 1u64;
+        let rdma = bind(escrow window);
+        let value = Checkpoint::poll();
+        let quorum = ack(sink rdma, escrow window);
+        read(sink disk, escrow page) +% quorum +% value
+    } with {
+        return value => value,
+        poll(k) => if cancel {
+            k.reap();
+            0u64
+        } else {
+            k.resume(35u64)
+        },
+    }
+}
+
+fn main() -> u64 eff [IoReap @<= 1, RdmaReap @<= 1, EscrowMem @<= 16] {
+    example(true) +% example(false)
+}
+
+test {
+    @test
+    fn mixed_reapers() -> bool eff [IoReap @<= 1, RdmaReap @<= 1, EscrowMem @<= 16] {
+        main() == 42
+    }
+}
