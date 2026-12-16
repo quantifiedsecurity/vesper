@@ -536,6 +536,25 @@ fn literal_pattern_refinements_pin_one_value() {
 }
 
 #[test]
+fn or_patterns_name_a_set_of_values() {
+    let source = |param: &str, call: &str| {
+        format!("fn f(x: {param}) -> u8 {{ 1 }} fn main() -> u8 {{ f({call}) }}")
+    };
+    accept(&source("u8 is 1 | 3 | 5..=9", "3"));
+    accept(&source("u8 is 1 | 3 | 5..=9", "7"));
+    reject(&source("u8 is 1 | 3 | 5..=9", "4"));
+    // A result refinement is proved on every path.
+    accept(
+        "fn pick(c: u8) -> u8 is 2 | 4 { if c > 0 { 2 } else { 4 } } fn main() -> u8 { pick(1) }",
+    );
+    reject(
+        "fn pick(c: u8) -> u8 is 2 | 4 { if c > 0 { 2 } else { 5 } } fn main() -> u8 { pick(1) }",
+    );
+    // `|` still closes closure parameters.
+    declines("fn main() -> u8 { let g = |x: u8 is 1..=3| x; 1 }");
+}
+
+#[test]
 fn assigning_a_refined_field_proves_its_predicate() {
     let body = |statements: &str| {
         format!("{CELL} fn main() -> u8 {{ let mut c = Cell {{ a: 3, b: 0 }}; {statements} c.a }}")

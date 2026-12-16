@@ -230,12 +230,17 @@ ones above. `refine_surface.ves` runs on a clone before the refinement gate:
   satisfies the callee's own postcondition, and that must imply the field's
   predicate.
 - An integer literal pattern (`x: u8 is 5`, `i8 is -3`) is the predicate
-  `v == 5`. Boolean, constructor and or-patterns stay unsupported.
+  `v == 5`. An or-pattern (`u8 is 1 | 3 | 5..=9`) is the disjunction of its
+  alternatives' predicates; each alternative is a literal or a range. In
+  closure parameters `|` still closes the parameter list, so write the
+  refinement on a `let` or a named function there. Boolean, tuple, wildcard
+  and constructor patterns stay unsupported: they need the prover to model
+  discriminants and tuple components.
 
 `ensures` is not rewritten: `@vesper/verify-source` reads `requires` and
 `ensures` from the signature, proves them (the result is `result`, the entry
-value `old(x)`) and erases them before the checker runs. Non-literal pattern
-refinements are not implemented.
+value `old(x)`) and erases them before the checker runs. Pattern refinements over tuples,
+constructors, booleans and `_` are not implemented.
 
 ## Index typestate
 
