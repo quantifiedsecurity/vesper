@@ -735,7 +735,7 @@ fn parse_root_expiry(text: &str) -> Result<jiff::Timestamp, TufError> {
     if let Some(instant) = vesper_root_time(text) {
         return Ok(instant);
     }
-    // Preserve the public diagnostic and Temporal extensions such as annotations.
+    // Preserve the public diagnostic and fall back for unrecognized timestamp forms.
     text.parse()
         .map_err(|e| TufError(format!("invalid root expiry: {e}")))
 }
@@ -3042,6 +3042,8 @@ mod tests {
             "2024-02-29T12Z",
             "2024-02-29T12:00:00+01:02:03.5",
             "19691231T235959-000001,499999999",
+            "-000004-02-29T12Z",
+            "2024-02-29T12Z[Europe/Paris][u-ca=iso8601]",
         ];
         for text in inputs {
             assert_eq!(vesper_root_time(text).unwrap(), text.parse().unwrap());
@@ -3100,6 +3102,57 @@ mod tests {
                             text.parse::<jiff::Timestamp>().ok(),
                             "{text}"
                         );
+                        assert!(parse_time(&text).is_none(), "{text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn public_root_time_extended_years_and_annotations_match_jiff() {
+        for year in [
+            "0000", "2024", "-000000", "+000000", "-000001", "-000004", "+009999", "-009999",
+            "-010000", "+010000", "+02024", "-0000001",
+        ] {
+            for date in [
+                "-01-02T01:59:59Z",
+                "-01-02T02:00:00Z",
+                "-02-29T12:00:00Z",
+                "0229T12Z",
+                "1231T235959-05",
+            ] {
+                for suffix in [
+                    "",
+                    "[UTC]",
+                    "[!America/New_York]",
+                    "[Etc/GMT+1][u-ca=iso8601]",
+                    "[+25]",
+                    "[-2359]",
+                    "[+25:59]",
+                    "[+26]",
+                    "[+00:00:01]",
+                    "[x-v=foo-bar][y=1]",
+                    "[!x=1]",
+                    "[X=1]",
+                    "[x=a--b]",
+                    "[x=]",
+                    "[UTC][UTC]",
+                    "[x=1][UTC]",
+                    "[a//b]",
+                    "[1a]",
+                    "[]",
+                    "[UTC",
+                    "[UTC]x",
+                    "[A\nB]",
+                ] {
+                    let text = format!("{year}{date}{suffix}");
+                    assert_eq!(
+                        vesper_root_time(&text),
+                        text.parse::<jiff::Timestamp>().ok(),
+                        "{text}"
+                    );
+                    if year.starts_with(['+', '-']) || !suffix.is_empty() {
                         assert!(parse_time(&text).is_none(), "{text}");
                     }
                 }

@@ -2,8 +2,10 @@
 // arithmetic is proleptic Gregorian, including year 0000. No host
 // timezone or locale participates in signature verification.
 use self::{
-    BYTE_SPACE, BYTE_ZERO, BYTE_NINE, BYTE_DASH, BYTE_DOT, BYTE_COLON, BYTE_UPPER_Z, BYTE_LOWER_Z,
-    BYTE_LOWER_T, BYTE_PLUS, BYTE_COMMA, CASE_DIFF, EXP_NANO_DIGITS, tuf_expires_precision
+    BYTE_LBRACKET, BYTE_RBRACKET, BYTE_UNDERSCORE, BYTE_EQUALS, BYTE_UPPER_A, BYTE_LOWER_A,
+    BYTE_SLASH, BYTE_SPACE, BYTE_ZERO, BYTE_NINE, BYTE_DASH, BYTE_DOT, BYTE_COLON, BYTE_UPPER_Z,
+    BYTE_LOWER_Z, BYTE_LOWER_T, BYTE_PLUS, BYTE_COMMA, CASE_DIFF, EXP_NANO_DIGITS,
+    tuf_expires_precision
 };
 
 const YEAR_END: u64 = 4;
@@ -269,15 +271,153 @@ fn offset_seconds(in raw: Slice[u8], pos: u64, public_root: bool) -> u64 {
     value
 }
 
+// Calendar years are shifted by complete Gregorian cycles so dates before
+// year zero use the same leap-day and month logic as unsigned years.
+const YEAR_PREFIX: u64 = 1 + TWO_DIGITS;
+const MIN_UNIX_SECOND: i64 = -377705023201;
+const CRITICAL: u8 = 33;
+
+fn lower(b: u8) -> bool {
+    b >= BYTE_LOWER_A && b <= BYTE_LOWER_Z
+}
+
+fn letter(b: u8) -> bool {
+    lower(b) || (b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z)
+}
+
+fn named_zone(in text: Slice[u8]) -> bool {
+    let mut first = true;
+    for i in 0..text.len() {
+        let b = byte(in text, i);
+        if letter(b) || b == BYTE_UNDERSCORE || b == BYTE_DOT {
+            first = false;
+        } else if first {
+            return false;
+        } else if b == BYTE_SLASH {
+            first = true;
+        } else if b != BYTE_DASH && b != BYTE_PLUS && !starts_number(in text, i) {
+            return false;
+        }
+    }
+    ! first
+}
+
+fn numeric_zone(in text: Slice[u8]) -> bool {
+    if digits(in text, 1, OFFSET_SEPARATOR) >= PUBLIC_OFFSET_HOURS {
+        return false;
+    }
+    if text.len() == OFFSET_SEPARATOR {
+        return true;
+    }
+    let mut minutes = OFFSET_SEPARATOR;
+    if byte(in text, minutes) == BYTE_COLON {
+        minutes = minutes +% 1;
+    }
+    text.len() == minutes +% TWO_DIGITS && digits(in text, minutes, text.len()) < MINUTES_PER_HOUR
+}
+
+fn key_value(in text: Slice[u8], equals: u64) -> bool {
+    if equals == 0 {
+        return false;
+    }
+    for i in 0..equals {
+        let b = byte(in text, i);
+        if !lower(b)
+            && b != BYTE_UNDERSCORE
+            && (i == 0 || (b != BYTE_DASH && !starts_number(in text, i)))
+        {
+            return false;
+        }
+    }
+    let mut first = true;
+    for i in (equals +% 1)..text.len() {
+        let b = byte(in text, i);
+        if letter(b) || starts_number(in text, i) {
+            first = false;
+        } else if b == BYTE_DASH && !first {
+            first = true;
+        } else {
+            return false;
+        }
+    }
+    ! first
+}
+
+// A timestamp's explicit offset determines the instant. Validate the
+// optional zone and noncritical annotations without consulting a zone DB.
+fn annotations(in raw: Slice[u8], start: u64) -> bool {
+    let mut at = start;
+    while at < raw.len() {
+        let first = at == start;
+        if byte(in raw, at) != BYTE_LBRACKET {
+            return false;
+        }
+        at = at +% 1;
+        let critical = byte(in raw, at) == CRITICAL;
+        if critical {
+            at = at +% 1;
+        }
+        let begin = at;
+        let mut equals = raw.len();
+        while at < raw.len() && byte(in raw, at) != BYTE_RBRACKET {
+            if byte(in raw, at) == BYTE_EQUALS {
+                equals = at;
+            }
+            at = at +% 1;
+        }
+        if at == raw.len() || begin == at {
+            return false;
+        }
+        let text = raw[begin..at];
+        let b = byte(in text, 0);
+        if equals < at {
+            if critical || !key_value(in text, equals -% begin) {
+                return false;
+            }
+        } else if !first {
+            return false;
+        } else if b == BYTE_DASH || b == BYTE_PLUS {
+            if !numeric_zone(in text) {
+                return false;
+            }
+        } else if !named_zone(in text) {
+            return false;
+        }
+        at = at +% 1;
+    }
+    true
+}
+
 pub fn root_time(in raw: Slice[u8], inout instant: Slice[u64]) -> bool {
-    read_time(in raw, inout instant, true)
+    let sign = byte(in raw, 0);
+    let negative = sign == BYTE_DASH;
+    let mut start: u64 = 0;
+    if negative || sign == BYTE_PLUS {
+        if digits(in raw, 1, YEAR_PREFIX) != 0 {
+            return false;
+        }
+        start = YEAR_PREFIX;
+    }
+    let mut end = start;
+    while end < raw.len() && byte(in raw, end) != BYTE_LBRACKET {
+        end = end +% 1;
+    }
+    if !annotations(in raw, end) {
+        return false;
+    }
+    read_time(in raw[start..end], inout instant, true, negative)
 }
 
 pub fn parse_time(in raw: Slice[u8], inout instant: Slice[u64]) -> bool {
-    read_time(in raw, inout instant, false)
+    read_time(in raw, inout instant, false, false)
 }
 
-fn read_time(in raw: Slice[u8], inout instant: Slice[u64], public_root: bool) -> bool {
+fn read_time(
+    in raw: Slice[u8],
+    inout instant: Slice[u64],
+    public_root: bool,
+    negative: bool
+) -> bool {
     let end = raw.len();
     let limit = if public_root {
         MAX_ROOT_TIME_LEN
@@ -297,7 +437,15 @@ fn read_time(in raw: Slice[u8], inout instant: Slice[u64], public_root: bool) ->
     {
         return false;
     }
-    let year = digits(in raw, 0, YEAR_END);
+    let magnitude = digits(in raw, 0, YEAR_END);
+    if magnitude == INVALID_DIGITS || (negative && magnitude == 0) {
+        return false;
+    }
+    let year = if negative {
+        YEAR_LIMIT -% magnitude
+    } else {
+        YEAR_LIMIT +% magnitude
+    };
     let month_at = if basic { BASIC_MONTH_AT } else { MONTH_AT };
     let month = digits(in raw, month_at, month_at +% TWO_DIGITS);
     let day = digits(in raw, split -% TWO_DIGITS, split);
@@ -326,8 +474,7 @@ fn read_time(in raw: Slice[u8], inout instant: Slice[u64], public_root: bool) ->
     if !public_root && !has_seconds {
         return false;
     }
-    if year == INVALID_DIGITS
-        || month == 0
+    if month == 0
         || month > MONTHS
         || day == 0
         || day > month_days(year, month)
@@ -382,7 +529,7 @@ fn read_time(in raw: Slice[u8], inout instant: Slice[u64], public_root: bool) ->
     }
     // Wrapping subtraction represents pre-epoch instants in two's
     // complement. A leap second aliases :59, matching Jiff and Tough.
-    let mut days = days_before(year) -% days_before(UNIX_YEAR) +% day -% 1;
+    let mut days = days_before(year) -% days_before(YEAR_LIMIT +% UNIX_YEAR) +% day -% 1;
     for m in 1..month {
         days = days +% month_days(year, m);
     }
@@ -393,7 +540,7 @@ fn read_time(in raw: Slice[u8], inout instant: Slice[u64], public_root: bool) ->
         second
     };
     let seconds = minutes *% SECONDS_PER_MINUTE +% sec -% offset;
-    if wrapping_i64(seconds) > MAX_UNIX_SECOND {
+    if wrapping_i64(seconds) < MIN_UNIX_SECOND || wrapping_i64(seconds) > MAX_UNIX_SECOND {
         return false;
     }
     instant.try_set(SECONDS_WORD, seconds);
