@@ -14,6 +14,7 @@ use @vesper/check-data::types::{TyPass};
 use @vesper/ast::lower::{fold_integer_suffix_kind};
 use @vesper/check-collect::regions::{region_block};
 use self::gate_diagnostic::{GateDiagnostic, needs_contract_check};
+use self::refine_surface::{refine_surface};
 use self::refinements::{check_refinements};
 use @vesper/check-data::names::{REGION_CHECKPOINT, REGION_REWIND, REGION_COMMIT};
 use self::unknown_types::{EX_HANDLE, effect_at};
@@ -975,9 +976,7 @@ fn unrefined_type(in a: Ast, ty: u32) -> u32 {
     base(in a, resolve(in a, base(in a, ty)))
 }
 
-// A refinement wrapper, and the one an `Option` payload carries: the proof covers both. A
-// refinement anywhere else (a struct field, another generic's argument) stays, so the ordinary
-// check still refuses it.
+// A refinement wrapper, and the one an `Option` payload carries: the proof covers both.
 fn erase_type(in a: Ast, inout erased: Ast, ty: u32) {
     erase_subset(in a, inout erased, ty);
     let payload = option_payload(in a, ty);
@@ -1045,6 +1044,11 @@ fn expand_aliases(in a: Ast, inout erased: Ast) {
             erase_type(in a, inout erased, alias.ty);
         }
     }
+    // `refinements_placed` left a refinement only where a proof read it (an
+    // `Option` payload, a struct field), so the arena visit drops the rest.
+    for i in 0..a.types.len() {
+        erase_subset(in a, inout erased, n32(i));
+    }
     // The erased copy is read, not the original: a strong update's parameter
     // node was just overwritten with a copy of its `before` type.
     for i in 0..erased.types.len() {
@@ -1076,6 +1080,15 @@ pub enum ErasedContracts {
 // erased to the types and signatures the lowering knows, once the solver has
 // proved every obligation, as the checker's later passes see it (#8150).
 pub fn erased_contracts(in ast: Ast) -> ErasedContracts {
+    // `where` predicates and `is` ranges become subset refinements first, as
+    // they do before the checker's gates (#8152).
+    match refine_surface(in ast) {
+        Option::Some(rewritten) => erased_surface(in rewritten),
+        Option::None => erased_surface(in ast),
+    }
+}
+
+fn erased_surface(in ast: Ast) -> ErasedContracts {
     let mut gate: Option[GateDiagnostic] = Option::None;
     if !check_refinements(in ast, inout gate) {
         return ErasedContracts::NoContracts;

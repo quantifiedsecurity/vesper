@@ -320,6 +320,42 @@ fn where_may_follow_a_binder_named_like_its_own_parameter() {
     );
 }
 
+/// `vesper run` prints `expected`: the checker proved the contracts and the
+/// lowering reads plain types.
+fn runs_to(source: &str, expected: &str) {
+    let source = Source::new(source);
+    let out = support::vesper()
+        .arg("run")
+        .arg(&source.path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+}
+
+#[test]
+fn refined_programs_run() {
+    runs_to(HALF, "5");
+    runs_to(PORT, "80");
+    runs_to(WIDTHS, "3");
+    runs_to("fn main() -> u8 { let a: u8 is 1..=9 = 7; a }", "7");
+    runs_to(
+        "fn pick(a: u8, b: u8) -> u8 where a < b, b < 10 { b }
+        fn main() -> u8 { pick(1, 2) }",
+        "2",
+    );
+    runs_to(
+        "type Small = { v: u8 | v < 10 };
+        fn bump(inout x: Small ~> { v: u8 | v == x +% 1 }) { x = x +% 1; }
+        fn main() -> u8 { let mut x: u8 = 4; bump(inout x); x }",
+        "5",
+    );
+}
+
 #[test]
 fn generic_parameters_that_spell_an_alias_are_never_expanded() {
     let (ok, _) = Source::new(
@@ -374,4 +410,84 @@ fn range_bases_may_be_plain_aliases() {
     };
     accept(&source("f(3)"));
     reject(&source("f(30)"));
+}
+
+#[test]
+fn refined_programs_emit_ir() {
+    let source = Source::new(HALF);
+    let out = support::vesper()
+        .args(["emit", "--emit", "ir"])
+        .arg(&source.path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+const CELL: &str = "struct Cell { a: u8 is 1..=9, b: u8 }";
+
+#[test]
+fn field_refinements_are_proved_where_a_struct_is_built() {
+    accept(&format!(
+        "{CELL} fn main() -> u8 {{ let c = Cell {{ a: 3, b: 7 }}; c.b }}"
+    ));
+    reject(&format!(
+        "{CELL} fn main() -> u8 {{ let c = Cell {{ a: 12, b: 7 }}; c.b }}"
+    ));
+    reject(&format!(
+        "{CELL} fn mk(n: u8) -> Cell {{ Cell {{ a: n, b: 0 }} }} fn main() -> u8 {{ mk(4).b }}"
+    ));
+    accept(&format!(
+        "{CELL} fn mk(n: u8) -> Cell where n > 0, n < 10 {{ Cell {{ a: n, b: 0 }} }}
+        fn main() -> u8 {{ let c = mk(4); c.b }}"
+    ));
+}
+
+#[test]
+fn field_refinements_are_facts_about_struct_values_from_outside() {
+    accept(&format!(
+        "{CELL} fn pick(c: Cell) -> u8 is 1..=9 {{ c.a }} fn main() -> u8 {{ 1 }}"
+    ));
+    reject(&format!(
+        "{CELL} fn pick(c: Cell) -> u8 is 1..=5 {{ c.a }} fn main() -> u8 {{ 1 }}"
+    ));
+    // Nested structs and subset-written fields carry their predicates too.
+    accept(
+        "struct Pair { lo: { v: u8 | v < 10 }, hi: u8 is 10..=20 }
+        struct Wide { p: Pair, k: u8 }
+        fn top(w: Wide) -> u8 is 10..=20 { w.p.hi }
+        fn main() -> u8 { top(Wide { p: Pair { lo: 2, hi: 12 }, k: 1 }) }",
+    );
+    reject(
+        "struct Pair { lo: { v: u8 | v < 10 }, hi: u8 is 10..=20 }
+        fn main() -> u8 { let p = Pair { lo: 2, hi: 25 }; p.lo }",
+    );
+}
+
+#[test]
+fn programs_with_refined_fields_run() {
+    runs_to(
+        "struct Pair { lo: u8 is 1..=9, hi: u8 }
+        fn main() -> u8 { let p = Pair { lo: 4, hi: 5 }; p.lo +% p.hi }",
+        "9",
+    );
+}
+
+#[test]
+fn rewritten_surface_forms_run_beside_struct_literals() {
+    // The module is erased once on its way to lowering: a second pass over
+    // the erased copy would find no contract left and refuse it.
+    runs_to(
+        "struct Cell { a: u8, b: u8 }
+        fn bounded(n: u8) -> u8 where n < 10 { n }
+        fn ranged(n: u8 is 1..=9) -> u8 { n }
+        fn main() -> u8 {
+            let c = Cell { a: 4, b: 3 };
+            bounded(c.a) +% ranged(c.b)
+        }",
+        "7",
+    );
 }

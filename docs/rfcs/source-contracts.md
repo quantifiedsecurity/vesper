@@ -218,6 +218,12 @@ ones above. `refine_surface.ves` runs on a clone before the refinement gate:
   every natively built target today) and module constants with an integer
   value (`const MAX_LEN: u64 = 4096;`), including as range bounds
   (`n: usize is 1..=MAX_LEN`).
+- A struct field may carry a predicate (`struct Cell { a: u8 is 1..=9, b: u8 }`
+  or `{ v: u8 | v < 10 }`). The predicate is the struct's invariant: a struct
+  literal proves it for each field, and a parameter, `inout` argument or call
+  result of the struct type assumes it. Assigning to a field, or passing a
+  field as an `inout` argument, still declines in a module that has a refined
+  field, because the prover does not yet know the declared type of the place.
 
 `ensures` is not rewritten: `@vesper/verify-source` reads `requires` and
 `ensures` from the signature, proves them (the result is `result`, the entry

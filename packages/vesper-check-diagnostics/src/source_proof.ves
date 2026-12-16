@@ -499,8 +499,10 @@ fn product_type(in a: Ast, ty: u32, depth: u64, inout budget: u64) -> bool {
         if s == none() {
             return false;
         }
-        // A refined element has a predicate this model would drop.
-        if refined_type(in a, s) {
+        // A refined tuple or array element has a predicate this model would
+        // drop. A struct field's predicate is proved where the struct is built
+        // and assumed wherever a struct value comes from outside.
+        if refined_type(in a, s) && !product_struct(in a, ty) {
             return false;
         }
         let plain = base(in a, resolve(in a, s));
@@ -1238,9 +1240,6 @@ fn struct_value(
             return unknown();
         }
         let f = field_at(in a, variant, slot);
-        if refined_type(in a, f.ty) {
-            return unknown();
-        }
         let raw = evaluate(in a, inout p, inout fr, in entry, init, type_shape(in a, f.ty), depth);
         if p.declined {
             return unknown();
@@ -1248,6 +1247,27 @@ fn struct_value(
         let settled = settle(in a, inout p, raw, f.ty, 0);
         if settled.kind == V_UNKNOWN {
             return unknown();
+        }
+        // The field's predicate is the struct's invariant: prove it here.
+        let pred = pred_of(in a, f.ty);
+        if pred.state == PRED_BAD {
+            return unknown();
+        }
+        if pred.state == PRED_OK {
+            let site = expr_at(in a, init);
+            let no_names = ChunkSeq::new[Local]();
+            if !check(
+                in a,
+                inout p,
+                fr.reach,
+                in pred,
+                settled,
+                in no_names,
+                site.start,
+                site.end
+            ) {
+                return unknown();
+            }
         }
         let _ = kids.try_set(slot, settled);
     }
@@ -1579,6 +1599,11 @@ fn assign_value(
     let mut steps = ChunkSeq::new[Step]();
     let root = place_root(in a, e.b, inout steps);
     if root == none() {
+        return unknown();
+    }
+    // A field's predicate is checked where the struct is built; assigning to
+    // a field would need the declared type of the place.
+    if steps.len() != 0 && module_refines_fields(in a) {
         return unknown();
     }
     let first = match fr.locals.try_get(lookup(in fr.locals, root)) {
@@ -2353,6 +2378,71 @@ fn check_option(
     check(in a, inout p, present, in pred, kid(in p, v, OPTION_PAYLOAD), in old, start, end)
 }
 
+// Whether a struct type has a field with a predicate, directly or in a nested
+// struct.
+fn refined_fields(in a: Ast, written: u32, depth: u64) -> bool {
+    let ty = base(in a, resolve(in a, written));
+    if depth >= PRODUCT_DEPTH || !product_struct(in a, ty) {
+        return false;
+    }
+    for i in 0..element_count(in a, ty) {
+        let field = element_type(in a, ty, i);
+        if refined_type(in a, field) || refined_fields(in a, field, depth +% 1) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the struct named `name` has a field with a predicate.
+fn struct_refines_fields(in a: Ast, name: u32) -> bool {
+    let adt = match find_struct(in a, name) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let variant = match struct_variant(in a, adt) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    for i in 0..list_len(in a, variant.fields) {
+        if refined_type(in a, field_at(in a, variant, i).ty) {
+            return true;
+        }
+    }
+    false
+}
+
+// The field predicates of a struct value that came from outside (a parameter,
+// a call result), as facts: every value of the type satisfies them because the
+// only places that build or change one prove them.
+fn assume_fields(in a: Ast, inout p: Prover, reach: u64, v: Val, written: u32, depth: u64) -> bool {
+    if !refined_fields(in a, written, depth) {
+        return true;
+    }
+    let ty = base(in a, resolve(in a, written));
+    if v.kind != V_PRODUCT || v.width != element_count(in a, ty) {
+        p.declined = true;
+        return false;
+    }
+    let no_names = ChunkSeq::new[Local]();
+    for i in 0..v.width {
+        let field = element_type(in a, ty, i);
+        let item = kid(in p, v, i);
+        let pred = pred_of(in a, field);
+        if pred.state == PRED_BAD {
+            p.declined = true;
+            return false;
+        }
+        if pred.state == PRED_OK && !assume_pred(in a, inout p, reach, in pred, item, in no_names) {
+            return false;
+        }
+        if !assume_fields(in a, inout p, reach, item, field, depth +% 1) {
+            return false;
+        }
+    }
+    true
+}
+
 // The same predicate as a fact about an option that came from outside.
 fn assume_option(
     in a: Ast,
@@ -2362,6 +2452,9 @@ fn assume_option(
     written: u32,
     in old: ChunkSeq[Local]
 ) -> bool {
+    if !assume_fields(in a, inout p, reach, v, written, 0) {
+        return false;
+    }
     let payload = option_payload(in a, written);
     if payload == none() {
         return true;
@@ -3345,8 +3438,14 @@ fn call_modelled(
         let mut steps = ChunkSeq::new[Step]();
         let root = place_root(in a, arg.expr, inout steps);
         let index = lookup(in fr.locals, root);
+        // A field handed out as `inout` would leave its predicate unchecked.
+        if steps.len() != 0 && module_refines_fields(in a) {
+            return unknown();
+        }
         let renewed = fresh_typed(in a, inout p, before(in a, pm.ty), 0);
-        if renewed.kind == V_UNKNOWN {
+        if renewed.kind == V_UNKNOWN
+            || !assume_fields(in a, inout p, fr.reach, renewed, before(in a, pm.ty), 0)
+        {
             return unknown();
         }
         let post = pred_of(in a, after(in a, pm.ty));
@@ -3936,7 +4035,10 @@ pub fn refined_type(in a: Ast, ty: u32) -> bool {
 }
 
 fn refined_signature(in a: Ast, f: FnNode) -> bool {
-    if refined_type(in a, f.result) || refined_option(in a, f.result) {
+    if refined_type(in a, f.result)
+        || refined_option(in a, f.result)
+        || refined_fields(in a, f.result, 0)
+    {
         return true;
     }
     for i in 0..list_len(in a, f.params) {
@@ -3945,6 +4047,7 @@ fn refined_signature(in a: Ast, f: FnNode) -> bool {
         {
             if refined_type(in a, pm.ty)
                 || refined_option(in a, pm.ty)
+                || refined_fields(in a, before(in a, pm.ty), 0)
                 || before(in a, pm.ty) != pm.ty
             {
                 return true;
@@ -4014,6 +4117,9 @@ fn relevant(in a: Ast, f: FnNode) -> bool {
     }
     for i in 0..a.exprs.len() {
         let e = expr_at(in a, wrapping_u32(i));
+        if e.kind == EX_STRUCT && within(f, e.start, e.end) && struct_refines_fields(in a, e.a) {
+            return true;
+        }
         if e.kind != EX_CALL || !within(f, e.start, e.end) {
             continue;
         }
@@ -4242,9 +4348,9 @@ fn mark_read(in a: Ast, inout placed: ChunkSeq[bool], node: u32) {
 }
 
 // Whether every refined type of the module sits where a proof reads it: a
-// parameter, a result, a `let` annotation or an alias declaration. Erasure
-// drops every predicate, so one anywhere else (a tuple element, a generic
-// argument, a field the prover does not model) would pass unchecked.
+// parameter, a result, a `let` annotation, an alias declaration or a struct
+// field. Erasure drops every predicate, so one anywhere else (a tuple element,
+// a generic argument, an enum payload) would pass unchecked.
 pub fn refinements_placed(in a: Ast) -> bool {
     let mut placed = ChunkSeq::new[bool]();
     for _ in 0..a.types.len() {
@@ -4282,6 +4388,24 @@ pub fn refinements_placed(in a: Ast) -> bool {
     for i in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.at(i) {
             mark_read(in a, inout placed, f.result);
+        }
+    }
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if adt.is_enum {
+                continue;
+            }
+            for j in 0..list_len(in a, adt.variants) {
+                let variant = match a.variants
+                    .get(idx_from_raw[VariantNode](list_at(in a, adt.variants, j)))
+                {
+                    Option::Some(v) => v,
+                    Option::None => continue,
+                };
+                for k in 0..list_len(in a, variant.fields) {
+                    mark_placed(inout placed, field_at(in a, variant, k).ty);
+                }
+            }
         }
     }
     for i in 0..a.stmts.len() {
