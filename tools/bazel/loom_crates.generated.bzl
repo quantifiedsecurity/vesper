@@ -1063,7 +1063,10 @@ LOOM_CRATES = {
         struct(
             name = "transport_package",
             directory = "vesper/xdp/transport",
-            deps = ["//crates/vesper-warp-umem:codec_package"],
+            deps = [
+                "//crates/vesper-warp-umem:codec_package",
+                "//crates/vesper-warp-umem:port_package",
+            ],
             vsys = [
                 "atomic-linux.vsys",
                 "xdp-linux.vsys",

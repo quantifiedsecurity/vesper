@@ -1,8 +1,9 @@
 // SPSC ring operations on a borrowed mmap. The socket owner decides
 // which UMEM chunks are free, and when a driver wakeup is required.
 use self::{
-    Lease, xdp_fill, xdp_submit, xdp_complete, xdp_counts, xdp_retire, xdp_retire_owner,
-    xdp_replay_socket, xdp_close, Socket, REPLAY_FD, XdpRing, FRAME_SIZE, ENTRIES, ACQUIRE, RELEASE
+    UmemConfig, xdp_defaults, xdp_valid, xdp_replay_configured, xdp_read, RX_HEADROOM, Lease,
+    xdp_fill, xdp_submit, xdp_complete, xdp_counts, xdp_retire, xdp_retire_owner, xdp_replay_socket,
+    xdp_close, Socket, REPLAY_FD, XdpRing, FRAME_SIZE, ENTRIES, ACQUIRE, RELEASE
 };
 use @vesper/warp-xdp-codec::{
     ADDRESS_STRIDE, DESCRIPTOR_BYTES, LENGTH_OFFSET, ring_bytes, xdp_slot, xdp_transmit, xdp_receive
@@ -18,6 +19,7 @@ const TEST_LOCAL: Str = "CLIENT\x11\x51\x7f\x00\x00\x01";
 const TEST_REMOTE: Str = "SERVER\x01\x7b\x7f\x00\x00\x01";
 
 pub copy struct Layout {
+    entries: u32,
     head: u64,
     tail: u64,
     flags: u64,
@@ -36,7 +38,14 @@ fn cursor(
     stride: u64,
     send: bool
 ) -> Option[Cursor] eff [Ffi[Atomic]] {
-    let need = ring_bytes(layout.slots, stride, ENTRIES, layout.head, layout.tail, layout.flags);
+    let need = ring_bytes(
+        layout.slots,
+        stride,
+        layout.entries,
+        layout.head,
+        layout.tail,
+        layout.flags
+    );
     if need == 0
         || need > ring.length
         || layout.head == layout.tail
@@ -50,7 +59,7 @@ fn cursor(
     let consumer = ring.address +% layout.tail;
     let head = Atomic::load(producer, ACQUIRE);
     let tail = Atomic::load(consumer, ACQUIRE);
-    let offset = xdp_slot(ENTRIES, head, tail, send);
+    let offset = xdp_slot(layout.entries, head, tail, send);
     if offset == NONE {
         return Option::None;
     }
@@ -66,9 +75,10 @@ pub fn fill(
     in ring: XdpRing,
     layout: Layout,
     address: u64,
-    capacity: u64
+    capacity: u64,
+    config: UmemConfig
 ) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
-    let size = widen_u64(FRAME_SIZE);
+    let size = widen_u64(config.frame_size);
     if address >= capacity || (address & (size -% 1)) != 0 || size > capacity -% address {
         return false;
     }
@@ -101,11 +111,13 @@ pub fn send(
     layout: Layout,
     in memory: XdpRing,
     address: u64,
+    config: UmemConfig,
     in local: Slice[u8],
     in remote: Slice[u8],
     in body: Slice[u8]
 ) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
-    let size = widen_u64(FRAME_SIZE);
+    let size = widen_u64(config.frame_size);
+    let offset = widen_u64(config.headroom);
     if address >= memory.length || (address & (size -% 1)) != 0 || size > memory.length -% address {
         return false;
     }
@@ -121,7 +133,7 @@ pub fn send(
         inout bytes.as_slice_mut(),
         0,
         inout data.as_slice_mut(),
-        0,
+        offset,
         size,
         in local,
         in remote,
@@ -130,8 +142,9 @@ pub fn send(
     if n == 0 {
         return false;
     }
-    set_address(inout bytes.as_slice_mut(), address);
-    let _ = XdpSys::memcpy(memory.address +% address, in data[0..n]);
+    let start = address +% offset;
+    set_address(inout bytes.as_slice_mut(), start);
+    let _ = XdpSys::memcpy(memory.address +% start, in data[offset..offset +% n]);
     let _ = XdpSys::memcpy(at.slot, in bytes.as_slice());
     Atomic::store(at.counter, at.next, RELEASE);
     true
@@ -143,6 +156,7 @@ pub fn receive(
     in ring: XdpRing,
     layout: Layout,
     in memory: XdpRing,
+    config: UmemConfig,
     in local: Slice[u8],
     inout remote: Slice[u8],
     inout dst: Slice[u8]
@@ -156,12 +170,12 @@ pub fn receive(
     XdpSys::bcopy(at.slot, inout bytes.as_slice_mut());
     let address = bytes.as_slice().try_read_u64_le(0).unwrap_or(NONE);
     let n = widen_u64(bytes.as_slice().try_read_u32_le(LENGTH_OFFSET).unwrap_or(0));
-    let size = widen_u64(FRAME_SIZE);
+    let size = widen_u64(config.frame_size);
     let offset = address & (size -% 1);
     let base = address -% offset;
     let mut received: u64 = 0;
     let valid = base < memory.length && size <= memory.length -% base;
-    if valid && n != 0 && n <= size -% offset {
+    if valid && offset >= widen_u64(config.headroom) && n != 0 && n <= size -% offset {
         let mut data = ChunkSeq::new[u8]();
         data.resize(n, 0);
         XdpSys::bcopy(memory.address +% address, inout data.as_slice_mut());
@@ -202,7 +216,13 @@ fn equal(in data: Slice[u8], in expected: Slice[u8]) -> bool {
 }
 
 pub fn replay_layout() -> Layout {
-    Layout { head: TEST_HEAD, tail: TEST_TAIL, flags: TEST_FLAGS, slots: TEST_SLOTS }
+    Layout {
+        entries: ENTRIES,
+        head: TEST_HEAD,
+        tail: TEST_TAIL,
+        flags: TEST_FLAGS,
+        slots: TEST_SLOTS
+    }
 }
 
 // Simulate one NIC transfer across two anonymous queue sets. Take all
@@ -240,19 +260,26 @@ pub fn replay_forward(in source: Socket, in target: Socket) -> bool eff [Ffi[Xdp
     let mut addr = ChunkSeq::new[u8]();
     addr.resize(ADDRESS_STRIDE, 0);
     XdpSys::bcopy(free.slot, inout addr.as_slice_mut());
-    let to = addr.as_slice().try_read_u64_le(0).unwrap_or(NONE);
-    let size = widen_u64(FRAME_SIZE);
+    let base = addr.as_slice().try_read_u64_le(0).unwrap_or(NONE);
+    let tx_size = widen_u64(source.config.frame_size);
+    let rx_size = widen_u64(target.config.frame_size);
+    let tx_offset = widen_u64(source.config.headroom);
+    let rx_offset = widen_u64(target.config.headroom) +% widen_u64(RX_HEADROOM);
     if n == 0
-        || n > size
+        || tx_offset >= tx_size
+        || rx_offset >= rx_size
+        || n > tx_size -% tx_offset
+        || n > rx_size -% rx_offset
         || from >= source.memory.length
-        || to >= target.memory.length
+        || base >= target.memory.length
         || n > source.memory.length -% from
-        || n > target.memory.length -% to
-        || (from & (size -% 1)) != 0
-        || (to & (size -% 1)) != 0
+        || rx_size > target.memory.length -% base
+        || (from & (tx_size -% 1)) != tx_offset
+        || (base & (rx_size -% 1)) != 0
     {
         return false;
     }
+    let to = base +% rx_offset;
     let mut bytes = ChunkSeq::new[u8]();
     bytes.resize(n, 0);
     XdpSys::bcopy(source.memory.address +% from, inout bytes.as_slice_mut());
@@ -274,13 +301,14 @@ pub fn replay_queue(in ring: XdpRing, in memory: XdpRing) -> bool eff [Ffi[XdpSy
     Atomic::store(ring.address +% layout.head, 0, RELEASE);
     Atomic::store(ring.address +% layout.tail, 0, RELEASE);
     if completion(in ring, layout) != NONE
-        || !fill(in ring, layout, address, memory.length)
+        || !fill(in ring, layout, address, memory.length, xdp_defaults())
         || completion(in ring, layout) != address
         || !send(
             in ring,
             layout,
             in memory,
             address,
+            xdp_defaults(),
             in TEST_LOCAL.as_bytes(),
             in TEST_REMOTE.as_bytes(),
             in TEST_BODY.as_bytes()
@@ -296,6 +324,7 @@ pub fn replay_queue(in ring: XdpRing, in memory: XdpRing) -> bool eff [Ffi[XdpSy
         in ring,
         layout,
         in memory,
+        xdp_defaults(),
         in TEST_REMOTE.as_bytes(),
         inout peer.as_slice_mut(),
         inout dst.as_slice_mut()
@@ -391,6 +420,156 @@ pub fn replay_leases() -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
     };
     let ok = exercise_leases(inout source, inout target);
     // Exercise teardown with a mixture of held and outstanding frames.
+    xdp_close(sink source);
+    xdp_close(sink target);
+    ok
+}
+
+// The last two frames straddle the old 64-frame limit. TX, completion,
+// and RX backpressure must not consume descriptors from the other queues.
+fn source_geometry() -> UmemConfig {
+    UmemConfig {
+        frame_count: 65,
+        frame_size: 2048,
+        headroom: 32,
+        fill_size: 128,
+        rx_size: 4,
+        tx_size: 2,
+        completion_size: 1
+    }
+}
+
+fn target_geometry() -> UmemConfig {
+    UmemConfig {
+        frame_count: 3,
+        frame_size: FRAME_SIZE,
+        headroom: 128,
+        fill_size: 4,
+        rx_size: 2,
+        tx_size: 1,
+        completion_size: 2
+    }
+}
+
+fn invalid_geometry() -> bool {
+    let mut bad = source_geometry();
+    bad.fill_size = ENTRIES;
+    if xdp_valid(bad) {
+        return false;
+    }
+    bad = source_geometry();
+    bad.rx_size = 3;
+    if xdp_valid(bad) {
+        return false;
+    }
+    bad = source_geometry();
+    bad.headroom = bad.frame_size -% RX_HEADROOM;
+    if xdp_valid(bad) {
+        return false;
+    }
+    bad = source_geometry();
+    bad.frame_size = FRAME_SIZE +% FRAME_SIZE;
+    !xdp_valid(bad)
+}
+
+fn read_body(inout socket: Socket) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let mut remote = ChunkSeq::new[u8]();
+    remote.resize(size(in TEST_LOCAL.as_bytes()), 0);
+    let mut body = ChunkSeq::new[u8]();
+    body.resize(size(in TEST_BODY.as_bytes()), 0);
+    let n = xdp_read(
+        inout socket,
+        in TEST_REMOTE.as_bytes(),
+        inout remote.as_slice_mut(),
+        inout body.as_slice_mut()
+    );
+    n == body.len()
+        && equal(in remote.as_slice(), in TEST_LOCAL.as_bytes())
+        && equal(in body.as_slice(), in TEST_BODY.as_bytes())
+}
+
+fn exercise_configured(
+    inout source: Socket,
+    inout target: Socket
+) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let receives = widen_u64(target.config.frame_count);
+    let posted = widen_u64(source.config.frame_count) -% receives;
+    for _ in 0..posted {
+        if !xdp_fill(inout source) {
+            return false;
+        }
+    }
+    for _ in 0..receives {
+        if !xdp_fill(inout target) {
+            return false;
+        }
+    }
+    if xdp_fill(inout target)
+        || !enqueue(inout source, FIRST_OWNER, 0)
+        || !enqueue(inout source, FIRST_OWNER, 1)
+        || enqueue(inout source, SECOND_OWNER, 0)
+        || xdp_counts(in source).free != 1
+        || !replay_forward(in source, in target)
+        || replay_forward(in source, in target)
+        || !xdp_complete(inout source)
+        || !enqueue(inout source, SECOND_OWNER, 0)
+    {
+        return false;
+    }
+    let full = xdp_counts(in source);
+    let last = Lease { owner: SECOND_OWNER, pn: 0 };
+    if full.free != 0
+        || full.rx != posted
+        || full.tx != 2
+        || full.held != 1
+        || full.leased != receives
+        || !xdp_retire(inout source, last)
+        || xdp_retire(inout source, last)
+        || !replay_forward(in source, in target)
+        || !xdp_complete(inout source)
+        || replay_forward(in source, in target)
+        || !read_body(inout target)
+        || !replay_forward(in source, in target)
+        || !xdp_complete(inout source)
+        || xdp_complete(inout source)
+    {
+        return false;
+    }
+    if xdp_counts(in source).free != 1
+        || xdp_retire_owner(inout source, FIRST_OWNER) != 2
+        || !read_body(inout target)
+        || !read_body(inout target)
+        || read_body(inout target)
+    {
+        return false;
+    }
+    let sender = xdp_counts(in source);
+    let receiver = xdp_counts(in target);
+    sender.free == receives
+        && sender.rx == posted
+        && sender.tx == 0
+        && sender.held == 0
+        && sender.leased == 0
+        && receiver.rx == receives
+        && receiver.free == 0
+}
+
+pub fn replay_configured() -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    if !invalid_geometry() {
+        return false;
+    }
+    let mut source = match xdp_replay_configured(source_geometry()) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let mut target = match xdp_replay_configured(target_geometry()) {
+        Option::Some(s) => s,
+        Option::None => {
+            xdp_close(sink source);
+            return false;
+        },
+    };
+    let ok = exercise_configured(inout source, inout target);
     xdp_close(sink source);
     xdp_close(sink target);
     ok
