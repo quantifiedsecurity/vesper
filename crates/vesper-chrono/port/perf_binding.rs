@@ -302,6 +302,7 @@ const _: () = assert!(<CaptureStart as Abi>::WORDS == 7);
 const _: () = assert!(<Option<bool> as Abi>::WORDS == 2);
 const _: () = assert!(<PerfSetup as Abi>::WORDS == 6);
 const _: () = assert!(<RingMap as Abi>::WORDS == 5);
+const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<i64 as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
@@ -318,6 +319,7 @@ unsafe extern "C" {
     fn vesper_chrono_perf_perf_next(result: *mut u64, stage: *mut u64, pid: i64) -> i64;
     fn vesper_chrono_perf_perf_open(event_type: i64, config: i64, user_only: i64, pid: i64) -> i64;
     fn vesper_chrono_perf_perf_page_size() -> i64;
+    fn vesper_chrono_perf_perf_read_attribute(path: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_chrono_perf_perf_release(rings: *mut u64) -> i64;
     fn vesper_chrono_perf_perf_setup(result: *mut u64, fd: i64, data_pages: i64, aux_pages: i64) -> i64;
     fn vesper_chrono_perf_perf_snapshot(result: *mut u64, rings: *mut u64) -> i64;
@@ -419,6 +421,15 @@ pub fn perf_page_size() -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_chrono_perf_perf_page_size() };
     raw as u64
+}
+
+/// Calls `perf_read_attribute` of the Vesper library `chrono_perf` (`vesper_chrono_perf_perf_read_attribute`).
+pub fn perf_read_attribute(path: &[u8], bytes: &mut Vec<u8>) -> bool {
+    // SAFETY: `vesper_chrono_perf_perf_read_attribute` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(path, |view_path| vesper_port_abi::with_seq_mut(RUNTIME, bytes, |seq_bytes| unsafe { vesper_chrono_perf_perf_read_attribute(view_path, seq_bytes) }));
+    raw != 0
 }
 
 /// Calls `perf_release` of the Vesper library `chrono_perf` (`vesper_chrono_perf_perf_release`).

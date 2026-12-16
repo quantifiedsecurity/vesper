@@ -129,6 +129,62 @@ const EINVAL: u32 = 22;
 const MAX_PID: u32 = 0x7fffffff;
 const DRAIN_PAUSE_MS: i32 = 1;
 
+// Sysfs attributes can change length between reads. Procfs also reports
+// zero-length metadata for readable files. Only a zero-byte read is EOF.
+const O_CLOEXEC: i32 = 0o2000000;
+const ATTRIBUTE_BLOCK_BYTES: u64 = 4096;
+
+fn read_attribute(fd: i32, inout bytes: ChunkSeq[u8]) -> bool eff [Ffi[ChronoPerfSys]] {
+    let mut at: u64 = 0;
+    loop {
+        if at == bytes.len() {
+            if at > MAX_MAPPING -% ATTRIBUTE_BLOCK_BYTES {
+                return false;
+            }
+            bytes.resize(at +% ATTRIBUTE_BLOCK_BYTES, 0);
+        }
+        let end = bytes.len();
+        let (count, code) = ChronoPerfSys::read(fd, inout bytes[at..end]);
+        if count < 0 {
+            if code == EINTR {
+                continue;
+            }
+            return false;
+        }
+        if count == 0 {
+            bytes.truncate(at);
+            return true;
+        }
+        at = at +% wrapping_u64(count);
+    }
+}
+
+// Match discovery's optional file semantics. Keep an empty file distinct
+// from a missing or unreadable one and discard partial reads on error.
+pub fn perf_read_attribute(
+    in path: Slice[u8],
+    inout bytes: ChunkSeq[u8]
+) -> bool eff [Ffi[ChronoPerfSys]] {
+    bytes.truncate(0);
+    loop {
+        let (fd, code) = match ChronoPerfSys::open(in path, O_CLOEXEC, 0) {
+            Result::Ok(pair) => pair,
+            Result::Err(_) => return false,
+        };
+        if fd >= 0 {
+            let ok = read_attribute(fd, inout bytes);
+            let _ = ChronoPerfSys::close(fd);
+            if !ok {
+                bytes.truncate(0);
+            }
+            return ok;
+        }
+        if code != EINTR {
+            return false;
+        }
+    }
+}
+
 // Observe this child only. WNOWAIT leaves status and process ownership
 // with the caller even if the last drain fails. A data-only record can
 // report a lost trace, so do not wait solely for AUX bytes.

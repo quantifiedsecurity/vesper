@@ -187,8 +187,8 @@ AUX head and copies directly into the caller's result. The Vesper wait
 loop observes only the named child with `waitid(WNOWAIT)`. On exit,
 it disables the event before the final snapshot. It closes the descriptor
 on setup errors and releases both mappings before closing a successful
-session. Rust owns the session guard, sysfs file reads, child launch,
-reaping and result allocation.
+session. Rust owns the session guard, child launch, reaping and result
+allocation.
 
 The differential suite uses real child processes with generated rings
 and file-backed mappings to cover data-only loss events, wraps, overruns,
@@ -200,7 +200,9 @@ to require nonempty AUX captures from both hosts. For Intel PT the test
 compares both decoders on each execution's bytes.
 
 On the Linux x86-64 validation host, no supported trace PMU was
-present. The kernel denied the synthetic perf event with errno 13.
+present. The kernel denied the synthetic perf event with errno 13
+at the original setting. With `perf_event_paranoid=1`, the synthetic
+event returned errno 2 and both hosts reported the same missing PMUs.
 The required-capture test failed explicitly in that configuration.
 On CPU 6, `capture_differential::abba_drain` measured a Vesper/Rust
 median ratio of 0.895 across 30 release ABBA pairs with the standalone
@@ -210,9 +212,17 @@ child setup, polling and hardware acquisition.
 
 The opt-in `capture::probe_vesper` uses Vesper to choose the first
 available trace device and combine its timestamp and branch format masks.
-The host reads the requested files and translates errors to `CaptureError`.
+On Linux x86-64 and AArch64, the Vesper perf backend reads the type
+and format attributes and, for an absent PMU, the kernel paranoid
+setting. It retries interrupted reads and reads to EOF even for files
+that report zero size. A missing or unreadable attribute differs from
+an empty one. Rust builds the paths, validates UTF-8, trims Unicode
+whitespace and translates errors to `CaptureError`. The portable
+reader remains available on other targets.
 The discovery test compares 117 cases with `capture::probe`, including
 both SPE names, invalid type values and every subset of format files.
+Additional Linux tests cover non-UTF-8 paths, malformed text, short and
+multi-block reads, embedded NULs, read failures and descriptor cleanup.
 On supported Linux targets, `capture_command_vesper` connects this discovery
 path to Vesper page-count validation and the perf session. The capture
 tests compare error precedence on 24 malformed configurations, then use

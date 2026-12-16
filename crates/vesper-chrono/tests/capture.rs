@@ -56,6 +56,48 @@ fn sysfs_device_priority_and_errors_match_vesper() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(vesper_perf)]
+#[test]
+fn linux_attribute_reads_match_rust_on_non_utf8_paths_and_contents() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use vesper_chrono::capture::probe_vesper;
+
+    let temp = std::env::temp_dir().join(format!("chrono-sysfs-{}", std::process::id()));
+    let root = temp.join(OsStr::from_bytes(b"pmu-\xff"));
+    let device = root.join("intel_pt");
+    let kind = device.join("type");
+    let format = device.join("format/branch");
+    std::fs::create_dir_all(device.join("format")).unwrap();
+    let check = || assert_eq!(probe_vesper(&root), probe(&root));
+
+    std::fs::create_dir(&kind).unwrap();
+    check();
+    std::fs::remove_dir(&kind).unwrap();
+    std::fs::write(&kind, b"\xff9").unwrap();
+    check();
+    std::fs::write(&kind, "\u{2002}9\u{2028}").unwrap();
+    std::fs::write(&format, b"config:5\xff").unwrap();
+    check();
+    assert_eq!(probe_vesper(&root).unwrap().config, 0);
+    std::fs::write(&format, "\u{a0}config:5\u{3000}").unwrap();
+    check();
+    assert_eq!(probe_vesper(&root).unwrap().config, 1 << 5);
+
+    const PADDING: usize = 16 * 1024;
+    let padding = " ".repeat(PADDING);
+    std::fs::write(&kind, format!("{padding}7")).unwrap();
+    check();
+    assert_eq!(probe_vesper(&root).unwrap().event_type, 7);
+    std::fs::write(&kind, format!("7{padding}8")).unwrap();
+    check();
+    assert!(matches!(
+        probe_vesper(&root),
+        Err(CaptureError::BadSysfs { .. })
+    ));
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
 #[test]
 fn format_fields_parse() {
     assert_eq!(parse_format("config:10\n"), Some(1 << 10));

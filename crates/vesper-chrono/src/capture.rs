@@ -143,6 +143,22 @@ fn read_trim(path: &Path) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
+#[cfg(all(vesper_port, not(vesper_perf)))]
+use self::read_trim as read_trim_vesper;
+
+#[cfg(vesper_perf)]
+fn read_trim_vesper(path: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut bytes = Vec::new();
+    if !crate::port::perf::perf_read_attribute(path.as_os_str().as_bytes(), &mut bytes) {
+        return None;
+    }
+    std::str::from_utf8(&bytes)
+        .ok()
+        .map(|s| s.trim().to_owned())
+}
+
 /// Look for a trace PMU under `root` (normally [`SYSFS_PMU_ROOT`]), in the
 /// order Intel PT, CoreSight, SPE.
 pub fn probe(root: &Path) -> Result<PmuProbe, CaptureError> {
@@ -177,11 +193,12 @@ pub fn probe(root: &Path) -> Result<PmuProbe, CaptureError> {
             });
         }
     }
-    no_pmu(root)
+    no_pmu(root, read_trim)
 }
 
-/// Opt-in sysfs discovery. The host supplies trimmed file contents and
-/// translates the selected device and errors to the existing public API.
+/// Opt-in sysfs discovery. The Linux perf backend reads the requested files
+/// where available. Rust trims Unicode text and translates the selected
+/// device and errors to the existing public API.
 #[cfg(vesper_port)]
 pub fn probe_vesper(root: &Path) -> Result<PmuProbe, CaptureError> {
     use crate::port::vesper::{
@@ -203,14 +220,14 @@ pub fn probe_vesper(root: &Path) -> Result<PmuProbe, CaptureError> {
             ProbeField::Branch => dir.join(FORMAT_DIR).join(BRANCH),
             ProbeField::TsEnable => dir.join(FORMAT_DIR).join(TS_ENABLE),
         };
-        let input = read_trim(&path);
+        let input = read_trim_vesper(&path);
         let text = input.as_deref().unwrap_or_default();
         let detail = match chrono_probe_next(state, input.is_some(), text.as_bytes()) {
             ProbeStep::Read(next) => {
                 state = next;
                 continue;
             }
-            ProbeStep::Absent => return no_pmu(root),
+            ProbeStep::Absent => return no_pmu(root, read_trim_vesper),
             ProbeStep::Found(found) => {
                 return Ok(PmuProbe {
                     pmu,
@@ -228,8 +245,9 @@ pub fn probe_vesper(root: &Path) -> Result<PmuProbe, CaptureError> {
     }
 }
 
-fn no_pmu(root: &Path) -> Result<PmuProbe, CaptureError> {
-    let paranoid = read_trim(Path::new("/proc/sys/kernel/perf_event_paranoid"))
+fn no_pmu(root: &Path, read: fn(&Path) -> Option<String>) -> Result<PmuProbe, CaptureError> {
+    const PARANOID: &str = "/proc/sys/kernel/perf_event_paranoid";
+    let paranoid = read(Path::new(PARANOID))
         .map(|p| format!(", perf_event_paranoid = {p}"))
         .unwrap_or_default();
     Err(CaptureError::Unavailable {

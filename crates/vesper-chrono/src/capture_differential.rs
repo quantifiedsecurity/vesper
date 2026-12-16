@@ -468,6 +468,43 @@ fn close_fd(fd: i64) {
 }
 
 #[test]
+fn perf_attribute_distinguishes_empty_and_failed_reads_and_closes_fds() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = std::env::temp_dir().join(format!("chrono-attribute-{}", std::process::id()));
+    std::fs::create_dir(&temp).unwrap();
+    let dir = temp.canonicalize().unwrap();
+    let file = dir.join("type");
+    let mut output = b"stale".to_vec();
+    let path = file.as_os_str().as_bytes();
+    assert!(!perf::perf_read_attribute(path, &mut output));
+    assert!(output.is_empty());
+    const CONTENT_LENGTHS: [usize; 5] = [0, 1, PAGE - 1, PAGE, PAGE * 3 + 1];
+    for len in CONTENT_LENGTHS {
+        let bytes = vec![b'5'; len];
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(perf::perf_read_attribute(path, &mut output));
+        assert_eq!(output, bytes);
+    }
+    let bad_path = [path, b"\0ignored"].concat();
+    assert!(!perf::perf_read_attribute(&bad_path, &mut output));
+    assert!(output.is_empty());
+    assert!(!perf::perf_read_attribute(
+        dir.as_os_str().as_bytes(),
+        &mut output
+    ));
+    assert!(output.is_empty());
+
+    const OWN_FDS: &str = "/proc/self/fd";
+    for entry in std::fs::read_dir(OWN_FDS).unwrap().flatten() {
+        if let Ok(target) = entry.path().read_link() {
+            assert!(!target.starts_with(&dir), "leaked descriptor to {target:?}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn perf_event_open_agrees_with_the_system_call() {
     let mut r = Rng(0x1234_5678_9abc_def1);
     let me = u64::from(std::process::id());
