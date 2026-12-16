@@ -278,6 +278,18 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "compare_package",
+            directory = "vesper/rdpmc/compare",
+            deps = [
+                "//crates/vesper-bench-pmu:counter_package",
+                "//crates/vesper-bench-pmu:events_port_package",
+            ],
+            vsys = [
+                "reports.vsys",
+                "zlib.vsys",
+            ],
+        ),
+        struct(
             name = "counter_package",
             directory = "vesper/rdpmc/counter",
             deps = [

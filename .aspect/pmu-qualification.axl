@@ -1,0 +1,95 @@
+"""Compare real perf and RDPMC counts on the same CPU and workload."""
+
+load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+
+_PACKAGE = "crates/vesper-bench-pmu/vesper/rdpmc/compare"
+_ROUNDS = 12
+_PROBE_SECONDS = 15
+_OUTPUT_LIMIT = 4096
+_RECORD_BYTES = 24
+_RECORDS = 2
+_FIELDS = 3
+_ORACLE = "rust"
+_NATIVE = "stage2"
+_REFERENCE = "reference"
+_HEADER = "round,candidate,implementation,group_cycles,group_instructions,rdpmc_cycles,rdpmc_instructions"
+
+def _sample(ctx, root, work, binary, cpu, label):
+    result = bounded_run(ctx, root, work, "taskset", ["-c", cpu, binary], timeout = _PROBE_SECONDS, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT, label = label)
+    if result.code != 0:
+        ctx.std.io.stderr.write(result.stderr)
+        fail("%s failed or hardware counters unavailable on CPU %s (exit %d)" % (label, cpu, result.code))
+    if label == _ORACLE:
+        rows = utf8(result.stdout)
+    else:
+        if len(result.stdout) != _RECORD_BYTES * _RECORDS:
+            fail("%s returned an incomplete counter pair" % label)
+        record = work + "/pair.bin"
+        stream = ctx.std.fs.create(record)
+        stream.write(result.stdout)
+        stream.close()
+        rows = capture(ctx, "od", ["-An", "-v", "-tu8", "-w%d" % _RECORD_BYTES, record], root)
+    counts = []
+    for line in rows.splitlines():
+        fields = [int(s) for s in line.split(" ") if s]
+        if len(fields) != _FIELDS or min(fields) <= 0:
+            fail("Malformed counter record from %s" % label)
+        counts.extend(fields)
+    if len(counts) != _FIELDS * _RECORDS or counts[0] != counts[_FIELDS]:
+        fail("Expected matching checksums for perf and RDPMC from %s" % label)
+    return counts
+
+def _run(ctx):
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
+        fail("PMU qualification requires Linux x86-64")
+    if not all([ctx.args.stage2, ctx.args.reference, ctx.args.oracle, ctx.args.cpu, ctx.args.output]):
+        fail("Provide --stage2, --reference, --oracle, --cpu and --output")
+    cpu = str(int(ctx.args.cpu))
+    root = ctx.std.env.aspect_root_dir()
+    cwd = ctx.std.env.current_dir()
+    work = scratch_dir(ctx, "vesper-pmu-")
+    programs = {_ORACLE: root_path(cwd, ctx.args.oracle)}
+    compilers = {_NATIVE: root_path(cwd, ctx.args.stage2), _REFERENCE: root_path(cwd, ctx.args.reference)}
+    if compilers[_NATIVE] == compilers[_REFERENCE]:
+        fail("Select distinct native compiler paths")
+    for label, compiler in compilers.items():
+        programs[label] = work + "/" + label
+        check(ctx, compiler, ["check", _PACKAGE], root)
+        check(ctx, compiler, ["build", _PACKAGE, "-o", programs[label]], root)
+
+    # Alternate compiler order and run the same Rust executable at the
+    # start and end of each pair. Commit rows only after all checks pass.
+    expected = None
+    lines = [_HEADER]
+    for n in range(_ROUNDS):
+        order = [_NATIVE, _REFERENCE] if n % 2 == 0 else [_REFERENCE, _NATIVE]
+        for candidate in order:
+            for key in [_ORACLE, candidate, candidate, _ORACLE]:
+                values = _sample(ctx, root, work, programs[key], cpu, key)
+                if expected == None:
+                    expected = values[0]
+                if values[0] != expected:
+                    fail("%s checksum differs from Rust" % key)
+                group = values[1:_FIELDS]
+                rdpmc = values[_FIELDS + 1:]
+                lines.append(",".join([str(n), candidate, key] + [str(v) for v in group + rdpmc]))
+    stream = ctx.std.fs.create(root_path(cwd, ctx.args.output))
+    stream.write(bytes("\n".join(lines) + "\n"))
+    stream.close()
+    ctx.std.io.stdout.write("CPU %s completed %d samples with checksum %d\n" % (cpu, len(lines) - 1, expected))
+    return 0
+
+pmu_qualification = task(
+    kind = "compare-pmu",
+    group = ["acceptance"],
+    summary = "Compare live perf and RDPMC counts against Rust on one logical CPU",
+    implementation = _run,
+    args = {
+        "stage2": args.string(description = "Path to the native standalone Stage 2 compiler"),
+        "reference": args.string(description = "Path to the reference Vesper compiler"),
+        "oracle": args.string(description = "Path to the release pmu_compare example"),
+        "cpu": args.string(description = "Logical CPU number for all probes"),
+        "output": args.string(description = "Destination CSV for all paired observations"),
+    },
+)

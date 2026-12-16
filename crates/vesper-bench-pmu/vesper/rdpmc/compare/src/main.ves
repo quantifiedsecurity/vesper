@@ -1,0 +1,79 @@
+use @vesper/bench-rdpmc::{
+    open_x86_group, begin_group, end_group, close_group, start_x86, before_window, after_window,
+    close
+};
+use @vesper/bench-pmu-port::{WINDOW_OK};
+// Both the Vesper and Rust observers time one crc32_z on a warm buffer.
+const EXPECTED: u64 = 3897872461;
+const BYTES: u64 = 8388608;
+const FILL: u8 = 83;
+const STDOUT: i32 = 1;
+const RECORD: u64 = 24;
+const CYCLES: u64 = 8;
+const INSTRUCTIONS: u64 = 16;
+const PAIR: u64 = 1;
+const DIRECT: u64 = 2;
+const SEED: u64 = 0;
+
+fn encode(inout bytes: Slice[u8], value: u64, cycles: u64, instructions: u64) {
+    bytes.try_write_u64_le(0, value);
+    bytes.try_write_u64_le(CYCLES, cycles);
+    bytes.try_write_u64_le(INSTRUCTIONS, instructions);
+}
+
+fn report(value: u64, cycles: u64, instructions: u64) -> bool eff [Ffi[Reports]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(RECORD, 0);
+    encode(inout bytes.as_slice_mut(), value, cycles, instructions);
+    let (n, _) = Reports::write(STDOUT, in bytes.as_slice());
+    n == wrapping_i64(RECORD)
+}
+
+fn group_window(
+    in data: Slice[u8],
+    expected: u64
+) -> bool eff [Ffi[PerfSys], Ffi[Mapped], Ffi[Zlib], Ffi[Reports]] {
+    let mut g = match open_x86_group(PAIR) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return false,
+    };
+    let ok = match begin_group(inout g) {
+        Result::Err(_) => false,
+        Result::Ok(t) => {
+            let value = Zlib::crc32_z(SEED, in data);
+            match end_group(inout g, t) {
+                Result::Ok(delta) =>
+                    value == expected && delta.ok && report(value, delta.count0, delta.count1),
+                Result::Err(_) => false,
+            }
+        },
+    };
+    close_group(sink g);
+    ok
+}
+
+fn main()
+    -> i64 eff [Ffi[PerfSys], Ffi[StdCpu], Ffi[Atomic], Ffi[Mapped], Ffi[Zlib], Ffi[Reports]] {
+    let mut data = ChunkSeq::new[u8]();
+    data.resize(BYTES, FILL);
+    let expected = Zlib::crc32_z(SEED, in data.as_slice());
+    if expected != EXPECTED || !group_window(in data.as_slice(), expected) {
+        return 1;
+    }
+    let mut c = match start_x86(DIRECT) {
+        Option::Some(s) => s,
+        Option::None => return 1,
+    };
+    let first = before_window(inout c);
+    let value = Zlib::crc32_z(SEED, in data.as_slice());
+    let delta = after_window(inout c, first);
+    close(sink c);
+    if value == expected
+        && delta.status == WINDOW_OK
+        && report(value, delta.cycles, delta.instructions)
+    {
+        0
+    } else {
+        1
+    }
+}
