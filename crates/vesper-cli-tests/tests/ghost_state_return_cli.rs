@@ -233,3 +233,57 @@ fn main() -> u64 {
 ";
     assert!(!vesper("check", source).status.success());
 }
+
+/// The ghost-returning stage function with a strong `~>` update on its
+/// statistics, called from a program that also uses a refined argument.
+fn staged_with_update(bump: u64, budget: u64) -> String {
+    format!(
+        "ghost linear struct Perm {{}}
+ghost linear struct Receipt {{}}
+struct Stats {{ slot: u32, n: u64 }}
+fn cap(c: {{ c: u64 | c <= 32 }}) -> {{ b: u64 | b <= 2048 }} {{ wrapping_mul(c, 64) }}
+fn stage(
+    inout stats: Stats ~> {{ t: Stats | t.slot == stats.slot && t.n == stats.n +% 1 }},
+    ghost sink perm: Perm
+) -> ghost Receipt {{
+    let ghost Perm {{}} = perm;
+    stats.n = wrapping_add(stats.n, {bump});
+    ghost Receipt {{}}
+}}
+fn main() -> u64 {{
+    let mut s = Stats {{ slot: 7, n: 41 }};
+    let ghost Receipt {{}} = stage(inout s, ghost Perm {{}});
+    wrapping_add(cap({budget}), s.n)
+}}
+"
+    )
+}
+
+#[test]
+fn a_ghost_returning_function_proves_its_strong_update() {
+    assert_eq!(run(&staged_with_update(1, 32)), "2090");
+}
+
+#[test]
+fn a_ghost_returning_function_cannot_break_its_strong_update() {
+    assert!(rejects(&staged_with_update(2, 32), "E1599"));
+}
+
+#[test]
+fn a_refined_argument_is_still_checked_beside_a_ghost_return() {
+    assert!(rejects(&staged_with_update(1, 33), "E1599"));
+}
+
+#[test]
+fn a_local_callable_shadowing_the_stage_function_is_not_the_stage_function() {
+    let source = format!(
+        "{STAGE}fn main() -> u64 {{
+    let mut s = Stats {{ n: 1 }};
+    let stage = |x: u64| -> u64 {{ x }};
+    let ghost Receipt {{}} = stage(inout s, ghost Perm {{}});
+    s.n
+}}
+"
+    );
+    assert!(rejects(&source, GHOST));
+}

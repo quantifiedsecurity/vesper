@@ -2706,6 +2706,16 @@ fn block_value(
         }
         fr.locals.push(Local { name: pat.a, val: value });
     }
+    // A `ghost ..` tail is the ghost result of a runtime function (#8176): it
+    // computes no runtime value, and owes what a call inside it demands.
+    if e.b != none() && marked(in a, e.b, GHOST_EXPR_OPERATOR) {
+        let site = expr_at(in a, e.b);
+        fr.locals.truncate(saved);
+        if obligation_within(in a, site.start, site.end) {
+            return unknown();
+        }
+        return unit();
+    }
     let result = evaluate(in a, inout p, inout fr, in entry, e.b, want, depth);
     fr.locals.truncate(saved);
     result
@@ -4179,7 +4189,7 @@ fn verify_function(in a: Ast, f: FnNode, builtin_from: u64, user_end: u64) -> De
         shape: unknown_shape(),
         ty: none()
     };
-    let result_shape = if unit_type(in a, f.result) {
+    let result_shape = if unit_type(in a, f.result) || erased(in a, f.result) {
         shape(V_UNIT, 0)
     } else {
         type_shape(in a, f.result)
@@ -4214,6 +4224,12 @@ fn verify_function(in a: Ast, f: FnNode, builtin_from: u64, user_end: u64) -> De
             Option::Some(v) => v,
             Option::None => return unsupported,
         };
+        // A ghost parameter holds no runtime value; the body sees a unit.
+        if erased(in a, pm.ty) {
+            entry.push(Local { name: pm.name, val: unit() });
+            fr.locals.push(Local { name: pm.name, val: unit() });
+            continue;
+        }
         let s = type_shape(in a, before(in a, pm.ty));
         if !supported(s)
             || (pm.pass != TyPass::In && pm.pass != TyPass::Inout)
@@ -4233,6 +4249,9 @@ fn verify_function(in a: Ast, f: FnNode, builtin_from: u64, user_end: u64) -> De
             Option::Some(v) => v,
             Option::None => return unsupported,
         };
+        if erased(in a, pm.ty) {
+            continue;
+        }
         let pre = pred_of(in a, before(in a, pm.ty));
         let post = pred_of(in a, after(in a, pm.ty));
         if pre.state == PRED_BAD || post.state == PRED_BAD {
@@ -4267,7 +4286,7 @@ fn verify_function(in a: Ast, f: FnNode, builtin_from: u64, user_end: u64) -> De
             Option::Some(v) => v,
             Option::None => return unsupported,
         };
-        if pm.pass != TyPass::In {
+        if pm.pass != TyPass::In || erased(in a, pm.ty) {
             continue;
         }
         if let Option::Some(l) = fr.locals.try_get(i) {
