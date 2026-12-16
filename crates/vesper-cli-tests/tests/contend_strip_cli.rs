@@ -12,7 +12,7 @@ use std::{fs, path::PathBuf};
 const FIXTURE_DIR: &str = "tests/accept/contend_strip";
 
 /// The number of programs in it. A lost file fails the count.
-const FIXTURE_COUNT: usize = 9;
+const FIXTURE_COUNT: usize = 14;
 
 fn fixtures() -> Vec<PathBuf> {
     let dir = support::repo_root().join(FIXTURE_DIR);
@@ -57,6 +57,9 @@ fn facts_that_follow_without_the_cells_survive_a_sharing_boundary() {
 /// Programs the prover must leave undecided, relative to the repository root.
 const DECLINE_DIR: &str = "tests/decline/contend_strip";
 
+/// How many programs the decline directory holds.
+const DECLINE_COUNT: usize = 7;
+
 /// The reason `vesper check` gives when the contract pass declines.
 const DECLINE_REASON: &str = "source-contracts";
 
@@ -82,7 +85,7 @@ fn programs_the_model_does_not_cover_stay_undecided() {
             path.display()
         );
     }
-    assert_eq!(seen, 5, "fixtures lost or added");
+    assert_eq!(seen, DECLINE_COUNT, "fixtures lost or added");
 }
 
 /// Package sources, relative to the repository root. `Pulse::scope` comes from

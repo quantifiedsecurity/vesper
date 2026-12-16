@@ -125,6 +125,19 @@ const OPTION_NAME: Str = "Option";
 const SOME_NAME: Str = "Some";
 const NONE_NAME: Str = "None";
 const OPTION_KIDS: u64 = 2;
+// `Result[T, E]` of two scalars is a three-element product: whether it is `Ok`,
+// the `Ok` payload, the `Err` payload (a placeholder on the side not held).
+const RESULT_NAME: Str = "Result";
+const OK_NAME: Str = "Ok";
+const ERR_NAME: Str = "Err";
+const RESULT_ARGS: u64 = 2;
+const RESULT_KIDS: u64 = 3;
+// `Some(e)`, `Ok(e)` and `Err(e)` each take one argument.
+const VARIANT_CONSTRUCTOR_ARGS: u64 = 1;
+const RESULT_OK: u64 = 1;
+const RESULT_ERR: u64 = 2;
+const RESULT_OK_ARG: u64 = 0;
+const RESULT_ERR_ARG: u64 = 1;
 const OPTION_TAG: u64 = 0;
 const OPTION_PAYLOAD: u64 = 1;
 const SOME_PATTERN_WORDS: u64 = 2;
@@ -140,6 +153,14 @@ const CONTENDED_LABEL: u32 = 4294967293;
 const CELL_ARGS: u64 = 1;
 const ATOMIC_TYPE: Str = "Atomic";
 const ATOMIC_NEW: Str = "Atomic::new";
+// A `Box[T]` is a one-element product with this label: the heap block's payload.
+// `Heap.ForgetMutable` reaches the cells behind the pointer through it.
+const BOX_LABEL: u32 = 4294967292;
+const BOX_ARGS: u64 = 1;
+const BOX_TYPE: Str = "Box";
+const BOX_NEW: Str = "Box::new";
+const BOX_PATTERN_WORDS: u64 = 2;
+const BOX_PATTERN_CHILD: u64 = 1;
 const PARALLEL_FOR: Str = "parallel_for";
 const SCOPE_ARGS: u64 = 2;
 const PARALLEL_FOR_ARGS: u64 = 3;
@@ -354,6 +375,19 @@ fn type_shape_at(in a: Ast, ty: u32, depth: u64) -> Shape {
         }
         return unknown_shape();
     }
+    if result_type(in a, plain) {
+        let ok = result_arg(in a, plain, RESULT_OK_ARG);
+        let err = result_arg(in a, plain, RESULT_ERR_ARG);
+        if depth < PRODUCT_DEPTH
+            && !refined_type(in a, ok)
+            && !refined_type(in a, err)
+            && typed(type_shape_at(in a, ok, depth +% 1))
+            && typed(type_shape_at(in a, err, depth +% 1))
+        {
+            return shape(V_PRODUCT, 0);
+        }
+        return unknown_shape();
+    }
     if type_at(in a, plain).kind == TYPE_TUPLE || product_struct(in a, plain) {
         let mut budget = MAX_STORE;
         if product_type(in a, plain, 0, inout budget) {
@@ -372,7 +406,7 @@ fn supported(s: Shape) -> bool {
 // product model.
 fn product_struct(in a: Ast, ty: u32) -> bool {
     let node = type_at(in a, ty);
-    if cell_type(in a, ty) {
+    if cell_type(in a, ty) || box_type(in a, ty) {
         return true;
     }
     if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
@@ -396,6 +430,17 @@ fn cell_type(in a: Ast, ty: u32) -> bool {
     }
     let inner = type_at(in a, list_at(in a, node.b, 0));
     inner.kind == TYPE_NAMED && list_len(in a, inner.b) == 0 && typed(spelled_shape(in a, inner.a))
+}
+
+// `Box[T]`: an owned heap block whose payload the proof tracks as a product. A payload
+// with a predicate (spelled or through an alias) is not tracked: neither the
+// constructor nor an update would check it.
+fn box_type(in a: Ast, ty: u32) -> bool {
+    let node = type_at(in a, ty);
+    node.kind == TYPE_NAMED
+        && list_len(in a, node.b) == BOX_ARGS
+        && named(in a, node.a, in BOX_TYPE)
+        && !refined_type(in a, list_at(in a, node.b, 0))
 }
 
 fn find_struct(in a: Ast, name: u32) -> Option[AdtNode] {
@@ -425,7 +470,7 @@ fn element_count(in a: Ast, ty: u32) -> u64 {
     if node.kind == TYPE_TUPLE {
         return list_len(in a, node.a);
     }
-    if cell_type(in a, ty) {
+    if cell_type(in a, ty) || box_type(in a, ty) {
         return CELL_ARGS;
     }
     match find_struct(in a, node.a) {
@@ -442,7 +487,7 @@ fn element_type(in a: Ast, ty: u32, index: u64) -> u32 {
     if node.kind == TYPE_TUPLE {
         return list_at(in a, node.a, index);
     }
-    if cell_type(in a, ty) {
+    if cell_type(in a, ty) || box_type(in a, ty) {
         return list_at(in a, node.b, 0);
     }
     match find_struct(in a, node.a) {
@@ -467,6 +512,9 @@ fn element_label(in a: Ast, ty: u32, index: u64) -> u32 {
     }
     if cell_type(in a, ty) {
         return CELL_LABEL;
+    }
+    if box_type(in a, ty) {
+        return BOX_LABEL;
     }
     match find_struct(in a, node.a) {
         Option::Some(adt) => match struct_variant(in a, adt) {
@@ -533,6 +581,13 @@ pub fn same_storage(in a: Ast, x: u32, y: u32) -> bool {
 fn same_storage_at(in a: Ast, x: u32, y: u32, depth: u64) -> bool {
     let px = base(in a, resolve(in a, x));
     let py = base(in a, resolve(in a, y));
+    if option_payload(in a, px) != none()
+        || option_payload(in a, py) != none()
+        || result_type(in a, px)
+        || result_type(in a, py)
+    {
+        return same_sum_storage(in a, px, py, depth);
+    }
     if !is_product_type(in a, px) && !is_product_type(in a, py) {
         return type_name(in a, px) == type_name(in a, py);
     }
@@ -541,6 +596,17 @@ fn same_storage_at(in a: Ast, x: u32, y: u32, depth: u64) -> bool {
     }
     let nx = type_at(in a, px);
     let ny = type_at(in a, py);
+    // A cell or a box stores what its type argument stores.
+    if (cell_type(in a, px) || box_type(in a, px)) && (cell_type(in a, py) || box_type(in a, py)) {
+        return nx.a == ny.a
+            && depth < PRODUCT_DEPTH
+            && same_storage_at(
+                in a,
+                element_type(in a, px, 0),
+                element_type(in a, py, 0),
+                depth +% 1
+            );
+    }
     // Structs are nominal: equal names are the same type, anything else
     // with a name is not.
     if nx.kind == TYPE_NAMED || ny.kind == TYPE_NAMED {
@@ -568,6 +634,34 @@ fn same_storage_at(in a: Ast, x: u32, y: u32, depth: u64) -> bool {
     true
 }
 
+// An option or a result stores what its payloads store: both must be the same sum and
+// their payload types must agree.
+fn same_sum_storage(in a: Ast, x: u32, y: u32, depth: u64) -> bool {
+    if depth >= PRODUCT_DEPTH {
+        return false;
+    }
+    let left = option_payload(in a, x);
+    let right = option_payload(in a, y);
+    if left != none() || right != none() {
+        return left != none() && right != none() && same_storage_at(in a, left, right, depth +% 1);
+    }
+    if !result_type(in a, x) || !result_type(in a, y) {
+        return false;
+    }
+    same_storage_at(
+        in a,
+        result_arg(in a, x, RESULT_OK_ARG),
+        result_arg(in a, y, RESULT_OK_ARG),
+        depth +% 1
+    )
+        && same_storage_at(
+            in a,
+            result_arg(in a, x, RESULT_ERR_ARG),
+            result_arg(in a, y, RESULT_ERR_ARG),
+            depth +% 1
+        )
+}
+
 fn unit_type(in a: Ast, ty: u32) -> bool {
     let node = type_at(in a, ty);
     node.kind == TYPE_TUPLE && list_len(in a, node.a) == 0
@@ -584,6 +678,35 @@ pub fn option_payload(in a: Ast, ty: u32) -> u32 {
         return list_at(in a, node.b, 0);
     }
     none()
+}
+
+// The `index`th type argument of a `Result[T, E]`, none for any other type.
+fn result_arg(in a: Ast, ty: u32, index: u64) -> u32 {
+    let plain = base(in a, resolve(in a, ty));
+    let node = type_at(in a, plain);
+    if node.kind == TYPE_NAMED
+        && named(in a, node.a, in RESULT_NAME)
+        && list_len(in a, node.b) == RESULT_ARGS
+    {
+        return list_at(in a, node.b, index);
+    }
+    none()
+}
+
+fn result_type(in a: Ast, ty: u32) -> bool {
+    result_arg(in a, ty, RESULT_OK_ARG) != none()
+}
+
+fn result_pack(inout p: Prover, tag: Val, ok: Val, err: Val) -> Val {
+    let mut kids = ChunkSeq::new[Val]();
+    let mut labels = ChunkSeq::new[u32]();
+    kids.push(tag);
+    kids.push(ok);
+    kids.push(err);
+    labels.push(none());
+    labels.push(none());
+    labels.push(none());
+    make_product(inout p, in kids, in labels)
 }
 
 // An `Option` whose payload carries a predicate the proof must keep.
@@ -604,7 +727,7 @@ fn option_pack(inout p: Prover, tag: Val, item: Val) -> Val {
 
 // The wire that is true when the option holds a value.
 fn option_wire(in p: Prover, v: Val) -> Option[u64] {
-    if v.kind != V_PRODUCT || v.width != OPTION_KIDS {
+    if v.kind != V_PRODUCT || (v.width != OPTION_KIDS && v.width != RESULT_KIDS) {
         return Option::None;
     }
     let tag = term_of(in p, kid(in p, v, OPTION_TAG))?;
@@ -951,7 +1074,7 @@ fn present_value(
     e: ExprNode,
     depth: u64
 ) -> Val {
-    if list_len(in a, e.c) != 1 {
+    if list_len(in a, e.c) != VARIANT_CONSTRUCTOR_ARGS {
         return unknown();
     }
     let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, 0))) {
@@ -972,8 +1095,126 @@ fn present_value(
     option_pack(inout p, tag, item)
 }
 
-// `match` over an option with a `Some(name)` arm and a `None` arm, in either
-// order. The arm that binds the payload runs where the option holds one.
+// `match b { Box(x) => body }`: the arm binds the heap block's payload. A
+// payload that holds an exclusive cell is not bound: the name would be a
+// copy, and a store through it would never reach the box.
+fn box_match(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    want: Shape,
+    depth: u64
+) -> Val {
+    let pat = pat_at(in a, list_at(in a, e.b, 0));
+    if pat.kind != PAT_CONSTRUCTOR
+        || !named(in a, pat.a, in BOX_TYPE)
+        || list_len(in a, pat.b) != BOX_PATTERN_WORDS
+    {
+        return unknown();
+    }
+    let child = pat_at(in a, list_at(in a, pat.b, BOX_PATTERN_CHILD));
+    if child.kind != PAT_BIND && child.kind != PAT_WILD {
+        return unknown();
+    }
+    let scrutinee = evaluate(in a, inout p, inout fr, in entry, e.a, unknown_shape(), depth);
+    if p.declined
+        || scrutinee.kind != V_PRODUCT
+        || scrutinee.width != BOX_ARGS
+        || p.labels.try_get(scrutinee.at) != Option::Some(BOX_LABEL)
+    {
+        return unknown();
+    }
+    let item = kid(in p, scrutinee, 0);
+    if item.kind == V_UNKNOWN || has_exclusive_cell(in p, item, 0) {
+        return unknown();
+    }
+    let before = fr.locals.len();
+    if child.kind == PAT_BIND {
+        fr.locals.push(Local { name: child.a, val: item });
+    }
+    let body = evaluate(in a, inout p, inout fr, in entry, list_at(in a, e.b, 1), want, depth);
+    fr.locals.truncate(before);
+    body
+}
+
+// `Ok(e)` or `Err(e)`: the side not built holds the placeholder.
+fn result_value(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    ok: bool,
+    depth: u64
+) -> Val {
+    if list_len(in a, e.c) != VARIANT_CONSTRUCTOR_ARGS {
+        return unknown();
+    }
+    let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, 0))) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    if arg.pass != TyPass::In {
+        return unknown();
+    }
+    let item = evaluate(in a, inout p, inout fr, in entry, arg.expr, shape(V_LITERAL, 0), depth);
+    if p.declined || (!typed(shape_of(item)) && item.kind != V_LITERAL) {
+        return unknown();
+    }
+    let tag = match term_of_bool(inout p, ok) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let absent = Val { kind: V_LITERAL, width: ABSENT_PAYLOAD, at: 0 };
+    if ok {
+        return result_pack(inout p, tag, item, absent);
+    }
+    result_pack(inout p, tag, absent, item)
+}
+
+// The arm of a two-variant `match`: which side it takes, the name its pattern
+// binds to the payload and its body.
+copy struct Arm {
+    result: bool,
+    first: bool,
+    bound: u32,
+    body: u32
+}
+
+// An arm pattern `Some(x)`, `None`, `Ok(x)` or `Err(x)`; none of them for a pattern the
+// model does not read.
+fn read_arm(in a: Ast, pat_id: u32, body: u32) -> Option[Arm] {
+    let pat = pat_at(in a, pat_id);
+    if pat.kind != PAT_CONSTRUCTOR {
+        return Option::None;
+    }
+    let carries = list_len(in a, pat.b) == SOME_PATTERN_WORDS;
+    if !carries && list_len(in a, pat.b) != 0 {
+        return Option::None;
+    }
+    let result = named(in a, pat.a, in OK_NAME) || named(in a, pat.a, in ERR_NAME);
+    let first = named(in a, pat.a, in SOME_NAME) || named(in a, pat.a, in OK_NAME);
+    let second = named(in a, pat.a, in NONE_NAME) || named(in a, pat.a, in ERR_NAME);
+    // `None` is the only variant here that holds no payload.
+    if (!first && !second) || carries == named(in a, pat.a, in NONE_NAME) {
+        return Option::None;
+    }
+    let mut bound = none();
+    if carries {
+        let child = pat_at(in a, list_at(in a, pat.b, SOME_PATTERN_CHILD));
+        if child.kind == PAT_BIND {
+            bound = child.a;
+        } else if child.kind != PAT_WILD {
+            return Option::None;
+        }
+    }
+    Option::Some(Arm { result: result, first: first, bound: bound, body: body })
+}
+
+// `match` over an option or a result with one arm for each variant, in either
+// order. The arm that binds a payload runs where the value holds that variant.
 fn match_value(
     in a: Ast,
     inout p: Prover,
@@ -983,40 +1224,34 @@ fn match_value(
     want: Shape,
     depth: u64
 ) -> Val {
+    if list_len(in a, e.b) == MATCH_ARM_WORDS {
+        return box_match(in a, inout p, inout fr, in entry, e, want, depth);
+    }
     if list_len(in a, e.b) != MATCH_ARMS *% MATCH_ARM_WORDS {
         return unknown();
     }
-    let mut some_body = none();
-    let mut none_body = none();
-    let mut bound = none();
+    let nothing = Arm { result: false, first: false, bound: none(), body: none() };
+    let mut yes_arm = nothing;
+    let mut no_arm = nothing;
+    let mut have_yes = false;
+    let mut have_no = false;
     for i in 0..MATCH_ARMS {
         let at = i *% MATCH_ARM_WORDS;
-        let pat = pat_at(in a, list_at(in a, e.b, at));
-        let body = list_at(in a, e.b, at +% 1);
-        if pat.kind != PAT_CONSTRUCTOR {
-            return unknown();
-        }
-        if named(in a, pat.a, in SOME_NAME)
-            && list_len(in a, pat.b) == SOME_PATTERN_WORDS
-            && some_body == none()
-        {
-            let child = pat_at(in a, list_at(in a, pat.b, SOME_PATTERN_CHILD));
-            if child.kind == PAT_BIND {
-                bound = child.a;
-            } else if child.kind != PAT_WILD {
-                return unknown();
-            }
-            some_body = body;
-        } else if named(in a, pat.a, in NONE_NAME)
-            && list_len(in a, pat.b) == 0
-            && none_body == none()
-        {
-            none_body = body;
+        let arm = match read_arm(in a, list_at(in a, e.b, at), list_at(in a, e.b, at +% 1)) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        if arm.first && !have_yes {
+            yes_arm = arm;
+            have_yes = true;
+        } else if !arm.first && !have_no {
+            no_arm = arm;
+            have_no = true;
         } else {
             return unknown();
         }
     }
-    if some_body == none() || none_body == none() {
+    if !have_yes || !have_no || yes_arm.result != no_arm.result {
         return unknown();
     }
     let scrutinee = evaluate(in a, inout p, inout fr, in entry, e.a, unknown_shape(), depth);
@@ -1027,18 +1262,24 @@ fn match_value(
         Option::Some(w) => w,
         Option::None => return unknown(),
     };
-    let item = kid(in p, scrutinee, OPTION_PAYLOAD);
-    if !typed(shape_of(item)) {
+    if yes_arm.result != (scrutinee.width == RESULT_KIDS) {
         return unknown();
     }
+    let item = kid(in p, scrutinee, OPTION_PAYLOAD);
+    let failure = kid(in p, scrutinee, RESULT_ERR);
+    if !typed(shape_of(item)) || (yes_arm.result && !typed(shape_of(failure))) {
+        return unknown();
+    }
+    let some_body = yes_arm.body;
+    let none_body = no_arm.body;
     let outer = fr.reach;
     let before_locals = copy_locals(in fr.locals);
     fr.reach = match lit_and(inout p.ctx, outer, wire) {
         Option::Some(v) => v,
         Option::None => return unknown(),
     };
-    if bound != none() {
-        fr.locals.push(Local { name: bound, val: item });
+    if yes_arm.bound != none() {
+        fr.locals.push(Local { name: yes_arm.bound, val: item });
     }
     let yes = evaluate(in a, inout p, inout fr, in entry, some_body, want, depth);
     fr.locals.truncate(before_locals.len());
@@ -1049,7 +1290,11 @@ fn match_value(
         Option::Some(v) => v,
         Option::None => return unknown(),
     };
+    if no_arm.bound != none() {
+        fr.locals.push(Local { name: no_arm.bound, val: failure });
+    }
     let no = evaluate(in a, inout p, inout fr, in entry, none_body, want, depth);
+    fr.locals.truncate(before_locals.len());
     let reach_no = fr.reach;
     if p.declined {
         return unknown();
@@ -1307,6 +1552,15 @@ fn tuple_value(
     make_product(inout p, in kids, in labels)
 }
 
+// One payload of a sum value: the placeholder of the variant not held stands
+// in for any value of the type.
+fn settle_side(in a: Ast, inout p: Prover, held: Val, written: u32, depth: u64) -> Val {
+    if held.kind == V_LITERAL && held.width == ABSENT_PAYLOAD {
+        return fresh_val(inout p, type_shape(in a, written));
+    }
+    settle(in a, inout p, held, written, depth +% 1)
+}
+
 // The value `v` as the written type `written`: literals take their widths,
 // and a product must have the type's elements.
 fn settle(in a: Ast, inout p: Prover, v: Val, written: u32, depth: u64) -> Val {
@@ -1333,6 +1587,34 @@ fn settle(in a: Ast, inout p: Prover, v: Val, written: u32, depth: u64) -> Val {
             return unknown();
         }
         return option_pack(inout p, tag, item);
+    }
+    if result_type(in a, ty) {
+        if s.kind != V_PRODUCT
+            || v.kind != V_PRODUCT
+            || v.width != RESULT_KIDS
+            || depth >= PRODUCT_DEPTH
+        {
+            return unknown();
+        }
+        let ok = settle_side(
+            in a,
+            inout p,
+            kid(in p, v, RESULT_OK),
+            result_arg(in a, ty, RESULT_OK_ARG),
+            depth
+        );
+        let err = settle_side(
+            in a,
+            inout p,
+            kid(in p, v, RESULT_ERR),
+            result_arg(in a, ty, RESULT_ERR_ARG),
+            depth
+        );
+        let tag = kid(in p, v, OPTION_TAG);
+        if ok.kind == V_UNKNOWN || err.kind == V_UNKNOWN || shape_of(tag).kind != KIND_BOOL {
+            return unknown();
+        }
+        return result_pack(inout p, tag, ok, err);
     }
     if typed(s) {
         let fitted = fit(inout p, v, s);
@@ -1963,6 +2245,23 @@ fn read_content(in p: Prover, v: Val) -> Val {
     v
 }
 
+// Whether `v` holds a cell that no worker can reach yet (a deep value is
+// answered as holding one, as `has_cell` does).
+fn has_exclusive_cell(in p: Prover, v: Val, depth: u64) -> bool {
+    if v.kind != V_PRODUCT {
+        return false;
+    }
+    if depth >= PRODUCT_DEPTH || exclusive_cell(in p, v) {
+        return true;
+    }
+    for i in 0..v.width {
+        if has_exclusive_cell(in p, kid(in p, v, i), depth +% 1) {
+            return true;
+        }
+    }
+    false
+}
+
 // A product nested past the traversal's depth is not searched, so it is
 // answered as holding a cell: the caller then declines instead of leaving a
 // deep cell exclusive across a sharing boundary.
@@ -2054,6 +2353,18 @@ fn fresh_typed(in a: Ast, inout p: Prover, written: u32, depth: u64) -> Val {
             return unknown();
         }
         return option_pack(inout p, tag, item);
+    }
+    if result_type(in a, ty) {
+        if s.kind != V_PRODUCT || depth >= PRODUCT_DEPTH {
+            return unknown();
+        }
+        let tag = fresh_val(inout p, shape(KIND_BOOL, 1));
+        let ok = fresh_typed(in a, inout p, result_arg(in a, ty, RESULT_OK_ARG), depth +% 1);
+        let err = fresh_typed(in a, inout p, result_arg(in a, ty, RESULT_ERR_ARG), depth +% 1);
+        if tag.kind == V_UNKNOWN || ok.kind == V_UNKNOWN || err.kind == V_UNKNOWN {
+            return unknown();
+        }
+        return result_pack(inout p, tag, ok, err);
     }
     if typed(s) {
         return fresh_val(inout p, s);
@@ -3428,6 +3739,12 @@ fn call_modelled(
             if named(in a, callee.a, in SOME_NAME) {
                 return present_value(in a, inout p, inout fr, in entry, e, depth);
             }
+            if named(in a, callee.a, in OK_NAME) {
+                return result_value(in a, inout p, inout fr, in entry, e, true, depth);
+            }
+            if named(in a, callee.a, in ERR_NAME) {
+                return result_value(in a, inout p, inout fr, in entry, e, false, depth);
+            }
             // The worker prelude is parsed apart from the program, so a
             // `parallel_for` that no function of the module declares is it.
             if named(in a, callee.a, in PARALLEL_FOR) {
@@ -3663,6 +3980,7 @@ fn cell_new(
     inout fr: Frame,
     in entry: ChunkSeq[Local],
     e: ExprNode,
+    label: u32,
     depth: u64
 ) -> Val {
     if list_len(in a, e.c) != CELL_ARGS {
@@ -3676,7 +3994,7 @@ fn cell_new(
     if p.declined || content.kind == V_UNKNOWN {
         return unknown();
     }
-    cell_of(inout p, content, CELL_LABEL)
+    cell_of(inout p, content, label)
 }
 
 // A field expression's receiver pass: `none()` when the lowering saw none,
@@ -3711,11 +4029,21 @@ fn cell_op(in a: Ast, sym: u32) -> u64 {
     OP_NONE
 }
 
+// The shape of a Boolean. `cell_method` binds a local named `shape`, so it cannot call
+// `shape` itself.
+fn flag_shape() -> Shape {
+    shape(KIND_BOOL, 1)
+}
+
+// Whether `compare_exchange(expected, ..)` finds `expected` in the cell.
+fn exchange_hit(inout p: Prover, reach: u64, content: Val, expected: Val) -> Val {
+    apply(inout p, Op::TermEq, content, expected, reach)
+}
+
 // The content after `compare_exchange(expected, new)` on an exclusive cell:
 // `new` when the content equals `expected`, the content otherwise.
-fn exchanged(inout p: Prover, reach: u64, content: Val, expected: Val, new: Val) -> Val {
-    let same = apply(inout p, Op::TermEq, content, expected, reach);
-    let test = match term_of(in p, same) {
+fn exchanged(inout p: Prover, hit: Val, content: Val, new: Val) -> Val {
+    let test = match term_of(in p, hit) {
         Option::Some(t) => t,
         Option::None => return unknown(),
     };
@@ -3742,11 +4070,6 @@ fn cell_method(
     depth: u64
 ) -> Val {
     let op = cell_op(in a, callee.b);
-    // The `Result` of `compare_exchange` is not a value this pass models, so
-    // only a call whose result is dropped is stepped.
-    if op == OP_COMPARE_EXCHANGE && !discard {
-        return unknown();
-    }
     let count = list_len(in a, e.c);
     let operands = if op == OP_LOAD {
         CELL_ORDER_ARGS
@@ -3854,18 +4177,23 @@ fn cell_method(
         return read;
     }
     if !exclusive {
-        return if op == OP_STORE {
-            unit()
-        } else if op == OP_COMPARE_EXCHANGE {
-            unit()
-        } else {
-            read
-        };
+        if op == OP_COMPARE_EXCHANGE {
+            // Another worker may have written the cell: whether the exchange
+            // hit, and the content it saw, are unknowable.
+            let hit = fresh_val(inout p, flag_shape());
+            return exchange_result(inout p, discard, hit, read);
+        }
+        return if op == OP_STORE { unit() } else { read };
     }
+    let hit = if op == OP_COMPARE_EXCHANGE {
+        exchange_hit(inout p, fr.reach, content, expected)
+    } else {
+        unit()
+    };
     let next = if op == OP_FETCH {
         fresh_val(inout p, shape)
     } else if op == OP_COMPARE_EXCHANGE {
-        exchanged(inout p, fr.reach, content, expected, operand)
+        exchanged(inout p, hit, content, operand)
     } else {
         operand
     };
@@ -3887,9 +4215,22 @@ fn cell_method(
         return unit();
     }
     if op == OP_COMPARE_EXCHANGE {
-        return unit();
+        return exchange_result(inout p, discard, hit, read);
     }
     read
+}
+
+// The `Result` of a `compare_exchange`: `Ok` with the content it replaced when the
+// exchange hit, `Err` with the content it found otherwise. Both sides hold what
+// the cell held before the call.
+fn exchange_result(inout p: Prover, discard: bool, hit: Val, seen: Val) -> Val {
+    if discard {
+        return unit();
+    }
+    if hit.kind == V_UNKNOWN || seen.kind == V_UNKNOWN {
+        return unknown();
+    }
+    result_pack(inout p, hit, seen, seen)
 }
 
 // `let (x, y) = value;` over names and wildcards, for a value this pass
@@ -4152,7 +4493,10 @@ fn builtin_call(
     depth: u64
 ) -> Val {
     if named(in a, callee.a, in ATOMIC_NEW) {
-        return cell_new(in a, inout p, inout fr, in entry, e, depth);
+        return cell_new(in a, inout p, inout fr, in entry, e, CELL_LABEL, depth);
+    }
+    if named(in a, callee.a, in BOX_NEW) {
+        return cell_new(in a, inout p, inout fr, in entry, e, BOX_LABEL, depth);
     }
     let op = match op_of(in a, callee.a) {
         Option::Some(v) => v,

@@ -324,9 +324,11 @@ A call is modelled only for the function it resolves to. The worker model
 applies to the prelude's `parallel_for` and to no function the program
 declares, whatever its name and generics. A local binding of the callee's
 name shadows a function. A `compare_exchange` whose `Result` is dropped (an
-expression statement or `let _ = ..;`) is stepped; a used `Result` is not a
-value this pass models yet, and the program declines. An annotated
-`let _: T = ..;` is a binding like any other, so it declines too.
+expression statement or `let _ = ..;`) is stepped without building the value;
+a used `Result` is the value described under "Values behind the boundary". An
+annotated `let _: T = ..;` is a binding like any other: a refined `Result`
+type has a predicate over a whole value, which the pass does not model, so it
+declines.
 
 Two rules keep a call honest about the cells it lends. Every argument runs
 before any precondition is checked, so a lent place is read again after the
@@ -341,9 +343,36 @@ absent and a field expression's receiver pass is 0 when the source spelled
 none. `Pulse::scope` is matched by name before any function lookup, because
 a package that depends on `@vesper-std/core` carries the declaration too.
 
-Not covered: payloads reached through `Box`, enums and pointer fields, linear
-payloads, and `into_inner`. The proof pass has no enum, `match` or `Box`
-values to hang them on.
+### Values behind the boundary (#8148)
+
+Three more values give the boundary something to reach through.
+
+- `Result[T, E]` of two scalars is a three-element product: whether it is `Ok`,
+  the `Ok` payload, the `Err` payload. The side not held keeps a placeholder
+  that a written type settles to a fresh value, as `None` does for `Option`.
+  `Ok(e)` and `Err(e)` build one, and a `match` with one arm for each variant
+  runs the `Ok` arm where the tag holds and the `Err` arm where it does not;
+  each arm binds its payload. A payload with a refinement is not modelled, so
+  such a type declines.
+- The `Result` of `compare_exchange` is a `Result[T, T]` whose tag is the
+  exchange's hit and whose two payloads both hold the content the cell had
+  before the call. On an exclusive cell the hit is decided by the content and
+  the expected value, so an exchange that is certain to hit leaves the `Err`
+  arm unreachable. On a contended cell the tag and the content are fresh
+  values.
+- `Box[T]` is a one-element product with its own label, built by `Box::new(e)`
+  and read by `match b { Box(x) => .. }`, which binds the payload. A box is a
+  heap block, so `contend` reaches the cells behind it exactly as it reaches a
+  cell in a field: a call that receives the box contends the payload. Assigning
+  a box rebuilds the product, and every earlier snapshot keeps the old payload,
+  which is the strong update of the payload at the owner's place. Unpacking a
+  box whose payload holds a cell that no worker can reach yet is not modelled:
+  the name would bind a copy, and a store through the copy would not reach the
+  box. That program is undecided, and the box is unpacked freely once a
+  boundary has contended the cell.
+
+Not covered: enums other than `Option` and `Result`, pointer fields, linear
+payloads, a payload type that carries a refinement and `into_inner`.
 
 ## Self-hosted diagnostics
 
