@@ -122,7 +122,8 @@ def pushOneRepr (repr : ListRepr) : Nat × ListRepr :=
 
 theorem push_one_respects : StepRespects sameLength pushOneRepr := by
   intro a b related
-  simp [pushOneRepr, sameLength, related]
+  have same : a.length = b.length := related
+  simp [pushOneRepr, sameLength, same]
 
 def publicPushOne : QuotientList → Nat × QuotientList :=
   publicStep sameLength pushOneRepr push_one_respects

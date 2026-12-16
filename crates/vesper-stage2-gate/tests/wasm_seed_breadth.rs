@@ -613,7 +613,9 @@ fn place_ir_package_builds_and_runs() {
     // Even the empty program encodes the checker's interned names. In
     // addition to the former 75 words, each of RegionRef, RegionSlice
     // and SlotArena adds a length and two words of bytes, NodeId two words.
-    const EMPTY_PLACE_IR_WORDS: &str = "86";
+    // Five more since: the interned NonZeroU64 (#8190) and the quarantine
+    // grade names (#8161).
+    const EMPTY_PLACE_IR_WORDS: &str = "91";
     with_large_stack(|| {
         check_package(
             "place-ir",
