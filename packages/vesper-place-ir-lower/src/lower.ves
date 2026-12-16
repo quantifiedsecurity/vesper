@@ -39,7 +39,7 @@ use self::ast::{
     CALL_STREAM_WRITEBACK, Ast, Cl, Eop, Ex, FnR, Gn, Hd, Pm, Pt, ast_empty, handler_parameters,
     handler_return_input, hd_body_ty, hd_out_ty, call_arg_mode_word, BLOCK_STATEMENT_PATTERN_OFFSET,
     BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS,
-    PT_MUTABLE, call_arg_mode_explicit, call_arg_mode_pass
+    PT_MUTABLE, MATCH_WRITABLE, call_arg_mode_explicit, call_arg_mode_pass
 };
 use self::ops::{
     SEQ_FINISH_LABEL, OwnedStream, SeqRes, TiledRes, VecRes, has_stream_dispatch, is_seq_type,
@@ -2846,6 +2846,11 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
     for i in 0..ex.n {
         let body = l.ast.match_body(ex, i);
         if body == previous || l.ast.guarded_arm(body) {
+            // A `match inout e` with a guard or shared rows is not lowered:
+            // the arms there bind copies of the scrutinee.
+            if ex.c == MATCH_WRITABLE {
+                l.skipped = inc(l.skipped);
+            }
             return lower_guarded_match(inout l, ex);
         }
         previous = body;
@@ -2861,7 +2866,18 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
             return result;
         }
     }
-    let value = expr(inout l, ex.a);
+    // `match inout e`: the scrutinee is read `inout`, so its arms' bindings
+    // write through it (§4.3).
+    let value = if ex.c == MATCH_WRITABLE {
+        let scrutinee = argument(inout l, ex.a, TyPass::Inout, 0, 0);
+        if scrutinee.root == 0 {
+            // Not a place: the arms would bind a temporary.
+            l.skipped = inc(l.skipped);
+        }
+        scrutinee.value
+    } else {
+        expr(inout l, ex.a)
+    };
     let join = new_block(inout l);
     let result = fresh(inout l);
     let out_ty = type_at(inout l, ex.s0, ex.s1);

@@ -38,7 +38,9 @@ use @vesper/check-data::util::{
     u8_at, w
 };
 use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{EffNode, RowNode, TypeNode, Types, TyKind, debug_type, literal_hi};
+use @vesper/check-data::types::{
+    EffNode, RowNode, TypeNode, Types, TyKind, TyPass, debug_type, literal_hi
+};
 use @vesper/check-data::input::{Ctx, NAMES_GIVEN, Reader, read_ctx};
 pub use self::rehome::{RecordRows};
 
@@ -70,6 +72,9 @@ const DROP_TABLES: u64 = 3;
 const EMPTY_DROP_ENTRY_WORDS: u64 = 2;
 
 // ----- tables -----------------------------------------------------------------
+
+// A `Read` instruction's operands: the root, the path, then its `TyPass`.
+const READ_PASS_AT: u64 = 2;
 
 pub copy struct FnRow {
     name: u32,
@@ -415,6 +420,53 @@ impl Program {
             }
         }
         x == end
+    }
+
+    // Whether function `f` binds the arms of a `match inout e` (§4.3): a
+    // `Bind` of a value that an `inout` `Read` produced. A backend that binds
+    // arm names to copies must decline such a function, since a write to a
+    // binding would not reach the scrutinee.
+    pub fn binds_inout_read(in self, f: FnRow) -> bool {
+        let mut reads: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for b in 0..f.bc {
+            let block = self.block(add(f.b0, b));
+            for i in 0..block.ic {
+                let inst = self.inst(add(block.i0, i));
+                if inst.op == Op::Read
+                    && self.op(add(inst.a, READ_PASS_AT)) == widen_u64(TyPass::Inout)
+                {
+                    reads.push(inst.dest);
+                }
+            }
+        }
+        if reads.len() == 0 {
+            return false;
+        }
+        for b in 0..f.bc {
+            let block = self.block(add(f.b0, b));
+            for i in 0..block.ic {
+                let inst = self.inst(add(block.i0, i));
+                if inst.op == Op::Bind {
+                    let value = n32(self.op(inst.a));
+                    for j in 0..reads.len() {
+                        if u32_at(in reads, j) == value {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // `binds_inout_read` of any function.
+    pub fn has_writable_match(in self) -> bool {
+        for i in 0..self.fns.len() {
+            if self.binds_inout_read(self.function(i)) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn block(in self, i: u64) -> BlockRow {

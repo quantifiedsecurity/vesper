@@ -220,6 +220,8 @@ fn place_path(place: u64) -> u32 {
 
 const OP_NONE: u8 = 0;
 const OP_READ: u8 = 1;
+// A `Read`'s operands: the root, then its pass.
+const READ_PASS_OFFSET: u64 = 1;
 // The top bit of a read's projection count adds a permission word before
 // each path. Older producers supply one permission for the entire read.
 pub const MIXED_PROJECTIONS: u64 = 9223372036854775808;
@@ -1616,6 +1618,9 @@ pub struct Flow {
     // that bind `inout` (`element_views`), sorted.
     views_in: ChunkSeq[u32],
     views_inout: ChunkSeq[u32],
+    // The values read `inout`: a match scrutinee among them lends its place
+    // `inout` to the arms' bindings (`match inout e`, §4.3).
+    inout_reads: ChunkSeq[u32],
     origins: Origins,
     pulse_left: Option[(u64, u64)],
     pulse_right: Option[(u64, u64)],
@@ -1641,6 +1646,7 @@ pub fn flow_new() -> Flow {
         callees: ChunkSeq::new[u32](),
         views_in: ChunkSeq::new[u32](),
         views_inout: ChunkSeq::new[u32](),
+        inout_reads: ChunkSeq::new[u32](),
         origins: origins_new(),
         pulse_left: Option::None,
         pulse_right: Option::None,
@@ -2563,12 +2569,11 @@ impl Flow {
             }
             if pass != TyPass::Sink {
                 owned = false;
-                // A borrowed scrutinee lends its place to the arms'
-                // bindings, which the checker keeps from conflicting with
-                // any write (§4.3); it takes no value loan.
-                if read_pass != TyPass::Sink
-                    && (read_pass != TyPass::In || !self.scrutinee(inst.dest))
-                {
+                // A borrowed scrutinee (`in`, or `inout` in `match inout e`)
+                // lends its place to the arms' bindings, which the checker
+                // keeps from conflicting with any write (§4.3); it takes no
+                // value loan, so the place is free again once the match ends.
+                if read_pass != TyPass::Sink && !self.scrutinee(inst.dest) {
                     loan_pass = pass;
                     loan_from = add(operand_start, 4);
                     loan_count = path_count;
@@ -2590,6 +2595,8 @@ impl Flow {
             let pass = if sorted_contains(in self.views_in, value) {
                 TyPass::In
             } else if sorted_contains(in self.views_inout, value) {
+                TyPass::Inout
+            } else if borrowed && sorted_contains(in self.inout_reads, value) {
                 TyPass::Inout
             } else if borrowed {
                 TyPass::In
@@ -3221,6 +3228,7 @@ impl Flow {
         self.scrutinees.clear();
         self.views_in.clear();
         self.views_inout.clear();
+        self.inout_reads.clear();
         self.callees.clear();
         for bi in 0..w(func.block_count) {
             let block = program.block(add(w(func.block_start), bi));
@@ -3239,6 +3247,12 @@ impl Flow {
                     let added = set_insert(inout self.views_inout, inst.dest);
                 }
                 let operand_start = w(inst.operand_start);
+                if inst.op == OP_READ
+                    && wrapping_u8(program.op(add(operand_start, READ_PASS_OFFSET)))
+                        == TyPass::Inout
+                {
+                    let added = set_insert(inout self.inout_reads, inst.dest);
+                }
                 let args_start = if inst.op == OP_INDIRECT {
                     let added = set_insert(inout self.callees, n32(program.op(operand_start)));
                     inc(operand_start)

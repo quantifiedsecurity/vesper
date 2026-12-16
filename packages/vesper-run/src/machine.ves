@@ -389,6 +389,14 @@ pub struct M {
     control: u8,
     // scratch: a slot path being read or written, call arguments
     path: ChunkSeq[u32],
+    // The places read `inout` (`match inout e`'s scrutinee): the value id,
+    // the cell and the segment range of its path, newest last (`pin_for`).
+    pin_vals: ChunkSeq[u32],
+    pin_cells: ChunkSeq[u64],
+    pin_seg_starts: ChunkSeq[u64],
+    pin_seg_counts: ChunkSeq[u64],
+    // The path of the pattern part being bound (`bind_pattern_place`).
+    pin_path: ChunkSeq[u32],
     arg_vals: ChunkSeq[Val],
     arg_roots: ChunkSeq[u64],
     arg_paths: ChunkSeq[u64],
@@ -576,6 +584,11 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         ret_value: unit(),
         control: C_IR,
         path: ChunkSeq::new[u32](),
+        pin_vals: ChunkSeq::new[u32](),
+        pin_cells: ChunkSeq::new[u64](),
+        pin_seg_starts: ChunkSeq::new[u64](),
+        pin_seg_counts: ChunkSeq::new[u64](),
+        pin_path: ChunkSeq::new[u32](),
         arg_vals: ChunkSeq::new[Val](),
         arg_roots: ChunkSeq::new[u64](),
         arg_paths: ChunkSeq::new[u64](),
@@ -3867,6 +3880,113 @@ fn pat_matches(inout machine: M, at: u64, value: Val) -> bool {
 }
 
 // Binds a pattern `pat_matches` accepted, each name in a new cell.
+// Records the place just read `inout` as the value `id`: its cell and its path
+// (`machine.path`, copied into `machine.segs`).
+fn pin_place(inout machine: M, id: u32, cell: u64) {
+    machine.pin_vals.push(id);
+    machine.pin_cells.push(cell);
+    machine.pin_seg_starts.push(machine.segs.len());
+    machine.pin_seg_counts.push(machine.path.len());
+    for i in 0..machine.path.len() {
+        machine.segs.push(u32_at(in machine.path, i));
+    }
+}
+
+// Forgets the recorded places: they live from the `Read` of a scrutinee to
+// the `Bind` of the arm, and never across a call or a return.
+fn pin_clear(inout machine: M) {
+    machine.pin_vals.clear();
+    machine.pin_cells.clear();
+    machine.pin_seg_starts.clear();
+    machine.pin_seg_counts.clear();
+}
+
+// The newest recorded place of value `id`, or NONE64.
+fn pin_for(in machine: M, id: u32) -> u64 {
+    let mut index = machine.pin_vals.len();
+    loop {
+        if index == 0 {
+            return NONE64;
+        }
+        index = wrapping_sub(index, 1);
+        if u32_at(in machine.pin_vals, index) == id {
+            return index;
+        }
+    }
+}
+
+// The path segment of tuple field `i`.
+fn tuple_segment(inout machine: M, i: u64) -> u32 {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_decimal(inout text, i);
+    machine.ctx.names.intern(in text[0..text.len()])
+}
+
+// Binds the names of the pattern at `at` as places inside the place recorded
+// as `pin` (`match inout e`): each name shares the scrutinee's cell and its
+// path extended by the part the pattern names, so writes reach the scrutinee.
+fn bind_pattern_place(inout machine: M, at: u64, pin: u64) {
+    machine.pin_path.clear();
+    let start = u64_at(in machine.pin_seg_starts, pin);
+    for i in 0..u64_at(in machine.pin_seg_counts, pin) {
+        machine.pin_path.push(u32_at(in machine.segs, add(start, i)));
+    }
+    bind_pattern_part(inout machine, at, u64_at(in machine.pin_cells, pin));
+}
+
+fn bind_pattern_part(inout machine: M, at: u64, cell: u64) {
+    let kind = machine.program.op(at);
+    let body_at = add(at, PATTERN_BODY_AT);
+    if kind == widen_u64(Pat::Bind) {
+        let name = n32(machine.program.op(body_at));
+        let bound_index = binding(in machine, name);
+        let count = machine.pin_path.len();
+        // A loop runs this bind again: the name's entry (and its segments,
+        // when the path is as long) is reused, not stacked.
+        let mut seg_start = machine.segs.len();
+        let mut reuse = false;
+        if bound_index != NONE64 {
+            let old = en_at(in machine.env, bound_index);
+            if old.seg_count == count {
+                seg_start = old.seg_start;
+                reuse = true;
+            }
+        }
+        for i in 0..count {
+            if reuse {
+                let ok = machine.segs.try_set(add(seg_start, i), u32_at(in machine.pin_path, i));
+            } else {
+                machine.segs.push(u32_at(in machine.pin_path, i));
+            }
+        }
+        let bound = En { name: name, cell: cell, seg_start: seg_start, seg_count: count };
+        if bound_index != NONE64 {
+            let ok = machine.env.try_set(bound_index, bound);
+        } else {
+            machine.env.push(bound);
+        }
+    } else if kind == widen_u64(Pat::Tuple) {
+        let n = machine.program.op(body_at);
+        let mut sub_at = add(body_at, TUPLE_FIELDS_AT);
+        for i in 0..n {
+            let seg = tuple_segment(inout machine, i);
+            machine.pin_path.push(seg);
+            bind_pattern_part(inout machine, sub_at, cell);
+            machine.pin_path.truncate(wrapping_sub(machine.pin_path.len(), 1));
+            sub_at = pat_end(in machine, sub_at);
+        }
+    } else if kind == widen_u64(Pat::Constructor) {
+        let n = machine.program.op(add(body_at, CONSTRUCTOR_COUNT_AT));
+        let mut sub_at = add(body_at, CONSTRUCTOR_FIELDS_AT);
+        for i in 0..n {
+            machine.pin_path.push(n32(machine.program.op(sub_at)));
+            bind_pattern_part(inout machine, inc(sub_at), cell);
+            machine.pin_path.truncate(wrapping_sub(machine.pin_path.len(), 1));
+            sub_at = pat_end(in machine, inc(sub_at));
+        }
+    }
+}
+
 fn pat_bind(inout machine: M, at: u64, value: Val) {
     let kind = machine.program.op(at);
     let body_at = add(at, 3);
@@ -3904,6 +4024,8 @@ const MODE_LINEAR: u8 = 2;
 const PATTERN_BODY_AT: u64 = 3;
 const CONSTRUCTOR_COUNT_AT: u64 = 2;
 const CONSTRUCTOR_FIELDS_AT: u64 = 3;
+// A tuple pattern's body: its field count, then the field patterns.
+const TUPLE_FIELDS_AT: u64 = 1;
 // A `Read` instruction's operands: the root, the path, then its `Pass`.
 const READ_PASS_AT: u64 = 2;
 const PASS_IN: u64 = 0;
@@ -4743,6 +4865,7 @@ pub fn param(in machine: M, index: u64) -> Pm {
 
 // Ends the current activation with `value` (`Control::Return`).
 fn leave(inout machine: M, value: Val) {
+    pin_clear(inout machine);
     let frame = machine.frame;
     machine.vals.truncate(frame.val_base);
     machine.env.truncate(frame.env_base);
@@ -4778,6 +4901,7 @@ fn exit_to(inout machine: M, owner: u32) {
 
 // Suspends the current activation for a call or `?` (`Frame::IrResume`).
 fn suspend(inout machine: M, dest: u32, ty: u32) {
+    pin_clear(inout machine);
     let mut frame = machine.frame;
     frame.dest = dest;
     frame.ty = ty;
@@ -5472,6 +5596,9 @@ fn step(inout machine: M) {
                 machine.path.push(machine.program.path_name(path, j));
             }
             result = read_path(inout machine, env_entry.cell);
+            if machine.program.op(add(operand_at, READ_PASS_AT)) == widen_u64(TyPass::Inout) {
+                pin_place(inout machine, inst.dest, env_entry.cell);
+            }
         }
     } else if op == Op::Bind {
         let view_site = site(in machine, inst_id, SITE_ELEMENT_BIND);
@@ -5489,7 +5616,13 @@ fn step(inout machine: M) {
                 fail(inout machine, "IR binding pattern mismatch");
                 return;
             }
-            pat_bind(inout machine, inc(operand_at), value);
+            let pin = pin_for(in machine, n32(machine.program.op(operand_at)));
+            if pin != NONE64 {
+                bind_pattern_place(inout machine, inc(operand_at), pin);
+                pin_clear(inout machine);
+            } else {
+                pat_bind(inout machine, inc(operand_at), value);
+            }
             if machine.obs.on
                 && machine.obs.kinds.len() != 0
                 && !borrowed_scrutinee(
