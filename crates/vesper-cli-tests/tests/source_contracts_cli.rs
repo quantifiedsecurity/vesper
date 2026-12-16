@@ -248,3 +248,32 @@ fn refined_option_programs_run() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "7");
 }
+
+/// What `vesper run` prints for `source`, and whether it succeeded.
+fn run(source: &str) -> (bool, String) {
+    let source = Source::new(source);
+    let out = support::vesper()
+        .arg("run")
+        .arg(&source.path)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+    )
+}
+
+/// The result `vesper run` prints for a contract program that holds.
+const STATE_RESULT: &str = "9";
+const ARRAY_RESULT: &str = "11";
+
+#[test]
+fn programs_with_contracts_run_once_the_proof_holds() {
+    // The solver's proof erases the contracts, so the evaluator runs the
+    // underlying program (#8150).
+    assert_eq!(run(STATE), (true, STATE_RESULT.to_owned()));
+    assert_eq!(run(ARRAY), (true, ARRAY_RESULT.to_owned()));
+    // A program the proof rejects never runs.
+    let (ok, stdout) = run(&ARRAY.replace("== 7", "== 8"));
+    assert!(!ok && stdout.is_empty(), "{stdout}");
+}

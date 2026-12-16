@@ -1,0 +1,131 @@
+// Manuscript 4.6 showcase, part 1 of 2 (#8150, tracking #8145): the packet
+// is built through destinations, inside a scratch region, with a ghost
+// permission spent exactly once. Part 2 (dma_refined_update.ves) holds the
+// refined scalar and the strong update. docs/rfcs/chapter4-showcase.md says
+// why the two halves are separate programs today and lists each replacement:
+//
+//   AlignedByteArray out slices   a struct of two `out` halves (arrays: #8149)
+//   Region::scoped_exact[2048]    `region r(cap = N)` (exact-budget proofs: #8146)
+//   RegionVec + simd_hash64       one boxed fold and a wrapping mix
+//   Pulse::scope with spawn       the two halves run one after the other
+//   ghost DmaSlotPerm[@slot]      an unindexed ghost permission
+//   -> ghost DmaStagedReceipt     no receipt (a ghost-returning fn is ghost code)
+//
+// Kept as written: `out` destinations that must be fully written, a
+// `ghost sink` parameter consumed by a ghost destructuring `let`.
+
+ghost linear struct DmaSlotPerm {}
+
+copy struct RawFrame {
+    len: i64,
+    tag: i64
+}
+
+struct ShardStats {
+    slot: u32,
+    pkts: i64
+}
+
+struct DmaHeader {
+    crc: i64,
+    frames: i64
+}
+
+struct DmaBody {
+    first_tag: i64,
+    total_len: i64
+}
+
+struct DmaPacket {
+    hdr: DmaHeader,
+    body: DmaBody
+}
+
+const FRAME_COUNT: i64 = 4;
+const HASH_MIX: i64 = 0x1E37_79B9_7F4A_7C15;
+const HASH_SHIFT: i64 = 29;
+// One boxed accumulator of eight bytes, with room to spare.
+const SCRATCH_BYTES: u64 = 32;
+
+fn hash64(in f: RawFrame) -> i64 {
+    let mixed = wrapping_mul(wrapping_add(f.len, f.tag), HASH_MIX);
+    mixed ^ (mixed >> HASH_SHIFT)
+}
+
+fn crc_summary(in frames: [RawFrame; 4]) -> i64 eff [] {
+    region scratch(cap = 32) {
+        let acc = scratch.box(0);
+        for i in 0..4 {
+            scratch.set(acc, scratch.get(acc) ^ hash64(in frames[i]));
+        }
+        scratch.get(acc)
+    }
+}
+
+fn write_dma_header(out hdr: DmaHeader, crc: i64) {
+    hdr = DmaHeader { crc: crc, frames: FRAME_COUNT };
+}
+
+fn pack_frames(out body: DmaBody, in frames: [RawFrame; 4]) {
+    let mut total: i64 = 0;
+    for i in 0..4 {
+        total = wrapping_add(total, frames[i].len);
+    }
+    body.first_tag = frames[0].tag;
+    body.total_len = total;
+}
+
+fn stage_dma_batch(
+    out pkt: DmaPacket,
+    in frames: [RawFrame; 4],
+    inout stats: ShardStats,
+    ghost sink perm: DmaSlotPerm
+) {
+    let crc = crc_summary(in frames);
+    write_dma_header(out pkt.hdr, crc);
+    pack_frames(out pkt.body, in frames);
+    let ghost DmaSlotPerm {} = perm;
+    stats.pkts = wrapping_add(stats.pkts, 1);
+}
+
+fn main() -> i64 {
+    let frames = [
+        RawFrame { len: 10, tag: 1 },
+        RawFrame { len: 20, tag: 2 },
+        RawFrame { len: 30, tag: 3 },
+        RawFrame { len: 40, tag: 4 },
+    ];
+    let mut stats = ShardStats { slot: 7, pkts: 0 };
+    let mut pkt: DmaPacket;
+    let ghost perm = ghost DmaSlotPerm {};
+    stage_dma_batch(out pkt, in frames, inout stats, ghost sink perm);
+    wrapping_add(
+        wrapping_add(pkt.body.total_len, pkt.body.first_tag),
+        wrapping_add(pkt.hdr.frames, stats.pkts)
+    )
+}
+
+test {
+    @test
+    fn packet_is_built_through_destinations() -> bool {
+        // total_len 100 + first_tag 1 + frames 4 + one staged packet.
+        main() == 106
+    }
+
+    @test
+    fn the_checksum_covers_every_frame() -> bool {
+        let a = [
+            RawFrame { len: 1, tag: 2 },
+            RawFrame { len: 3, tag: 4 },
+            RawFrame { len: 5, tag: 6 },
+            RawFrame { len: 7, tag: 8 },
+        ];
+        let b = [
+            RawFrame { len: 1, tag: 2 },
+            RawFrame { len: 3, tag: 4 },
+            RawFrame { len: 5, tag: 6 },
+            RawFrame { len: 7, tag: 9 },
+        ];
+        crc_summary(in a) != crc_summary(in b)
+    }
+}

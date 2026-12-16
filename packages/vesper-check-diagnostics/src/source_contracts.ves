@@ -3,16 +3,18 @@
 // syntax, non-finite inputs and exhausted fuel must take the decline path.
 // Erasure on the cloned AST is committed only after every body is checked.
 use @vesper/ast::{
-    Ast, ArgNode, ExprNode, FnNode, Lit, ParamNode, StmtNode, TypeNode, EX_BLOCK, EX_CALL, EX_IF,
-    EX_LITERAL, EX_FIELD, EX_NAME, EX_BINARY, EX_UNARY, LIT_BOOL, LIT_INT, OUT_STORAGE,
-    STRONG_UPDATE_TYPE_NAME, SUBSET_REFINEMENT_TYPE_NAME, TYPE_PART_I_EXPR, expr_at, list_at,
-    list_len, lit_at, none, pat_at, type_at, type_name, TYPE_TUPLE, PARAM_INDEX_SELECTOR_NAME,
-    PARAM_INDEX_RANGE_NAME
+    Ast, ArgNode, ast_clone_in_heap, ExprNode, FnNode, Lit, ParamNode, StmtNode, TypeNode, EX_BLOCK,
+    EX_CALL, EX_IF, EX_LITERAL, EX_FIELD, EX_NAME, EX_BINARY, EX_UNARY, LIT_BOOL, LIT_INT,
+    OUT_STORAGE, STRONG_UPDATE_TYPE_NAME, SUBSET_REFINEMENT_TYPE_NAME, TYPE_PART_I_EXPR, expr_at,
+    list_at, list_len, lit_at, none, pat_at, type_at, type_name, TYPE_TUPLE,
+    PARAM_INDEX_SELECTOR_NAME, PARAM_INDEX_RANGE_NAME
 };
 use @vesper/ast::generators::{EX_ASSIGN, EX_INDEX, EX_RETURN, INFERRED_TYPE, PAT_BIND, STMT_LET};
 use @vesper/check-data::types::{TyPass};
 use @vesper/ast::lower::{fold_integer_suffix_kind};
 use @vesper/check-collect::regions::{region_block};
+use self::gate_diagnostic::{GateDiagnostic, needs_contract_check};
+use self::refinements::{check_refinements};
 use @vesper/check-data::names::{REGION_CHECKPOINT, REGION_REWIND, REGION_COMMIT};
 use self::unknown_types::{EX_HANDLE, effect_at};
 use self::source_proof::{
@@ -1043,5 +1045,62 @@ fn expand_aliases(in a: Ast, inout erased: Ast) {
         if target != node {
             erased.types.set(idx_from_raw[TypeNode](node), type_at(in erased, target));
         }
+    }
+}
+
+// What `erased_contracts` makes of a module.
+pub enum ErasedContracts {
+    // The module holds no source contract.
+    NoContracts,
+    // The module with every contract erased, each obligation proved.
+    ContractsErased(Ast),
+    // An obligation the verifier cannot discharge.
+    ContractsRefused
+}
+
+// The module `ast` with its source contracts (`{ v: T | phi }` and `~>`)
+// erased to the types and signatures the lowering knows, once the solver has
+// proved every obligation, as the checker's later passes see it (#8150).
+pub fn erased_contracts(in ast: Ast) -> ErasedContracts {
+    let mut gate: Option[GateDiagnostic] = Option::None;
+    if !check_refinements(in ast, inout gate) {
+        return ErasedContracts::NoContracts;
+    }
+    let rejection = match gate {
+        Option::Some(found) => found,
+        Option::None => return ErasedContracts::ContractsRefused,
+    };
+    if !needs_contract_check(in ast, rejection.reason) {
+        return ErasedContracts::ContractsRefused;
+    }
+    let mut scratch = String::new();
+    let mut erased = ast_clone_in_heap(in ast, inout scratch);
+    match verify_contracts(in ast, inout erased) {
+        Decision::ContractVerified => ErasedContracts::ContractsErased(erased),
+        _ => ErasedContracts::ContractsRefused,
+    }
+}
+
+// `erased_contracts` as the module `run`, `emit` and `test` lower: a module
+// without contracts is returned as it is, and one whose obligations the
+// verifier cannot discharge is None.
+pub fn contract_erased(sink ast: Ast) -> Option[Ast] {
+    match erased_contracts(in ast) {
+        ErasedContracts::NoContracts => Option::Some(ast),
+        ErasedContracts::ContractsErased(erased) => Option::Some(erased),
+        ErasedContracts::ContractsRefused => Option::None,
+    }
+}
+
+// `erased_contracts` in place, for a package module on its way to the backend.
+// False when an obligation cannot be discharged.
+pub fn erase_contracts(inout ast: Ast) -> bool {
+    match erased_contracts(in ast) {
+        ErasedContracts::NoContracts => true,
+        ErasedContracts::ContractsErased(erased) => {
+            ast = erased;
+            true
+        },
+        ErasedContracts::ContractsRefused => false,
     }
 }
