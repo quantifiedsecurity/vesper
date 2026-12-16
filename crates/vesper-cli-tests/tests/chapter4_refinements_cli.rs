@@ -636,3 +636,171 @@ fn fields_passed_as_inout_arguments_must_come_back_in_range() {
         "loose(inout c.a)",
     ));
 }
+
+/// The package manifest of a scratch package that holds `main.ves`.
+const PACKAGE_MANIFEST: &str =
+    "[package]\nname = \"@t/reserved\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+
+/// The one declaration of the reserved `NonZeroU64` the packed `Option` layout
+/// is sound for (#8153).
+const NONZERO: &str = "copy struct NonZeroU64 { value: { v: u64 | v != 0 } }";
+
+#[test]
+fn the_reserved_nonzero_type_has_one_shape() {
+    accept(&format!(
+        "{NONZERO} fn main() -> u64 {{ let n = NonZeroU64 {{ value: 3 }}; n.value }}"
+    ));
+    // Any other shape could hold 0, which a packed `None` also reads as.
+    declines("copy struct NonZeroU64 { value: u64 } fn main() -> u64 { 1 }");
+    declines("copy struct NonZeroU64 { value: { v: u64 | v != 1 } } fn main() -> u64 { 1 }");
+    declines("copy struct NonZeroU64 { value: { v: u64 | v < 9 } } fn main() -> u64 { 1 }");
+    declines("copy struct NonZeroU64 { value: { v: u32 | v != 0 } } fn main() -> u64 { 1 }");
+    declines("enum NonZeroU64 { A, B } fn main() -> u64 { 1 }");
+    declines(
+        "copy struct NonZeroU64 { value: { v: u64 | v != 0 }, extra: u64 } fn main() -> u64 { 1 }",
+    );
+}
+
+#[test]
+fn options_of_the_reserved_type_are_proved() {
+    accept(&format!(
+        "{NONZERO}
+        fn make(x: u64) -> Option[NonZeroU64] {{
+            if x == 0 {{ return None; }}
+            Some(NonZeroU64 {{ value: x }})
+        }}
+        fn read(o: Option[NonZeroU64]) -> u64 {{
+            match o {{ Some(n) => n.value, None => 0 }}
+        }}
+        fn main() -> u64 {{ read(make(5)) }}"
+    ));
+    // The payload of an option that comes from outside is nonzero where it is held.
+    let need = "fn need(x: { v: u64 | v != 0 }) -> u64 { x }";
+    accept(&format!(
+        "{NONZERO} {need}
+        fn read(o: Option[NonZeroU64]) -> u64 {{ match o {{ Some(n) => need(n.value), None => 0 }} }}
+        fn main() -> u64 {{ 1 }}"
+    ));
+    reject(&format!(
+        "{NONZERO} {need}
+        fn read(o: Option[NonZeroU64]) -> u64 {{ match o {{ Some(n) => 0, None => need(0) }} }}
+        fn main() -> u64 {{ 1 }}"
+    ));
+    reject(&format!(
+        "{NONZERO}
+        fn make(x: u64) -> Option[NonZeroU64] {{ Some(NonZeroU64 {{ value: x }}) }}
+        fn main() -> u64 {{ 1 }}"
+    ));
+    reject(&format!(
+        "{NONZERO} fn main() -> u64 {{ let n = NonZeroU64 {{ value: 0 }}; n.value }}"
+    ));
+}
+
+#[test]
+fn reserved_nonzero_programs_run_inside_a_package() {
+    // A package's merged module once rewrote every struct literal's third
+    // slot, which the prover reads as a struct update, so it declined them.
+    // The optimizer's rewrite of `==` is then checked again after erasure,
+    // when the declaration has lost its predicate.
+    let dir = std::env::temp_dir().join(format!(
+        "vesper-reserved-package-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("Loom.toml"), PACKAGE_MANIFEST).unwrap();
+    fs::write(
+        dir.join("src/main.ves"),
+        format!(
+            "{NONZERO}
+            fn make(x: u64) -> Option[NonZeroU64] {{
+                if x == 0 {{ return None; }}
+                Some(NonZeroU64 {{ value: x }})
+            }}
+            fn main() -> u64 {{
+                let a = make(4);
+                let b = make(4);
+                let c = make(0);
+                let mut t: u64 = 0;
+                if a == b {{ t = t +% 1; }}
+                if a == c {{ t = t +% 10; }}
+                if c == make(0) {{ t = t +% 100; }}
+                if let Some(n) = make(6) {{ t = t +% n.value; }}
+                t
+            }}"
+        ),
+    )
+    .unwrap();
+    let checked = support::vesper().arg("check").arg(&dir).output().unwrap();
+    let ran = support::vesper().arg("run").arg(&dir).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "107");
+}
+
+/// Code the prover does not model: it must not block a module that only
+/// declares a refined field.
+const UNMODELLED: &str = "fn busy(s: ChunkSeq[u64]) -> u64 {
+        let mut t: u64 = 0;
+        for i in 0..s.len() { t = t +% s.try_get(i).unwrap_or(0); }
+        t
+    }
+    struct Holder { a: Option[NonZeroU64], k: u64 }";
+
+#[test]
+fn only_functions_that_can_write_a_refined_field_are_stepped() {
+    accept(&format!("{NONZERO} {UNMODELLED} fn main() -> u64 {{ 1 }}"));
+    // A write through the field is declined wherever it hides.
+    for writer in [
+        "fn w(inout n: NonZeroU64) { n.value = 0; }",
+        "fn w(inout n: NonZeroU64) { n.value -%= 1; }",
+        "fn clear(inout x: u64) { x = 0; } fn w(inout n: NonZeroU64) { clear(inout n.value); }",
+        "impl NonZeroU64 { fn w(inout self) { self.value = 0; } }",
+        "fn w(inout o: Option[NonZeroU64]) {
+            match inout o { Some(NonZeroU64 { value: v }) => { v = 0; }, None => {} }
+        }",
+        "fn w(inout o: Option[NonZeroU64]) {
+            match inout o { Some(n) => { match inout n.value { v => { v = 0; } } }, None => {} }
+        }",
+    ] {
+        declines(&format!(
+            "{NONZERO} {UNMODELLED} {writer} fn main() -> u64 {{ 1 }}"
+        ));
+    }
+    // Replacing a whole value is not a write: it was built, and proved, elsewhere.
+    accept(&format!(
+        "{NONZERO} {UNMODELLED}
+        fn mk(x: u64) -> Option[NonZeroU64] {{
+            if x == 0 {{ return None; }}
+            Some(NonZeroU64 {{ value: x }})
+        }}
+        fn put(inout n: Option[NonZeroU64], x: u64) {{ n = mk(x); }}
+        fn main() -> u64 {{ 1 }}"
+    ));
+}
+
+#[test]
+fn the_reserved_check_cannot_be_forged_or_skipped() {
+    // A string literal interns its text into the same table as a name, so the
+    // text of the erasure mark proves nothing.
+    declines(
+        "copy struct NonZeroU64 { value: u64 }
+        fn mark() -> Str { \"$contracts_erased\" }
+        fn main() -> u64 { 1 }",
+    );
+    // A generic struct's literal is stepped (and declined, as the prover does
+    // not model generics) rather than erased unproved.
+    declines(
+        "copy struct Boxed[T: copy] { value: { v: u64 | v != 0 }, other: T }
+        fn main() -> u64 { let b: Boxed[u64] = Boxed { value: 0, other: 1 }; b.other }",
+    );
+}

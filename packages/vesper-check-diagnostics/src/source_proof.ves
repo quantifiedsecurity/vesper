@@ -21,7 +21,7 @@ use @vesper/ast::generators::{
 use @vesper/ast::{EX_TUPLE, GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR};
 use @vesper/check-collect::{word32};
 use @vesper/check-collect::codes::{I_FN};
-use @vesper/check-data::names::{PULSE_SCOPE};
+use @vesper/check-data::names::{PULSE_SCOPE, NONZERO_U64_NAME, CONTRACTS_ERASED_NAME};
 use self::pact_ast::{NO_BUILTINS};
 use self::ghost::{marked, erased};
 use self::ghost_purity::{runtime_ghost_call};
@@ -121,6 +121,8 @@ const NEGATIVE: u64 = 1;
 // then the value (a placeholder while it holds none).
 // The width of the placeholder payload of `None`: unlike a written literal, it fits any type.
 const ABSENT_PAYLOAD: u64 = 2;
+// The most field and index steps a place is followed through.
+const PLACE_DEPTH: u64 = 64;
 const OPTION_NAME: Str = "Option";
 const SOME_NAME: Str = "Some";
 const NONE_NAME: Str = "None";
@@ -370,7 +372,17 @@ fn type_shape_at(in a: Ast, ty: u32, depth: u64) -> Shape {
     let plain = base(in a, resolve(in a, ty));
     let payload = option_payload(in a, plain);
     if payload != none() {
-        if depth < PRODUCT_DEPTH && typed(type_shape_at(in a, payload, depth +% 1)) {
+        // A scalar payload, or a plain struct whose fields carry the predicates
+        // (`NonZeroU64`): a tuple, a cell or a nested option is not modelled.
+        let held = base(in a, resolve(in a, payload));
+        if depth < PRODUCT_DEPTH
+            && (typed(type_shape_at(in a, payload, depth +% 1))
+                || (!cell_type(in a, held)
+                    && type_at(in a, held).kind == TYPE_NAMED
+                    && option_payload(in a, held) == none()
+                    && product_struct(in a, held)
+                    && supported(type_shape_at(in a, payload, depth +% 1))))
+        {
             return shape(V_PRODUCT, 0);
         }
         return unknown_shape();
@@ -1085,7 +1097,7 @@ fn present_value(
         return unknown();
     }
     let item = evaluate(in a, inout p, inout fr, in entry, arg.expr, shape(V_LITERAL, 0), depth);
-    if p.declined || (!typed(shape_of(item)) && item.kind != V_LITERAL) {
+    if p.declined || (!typed(shape_of(item)) && item.kind != V_LITERAL && item.kind != V_PRODUCT) {
         return unknown();
     }
     let tag = match term_of_bool(inout p, true) {
@@ -1267,7 +1279,9 @@ fn match_value(
     }
     let item = kid(in p, scrutinee, OPTION_PAYLOAD);
     let failure = kid(in p, scrutinee, RESULT_ERR);
-    if !typed(shape_of(item)) || (yes_arm.result && !typed(shape_of(failure))) {
+    if (!typed(shape_of(item)) && item.kind != V_PRODUCT)
+        || (yes_arm.result && !typed(shape_of(failure)))
+    {
         return unknown();
     }
     let some_body = yes_arm.body;
@@ -1578,7 +1592,7 @@ fn settle(in a: Ast, inout p: Prover, v: Val, written: u32, depth: u64) -> Val {
         let held = kid(in p, v, OPTION_PAYLOAD);
         // `None` holds no payload: any value of the payload's type stands in.
         let item = if held.kind == V_LITERAL && held.width == ABSENT_PAYLOAD {
-            fresh_val(inout p, type_shape(in a, payload))
+            fresh_typed(in a, inout p, payload, depth +% 1)
         } else {
             settle(in a, inout p, held, payload, depth +% 1)
         };
@@ -2862,7 +2876,10 @@ fn assume_option(
         return true;
     }
     let pred = pred_of(in a, payload);
-    if pred.state == PRED_NONE {
+    // A struct payload carries its fields' predicates wherever the option
+    // holds one.
+    let fielded = refined_fields(in a, payload, 0);
+    if pred.state == PRED_NONE && !fielded {
         return true;
     }
     let wire = match option_wire(in p, v) {
@@ -2879,7 +2896,14 @@ fn assume_option(
             return false;
         },
     };
-    assume_pred(in a, inout p, present, in pred, kid(in p, v, OPTION_PAYLOAD), in old)
+    let item = kid(in p, v, OPTION_PAYLOAD);
+    if fielded && !assume_fields(in a, inout p, present, item, payload, 0) {
+        return false;
+    }
+    if pred.state == PRED_NONE {
+        return true;
+    }
+    assume_pred(in a, inout p, present, in pred, item, in old)
 }
 
 fn exit_check(
@@ -4617,18 +4641,128 @@ fn module_refines_fields(in a: Ast) -> bool {
     false
 }
 
+// Whether a declaration named `name`, generic or not, has a field with a
+// predicate. `struct_refines_fields` sees only the structs the prover models.
+fn declares_refined_fields(in a: Ast, name: u32) -> bool {
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if adt.name != name {
+                continue;
+            }
+            for j in 0..list_len(in a, adt.variants) {
+                if let Option::Some(variant) = a.variants
+                    .get(idx_from_raw[VariantNode](list_at(in a, adt.variants, j)))
+                {
+                    for k in 0..list_len(in a, variant.fields) {
+                        if refined_type(in a, field_at(in a, variant, k).ty) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// The labels of the struct fields that carry a predicate.
+fn refined_field_labels(in a: Ast) -> ChunkSeq[u32] {
+    let mut labels = ChunkSeq::new[u32]();
+    for i in 0..a.fields.len() {
+        if let Option::Some(f) = a.fields.at(i) {
+            if refined_type(in a, f.ty) {
+                labels.push(f.name);
+            }
+        }
+    }
+    labels
+}
+
+// Whether the place `id` runs through a field of one of `labels`.
+fn place_through(in a: Ast, id: u32, in labels: ChunkSeq[u32]) -> bool {
+    let mut at = id;
+    for _ in 0..PLACE_DEPTH {
+        let e = expr_at(in a, at);
+        if e.kind == EX_FIELD {
+            for i in 0..labels.len() {
+                if labels.try_get(i) == Option::Some(e.b) {
+                    return true;
+                }
+            }
+            at = e.a;
+        } else if e.kind == EX_INDEX {
+            at = e.a;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `f` could change a refined field of a struct that already exists:
+// it assigns through one, or lends a place through one to a callee or as a
+// method receiver. Building a struct is `EX_STRUCT`, handled by the caller.
+fn writes_refined_field(in a: Ast, f: FnNode) -> bool {
+    let labels = refined_field_labels(in a);
+    if labels.len() == 0 {
+        return false;
+    }
+    // A pattern that names the struct can bind a field by `inout`
+    // (`match inout o { Some(S { field: v }) => v = 0 }`): the write is to a
+    // plain name, so it is stepped and declined.
+    for i in 0..a.pats.len() {
+        let pt = pat_at(in a, wrapping_u32(i));
+        if pt.kind == PAT_CONSTRUCTOR
+            && within(f, pt.start, pt.end)
+            && declares_refined_fields(in a, pt.a)
+        {
+            return true;
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if !within(f, e.start, e.end) {
+            continue;
+        }
+        if e.kind == EX_ASSIGN && place_through(in a, e.b, in labels) {
+            return true;
+        }
+        // `match inout n.field { v => v = 0 }` binds the field place itself.
+        if e.kind == EX_MATCH && place_through(in a, e.a, in labels) {
+            return true;
+        }
+        if e.kind != EX_CALL {
+            continue;
+        }
+        let callee = expr_at(in a, e.a);
+        if callee.kind == EX_FIELD && place_through(in a, callee.a, in labels) {
+            return true;
+        }
+        for j in 0..list_len(in a, e.c) {
+            if let Option::Some(arg) = arg_at(in a, e, j) {
+                if arg.pass != TyPass::In && place_through(in a, arg.expr, in labels) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 // Rust verifies a function that has a contract of its own, calls one, or
 // binds a refined local. The others are not stepped at all.
-fn relevant(in a: Ast, f: FnNode) -> bool {
+fn relevant(in a: Ast, f: FnNode, injected: bool) -> bool {
     // Erasure drops a refined field's predicate everywhere, so every function
     // that could build or change one is stepped (and declines what the prover
-    // cannot model, such as enum payloads).
-    if refined_signature(in a, f) || module_refines_fields(in a) {
+    // cannot model). A function that builds one names its struct literal; one
+    // that changes one writes through the field. A builtin the checker injected
+    // names no program type, so it does neither.
+    if refined_signature(in a, f) || (!injected && writes_refined_field(in a, f)) {
         return true;
     }
     for i in 0..a.exprs.len() {
         let e = expr_at(in a, wrapping_u32(i));
-        if e.kind == EX_STRUCT && within(f, e.start, e.end) && struct_refines_fields(in a, e.a) {
+        if e.kind == EX_STRUCT && within(f, e.start, e.end) && declares_refined_fields(in a, e.a) {
             return true;
         }
         if e.kind != EX_CALL || !within(f, e.start, e.end) {
@@ -4956,6 +5090,80 @@ pub fn refinements_placed(in a: Ast) -> bool {
     true
 }
 
+// Whether `e` is the literal 0.
+fn zero_literal(in a: Ast, e: ExprNode) -> bool {
+    if e.kind != EX_LITERAL {
+        return false;
+    }
+    let lit = lit_at(in a, e.a);
+    lit.kind == LIT_INT && lit.hi == 0 && lit.bits == 0 && !lit.neg
+}
+
+// Whether the predicate `p` reads `binder != 0` (or `0 != binder`).
+fn nonzero_predicate(in a: Ast, p: Pred) -> bool {
+    let e = expr_at(in a, p.expr);
+    if e.kind != EX_BINARY {
+        return false;
+    }
+    match op_of(in a, e.a) {
+        Option::Some(op) => if op != Op::TermNe {
+            return false;
+        },
+        Option::None => return false,
+    }
+    let left = expr_at(in a, e.b);
+    let right = expr_at(in a, e.c);
+    (left.kind == EX_NAME && left.a == p.binder && zero_literal(in a, right))
+        || (right.kind == EX_NAME && right.a == p.binder && zero_literal(in a, left))
+}
+
+// Whether the declaration `adt` of the reserved name has the one shape the
+// packed layout is sound for: `struct NonZeroU64 { value: { v: u64 | v != 0 } }`.
+fn nonzero_declaration(in a: Ast, adt: AdtNode) -> bool {
+    if adt.tiled || adt.wire {
+        return false;
+    }
+    let variant = match find_struct(in a, adt.name) {
+        Option::Some(found) => match struct_variant(in a, found) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        },
+        Option::None => return false,
+    };
+    if list_len(in a, variant.fields) != 1 {
+        return false;
+    }
+    let pred = pred_of(in a, field_at(in a, variant, 0).ty);
+    pred.state == PRED_OK
+        && named(in a, type_name(in a, pred.ty), in U64_NAME)
+        && nonzero_predicate(in a, pred)
+}
+
+// Whether every declaration of the reserved `NonZeroU64` has that shape. The
+// packed layout of `Option[NonZeroU64]` (#8153) reads 0 as `None`, so a
+// `NonZeroU64` that could hold 0 would be a `None` after packing. The
+// field's predicate is proved at every construction, so a module that
+// declares the name any other way is declined.
+pub fn nonzero_reserved_ok(in a: Ast) -> bool {
+    // An erased module was verified whole: its declaration has lost the
+    // predicate it was checked against.
+    if let Option::Some(mark) = a.names.lookup(in CONTRACTS_ERASED_NAME) {
+        for i in 0..a.shadowed.len() {
+            if a.shadowed.try_get(i) == Option::Some(mark.id()) {
+                return true;
+            }
+        }
+    }
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if named(in a, adt.name, in NONZERO_U64_NAME) && !nonzero_declaration(in a, adt) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 // The functions the checker injected, flagged by node index: those among the
 // module's builtin items (`builtin_from` is the first one's item index, or
 // NO_BUILTINS) and those whose span lies past the program's own text, as a
@@ -4994,7 +5202,8 @@ pub fn prove_module(in a: Ast, builtin_from: u64, user_end: u64) -> Decision {
     // the enumerating verifier, and so do functions that are used as values:
     // only a direct call is checked against a contract. A local destination
     // and an `out` argument to a plain function are modelled here.
-    if unmodelled_destinations(in a)
+    let injected = builtin_flags(in a, builtin_from, user_end);
+    if unmodelled_destinations(in a, in injected)
         || contracted_reference(in a)
         || method_contract(in a)
         || incomplete_alias(in a)
@@ -5007,7 +5216,7 @@ pub fn prove_module(in a: Ast, builtin_from: u64, user_end: u64) -> Decision {
             Option::Some(v) => v,
             Option::None => return Decision::ContractUnsupported,
         };
-        if !relevant(in a, f) {
+        if !relevant(in a, f, injected.try_get(i).unwrap_or(false)) {
             continue;
         }
         match verify_function(in a, f, builtin_from, user_end) {
@@ -5017,19 +5226,20 @@ pub fn prove_module(in a: Ast, builtin_from: u64, user_end: u64) -> Decision {
             other => return other,
         }
     }
-    if stepped == 0 {
+    // A refined field no function builds or writes has nothing to prove.
+    if stepped == 0 && !module_refines_fields(in a) {
         return Decision::ContractUnsupported;
     }
     Decision::ContractVerified
 }
 
-fn unmodelled_destinations(in a: Ast) -> bool {
+fn unmodelled_destinations(in a: Ast, in injected: ChunkSeq[bool]) -> bool {
     for i in 0..a.fns.len() {
         let f = match a.fns.at(i) {
             Option::Some(v) => v,
             Option::None => return true,
         };
-        if !relevant(in a, f) {
+        if !relevant(in a, f, injected.try_get(i).unwrap_or(false)) {
             continue;
         }
         for j in 0..list_len(in a, f.params) {
