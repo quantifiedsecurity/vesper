@@ -28,18 +28,18 @@ use @vesper/check-data::names::{GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIE
 use @vesper/check-data::types::{
     FAIL_NAME, RESULT_OK_CTOR, RESULT_ERROR_CTOR, TyKind, TyMode, TyPass, Types, substitute
 };
-use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, w};
+use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-data::world::{
     Bounds, World, bounds_new, constructor, mode_of, has_linear_region_payload
 };
 use @vesper/place-ir::codes::{Lit, Pat};
-use @vesper/place-ir-lower::ast::{Ast, Cl, Ex, FnR, Hd};
+use @vesper/place-ir-lower::ast::{Ast, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, Cl, Ex, FnR, Hd};
 use @vesper/place-ir-lower::ops::{
     STREAM_DRAIN, STREAM_NEXT, generator_cursor, is_seq_type, linear_generator_cursor, owned_stream,
     resolve_seq_call, stream_item, stream_method, stream_target
 };
 use @vesper/place-ir-lower::lower::{
-    FreeNames, closure_free_names, expression_free_names, free_names_new
+    FreeNames, closure_free_names, expression_free_names, expression_nodes, free_names_new, min_u64
 };
 use @vesper/check-regions-seqs::regions::{watermark_label};
 use self::facts::{children};
@@ -3022,7 +3022,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
             walk_parameter(inout c, inout lc, in a, value, add(param_start, i));
         } else if !value_call
             || j >= c.types.arity(value_type)
-            || !walk_lent_closure(in c, inout lc, in a, value, pass, c.types.arg(value_type, j))
+            || !walk_lent_closure(inout c, inout lc, in a, value, pass, c.types.arg(value_type, j))
         {
             walk_arg(inout c, inout lc, in a, value, pass);
             if !lc.dead
@@ -3801,7 +3801,7 @@ fn intrinsic_writes_receiver(inout c: Ctx, in a: Ast, call: Ex, callee: Ex) -> b
 
 // A literal passed directly to an `in` non-copy function parameter borrows
 // its lexical captures for the whole call, including argument evaluation.
-fn walk_lent_closure(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, ty: u32) -> bool {
+fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, ty: u32) -> bool {
     let closure = a.ex(id);
     if lc.dead
         || closure.kind != X_CLOSURE
@@ -3816,17 +3816,131 @@ fn walk_lent_closure(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, ty: 
         return false;
     }
     let root = ChunkSeq::new[LoanStep]();
+    let written = lent_written_names(inout c, in lc, in a, closure);
     for i in 0..names.len() {
         let name = u32_at(in names, i);
         let index = find(in lc, name);
         if index != NONE64 {
+            // A name the body writes is borrowed `inout` for the call (§4.2).
+            let exclusive = name_in(in written, name);
             check_scoped_loan_root(inout lc, name, closure);
             use_name(inout lc, name, false, closure);
-            check_argument_path(inout lc, index, in root, closure, false);
-            add_argument_loan(inout lc, index, in root, false);
+            check_argument_path(inout lc, index, in root, closure, exclusive);
+            add_argument_loan(inout lc, index, in root, exclusive);
         }
     }
     true
+}
+
+fn name_in(in names: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if u32_at(in names, i) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// The root name of a place expression (`s`, `s.f`, `s[i].f`), or NONE32.
+fn lent_written_root(in a: Ast, id: u64) -> u32 {
+    let mut at = id;
+    loop {
+        if at == NONE64 {
+            return NONE32;
+        }
+        let e = a.ex(at);
+        if e.kind == X_NAME {
+            return n32(e.a);
+        }
+        if e.kind != X_FIELD && e.kind != X_INDEX {
+            return NONE32;
+        }
+        at = e.a;
+    }
+}
+
+// The roots call `node` of a lent closure body writes: arguments of declared
+// `inout` parameters, the receiver of an `inout` method or of a mutating
+// sequence builtin, and arguments a function value takes `inout`.
+fn lent_call_written(inout c: Ctx, in lc: Lc, in a: Ast, node: Ex, inout r#out: ChunkSeq[u32]) {
+    let callee = a.ex(node.a);
+    let mut receiver = NONE64;
+    let mut name = NONE32;
+    if callee.kind == X_NAME && find(in lc, n32(callee.a)) == NONE64 {
+        name = n32(callee.a);
+    } else if callee.kind == X_FIELD {
+        name = inherent_function_name(in c, in a, callee);
+        if name != NONE32 {
+            receiver = callee.a;
+        } else if intrinsic_writes_receiver(inout c, in a, node, callee) {
+            push_lent_root(inout r#out, lent_written_root(in a, callee.a));
+        }
+    }
+    let range = if name == NONE32 {
+        NONE64
+    } else {
+        callee_params(in c, in a, name)
+    };
+    if range == NONE64 {
+        let callee_ty = c.world.expr_type(callee.s0, callee.s1);
+        if name == NONE32 && callee_ty != NONE32 && c.types.kind(callee_ty) == TyKind::Fn {
+            for j in 0..min_u64(node.n, c.types.arity(callee_ty)) {
+                if c.types.param_pass(callee_ty, j) == TyPass::Inout {
+                    push_lent_root(inout r#out, lent_call_argument(in a, node, j));
+                }
+            }
+        }
+        return;
+    }
+    let param_start = wrapping_shr_u64(range, HALF_WORD_BITS);
+    let param_count = range & HALF_WORD_MASK;
+    let mut i: u64 = 0;
+    if receiver != NONE64 {
+        if param_count != 0 && a.param(param_start).pass == TyPass::Inout {
+            push_lent_root(inout r#out, lent_written_root(in a, receiver));
+        }
+        i = 1;
+    }
+    for j in 0..node.n {
+        if i < param_count && a.param(add(param_start, i)).pass == TyPass::Inout {
+            push_lent_root(inout r#out, lent_call_argument(in a, node, j));
+        }
+        i = inc(i);
+    }
+}
+
+fn push_lent_root(inout r#out: ChunkSeq[u32], root: u32) {
+    if root != NONE32 {
+        r#out.push(root);
+    }
+}
+
+// The root name of argument `j` of call `node`.
+fn lent_call_argument(in a: Ast, node: Ex, j: u64) -> u32 {
+    lent_written_root(
+        in a,
+        a.x(add(add(node.b, wrapping_mul(j, CALL_ARG_WORDS)), CALL_ARG_VALUE_OFFSET))
+    )
+}
+
+// The names a lent closure literal writes in its body: assignment targets
+// and the roots its calls write (`lent_call_written`, the same forms the
+// lowering's `closure_written_names` makes `inout` captures).
+fn lent_written_names(inout c: Ctx, in lc: Lc, in a: Ast, closure: Ex) -> ChunkSeq[u32] {
+    let mut written = ChunkSeq::new[u32]();
+    let nodes = match expression_nodes(in a, closure.c) {
+        Option::Some(found) => found,
+        Option::None => return written,
+    };
+    for i in 0..nodes.len() {
+        let node = a.ex(u64_at(in nodes, i));
+        if node.kind == X_ASSIGN {
+            push_lent_root(inout written, lent_written_root(in a, node.b));
+        } else if node.kind == X_CALL {
+            lent_call_written(inout c, in lc, in a, node, inout written);
+        }
+    }
+    written
 }
 
 fn walk_parameter(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64) {
@@ -3835,7 +3949,7 @@ fn walk_parameter(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64) {
     }
     let pm = a.param(param);
     if pm.proj_count == 0 {
-        if walk_lent_closure(in c, inout lc, in a, id, pm.pass, pm.ty) {
+        if walk_lent_closure(inout c, inout lc, in a, id, pm.pass, pm.ty) {
             return;
         }
         walk_arg(inout c, inout lc, in a, id, pm.pass);

@@ -35,8 +35,8 @@ use self::linear::{
     FINDING_VIEW_SOURCE, FailUnwind, VIEW_SOURCE_MOVED, VIEW_SOURCE_WRITTEN, builtin_receiver,
     copy_slice_iter, ex_type, failing_operations, iterated_place, known_scalar, lent_iter,
     lent_seq_place, linear_facts, linear_function, linear_proof, loop_place_touched, marked,
-    mention_place, mode_at, names_inside, names_method, paths_overlap, pattern_binds, place_root,
-    row_spans, seq_place_iter, span_count, span_end, span_start, streams_iter
+    method_fn, mention_place, mode_at, names_inside, names_method, paths_overlap, pattern_binds,
+    place_root, row_spans, seq_place_iter, span_count, span_end, span_start, streams_iter
 };
 
 const NONE32: u32 = 4294967295;
@@ -518,7 +518,7 @@ fn lent_param(
 // function parameter passed `in` is lent for the duration of this call
 // (§4.2). A local callable with the same spelling, an escaping literal
 // or a sink argument does not prove that lifetime.
-fn lent_literal_call(in ck: Ck, literal: u32) -> u32 {
+fn lent_literal_call(inout ck: Ck, literal: u32) -> u32 {
     for i in 0..ck.exs.len() {
         let id = wrapping_u32(i);
         if ck.ex_kind(id) != E_CALL {
@@ -531,18 +531,43 @@ fn lent_literal_call(in ck: Ck, literal: u32) -> u32 {
                 continue;
             }
             let callee = ck.ex(call.x);
-            if callee.kind != E_NAME
-                || ex_site(in ck, call.x) != NONE64
+            if (callee.kind != E_NAME && callee.kind != E_FIELD)
                 || (arg.explicit && arg.pass != P_IN)
             {
                 return NONE32;
             }
-            let f = fn_index(in ck, callee.x);
-            if f == NONE32 || param_pass(in ck, f, k) != P_IN {
+            if callee.kind == E_NAME && ex_site(in ck, call.x) != NONE64 {
+                // A local function value: its type gives the parameter.
+                let value_ty = ex_type(in ck, call.x);
+                if value_ty == NONE32
+                    || ck.ctx.types.kind(value_ty) != TyKind::Fn
+                    || k >= ck.ctx.types.arity(value_ty)
+                    || ck.ctx.types.param_pass(value_ty, k) != P_IN
+                {
+                    return NONE32;
+                }
+                let param_ty = ck.ctx.types.arg(value_ty, k);
+                let ty = ck.ctx.types.node(param_ty);
+                if ty.kind == TyKind::Fn && ty.mode != TyMode::Copy {
+                    return id;
+                }
+                return NONE32;
+            }
+            // A method's receiver is its first parameter.
+            let mut f = NONE32;
+            let mut at = k;
+            if callee.kind == E_NAME {
+                f = fn_index(in ck, callee.x);
+            } else {
+                let receiver = ex_type(in ck, callee.x);
+                f = method_fn(inout ck, receiver, callee.y);
+                at = wrapping_add(k, 1);
+            }
+            if f == NONE32 || param_pass(in ck, f, at) != P_IN {
                 return NONE32;
             }
             let sig = ck.fsig(f);
-            let param = ck.param(wrapping_add(widen_u64(sig.param_start), k));
+            let param = ck.param(wrapping_add(widen_u64(sig.param_start), at));
             if param.projections != 0 || param.ty == NONE32 {
                 return NONE32;
             }
@@ -560,7 +585,7 @@ fn lent_literal_call(in ck: Ck, literal: u32) -> u32 {
 // occurrence is a direct call of this exact parameter, and exclude a
 // competing use in the enclosing call or capture by a nested closure.
 fn lent_callback_read(
-    in ck: Ck,
+    inout ck: Ck,
     in user: ChunkSeq[u8],
     in spans: FunctionSpans,
     in uses: NameUses,
@@ -587,7 +612,7 @@ fn lent_callback_read(
     if site == NONE64 {
         return false;
     }
-    let parent = lent_literal_call(in ck, literal);
+    let parent = lent_literal_call(inout ck, literal);
     if parent == NONE32 {
         return false;
     }
@@ -617,6 +642,99 @@ fn lent_callback_read(
         id = u32_at(in uses.next, widen_u64(id));
     }
     found
+}
+
+// A closure literal lent to a function parameter borrows an `inout` parameter
+// of its enclosing function `inout` for the call (§4.2), so it may read and
+// write it as it may a `let mut` local.
+fn lent_inout_capture(
+    inout ck: Ck,
+    in user: ChunkSeq[u8],
+    in spans: FunctionSpans,
+    literal: u32,
+    name: u32
+) -> bool {
+    lent_literal_call(inout ck, literal) != NONE32
+        && !borrowed_param(inout ck, in user, in spans, ck.ex(literal).start, name, false, true)
+}
+
+// Whether the lent closure literal `literal` writes the binding `name`
+// (an assignment target, or an `inout` argument or receiver, rooted at it).
+fn lent_closure_writes(inout ck: Ck, literal: u32, name: u32) -> bool {
+    let closure = ck.ex(literal);
+    for i in 0..ck.exs.len() {
+        let id = wrapping_u32(i);
+        let e = ck.ex(id);
+        if e.start < closure.start || e.end > closure.end {
+            continue;
+        }
+        if (e.kind == E_ASSIGN || e.kind == E_ARRAY_WRITE) && place_root(in ck, e.x) == name {
+            return true;
+        }
+        if (e.kind == E_NAME || e.kind == E_FIELD)
+            && place_root(in ck, id) == name
+            && access_pass(inout ck, id) == P_INOUT
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether another argument of the same call mentions a name that the lent
+// closure literal `literal` writes, or another lent closure literal captures
+// a name that `literal` or that other literal writes.
+fn lent_closures_overlap(inout ck: Ck, literal: u32) -> bool {
+    let call_id = lent_literal_call(inout ck, literal);
+    if call_id == NONE32 {
+        return false;
+    }
+    let call = ck.ex(call_id);
+    let mut literal_index = call.n;
+    for k in 0..widen_u64(call.n) {
+        if arg_at(in ck, wrapping_add(widen_u64(call.a), k)).expr == literal {
+            literal_index = wrapping_u32(k);
+        }
+    }
+    for k in 0..widen_u64(call.n) {
+        let other = arg_at(in ck, wrapping_add(widen_u64(call.a), k)).expr;
+        if other == literal {
+            continue;
+        }
+        let a = ck.ex(literal);
+        if ck.ex_kind(other) != E_CLOSURE {
+            // A scalar argument evaluated before the literal is copied out
+            // and keeps no loan; one evaluated after it reads the name while
+            // the literal holds it.
+            if wrapping_u32(k) < literal_index && scalar_value(inout ck, ex_type(in ck, other)) {
+                continue;
+            }
+            // Another argument that mentions a name the literal writes.
+            let value = ck.ex(other);
+            for x in 0..widen_u64(a.n) {
+                let name = u32_at(in ck.closure_free, wrapping_add(widen_u64(a.b), x));
+                if names_inside(in ck, name, value.start, value.end)
+                    && lent_closure_writes(inout ck, literal, name)
+                {
+                    return true;
+                }
+            }
+            continue;
+        }
+        let b = ck.ex(other);
+        for x in 0..widen_u64(a.n) {
+            let name = u32_at(in ck.closure_free, wrapping_add(widen_u64(a.b), x));
+            for y in 0..widen_u64(b.n) {
+                if u32_at(in ck.closure_free, wrapping_add(widen_u64(b.b), y)) == name
+                    && (lent_closure_writes(inout ck, literal, name)
+                        || lent_closure_writes(inout ck, other, name))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 // The call whose callee is the expression `e`, or NONE32.
@@ -4527,11 +4645,24 @@ pub fn maybe_ownership_error(
         } else if ex.kind == E_INDEX {
             mark(inout borrowed, ex.x);
         } else if ex.kind == E_CLOSURE {
+            // Two lent literals of one call that share a name one of them
+            // writes would hold an exclusive and another loan together.
+            if lent_closures_overlap(inout ck, wrapping_u32(i)) {
+                return OWNERSHIP_CALL;
+            }
             // E0310: a captured borrowed parameter.
             for k in 0..widen_u64(ex.n) {
                 let name = u32_at(in ck.closure_free, wrapping_add(widen_u64(ex.b), k));
                 if borrowed_param(inout ck, in user, in spans, ex.start, name, true, true)
-                    && !lent_callback_read(in ck, in user, in spans, in uses, wrapping_u32(i), name)
+                    && !lent_callback_read(
+                        inout ck,
+                        in user,
+                        in spans,
+                        in uses,
+                        wrapping_u32(i),
+                        name
+                    )
+                    && !lent_inout_capture(inout ck, in user, in spans, wrapping_u32(i), name)
                 {
                     return OWNERSHIP_CAPTURE;
                 }

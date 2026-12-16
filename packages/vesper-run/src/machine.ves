@@ -349,6 +349,10 @@ copy struct Kt {
     // The stack depth of the handler when captured: the coordinate of the
     // frames in the snapshot, which `depth` (kept current) can leave behind.
     snap_depth: u64,
+    // How many closure capture slots (`clos_cells`) existed when captured:
+    // the ones below it were made by the saved frames (or earlier), the ones
+    // from it up belong to the clause and its callees.
+    clos_end: u64,
 }
 
 pub struct M {
@@ -431,6 +435,13 @@ pub struct M {
     closures: ChunkSeq[Cl],
     clos_names: ChunkSeq[u32],
     clos_vals: ChunkSeq[Val],
+    // A capture the closure's body writes (a lent closure, §4.2) is the
+    // caller's place, not a copy: its cell, plus one (0 for a capture by
+    // value), and its path segments `segs[start..start + count]` of the
+    // activation that made the closure, which outlives the lent closure.
+    clos_cells: ChunkSeq[u64],
+    clos_seg_starts: ChunkSeq[u64],
+    clos_seg_counts: ChunkSeq[u64],
     // Evidence entries, bound function values and the last handler serial.
     evs: ChunkSeq[Ev],
     bounds: ChunkSeq[Bd],
@@ -597,6 +608,9 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         closures: ChunkSeq::new[Cl](),
         clos_names: ChunkSeq::new[u32](),
         clos_vals: ChunkSeq::new[Val](),
+        clos_cells: ChunkSeq::new[u64](),
+        clos_seg_starts: ChunkSeq::new[u64](),
+        clos_seg_counts: ChunkSeq::new[u64](),
         evs: ChunkSeq::new[Ev](),
         bounds: ChunkSeq::new[Bd](),
         h_serial: 0,
@@ -1590,7 +1604,8 @@ fn kt_at(in machine: M, index: u64) -> Kt {
             serial: 0,
             taken: false,
             host: 0,
-            snap_depth: 0
+            snap_depth: 0,
+            clos_end: 0
         },
     }
 }
@@ -1647,7 +1662,8 @@ fn capture(inout machine: M, found: u64) -> Val {
         serial: machine.k_serial,
         taken: false,
         host: 0,
-        snap_depth: found
+        snap_depth: found,
+        clos_end: machine.clos_cells.len()
     });
     for i in found..machine.stack.len() {
         machine.k_frames.push(stack_at(in machine, i));
@@ -1795,6 +1811,31 @@ fn resume_cont(inout machine: M, cont: Val) {
             env_entry.seg_start = add(env_entry.seg_start, seg_delta);
         }
         machine.env.push(env_entry);
+    }
+    // A lent closure that writes a caller's name holds that name's cell and
+    // segments (`clos_cells`); the ones the saved frames made, inside the
+    // restored range, move too. A closure made by the clause after the
+    // capture keeps its places, even where their numbers fall in that range.
+    let saved_cells = wrapping_sub(cell_end, k.cell_start);
+    let saved_segs = wrapping_sub(seg_end, k.seg_start);
+    for i in 0..k.clos_end {
+        let shared = u64_at(in machine.clos_cells, i);
+        if shared == 0 {
+            continue;
+        }
+        let cell = wrapping_sub(shared, 1);
+        // The segments of the path move on their own account: a root cell
+        // below the handler can carry a path made inside the activation.
+        if cell >= k.cell_base && cell < add(k.cell_base, saved_cells) {
+            let ok = machine.clos_cells.try_set(i, inc(add(cell, cell_delta)));
+        }
+        let seg_start = u64_at(in machine.clos_seg_starts, i);
+        if u64_at(in machine.clos_seg_counts, i) != 0
+            && seg_start >= k.seg_base
+            && seg_start < add(k.seg_base, saved_segs)
+        {
+            let ok_seg = machine.clos_seg_starts.try_set(i, add(seg_start, seg_delta));
+        }
     }
     // Continuations captured inside this one's frames (a nested handler's
     // clause that performed to this handler) have live positions that moved
@@ -5134,8 +5175,24 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
             });
         }
     }
-    // `snapshot_environment`: the captures, by value.
+    // `snapshot_environment`: the captures, by value; a capture the body
+    // writes shares the caller's place.
     for i in 0..cap_count {
+        let shared = u64_at(in machine.clos_cells, add(cap_start, i));
+        if shared != 0 {
+            let seg_start = machine.segs.len();
+            let from = u64_at(in machine.clos_seg_starts, add(cap_start, i));
+            for j in 0..u64_at(in machine.clos_seg_counts, add(cap_start, i)) {
+                machine.segs.push(u32_at(in machine.segs, add(from, j)));
+            }
+            machine.env.push(En {
+                name: u32_at(in machine.clos_names, add(cap_start, i)),
+                cell: wrapping_sub(shared, 1),
+                seg_start: seg_start,
+                seg_count: wrapping_sub(machine.segs.len(), seg_start)
+            });
+            continue;
+        }
         let cell = machine.cells.len();
         machine.cells.push(val_at(in machine.clos_vals, add(cap_start, i)));
         machine.env.push(En {
@@ -7523,6 +7580,26 @@ fn cl_at(in machine: M, id: u64) -> Cl {
     }
 }
 
+// Whether the lowered body of the closure at site `at` takes the capture
+// `name` `inout` (a lent closure that writes it, §4.2).
+fn capture_written(in machine: M, at: u64, name: u32) -> bool {
+    let body = site_fn(
+        in machine,
+        site_word(in machine, add(closure_tail(in machine, at), CT_BODY))
+    );
+    if body == NONE64 {
+        return false;
+    }
+    let fn_info = func(in machine, body);
+    for i in 0..fn_info.param_count {
+        let row = param(in machine, add(fn_info.param_start, i));
+        if row.name == name && row.pass == PASS_INOUT {
+            return true;
+        }
+    }
+    false
+}
+
 // `Op::Closure` (`Control::Eval` of `ExprKind::Closure`): the closure over
 // the captured free names it reads through its aliases, by value, returned
 // into the suspended activation.
@@ -7557,6 +7634,15 @@ fn make_closure(inout machine: M, inst_id: u64, inst: InstRow) {
                     }
                     machine.clos_names.push(name);
                     machine.clos_vals.push(value);
+                    if capture_written(in machine, at, name) {
+                        machine.clos_cells.push(inc(env_entry.cell));
+                        machine.clos_seg_starts.push(env_entry.seg_start);
+                        machine.clos_seg_counts.push(env_entry.seg_count);
+                    } else {
+                        machine.clos_cells.push(0);
+                        machine.clos_seg_starts.push(0);
+                        machine.clos_seg_counts.push(0);
+                    }
                 }
             }
         }
