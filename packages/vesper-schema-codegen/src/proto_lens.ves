@@ -1,0 +1,206 @@
+use self::proto_compat::{compatible};
+use self::proto_message::{Field, Message, parse_message};
+
+// Emit total `upcast` (V1 -> V2) and fallible `try_downcast` (V2 -> Option[V1])
+// projection lenses for a wire-compatible Protobuf message revision pair.
+// Fails closed (Option::None) if the schemas are incompatible or if a new field
+// lacks an optional default for total upcasting.
+pub fn emit_projection_lens(
+    in old_source: Slice[u8],
+    in new_source: Slice[u8],
+    in old_type: Slice[u8],
+    in new_type: Slice[u8],
+    max_source_bytes: u64,
+    max_items: u64
+) -> Option[ChunkSeq[u8]] {
+    if old_type.len() == 0
+        || new_type.len() == 0
+        || !compatible(in old_source, in new_source, max_source_bytes, max_items)
+    {
+        return Option::None;
+    }
+    let old = match parse_message(in old_source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let new = match parse_message(in new_source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !lens_fields_supported(in old, in new) {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    emit_upcast(inout output, in old, in new_source, in new, in old_type, in new_type);
+    output.extend(in "\n".as_bytes());
+    emit_try_downcast(
+        inout output,
+        in old_source,
+        in old,
+        in new_source,
+        in new,
+        in old_type,
+        in new_type
+    );
+    Option::Some(output)
+}
+
+fn lens_fields_supported(in old: Message, in new: Message) -> bool {
+    for field in new.fields.as_slice() {
+        if !has_field_number(in old, field.number) && !field.optional {
+            return false;
+        }
+    }
+    for field in old.fields.as_slice() {
+        if !has_field_number(in new, field.number) && !field.optional {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_field_number(in message: Message, number: u64) -> bool {
+    for field in message.fields.as_slice() {
+        if field.number == number {
+            return true;
+        }
+    }
+    false
+}
+
+fn emit_upcast(
+    inout output: ChunkSeq[u8],
+    in old: Message,
+    in new_source: Slice[u8],
+    in new: Message,
+    in old_type: Slice[u8],
+    in new_type: Slice[u8]
+) {
+    output.extend(in "pub fn upcast(in value: ".as_bytes());
+    output.extend(in old_type);
+    output.extend(in ") -> ".as_bytes());
+    output.extend(in new_type);
+    output.extend(in " {\n    ".as_bytes());
+    output.extend(in new_type);
+    output.extend(in " {\n".as_bytes());
+    let mut index: u64 = 0;
+    let count = new.fields.len();
+    for field in new.fields.as_slice() {
+        let name = new_source[field.name_start..field.name_end];
+        output.extend(in "        ".as_bytes());
+        output.extend(in name);
+        output.extend(in ": ".as_bytes());
+        if has_field_number(in old, field.number) {
+            output.extend(in "value.".as_bytes());
+            output.extend(in name);
+        } else {
+            output.extend(in "Option::None".as_bytes());
+        }
+        index = wrapping_add(index, 1);
+        if index < count {
+            output.extend(in ",\n".as_bytes());
+        } else {
+            output.extend(in "\n".as_bytes());
+        }
+    }
+    output.extend(in "    }\n}\n".as_bytes());
+}
+
+fn emit_try_downcast(
+    inout output: ChunkSeq[u8],
+    in old_source: Slice[u8],
+    in old: Message,
+    in new_source: Slice[u8],
+    in new: Message,
+    in old_type: Slice[u8],
+    in new_type: Slice[u8]
+) {
+    output.extend(in "pub fn try_downcast(in value: ".as_bytes());
+    output.extend(in new_type);
+    output.extend(in ") -> Option[".as_bytes());
+    output.extend(in old_type);
+    output.extend(in "] {\n".as_bytes());
+    for field in new.fields.as_slice() {
+        if !has_field_number(in old, field.number) {
+            let name = new_source[field.name_start..field.name_end];
+            output.extend(in "    if value.".as_bytes());
+            output.extend(in name);
+            output
+                .extend(in " != Option::None {\n        return Option::None;\n    }\n".as_bytes());
+        }
+    }
+    output.extend(in "    Option::Some(".as_bytes());
+    output.extend(in old_type);
+    output.extend(in " {\n".as_bytes());
+    let mut index: u64 = 0;
+    let count = old.fields.len();
+    for field in old.fields.as_slice() {
+        let name = old_source[field.name_start..field.name_end];
+        output.extend(in "        ".as_bytes());
+        output.extend(in name);
+        output.extend(in ": ".as_bytes());
+        if has_field_number(in new, field.number) {
+            output.extend(in "value.".as_bytes());
+            output.extend(in name);
+        } else {
+            output.extend(in "Option::None".as_bytes());
+        }
+        index = wrapping_add(index, 1);
+        if index < count {
+            output.extend(in ",\n".as_bytes());
+        } else {
+            output.extend(in "\n".as_bytes());
+        }
+    }
+    output.extend(in "    })\n}\n".as_bytes());
+}
+
+test {
+    const TEST_MAX_BYTES: u64 = 4096;
+    const TEST_MAX_ITEMS: u64 = 64;
+
+    fn test_emit_lens_for_additive_optional_field() -> bool {
+        let old = "syntax = \"proto3\";\nmessage Entry {\n  uint64 id = 1;\n}\n";
+        let new = "syntax = \"proto3\";\nmessage Entry {\n  uint64 id = 1;\n  optional uint64 memo = 2;\n}\n";
+        let expected = "pub fn upcast(in value: EntryV1) -> EntryV2 {\n    EntryV2 {\n        id: value.id,\n        memo: Option::None\n    }\n}\n\npub fn try_downcast(in value: EntryV2) -> Option[EntryV1] {\n    if value.memo != Option::None {\n        return Option::None;\n    }\n    Option::Some(EntryV1 {\n        id: value.id\n    })\n}\n";
+        match emit_projection_lens(
+            in old.as_bytes(),
+            in new.as_bytes(),
+            in "EntryV1".as_bytes(),
+            in "EntryV2".as_bytes(),
+            TEST_MAX_BYTES,
+            TEST_MAX_ITEMS
+        ) {
+            Option::Some(rendered) => rendered.as_slice().eq(in expected.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_emit_lens_rejects_incompatible_revisions() -> bool {
+        let old = "syntax = \"proto3\";\nmessage Entry {\n  uint64 id = 1;\n}\n";
+        let new = "syntax = \"proto3\";\nmessage Entry {\n  string id = 1;\n}\n";
+        emit_projection_lens(
+            in old.as_bytes(),
+            in new.as_bytes(),
+            in "EntryV1".as_bytes(),
+            in "EntryV2".as_bytes(),
+            TEST_MAX_BYTES,
+            TEST_MAX_ITEMS
+        )
+            == Option::None
+    }
+
+    fn test_emit_lens_rejects_added_non_optional_field() -> bool {
+        let old = "syntax = \"proto3\";\nmessage Entry {\n  uint64 id = 1;\n}\n";
+        let new = "syntax = \"proto3\";\nmessage Entry {\n  uint64 id = 1;\n  uint64 memo = 2;\n}\n";
+        emit_projection_lens(
+            in old.as_bytes(),
+            in new.as_bytes(),
+            in "EntryV1".as_bytes(),
+            in "EntryV2".as_bytes(),
+            TEST_MAX_BYTES,
+            TEST_MAX_ITEMS
+        )
+            == Option::None
+    }
+}
