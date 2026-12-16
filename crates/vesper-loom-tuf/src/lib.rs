@@ -3040,6 +3040,8 @@ mod tests {
             "1969-12-31T23:59:59.123456789-08:30",
             "20000229T1230+0530",
             "2024-02-29T12Z",
+            "2024-02-29T12:00:00+01:02:03.5",
+            "19691231T235959-000001,499999999",
         ];
         for text in inputs {
             assert_eq!(vesper_root_time(text).unwrap(), text.parse().unwrap());
@@ -3066,6 +3068,43 @@ mod tests {
             "tuf::public_root_time Vesper/Jiff {:.3}x",
             ratios[SAMPLES / 2]
         );
+    }
+
+    #[test]
+    fn public_root_subminute_offsets_match_jiff() {
+        for date in [
+            "1969-12-31T23:59:59.999999999",
+            "20240229T12",
+            "9999-12-31T00:00:00",
+        ] {
+            for sign in ["+", "-"] {
+                for offset in [
+                    "23:59:59", "235959", "2400", "24:00", "25", "25:59", "25:59:59", "255959",
+                    "26", "26:00:00", "00:00:00", "000000", "01:02:03", "010203", "01:60:00",
+                    "01:02:60", "0102:03", "01:0203", "01020", "01:02:",
+                ] {
+                    for fraction in [
+                        "",
+                        ".0",
+                        ".499999999",
+                        ".5",
+                        ",5",
+                        ".999999999",
+                        ".",
+                        ".1234567890",
+                        ".0x",
+                    ] {
+                        let text = format!("{date}{sign}{offset}{fraction}");
+                        assert_eq!(
+                            vesper_root_time(&text),
+                            text.parse::<jiff::Timestamp>().ok(),
+                            "{text}"
+                        );
+                        assert!(parse_time(&text).is_none(), "{text}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

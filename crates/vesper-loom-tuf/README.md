@@ -20,7 +20,9 @@ does not authenticate the root.
 With `vesper-root-time`, the public root reader and version queries first
 parse expiry in Vesper. They support four-digit extended and basic dates,
 hour-only or minute-precision times, optional seconds with up to nine
-fractional digits, and compact or colon-separated offsets. Signed repository
+fractional digits, and compact or colon-separated offsets. Public offsets
+accept seconds and round their fractional part to the nearest second,
+with ties away from zero and a maximum magnitude of 25:59:59. Signed repository
 checks retain the stricter RFC 3339 grammar. The default reader still uses
 Jiff. The opt-in path retains Jiff for the public timestamp type, unsupported
 extensions such as bracketed annotations, and the original error messages.
