@@ -62,7 +62,140 @@ pub fn vmgenid_publish(
     Result::Ok(())
 }
 
+// A monotonic epoch appends in constant time. Restored devices can
+// publish out of order, so keep the complete (epoch, authority) history
+// sorted and compare both words when checking for reuse.
+const VMGENID_WORDS: u64 = VMGENID_BYTES_LEN / VMGENID_WORD_BYTES;
+
+pub struct VmGenIdState {
+    history: ChunkSeq[u64],
+    current: Option[(u64, u64)],
+    pending: bool,
+    notifications: u64,
+}
+
+pub fn vmgenid_new() -> VmGenIdState {
+    VmGenIdState {
+        history: ChunkSeq::new[u64](),
+        current: Option::None,
+        pending: false,
+        notifications: 0
+    }
+}
+
+pub fn vmgenid_current(in st: VmGenIdState) -> Option[(u64, u64)] {
+    st.current
+}
+
+pub fn vmgenid_at(in st: VmGenIdState, index: u64) -> Option[(u64, u64)] {
+    if index >= st.history.len() / VMGENID_WORDS {
+        return Option::None;
+    }
+    let at = index *% VMGENID_WORDS;
+    Option::Some((st.history.try_get(at).unwrap_or(0), st.history.try_get(at +% 1).unwrap_or(0)))
+}
+
+pub fn vmgenid_notifications(in st: VmGenIdState) -> u64 {
+    st.notifications
+}
+
+pub fn vmgenid_pending(in st: VmGenIdState) -> bool {
+    st.pending
+}
+
+pub fn vmgenid_take(inout st.{pending}: VmGenIdState) -> bool {
+    let pending = st.pending;
+    st.pending = false;
+    pending
+}
+
+fn vmgenid_before(pair: (u64, u64), lo: u64, hi: u64) -> bool {
+    let (epoch, authority) = pair;
+    epoch < lo || (epoch == lo && authority < hi)
+}
+
+fn vmgenid_position(in st: VmGenIdState, lo: u64, hi: u64) -> u64 {
+    let mut end = st.history.len() / VMGENID_WORDS;
+    if end == 0 || vmgenid_before(vmgenid_at(in st, end -% 1).unwrap_or((0, 0)), lo, hi) {
+        return end;
+    }
+    let mut start: u64 = 0;
+    while start < end {
+        let mid = start +% wrapping_shr_u64(end -% start, 1);
+        if vmgenid_before(vmgenid_at(in st, mid).unwrap_or((0, 0)), lo, hi) {
+            start = mid +% 1;
+        } else {
+            end = mid;
+        }
+    }
+    start
+}
+
+pub fn vmgenid_update(
+    inout st: VmGenIdState,
+    lo: u64,
+    hi: u64,
+    notify: bool,
+    inout guest: Slice[u8]
+) -> Result[(), VmGenIdFault] {
+    let index = vmgenid_position(in st, lo, hi);
+    let seen = vmgenid_at(in st, index) == Option::Some((lo, hi));
+    match vmgenid_publish(
+        lo,
+        hi,
+        seen,
+        notify,
+        inout guest,
+        inout st.pending,
+        inout st.notifications
+    ) {
+        Result::Err(err) => return Result::Err(err),
+        Result::Ok(()) => (),
+    }
+    let at = index *% VMGENID_WORDS;
+    let end = st.history.len();
+    st.history.push(lo);
+    st.history.push(hi);
+    if at < end {
+        let _ = st.history.try_copy_within(at, end, at +% VMGENID_WORDS);
+        st.history.try_set(at, lo);
+        st.history.try_set(at +% 1, hi);
+    }
+    st.current = Option::Some((lo, hi));
+    Result::Ok(())
+}
+
 test {
+    fn test_vmgenid_history_keeps_current_separate_from_sorted_order() -> bool {
+        let mut st = vmgenid_new();
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(VMGENID_BYTES_LEN, 0);
+        for i in 0..3 {
+            let epoch: u64 = if i == 0 { 9 } else { 5 };
+            let authority: u64 = if i == 1 { 7 } else { 1 };
+            match vmgenid_update(inout st, epoch, authority, i > 0, inout bytes.as_slice_mut()) {
+                Result::Err(_) => return false,
+                Result::Ok(()) => (),
+            }
+        }
+        if vmgenid_at(in st, 0) != Option::Some((5, 1))
+            || vmgenid_at(in st, 1) != Option::Some((5, 7))
+            || vmgenid_at(in st, 2) != Option::Some((9, 1))
+            || !vmgenid_take(inout st)
+            || vmgenid_take(inout st)
+        {
+            return false;
+        }
+        match vmgenid_update(inout st, 5, 7, true, inout bytes[0..0]) {
+            Result::Err(VmGenIdFault::Reused) =>
+                vmgenid_current(in st) == Option::Some((5, 1))
+                    && !vmgenid_pending(in st)
+                    && vmgenid_notifications(in st) == 2
+                    && vmgenid_at(in st, 3) == Option::None,
+            _ => false,
+        }
+    }
+
     fn test_vmgenid_truncated_range_keeps_notification_state() -> bool {
         let mut bytes = ChunkSeq::new[u8]();
         bytes.resize(15, 9);

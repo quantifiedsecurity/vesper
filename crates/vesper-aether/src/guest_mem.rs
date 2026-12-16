@@ -17,7 +17,6 @@ pub const MAX_GUEST_REGIONS: usize = 16;
 /// Words per region of a `(gpa, len)` layout.
 pub(crate) const LAYOUT_WORDS_PER_REGION: usize = 2;
 /// Every region's `(gpa, len)` words.
-#[cfg_attr(not(feature = "vesper-port"), allow(dead_code))]
 pub(crate) const MAX_LAYOUT_WORDS: usize = LAYOUT_WORDS_PER_REGION * MAX_GUEST_REGIONS;
 /// Words per region of the port's `(gpa, offset, len)` table.
 const TABLE_WORDS_PER_REGION: usize = 3;
@@ -52,40 +51,89 @@ struct Region {
     len: usize,
 }
 
+/// Clones can share a read-only plan while retaining separate guest bytes.
+#[derive(Clone, Debug)]
+enum Layout {
+    #[cfg(feature = "vesper-port")]
+    Vesper(std::sync::Arc<crate::binding::GuestLayout>),
+    Rust {
+        regions: Vec<Region>,
+        table: Vec<u64>,
+    },
+}
+
+impl Layout {
+    fn table(&self) -> &[u64] {
+        match self {
+            #[cfg(feature = "vesper-port")]
+            Self::Vesper(plan) => plan.as_ref().as_ref().table().as_slice(),
+            Self::Rust { table, .. } => table,
+        }
+    }
+
+    fn region(&self, index: usize) -> Option<Region> {
+        match self {
+            #[cfg(feature = "vesper-port")]
+            Self::Vesper(_) => {
+                let rows = self.table().as_chunks::<TABLE_WORDS_PER_REGION>().0;
+                let &[gpa, offset, len] = rows.get(index)?;
+                Some(Region {
+                    gpa,
+                    offset: usize::try_from(offset).ok()?,
+                    len: usize::try_from(len).ok()?,
+                })
+            }
+            Self::Rust { regions, .. } => regions.get(index).copied(),
+        }
+    }
+}
+
 /// Guest RAM: sorted, page-aligned, non-overlapping regions, stored one
 /// after another in a single host buffer (so the Vesper device code can
 /// take all of guest RAM as one slice).
 #[derive(Clone, Debug)]
 pub struct GuestMemory {
-    regions: Vec<Region>,
+    layout: Layout,
     bytes: Vec<u8>,
-    /// `regions` as `(gpa, offset, len)` words for the Vesper port.
-    table: Vec<u64>,
 }
 
 impl GuestMemory {
     /// `layout` is `(guest_physical_address, byte_len)` per region.
     pub fn new(layout: &[(u64, u64)]) -> Result<Self, MemError> {
+        if layout.len() > MAX_GUEST_REGIONS {
+            return Err(MemError::TooManyRegions);
+        }
         let mut flat = Vec::with_capacity(layout.len() * LAYOUT_WORDS_PER_REGION);
         for &(gpa, len) in layout {
             flat.push(gpa);
             flat.push(len);
         }
-        let mut table = vec![0u64; layout.len() * TABLE_WORDS_PER_REGION];
-        let total = crate::binding::guest_mem_plan(&flat, &mut table).map_err(MemError::from)?;
+        #[cfg(feature = "vesper-port")]
+        let (layout, total) = {
+            let mut plan = crate::binding::guest_mem_empty();
+            let total =
+                crate::binding::guest_mem_build(&flat, &mut plan).map_err(MemError::from)?;
+            (Layout::Vesper(std::sync::Arc::new(plan)), total)
+        };
+        #[cfg(not(feature = "vesper-port"))]
+        let (layout, total) = {
+            let mut table = vec![0u64; layout.len() * TABLE_WORDS_PER_REGION];
+            let total =
+                crate::binding::guest_mem_plan(&flat, &mut table).map_err(MemError::from)?;
+            let mut regions = Vec::with_capacity(layout.len());
+            for &[gpa, offset, len] in table.as_chunks::<TABLE_WORDS_PER_REGION>().0 {
+                regions.push(Region {
+                    gpa,
+                    offset: usize::try_from(offset).map_err(|_| MemError::TooLarge)?,
+                    len: usize::try_from(len).map_err(|_| MemError::TooLarge)?,
+                });
+            }
+            (Layout::Rust { regions, table }, total)
+        };
         let total_usize = usize::try_from(total).map_err(|_| MemError::TooLarge)?;
-        let mut regions = Vec::with_capacity(layout.len());
-        for chunk in table.as_chunks::<TABLE_WORDS_PER_REGION>().0 {
-            regions.push(Region {
-                gpa: chunk[0],
-                offset: usize::try_from(chunk[1]).map_err(|_| MemError::TooLarge)?,
-                len: usize::try_from(chunk[2]).map_err(|_| MemError::TooLarge)?,
-            });
-        }
         Ok(Self {
-            regions,
+            layout,
             bytes: vec![0; total_usize],
-            table,
         })
     }
 
@@ -129,35 +177,53 @@ impl GuestMemory {
         }
         let total = regions.last().map_or(0, |r| r.offset + r.len);
         Ok(Self {
-            table: regions
-                .iter()
-                .flat_map(|r| [r.gpa, r.offset as u64, r.len as u64])
-                .collect(),
-            regions,
+            layout: Layout::Rust {
+                table: regions
+                    .iter()
+                    .flat_map(|r| [r.gpa, r.offset as u64, r.len as u64])
+                    .collect(),
+                regions,
+            },
             bytes: vec![0; total],
         })
     }
 
     /// `(gpa, len)` of every region, ascending.
     pub fn layout(&self) -> Vec<(u64, u64)> {
-        self.regions.iter().map(|r| (r.gpa, r.len as u64)).collect()
+        let mut words = [0; MAX_LAYOUT_WORDS];
+        let n = self.layout_words(&mut words);
+        words[..n]
+            .as_chunks::<LAYOUT_WORDS_PER_REGION>()
+            .0
+            .iter()
+            .map(|&[gpa, len]| (gpa, len))
+            .collect()
     }
 
     /// The layout as `(gpa, len)` word pairs in `out`, without allocating;
     /// returns the number of words written.
-    #[cfg_attr(not(feature = "vesper-port"), allow(dead_code))]
     pub(crate) fn layout_words(&self, out: &mut [u64; MAX_LAYOUT_WORDS]) -> usize {
-        for (i, r) in self.regions.iter().enumerate() {
-            out[LAYOUT_WORDS_PER_REGION * i] = r.gpa;
-            out[LAYOUT_WORDS_PER_REGION * i + 1] = r.len as u64;
+        match &self.layout {
+            #[cfg(feature = "vesper-port")]
+            Layout::Vesper(plan) => {
+                let pairs = plan.as_ref().as_ref().pairs().as_slice();
+                out[..pairs.len()].copy_from_slice(pairs);
+                pairs.len()
+            }
+            Layout::Rust { regions, .. } => {
+                for (i, r) in regions.iter().enumerate() {
+                    out[LAYOUT_WORDS_PER_REGION * i] = r.gpa;
+                    out[LAYOUT_WORDS_PER_REGION * i + 1] = r.len as u64;
+                }
+                LAYOUT_WORDS_PER_REGION * regions.len()
+            }
         }
-        LAYOUT_WORDS_PER_REGION * self.regions.len()
     }
 
     /// All of guest RAM as one slice, with its `(gpa, offset, len)` region
     /// words, for the Vesper device code.
     pub(crate) fn port_view(&self) -> (&[u8], &[u64]) {
-        (&self.bytes, &self.table)
+        (&self.bytes, self.layout.table())
     }
 
     /// The PVH loader resolves GPAs using the paired layout words.
@@ -216,8 +282,8 @@ impl GuestMemory {
     /// The offset in `bytes` of `[gpa, gpa + len)`, which must lie inside
     /// one region.
     pub(crate) fn locate(&self, gpa: u64, len: u64) -> Result<usize, MemError> {
-        let off =
-            crate::binding::guest_mem_locate(&self.table, gpa, len).map_err(MemError::from)?;
+        let off = crate::binding::guest_mem_locate(self.layout.table(), gpa, len)
+            .map_err(MemError::from)?;
         usize::try_from(off).map_err(|_| MemError::OutOfBounds { gpa, len })
     }
 
@@ -226,7 +292,8 @@ impl GuestMemory {
     pub fn locate_reference(&self, gpa: u64, len: u64) -> Result<usize, MemError> {
         let oob = MemError::OutOfBounds { gpa, len };
         let end = gpa.checked_add(len).ok_or(oob)?;
-        for r in &self.regions {
+        for i in 0..self.layout.table().len() / TABLE_WORDS_PER_REGION {
+            let r = self.layout.region(i).ok_or(oob)?;
             let r_end = r.gpa + r.len as u64;
             if r.gpa <= gpa && end <= r_end {
                 return Ok(r.offset + usize::try_from(gpa - r.gpa).map_err(|_| oob)?);
@@ -243,7 +310,7 @@ impl GuestMemory {
     pub fn read(&self, gpa: u64, out: &mut [u8]) -> Result<(), MemError> {
         #[cfg(feature = "vesper-port")]
         {
-            crate::binding::guest_mem_read(&self.table, gpa, &self.bytes, out)
+            crate::binding::guest_mem_read(self.layout.table(), gpa, &self.bytes, out)
                 .map_err(MemError::from)
         }
         #[cfg(not(feature = "vesper-port"))]
@@ -257,7 +324,7 @@ impl GuestMemory {
     pub fn write(&mut self, gpa: u64, bytes: &[u8]) -> Result<(), MemError> {
         #[cfg(feature = "vesper-port")]
         {
-            crate::binding::guest_mem_write(&self.table, gpa, bytes, &mut self.bytes)
+            crate::binding::guest_mem_write(self.layout.table(), gpa, bytes, &mut self.bytes)
                 .map_err(MemError::from)
         }
         #[cfg(not(feature = "vesper-port"))]
@@ -272,7 +339,7 @@ impl GuestMemory {
     pub fn fill_zero(&mut self, gpa: u64, len: u64) -> Result<(), MemError> {
         #[cfg(feature = "vesper-port")]
         {
-            crate::binding::guest_mem_zero(&self.table, gpa, len, &mut self.bytes)
+            crate::binding::guest_mem_zero(self.layout.table(), gpa, len, &mut self.bytes)
                 .map_err(MemError::from)
         }
         #[cfg(not(feature = "vesper-port"))]
@@ -284,26 +351,58 @@ impl GuestMemory {
         }
     }
 
+    #[cfg(feature = "vesper-port")]
+    fn read_le<T>(&self, gpa: u64) -> Result<u64, MemError> {
+        crate::binding::guest_mem_read_le(
+            self.layout.table(),
+            gpa,
+            size_of::<T>() as u64,
+            &self.bytes,
+        )
+        .map_err(MemError::from)
+    }
+
     pub fn read_u16(&self, gpa: u64) -> Result<u16, MemError> {
-        let mut b = [0; 2];
-        self.read(gpa, &mut b)?;
-        Ok(u16::from_le_bytes(b))
+        #[cfg(feature = "vesper-port")]
+        {
+            self.read_le::<u16>(gpa).map(|word| word as u16)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            let mut b = [0; size_of::<u16>()];
+            self.read(gpa, &mut b)?;
+            Ok(u16::from_le_bytes(b))
+        }
     }
     pub fn read_u32(&self, gpa: u64) -> Result<u32, MemError> {
-        let mut b = [0; 4];
-        self.read(gpa, &mut b)?;
-        Ok(u32::from_le_bytes(b))
+        #[cfg(feature = "vesper-port")]
+        {
+            self.read_le::<u32>(gpa).map(|word| word as u32)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            let mut b = [0; size_of::<u32>()];
+            self.read(gpa, &mut b)?;
+            Ok(u32::from_le_bytes(b))
+        }
     }
     pub fn read_u64(&self, gpa: u64) -> Result<u64, MemError> {
-        let mut b = [0; 8];
-        self.read(gpa, &mut b)?;
-        Ok(u64::from_le_bytes(b))
+        #[cfg(feature = "vesper-port")]
+        {
+            self.read_le::<u64>(gpa)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            let mut b = [0; size_of::<u64>()];
+            self.read(gpa, &mut b)?;
+            Ok(u64::from_le_bytes(b))
+        }
     }
 
     /// Borrow of one whole region's bytes, for copying into a real mapping.
     pub fn region_bytes(&self, index: usize) -> Option<(u64, &[u8])> {
-        self.regions
-            .get(index)
+        self.layout
+            .region(index)
             .map(|r| (r.gpa, &self.bytes[r.offset..r.offset + r.len]))
     }
 }
@@ -367,7 +466,33 @@ mod transfers {
             .collect::<Vec<_>>();
         let guest = GuestMemory::new(&layout).unwrap();
         let rust = GuestMemory::new_reference(&layout).unwrap();
-        assert_eq!(guest.table, rust.table);
+        assert_eq!(guest.layout.table(), rust.layout.table());
+        assert_eq!(guest.layout(), rust.layout());
+        assert_eq!(guest.ram_authorizations(), rust.ram_authorizations());
+        for i in 0..=MAX_GUEST_REGIONS {
+            assert_eq!(guest.region_bytes(i), rust.region_bytes(i));
+        }
+    }
+
+    #[test]
+    fn cloned_plan_outlives_original_and_words_never_cross_regions() {
+        let mut guest =
+            GuestMemory::new(&[(0x2000, PAGE_SIZE_4K), (0x1000, PAGE_SIZE_4K)]).unwrap();
+        let bytes = 0x8123_4567_89ab_cdef_u64.to_le_bytes();
+        guest.write(0x1ff7, &bytes).unwrap();
+        let mut clone = guest.clone();
+        clone.write(0x1ffe, &[0xff, 0xff]).unwrap();
+        assert_eq!(guest.read_u64(0x1ff7), Ok(u64::from_le_bytes(bytes)));
+        drop(guest);
+        assert_eq!(clone.read_u16(0x1ff7), Ok(0xcdef));
+        assert_eq!(clone.read_u32(0x1ff7), Ok(0x89ab_cdef));
+        assert_eq!(clone.read_u64(0x1ff7), Ok(0xff23_4567_89ab_cdef));
+        for gpa in [0x1fff, 0x2fff, u64::MAX] {
+            let bad = |len| MemError::OutOfBounds { gpa, len };
+            assert_eq!(clone.read_u16(gpa), Err(bad(2)));
+            assert_eq!(clone.read_u32(gpa), Err(bad(4)));
+            assert_eq!(clone.read_u64(gpa), Err(bad(8)));
+        }
     }
 
     #[test]

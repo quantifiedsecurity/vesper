@@ -1,7 +1,11 @@
 //! Snapshot metadata adapter. Keep the ABI conversion bounded, including
 //! for a private slot with one million zero pages. Do not read any CAS files
-//! or clone the caller's page vectors until both validation passes succeed.
-use crate::binding::{snapshot_limits, snapshot_overlaps, snapshot_pages, snapshot_slot};
+//! or materialize mappings until both validation passes succeed.
+use crate::binding::{
+    snapshot_index_build, snapshot_index_empty, snapshot_index_query, snapshot_limits,
+    snapshot_mapping_at, snapshot_mappings_append, snapshot_mappings_new, snapshot_pages,
+    snapshot_slot,
+};
 use crate::port_types::{SnapshotBlob, SnapshotLimits, SnapshotPage, SnapshotSlot};
 use crate::{CasPage, Error, Limits, PageMapping, Permission, SlotSnapshot};
 use vesper_loom_cas::{Domain, ObjectKind};
@@ -46,6 +50,30 @@ impl From<CasPage> for SnapshotBlob {
     }
 }
 
+impl TryFrom<SnapshotBlob> for CasPage {
+    type Error = Error;
+
+    fn try_from(blob: SnapshotBlob) -> Result<Self, Error> {
+        if !blob.artifact_blob {
+            return Err(Error::InvalidIdentity);
+        }
+        let words = [blob.digest0, blob.digest1, blob.digest2, blob.digest3].map(u64::to_le_bytes);
+        let digest = words
+            .as_flattened()
+            .try_into()
+            .expect("BLAKE3 identity has four words");
+        Ok(Self {
+            object: vesper_loom_cas::ObjectId {
+                domain: Domain::Artifact,
+                kind: ObjectKind::Blob,
+                digest: vesper_loom_cas::Digest(digest),
+            },
+            object_len: blob.length,
+            offset: blob.offset,
+        })
+    }
+}
+
 impl From<PageMapping> for SnapshotPage {
     fn from(page: PageMapping) -> Self {
         match page {
@@ -85,8 +113,11 @@ impl From<&SlotSnapshot> for SnapshotSlot {
     }
 }
 
-pub(super) fn validate(input: &[SlotSnapshot], limits: Limits) -> Result<(), Error> {
-    let limits = SnapshotLimits::from(limits);
+pub(super) fn validate(
+    input: &[SlotSnapshot],
+    requested: Limits,
+) -> Result<crate::SnapshotMap, Error> {
+    let limits = SnapshotLimits::from(requested);
     if let Some(error) = snapshot_limits(input.len() as u64, limits, CEILING) {
         return Err(error.into());
     }
@@ -106,10 +137,45 @@ pub(super) fn validate(input: &[SlotSnapshot], limits: Limits) -> Result<(), Err
         }
         slots.push(slot);
     }
-    if let Some(error) = snapshot_overlaps(&slots) {
+    let mut index = snapshot_index_empty();
+    if let Some(error) = snapshot_index_build(&slots, &mut index) {
         return Err(error.into());
     }
-    Ok(())
+    let mut checked = Vec::with_capacity(input.len());
+    for (entry, metadata) in input.iter().zip(slots) {
+        let mut pages = snapshot_mappings_new(metadata);
+        if metadata.shared.is_none() {
+            for chunk in entry.pages.chunks(BATCH_PAGES) {
+                batch.clear();
+                batch.extend(chunk.iter().copied().map(SnapshotPage::from));
+                if let Some(error) = snapshot_mappings_append(&mut pages, &batch) {
+                    return Err(error.into());
+                }
+            }
+        }
+        let slot = entry.slot;
+        checked.push(crate::ValidatedSlot {
+            slot,
+            guest: crate::PageRange::new(slot.guest_start, slot.byte_len)?,
+            host: crate::PageRange::new(slot.host_virtual_start, slot.byte_len)?,
+            pages,
+        });
+    }
+    Ok(crate::SnapshotMap {
+        slots: checked,
+        lookup: index,
+        limits: requested,
+    })
+}
+
+impl crate::ValidatedSlot {
+    pub(super) fn mapping(&self, index: usize) -> Result<PageMapping, Error> {
+        Ok(match snapshot_mapping_at(&self.pages, index as u64)? {
+            SnapshotPage::Zero => PageMapping::Zero,
+            SnapshotPage::ReadOnly(blob) => PageMapping::ReadOnlyCas(blob.try_into()?),
+            SnapshotPage::PrivateCow(blob) => PageMapping::PrivateCow(blob.try_into()?),
+        })
+    }
 }
 
 impl crate::SnapshotMap {
@@ -119,7 +185,7 @@ impl crate::SnapshotMap {
         query: crate::port_types::SnapshotQuery,
     ) -> Result<(&crate::ValidatedSlot, usize, u64), Error> {
         let (slot, page, aligned) =
-            crate::binding::snapshot_locate(&self.lookup, vm, query).ok_or(Error::UnknownFault)?;
+            snapshot_index_query(&self.lookup, vm, query).ok_or(Error::UnknownFault)?;
         let index = usize::try_from(slot).map_err(|_| Error::Overflow)?;
         let slot = self.slots.get(index).ok_or(Error::UnknownFault)?;
         Ok((
@@ -169,6 +235,7 @@ mod tests {
     use std::hint::black_box;
 
     use super::*;
+    use crate::port_types::SnapshotQuery;
     use crate::{MemorySlot, PAGE_SIZE_4K, PageRange, SnapshotMap};
     use vesper_loom_cas::{Digest, ObjectId, blob_id};
 
@@ -215,7 +282,11 @@ mod tests {
                 assert_eq!(a.slot, b.slot);
                 assert_eq!(a.guest, b.guest);
                 assert_eq!(a.host, b.host);
-                assert_eq!(a.pages, b.pages);
+                assert_eq!(a.pages.len() as u64, b.pages.as_ref().received());
+                for (i, &mapping) in a.pages.iter().enumerate() {
+                    assert_eq!(b.mapping(i), Ok(mapping));
+                }
+                assert_eq!(b.mapping(a.pages.len()), Err(Error::UnknownFault));
             }
         }
     }
@@ -295,8 +366,6 @@ mod tests {
 
     #[test]
     fn slot_and_fault_lookup_cover_holes_and_duplicate_ids_across_vms() {
-        use crate::port_types::SnapshotQuery;
-
         let mut slots = Vec::new();
         for vm in [0, u64::MAX] {
             for id in [0, 1, u32::MAX] {
@@ -358,6 +427,53 @@ mod tests {
         );
     }
 
+    fn shuffled_slots() -> Vec<SlotSnapshot> {
+        const VMS: u32 = 4;
+        const PER_VM: u32 = 64;
+        const COUNT: u32 = VMS * PER_VM;
+        // Independent odd strides permute input and guest order modulo powers of two.
+        const INPUT_STRIDE: u32 = 239;
+        const ADDRESS_STRIDE: u32 = 41;
+        (0..COUNT)
+            .map(|n| {
+                let permuted = (n * INPUT_STRIDE) % COUNT;
+                let mut entry = slot(None, 2);
+                entry.slot.vm_id = u64::from(permuted % VMS);
+                entry.slot.slot_id = permuted / VMS;
+                let position = (entry.slot.slot_id * ADDRESS_STRIDE) % PER_VM;
+                // Leave a single page hole after each slot.
+                entry.slot.guest_start = u64::from(position) * (entry.slot.byte_len + PAGE_SIZE_4K);
+                entry.slot.host_virtual_start = u64::from(n) * entry.slot.byte_len;
+                entry
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shuffled_index_preserves_original_rows_for_both_queries() {
+        let slots = shuffled_slots();
+        let limits = Limits::default();
+        let map = SnapshotMap::validate(&slots, limits).unwrap();
+        let rust = SnapshotMap::rust_validate(&slots, limits).unwrap();
+        for (i, entry) in rust.iter().enumerate() {
+            let vm = entry.slot.vm_id;
+            let id = SnapshotQuery::SlotId(entry.slot.slot_id);
+            assert_eq!(
+                snapshot_index_query(&map.lookup, vm, id),
+                Some((i as u64, 0, entry.guest.start()))
+            );
+            let last = entry.guest.end() - 1;
+            assert_eq!(
+                snapshot_index_query(&map.lookup, vm, SnapshotQuery::Fault(last)),
+                Some((i as u64, 1, entry.guest.start() + PAGE_SIZE_4K))
+            );
+            assert_eq!(
+                snapshot_index_query(&map.lookup, vm, SnapshotQuery::Fault(entry.guest.end())),
+                None
+            );
+        }
+    }
+
     #[test]
     fn compare_overlaps_permissions_and_budget_precedence() {
         let good = Some(blob_id(Domain::Artifact, b"test"));
@@ -404,6 +520,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "benchmark, run in release with --ignored --nocapture"]
+    fn abba_snapshot_fault_lookup() {
+        let slots = shuffled_slots();
+        let limits = Limits::default();
+        let map = SnapshotMap::validate(&slots, limits).unwrap();
+        let rust = SnapshotMap::rust_validate(&slots, limits).unwrap();
+        let faults: Vec<_> = rust
+            .iter()
+            .map(|s| (s.slot.vm_id, s.guest.end() - 1))
+            .collect();
+        let baseline = |vm, addr| {
+            let entry = rust
+                .iter()
+                .find(|s| s.slot.vm_id == vm && s.guest.contains(addr))
+                .unwrap();
+            (
+                entry.slot.slot_id,
+                (addr - entry.guest.start()) / PAGE_SIZE_4K,
+                addr - addr % PAGE_SIZE_4K,
+            )
+        };
+        let candidate = |vm, addr| {
+            let (entry, page, aligned) = map.locate(vm, SnapshotQuery::Fault(addr)).unwrap();
+            (entry.slot.slot_id, page as u64, aligned)
+        };
+        for &(vm, addr) in &faults {
+            assert_eq!(baseline(vm, addr), candidate(vm, addr));
+        }
+        let run = |lookup: &dyn Fn(u64, u64) -> (u32, u64, u64)| {
+            black_box(&faults).iter().fold(0, |sum, &(vm, addr)| {
+                let (slot, page, aligned) = lookup(vm, addr);
+                sum ^ u64::from(slot) ^ page ^ aligned
+            })
+        };
+        crate::port_abba::gate(
+            "snapshot_fault_lookup",
+            || run(&baseline),
+            || run(&candidate),
+        );
     }
 
     #[test]

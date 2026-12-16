@@ -340,6 +340,46 @@ mod actual_cas {
         assert_eq!(m.resolve(&store, 1, 0).unwrap_err(), Error::CorruptObject);
     }
     #[test]
+    fn slot_source_resolves_sparse_and_shared_pages_and_rechecks_cas() {
+        use vesper_aether::page_source::{PageFill, PageSource};
+
+        let (_temp, store, last) = setup();
+        let first = CasPage { offset: 0, ..last };
+        let mut pages = vec![PageMapping::Zero; 1025];
+        let positions = [0, 1, 255, 256, 257, 512, 767, 1024];
+        for &i in &positions {
+            pages[i] = PageMapping::PrivateCow(if i % 2 == 0 { first } else { last });
+        }
+        let m = map(&[
+            ro(1, PAGE_SIZE_4K, last),
+            private(2, 0, 0, PAGE_SIZE_4K * 2, pages),
+        ])
+        .unwrap();
+        let shared = m.slot_source(&store, 1, 0).unwrap();
+        assert_eq!(shared.page_count(), 1);
+        assert_eq!(shared.fill(0).unwrap().bytes(), Some(&[7; PAGE_BYTES]));
+        assert_eq!(shared.fill(1).unwrap_err(), Error::UnknownFault);
+        let source = m.slot_source(&store, 2, 0).unwrap();
+        assert_eq!(source.page_count(), 1025);
+        for i in 0..source.page_count() {
+            let page = source.fill(i).unwrap();
+            if positions.contains(&i) {
+                let byte = if i % 2 == 0 { 3 } else { 7 };
+                assert_eq!(page.bytes(), Some(&[byte; PAGE_BYTES]));
+            } else {
+                assert!(matches!(page, PageFill::Zero));
+            }
+        }
+        for i in [source.page_count(), usize::MAX] {
+            assert_eq!(source.fill(i).unwrap_err(), Error::UnknownFault);
+        }
+        replace(&store, last, &[1; PAGE_BYTES * 2], true);
+        assert_eq!(source.fill(0).unwrap_err(), Error::CorruptObject);
+        assert_eq!(shared.fill(0).unwrap_err(), Error::CorruptObject);
+        assert!(matches!(source.fill(2).unwrap(), PageFill::Zero));
+    }
+
+    #[test]
     fn rejects_missing_wrong_length_corrupt_and_writable_objects() {
         let (_t, store, p) = setup();
         let m = map(&[ro(1, 4096, p)]).unwrap();
