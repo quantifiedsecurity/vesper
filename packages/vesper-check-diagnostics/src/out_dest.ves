@@ -127,6 +127,7 @@ pub enum Destinations {
     OutChecked(Ast)
 }
 
+const TRY: u8 = 9;
 const ASSIGN: u8 = 12;
 const CLOSURE: u8 = 15;
 const RETURN: u8 = 21;
@@ -541,6 +542,21 @@ fn claim_leaves(in tree: Layout, node: u64, inout writes: Writes, expr: u32) -> 
 // A path is fields, indices and half-open intervals of an array. Each
 // projection through an interval translates to the destination's own
 // index space, so `xs[1..][1..3]` names the elements 2 and 3.
+// An index or bound that is no literal and no unrolled counter cannot prove
+// which leaves a write touches. While some leaf is still unwritten, a write
+// through it is rejected; otherwise the form stays unsupported.
+fn unproven(inout writes: Writes, write: bool, expr: u32) -> Option[u64] {
+    if write {
+        for i in 0..writes.initialized.len() {
+            if leaf_at(in writes.initialized, i) == 0 {
+                writes.invalid = expr;
+                break;
+            }
+        }
+    }
+    Option::None
+}
+
 // Whether the field and index projections of `expr` end at the destination.
 fn rooted(in a: Ast, in tree: Layout, expr: u32) -> bool {
     let mut at = expr;
@@ -586,13 +602,22 @@ fn access_leaves(
             }
             let range = expr_at(in a, e.b);
             if range.kind == EX_BINARY && named(in a, range.a, HALF_OPEN) {
-                let low = proven_index(in a, in writes, range.b)?;
-                let high = proven_limit(in a, inout writes, range.c, e.a)?;
+                let low = match proven_index(in a, in writes, range.b) {
+                    Option::Some(value) => value,
+                    Option::None => return unproven(inout writes, write, expr),
+                };
+                let high = match proven_limit(in a, inout writes, range.c, e.a) {
+                    Option::Some(value) => value,
+                    Option::None => return unproven(inout writes, write, expr),
+                };
                 segments.push(SEGMENT_VIEW);
                 segments.push(low);
                 segments.push(high);
             } else {
-                let at = proven_index(in a, in writes, e.b)?;
+                let at = match proven_index(in a, in writes, e.b) {
+                    Option::Some(value) => value,
+                    Option::None => return unproven(inout writes, write, expr),
+                };
                 segments.push(SEGMENT_INDEX);
                 segments.push(at);
                 segments.push(0);
@@ -692,6 +717,36 @@ fn access_leaves(
     }
     writes.approved.push(root);
     Option::Some(written)
+}
+
+const LEAF_MAYBE: u8 = 2;
+
+// Marks every leaf on which two paths disagree as written on only some of them.
+fn maybe_leaves(inout joined: ChunkSeq[u8], in other: ChunkSeq[u8]) {
+    for i in 0..joined.len() {
+        if joined.try_get(i) != other.try_get(i) {
+            joined.try_set(i, LEAF_MAYBE);
+        }
+    }
+}
+
+fn leaf_at(in bits: ChunkSeq[u8], i: u64) -> u8 {
+    match bits.try_get(i) {
+        Option::Some(bit) => bit,
+        Option::None => 0,
+    }
+}
+
+fn initialized_count(in bits: ChunkSeq[u8]) -> u64 {
+    let mut count: u64 = 0;
+    let mut i: u64 = 0;
+    while i < bits.len() {
+        if leaf_at(in bits, i) == 1 {
+            count = wrapping_add(count, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    count
 }
 
 fn same_leaves(in left: Slice[u8], in right: Slice[u8]) -> bool {
@@ -1001,7 +1056,9 @@ fn walk_loop(
                 || after.pending != state.pending
                 || after.upper != state.upper)
         {
-            // Another iteration would write the destination again.
+            // Another iteration would write the destination again: walking
+            // the body from the state it left finds the repeated write.
+            let _ = walk(in a, in tree, body, after, inout writes, depth)?;
             return Option::None;
         }
         current.live = false;
@@ -1138,6 +1195,7 @@ fn walk(
         let mut before = ChunkSeq::new[u8]();
         before.extend(in writes.initialized.as_slice());
         let mut joined = ChunkSeq::new[u8]();
+        let mut merged = false;
         result.live = false;
         for k in 0..count {
             let arm = if e.kind == MATCH {
@@ -1166,14 +1224,32 @@ fn walk(
             if !result.live {
                 result = exit;
                 joined.extend(in writes.initialized.as_slice());
-            } else if result.pending != exit.pending
-                || result.upper != exit.upper
-                || !same_leaves(in joined.as_slice(), in writes.initialized.as_slice())
-            {
+            } else if result.pending != exit.pending || result.upper != exit.upper {
                 return Option::None;
+            } else if !same_leaves(in joined.as_slice(), in writes.initialized.as_slice()) {
+                if tree.slice {
+                    return Option::None;
+                }
+                // Written on some paths only: neither initialized nor free to
+                // write again, so any later use or return reports it.
+                maybe_leaves(inout joined, in writes.initialized);
+                merged = true;
             }
         }
+        if merged {
+            result.written = initialized_count(in joined);
+        }
         writes.initialized = joined;
+        return Option::Some(result);
+    }
+    if e.kind == TRY {
+        // `?` may unwind past the destination: a linear part already written
+        // would be abandoned. Other parts are dropped with the frame.
+        result = walk(in a, in tree, e.a, result, inout writes, next)?;
+        if result.live && owns_linear(in tree, in writes) {
+            writes.unwind = id;
+            return Option::None;
+        }
         return Option::Some(result);
     }
     if e.kind == RETURN {
