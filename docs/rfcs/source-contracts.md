@@ -224,12 +224,14 @@ ones above. `refine_surface.ves` runs on a clone before the refinement gate:
   result of the struct type assumes it. Assigning to a field, or passing a
   field as an `inout` argument, still declines in a module that has a refined
   field, because the prover does not yet know the declared type of the place.
+- An integer literal pattern (`x: u8 is 5`, `i8 is -3`) is the predicate
+  `v == 5`. Boolean, constructor and or-patterns stay unsupported.
 
 `ensures` is not rewritten: `@vesper/verify-source` reads `requires` and
 `ensures` from the signature, proves them (the result is `result`, the entry
 value `old(x)`) and erases them before the checker runs. Type-level index
 strong updates (`Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]`) and
-non-literal pattern refinements are not implemented.
+other pattern refinements are not implemented.
 
 ## Sharing boundaries and atomic cells (#8148)
 

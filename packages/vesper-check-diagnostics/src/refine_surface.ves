@@ -35,6 +35,7 @@ const WHERE_BINDER: Str = "$where";
 // moved onto a parameter, so the bound gate no longer sees it.
 const DISCHARGED_WHERE: Str = "$where_discharged";
 const AND_OPERATOR: Str = "&&";
+const EQUAL_OPERATOR: Str = "==";
 const AT_LEAST_OPERATOR: Str = ">=";
 const AT_MOST_OPERATOR: Str = "<=";
 // A subset refinement's arguments: base type, binder, predicate.
@@ -310,7 +311,51 @@ fn bound_expression(inout w: Ast, bound: PatNode, base_name: u32) -> Option[u32]
     Option::None
 }
 
-// `T is lo..=hi` at type node `ty`, rewritten to a subset refinement.
+// The predicate of a range pattern (`lo..=hi`) or an integer literal pattern
+// (`5`), over the value named `binder`.
+fn pattern_predicate(inout w: Ast, pattern: PatNode, binder: u32, base_name: u32) -> Option[u32] {
+    if pattern.kind == PAT_LITERAL {
+        let exact = match bound_expression(inout w, pattern, base_name) {
+            Option::Some(e) => e,
+            Option::None => return Option::None,
+        };
+        let value = expression(
+            inout w,
+            EX_NAME,
+            pattern.start,
+            pattern.end,
+            binder,
+            none(),
+            none()
+        );
+        return Option::Some(binary(
+            inout w,
+            in EQUAL_OPERATOR,
+            pattern.start,
+            pattern.end,
+            value,
+            exact
+        ));
+    }
+    if pattern.kind != PAT_RANGE {
+        return Option::None;
+    }
+    let low = match bound_expression(inout w, pat_at(in w, pattern.a), base_name) {
+        Option::Some(e) => e,
+        Option::None => return Option::None,
+    };
+    let high = match bound_expression(inout w, pat_at(in w, pattern.b), base_name) {
+        Option::Some(e) => e,
+        Option::None => return Option::None,
+    };
+    let value = expression(inout w, EX_NAME, pattern.start, pattern.end, binder, none(), none());
+    let above = binary(inout w, in AT_LEAST_OPERATOR, pattern.start, pattern.end, value, low);
+    let value = expression(inout w, EX_NAME, pattern.start, pattern.end, binder, none(), none());
+    let below = binary(inout w, in AT_MOST_OPERATOR, pattern.start, pattern.end, value, high);
+    Option::Some(binary(inout w, in AND_OPERATOR, pattern.start, pattern.end, above, below))
+}
+
+// `T is lo..=hi` or `T is 5` at type node `ty`, rewritten to a subset refinement.
 fn rewrite_range(inout w: Ast, ty: u32) -> bool {
     let args = type_at(in w, ty).b;
     if list_len(in w, args) != PATTERN_REFINEMENT_ARGS {
@@ -318,27 +363,15 @@ fn rewrite_range(inout w: Ast, ty: u32) -> bool {
     }
     let pattern_type = type_at(in w, list_at(in w, args, PATTERN_ARG));
     let range = pat_at(in w, pattern_type.a);
-    if range.kind != PAT_RANGE {
-        return false;
-    }
     // A plain alias of the base is looked through: the subset keeps the type
     // the alias names.
     let base = resolve(in w, list_at(in w, args, BASE_ARG));
     let base_name = type_name(in w, base);
-    let low = match bound_expression(inout w, pat_at(in w, range.a), base_name) {
-        Option::Some(e) => e,
-        Option::None => return false,
-    };
-    let high = match bound_expression(inout w, pat_at(in w, range.b), base_name) {
-        Option::Some(e) => e,
-        Option::None => return false,
-    };
     let binder = w.names.intern(in RANGE_BINDER).id();
-    let value = expression(inout w, EX_NAME, range.start, range.end, binder, none(), none());
-    let above = binary(inout w, in AT_LEAST_OPERATOR, range.start, range.end, value, low);
-    let value = expression(inout w, EX_NAME, range.start, range.end, binder, none(), none());
-    let below = binary(inout w, in AT_MOST_OPERATOR, range.start, range.end, value, high);
-    let both = binary(inout w, in AND_OPERATOR, range.start, range.end, above, below);
+    let both = match pattern_predicate(inout w, range, binder, base_name) {
+        Option::Some(e) => e,
+        Option::None => return false,
+    };
     let predicate = type_node(inout w, TYPE_PART_I_EXPR, both, 0);
     let binder_type = type_node(inout w, TYPE_NAMED, binder, 0);
     let subset_args = list_of_three(inout w, base, binder_type, predicate);

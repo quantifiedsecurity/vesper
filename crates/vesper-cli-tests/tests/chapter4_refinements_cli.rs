@@ -491,3 +491,46 @@ fn rewritten_surface_forms_run_beside_struct_literals() {
         "7",
     );
 }
+
+/// The checker neither accepts the source nor answers E1599: erasure would
+/// drop a predicate no proof reads, so the program is declined.
+fn declines(source: &str) {
+    let (ok, codes) = Source::new(source).codes();
+    assert!(
+        !ok && !codes.iter().any(|code| code == REFINEMENT),
+        "{source}\n{codes:?}"
+    );
+}
+
+#[test]
+fn predicates_no_proof_reads_in_a_field_are_declined() {
+    // An `Option` payload under a field and an atomic cell field are not
+    // proved at construction, and erasure would drop their predicates.
+    declines(
+        "struct S { x: Option[{ v: u8 | v < 10 }] }
+        fn mk() -> S { S { x: Some(20) } }
+        fn ok(n: { v: u8 | v < 10 }) -> u8 { n }
+        fn main() -> u8 { let s = mk(); ok(3) }",
+    );
+    declines(
+        "struct S { x: { v: Atomic[u64] | v > 0 } }
+        fn bump(inout s: S) { s.x.store(0, MemoryOrder::SeqCst); }
+        fn main() -> u8 { 0 }",
+    );
+}
+
+#[test]
+fn literal_pattern_refinements_pin_one_value() {
+    let source = |param: &str, call: &str| {
+        format!("fn f(x: {param}) -> u8 {{ 1 }} fn main() -> u8 {{ f({call}) }}")
+    };
+    accept(&source("u8 is 5", "5"));
+    reject(&source("u8 is 5", "6"));
+    accept(&source("i8 is -3", "-3"));
+    reject(&source("i8 is -3", "3"));
+    accept(
+        "type Byte = u8;
+        fn f(x: Byte is 5) -> u8 is 5..=5 { x }
+        fn main() -> u8 { f(5) }",
+    );
+}
