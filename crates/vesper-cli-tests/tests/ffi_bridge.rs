@@ -46,6 +46,14 @@ scenario 1 -> 12
 13=30
 14=200
 15=9000
+16=5
+17=1000
+18=1
+19=6
+20=1
+21=6
+22=9
+23=110
 scenario 2 -> 9444
 20=91
 21=88
@@ -269,6 +277,99 @@ fn imports_are_resolved_with_typed_errors() {
         "fn f() -> u64 eff [Ffi[Bridge]] { let x: (u32, u32) = (1, 2); let y: (u8, u8) = (0, 0); Bridge::bridge_copy(in x, inout y) }",
     );
     assert!(!outcome.ok && outcome.has_code("E0200"), "{}", outcome.text);
+}
+
+/// The refined result of `bridge_nonzero` in `sys/bridge.vsys`.
+const NONZERO: &str = "{ v: u64 | v != 0 }";
+
+/// The refined result of `bridge_level` in `sys/bridge.vsys`.
+const LEVEL: &str = "{ v: i32 | v >= -5 && v <= 5 }";
+
+/// `check` on a copy of the package whose `sys/bridge.vsys` has `from` replaced by `to`.
+fn check_refined(from: &str, to: &str, source: &str) -> ffi::Outcome {
+    let vsys = std::fs::read_to_string(package().join("sys/bridge.vsys")).unwrap();
+    assert!(vsys.contains(from), "{from} is not in bridge.vsys");
+    ffi::check_copy(
+        &package(),
+        &[("sys/bridge.vsys", &vsys.replace(from, to)), (LIB, source)],
+    )
+}
+
+#[test]
+fn refined_scalar_results_check_as_the_scalar_in_a_result() {
+    const UNSIGNED: &str = "fn f(raw: u64) -> u64 eff [Ffi[Bridge]] { \
+        match Bridge::bridge_nonzero(raw) { Ok(n) => n, Err(e) => e.raw } }";
+    const SIGNED: &str = "fn f(raw: i32) -> i32 eff [Ffi[Bridge]] { \
+        match Bridge::bridge_level(raw) { Ok(v) => v, Err(_) => 0 } }";
+    for range in [
+        NONZERO,
+        "{ v: u64 | v >= 1 }",
+        "{ v: u64 | v > 0 }",
+        "{ v: u64 | v != 0 && v <= 4096 }",
+        "{ v: u64 | v != 1 && v != 0 }",
+        "{ v: u64 | v < 100 }",
+        "{ v: u64 | v == 7 }",
+    ] {
+        let outcome = check_refined(NONZERO, range, UNSIGNED);
+        assert!(outcome.ok, "{range}\n{}", outcome.text);
+    }
+    for range in [
+        LEVEL,
+        "{ v: i32 | v > -128 }",
+        "{ v: i32 | v != -2147483648 }",
+        // A bound below `i32` holds every value.
+        "{ v: i32 | v >= -9223372036854775808 }",
+    ] {
+        let outcome = check_refined(LEVEL, range, SIGNED);
+        assert!(outcome.ok, "{range}\n{}", outcome.text);
+    }
+    // The result is a `Result`, not the bare scalar.
+    let bare = "fn f(raw: u64) -> u64 eff [Ffi[Bridge]] { Bridge::bridge_nonzero(raw) }";
+    let outcome = check_refined(NONZERO, NONZERO, bare);
+    assert!(!outcome.ok, "accepted a refined result as its scalar");
+}
+
+#[test]
+fn refined_scalar_results_without_one_interval_are_refused() {
+    const SOURCE: &str = "fn f(raw: u64) -> u64 eff [Ffi[Bridge]] { \
+        match Bridge::bridge_nonzero(raw) { Ok(n) => n, Err(e) => e.raw } }";
+    for (range, why) in [
+        // No value satisfies it.
+        ("{ v: u64 | v != 0 && v == 0 }", "empty"),
+        ("{ v: u64 | v < 0 }", "empty below the scalar"),
+        (
+            "{ v: u64 | v > 18446744073709551615 }",
+            "empty above the scalar",
+        ),
+        // A hole inside the interval is not one interval.
+        ("{ v: u64 | v != 5 }", "a hole"),
+        // Only integer scalars, and only the binder, are compared.
+        ("{ v: f64 | v != 0 }", "a float"),
+        ("{ v: bool | v != 0 }", "a bool"),
+        ("{ w: u64 | v != 0 }", "another name"),
+        (
+            "{ v: u64 | v > -1 }",
+            "a negative bound on an unsigned scalar",
+        ),
+        ("{ v: u64 | v ! 0 }", "a lone bang"),
+        ("{ v: u64 | v ! = 0 }", "a split operator"),
+        ("{ v: u64 | v & v != 0 }", "a lone ampersand"),
+        ("{ v: u64 | v }", "no comparison"),
+    ] {
+        let outcome = check_refined(NONZERO, range, SOURCE);
+        assert!(!outcome.ok, "accepted {range} ({why})");
+    }
+    // A callback cannot return a checked value.
+    const CALLBACK: &str = "sys library Callbacks (target = \"@TARGET@\", abi = \"@ABI@\", link = \"static\", name = \"c\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\") {
+    callback Check(x: u64) -> ForeignVal[{ v: u64 | v != 0 }];
+    fn go(retain f: Check) -> ForeignVal[i32];
+}
+";
+    let outcome = ffi::check_copy(
+        &package(),
+        &[("sys/bridge.vsys", CALLBACK), (LIB, "fn f() -> u64 { 0 }")],
+    );
+    assert!(!outcome.ok, "accepted a refined callback result");
 }
 
 #[test]

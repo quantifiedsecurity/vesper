@@ -1022,6 +1022,11 @@ const FOREIGN_RESULT_ENUM: u64 = 7;
 const FOREIGN_RESULT_HANDLE: u64 = 9;
 const FOREIGN_RESULT_ADDRESS: u64 = 10;
 const FOREIGN_RESULT_NULLABLE_ADDRESS: u64 = 11;
+// A validated scalar checked against an interval: its word is the scalar, and the interval's
+// low and high ends follow the refusal words (`foreign_validated`).
+const FOREIGN_RESULT_RANGE: u64 = 12;
+// The words of a range result's interval: low, then high.
+const FOREIGN_RANGE_WORDS: u64 = 2;
 // A handle the library promised: `NULL` traps (`ffi::NULL_HANDLE_TRAP`).
 const FOREIGN_RESULT_NONNULL_HANDLE: u64 = 8;
 const NULL_HANDLE_TRAP: u32 = 6;
@@ -3644,7 +3649,10 @@ impl Body {
             sig_return_ext(inout m, sig, module_pointer_type(in m), ext_none());
         } else {
             scalar = w.next();
-            if result == FOREIGN_RESULT_SCALAR || result == FOREIGN_RESULT_ENUM {
+            if result == FOREIGN_RESULT_SCALAR
+                || result == FOREIGN_RESULT_ENUM
+                || result == FOREIGN_RESULT_RANGE
+            {
                 sig_return_ext(inout m, sig, foreign_carrier(scalar), foreign_ext(scalar));
             } else if result == FOREIGN_RESULT_FLOAT {
                 sig_return_ext(inout m, sig, float_carrier(scalar), ext_none());
@@ -3676,11 +3684,15 @@ impl Body {
                 refusal.push(w.next());
             }
         }
-        // A validated enum's discriminants, by ordinal.
+        // A validated enum's discriminants, by ordinal; a validated range's low and high ends.
         let mut variants: ChunkSeq[u64] = ChunkSeq::new[u64]();
         if validated && result == FOREIGN_RESULT_ENUM {
             let count = w.next();
             for _ in 0..count {
+                variants.push(w.next());
+            }
+        } else if validated && result == FOREIGN_RESULT_RANGE {
+            for _ in 0..FOREIGN_RANGE_WORDS {
                 variants.push(w.next());
             }
         }
@@ -4096,6 +4108,24 @@ impl Body {
                 valid = ins_bor(inout b, valid, hit);
             }
             ok = index;
+        } else if result == FOREIGN_RESULT_RANGE {
+            // The scalar widened to a word as its own values order (sign-extended when
+            // signed), then one unsigned compare: `word - low <=u high - low` holds exactly
+            // when `low <= word <= high`, in the scalar's order.
+            if foreign_bits(scalar) != WORD_BITS {
+                word = if (scalar & FOREIGN_SIGNED) != 0 {
+                    ins_sextend(inout b, ty_i64(), raw)
+                } else {
+                    ins_uextend(inout b, ty_i64(), raw)
+                };
+            }
+            let low = at64(in variants, 0);
+            let span = at64(in variants, 1) -% low;
+            let low_word = ins_iconst(inout b, ty_i64(), wrapping_i64(low));
+            let span_word = ins_iconst(inout b, ty_i64(), wrapping_i64(span));
+            let distance = ins_isub(inout b, word, low_word);
+            valid = ins_icmp(inout b, cc_ule(), distance, span_word);
+            ok = word;
         } else if result == FOREIGN_RESULT_ADDRESS || result == FOREIGN_RESULT_NULLABLE_ADDRESS {
             let low = ins_band_imm(inout b, word, wrapping_i64(scalar));
             valid = ins_icmp_imm(inout b, cc_eq(), low, 0);

@@ -3,7 +3,7 @@
 use self::lexer::{
     Lexed, Tok, VsysError, err_duplicate, err_limit, err_syntax, err_type, err_unsupported,
     fail_vsys, is_c_identifier, lex, tok_arrow, tok_ellipsis, tok_eof, tok_num, tok_punct, tok_text,
-    tok_word
+    tok_word, PUNCT_PIPE, PUNCT_BANG, PUNCT_LESS, PUNCT_GREATER, PUNCT_AMPERSAND
 };
 use self::wire::{
     WireField, WireStructDef, compile_all, endian_be, endian_le, endian_native, wt_bytes, wt_int,
@@ -481,6 +481,241 @@ fn parse_raw_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
         num_kind: 0,
         name_start: name_start,
         name_end: name_end,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Refined scalar results: `ForeignVal[{ v: u64 | v != 0 && v <= 4096 }]`.
+//
+// The predicate is a conjunction of comparisons of the binder with integer literals. It folds
+// to one closed interval of the scalar's values, which the lowering checks in constant time
+// (`(raw - low) <=u (high - low)`). A predicate that leaves a hole inside the interval, or no
+// value at all, is refused.
+
+// A `ValTy` tag: a scalar checked against an interval. `num_kind` is the scalar; the interval's
+// low and high ends, as the scalar's values widened to 64 bits (sign-extended when signed), are
+// kept in `name_start` and `name_end`.
+const TAG_RANGE: u8 = 13;
+const SIGN_BIT: u64 = 9223372036854775808;
+const U64_MAX: u64 = 18446744073709551615;
+const BITS_PER_WORD: u64 = 64;
+const PUNCT_LBRACE: u8 = 123;
+const PUNCT_RBRACE: u8 = 125;
+const PUNCT_COLON: u8 = 58;
+const PUNCT_EQUALS: u8 = 61;
+const PUNCT_MINUS: u8 = 45;
+const CMP_EQ: u8 = 1;
+const CMP_NE: u8 = 2;
+const CMP_LT: u8 = 3;
+const CMP_LE: u8 = 4;
+const CMP_GT: u8 = 5;
+const CMP_GE: u8 = 6;
+// The most comparisons one predicate may hold.
+const MAX_COMPARISONS: u64 = 16;
+// A refined result in a callback, which cannot return a checked value.
+const CODE_REFINED_CALLBACK: u32 = 629;
+// The refined type's base is not an integer scalar.
+const CODE_REFINED_BASE: u32 = 630;
+// A comparison does not start with the binder.
+const CODE_REFINED_BINDER: u32 = 631;
+// An operator other than `==`, `!=`, `<`, `<=`, `>` or `>=`.
+const CODE_REFINED_OPERATOR: u32 = 632;
+// A literal outside the scalar's 64-bit range, or negative for an unsigned scalar.
+const CODE_REFINED_LITERAL: u32 = 633;
+// A predicate no value satisfies.
+const CODE_REFINED_EMPTY: u32 = 634;
+// A `!=` that removes a value from inside the interval.
+const CODE_REFINED_HOLE: u32 = 635;
+const CODE_REFINED_TOO_MANY: u32 = 636;
+
+// Eats `punct` when it directly follows a token that ended at `after`.
+fn eat_adjacent(inout parser: P, punct: u8, after: u64) -> bool {
+    if cur(in parser).span_start != after {
+        return false;
+    }
+    eat_punct(inout parser, punct)
+}
+
+// A comparison operator: `==`, `!=`, `<`, `<=`, `>` or `>=`.
+fn parse_comparison(inout parser: P) -> u8 eff [Fail[VsysError]] {
+    let first = cur(in parser);
+    if first.kind != tok_punct() {
+        return err_at(in parser, err_syntax(), CODE_REFINED_OPERATOR);
+    }
+    let _ = bump(inout parser);
+    if first.text_start == widen_u64(PUNCT_EQUALS) {
+        if !eat_adjacent(inout parser, PUNCT_EQUALS, first.span_end) {
+            return err_at(in parser, err_syntax(), CODE_REFINED_OPERATOR);
+        }
+        return CMP_EQ;
+    }
+    if first.text_start == widen_u64(PUNCT_BANG) {
+        if !eat_adjacent(inout parser, PUNCT_EQUALS, first.span_end) {
+            return err_at(in parser, err_syntax(), CODE_REFINED_OPERATOR);
+        }
+        return CMP_NE;
+    }
+    if first.text_start == widen_u64(PUNCT_LESS) {
+        if eat_adjacent(inout parser, PUNCT_EQUALS, first.span_end) {
+            return CMP_LE;
+        }
+        return CMP_LT;
+    }
+    if first.text_start == widen_u64(PUNCT_GREATER) {
+        if eat_adjacent(inout parser, PUNCT_EQUALS, first.span_end) {
+            return CMP_GE;
+        }
+        return CMP_GT;
+    }
+    err_at(in parser, err_syntax(), CODE_REFINED_OPERATOR)
+}
+
+// A literal as its position in the scalar's order, counted as an unsigned 64-bit word: a signed
+// scalar's values are shifted by `SIGN_BIT`, so every comparison below is an unsigned one.
+fn parse_bound_key(inout parser: P, signed: bool) -> u64 eff [Fail[VsysError]] {
+    let negative = eat_punct(inout parser, PUNCT_MINUS);
+    let magnitude = take_num(inout parser);
+    if !signed {
+        if negative {
+            return err_at(in parser, err_unsupported(), CODE_REFINED_LITERAL);
+        }
+        return magnitude;
+    }
+    if negative {
+        if magnitude > SIGN_BIT {
+            return err_at(in parser, err_unsupported(), CODE_REFINED_LITERAL);
+        }
+        return 0 -% magnitude +% SIGN_BIT;
+    }
+    if magnitude >= SIGN_BIT {
+        return err_at(in parser, err_unsupported(), CODE_REFINED_LITERAL);
+    }
+    magnitude +% SIGN_BIT
+}
+
+// `{ v: T | v OP N && ... }`: a `ValTy` of tag `TAG_RANGE`.
+fn parse_refined_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
+    expect_punct(inout parser, PUNCT_LBRACE);
+    let (binder_start, binder_end) = take_word(inout parser);
+    expect_punct(inout parser, PUNCT_COLON);
+    let (base_start, base_end) = take_word(inout parser);
+    let scalar = parse_scalar(in parser.arena[base_start..base_end]);
+    if scalar == 0 {
+        return err_at(in parser, err_unsupported(), CODE_REFINED_BASE);
+    }
+    expect_punct(inout parser, PUNCT_PIPE);
+    let signed = scalar_signed(scalar);
+    let bits = widen_u64(scalar_bits(scalar));
+    let half = wrapping_shl_u64(1, wrapping_u32(bits -% 1));
+    let mut low = 0;
+    let mut high = U64_MAX;
+    if signed {
+        low = SIGN_BIT -% half;
+        high = SIGN_BIT +% half -% 1;
+    } else if bits != BITS_PER_WORD {
+        high = wrapping_shl_u64(1, wrapping_u32(bits)) -% 1;
+    }
+    let mut ops: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut keys: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    loop {
+        let name = cur(in parser);
+        if name.kind != tok_word()
+            || !eq_bytes(
+                in parser.arena[name.text_start..name.text_end],
+                in parser.arena[binder_start..binder_end]
+            )
+        {
+            return err_at(in parser, err_syntax(), CODE_REFINED_BINDER);
+        }
+        let _ = bump(inout parser);
+        let op = parse_comparison(inout parser);
+        let key = parse_bound_key(inout parser, signed);
+        if ops.len() >= MAX_COMPARISONS {
+            return err_at(in parser, err_limit(), CODE_REFINED_TOO_MANY);
+        }
+        ops.push(op);
+        keys.push(key);
+        if cur(in parser).kind != tok_punct()
+            || cur(in parser).text_start != widen_u64(PUNCT_AMPERSAND)
+        {
+            break;
+        }
+        let first = bump(inout parser);
+        if !eat_adjacent(inout parser, PUNCT_AMPERSAND, first.span_end) {
+            return err_at(in parser, err_syntax(), CODE_REFINED_OPERATOR);
+        }
+    }
+    expect_punct(inout parser, PUNCT_RBRACE);
+    // Tighten the interval by every comparison but `!=`.
+    let mut empty = false;
+    for i in 0..ops.len() {
+        let op = ops.try_get(i).unwrap_or(0);
+        let key = keys.try_get(i).unwrap_or(0);
+        if op == CMP_EQ {
+            if key > low {
+                low = key;
+            }
+            if key < high {
+                high = key;
+            }
+        } else if op == CMP_LT {
+            if key == 0 {
+                empty = true;
+            } else if key -% 1 < high {
+                high = key -% 1;
+            }
+        } else if op == CMP_LE {
+            if key < high {
+                high = key;
+            }
+        } else if op == CMP_GT {
+            if key == U64_MAX {
+                empty = true;
+            } else if key +% 1 > low {
+                low = key +% 1;
+            }
+        } else if op == CMP_GE {
+            if key > low {
+                low = key;
+            }
+        }
+    }
+    // A `!=` trims an end of the interval; the rounds let `v != 1 && v != 0` settle whichever
+    // order they come in.
+    for _ in 0..ops.len() {
+        for i in 0..ops.len() {
+            if ops.try_get(i).unwrap_or(0) != CMP_NE || low > high {
+                continue;
+            }
+            let key = keys.try_get(i).unwrap_or(0);
+            if key == low && key == high {
+                empty = true;
+            } else if key == low {
+                low = low +% 1;
+            } else if key == high {
+                high = high -% 1;
+            }
+        }
+    }
+    if empty || low > high {
+        return err_at(in parser, err_unsupported(), CODE_REFINED_EMPTY);
+    }
+    for i in 0..ops.len() {
+        let key = keys.try_get(i).unwrap_or(0);
+        if ops.try_get(i).unwrap_or(0) == CMP_NE && key > low && key < high {
+            return err_at(in parser, err_unsupported(), CODE_REFINED_HOLE);
+        }
+    }
+    // The interval's ends as the scalar's own values.
+    if signed {
+        low = low -% SIGN_BIT;
+        high = high -% SIGN_BIT;
+    }
+    ValTy {
+        tag: TAG_RANGE,
+        num_kind: scalar,
+        name_start: low,
+        name_end: high,
     }
 }
 
@@ -1097,6 +1332,11 @@ fn encode_val_ty(
         put_bytes(inout encoder, in arena[val_ty.name_start..val_ty.name_end]);
     } else if val_ty.tag == 11 {
         put_str(inout encoder, in "nullable-cstr-copy");
+    } else if val_ty.tag == TAG_RANGE {
+        put_str(inout encoder, in "range");
+        put_str(inout encoder, in scalar_name(val_ty.num_kind));
+        put_count(inout encoder, val_ty.name_start);
+        put_count(inout encoder, val_ty.name_end);
     } else {
         put_str(inout encoder, in "nullable-cwstr-copy");
     }
@@ -2200,6 +2440,13 @@ fn parse_library_impl(
                     result.tag = 10;
                     result.name_start = result_start;
                     result.name_end = result_end;
+                } else if cur(in parser).kind == tok_punct()
+                    && cur(in parser).text_start == widen_u64(PUNCT_LBRACE)
+                {
+                    if is_callback {
+                        return err_at(in parser, err_unsupported(), CODE_REFINED_CALLBACK);
+                    }
+                    result = parse_refined_val_type(inout parser);
                 } else {
                     result = parse_raw_val_type(inout parser);
                 }

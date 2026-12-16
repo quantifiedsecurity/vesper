@@ -71,6 +71,9 @@ pub const VT_FLOAT: u8 = 7;
 pub const VT_CSTR: u8 = 8;
 // A nullable wide C string copied into a Vesper UTF-16 sequence.
 pub const VT_CWSTR: u8 = 9;
+// A scalar checked against a closed interval (`ForeignVal[{ v: u64 | v != 0 }]`): `scalar` is
+// the scalar, `lo` and `hi` the interval's ends as its values widened to 64 bits.
+pub const VT_RANGE: u8 = 10;
 
 // `ParameterType` tags.
 pub const P_VALUE: u8 = 0;
@@ -208,6 +211,8 @@ pub copy struct Vt {
     scalar: u8,
     name: u32,
     nullable: bool,
+    lo: u64,
+    hi: u64,
 }
 
 pub copy struct Fun {
@@ -407,7 +412,7 @@ fn byte(in bytes: Slice[u8], i: u64) -> u8 {
 }
 
 fn vt_unit() -> Vt {
-    Vt { tag: VT_UNIT, scalar: 0, name: NONE, nullable: false }
+    Vt { tag: VT_UNIT, scalar: 0, name: NONE, nullable: false, lo: 0, hi: 0 }
 }
 
 fn no_err() -> Err {
@@ -1033,6 +1038,11 @@ fn read_value(inout reader: Reader, in bytes: Slice[u8], inout state: S) -> Vt {
     if field_is(in bytes, tag_start, tag_end, in "scalar") {
         value_ty.tag = VT_SCALAR;
         value_ty.scalar = scalar_code(name);
+    } else if field_is(in bytes, tag_start, tag_end, in "range") {
+        value_ty.tag = VT_RANGE;
+        value_ty.scalar = scalar_code(name);
+        value_ty.lo = reader.count(in bytes);
+        value_ty.hi = reader.count(in bytes);
     } else if field_is(in bytes, tag_start, tag_end, in "float") {
         value_ty.tag = VT_FLOAT;
         value_ty.name = name;
@@ -1937,6 +1947,10 @@ pub fn compute_shape(inout state: S, fi: u64) -> Sh {
         result = state.ty_app2(S_RESULT, inner_ty, invalid_ty);
     } else if result_vt.tag == VT_ENUM {
         let inner_ty = state.ty_name(result_vt.name);
+        let invalid_ty = state.ty_name(S_INVALID);
+        result = state.ty_app2(S_RESULT, inner_ty, invalid_ty);
+    } else if result_vt.tag == VT_RANGE {
+        let inner_ty = state.ty_name(sym8(result_vt.scalar));
         let invalid_ty = state.ty_name(S_INVALID);
         result = state.ty_app2(S_RESULT, inner_ty, invalid_ty);
     } else if result_vt.tag == VT_ADDRESS {
@@ -3164,6 +3178,9 @@ pub const BODY_RESULT_HANDLE: u64 = 9;
 // The second word is the alignment mask, for checking the returned bits.
 pub const BODY_RESULT_ADDRESS: u64 = 10;
 pub const BODY_RESULT_NULLABLE_ADDRESS: u64 = 11;
+// A validated scalar checked against an interval: the word is the scalar, and the interval's
+// low and high ends follow in the tail the enum tables share.
+pub const BODY_RESULT_RANGE: u64 = 12;
 // The text of the float names.
 const NAME_F32: Str = "f32";
 // How a call reads the OS error code after it (`errno` imports, a
@@ -3849,6 +3866,11 @@ pub fn body_call(
         );
         let alignment = (body_scalar(func.result.scalar) & BODY_BITS_MASK) / BITS_8;
         words.push(wrapping_sub(alignment, 1));
+    } else if func.result.tag == VT_RANGE {
+        words.push(BODY_RESULT_RANGE);
+        words.push(body_scalar(func.result.scalar));
+        enums.push(func.result.lo);
+        enums.push(func.result.hi);
     } else if func.result.tag == VT_ENUM {
         if let Option::Some(row) = enum_of(in state, lib, func.result.name) {
             if row.variant_count == 0 {
@@ -3976,7 +3998,7 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
     key.push(BODY_SIGNATURE_RESULT);
     let result = words.try_get(k).unwrap_or(NONE64);
     let word = words.try_get(add(k, 1)).unwrap_or(0);
-    if result == BODY_RESULT_SCALAR || result == BODY_RESULT_ENUM {
+    if result == BODY_RESULT_SCALAR || result == BODY_RESULT_ENUM || result == BODY_RESULT_RANGE {
         key.push(body_carrier(word));
     } else if result == BODY_RESULT_OPTION_HANDLE
         || result == BODY_RESULT_CWSTR
@@ -4071,7 +4093,7 @@ fn gate_type(inout state: S, lib: u64, t: Vt) {
         }
     } else if t.tag == VT_BOOL {
         state.put(in "uint8_t");
-    } else if t.tag == VT_SCALAR || t.tag == VT_ENUM {
+    } else if t.tag == VT_SCALAR || t.tag == VT_ENUM || t.tag == VT_RANGE {
         let code = if t.tag == VT_ENUM {
             enum_scalar(in state, lib, t.name)
         } else {
@@ -4232,7 +4254,7 @@ fn put_carrier(inout state: S, lib: u64, value_ty: Vt) -> bool {
     if value_ty.tag == VT_UNIT {
         return false;
     }
-    if value_ty.tag == VT_SCALAR {
+    if value_ty.tag == VT_SCALAR || value_ty.tag == VT_RANGE {
         state.put_name(sym8(value_ty.scalar));
     } else if value_ty.tag == VT_FLOAT {
         state.put_name(value_ty.name);

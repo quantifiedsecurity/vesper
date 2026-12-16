@@ -27,6 +27,11 @@ uint8_t bridge_bool(uint8_t which) { return which ? 2 : 1; }
 uint32_t bridge_state(uint32_t raw) { return raw; }
 uint32_t bridge_next(uint32_t state) { return state == 1 ? 7 : 9; }
 
+/* Refined scalar results: the library returns its argument, the caller's check decides. */
+uint64_t bridge_nonzero(uint64_t raw) { return raw; }
+int32_t bridge_level(int32_t raw) { return raw; }
+uint8_t bridge_digit(uint8_t raw) { return raw; }
+
 static uint64_t ticks;
 uint64_t bridge_tick(void) { return ++ticks; }
 
