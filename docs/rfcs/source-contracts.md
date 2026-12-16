@@ -225,6 +225,54 @@ value `old(x)`) and erases them before the checker runs. Type-level index
 strong updates (`Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]`) and
 non-literal pattern refinements are not implemented.
 
+## Sharing boundaries and atomic cells (#8148)
+
+`[M-ContendStrip]` (manuscript 4.5) says that at a sharing boundary a
+refinement keeps only the consequences that hold under every allowed
+replacement of mutable state. The proof pass models it for `Atomic[T]` of an
+integer or Boolean.
+
+An `Atomic` cell is a one-element product with one of two labels. An
+*exclusive* cell is one no other worker can reach: `Atomic::new(v)` holds `v`,
+`store` replaces the content, `load` reads it, `swap` and `fetch_*` return
+the old content, and `compare_exchange` stores the new value exactly when the
+content equals the expected one. A read-modify-write leaves a fresh value, so
+the model does not depend on the operation's overflow rule. A *contended*
+cell has unknowable content: every `load` answers a fresh value and no store
+teaches anything.
+
+`contend` is `Heap.ForgetMutable`. It replaces the content of every
+exclusive cell reachable from a value with a fresh variable and marks the cell
+contended. Facts established earlier keep naming the old content, so a fact
+survives the boundary exactly when the solver derives it without the cells.
+`immutable == 1 && mutable > 0` keeps `immutable == 1 || mutable > 0`; the
+`mutable > 0` branch alone does not. A candidate the solver cannot derive is
+forgotten, never split syntactically.
+
+The boundaries are:
+
+- `parallel_for(in data, n, body)`: the frame is contended, `body`'s
+  parameter preconditions are checked on the contended view, and the frame is
+  contended again after the call;
+- `Pulse::scope(|| a, || b)` (the standard library's function, matched by its
+  resolved name): both closures run under a contended frame, and the closures
+  may not return early, use `?` or assign;
+- an `in` parameter, whose cells are contended at function entry because the
+  caller may share them;
+- any call that receives a value holding a cell: only the cells reachable from
+  the passed subplace are contended.
+
+A call is modelled only for the function it resolves to. The worker model
+applies to the prelude's `parallel_for` and to no function the program
+declares, whatever its name and generics. A local binding of the callee's
+name shadows a function. A `compare_exchange` whose `Result` is dropped (an
+expression statement or `let _ = ..;`) is stepped; a used `Result` is not a
+value this pass models yet, and the program declines.
+
+Not covered: payloads reached through `Box`, enums and pointer fields, linear
+payloads, and `into_inner`. The proof pass has no enum, `match` or `Box`
+values to hang them on.
+
 ## Self-hosted diagnostics
 
 The portable `@vesper/check-diagnostics` package has no process capability.

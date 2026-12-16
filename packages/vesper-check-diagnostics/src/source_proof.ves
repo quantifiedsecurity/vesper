@@ -9,22 +9,27 @@
 // guarded by the arm's reach literal. Anything the pass cannot model sets
 // `declined`, and the caller falls back to the enumerating verifier.
 use @vesper/ast::{
-    Ast, ExprNode, FnNode, ParamNode, StmtNode, ArgNode, EffectsNode, AdtNode, VariantNode,
-    FieldNode, EX_BLOCK, EX_CALL, EX_IF, EX_LITERAL, EX_NAME, EX_BINARY, EX_UNARY, EX_FIELD,
-    LIT_BOOL, LIT_INT, TYPE_PART_I_EXPR, TYPE_TUPLE, TYPE_NAMED, expr_at, list_at, list_len, lit_at,
-    none, pat_at, type_at, type_name, PAT_CONSTRUCTOR
+    Ast, ExprNode, FnNode, ParamNode, StmtNode, ArgNode, EffectsNode, AdtNode, VariantNode, PatNode,
+    FieldNode, ItemNode, EX_BLOCK, EX_CALL, EX_IF, EX_LITERAL, EX_NAME, EX_BINARY, EX_UNARY,
+    EX_FIELD, LIT_BOOL, LIT_INT, TYPE_PART_I_EXPR, TYPE_TUPLE, TYPE_NAMED, expr_at, list_at,
+    list_len, lit_at, none, pat_at, type_at, type_name, PAT_CONSTRUCTOR
 };
 use @vesper/ast::generators::{
-    EX_ASSIGN, EX_RETURN, EX_INDEX, EX_STRUCT, EX_MATCH, INFERRED_TYPE, PAT_BIND, PAT_WILD, STMT_LET
+    EX_ASSIGN, EX_RETURN, EX_INDEX, EX_STRUCT, EX_MATCH, INFERRED_TYPE, PAT_BIND, PAT_TUPLE,
+    PAT_WILD, STMT_LET, EX_CLOSURE, EX_TRY
 };
 use @vesper/ast::{EX_TUPLE};
+use @vesper/check-collect::{word32};
+use @vesper/check-collect::codes::{I_FN};
+use @vesper/check-data::names::{PULSE_SCOPE};
+use self::pact_ast::{NO_BUILTINS};
 use @vesper/ast::lower::{fold_integer_suffix_kind};
 use @vesper/check-data::types::{TyPass};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/sundance::terms::{
-    Context, Term, Op, KIND_BOOL, KIND_UNSIGNED, KIND_SIGNED, DEFAULT_INPUT_BITS, PROVED, REFUTED,
-    context, truth, boolean, constant, fresh, term, logical_not, bit_not, negate, binary, ite,
-    holds, lit_and, lit_or, assume_under, prove_under
+    Context, Term, Op, KIND_BOOL, KIND_UNSIGNED, KIND_SIGNED, PROVED, REFUTED, context, truth,
+    boolean, constant, fresh, term, logical_not, bit_not, negate, binary, ite, holds, lit_and,
+    lit_or, assume_under, prove_under
 };
 use @vesper/sundance::word_proof::{opposite};
 use self::source_contracts::{Decision, named, base, before, after, storage};
@@ -88,6 +93,9 @@ const PREDICATE_ARG: u64 = 2;
 const BINDER_ARG: u64 = 1;
 const UPDATE_ARGS: u64 = 2;
 const WORK_LIMIT: u64 = 20000;
+// Fresh variables a function's proof may introduce, in bits. Every cell that a
+// boundary forgets and every read of a contended cell takes a new word.
+const PROOF_INPUT_BITS: u64 = 4096;
 const ALIAS_DEPTH: u64 = 8;
 const DEPTH_LIMIT: u64 = 64;
 // Rust's MAX_PROOFS and MAX_PREDICATE_NODES.
@@ -121,6 +129,41 @@ const SOME_PATTERN_WORDS: u64 = 2;
 const SOME_PATTERN_CHILD: u64 = 1;
 const MATCH_ARMS: u64 = 2;
 const MATCH_ARM_WORDS: u64 = 2;
+// An `Atomic[T]` is a one-element product whose element carries this label,
+// which no field name can spell. Its element is the cell's current content,
+// the only state another worker can replace while a place is shared.
+const CELL_LABEL: u32 = 4294967294;
+// The label of a cell that workers may reach: its content is never known.
+const CONTENDED_LABEL: u32 = 4294967293;
+const CELL_ARGS: u64 = 1;
+const ATOMIC_TYPE: Str = "Atomic";
+const ATOMIC_NEW: Str = "Atomic::new";
+const PARALLEL_FOR: Str = "parallel_for";
+const SCOPE_ARGS: u64 = 2;
+const PARALLEL_FOR_ARGS: u64 = 3;
+const PARALLEL_FOR_DATA: u64 = 0;
+const PARALLEL_FOR_COUNT: u64 = 1;
+const PARALLEL_FOR_BODY: u64 = 2;
+const WORKER_PARAMS: u64 = 2;
+const CELL_ORDER_ARGS: u64 = 1;
+// `compare_exchange(current, new, success, failure)`.
+const CAS_ARGS: u64 = 4;
+const CAS_ORDERS: u64 = 2;
+const OP_NONE: u64 = 0;
+const OP_LOAD: u64 = 1;
+const OP_STORE: u64 = 2;
+const OP_SWAP: u64 = 3;
+const OP_FETCH: u64 = 4;
+const OP_COMPARE_EXCHANGE: u64 = 5;
+const METHOD_LOAD: Str = "load";
+const METHOD_STORE: Str = "store";
+const METHOD_SWAP: Str = "swap";
+const METHOD_COMPARE_EXCHANGE: Str = "compare_exchange";
+const METHOD_FETCH_ADD: Str = "fetch_add";
+const METHOD_FETCH_SUB: Str = "fetch_sub";
+const METHOD_FETCH_AND: Str = "fetch_and";
+const METHOD_FETCH_OR: Str = "fetch_or";
+const METHOD_FETCH_XOR: Str = "fetch_xor";
 
 copy struct Shape {
     kind: u64,
@@ -176,6 +219,10 @@ struct Prover {
     result_ty: u32,
     result_pred: Pred,
     posts: ChunkSeq[Post],
+    // Which functions are the injected builtins (flagged by node index): the
+    // prelude's `parallel_for` has a model, a program's own is an ordinary
+    // function whatever its name and generics.
+    builtins: ChunkSeq[bool],
     start: u32,
     end: u32
 }
@@ -307,6 +354,9 @@ fn supported(s: Shape) -> bool {
 // product model.
 fn product_struct(in a: Ast, ty: u32) -> bool {
     let node = type_at(in a, ty);
+    if cell_type(in a, ty) {
+        return true;
+    }
     if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
         return false;
     }
@@ -314,6 +364,20 @@ fn product_struct(in a: Ast, ty: u32) -> bool {
         Option::Some(_) => true,
         Option::None => false,
     }
+}
+
+// `Atomic[T]` of an integer or `bool`: the interior-mutable cells this pass
+// models (`M-ContendStrip` forgets what a sharing boundary lets change).
+fn cell_type(in a: Ast, ty: u32) -> bool {
+    let node = type_at(in a, ty);
+    if node.kind != TYPE_NAMED
+        || list_len(in a, node.b) != CELL_ARGS
+        || !named(in a, node.a, in ATOMIC_TYPE)
+    {
+        return false;
+    }
+    let inner = type_at(in a, list_at(in a, node.b, 0));
+    inner.kind == TYPE_NAMED && list_len(in a, inner.b) == 0 && typed(spelled_shape(in a, inner.a))
 }
 
 fn find_struct(in a: Ast, name: u32) -> Option[AdtNode] {
@@ -343,6 +407,9 @@ fn element_count(in a: Ast, ty: u32) -> u64 {
     if node.kind == TYPE_TUPLE {
         return list_len(in a, node.a);
     }
+    if cell_type(in a, ty) {
+        return CELL_ARGS;
+    }
     match find_struct(in a, node.a) {
         Option::Some(adt) => match struct_variant(in a, adt) {
             Option::Some(v) => list_len(in a, v.fields),
@@ -356,6 +423,9 @@ fn element_type(in a: Ast, ty: u32, index: u64) -> u32 {
     let node = type_at(in a, ty);
     if node.kind == TYPE_TUPLE {
         return list_at(in a, node.a, index);
+    }
+    if cell_type(in a, ty) {
+        return list_at(in a, node.b, 0);
     }
     match find_struct(in a, node.a) {
         Option::Some(adt) => match struct_variant(in a, adt) {
@@ -376,6 +446,9 @@ fn element_label(in a: Ast, ty: u32, index: u64) -> u32 {
     let node = type_at(in a, ty);
     if node.kind == TYPE_TUPLE {
         return none();
+    }
+    if cell_type(in a, ty) {
+        return CELL_LABEL;
     }
     match find_struct(in a, node.a) {
         Option::Some(adt) => match struct_variant(in a, adt) {
@@ -1248,7 +1321,7 @@ fn settle(in a: Ast, inout p: Prover, v: Val, written: u32, depth: u64) -> Val {
             return unknown();
         }
         kids.push(item);
-        labels.push(element_label(in a, ty, i));
+        labels.push(kept_label(in p, v, i, element_label(in a, ty, i)));
     }
     make_product(inout p, in kids, in labels)
 }
@@ -1716,6 +1789,122 @@ fn update(inout p: Prover, v: Val, in steps: ChunkSeq[Step], at: u64, new: Val) 
     make_product(inout p, in kids, in labels)
 }
 
+// An `Atomic` cell: its one element is the content a load would read.
+fn is_cell(in p: Prover, v: Val) -> bool {
+    v.kind == V_PRODUCT
+        && v.width == CELL_ARGS
+        && (p.labels.try_get(v.at) == Option::Some(CELL_LABEL)
+            || p.labels.try_get(v.at) == Option::Some(CONTENDED_LABEL))
+}
+
+// A cell whose content no worker can have changed since it was written.
+fn exclusive_cell(in p: Prover, v: Val) -> bool {
+    is_cell(in p, v) && p.labels.try_get(v.at) == Option::Some(CELL_LABEL)
+}
+
+fn cell_of(inout p: Prover, content: Val, label: u32) -> Val {
+    let mut kids = ChunkSeq::new[Val]();
+    let mut labels = ChunkSeq::new[u32]();
+    kids.push(content);
+    labels.push(label);
+    make_product(inout p, in kids, in labels)
+}
+
+// A copy of a product keeps a cell's label: contention is not undone by
+// rebuilding the value to a written type.
+fn kept_label(in p: Prover, v: Val, index: u64, label: u32) -> u32 {
+    if label == CELL_LABEL {
+        return p.labels.try_get(v.at +% index).unwrap_or(label);
+    }
+    label
+}
+
+// The label of a merged element: contended when either arm is.
+fn joined_label(in p: Prover, yes: Val, no: Val, index: u64) -> u32 {
+    let left = p.labels.try_get(yes.at +% index).unwrap_or(none());
+    let right = p.labels.try_get(no.at +% index).unwrap_or(none());
+    if left == CONTENDED_LABEL || right == CONTENDED_LABEL {
+        return CONTENDED_LABEL;
+    }
+    left
+}
+
+// A predicate that names a cell reads its content.
+fn read_content(in p: Prover, v: Val) -> Val {
+    if is_cell(in p, v) {
+        return kid(in p, v, 0);
+    }
+    v
+}
+
+fn has_cell(in p: Prover, v: Val, depth: u64) -> bool {
+    if v.kind != V_PRODUCT || depth >= PRODUCT_DEPTH {
+        return false;
+    }
+    if is_cell(in p, v) {
+        return true;
+    }
+    for i in 0..v.width {
+        if has_cell(in p, kid(in p, v, i), depth +% 1) {
+            return true;
+        }
+    }
+    false
+}
+
+// `[M-ContendStrip]` for a place that other workers can now reach: every
+// cell may hold any value (`Heap.ForgetMutable`), so each cell's content
+// becomes a fresh variable. Earlier facts keep naming the old content. They
+// stay true of it, and a fact about the place survives exactly when the
+// solver derives it without the cells: `immutable == 1 || mutable > 0` does
+// not survive on the strength of its mutable branch, while `immutable == 1`
+// and the disjunction that follows from it do. A place holding no cell is
+// unchanged.
+fn contend(inout p: Prover, v: Val, depth: u64) -> Val {
+    if !has_cell(in p, v, depth) {
+        return v;
+    }
+    if is_cell(in p, v) {
+        // Its content is already unknowable: no read ever uses the old term.
+        if !exclusive_cell(in p, v) {
+            return v;
+        }
+        let renewed = fresh_val(inout p, shape_of(kid(in p, v, 0)));
+        if renewed.kind == V_UNKNOWN {
+            return unknown();
+        }
+        return cell_of(inout p, renewed, CONTENDED_LABEL);
+    }
+    let mut kids = ChunkSeq::new[Val]();
+    let mut labels = ChunkSeq::new[u32]();
+    for i in 0..v.width {
+        let item = contend(inout p, kid(in p, v, i), depth +% 1);
+        if item.kind == V_UNKNOWN {
+            return unknown();
+        }
+        kids.push(item);
+        labels.push(p.labels.try_get(v.at +% i).unwrap_or(none()));
+    }
+    make_product(inout p, in kids, in labels)
+}
+
+// Every local that holds a cell may be shared by workers from here on.
+fn contend_frame(inout p: Prover, inout fr: Frame) {
+    for i in 0..fr.locals.len() {
+        if let Option::Some(l) = fr.locals.try_get(i) {
+            if !has_cell(in p, l.val, 0) {
+                continue;
+            }
+            let renewed = contend(inout p, l.val, 0);
+            let stored = Local { name: l.name, val: renewed };
+            if renewed.kind == V_UNKNOWN || !fr.locals.try_set(i, stored) {
+                p.declined = true;
+                return;
+            }
+        }
+    }
+}
+
 fn fresh_typed(in a: Ast, inout p: Prover, written: u32, depth: u64) -> Val {
     let ty = base(in a, resolve(in a, written));
     let s = type_shape(in a, ty);
@@ -1823,7 +2012,7 @@ fn merge_val(inout p: Prover, guard: u64, yes: Val, no: Val) -> Val {
             return unknown();
         }
         kids.push(merged);
-        labels.push(p.labels.try_get(wrapping_add(yes.at, i)).unwrap_or(none()));
+        labels.push(joined_label(in p, yes, no, i));
     }
     make_product(inout p, in kids, in labels)
 }
@@ -1853,7 +2042,7 @@ fn place_value(
     if root == none() {
         return unknown();
     }
-    project(in p, env_value(in pred, value, in old, root), in steps)
+    read_content(in p, project(in p, env_value(in pred, value, in old, root), in steps))
 }
 
 fn place_shape(
@@ -2226,6 +2415,23 @@ fn return_value(
     Val { kind: V_NEVER, width: 0, at: 0 }
 }
 
+// A statement that calls `compare_exchange` and drops its `Result`: an
+// expression statement or `let _ = ..;`.
+fn dropped_exchange(in a: Ast, stmt: StmtNode) -> bool {
+    if stmt.kind == STMT_LET && (stmt.mutable || pat_at(in a, stmt.pat).kind != PAT_WILD) {
+        return false;
+    }
+    if stmt.value == none() {
+        return false;
+    }
+    let site = expr_at(in a, stmt.value);
+    if site.kind != EX_CALL {
+        return false;
+    }
+    let callee = expr_at(in a, site.a);
+    callee.kind == EX_FIELD && cell_op(in a, callee.b) == OP_COMPARE_EXCHANGE
+}
+
 fn block_value(
     in a: Ast,
     inout p: Prover,
@@ -2241,6 +2447,16 @@ fn block_value(
             Option::Some(s) => s,
             Option::None => return unknown(),
         };
+        if dropped_exchange(in a, stmt) {
+            let site = expr_at(in a, stmt.value);
+            let callee = expr_at(in a, site.a);
+            let v = cell_method(in a, inout p, inout fr, in entry, site, callee, true, depth);
+            if v.kind == V_UNKNOWN {
+                p.declined = true;
+                return unknown();
+            }
+            continue;
+        }
         if stmt.kind != STMT_LET {
             let v = evaluate(in a, inout p, inout fr, in entry, stmt.value, unknown_shape(), depth);
             if p.declined {
@@ -2250,6 +2466,12 @@ fn block_value(
             continue;
         }
         let pat = pat_at(in a, stmt.pat);
+        if pat.kind == PAT_TUPLE {
+            if !bind_tuple(in a, inout p, inout fr, in entry, stmt, pat, depth) {
+                return unknown();
+            }
+            continue;
+        }
         if pat.kind != PAT_BIND {
             return unknown();
         }
@@ -2334,16 +2556,25 @@ fn call_value(
     depth: u64
 ) -> Val {
     let callee = expr_at(in a, e.a);
+    if callee.kind == EX_FIELD {
+        return cell_method(in a, inout p, inout fr, in entry, e, callee, false, depth);
+    }
     if callee.kind != EX_NAME {
         return unknown();
     }
     let count = list_len(in a, e.c);
+    // A binding of the same name is what the call reaches, not the function.
+    if lookup(in fr.locals, callee.a) != fr.locals.len() {
+        return unknown();
+    }
     let mut target: Option[FnNode] = Option::None;
+    let mut at = 0u64;
     let mut matches = 0u64;
     for i in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.at(i) {
             if f.name == callee.a {
                 target = Option::Some(f);
+                at = i;
                 matches = wrapping_add(matches, 1);
             }
         }
@@ -2358,9 +2589,22 @@ fn call_value(
             if named(in a, callee.a, in SOME_NAME) {
                 return present_value(in a, inout p, inout fr, in entry, e, depth);
             }
+            // The worker prelude is parsed apart from the program, so a
+            // `parallel_for` that no function of the module declares is it.
+            if named(in a, callee.a, in PARALLEL_FOR) {
+                return worker_call(in a, inout p, inout fr, in entry, e, depth);
+            }
+            if named(in a, callee.a, in PULSE_SCOPE) {
+                return scope_call(in a, inout p, inout fr, in entry, e, depth);
+            }
             return builtin_call(in a, inout p, inout fr, in entry, e, callee, want, depth);
         },
     };
+    // The prelude's `parallel_for` has a model. A program's own function of
+    // that name, generic or not, is an ordinary call.
+    if builtin_fn(in p, at) && named(in a, callee.a, in PARALLEL_FOR) {
+        return worker_call(in a, inout p, inout fr, in entry, e, depth);
+    }
     if list_len(in a, f.generics) != 0
         || !effect_free(in a, f)
         || list_len(in a, f.params) != count
@@ -2473,6 +2717,37 @@ fn call_value(
             p.dirty = true;
         }
     }
+    // A callee holding a shared view can change the cells behind it.
+    for i in 0..count {
+        let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i))) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        let mut steps = ChunkSeq::new[Step]();
+        let root = place_root(in a, arg.expr, inout steps);
+        if root == none() {
+            continue;
+        }
+        let index = lookup(in fr.locals, root);
+        if let Option::Some(holder) = fr.locals.try_get(index) {
+            // Only the passed subplace is reachable from the callee.
+            let reached = project(in p, holder.val, in steps);
+            if reached.kind == V_UNKNOWN {
+                return unknown();
+            }
+            if has_cell(in p, reached, 0) {
+                let renewed = contend(inout p, reached, 0);
+                let whole = update(inout p, holder.val, in steps, 0, renewed);
+                let stored = Local { name: holder.name, val: whole };
+                if renewed.kind == V_UNKNOWN
+                    || whole.kind == V_UNKNOWN
+                    || !fr.locals.try_set(index, stored)
+                {
+                    return unknown();
+                }
+            }
+        }
+    }
     if unit_type(in a, f.result) {
         return unit();
     }
@@ -2495,6 +2770,455 @@ fn call_value(
     result
 }
 
+// `Atomic::new(value)`: an exclusive cell holding the value.
+fn cell_new(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    depth: u64
+) -> Val {
+    if list_len(in a, e.c) != CELL_ARGS {
+        return unknown();
+    }
+    let arg = match arg_at(in a, e, 0) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let content = evaluate(in a, inout p, inout fr, in entry, arg.expr, shape(V_LITERAL, 0), depth);
+    if p.declined || content.kind == V_UNKNOWN {
+        return unknown();
+    }
+    cell_of(inout p, content, CELL_LABEL)
+}
+
+fn cell_op(in a: Ast, sym: u32) -> u64 {
+    if named(in a, sym, in METHOD_LOAD) {
+        return OP_LOAD;
+    }
+    if named(in a, sym, in METHOD_STORE) {
+        return OP_STORE;
+    }
+    if named(in a, sym, in METHOD_SWAP) {
+        return OP_SWAP;
+    }
+    if named(in a, sym, in METHOD_FETCH_ADD)
+        || named(in a, sym, in METHOD_FETCH_SUB)
+        || named(in a, sym, in METHOD_FETCH_AND)
+        || named(in a, sym, in METHOD_FETCH_OR)
+        || named(in a, sym, in METHOD_FETCH_XOR)
+    {
+        return OP_FETCH;
+    }
+    if named(in a, sym, in METHOD_COMPARE_EXCHANGE) {
+        return OP_COMPARE_EXCHANGE;
+    }
+    OP_NONE
+}
+
+// The content after `compare_exchange(expected, new)` on an exclusive cell:
+// `new` when the content equals `expected`, the content otherwise.
+fn exchanged(inout p: Prover, reach: u64, content: Val, expected: Val, new: Val) -> Val {
+    let same = apply(inout p, Op::TermEq, content, expected, reach);
+    let test = match term_of(in p, same) {
+        Option::Some(t) => t,
+        Option::None => return unknown(),
+    };
+    match test.bits.try_get(0) {
+        Option::Some(wire) => choose(inout p, wire, new, content),
+        Option::None => unknown(),
+    }
+}
+
+// A method on an `Atomic` cell. While no worker can reach the cell, its
+// content is tracked: `load` reads it and `store` replaces it. A contended
+// cell answers every read with a fresh value and keeps no content, since
+// another worker may have written in between. A read-modify-write returns
+// the content it saw and leaves a fresh one, whatever the operation does to
+// it, so the model does not depend on the operation's overflow rule.
+fn cell_method(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    callee: ExprNode,
+    discard: bool,
+    depth: u64
+) -> Val {
+    let op = cell_op(in a, callee.b);
+    // The `Result` of `compare_exchange` is not a value this pass models, so
+    // only a call whose result is dropped is stepped.
+    if op == OP_COMPARE_EXCHANGE && !discard {
+        return unknown();
+    }
+    let count = list_len(in a, e.c);
+    let operands = if op == OP_LOAD {
+        CELL_ORDER_ARGS
+    } else if op == OP_COMPARE_EXCHANGE {
+        CAS_ARGS
+    } else {
+        CELL_ORDER_ARGS +% 1
+    };
+    if op == OP_NONE || count != operands || callee.c != none() {
+        return unknown();
+    }
+    let mut steps = ChunkSeq::new[Step]();
+    let root = place_root(in a, callee.a, inout steps);
+    if root == none() {
+        return unknown();
+    }
+    let seen = match fr.locals.try_get(lookup(in fr.locals, root)) {
+        Option::Some(l) => project(in p, l.val, in steps),
+        Option::None => return unknown(),
+    };
+    if !is_cell(in p, seen) {
+        return unknown();
+    }
+    let shape = shape_of(kid(in p, seen, 0));
+    if !typed(shape) {
+        return unknown();
+    }
+    // The memory order is a plain path and has no effect on the model.
+    let order = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, count -% 1))) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    if expr_at(in a, order.expr).kind != EX_NAME {
+        return unknown();
+    }
+    if op == OP_COMPARE_EXCHANGE {
+        let success = match a.args
+            .get(idx_from_raw[ArgNode](list_at(in a, e.c, count -% CAS_ORDERS)))
+        {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        if expr_at(in a, success.expr).kind != EX_NAME {
+            return unknown();
+        }
+    }
+    let mut operand = unit();
+    // `compare_exchange` also holds its expected value.
+    let mut expected = unit();
+    if op == OP_COMPARE_EXCHANGE {
+        for k in 0..CAS_ORDERS {
+            let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, k))) {
+                Option::Some(v) => v,
+                Option::None => return unknown(),
+            };
+            let value = evaluate(in a, inout p, inout fr, in entry, arg.expr, shape, depth);
+            if p.declined {
+                return unknown();
+            }
+            let fitted = fit(inout p, value, shape);
+            if !same_shape(shape_of(fitted), shape) {
+                return unknown();
+            }
+            if k == 0 {
+                expected = fitted;
+            } else {
+                operand = fitted;
+            }
+        }
+    } else if op != OP_LOAD {
+        let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, 0))) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        operand = evaluate(in a, inout p, inout fr, in entry, arg.expr, shape, depth);
+        if p.declined {
+            return unknown();
+        }
+        operand = fit(inout p, operand, shape);
+        if !same_shape(shape_of(operand), shape) {
+            return unknown();
+        }
+    }
+    // The operand may have called something that reached the cell.
+    let index = lookup(in fr.locals, root);
+    let holder = match fr.locals.try_get(index) {
+        Option::Some(l) => l,
+        Option::None => return unknown(),
+    };
+    let cell = project(in p, holder.val, in steps);
+    if !is_cell(in p, cell) {
+        return unknown();
+    }
+    let exclusive = exclusive_cell(in p, cell);
+    let content = kid(in p, cell, 0);
+    let read = if exclusive {
+        content
+    } else {
+        fresh_val(inout p, shape)
+    };
+    if read.kind == V_UNKNOWN {
+        return unknown();
+    }
+    if op == OP_LOAD {
+        return read;
+    }
+    if !exclusive {
+        return if op == OP_STORE {
+            unit()
+        } else if op == OP_COMPARE_EXCHANGE {
+            unit()
+        } else {
+            read
+        };
+    }
+    let next = if op == OP_FETCH {
+        fresh_val(inout p, shape)
+    } else if op == OP_COMPARE_EXCHANGE {
+        exchanged(inout p, fr.reach, content, expected, operand)
+    } else {
+        operand
+    };
+    if next.kind == V_UNKNOWN {
+        return unknown();
+    }
+    let renewed = cell_of(inout p, next, CELL_LABEL);
+    let whole = update(inout p, holder.val, in steps, 0, renewed);
+    let stored = Local { name: holder.name, val: whole };
+    if whole.kind == V_UNKNOWN || !fr.locals.try_set(index, stored) {
+        return unknown();
+    }
+    if op == OP_STORE {
+        return unit();
+    }
+    if op == OP_COMPARE_EXCHANGE {
+        return unit();
+    }
+    read
+}
+
+// `let (x, y) = value;` over names and wildcards, for a value this pass
+// holds as a product. The elements keep whatever shape the call gave them.
+fn bind_tuple(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    stmt: StmtNode,
+    pat: PatNode,
+    depth: u64
+) -> bool {
+    if stmt.mutable || type_at(in a, stmt.ty).kind != INFERRED_TYPE {
+        return false;
+    }
+    let value = evaluate(in a, inout p, inout fr, in entry, stmt.value, unknown_shape(), depth);
+    if p.declined || value.kind != V_PRODUCT || value.width != list_len(in a, pat.a) {
+        return false;
+    }
+    let mut bound = ChunkSeq::new[Local]();
+    for i in 0..value.width {
+        let item = kid(in p, value, i);
+        let sub = pat_at(in a, list_at(in a, pat.a, i));
+        if sub.kind == PAT_WILD {
+            continue;
+        }
+        if sub.kind != PAT_BIND || (item.kind != V_UNIT && !concrete(in p, item)) {
+            return false;
+        }
+        bound.push(Local { name: sub.a, val: item });
+    }
+    for i in 0..bound.len() {
+        if let Option::Some(l) = bound.try_get(i) {
+            fr.locals.push(l);
+        }
+    }
+    true
+}
+
+// A closure whose body can leave only through its value, so that this pass
+// may step it as a block: a `return` or `?` would leave the enclosing
+// function, and an assignment could write a place the scope lent.
+fn plain_closure(in a: Ast, id: u32) -> bool {
+    let c = expr_at(in a, id);
+    if c.kind != EX_CLOSURE || list_len(in a, c.a) != 0 {
+        return false;
+    }
+    for i in 0..a.exprs.len() {
+        let inner = expr_at(in a, wrapping_u32(i));
+        if inner.start >= c.start
+            && inner.end <= c.end
+            && (inner.kind == EX_RETURN || inner.kind == EX_TRY || inner.kind == EX_ASSIGN)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// `Pulse::scope(|| first, || second)`: the other sharing boundary. Both
+// children borrow what they capture until both have joined, so each runs
+// against a frame whose cells may hold anything, and so does the code after
+// the join. The children evaluate in order; the facts one derives about the
+// cells say nothing of the other's, because each is preceded by a contended
+// frame.
+fn scope_call(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    depth: u64
+) -> Val {
+    if list_len(in a, e.c) != SCOPE_ARGS {
+        return unknown();
+    }
+    let mut closures = ChunkSeq::new[u32]();
+    for i in 0..SCOPE_ARGS {
+        let arg = match arg_at(in a, e, i) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        if arg.pass != TyPass::In || !plain_closure(in a, arg.expr) {
+            return unknown();
+        }
+        closures.push(arg.expr);
+    }
+    let mut results = ChunkSeq::new[Val]();
+    let mut labels = ChunkSeq::new[u32]();
+    let pending = shape(V_LITERAL, 0);
+    for i in 0..SCOPE_ARGS {
+        contend_frame(inout p, inout fr);
+        if p.declined {
+            return unknown();
+        }
+        let saved = fr.locals.len();
+        let body = expr_at(in a, closures.try_get(i).unwrap_or(none())).e;
+        let value = evaluate(in a, inout p, inout fr, in entry, body, pending, depth);
+        fr.locals.truncate(saved);
+        if p.declined {
+            return unknown();
+        }
+        results.push(value);
+        labels.push(none());
+    }
+    contend_frame(inout p, inout fr);
+    if p.declined {
+        return unknown();
+    }
+    make_product(inout p, in results, in labels)
+}
+
+fn arg_at(in a: Ast, e: ExprNode, i: u64) -> Option[ArgNode] {
+    a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i)))
+}
+
+// `parallel_for(in data, n, body)`: the sharing boundary. The workers run
+// `body(in data, i)` for every index, so the data is lent to all of them
+// at once and every cell reachable from the frame may change under any
+// worker. `[M-ContendStrip]` applies before the view is read: the body's
+// precondition on the data has to follow from what the caller still knows
+// without the cells' content, and so has the caller's own knowledge after
+// the workers join. The body's precondition is assumed again at entry by
+// `verify_function` the same way, so a contract that depends on a cell's
+// current content cannot be established here.
+fn worker_call(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    depth: u64
+) -> Val {
+    if list_len(in a, e.c) != PARALLEL_FOR_ARGS {
+        return unknown();
+    }
+    let data = match arg_at(in a, e, PARALLEL_FOR_DATA) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let times = match arg_at(in a, e, PARALLEL_FOR_COUNT) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let task = match arg_at(in a, e, PARALLEL_FOR_BODY) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let named_body = expr_at(in a, task.expr);
+    if data.pass != TyPass::In || named_body.kind != EX_NAME {
+        return unknown();
+    }
+    let mut target: Option[FnNode] = Option::None;
+    let mut matches = 0u64;
+    for i in 0..a.fns.len() {
+        if let Option::Some(g) = a.fns.at(i) {
+            if g.name == named_body.a {
+                target = Option::Some(g);
+                matches = matches +% 1;
+            }
+        }
+    }
+    let body = match target {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    if matches != 1
+        || list_len(in a, body.generics) != 0
+        || !effect_free(in a, body)
+        || list_len(in a, body.params) != WORKER_PARAMS
+        || !unit_type(in a, body.result)
+    {
+        return unknown();
+    }
+    let word = shape(KIND_UNSIGNED, DOUBLE_BITS);
+    let _ = evaluate(in a, inout p, inout fr, in entry, times.expr, word, depth);
+    if p.declined {
+        return unknown();
+    }
+    contend_frame(inout p, inout fr);
+    if p.declined {
+        return unknown();
+    }
+    let mut old = ChunkSeq::new[Local]();
+    let view = read_place(in a, in p, in fr, data.expr);
+    for i in 0..WORKER_PARAMS {
+        let pm = match a.params.get(idx_from_raw[ParamNode](list_at(in a, body.params, i))) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        let s = type_shape(in a, before(in a, pm.ty));
+        if !supported(s) || pm.pass != TyPass::In {
+            return unknown();
+        }
+        let value = if i == PARALLEL_FOR_DATA {
+            view
+        } else {
+            fresh_val(inout p, s)
+        };
+        if !compatible(value, s) || !concrete(in p, value) {
+            return unknown();
+        }
+        old.push(Local { name: pm.name, val: value });
+    }
+    for i in 0..WORKER_PARAMS {
+        let pm = match a.params.get(idx_from_raw[ParamNode](list_at(in a, body.params, i))) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        let pre = pred_of(in a, before(in a, pm.ty));
+        if pre.state == PRED_BAD {
+            return unknown();
+        }
+        if pre.state == PRED_OK {
+            let value = old.try_get(i).unwrap_or(Local { name: none(), val: unknown() }).val;
+            if !check(in a, inout p, fr.reach, in pre, value, in old, e.start, e.end) {
+                return unknown();
+            }
+        }
+    }
+    contend_frame(inout p, inout fr);
+    if p.declined {
+        return unknown();
+    }
+    unit()
+}
+
 // `wrapping_add`, `wrapping_sub` and `wrapping_mul` are the only builtins
 // with a symbolic model.
 fn builtin_call(
@@ -2507,6 +3231,9 @@ fn builtin_call(
     want: Shape,
     depth: u64
 ) -> Val {
+    if named(in a, callee.a, in ATOMIC_NEW) {
+        return cell_new(in a, inout p, inout fr, in entry, e, depth);
+    }
     let op = match op_of(in a, callee.a) {
         Option::Some(v) => v,
         Option::None => return unknown(),
@@ -2614,6 +3341,19 @@ fn relevant(in a: Ast, f: FnNode) -> bool {
                 }
             }
         }
+        // `parallel_for` calls its body at the caller's boundary.
+        if named(in a, callee.a, in PARALLEL_FOR) && list_len(in a, e.c) == PARALLEL_FOR_ARGS {
+            if let Option::Some(task) = arg_at(in a, e, PARALLEL_FOR_BODY) {
+                let body = expr_at(in a, task.expr);
+                for j in 0..a.fns.len() {
+                    if let Option::Some(g) = a.fns.at(j) {
+                        if body.kind == EX_NAME && g.name == body.a && refined_signature(in a, g) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
     }
     for i in 0..a.stmts.len() {
         if let Option::Some(stmt) = a.stmts.get(idx_from_raw[StmtNode](wrapping_u32(i))) {
@@ -2630,12 +3370,12 @@ fn relevant(in a: Ast, f: FnNode) -> bool {
     false
 }
 
-fn verify_function(in a: Ast, f: FnNode) -> Decision {
+fn verify_function(in a: Ast, f: FnNode, builtin_from: u64, user_end: u64) -> Decision {
     let unsupported = Decision::ContractUnsupported;
     if f.body == none() || list_len(in a, f.generics) != 0 || !effect_free(in a, f) {
         return unsupported;
     }
-    let ctx = match context(DEFAULT_INPUT_BITS) {
+    let ctx = match context(PROOF_INPUT_BITS) {
         Option::Some(v) => v,
         Option::None => return unsupported,
     };
@@ -2668,6 +3408,7 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
         result_ty: f.result,
         result_pred: no_pred,
         posts: ChunkSeq::new[Post](),
+        builtins: builtin_flags(in a, builtin_from, user_end),
         start: f.start,
         end: f.end
     };
@@ -2720,6 +3461,26 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
                 return unsupported;
             }
             p.posts.push(Post { name: pm.name, slot: i, pred: post });
+        }
+    }
+    // A shared view of a cell may be one that workers hold: whoever called
+    // this function proved the precondition against the contended view
+    // (`worker_call`), and nothing here may rely on a cell keeping that
+    // content. The entry snapshot, which predicates name, keeps it.
+    for i in 0..list_len(in a, f.params) {
+        let pm = match a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, i))) {
+            Option::Some(v) => v,
+            Option::None => return unsupported,
+        };
+        if pm.pass != TyPass::In {
+            continue;
+        }
+        if let Option::Some(l) = fr.locals.try_get(i) {
+            let renewed = contend(inout p, l.val, 0);
+            let stored = Local { name: l.name, val: renewed };
+            if renewed.kind == V_UNKNOWN || !fr.locals.try_set(i, stored) {
+                return unsupported;
+            }
         }
     }
     let result_pred = pred_of(in a, f.result);
@@ -2828,9 +3589,40 @@ pub fn refinements_placed(in a: Ast) -> bool {
     true
 }
 
+// The functions the checker injected, flagged by node index: those among the
+// module's builtin items (`builtin_from` is the first one's item index, or
+// NO_BUILTINS) and those whose span lies past the program's own text, as a
+// prelude parsed apart from it is placed. A program's own function is never
+// one of them, whatever its name and generics.
+fn builtin_flags(in a: Ast, builtin_from: u64, user_end: u64) -> ChunkSeq[bool] {
+    let mut flags = ChunkSeq::new[bool]();
+    for i in 0..a.fns.len() {
+        let injected = match a.fns.at(i) {
+            Option::Some(f) => widen_u64(f.start) >= user_end,
+            Option::None => false,
+        };
+        flags.push(injected);
+    }
+    if builtin_from == NO_BUILTINS {
+        return flags;
+    }
+    for i in builtin_from..a.m_items.len() {
+        let id = word32(in a.m_items, i);
+        let it = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: none() });
+        if it.kind == I_FN {
+            let _ = flags.try_set(widen_u64(it.node), true);
+        }
+    }
+    flags
+}
+
+fn builtin_fn(in p: Prover, index: u64) -> bool {
+    p.builtins.try_get(index).unwrap_or(false)
+}
+
 // Every function Rust would verify is proved symbolically, or the answer is
 // `ContractUnsupported` and the enumerating verifier gets its turn.
-pub fn prove_module(in a: Ast) -> Decision {
+pub fn prove_module(in a: Ast, builtin_from: u64, user_end: u64) -> Decision {
     // Destinations keep their own bookkeeping in the enumerating verifier,
     // and so do functions that are used as values: only a direct call is
     // checked against a contract.
@@ -2850,7 +3642,7 @@ pub fn prove_module(in a: Ast) -> Decision {
         if !relevant(in a, f) {
             continue;
         }
-        match verify_function(in a, f) {
+        match verify_function(in a, f, builtin_from, user_end) {
             Decision::ContractVerified => {
                 stepped = wrapping_add(stepped, 1);
             },
@@ -2896,6 +3688,16 @@ fn contracted_reference(in a: Ast) -> bool {
         let e = expr_at(in a, wrapping_u32(i));
         if e.kind == EX_CALL {
             let _ = callee.try_set(wrapping_u64(e.a), true);
+            // `parallel_for`'s body is named to be called on every index, and
+            // `worker_call` checks that call against the body's contract.
+            if expr_at(in a, e.a).kind == EX_NAME
+                && named(in a, expr_at(in a, e.a).a, in PARALLEL_FOR)
+                && list_len(in a, e.c) == PARALLEL_FOR_ARGS
+            {
+                if let Option::Some(task) = arg_at(in a, e, PARALLEL_FOR_BODY) {
+                    let _ = callee.try_set(wrapping_u64(task.expr), true);
+                }
+            }
         }
     }
     for i in 0..a.exprs.len() {

@@ -17,6 +17,7 @@ use self::gate_diagnostic::{GateDiagnostic, needs_contract_check};
 use self::refinements::{check_refinements};
 use @vesper/check-data::names::{REGION_CHECKPOINT, REGION_REWIND, REGION_COMMIT};
 use self::unknown_types::{EX_HANDLE, effect_at};
+use self::pact_ast::{NO_BUILTINS};
 use self::source_proof::{
     prove_module, refinements_placed, resolve, refined_type, same_storage, option_payload
 };
@@ -24,6 +25,8 @@ use @vesper/check-data::util::{n32};
 use @vesper-std/arena::{idx_from_raw};
 
 const MAX_ELEMENTS: u64 = 4096;
+// A text end no span reaches: every function of the module is the program's.
+const UNBOUNDED_SOURCE: u64 = 18446744073709551615;
 const SUBSET_ARGS: u64 = 3;
 const PREDICATE_ARG: u64 = 2;
 const UPDATE_ARGS: u64 = 2;
@@ -811,7 +814,12 @@ fn erase_subset(in a: Ast, inout erased: Ast, ty: u32) {
     }
 }
 
-pub fn verify_contracts(in a: Ast, inout erased: Ast) -> Decision {
+pub fn verify_contracts(
+    in a: Ast,
+    builtin_from: u64,
+    user_end: u64,
+    inout erased: Ast
+) -> Decision {
     // Erasure below drops every predicate: refuse a module that has one
     // where no proof reads it.
     if !refinements_placed(in a) {
@@ -819,7 +827,7 @@ pub fn verify_contracts(in a: Ast, inout erased: Ast) -> Decision {
     }
     // Symbolic proofs first. They bind to the module only when every
     // function Rust would verify is covered.
-    match prove_module(in a) {
+    match prove_module(in a, builtin_from, user_end) {
         Decision::ContractVerified => return erase_signatures(in a, inout erased),
         Decision::ContractUnsupported => {},
         other => return other,
@@ -1048,6 +1056,12 @@ fn expand_aliases(in a: Ast, inout erased: Ast) {
     }
 }
 
+// `verify_contracts` for a module the checker injected nothing into, so no
+// function of it is a builtin.
+pub fn verify_whole_module(in a: Ast, inout erased: Ast) -> Decision {
+    verify_contracts(in a, NO_BUILTINS, UNBOUNDED_SOURCE, inout erased)
+}
+
 // What `erased_contracts` makes of a module.
 pub enum ErasedContracts {
     // The module holds no source contract.
@@ -1075,7 +1089,7 @@ pub fn erased_contracts(in ast: Ast) -> ErasedContracts {
     }
     let mut scratch = String::new();
     let mut erased = ast_clone_in_heap(in ast, inout scratch);
-    match verify_contracts(in ast, inout erased) {
+    match verify_whole_module(in ast, inout erased) {
         Decision::ContractVerified => ErasedContracts::ContractsErased(erased),
         _ => ErasedContracts::ContractsRefused,
     }
