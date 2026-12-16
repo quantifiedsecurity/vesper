@@ -2,11 +2,41 @@
 // raw guest ABI. A refused operation gives the exact input back to its
 // caller. Only successful release and teardown consume the obligation.
 use self::{
-    WitTable, TableToken, wit_table_insert, wit_table_lookup, wit_table_begin, wit_table_end,
-    wit_table_drop, wit_table_transfer, TABLE_STATUS_OK, TABLE_STATUS_INVALID_HANDLE, wit_table,
-    wit_table_counts, TABLE_STATUS_ACTIVE_BORROWS, wit_table_reclaim, TABLE_STATUS_FOREIGN_OWNER,
+    WitTable, BlobSlot, wit_table_slot, U32_MAX_U64, TableCounts, TableToken, TABLE_STATUS_FULL,
+    wit_table_insert, wit_table_lookup, wit_table_begin, wit_table_end, wit_table_drop,
+    wit_table_transfer, TABLE_STATUS_OK, TABLE_STATUS_INVALID_HANDLE, wit_table, wit_table_counts,
+    TABLE_STATUS_ACTIVE_BORROWS, wit_table_reclaim, TABLE_STATUS_FOREIGN_OWNER,
     TABLE_STATUS_UNAUTHORIZED, TABLE_STATUS_GENERATION_EXHAUSTED
 };
+
+use self::blob::{raw_id, INITIAL_GENERATION};
+
+// Typed host values live in a parallel sequence at the allocated index.
+pub fn insert_slot(
+    inout t: WitTable,
+    tenant: u64,
+    value: Option[u64]
+) -> TableToken eff [Fail[u32]] {
+    let index = t.free.pop().unwrap_or(t.slots.len());
+    let mut s = BlobSlot {
+        tenant,
+        value: value.unwrap_or(index),
+        generation: INITIAL_GENERATION,
+        borrows: 0,
+        live: true,
+        retired: false
+    };
+    if index < t.slots.len() {
+        s.generation = wit_table_slot(in t, index).generation;
+        t.slots.try_set(index, s);
+    } else {
+        if index >= t.capacity {
+            return Fail::raise(TABLE_STATUS_FULL);
+        }
+        t.slots.push(s);
+    }
+    TableToken { issuer: t.issuer, raw: raw_id(index, s.generation) }
+}
 
 pub const TABLE_STATUS_STILL_LIVE: u32 = 9;
 
@@ -67,8 +97,12 @@ pub fn begin(inout table: WitTable, in owner: Obligation[Own]) -> Result[Obligat
 }
 
 pub fn get(in table: WitTable, in lend: Obligation[Lend]) -> Result[u64, u32] {
+    lookup(in table, lend.tenant, lend.token)
+}
+
+fn lookup(in table: WitTable, tenant: u64, token: TableToken) -> Result[u64, u32] {
     handle Fail[u32] in {
-        wit_table_lookup(in table, lend.tenant, lend.token)
+        wit_table_lookup(in table, tenant, token)
     } with {
         return value => Result::Ok(value),
         raise(status, _) => Result::Err(status),
@@ -164,7 +198,412 @@ pub fn forget_reclaimed[Kind](
     }
 }
 
+// The metadata owns allocation and generation checks. Its payload word
+// names the matching cell, so transfer leaves the value in place and
+// reclamation returns occupied positions in the original slot order.
+pub struct ResourceTable[T] {
+    metadata: WitTable,
+    cells: ChunkSeq[Option[T]]
+}
+
+pub struct RejectedValue[T] {
+    pub status: u32,
+    pub value: T
+}
+
+pub fn resource_table[T: mod affine](
+    issuer: u64,
+    capacity: u64,
+    max_generation: u32
+) -> ResourceTable[T] eff [Fail[u32]] {
+    let metadata = wit_table(issuer, capacity, max_generation);
+    ResourceTable { metadata, cells: ChunkSeq::new[Option[T]]() }
+}
+
+pub trait ResourceReader[T] {
+    fn read_resource(inout self, in payload: T) -> Result[(), u32];
+}
+
+fn read_cell[T: mod affine, R: ResourceReader[T]](
+    in cells: ChunkSeq[Option[T]],
+    checked: Result[u64, u32],
+    inout reader: R
+) -> Result[(), u32] {
+    let index = match checked {
+        Result::Ok(index) => index,
+        Result::Err(status) => return Result::Err(status),
+    };
+    if let Option::Some(cell) = cells.try_get(index) {
+        if let Option::Some(value) = cell {
+            return reader.read_resource(in value);
+        }
+    }
+    Result::Err(TABLE_STATUS_INVALID_HANDLE)
+}
+
+fn reserve(inout metadata: WitTable, tenant: u64) -> Result[TableToken, u32] {
+    handle Fail[u32] in {
+        insert_slot(inout metadata, tenant, Option::None)
+    } with {
+        return token => Result::Ok(token),
+        raise(status, _) => Result::Err(status),
+    }
+}
+
+fn put_cell[T: mod affine](inout cells: ChunkSeq[Option[T]], index: u64, sink value: T) {
+    if index == cells.len() {
+        cells.push(sink Option::Some(value));
+    } else if let Option::Some(cell) = cells.try_get_mut(index) {
+        let _ = replace(inout cell, sink Option::Some(value));
+    }
+}
+
+fn take_cell[T: mod affine](inout cells: ChunkSeq[Option[T]], index: u64) -> Option[T] {
+    match cells.try_get_mut(index) {
+        Option::Some(cell) => replace(inout cell, sink Option::None),
+        Option::None => Option::None,
+    }
+}
+
+impl [T: mod affine] ResourceTable[T] {
+    pub fn counts(in self) -> TableCounts {
+        wit_table_counts(in self.metadata)
+    }
+
+    pub fn live_count_for(in self, tenant: u64) -> u64 {
+        let mut n = 0;
+        for slot in self.metadata.slots {
+            if slot.live && slot.tenant == tenant {
+                n = n +% 1;
+            }
+        }
+        n
+    }
+
+    pub fn insert_own(
+        inout self,
+        tenant: u64,
+        sink value: T
+    ) -> Result[Obligation[Own], RejectedValue[T]] {
+        match reserve(inout self.metadata, tenant) {
+            Result::Err(status) => Result::Err(RejectedValue { status, value }),
+            Result::Ok(token) => {
+                let index = token.raw & U32_MAX_U64;
+                put_cell(inout self.cells, index, sink value);
+                Result::Ok(Obligation { tenant, token })
+            },
+        }
+    }
+
+    pub fn lift_from_guest(in self, tenant: u64, bits: u64) -> Result[Obligation[Own], u32] {
+        lift(in self.metadata, tenant, bits)
+    }
+
+    pub fn begin_borrow(inout self, in owner: Obligation[Own]) -> Result[Obligation[Lend], u32] {
+        begin(inout self.metadata, in owner)
+    }
+
+    pub fn end_borrow(inout self, sink lend: Obligation[Lend]) -> Result[(), Refusal[Lend]] {
+        end_lend(inout self.metadata, sink lend)
+    }
+
+    pub fn with_value[Kind, R: ResourceReader[T]](
+        in self,
+        in item: Obligation[Kind],
+        inout reader: R
+    ) -> Result[(), u32] {
+        let checked = lookup(in self.metadata, item.tenant, item.token);
+        read_cell(in self.cells, checked, inout reader)
+    }
+
+    pub fn with_guest_value[R: ResourceReader[T]](
+        in self,
+        tenant: u64,
+        bits: u64,
+        inout reader: R
+    ) -> Result[(), u32] {
+        let token = TableToken { issuer: self.metadata.issuer, raw: bits };
+        let checked = lookup(in self.metadata, tenant, token);
+        read_cell(in self.cells, checked, inout reader)
+    }
+
+    pub fn transfer_own(
+        inout self,
+        sink owner: Obligation[Own],
+        to: u64
+    ) -> Result[Obligation[Own], Refusal[Own]] {
+        transfer(inout self.metadata, sink owner, to)
+    }
+
+    pub fn drop_own(inout self, sink owner: Obligation[Own]) -> Result[T, Refusal[Own]] {
+        let checked = lookup(in self.metadata, owner.tenant, owner.token);
+        let index = match checked {
+            Result::Ok(index) => index,
+            Result::Err(status) => return Result::Err(Refusal { status, obligation: owner }),
+        };
+        let value = match take_cell(inout self.cells, index) {
+            Option::Some(value) => value,
+            Option::None =>
+                return Result::Err(Refusal {
+                    status: TABLE_STATUS_INVALID_HANDLE,
+                    obligation: owner
+                }),
+        };
+        match release(inout self.metadata, sink owner) {
+            Result::Ok(_) => Result::Ok(value),
+            Result::Err(error) => {
+                put_cell(inout self.cells, index, sink value);
+                Result::Err(error)
+            },
+        }
+    }
+
+    pub fn reclaim_tenant(inout self, tenant: u64) -> Result[ChunkSeq[T], u32] {
+        let indices = match reclaim(inout self.metadata, tenant) {
+            Result::Ok(indices) => indices,
+            Result::Err(status) => return Result::Err(status),
+        };
+        let mut payloads = ChunkSeq::with_capacity[T](indices.len());
+        for index in indices {
+            match take_cell(inout self.cells, index) {
+                Option::Some(value) => payloads.push(sink value),
+                Option::None => return Result::Err(TABLE_STATUS_INVALID_HANDLE),
+            }
+        }
+        Result::Ok(payloads)
+    }
+
+    pub fn forget[Kind](in self, sink item: Obligation[Kind]) -> Result[(), Refusal[Kind]] {
+        forget_reclaimed(in self.metadata, sink item)
+    }
+}
+
 test {
+    struct ByteReader {
+        tag: u8,
+        calls: u64,
+        reject: bool
+    }
+
+    impl ResourceReader[ChunkSeq[u8]] for ByteReader {
+        fn read_resource(inout self, in value: ChunkSeq[u8]) -> Result[(), u32] {
+            self.calls = self.calls +% 1;
+            if self.reject || !tagged(in value, self.tag) {
+                return Result::Err(TABLE_STATUS_UNAUTHORIZED);
+            }
+            Result::Ok(())
+        }
+    }
+
+    fn bytes(tag: u8) -> ChunkSeq[u8] {
+        let mut value = ChunkSeq::new[u8]();
+        value.push(tag);
+        value.push(42);
+        value
+    }
+
+    fn tagged(in value: ChunkSeq[u8], tag: u8) -> bool {
+        value.len() == 2
+            && value.try_get(0).unwrap_or(0) == tag
+            && value.try_get(1).unwrap_or(0) == 42
+    }
+
+    fn bytes_owned() -> bool eff [Fail[u32]] {
+        let mut t = resource_table[ChunkSeq[u8]](4, 1, 2);
+        let owner = match t.insert_own(7, sink bytes(11)) {
+            Result::Ok(owner) => owner,
+            Result::Err(_) => return false,
+        };
+        let full = match t.insert_own(7, sink bytes(12)) {
+            Result::Ok(other) => {
+                discharge(sink other);
+                false
+            },
+            Result::Err(rejected) =>
+                rejected.status == TABLE_STATUS_FULL && tagged(in rejected.value, 12),
+        };
+        let lend = match t.begin_borrow(in owner) {
+            Result::Ok(lend) => lend,
+            Result::Err(_) => {
+                discharge(sink owner);
+                return false;
+            },
+        };
+        let rejected = match t.drop_own(sink owner) {
+            Result::Ok(_) => {
+                discharge(sink lend);
+                return false;
+            },
+            Result::Err(error) => error,
+        };
+        let Refusal { status, obligation } = rejected;
+        let mut reader = ByteReader { tag: 11, calls: 0, reject: true };
+        let interrupted = match t.with_value(in lend, inout reader) {
+            Result::Ok(_) => false,
+            Result::Err(code) => code == TABLE_STATUS_UNAUTHORIZED,
+        };
+        reader.reject = false;
+        let readable = match t.with_value(in lend, inout reader) {
+            Result::Ok(_) => interrupted && reader.calls == 2,
+            Result::Err(_) => false,
+        };
+        let ended = match t.end_borrow(sink lend) {
+            Result::Ok(_) => true,
+            Result::Err(error) => failed(sink error),
+        };
+        let received = match t.transfer_own(sink obligation, 8) {
+            Result::Err(error) => return failed(sink error),
+            Result::Ok(other) => other,
+        };
+        let moved = tenant(in received) == 8;
+        let returned = match t.drop_own(sink received) {
+            Result::Ok(value) => tagged(in value, 11),
+            Result::Err(error) => failed(sink error),
+        };
+        full
+            && status == TABLE_STATUS_ACTIVE_BORROWS
+            && readable
+            && ended
+            && moved
+            && returned
+            && t.counts().live == 0
+            && t.counts().retired == 1
+    }
+
+    fn test_owned_payload_survives_full_table_and_refused_release() -> bool {
+        handle Fail[u32] in {
+            bytes_owned()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn send_bytes(inout t: ResourceTable[ChunkSeq[u8]], tenant: u64, tag: u8) -> u64 {
+        match t.insert_own(tenant, sink bytes(tag)) {
+            Result::Ok(owner) => lower(sink owner),
+            Result::Err(_) => 0,
+        }
+    }
+
+    fn reclaim_values() -> bool eff [Fail[u32]] {
+        let mut t = resource_table[ChunkSeq[u8]](3, 3, 4);
+        let raw = send_bytes(inout t, 7, 11);
+        let other = send_bytes(inout t, 8, 12);
+        let last = send_bytes(inout t, 7, 13);
+        let owner = match t.lift_from_guest(7, raw) {
+            Result::Ok(item) => item,
+            Result::Err(_) => return false,
+        };
+        let lend = match t.begin_borrow(in owner) {
+            Result::Ok(lend) => lend,
+            Result::Err(_) => {
+                discharge(sink owner);
+                return false;
+            },
+        };
+        let order = match t.reclaim_tenant(7) {
+            Result::Ok(sequence) => {
+                let mut values = sequence;
+                let a = match values.pop() {
+                    Option::Some(v) => tagged(in v, 13),
+                    Option::None => false,
+                };
+                let b = match values.pop() {
+                    Option::Some(v) => tagged(in v, 11),
+                    Option::None => false,
+                };
+                a && b && values.len() == 0
+            },
+            Result::Err(_) => false,
+        };
+        let replacement = send_bytes(inout t, 7, 14);
+        let mut reader = ByteReader { tag: 11, calls: 0, reject: false };
+        let stale = match t.with_value(in lend, inout reader) {
+            Result::Ok(_) => false,
+            Result::Err(status) => status == TABLE_STATUS_INVALID_HANDLE,
+        };
+        let a = match t.forget(sink owner) {
+            Result::Ok(_) => true,
+            Result::Err(error) => failed(sink error),
+        };
+        let b = match t.forget(sink lend) {
+            Result::Ok(_) => true,
+            Result::Err(error) => failed(sink error),
+        };
+        let sibling = match t.lift_from_guest(8, other) {
+            Result::Err(_) => return false,
+            Result::Ok(item) => item,
+        };
+        let kept = match t.drop_own(sink sibling) {
+            Result::Ok(v) => tagged(in v, 12),
+            Result::Err(error) => failed(sink error),
+        };
+        order
+            && a
+            && b
+            && stale
+            && reader.calls == 0
+            && kept
+            && replacement != last
+            && t.counts().live == 1
+    }
+
+    fn test_reclaim_moves_payloads_in_order_and_keeps_the_sibling() -> bool {
+        handle Fail[u32] in {
+            reclaim_values()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn interrupted_table() -> bool eff [Fail[u32]] {
+        let mut a = resource_table[ChunkSeq[u8]](3, 1, 4);
+        let mut b = resource_table[ChunkSeq[u8]](4, 1, 4);
+        let bits = send_bytes(inout a, 7, 12);
+        if bits == 0 || send_bytes(inout b, 7, 13) != bits {
+            return false;
+        }
+        let mut reader = ByteReader { tag: 12, calls: 0, reject: false };
+        let denied = match a.with_guest_value(8, bits, inout reader) {
+            Result::Ok(_) => false,
+            Result::Err(status) => status == TABLE_STATUS_UNAUTHORIZED,
+        };
+        if !denied || reader.calls != 0 || a.live_count_for(7) != 1 || a.live_count_for(8) != 0 {
+            return false;
+        }
+        let owner = match a.lift_from_guest(7, bits) {
+            Result::Ok(item) => item,
+            Result::Err(_) => return false,
+        };
+        let refused = match b.drop_own(sink owner) {
+            Result::Err(error) => error,
+            Result::Ok(_) => return false,
+        };
+        let Refusal { status, obligation } = refused;
+        let read = match a.with_value(in obligation, inout reader) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        };
+        let restored = lower(sink obligation);
+        if status != TABLE_STATUS_FOREIGN_OWNER || !read || restored != bits {
+            return false;
+        }
+        // Both guests still own their values. Exiting with an error must
+        // release both sequences and all metadata allocated by the host.
+        Fail::raise(TABLE_STATUS_FOREIGN_OWNER)
+    }
+
+    fn test_foreign_owner_survives_early_rejection_and_unwinds() -> bool {
+        handle Fail[u32] in {
+            interrupted_table()
+        } with {
+            return _ => false,
+            raise(status, _) => status == TABLE_STATUS_FOREIGN_OWNER,
+        }
+    }
+
     fn failed[T](sink rejection: Refusal[T]) -> bool {
         let Refusal { status: _, obligation } = rejection;
         discharge(sink obligation);
