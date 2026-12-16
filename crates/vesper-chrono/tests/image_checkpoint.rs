@@ -153,7 +153,7 @@ mod native {
                 assert!(!resumed.take_dirty_stack_pages().unwrap().is_empty());
             }
             assert_eq!(finish_read(resumed), expected);
-            #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(vesper_watch)]
             {
                 let mut restored = c1.restore_image_vesper(spawn(ARG)).unwrap().activation;
                 if tracking {

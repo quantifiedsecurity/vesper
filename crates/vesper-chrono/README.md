@@ -76,7 +76,7 @@ epoch for that fiber.
 Restoring a byte image starts a clean epoch. Dirty indices are separate
 from the checkpoint image and journal formats.
 
-On Linux x86-64, `RecordedActivation::start_vesper` and
+On Linux x86-64 and AArch64, `RecordedActivation::start_vesper` and
 `ActivationCheckpoint::restore_image_vesper` opt into the same Vesper
 watch as the tracked arena below. `ActivationCheckpoint::restore_vesper`
 also uses it when rebuilding from the journal. The registration is checked
@@ -91,7 +91,7 @@ are quiescent. If registration is denied or unsupported, stack collection
 returns an I/O error and activation checkpoints still work.
 `TrackedArena::new` uses `mprotect` faults on Linux and macOS and write
 watches on Windows. `TrackedArena::new_async_wp` requests the same
-asynchronous backend on Linux. The port-backed Linux x86-64 crate also
+asynchronous backend on Linux. On x86-64 and AArch64 the port also
 offers `TrackedArena::new_vesper_async_wp(len, shard_len)`. This opt-in
 constructor registers the arena with `@vesper/chrono-watch`. Vesper arms
 the mapping, scans for written pages, rearms it and releases the watch
@@ -99,7 +99,7 @@ before Rust unmaps the region. Rust owns the mapping and immutable page
 snapshots. All three constructors use the same epoch and replay API.
 `arena::probe_write_tracking` exercises the available mechanisms.
 
-To require both asynchronous paths on a Linux x86-64 machine, set
+To require both asynchronous paths on Linux x86-64 or AArch64, set
 `VESPER_REQUIRE_UFFD=1` and run
 `cargo test -p vesper-chrono --release --test tracked_arena vesper_async_watch`.
 The comparison includes stores that restore the original value, multiple

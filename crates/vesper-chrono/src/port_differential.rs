@@ -1705,7 +1705,7 @@ fn x86_decoder_matches_seed_on_this_binary() {
 
 /// Compare one complete live epoch, including first writes, PAGEMAP_SCAN,
 /// rearm, shard selection and delta copies. Registration is outside timing.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(vesper_watch)]
 #[test]
 #[ignore = "timing requires live userfaultfd WP_ASYNC and PAGEMAP_SCAN"]
 fn abba_async_wp() {

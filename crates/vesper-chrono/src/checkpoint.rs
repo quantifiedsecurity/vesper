@@ -572,7 +572,7 @@ mod native {
     #[derive(Debug)]
     enum StackWatch {
         Rust(AsyncRangeWatch),
-        #[cfg(all(vesper_port, target_arch = "x86_64"))]
+        #[cfg(vesper_watch)]
         Vesper(crate::port::AsyncWatch),
     }
 
@@ -585,7 +585,7 @@ mod native {
             AsyncRangeWatch::register(range).map(Self::Rust)
         }
 
-        #[cfg(all(vesper_port, target_arch = "x86_64"))]
+        #[cfg(vesper_watch)]
         fn vesper(range: (u64, u64)) -> std::io::Result<Self> {
             let watch = crate::port::AsyncWatch::register(range)?;
             // A successful UFFDIO_API alone does not establish support for
@@ -599,7 +599,7 @@ mod native {
         fn take_dirty(&mut self) -> std::io::Result<Vec<usize>> {
             match self {
                 Self::Rust(watch) => watch.take_dirty(),
-                #[cfg(all(vesper_port, target_arch = "x86_64"))]
+                #[cfg(vesper_watch)]
                 Self::Vesper(watch) => Ok(watch
                     .take_dirty()?
                     .into_iter()
@@ -665,7 +665,7 @@ mod native {
 
         /// Start with the Vesper asynchronous stack watch. As with `start`,
         /// missing kernel support surfaces only when collecting dirty pages.
-        #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(vesper_watch)]
         pub fn start_vesper(fiber: Fiber) -> Result<Step, CheckpointError> {
             Self::start_with(fiber, StackWatch::vesper)
         }
@@ -837,7 +837,7 @@ mod native {
         }
 
         /// Restore the byte image, then begin a clean Vesper stack epoch.
-        #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(vesper_watch)]
         pub fn restore_image_vesper(&self, template: Fiber) -> Result<Restored, CheckpointError> {
             self.restore_image_with(template, StackWatch::vesper)
         }
@@ -905,9 +905,9 @@ mod native {
             fresh: Fiber,
             policy: AddressPolicy,
         ) -> Result<Restored, CheckpointError> {
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(vesper_watch)]
             let initial = RecordedActivation::start_vesper(fresh)?;
-            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            #[cfg(not(vesper_watch))]
             let initial = RecordedActivation::start(fresh)?;
             self.restore_with(
                 initial,

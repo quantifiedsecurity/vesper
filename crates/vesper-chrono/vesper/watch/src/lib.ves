@@ -1,7 +1,6 @@
-// Linux x86-64 asynchronous userfaultfd WP for a private mapping owned
-// by the caller. Register and collect only while the mapping is live.
+// Linux x86-64 and AArch64 asynchronous userfaultfd WP for a private mapping
+// owned by the caller. Register and collect only while the mapping is live.
 // Quiesce its writers during collection and close the watch exactly once.
-const SYS_USERFAULTFD: i64 = 323;
 const CLOEXEC_NONBLOCK_USER_ONLY: i64 = 0x80801;
 const PAGEMAP: Str = "/proc/self/pagemap";
 const READ_CLOEXEC: i32 = 0x80000;
@@ -80,7 +79,7 @@ pub fn watch_start(base: u64, size: u64) -> WatchStart eff [Ffi[WatchSys]] {
     if size == 0 || base +% size <= base || ((base | size) & (page -% 1)) != 0 {
         return WatchStart::SetupFailed(EINVAL);
     }
-    let (raw, error) = WatchSys::syscall(SYS_USERFAULTFD, CLOEXEC_NONBLOCK_USER_ONLY);
+    let (raw, error) = WatchSys::syscall(WatchAbi::SYS_USERFAULTFD, CLOEXEC_NONBLOCK_USER_ONLY);
     if raw < 0 {
         return WatchStart::Unavailable(error);
     }
@@ -192,6 +191,33 @@ pub fn watch_end(in watch: WriteWatch) -> bool eff [Ffi[WatchSys]] {
 }
 
 test {
+    fn test_large_page_scans_reject_partial_pages() -> bool {
+        // AArch64 Linux supports 4 KiB, 16 KiB and 64 KiB base pages.
+        let small: u64 = 4096;
+        let mut page: u64 = 16384;
+        let largest: u64 = 65536;
+        while page <= largest {
+            let mask = page -% 1;
+            let base = page *% 3;
+            let walk = base +% page *% 2;
+            let mut span = Region { start: base, end: walk, categories: WRITTEN };
+            if !valid_region(in span, base, walk, mask) {
+                return false;
+            }
+            span.start = base +% small;
+            if valid_region(in span, base, walk, mask) {
+                return false;
+            }
+            span.start = base;
+            span.end = walk -% small;
+            if valid_region(in span, base, walk, mask) {
+                return false;
+            }
+            page = page *% 4;
+        }
+        true
+    }
+
     fn test_scan_requires_written_aligned_pages_inside_this_walk() -> bool {
         let page: u64 = 4096;
         let mask = page -% 1;

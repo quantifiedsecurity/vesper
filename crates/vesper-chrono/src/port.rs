@@ -15,17 +15,17 @@ pub(crate) mod vesper;
 #[path = "../port/perf_binding.rs"]
 pub(crate) mod perf;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(vesper_watch)]
 #[allow(unsafe_code, missing_docs, dead_code, clippy::all)]
 #[rustfmt::skip]
 #[path = "../port/watch_binding.rs"]
 mod watch;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(vesper_watch)]
 #[derive(Debug)]
 pub(crate) struct AsyncWatch(watch::WriteWatch);
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(vesper_watch)]
 impl AsyncWatch {
     // Register only a mapping owned by the caller. Collect while it is live
     // and quiescent. Drop releases the descriptors even after a fiber exits.
@@ -49,7 +49,7 @@ impl AsyncWatch {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(vesper_watch)]
 impl Drop for AsyncWatch {
     fn drop(&mut self) {
         watch::watch_end(self.0);

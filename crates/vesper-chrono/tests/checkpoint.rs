@@ -167,7 +167,7 @@ mod native {
         assert_eq!(finish_read(b), result);
     }
 
-    #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(vesper_watch)]
     #[test]
     fn vesper_stack_watch_matches_rust_across_parks_and_replay() {
         const REQUIRE_WATCH: &str = "VESPER_REQUIRE_UFFD";

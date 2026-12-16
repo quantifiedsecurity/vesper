@@ -99,11 +99,11 @@ fn async_wp_scans_disjoint_runs_past_one_scan_batch() {
         assert_eq!(arena.serviced_faults(), 0);
     };
     run(arena);
-    #[cfg(all(vesper_port, target_arch = "x86_64"))]
+    #[cfg(vesper_watch)]
     run(TrackedArena::new_vesper_async_wp(PAGES * page, page).unwrap());
 }
 
-#[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(vesper_watch)]
 #[test]
 fn vesper_async_watch_matches_live_rust_epochs_and_replay() {
     use vesper_fiber_abi::write_watch::Mechanism;

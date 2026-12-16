@@ -24,7 +24,7 @@ use std::{io, rc::Rc};
 use vesper_fiber_abi::write_watch::{Mechanism, PageSnapshot, TrackedRegion};
 
 use crate::arena::{ArenaDelta, ArenaError, MAX_SHARD_LEN, MIN_SHARD_LEN};
-#[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(vesper_watch)]
 use crate::port::AsyncWatch;
 use crate::ring::{FlightRecorder, RecordError};
 
@@ -120,7 +120,7 @@ impl TrackedCheckpoint {
 #[derive(Debug)]
 pub struct TrackedArena {
     // Field order matters. The watch must drop before its mapping.
-    #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(vesper_watch)]
     watch: Option<AsyncWatch>,
     region: TrackedRegion,
     len: usize,
@@ -148,7 +148,7 @@ impl TrackedArena {
     /// support user-mode userfaultfd with WP_ASYNC and PAGEMAP_SCAN.
     /// As for the portable constructors, quiesce raw writers before
     /// taking a checkpoint or replaying a delta.
-    #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(vesper_watch)]
     pub fn new_vesper_async_wp(len: usize, shard_len: usize) -> Result<Self, TrackedArenaError> {
         let mut arena = Self::unarmed(len, shard_len, TrackedRegion::new)?;
         let (base, end) = arena.region.range();
@@ -174,7 +174,7 @@ impl TrackedArena {
         let page = vesper_fiber_abi::write_watch::page_size();
         let count = Self::shard_count_for(len, shard_len, page)?;
         Ok(Self {
-            #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(vesper_watch)]
             watch: None,
             region: create(count * shard_len)?,
             len,
@@ -321,7 +321,7 @@ impl TrackedArena {
     }
     /// How writes are tracked on this host.
     pub fn mechanism(&self) -> Mechanism {
-        #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(vesper_watch)]
         if self.watch.is_some() {
             return Mechanism::AsyncWriteProtect;
         }
@@ -359,7 +359,7 @@ impl TrackedArena {
     /// epoch (the region keeps tracking).
     fn dirty_shards(&mut self) -> Result<Vec<u32>, TrackedArenaError> {
         let per_shard = self.shard_len / self.region.page_size();
-        #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(vesper_watch)]
         if let Some(watch) = &self.watch {
             return Ok(crate::port::vesper::chrono_tracked_arena_dirty(
                 self.shards as u64,
@@ -385,7 +385,7 @@ impl TrackedArena {
             .collect())
     }
     fn discard_writes(&mut self) -> io::Result<()> {
-        #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(vesper_watch)]
         if let Some(watch) = &self.watch {
             return watch.take_dirty().map(drop);
         }

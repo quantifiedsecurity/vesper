@@ -369,7 +369,11 @@ LOOM_CRATES = {
         struct(
             name = "watch_package",
             directory = "watch",
-            vsys = ["watch-linux.vsys"],
+            vsys = [
+                "syscall-linux-aarch64.vsys",
+                "syscall-linux-x86_64.vsys",
+                "watch-linux.vsys",
+            ],
         ),
         struct(
             name = "write-watch_package",
