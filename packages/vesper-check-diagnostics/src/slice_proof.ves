@@ -16,15 +16,22 @@
 // Work is limited by `MAX_VARS` and `MAX_EDGES`, so the check is
 // deterministic and bounded. Unknown is not proven: a name that is not an
 // immutable `in` parameter or an immutable `let`, a term that is not linear,
-// a fact over the limits, or a bound that may wrap all fail the proof. The
-// engine is this small graph so that a general solver can take its place
-// behind `disjoint_intervals` (#8146).
+// a fact over the limits, or a bound that may wrap all fail the proof.
+//
+// A sum or difference of two names (`i + k`) stays one opaque node of the
+// graph. When the graph cannot settle a goal, `lia_proves_le` hands the same
+// facts, the definitions of those nodes and the facts that lengths and
+// unsigned values are not negative to `@vesper/sundance::big_lia`, which
+// finds a Farkas conflict over exact integers and replays it in its kernel.
+// The general SMT engine `refine::check` answers unknown on 64-bit goals
+// within its budget (#8146), so the graph stays the fast path.
 
 use @vesper/check-core-typing::exprs::{Ck, Ex, Stmt, ex_site, fn_index, same_distinct_group};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
 use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
 use self::linear::{ex_type};
 use @vesper/check-data::types::{TyKind};
+use @vesper/sundance::big_lia::{has_conflict_words};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -82,6 +89,10 @@ const LEN_METHOD: Str = "len";
 const ATOM_NAME: u8 = 0;
 const ATOM_LEN: u8 = 1;
 const ATOM_OPAQUE: u8 = 2;
+// The exact linear fallback: the pair-search budget and the kernel's replay
+// budget of `big_lia`, in the units of `find_linear_conflict`.
+const LIA_BUDGET: u64 = 4096;
+const LIA_KERNEL_BUDGET: u64 = 100000;
 // The statements an early exit may sit in, and how deep a diverging block nests.
 const MAX_EXIT_DEPTH: u64 = 3;
 
@@ -114,6 +125,15 @@ struct Graph {
     ne_left_offs: ChunkSeq[u64],
     ne_right_nodes: ChunkSeq[u64],
     ne_right_offs: ChunkSeq[u64],
+    // The sums and differences of two terms that an opaque node stands for:
+    // node `s` is `left -/+ right` (`def_subtract`), each side a node and a
+    // biased offset.
+    def_nodes: ChunkSeq[u64],
+    def_left_nodes: ChunkSeq[u64],
+    def_left_offs: ChunkSeq[u64],
+    def_right_nodes: ChunkSeq[u64],
+    def_right_offs: ChunkSeq[u64],
+    def_subtract: ChunkSeq[u8],
 }
 
 fn bad() -> Lin {
@@ -150,7 +170,13 @@ fn graph_new() -> Graph {
         ne_left_nodes: ChunkSeq::new[u64](),
         ne_left_offs: ChunkSeq::new[u64](),
         ne_right_nodes: ChunkSeq::new[u64](),
-        ne_right_offs: ChunkSeq::new[u64]()
+        ne_right_offs: ChunkSeq::new[u64](),
+        def_nodes: ChunkSeq::new[u64](),
+        def_left_nodes: ChunkSeq::new[u64](),
+        def_left_offs: ChunkSeq::new[u64](),
+        def_right_nodes: ChunkSeq::new[u64](),
+        def_right_offs: ChunkSeq::new[u64](),
+        def_subtract: ChunkSeq::new[u8]()
     }
 }
 
@@ -395,7 +421,7 @@ fn parse(inout g: Graph, in ck: Ck, e: u32, depth: u64, top: bool, live: bool) -
                 return inner;
             }
         }
-        let node = atom_node(inout g, in ck, ATOM_NAME, ex.x, site, NONE32);
+        let node = atom_node(inout g, in ck, ATOM_NAME, ex.x, site, e);
         if node == NONE64 {
             return bad();
         }
@@ -413,7 +439,11 @@ fn parse(inout g: Graph, in ck: Ck, e: u32, depth: u64, top: bool, live: bool) -
         if l.node == 0 && ex.y == B_ADD {
             return shifted(r, l.off, false);
         }
-        return opaque(inout g, in ck, e, live);
+        let sum = opaque(inout g, in ck, e, live);
+        if sum.ok {
+            define(inout g, sum.node, l, r, ex.y == B_SUB);
+        }
+        return sum;
     }
     if ex.kind == E_BINARY || ex.kind == E_FIELD {
         return opaque(inout g, in ck, e, live);
@@ -447,6 +477,24 @@ fn parse(inout g: Graph, in ck: Ck, e: u32, depth: u64, top: bool, live: bool) -
         return shifted(l, r.off, !adds);
     }
     bad()
+}
+
+// Notes that the opaque node `s` is `l + r`, or `l - r` when `subtract`.
+fn define(inout g: Graph, s: u64, l: Lin, r: Lin, subtract: bool) {
+    for i in 0..g.def_nodes.len() {
+        if u64_at(in g.def_nodes, i) == s {
+            return;
+        }
+    }
+    if g.def_nodes.len() >= MAX_VARS {
+        return;
+    }
+    g.def_nodes.push(s);
+    g.def_left_nodes.push(l.node);
+    g.def_left_offs.push(l.off);
+    g.def_right_nodes.push(r.node);
+    g.def_right_offs.push(r.off);
+    g.def_subtract.push(if subtract { 1 } else { 0 });
 }
 
 // The edge for `l - r <= k` (`k` biased).
@@ -667,6 +715,142 @@ fn proves_le(in g: Graph, l: Lin, r: Lin) -> bool {
     negative_cycle(in g, true, l.node, r.node, w)
 }
 
+// The signed value of a biased offset or weight, as a two's complement word.
+fn signed(biased: u64) -> u64 {
+    biased -% BIAS
+}
+
+// A two's complement word for `-value`.
+fn negate_word(value: u64) -> u64 {
+    0u64 -% value
+}
+
+// Appends the row `ca * x_a + cb * x_b + cc * x_c <= bound` over the `columns`
+// nodes of the graph. Node 0, the constant, has no column; a node named twice
+// adds its coefficients.
+fn push_row(
+    inout rows: ChunkSeq[u64],
+    inout bounds: ChunkSeq[u64],
+    columns: u64,
+    node_a: u64,
+    ca: u64,
+    node_b: u64,
+    cb: u64,
+    node_c: u64,
+    cc: u64,
+    bound: u64
+) {
+    let first = rows.len();
+    for i in 0..columns {
+        rows.push(0);
+    }
+    add_term(inout rows, first, node_a, ca);
+    add_term(inout rows, first, node_b, cb);
+    add_term(inout rows, first, node_c, cc);
+    bounds.push(bound);
+}
+
+fn add_term(inout rows: ChunkSeq[u64], first: u64, node: u64, coefficient: u64) {
+    if node != 0 {
+        let slot = first +% (node -% 1);
+        let sum = u64_at(in rows, slot) +% coefficient;
+        let written = rows.try_set(slot, sum);
+    }
+}
+
+// Whether the node `i` (0-based) is never negative: a length, or an unsigned
+// name or sum.
+fn never_negative(in g: Graph, in ck: Ck, i: u64) -> bool {
+    if u8_at(in g.kinds, i) == ATOM_LEN {
+        return true;
+    }
+    let shape = u32_at(in g.shapes, i);
+    if shape == NONE32 {
+        return false;
+    }
+    let ty = ex_type(in ck, shape);
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named && ck.ctx.world.k.is_unsigned(node.name)
+}
+
+// Whether `l <= r` follows from the graph's facts read as exact integers,
+// the definitions of the sums and differences the graph kept opaque, and the
+// facts that lengths and unsigned values are not negative. `big_lia` finds
+// and replays the Farkas conflict of the negated goal `l - r >= 1`.
+fn lia_proves_le(in g: Graph, in ck: Ck, l: Lin, r: Lin) -> bool {
+    if !l.ok || !r.ok {
+        return false;
+    }
+    let columns = g.syms.len();
+    if columns == 0 {
+        return false;
+    }
+    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bounds: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let minus_one = negate_word(1);
+    for e in 0..g.from.len() {
+        push_row(
+            inout rows,
+            inout bounds,
+            columns,
+            u64_at(in g.to, e),
+            1,
+            u64_at(in g.from, e),
+            minus_one,
+            0,
+            0,
+            signed(u64_at(in g.weight, e))
+        );
+    }
+    for i in 0..columns {
+        if never_negative(in g, in ck, i) {
+            push_row(inout rows, inout bounds, columns, i +% 1, minus_one, 0, 0, 0, 0, 0);
+        }
+    }
+    for i in 0..g.def_nodes.len() {
+        let s = u64_at(in g.def_nodes, i);
+        let ln = u64_at(in g.def_left_nodes, i);
+        let rn = u64_at(in g.def_right_nodes, i);
+        let lo = signed(u64_at(in g.def_left_offs, i));
+        let ro = signed(u64_at(in g.def_right_offs, i));
+        let subtract = u8_at(in g.def_subtract, i) != 0;
+        // s = (ln + lo) + sign * (rn + ro), so s - ln - sign * rn = constant.
+        let sign = if subtract { minus_one } else { 1 };
+        let constant = if subtract { lo -% ro } else { lo +% ro };
+        let right = negate_word(sign);
+        push_row(inout rows, inout bounds, columns, s, 1, ln, minus_one, rn, right, constant);
+        push_row(
+            inout rows,
+            inout bounds,
+            columns,
+            s,
+            minus_one,
+            ln,
+            1,
+            rn,
+            sign,
+            negate_word(constant)
+        );
+    }
+    // The negated goal: l - r >= 1, that is r - l <= (l.off - r.off) - 1.
+    push_row(
+        inout rows,
+        inout bounds,
+        columns,
+        r.node,
+        1,
+        l.node,
+        minus_one,
+        0,
+        0,
+        (signed(l.off) -% signed(r.off)) -% 1
+    );
+    has_conflict_words(columns, in rows, in bounds, LIA_BUDGET, LIA_KERNEL_BUDGET)
+}
+
 // Whether an expression of the call is a call no term consumed: it may
 // change a bound.
 fn foreign_call(in g: Graph, in ck: Ck, call: Ex) -> bool {
@@ -799,7 +983,10 @@ pub fn disjoint_intervals(in ck: Ck, call: Ex, a_lo: u32, a_hi: u32, b_lo: u32, 
     if second_wrapped {
         le_edge(inout g, blo, bhi, BIAS);
     }
-    proves_le(in g, ahi, blo) || proves_le(in g, bhi, alo)
+    proves_le(in g, ahi, blo)
+        || proves_le(in g, bhi, alo)
+        || lia_proves_le(in g, in ck, ahi, blo)
+        || lia_proves_le(in g, in ck, bhi, alo)
 }
 
 // Whether the facts say `a != b`: some `l != r` fact with the same
@@ -864,4 +1051,6 @@ pub fn distinct_indices(in ck: Ck, call: Ex, a: u32, b: u32) -> bool {
     proves_le(in g, next_left, right)
         || proves_le(in g, next_right, left)
         || known_different(in g, left, right)
+        || lia_proves_le(in g, in ck, next_left, right)
+        || lia_proves_le(in g, in ck, next_right, left)
 }
