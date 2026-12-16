@@ -17,9 +17,9 @@ reader. It validates the complete document before returning the version,
 consistent snapshot flag and expiry text. Reading these fields alone
 does not authenticate the root.
 
-With `vesper-root-time`, the public root reader and version queries first
-parse expiry in Vesper. They support basic and extended dates with four-digit
-or signed six-digit years,
+With `vesper-root-time`, public root, timestamp, snapshot and targets readers
+and root version queries first parse expiry in Vesper. They support basic and
+extended dates with four-digit or signed six-digit years,
 hour-only or minute-precision times, optional seconds with up to nine
 fractional digits, and compact or colon-separated offsets. Public offsets
 accept seconds and round their fractional part to the nearest second,
