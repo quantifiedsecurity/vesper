@@ -108,6 +108,7 @@ use self::modal_check::{check_modal};
 use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destinations};
 use self::refinements::{check_refinements};
 use self::refine_surface::{refine_surface};
+use self::type_alias::{ALIAS_ERROR_CODE, ALIAS_RELATED, AliasExpansion, expand_type_aliases};
 use self::fission::{Fission, elaborate, fission_message};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
 use self::builtin_prelude::{
@@ -389,6 +390,9 @@ const REASON_EARLY_TRY: Str = "early-try";
 const REASON_STRUCT_UPDATE: Str = "struct-update";
 const REASON_CLEAN: Str = "post-checks";
 const REASON_UNKNOWN_TYPE: Str = "type-validity";
+// A type alias Rust rejects (E0221: a cycle, a wrong argument count, a name
+// two declarations share) or that `expand_type_aliases` does not model.
+const REASON_TYPE_ALIAS: Str = "type-alias";
 const REASON_FROZEN: Str = "frozen-binding";
 const REASON_ATOMICS: Str = "atomics";
 const REASON_STR_SLICE: Str = "str-slice";
@@ -4322,6 +4326,35 @@ fn checked_core(
     scan_len: u64,
     inout d: Diags
 ) -> ChunkSeq[u8] {
+    // Rust expands transparent aliases before it checks anything else.
+    if a.type_aliases.len() != 0 {
+        return match expand_type_aliases(in a) {
+            AliasExpansion::AliasExpanded(expanded) =>
+                checked_core(in source, in expanded, standalone, builtin_from, scan_len, inout d),
+            AliasExpansion::AliasRejected(rejection) => {
+                let mut row = new_diag(
+                    inout d,
+                    in ALIAS_ERROR_CODE.as_bytes(),
+                    in rejection.message.as_slice(),
+                    rejection.start,
+                    rejection.end
+                );
+                if rejection.related_end != 0 {
+                    let (la, lb) = add_text(inout d, in ALIAS_RELATED.as_bytes());
+                    d.rels.push(Rel {
+                        start: rejection.related_start,
+                        end: rejection.related_end,
+                        a: la,
+                        b: lb
+                    });
+                    row.rel_n = 1;
+                }
+                d.rows.push(row);
+                ChunkSeq::new[u8]()
+            },
+            AliasExpansion::AliasUnmodeled => reason_text(in REASON_TYPE_ALIAS),
+        };
+    }
     if has_contracts(in a) {
         let mut scratch = String::new();
         let mut prepared = ast_clone_in_heap(in a, inout scratch);

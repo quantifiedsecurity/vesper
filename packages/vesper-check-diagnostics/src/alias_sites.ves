@@ -1,0 +1,405 @@
+// The places a module writes a type, in the order Rust's alias expansion
+// visits them (`type_aliases::expand`'s `item`, `function` and the
+// `walk_function_spans` walker of src/pact_frontend.rs), each with the span
+// Rust names for a fault there and the generic parameters in scope. A
+// generic parameter hides an alias of the same name, so the expansion needs
+// the scope; the order and span let it answer Rust's first E0221 row.
+
+use @vesper/ast::{
+    Ast, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_TUPLE, EX_UNARY, EX_BINARY, ExprNode, item_at,
+    list_at, list_len, none
+};
+use @vesper/ast::generators::{
+    EX_ASSIGN, EX_BREAK, EX_CLOSURE, EX_FOR, EX_HANDLE, EX_INDEX, EX_LOOP, EX_MATCH, EX_RANGE,
+    EX_RETURN, EX_STRUCT, EX_TRY
+};
+use @vesper/ast::{arg_at, effect_node_at, effects_at, expr_at, fn_node_at, param_at, stmt_at};
+use @vesper/ast::{TYPE_NAMED, adt_at, field_at, type_at, variant_at};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper/check-data::util::{n32, u32_at};
+use @vesper/check-collect::{name_text};
+
+// What a site's root names.
+pub const SITE_TYPE: u8 = 0;
+pub const SITE_EFFECTS: u8 = 1;
+
+// `ItemNode::kind` of each item.
+const ITEM_ADT: u8 = 1;
+const ITEM_FUNCTION: u8 = 2;
+const ITEM_EFFECT: u8 = 3;
+const ITEM_IMPL: u8 = 4;
+const ITEM_TRAIT: u8 = 5;
+const ITEM_CONFORMANCE: u8 = 6;
+
+// `StmtNode::kind` of a `let`.
+const STMT_LET: u8 = 1;
+
+// The most expression nesting the walk follows.
+const MAX_EXPR_DEPTH: u64 = 4096;
+
+// Words of a struct literal's or a match's list: a name or pattern, then an
+// expression.
+const PAIR_WORDS: u64 = 2;
+
+pub struct Sites {
+    // A type node (SITE_TYPE) or an effects row (SITE_EFFECTS).
+    root: ChunkSeq[u32],
+    kind: ChunkSeq[u8],
+    start: ChunkSeq[u32],
+    end: ChunkSeq[u32],
+    // The generic parameters in scope: `pool[scope_first..+scope_len]`.
+    scope_first: ChunkSeq[u32],
+    scope_len: ChunkSeq[u32],
+    pool: ChunkSeq[u32],
+    cur_first: u32,
+    cur_len: u32,
+    // Whether the walk gave up on a module (expressions nested too deep).
+    overflow: bool
+}
+
+fn sites_new() -> Sites {
+    Sites {
+        root: ChunkSeq::new[u32](),
+        kind: ChunkSeq::new[u8](),
+        start: ChunkSeq::new[u32](),
+        end: ChunkSeq::new[u32](),
+        scope_first: ChunkSeq::new[u32](),
+        scope_len: ChunkSeq::new[u32](),
+        pool: ChunkSeq::new[u32](),
+        cur_first: 0,
+        cur_len: 0,
+        overflow: false
+    }
+}
+
+// The names of the generics of `list`, appended to the scope being built.
+fn push_generics(in a: Ast, list: u32, inout names: ChunkSeq[u32]) {
+    for i in 0..list_len(in a, list) {
+        if let Option::Some(g) = a.generics.at(widen_u64(list_at(in a, list, i))) {
+            names.push(g.name);
+        }
+    }
+}
+
+// Make `names` the scope of the sites that follow.
+fn open_scope(inout s: Sites, in names: ChunkSeq[u32]) {
+    s.cur_first = n32(s.pool.len());
+    s.cur_len = n32(names.len());
+    for i in 0..names.len() {
+        s.pool.push(u32_at(in names, i));
+    }
+}
+
+fn add(inout s: Sites, root: u32, kind: u8, start: u32, end: u32) {
+    if root == none() {
+        return;
+    }
+    s.root.push(root);
+    s.kind.push(kind);
+    s.start.push(start);
+    s.end.push(end);
+    s.scope_first.push(s.cur_first);
+    s.scope_len.push(s.cur_len);
+}
+
+fn add_type(inout s: Sites, t: u32, start: u32, end: u32) {
+    add(inout s, t, SITE_TYPE, start, end);
+}
+
+fn add_types(inout s: Sites, in a: Ast, list: u32, start: u32, end: u32) {
+    for i in 0..list_len(in a, list) {
+        add_type(inout s, list_at(in a, list, i), start, end);
+    }
+}
+
+fn add_effects(inout s: Sites, in a: Ast, effects: u32, start: u32, end: u32) {
+    add(inout s, effects, SITE_EFFECTS, start, end);
+}
+
+// The arguments of an effect instance, each a type site.
+fn add_effect_args(inout s: Sites, in a: Ast, effect: u32, start: u32, end: u32) {
+    if effect != none() {
+        add_types(inout s, in a, effect_node_at(in a, effect).args, start, end);
+    }
+}
+
+fn walk_exprs(inout s: Sites, in a: Ast, list: u32, depth: u64) {
+    for i in 0..list_len(in a, list) {
+        walk_expr(inout s, in a, list_at(in a, list, i), depth);
+    }
+}
+
+// Rust's `walk_expr`: every type an expression writes, in source order.
+fn walk_expr(inout s: Sites, in a: Ast, e: u32, depth: u64) {
+    if e == none() {
+        return;
+    }
+    if depth >= MAX_EXPR_DEPTH {
+        s.overflow = true;
+        return;
+    }
+    let next = depth +% 1;
+    let n = expr_at(in a, e);
+    if n.kind == EX_TUPLE {
+        walk_exprs(inout s, in a, n.a, next);
+    } else if n.kind == EX_STRUCT {
+        for i in 0..(list_len(in a, n.b) / PAIR_WORDS) {
+            walk_expr(inout s, in a, list_at(in a, n.b, i *% PAIR_WORDS +% 1), next);
+        }
+    } else if n.kind == EX_BLOCK {
+        for i in 0..list_len(in a, n.a) {
+            let stmt = stmt_at(in a, list_at(in a, n.a, i));
+            if stmt.kind == STMT_LET {
+                // A `let` type is written at its value's span.
+                let value = expr_at(in a, stmt.value);
+                add_type(inout s, stmt.ty, value.start, value.end);
+            }
+            walk_expr(inout s, in a, stmt.value, next);
+        }
+        walk_expr(inout s, in a, n.b, next);
+    } else if n.kind == EX_CALL {
+        walk_expr(inout s, in a, n.a, next);
+        add_types(inout s, in a, n.b, n.start, n.end);
+        for i in 0..list_len(in a, n.c) {
+            walk_expr(inout s, in a, arg_at(in a, list_at(in a, n.c, i)).expr, next);
+        }
+    } else if n.kind == EX_FIELD || n.kind == EX_TRY {
+        walk_expr(inout s, in a, n.a, next);
+    } else if n.kind == EX_UNARY {
+        walk_expr(inout s, in a, n.b, next);
+    } else if n.kind == EX_INDEX {
+        walk_expr(inout s, in a, n.a, next);
+        walk_expr(inout s, in a, n.b, next);
+    } else if n.kind == EX_BINARY || n.kind == EX_ASSIGN {
+        walk_expr(inout s, in a, n.b, next);
+        walk_expr(inout s, in a, n.c, next);
+    } else if n.kind == EX_IF {
+        walk_expr(inout s, in a, n.a, next);
+        walk_expr(inout s, in a, n.b, next);
+        walk_expr(inout s, in a, n.c, next);
+    } else if n.kind == EX_MATCH {
+        walk_expr(inout s, in a, n.a, next);
+        for i in 0..(list_len(in a, n.b) / PAIR_WORDS) {
+            walk_expr(inout s, in a, list_at(in a, n.b, i *% PAIR_WORDS +% 1), next);
+        }
+    } else if n.kind == EX_CLOSURE {
+        for i in 0..list_len(in a, n.a) {
+            add_type(inout s, param_at(in a, list_at(in a, n.a, i)).ty, n.start, n.end);
+        }
+        add_type(inout s, n.c, n.start, n.end);
+        add_effects(inout s, in a, n.d, n.start, n.end);
+        walk_expr(inout s, in a, n.e, next);
+    } else if n.kind == EX_HANDLE {
+        add_effect_args(inout s, in a, n.a, n.start, n.end);
+        if n.b != none() {
+            walk_expr(inout s, in a, n.c, next);
+        }
+        walk_expr(inout s, in a, n.d, next);
+        for i in 0..list_len(in a, n.e) {
+            if let Option::Some(clause) = a.clauses.at(widen_u64(list_at(in a, n.e, i))) {
+                walk_expr(inout s, in a, clause.body, next);
+            }
+        }
+    } else if n.kind == EX_LOOP {
+        walk_expr(inout s, in a, n.a, next);
+    } else if n.kind == EX_FOR {
+        walk_expr(inout s, in a, n.b, next);
+        walk_expr(inout s, in a, n.c, next);
+    } else if n.kind == EX_RANGE {
+        walk_expr(inout s, in a, n.a, next);
+        walk_expr(inout s, in a, n.b, next);
+    } else if n.kind == EX_BREAK || n.kind == EX_RETURN {
+        walk_expr(inout s, in a, n.a, next);
+    }
+}
+
+// Rust's `walk_function_spans`: each parameter at its own span, then the
+// result and the effect row at the function's, then the body. The scope is
+// `inherited` plus the function's generics.
+fn walk_function(inout s: Sites, in a: Ast, id: u32, in inherited: ChunkSeq[u32]) {
+    let f = fn_node_at(in a, id);
+    let mut names = ChunkSeq::new[u32]();
+    for i in 0..inherited.len() {
+        names.push(u32_at(in inherited, i));
+    }
+    push_generics(in a, f.generics, inout names);
+    open_scope(inout s, in names);
+    for i in 0..list_len(in a, f.params) {
+        let p = param_at(in a, list_at(in a, f.params, i));
+        add_type(inout s, p.ty, p.start, p.end);
+    }
+    add_type(inout s, f.result, f.start, f.end);
+    add_effects(inout s, in a, f.effects, f.start, f.end);
+    walk_expr(inout s, in a, f.body, 0);
+}
+
+fn walk_functions(inout s: Sites, in a: Ast, list: u32, in inherited: ChunkSeq[u32]) {
+    for i in 0..list_len(in a, list) {
+        walk_function(inout s, in a, list_at(in a, list, i), in inherited);
+    }
+}
+
+// The trait reference `id`'s arguments, at its own span.
+fn walk_trait_ref(inout s: Sites, in a: Ast, id: u32) {
+    if let Option::Some(r) = a.trait_refs.at(widen_u64(id)) {
+        add_types(inout s, in a, r.args, r.start, r.end);
+    }
+}
+
+fn walk_item(inout s: Sites, in a: Ast, kind: u8, node: u32) {
+    let none_names = ChunkSeq::new[u32]();
+    if kind == ITEM_ADT {
+        let adt = adt_at(in a, node);
+        let mut names = ChunkSeq::new[u32]();
+        push_generics(in a, adt.generics, inout names);
+        open_scope(inout s, in names);
+        for v in 0..list_len(in a, adt.variants) {
+            let variant = variant_at(in a, list_at(in a, adt.variants, v));
+            for f in 0..list_len(in a, variant.fields) {
+                add_type(
+                    inout s,
+                    field_at(in a, list_at(in a, variant.fields, f)).ty,
+                    adt.start,
+                    adt.end
+                );
+            }
+        }
+    } else if kind == ITEM_FUNCTION {
+        walk_function(inout s, in a, node, in none_names);
+    } else if kind == ITEM_EFFECT {
+        if let Option::Some(decl) = a.effect_decls.at(widen_u64(node)) {
+            let mut names = ChunkSeq::new[u32]();
+            push_generics(in a, decl.generics, inout names);
+            walk_functions(inout s, in a, decl.ops, in names);
+        }
+    } else if kind == ITEM_IMPL {
+        if let Option::Some(block) = a.impls.at(widen_u64(node)) {
+            let mut names = ChunkSeq::new[u32]();
+            push_generics(in a, block.generics, inout names);
+            open_scope(inout s, in names);
+            // The impl's type is written at its first method's span.
+            let first = if list_len(in a, block.methods) == 0 {
+                fn_node_at(in a, none())
+            } else {
+                fn_node_at(in a, list_at(in a, block.methods, 0))
+            };
+            add_type(inout s, block.ty, first.start, first.end);
+            walk_functions(inout s, in a, block.methods, in names);
+        }
+    } else if kind == ITEM_TRAIT {
+        if let Option::Some(decl) = a.traits.at(widen_u64(node)) {
+            let mut names = ChunkSeq::new[u32]();
+            push_generics(in a, decl.generics, inout names);
+            walk_functions(inout s, in a, decl.methods, in names);
+        }
+    } else if kind == ITEM_CONFORMANCE {
+        if let Option::Some(conf) = a.confs.at(widen_u64(node)) {
+            let mut names = ChunkSeq::new[u32]();
+            push_generics(in a, conf.generics, inout names);
+            open_scope(inout s, in names);
+            add_type(inout s, conf.self_ty, conf.start, conf.end);
+            walk_trait_ref(inout s, in a, conf.trait_ref);
+            for i in 0..list_len(in a, conf.wheres) {
+                if let Option::Some(clause) = a.wheres
+                    .at(widen_u64(list_at(in a, conf.wheres, i)))
+                {
+                    add_type(inout s, clause.ty, clause.start, clause.end);
+                    walk_trait_ref(inout s, in a, clause.trait_ref);
+                }
+            }
+            for i in 0..list_len(in a, conf.assoc) {
+                if let Option::Some(bind) = a.assoc_binds
+                    .at(widen_u64(list_at(in a, conf.assoc, i)))
+                {
+                    add_type(inout s, bind.ty, bind.start, bind.end);
+                }
+            }
+            walk_functions(inout s, in a, conf.methods, in names);
+        }
+    }
+}
+
+// The generic parameters a trait bound's owner declares (Rust's
+// `generic_scopes`): a function `f`, a method `Type::m` (the impl's then the
+// method's) or a type `Type`. The last declaration of the name wins.
+fn owner_scope(in a: Ast, owner: u32) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
+    if owner == none() {
+        return names;
+    }
+    let text = name_text(in a, owner);
+    for i in 0..a.m_items.len() {
+        let item = item_at(in a, widen_u64(a.m_items.try_get(i).unwrap_or(none())));
+        let mut found = ChunkSeq::new[u32]();
+        let mut hit = false;
+        if item.kind == ITEM_FUNCTION {
+            let f = fn_node_at(in a, item.node);
+            if f.name != none() && name_text(in a, f.name).as_str() == text.as_str() {
+                push_generics(in a, f.generics, inout found);
+                hit = true;
+            }
+        } else if item.kind == ITEM_ADT {
+            let adt = adt_at(in a, item.node);
+            if adt.name != none() && name_text(in a, adt.name).as_str() == text.as_str() {
+                push_generics(in a, adt.generics, inout found);
+                hit = true;
+            }
+        } else if item.kind == ITEM_IMPL {
+            if let Option::Some(block) = a.impls.at(widen_u64(item.node)) {
+                let ty = type_at(in a, block.ty);
+                for m in 0..list_len(in a, block.methods) {
+                    let f = fn_node_at(in a, list_at(in a, block.methods, m));
+                    if ty.kind == TYPE_NAMED && ty.a != none() && f.name != none() {
+                        let mut full = ChunkSeq::new[u8]();
+                        full.extend(in name_text(in a, ty.a).as_str().as_bytes());
+                        full.extend(in "::".as_bytes());
+                        full.extend(in name_text(in a, f.name).as_str().as_bytes());
+                        if same_text(in full, text.as_str().as_bytes()) {
+                            found = ChunkSeq::new[u32]();
+                            push_generics(in a, block.generics, inout found);
+                            push_generics(in a, f.generics, inout found);
+                            hit = true;
+                        }
+                    }
+                }
+            }
+        }
+        if hit {
+            names = found;
+        }
+    }
+    names
+}
+
+fn same_text(in left: ChunkSeq[u8], in right: Slice[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        if left.try_get(i) != right.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Every type site of `a`, in Rust's order, then the trait bounds' arguments.
+pub fn collect_sites(in a: Ast) -> Sites {
+    let mut s = sites_new();
+    for i in 0..a.m_items.len() {
+        let item = item_at(in a, widen_u64(a.m_items.try_get(i).unwrap_or(none())));
+        walk_item(inout s, in a, item.kind, item.node);
+    }
+    for i in 0..a.m_bounds.len() {
+        if let Option::Some(bound) = a.bounds
+            .at(widen_u64(a.m_bounds.try_get(i).unwrap_or(none())))
+        {
+            if let Option::Some(r) = a.trait_refs.at(widen_u64(bound.trait_ref)) {
+                let names = owner_scope(in a, bound.owner);
+                open_scope(inout s, in names);
+                add_types(inout s, in a, r.args, r.start, r.end);
+            }
+        }
+    }
+    s
+}
