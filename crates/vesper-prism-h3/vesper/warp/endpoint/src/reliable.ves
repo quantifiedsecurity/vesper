@@ -1,0 +1,147 @@
+// Generic reliable streams. The caller supplies a fixed protocol name,
+// independently of the peer. The HTTP/3 entry point always requires h3.
+use self::{Endpoint, EndpointConfig, CloseReason, ORIGINAL_PATH, NS_PER_MS};
+use @vesper/warp-tls::{Phase, quic_tls_one_rtt, mux_handshake_done};
+use @vesper/warp-tls::route::initial_route;
+use @vesper/warp-tls::update::KEY_UPDATE_INTERVAL;
+use @vesper/warp-tls::params::params_decode;
+use @vesper/prism-h3-warp::{local_credit, packet_io_new, packet_io_pending, packet_idle};
+use @vesper/prism-h3-warp::streams::authenticated_streams_for;
+use @vesper/crypto::CryptoError;
+use @vesper/warp-tls::{QuicTls, HandshakeError};
+use @vesper/warp-tls::channel::{Channel, Progress};
+use @vesper/warp-tls::params::TransportParameterError;
+use @vesper/warp-tls::recovery::{RecoveryError, recovery_inherit};
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp::FrameErr;
+use @vesper/prism-h3-warp::streams::WarpError;
+
+pub fn attach(
+    in protocol: Slice[u8],
+    inout state: QuicTls,
+    in local: Slice[u8],
+    in source: Slice[u8],
+    in destination: Slice[u8],
+    config: EndpointConfig,
+    now_ns: u64
+) -> Endpoint eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HandshakeError],
+    Fail[TransportParameterError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[RouteError],
+    Fail[WarpError]
+] {
+    let p = params_decode(in local, state.server);
+    let mut streams = authenticated_streams_for(
+        in protocol,
+        in state,
+        local_credit(p),
+        config.slots
+    );
+    streams.local_datagram = p.max_datagram_frame_size;
+    streams.track_delivery = true;
+    let delay = p.max_ack_delay_ms *% NS_PER_MS;
+    let exp = wrapping_u8(p.ack_delay_exponent);
+    let mut io = if state.phase == Phase::Confirmed {
+        state.opened_stream = true;
+        packet_io_new(
+            in state,
+            in source,
+            in destination,
+            config.mtu,
+            delay,
+            exp,
+            config.initial_rtt_ns,
+            config.history
+        )
+    } else {
+        packet_io_pending(
+            in state,
+            in source,
+            in destination,
+            config.mtu,
+            delay,
+            exp,
+            config.initial_rtt_ns,
+            config.history
+        )
+    };
+    if !packet_idle(inout io, in state, in local, now_ns)
+        || (state.server && !mux_handshake_done(inout io.path, in state))
+    {
+        Fail::raise(WarpError::InvalidBudget);
+    }
+    let route = initial_route(in state, in local, ORIGINAL_PATH);
+    let keys = quic_tls_one_rtt(inout state, config.key_id, config.retire_window_ns);
+    Endpoint {
+        update_interval: KEY_UPDATE_INTERVAL,
+        token_issued: false,
+        reason: CloseReason::Active,
+        confirmed: state.phase == Phase::Confirmed,
+        unconfirmed_writes: false,
+        streams,
+        route,
+        io,
+        keys,
+        now_ns,
+        datagram: ChunkSeq::new[u8](),
+        queued: false,
+        incoming: 0
+    }
+}
+
+pub fn attach_for(
+    in protocol: Slice[u8],
+    inout c.{attached, events, early_active, progress, path, installed, source, peer}: Channel,
+    inout tls: QuicTls,
+    in local: Slice[u8],
+    config: EndpointConfig,
+    now_ns: u64
+) -> Endpoint eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HandshakeError],
+    Fail[TransportParameterError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[RouteError],
+    Fail[WarpError]
+] {
+    let expected = if tls.server {
+        Progress::ChannelDone
+    } else {
+        Progress::AttachApplication
+    };
+    if c.attached
+        || c.early_active
+        || c.progress != expected
+        || c.path.server != tls.server
+        || !c.installed
+    {
+        Fail::raise(WarpError::WrongProtocol);
+    }
+    let mut e = attach(
+        in protocol,
+        inout tls,
+        in local,
+        in c.source.as_slice(),
+        in c.peer.as_slice(),
+        config,
+        now_ns
+    );
+    swap(inout c.events, inout e.route.events);
+    c.attached = true;
+    if e.confirmed {
+        recovery_inherit(inout e.io.path.recovery, in c.path.recovery, now_ns);
+    }
+    e
+}

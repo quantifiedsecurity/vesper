@@ -1,0 +1,168 @@
+// One VCS1 stream carries one (channel, source, destination) direction.
+// Keep at most one staged frame. Warp flow-control stalls can split a
+// header or body at any byte without replaying the monitor transition.
+use @vesper/chorus::session::{Mon, EpSendStatus, mon_role_id, mon_ep_send};
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-endpoint::{Endpoint, endpoint_open, endpoint_write, endpoint_finish};
+
+pub const MAGIC: Str = "VCS1";
+pub const CHANNEL_AT: u64 = 4;
+pub const SOURCE_AT: u64 = 12;
+pub const DESTINATION_AT: u64 = 14;
+pub const HEADER_LEN: u64 = 16;
+pub const FRAME: u8 = 1;
+pub const ABANDON: u8 = 2;
+pub const SEQUENCE_LEN: u64 = 8;
+pub const BODY_PREFIX: u64 = 4;
+pub const NAME_LIMIT: u64 = 64;
+pub const BODY_LIMIT: u64 = 16777216;
+pub const ERR_MALFORMED: u64 = 0x56430001;
+
+pub copy struct Direction {
+    channel: u64,
+    source: u16,
+    destination: u16
+}
+
+pub struct Writer {
+    key: Direction,
+    id: u64,
+    limit: u64,
+    pending: ChunkSeq[u8],
+    at: u64,
+    staged: bool,
+    closing: bool,
+    finished: bool
+}
+
+pub copy enum Status {
+    Queued,
+    Busy,
+    WriterClosed,
+    OversizeRecord,
+    WrongRole,
+    ProtocolViolation
+}
+
+pub copy enum ConfigError {
+    BadDirection,
+    BadLimit
+}
+
+pub fn validate_limit(limit: u64) eff [Fail[ConfigError]] {
+    if limit == 0 || limit > BODY_LIMIT {
+        Fail::raise(ConfigError::BadLimit);
+    }
+}
+
+fn header(inout dst: Slice[u8], key: Direction) {
+    let _ = dst.try_write_u64_be(CHANNEL_AT, key.channel);
+    let _ = dst.try_write_u16_be(SOURCE_AT, key.source);
+    let _ = dst.try_write_u16_be(DESTINATION_AT, key.destination);
+}
+
+fn sequence(inout dst: Slice[u8], at: u64, seq: u64) {
+    let _ = dst.try_write_u64_be(at, seq);
+}
+
+fn length(inout dst: Slice[u8], at: u64, len: u64) {
+    let _ = dst.try_write_u32_be(at, wrapping_u32(len));
+}
+
+pub fn open(
+    inout e: Endpoint,
+    key: Direction,
+    limit: u64
+) -> Writer eff [Fail[TransportError], Fail[ConfigError]] {
+    validate_limit(limit);
+    if key.source == key.destination {
+        Fail::raise(ConfigError::BadDirection);
+    }
+    let id = endpoint_open(inout e, true);
+    let mut pending = ChunkSeq::new[u8]();
+    pending.extend(in MAGIC.as_bytes());
+    pending.resize(HEADER_LEN, 0);
+    header(inout pending.as_slice_mut(), key);
+    Writer { key, id, limit, pending, at: 0, staged: false, closing: false, finished: false }
+}
+
+fn append_name(inout dst: ChunkSeq[u8], in name: Str) {
+    dst.push(wrapping_u8(name.as_bytes().len()));
+    dst.extend(in name.as_bytes());
+}
+
+fn stage(inout w: Writer, seq: u64, in label: Str, in ty: Str, in body: Slice[u8]) {
+    w.pending.push(FRAME);
+    let seq_at = w.pending.len();
+    w.pending.resize(seq_at +% SEQUENCE_LEN, 0);
+    sequence(inout w.pending.as_slice_mut(), seq_at, seq);
+    append_name(inout w.pending, in label);
+    append_name(inout w.pending, in ty);
+    let len_at = w.pending.len();
+    w.pending.resize(len_at +% BODY_PREFIX, 0);
+    length(inout w.pending.as_slice_mut(), len_at, body.len());
+    w.pending.extend(in body);
+    w.staged = true;
+}
+
+pub fn send(
+    inout w: Writer,
+    inout m: Mon,
+    in peer: Str,
+    in label: Str,
+    in ty: Str,
+    in body: Slice[u8]
+) -> Status {
+    if w.closing {
+        return Status::WriterClosed;
+    }
+    if w.staged {
+        return Status::Busy;
+    }
+    if label.as_bytes().len() > NAME_LIMIT
+        || ty.as_bytes().len() > NAME_LIMIT
+        || body.len() > w.limit
+    {
+        return Status::OversizeRecord;
+    }
+    if m.ro.try_get(widen_u64(w.key.source)) != Option::Some(m.role_sym)
+        || mon_role_id(in m, in peer) != widen_u64(w.key.destination)
+    {
+        return Status::WrongRole;
+    }
+    let step = mon_ep_send(inout m, in peer, in label, in ty);
+    if step.status == EpSendStatus::NetClosed {
+        return Status::WriterClosed;
+    }
+    if step.status != EpSendStatus::Ok {
+        return Status::ProtocolViolation;
+    }
+    stage(inout w, step.seq, in label, in ty, in body);
+    Status::Queued
+}
+
+pub fn finish(inout w: Writer, abandon: bool) {
+    if !w.closing && abandon {
+        w.pending.push(ABANDON);
+    }
+    w.closing = true;
+}
+
+pub fn flush(inout w: Writer, inout e: Endpoint) -> bool eff [Fail[TransportError]] {
+    let end = w.pending.len();
+    if w.at < end {
+        let n = endpoint_write(inout e, w.id, in w.pending[w.at..end]);
+        w.at = w.at +% n;
+        if w.at < end {
+            return false;
+        }
+        w.pending.clear();
+        w.at = 0;
+        w.staged = false;
+    }
+    if w.closing && !w.finished {
+        endpoint_finish(inout e, w.id);
+        w.finished = true;
+    }
+    true
+}

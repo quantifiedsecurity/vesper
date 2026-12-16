@@ -1,0 +1,227 @@
+// A single session channel on a dedicated unidirectional QUIC stream.
+// The live fixtures place each role on a distinct host, in role order.
+use @vesper/chorus::session::Auditor;
+use self::placement::VALUE_TYPE;
+use @vesper/chorus-warp::payload::{decode_unit, decode_u64, decode_string};
+use @vesper/chorus-warp::control::{RemoteWriter, open_remote, finish_remote, flush_remote};
+use @vesper/chorus-warp::mail::{MailStatus, MailError, Message, Inbox, inbox, placement};
+use @vesper/chorus-warp::receiver::{Receiver, receiver, occupied, try_recv};
+use @vesper/chorus-warp::monitored::{BoundSession, poll, send};
+use @vesper/chorus-warp::mesh::{Mesh, turn};
+use @vesper/chorus-warp::network::NetworkError;
+use @vesper/chorus-warp::link::LinkError;
+use @vesper/chorus-warp::wire::{Direction, Status, ConfigError};
+use @vesper/crypto::CryptoError;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::WarpError;
+
+pub const TURN_LIMIT: u32 = 10000;
+const INBOX_SLOTS: u64 = 1;
+
+pub struct Pipe {
+    writer: RemoteWriter,
+    reader: Receiver,
+    queue: Inbox
+}
+
+pub fn pipe(
+    inout mesh: Mesh,
+    channel: u64,
+    src: u32,
+    dst: u32
+) -> Pipe eff [Fail[NetworkError], Fail[MailError], Fail[TransportError], Fail[ConfigError]] {
+    let mut cfg = self::mailbox::config();
+    cfg.nodes = mesh.nodes;
+    cfg.max_wait_steps = TURN_LIMIT;
+    let mut hosts = ChunkSeq::new[u32]();
+    for i in 0..mesh.nodes {
+        hosts.push(i);
+    }
+    let p = placement(cfg, dst, in hosts.as_slice());
+    let key = Direction { channel, source: wrapping_u16(src), destination: wrapping_u16(dst) };
+    let queue = inbox(in p, key, INBOX_SLOTS);
+    let writer = open_remote(inout mesh, src, dst, key, cfg.max_body);
+    let reader = receiver(inout mesh, in queue);
+    Pipe { writer, reader, queue }
+}
+
+fn equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_name(in observed: Str, in expected: Str) -> bool {
+    equal(in observed.as_bytes(), in expected.as_bytes())
+}
+
+fn same_text(in text: Str, in bytes: Slice[u8]) -> bool {
+    equal(in text.as_bytes(), in bytes)
+}
+
+// The scenarios here use the three standard Chorus message codecs.
+// The Slot payload is also a UTF-8 string.
+fn decoded(
+    inout dest: BoundSession,
+    inout audit: Auditor,
+    in msg: Message,
+    in ty: Str,
+    in bytes: Slice[u8]
+) -> bool {
+    if same_name(in ty, in "") {
+        return match decode_unit(inout dest, inout audit, in msg) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        };
+    }
+    if same_name(in ty, in VALUE_TYPE) {
+        return match decode_u64(inout dest, inout audit, in msg) {
+            Result::Ok(value) => bytes.try_read_u64_be(0) == Option::Some(value),
+            Result::Err(_) => false,
+        };
+    }
+    match decode_string(inout dest, inout audit, in msg) {
+        Result::Ok(text) => same_text(in text.as_str(), in bytes),
+        Result::Err(_) => false,
+    }
+}
+
+pub fn exchange(
+    inout mesh: Mesh,
+    inout audit: Auditor,
+    inout p: Pipe,
+    inout source: BoundSession,
+    in src: Str,
+    inout dest: BoundSession,
+    in dst: Str,
+    in label: Str,
+    in ty: Str,
+    in bytes: Slice[u8],
+    inout scratch: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    if send(
+        inout mesh,
+        inout source,
+        inout audit,
+        inout p.writer,
+        in dst,
+        in label,
+        in ty,
+        in bytes
+    )
+        != Status::Queued
+    {
+        return false;
+    }
+    for _ in 0..TURN_LIMIT {
+        let _ = flush_remote(inout mesh, inout p.writer);
+        if !turn(inout mesh) {
+            return false;
+        }
+        match poll(
+            inout mesh,
+            inout dest,
+            inout audit,
+            inout p.reader,
+            inout p.queue,
+            in src,
+            inout scratch
+        ) {
+            Result::Ok(msg) =>
+                return equal(in msg.body.as_slice(), in bytes)
+                    && same_name(in msg.label.as_str(), in label)
+                    && same_name(in msg.payload_type.as_str(), in ty)
+                    && decoded(inout dest, inout audit, in msg, in ty, in bytes),
+            Result::Err(status) => {
+                if status != MailStatus::NoMail {
+                    return false;
+                }
+            },
+        }
+    }
+    false
+}
+
+pub fn retire(
+    inout mesh: Mesh,
+    inout p: Pipe,
+    inout scratch: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    finish_remote(inout p.writer, false);
+    for _ in 0..TURN_LIMIT {
+        let flushed = flush_remote(inout mesh, inout p.writer);
+        if !turn(inout mesh) {
+            return false;
+        }
+        let empty = match try_recv(inout mesh, inout p.reader, inout p.queue, inout scratch) {
+            Result::Ok(_) => false,
+            Result::Err(status) => status == MailStatus::NoMail,
+        };
+        if !empty {
+            return false;
+        }
+        if flushed && occupied(in p.reader) == 0 {
+            return true;
+        }
+    }
+    false
+}

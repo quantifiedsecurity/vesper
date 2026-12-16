@@ -31,8 +31,8 @@ pub use @vesper/warp-tls::{
     quic_tls_peer_certificate
 };
 use @vesper/warp-tls::{
-    ConnectionPhase, HandshakeError, Phase, quic_tls_one_rtt, mux_capacity, mux_send, mux_connected,
-    mux_close, mux_offer, mux_datagram, mux_handshake_done
+    ConnectionPhase, HandshakeError, Phase, mux_capacity, mux_send, mux_connected, mux_close,
+    mux_offer, mux_datagram
 };
 pub use @vesper/warp-tls::admission::{
     Admission, admit_initial, admit_version, admit_retry, admit_parameters
@@ -50,7 +50,7 @@ pub use @vesper/warp-tls::resumption::Ticket;
 use @vesper/warp-tls::resumption::TicketError;
 use @vesper/warp-tls::{mux_ticket_ready, mux_issue_ticket, mux_take_ticket};
 use @vesper/warp-tls::route::{
-    Route, Routed, initial_route, route_issue, route_migrate, route_feedback, route_destination,
+    Route, Routed, route_issue, route_migrate, route_feedback, route_destination,
     route_stateless_reset, route_deadline, route_open, route_poll, route_preferred,
     route_preferred_path, route_event
 };
@@ -60,8 +60,8 @@ use @vesper/warp-tls::wire::WireError;
 use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::BufferError;
 use @vesper/warp::RecvErr;
-use @vesper/warp-tls::update::{OneRtt, close, initiate, permitted, retire, KEY_UPDATE_INTERVAL};
-use @vesper/warp-tls::params::{TransportParameterError, params_decode};
+use @vesper/warp-tls::update::{OneRtt, close, initiate, permitted, retire};
+use @vesper/warp-tls::params::{TransportParameterError};
 use @vesper/warp-tls::delivery::BbrStats;
 use @vesper/warp-tls::recovery::{RecoveryError, recovery_stats, recovery_inherit, recovery_bbr};
 use @vesper/warp-tls::space::{SpaceError, stale_packet};
@@ -72,15 +72,12 @@ pub use @vesper/crypto::ecdh_clear;
 use @vesper/crypto::CryptoError;
 use @vesper/prism-h3::int::min64;
 use @vesper/prism-h3::TransportError;
-use @vesper/prism-h3-warp::{
-    local_credit, packet_io_new, packet_io_pending, packet_confirm, packet_idle, packet_deadline,
-    packet_timeout
-};
+use @vesper/prism-h3-warp::{packet_confirm, packet_deadline, packet_timeout};
 use @vesper/prism-h3-warp::protected::PacketIo;
 use @vesper/prism-h3-warp::streams::{
-    WarpTransport, WarpError, authenticated_streams, warp_open, warp_accept, warp_control,
-    warp_read, warp_scheduled, warp_ack, warp_finish_checked, warp_receive_tagged, warp_known,
-    warp_reset, warp_stop, warp_priority, warp_stream_event
+    WarpTransport, WarpError, H3_ALPN, warp_open, warp_accept, warp_control, warp_read,
+    warp_scheduled, warp_ack, warp_finish_checked, warp_receive_tagged, warp_known, warp_reset,
+    warp_stop, warp_priority, warp_stream_event
 };
 
 pub const ORIGINAL_PATH: u64 = 0;
@@ -150,7 +147,15 @@ pub fn endpoint_attach(
     Fail[RouteError],
     Fail[WarpError]
 ] {
-    let mut e = attach(inout state, in local, in source, in destination, config, now_ns);
+    let mut e = self::reliable::attach(
+        in H3_ALPN.as_bytes(),
+        inout state,
+        in local,
+        in source,
+        in destination,
+        config,
+        now_ns
+    );
     notify(inout e.route.events, ConnectionEvent::HandshakeComplete);
     if e.confirmed {
         notify(inout e.route.events, ConnectionEvent::HandshakeConfirmed);
@@ -175,79 +180,6 @@ pub fn endpoint_stream_event(inout e: Endpoint) -> Option[StreamEvent] {
 
 pub fn endpoint_dropped_stream_events(in e: Endpoint) -> u64 {
     e.streams.events_dropped
-}
-
-fn attach(
-    inout state: QuicTls,
-    in local: Slice[u8],
-    in source: Slice[u8],
-    in destination: Slice[u8],
-    config: EndpointConfig,
-    now_ns: u64
-) -> Endpoint eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WcErr],
-    Fail[HandshakeError],
-    Fail[TransportParameterError],
-    Fail[RecoveryError],
-    Fail[SpaceError],
-    Fail[FrameErr],
-    Fail[RouteError],
-    Fail[WarpError]
-] {
-    let p = params_decode(in local, state.server);
-    let mut streams = authenticated_streams(in state, local_credit(p), config.slots);
-    streams.local_datagram = p.max_datagram_frame_size;
-    streams.track_delivery = true;
-    let delay = p.max_ack_delay_ms *% NS_PER_MS;
-    let exp = wrapping_u8(p.ack_delay_exponent);
-    let mut io = if state.phase == Phase::Confirmed {
-        state.opened_stream = true;
-        packet_io_new(
-            in state,
-            in source,
-            in destination,
-            config.mtu,
-            delay,
-            exp,
-            config.initial_rtt_ns,
-            config.history
-        )
-    } else {
-        packet_io_pending(
-            in state,
-            in source,
-            in destination,
-            config.mtu,
-            delay,
-            exp,
-            config.initial_rtt_ns,
-            config.history
-        )
-    };
-    if !packet_idle(inout io, in state, in local, now_ns)
-        || (state.server && !mux_handshake_done(inout io.path, in state))
-    {
-        Fail::raise(WarpError::InvalidBudget);
-    }
-    let route = initial_route(in state, in local, ORIGINAL_PATH);
-    let keys = quic_tls_one_rtt(inout state, config.key_id, config.retire_window_ns);
-    Endpoint {
-        update_interval: KEY_UPDATE_INTERVAL,
-        token_issued: false,
-        reason: CloseReason::Active,
-        confirmed: state.phase == Phase::Confirmed,
-        unconfirmed_writes: false,
-        streams,
-        route,
-        io,
-        keys,
-        now_ns,
-        datagram: ChunkSeq::new[u8](),
-        queued: false,
-        incoming: 0
-    }
 }
 
 pub fn endpoint_dispose(inout e: Endpoint) eff [Ffi[Crypto]] {
@@ -876,33 +808,7 @@ pub fn scheduled_attach(
     Fail[RouteError],
     Fail[WarpError]
 ] {
-    let expected = if tls.server {
-        Progress::ChannelDone
-    } else {
-        Progress::AttachApplication
-    };
-    if c.attached
-        || c.early_active
-        || c.progress != expected
-        || c.path.server != tls.server
-        || !c.installed
-    {
-        Fail::raise(WarpError::WrongProtocol);
-    }
-    let mut e = attach(
-        inout tls,
-        in local,
-        in c.source.as_slice(),
-        in c.peer.as_slice(),
-        config,
-        now_ns
-    );
-    swap(inout c.events, inout e.route.events);
-    c.attached = true;
-    if e.confirmed {
-        recovery_inherit(inout e.io.path.recovery, in c.path.recovery, now_ns);
-    }
-    e
+    self::reliable::attach_for(in H3_ALPN.as_bytes(), inout c, inout tls, in local, config, now_ns)
 }
 
 // Explicit opt-in after the client's certificate or PSK was verified.

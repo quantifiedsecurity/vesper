@@ -1,0 +1,320 @@
+// tests/warp_session.rs::nary_choice_loop_over_lossy_warp
+use self::exchange::{pipe, exchange, retire, TURN_LIMIT};
+use self::placement::{monitor, CLIENT, SERVER, VALUE_TYPE, VALUE_BYTES, GET};
+use @vesper/chorus::session::{auditor_new, auditor_counts, auditor_open};
+use @vesper/chorus-warp::mesh::{Mesh, settle};
+use @vesper/chorus-warp::mail::{MailError, MailStatus};
+use @vesper/chorus-warp::monitored::{bind, close, abandoned, send, receive};
+use @vesper/chorus-warp::payload::decode_u64;
+use @vesper/chorus-warp::receiver::recv;
+use @vesper/chorus-warp::control::{finish_remote, flush_remote};
+use @vesper/chorus-warp::network::NetworkError;
+use @vesper/chorus-warp::link::LinkError;
+use @vesper/chorus-warp::wire::{ConfigError, Status};
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::WarpError;
+
+const CHANNEL: u64 = 1;
+const STEPS: u64 = 60;
+const PERIOD: u64 = 3;
+const INSERT: u64 = 0;
+const QUERY: u64 = 1;
+const INSERT_KEYS: u64 = 17;
+const QUERY_KEYS: u64 = 13;
+const DELETE_KEYS: u64 = 11;
+const ROLES: u64 = 2;
+pub const PUT: Str = "Put";
+pub const DEL: Str = "Del";
+pub const DONE: Str = "Done";
+pub const VALUE: Str = "Value";
+pub const STOP: Str = "Stop";
+
+fn encode(inout bytes: Slice[u8], value: u64) {
+    let _ = bytes.try_write_u64_be(0, value);
+}
+
+pub fn run(
+    inout mesh: Mesh
+) -> ChunkSeq[u8] eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    let mut requests = pipe(inout mesh, CHANNEL, CLIENT_HOST, SERVER_HOST);
+    let mut responses = pipe(inout mesh, CHANNEL, SERVER_HOST, CLIENT_HOST);
+    let mut audit = auditor_new();
+    let client_role = monitor(in CLIENT);
+    let server_role = monitor(in SERVER);
+    let mut client = bind(inout audit, CHANNEL, sink client_role);
+    let mut server = bind(inout audit, CHANNEL, sink server_role);
+    let mut present = zeros(INSERT_KEYS);
+    let mut answers = ChunkSeq::new[u8]();
+    let mut bytes = zeros(VALUE_BYTES);
+    let mut scratch = zeros(VALUE_BYTES);
+    for i in 0..STEPS {
+        let op = i % PERIOD;
+        let key = if op == INSERT {
+            i % INSERT_KEYS
+        } else if op == QUERY {
+            i % QUERY_KEYS
+        } else {
+            i % DELETE_KEYS
+        };
+        let label = if op == INSERT {
+            PUT
+        } else if op == QUERY {
+            GET
+        } else {
+            DEL
+        };
+        encode(inout bytes.as_slice_mut(), key);
+        if !exchange(
+            inout mesh,
+            inout audit,
+            inout requests,
+            inout client,
+            in CLIENT,
+            inout server,
+            in SERVER,
+            in label,
+            in VALUE_TYPE,
+            in bytes.as_slice(),
+            inout scratch.as_slice_mut()
+        ) {
+            return ChunkSeq::new[u8]();
+        }
+        if op == QUERY {
+            let value = present.try_get(key).unwrap_or(0);
+            encode(inout bytes.as_slice_mut(), widen_u64(value));
+            if !exchange(
+                inout mesh,
+                inout audit,
+                inout responses,
+                inout server,
+                in SERVER,
+                inout client,
+                in CLIENT,
+                in VALUE,
+                in VALUE_TYPE,
+                in bytes.as_slice(),
+                inout scratch.as_slice_mut()
+            ) {
+                return ChunkSeq::new[u8]();
+            }
+            answers.push(value);
+        } else {
+            let _ = present.try_set(key, if op == INSERT { 1 } else { 0 });
+            if !exchange(
+                inout mesh,
+                inout audit,
+                inout responses,
+                inout server,
+                in SERVER,
+                inout client,
+                in CLIENT,
+                in DONE,
+                in "",
+                in bytes[0..0],
+                inout scratch.as_slice_mut()
+            ) {
+                return ChunkSeq::new[u8]();
+            }
+        }
+    }
+    if !exchange(
+        inout mesh,
+        inout audit,
+        inout requests,
+        inout client,
+        in CLIENT,
+        inout server,
+        in SERVER,
+        in STOP,
+        in "",
+        in bytes[0..0],
+        inout scratch.as_slice_mut()
+    )
+        || !close(inout client, inout audit)
+        || !close(inout server, inout audit)
+        || !retire(inout mesh, inout requests, inout scratch.as_slice_mut())
+        || !retire(inout mesh, inout responses, inout scratch.as_slice_mut())
+        || !settle(inout mesh, TURN_LIMIT)
+    {
+        return ChunkSeq::new[u8]();
+    }
+    let counts = auditor_counts(in audit);
+    if counts.opened != ROLES
+        || counts.closed != ROLES
+        || counts.leaked != 0
+        || counts.faulted != 0
+        || auditor_open(in audit) != 0
+        || mesh.net.dropped == 0
+        || client.sent != STEPS +% 1
+        || server.sent != STEPS
+        || client.sent != server.delivered
+        || server.sent != client.delivered
+    {
+        return ChunkSeq::new[u8]();
+    }
+    answers
+}
+
+// The client drops immediately after staging its Get. Receive the
+// earlier record, reply, then observe the abandon on the next offer.
+const LEAK_CHANNEL: u64 = 3;
+const CLIENT_HOST: u32 = 0;
+const SERVER_HOST: u32 = 1;
+
+pub fn leak(
+    inout mesh: Mesh
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    let mut audit = auditor_new();
+    let client_role = monitor(in CLIENT);
+    let server_role = monitor(in SERVER);
+    let mut client = bind(inout audit, LEAK_CHANNEL, sink client_role);
+    let mut server = bind(inout audit, LEAK_CHANNEL, sink server_role);
+    let mut requests = pipe(inout mesh, LEAK_CHANNEL, CLIENT_HOST, SERVER_HOST);
+    let mut bytes = zeros(VALUE_BYTES);
+    let mut scratch = zeros(VALUE_BYTES);
+    encode(inout bytes.as_slice_mut(), 1);
+    if send(
+        inout mesh,
+        inout client,
+        inout audit,
+        inout requests.writer,
+        in SERVER,
+        in GET,
+        in VALUE_TYPE,
+        in bytes.as_slice()
+    )
+        != Status::Queued
+    {
+        return false;
+    }
+    abandoned(inout client, inout audit, in CLIENT, in GET);
+    finish_remote(inout requests.writer, true);
+    if !flush_remote(inout mesh, inout requests.writer) {
+        return false;
+    }
+    let request = match receive(
+        inout mesh,
+        inout server,
+        inout audit,
+        inout requests.reader,
+        inout requests.queue,
+        in CLIENT,
+        inout scratch.as_slice_mut()
+    ) {
+        Result::Ok(msg) => msg,
+        Result::Err(_) => return false,
+    };
+    let valid = match decode_u64(inout server, inout audit, in request) {
+        Result::Ok(key) => key == 1,
+        Result::Err(_) => false,
+    };
+    if !valid {
+        return false;
+    }
+    let mut replies = pipe(inout mesh, LEAK_CHANNEL, SERVER_HOST, CLIENT_HOST);
+    encode(inout bytes.as_slice_mut(), 0);
+    if send(
+        inout mesh,
+        inout server,
+        inout audit,
+        inout replies.writer,
+        in CLIENT,
+        in VALUE,
+        in VALUE_TYPE,
+        in bytes.as_slice()
+    )
+        != Status::Queued
+    {
+        return false;
+    }
+    finish_remote(inout replies.writer, false);
+    if !flush_remote(inout mesh, inout replies.writer) {
+        return false;
+    }
+    let gone = match receive(
+        inout mesh,
+        inout server,
+        inout audit,
+        inout requests.reader,
+        inout requests.queue,
+        in CLIENT,
+        inout scratch.as_slice_mut()
+    ) {
+        Result::Ok(_) => false,
+        Result::Err(status) => status == MailStatus::SenderGone,
+    };
+    // The network still reads the reply even though the client session
+    // has gone. It must not deliver to or reopen the leaked monitor.
+    let discarded = match recv(
+        inout mesh,
+        inout replies.reader,
+        inout replies.queue,
+        inout scratch.as_slice_mut()
+    ) {
+        Result::Ok(msg) => msg.body.as_slice().try_read_u64_be(0) == Option::Some(0),
+        Result::Err(_) => false,
+    };
+    let counts = auditor_counts(in audit);
+    gone
+        && discarded
+        && counts.opened == ROLES
+        && counts.leaked == 1
+        && counts.faulted == 1
+        && auditor_open(in audit) == 0
+        && retire(inout mesh, inout replies, inout scratch.as_slice_mut())
+        && settle(inout mesh, TURN_LIMIT)
+}

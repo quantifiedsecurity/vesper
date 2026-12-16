@@ -1,0 +1,214 @@
+// Bounded WarpNet turns on a pair of authenticated Chorus peers. Each
+// side has a private XSK, as in the per-pair network model.
+use self::link::{Link, Lane, LinkError, matches, submit, advance, receive};
+use self::network::Network;
+use @vesper/crypto::CryptoError;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr, FrameW, PktType, frame_parse_at};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{QuicTls, BufferError, HandshakeError, quic_tls_close};
+use @vesper/warp-tls::channel::{Channel, ChannelError, channel_dispose};
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3-warp::streams::{WarpError, warp_discard_stopped};
+use @vesper/prism-h3-endpoint::{
+    Endpoint, scheduled_deadline, scheduled_timeout, scheduled_receive, scheduled_send,
+    endpoint_dispose
+};
+
+pub struct Peer {
+    channel: Channel,
+    tls: QuicTls,
+    link: Link,
+    path: Lane,
+    packet: ChunkSeq[u8],
+    orders: ChunkSeq[u64]
+}
+
+pub fn dispose(inout peer: Peer, inout endpoint: Endpoint) eff [Ffi[Crypto]] {
+    endpoint_dispose(inout endpoint);
+    discard(inout peer);
+}
+
+// A failed or cancelled handshake has no application endpoint yet.
+pub fn discard(inout peer: Peer) eff [Ffi[Crypto]] {
+    channel_dispose(inout peer.channel);
+    quic_tls_close(inout peer.tls);
+}
+
+// Validate the lane and both scratch buffers before spending packet numbers.
+pub fn fits(in a: Peer, mtu: u64, in b: Peer) -> bool {
+    a.path.batch == 0
+        && matches(in a.path, in a.link, in b.link)
+        && mtu <= a.link.capacity
+        && mtu <= b.link.capacity
+        && a.packet.len() >= mtu
+        && b.packet.len() >= b.link.capacity
+}
+
+// Each reliable payload has a stable queue order across packet loss
+// and PTO copies. A freed slot can hold a new order. Count only actual
+// STREAM data bytes sent again, excluding framing, ACKs and padding.
+fn account_copy(
+    inout net: Network,
+    inout orders: ChunkSeq[u64],
+    in e: Endpoint,
+    pn: u64
+) eff [Fail[FrameErr]] {
+    for i in 0..e.io.path.packets.len() {
+        if let Option::Some(attempt) = e.io.path.packets.try_get(i) {
+            if !attempt.active || attempt.pn != pn {
+                continue;
+            }
+            if let Option::Some(slot) = e.io.path.slots.try_get(attempt.slot) {
+                if orders.len() < e.io.path.slots.len() {
+                    orders.resize(e.io.path.slots.len(), 0);
+                }
+                // One-based so zero means this slot has never been sent.
+                let order = slot.order +% 1;
+                if orders.try_get(attempt.slot) != Option::Some(order) {
+                    let _ = orders.try_set(attempt.slot, order);
+                    return;
+                }
+                let start = attempt.slot *% e.io.path.limit;
+                let end = start +% slot.len;
+                let mut at: u64 = 0;
+                while at < slot.len {
+                    let next = frame_parse_at(in e.io.path.data[start..end], at, PktType::OneRtt);
+                    at = next.end;
+                    if let FrameW::Stream {
+                        data,
+                        ..
+                    } = next.f {
+                        net.stream_bytes_retransmitted = net.stream_bytes_retransmitted +% data.len;
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn send_batch(
+    inout net: Network,
+    inout a: Peer,
+    inout left: Endpoint,
+    inout b: Peer
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[LinkError]
+] {
+    if scheduled_deadline(in a.channel, in left) <= net.now_ns {
+        let _ = scheduled_timeout(inout a.channel, inout left, net.now_ns);
+    }
+    let mtu = left.io.path.mtu;
+    let mut sent = 0;
+    for _ in 0..a.path.depth {
+        let pn = left.io.path.next_pn;
+        let n = scheduled_send(
+            inout a.channel,
+            inout left,
+            in a.tls,
+            net.now_ns,
+            inout a.packet[0..mtu]
+        );
+        if n == 0 {
+            break;
+        }
+        if left.io.path.next_pn != pn {
+            account_copy(inout net, inout a.orders, in left, pn);
+        }
+        let _ = submit(inout net, inout a.path, inout a.link, in a.packet[0..n], inout b.link);
+        sent = sent +% 1;
+    }
+    advance(inout net, inout a.path, inout b.link);
+    sent
+}
+
+fn drain(
+    inout peer: Peer,
+    inout endpoint: Endpoint,
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError]
+] {
+    for _ in 0..widen_u64(peer.link.depth) {
+        let n = receive(inout peer.link, inout peer.packet.as_slice_mut());
+        if n == 0 {
+            break;
+        }
+        scheduled_receive(
+            inout peer.channel,
+            inout endpoint,
+            inout peer.tls,
+            inout peer.packet[0..n],
+            now_ns
+        );
+    }
+}
+
+// Visit the lower-numbered sender first. Each side emits a bounded
+// batch, then both drain. Tick the shared clock after all pairs.
+pub fn drive(
+    inout net: Network,
+    inout a: Peer,
+    inout left: Endpoint,
+    inout b: Peer,
+    inout right: Endpoint
+) -> (u64, u64) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError]
+] {
+    if !fits(in a, left.io.path.mtu, in b) || !fits(in b, right.io.path.mtu, in a) {
+        Fail::raise(LinkError::InvalidLinkGeometry);
+    }
+    let forward = send_batch(inout net, inout a, inout left, inout b);
+    let reverse = send_batch(inout net, inout b, inout right, inout a);
+    drain(inout a, inout left, net.now_ns);
+    drain(inout b, inout right, net.now_ns);
+    // Rejected VCS1 records have no remaining consumer. Reclaim the
+    // stopped receive half once FIN or RESET_STREAM supplies its size.
+    warp_discard_stopped(inout left.streams);
+    warp_discard_stopped(inout right.streams);
+    (forward, reverse)
+}

@@ -1,0 +1,152 @@
+// One receiver per directed host pair. Each peer stream contributes at
+// most one decoded record per poll. Streams with no matching inbox stay
+// in the bounded set so a later poll can route them without losing bytes.
+use self::mesh::{Mesh, select_pair, turn};
+use self::control::{active, poll_mail};
+use self::incoming::{Incoming, accept_remote, route_next, ended};
+use self::mail::{Message, MailStatus, MailError, Inbox, pending};
+use self::wire::ConfigError;
+use self::link::LinkError;
+use @vesper/prism-h3::TransportError;
+use @vesper/crypto::CryptoError;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3-warp::streams::WarpError;
+
+pub struct Receiver {
+    local: u32,
+    remote: u32,
+    limit: u64,
+    slots: u64,
+    waiting: ChunkSeq[Incoming],
+    examined: ChunkSeq[Incoming]
+}
+
+pub fn receiver(inout mesh: Mesh, in q: Inbox) -> Receiver eff [Fail[MailError]] {
+    if !select_pair(inout mesh, q.local, q.remote) {
+        Fail::raise(MailError::InvalidPlacement);
+    }
+    let slots = if q.local < q.remote {
+        mesh.current.left.streams.slots
+    } else {
+        mesh.current.right.streams.slots
+    };
+    Receiver {
+        local: q.local,
+        remote: q.remote,
+        limit: q.limit,
+        slots,
+        waiting: ChunkSeq::new[Incoming](),
+        examined: ChunkSeq::new[Incoming]()
+    }
+}
+
+pub fn occupied(in rx: Receiver) -> u64 {
+    rx.waiting.len() +% rx.examined.len()
+}
+
+fn gather(inout mesh: Mesh, inout rx: Receiver) eff [Fail[ConfigError]] {
+    let capacity = rx.slots -% occupied(in rx);
+    for _ in 0..capacity {
+        if let Option::Some(stream) = accept_remote(inout mesh, rx.local, rx.remote, rx.limit) {
+            rx.waiting.push(sink stream);
+        } else {
+            return;
+        }
+    }
+}
+
+fn sweep(
+    inout mesh: Mesh,
+    inout rx: Receiver,
+    inout q: Inbox,
+    inout scratch: Slice[u8]
+) eff [Fail[TransportError]] {
+    // Reverse once to revisit streams in their original accept order.
+    for _ in 0..rx.waiting.len() {
+        if let Option::Some(s) = rx.waiting.pop() {
+            rx.examined.push(sink s);
+        }
+    }
+    for _ in 0..rx.examined.len() {
+        if let Option::Some(item) = rx.examined.pop() {
+            let mut stream = item;
+            let _ = route_next(inout mesh, inout stream, inout q, inout scratch);
+            if !ended(in stream) {
+                rx.waiting.push(sink stream);
+            }
+        }
+    }
+}
+
+pub fn try_recv(
+    inout mesh: Mesh,
+    inout rx: Receiver,
+    inout q: Inbox,
+    inout scratch: Slice[u8]
+) -> Result[Message, MailStatus] eff [Fail[ConfigError], Fail[TransportError]] {
+    if q.local != rx.local || q.remote != rx.remote || q.limit != rx.limit {
+        return Result::Err(MailStatus::OtherRoute);
+    }
+    if pending(in q) == 0
+        && q.terminal == MailStatus::NoMail
+        && active(inout mesh, rx.local, rx.remote)
+    {
+        gather(inout mesh, inout rx);
+        sweep(inout mesh, inout rx, inout q, inout scratch);
+    }
+    poll_mail(inout mesh, inout q)
+}
+
+// Match WarpNet's inclusive last poll. A wait of N permits the initial
+// poll and another N after stepping, then times out without consuming
+// data that arrived after that final poll.
+pub fn recv(
+    inout mesh: Mesh,
+    inout rx: Receiver,
+    inout q: Inbox,
+    inout scratch: Slice[u8]
+) -> Result[Message, MailStatus] eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError],
+    Fail[TransportError],
+    Fail[ConfigError]
+] {
+    let start = mesh.net.steps;
+    while mesh.net.steps -% start <= q.wait_steps {
+        match try_recv(inout mesh, inout rx, inout q, inout scratch) {
+            Result::Ok(m) => return Result::Ok(m),
+            Result::Err(status) => {
+                if status != MailStatus::NoMail {
+                    return Result::Err(status);
+                }
+            },
+        }
+        if !turn(inout mesh) {
+            return Result::Err(MailStatus::ConnectionLost);
+        }
+    }
+    Result::Err(MailStatus::ReceiveTimeout)
+}

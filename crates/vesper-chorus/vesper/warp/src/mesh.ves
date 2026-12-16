@@ -1,0 +1,380 @@
+// A full mesh stores one authenticated pair for each (low, high) in
+// lexicographic order. All links share one clock and one impairment RNG.
+use self::transport::{Peer, drive, dispose};
+use self::network::{Network, tick};
+use self::mail::{MailError, MIN_HOSTS, MAX_HOSTS};
+use self::link::LinkError;
+use @vesper/crypto::CryptoError;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{Phase, BufferError, HandshakeError};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/prism-h3-endpoint::{
+    Endpoint, endpoint_ready, endpoint_dropped_events, endpoint_dropped_stream_events
+};
+
+pub struct Pair {
+    client: u32,
+    server: u32,
+    a: Peer,
+    left: Endpoint,
+    b: Peer,
+    right: Endpoint,
+    handshake_steps: u64
+}
+
+// Keep the selected connection as an owned field. Moving the cursor
+// between links never clones keys or lends out a reference to a table
+// that the caller could resize. Earlier pairs are stored in ascending
+// order. The next pair is on top of the later stack.
+pub struct Mesh {
+    nodes: u32,
+    malformed_streams: u64,
+    net: Network,
+    earlier: ChunkSeq[Pair],
+    current: Pair,
+    later: ChunkSeq[Pair]
+}
+
+pub fn pair_count(in mesh: Mesh) -> u64 {
+    mesh.earlier.len() +% mesh.later.len() +% 1
+}
+
+fn position(nodes: u32, src: u32, dst: u32) -> Option[u64] {
+    if src == dst || src >= nodes || dst >= nodes {
+        return Option::None;
+    }
+    let lo = if src < dst { src } else { dst };
+    let hi = if src < dst { dst } else { src };
+    let mut index = widen_u64(hi -% lo -% 1);
+    for row in 0..lo {
+        index = index +% widen_u64(nodes -% row -% 1);
+    }
+    Option::Some(index)
+}
+
+pub fn lookup(in mesh: Mesh, src: u32, dst: u32) -> Option[u64] {
+    if let Option::Some(i) = position(mesh.nodes, src, dst) {
+        if i < pair_count(in mesh) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+fn release(inout pair: Pair) eff [Ffi[Crypto]] {
+    dispose(inout pair.a, inout pair.left);
+    dispose(inout pair.b, inout pair.right);
+}
+
+fn confirmed(in pair: Pair) -> bool {
+    pair.client < pair.server
+        && pair.handshake_steps != 0
+        && pair.a.tls.phase == Phase::Confirmed
+        && pair.b.tls.phase == Phase::Confirmed
+        && pair.a.tls.session.client_auth
+        && pair.b.tls.session.client_auth
+        && endpoint_ready(in pair.left)
+        && endpoint_ready(in pair.right)
+}
+
+pub fn new_mesh(
+    nodes: u32,
+    net: Network,
+    sink initial: Pair
+) -> Mesh eff [Ffi[Crypto], Fail[MailError]] {
+    let mut first = initial;
+    if nodes < MIN_HOSTS
+        || nodes > MAX_HOSTS
+        || first.client != 0
+        || first.server != 1
+        || !confirmed(in first)
+    {
+        release(inout first);
+        Fail::raise(MailError::InvalidNetworkConfig);
+    }
+    Mesh {
+        nodes,
+        malformed_streams: 0,
+        net,
+        current: first,
+        earlier: ChunkSeq::new[Pair](),
+        later: ChunkSeq::new[Pair]()
+    }
+}
+
+fn cursor(inout mesh: Mesh, i: u64) -> bool {
+    if i >= pair_count(in mesh) {
+        return false;
+    }
+    while i < mesh.earlier.len() {
+        if let Option::Some(p) = mesh.earlier.pop() {
+            let mut next = p;
+            swap(inout next, inout mesh.current);
+            mesh.later.push(sink next);
+        } else {
+            return false;
+        }
+    }
+    while i > mesh.earlier.len() {
+        if let Option::Some(p) = mesh.later.pop() {
+            let mut next = p;
+            swap(inout next, inout mesh.current);
+            mesh.earlier.push(sink next);
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn select_pair(inout mesh: Mesh, src: u32, dst: u32) -> bool {
+    if let Option::Some(i) = lookup(in mesh, src, dst) {
+        return cursor(inout mesh, i);
+    }
+    false
+}
+
+pub fn install(inout mesh: Mesh, sink next: Pair) -> bool eff [Ffi[Crypto]] {
+    let mut pair = next;
+    let n = pair_count(in mesh);
+    if position(mesh.nodes, pair.client, pair.server) != Option::Some(n)
+        || !confirmed(in pair)
+        || !cursor(inout mesh, n -% 1)
+    {
+        release(inout pair);
+        return false;
+    }
+    mesh.later.push(sink pair);
+    true
+}
+
+fn clear_pairs(inout pairs: ChunkSeq[Pair]) eff [Ffi[Crypto]] {
+    loop {
+        if let Option::Some(pair) = pairs.pop() {
+            let mut next = pair;
+            release(inout next);
+        } else {
+            break;
+        }
+    }
+}
+
+pub fn shutdown(inout mesh: Mesh) eff [Ffi[Crypto]] {
+    clear_pairs(inout mesh.earlier);
+    clear_pairs(inout mesh.later);
+    release(inout mesh.current);
+}
+
+fn drive_pair(
+    inout net: Network,
+    inout pair: Pair
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError]
+] {
+    let _ = drive(inout net, inout pair.a, inout pair.left, inout pair.b, inout pair.right);
+}
+
+// Advance every link once in host order, then increment the shared clock
+// and return to the caller's link. Any failed I/O leaves the active
+// pair in the table so shutdown can still dispose both connections.
+pub fn turn(
+    inout mesh: Mesh
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError]
+] {
+    let saved = mesh.earlier.len();
+    for i in 0..pair_count(in mesh) {
+        if !cursor(inout mesh, i) {
+            return false;
+        }
+        drive_pair(inout mesh.net, inout mesh.current);
+    }
+    tick(inout mesh.net);
+    cursor(inout mesh, saved)
+}
+
+pub fn block(inout mesh: Mesh, src: u32, dst: u32, blocked: bool) -> bool {
+    if !select_pair(inout mesh, src, dst) {
+        return false;
+    }
+    if src < dst {
+        mesh.current.a.path.blocked = blocked;
+    } else {
+        mesh.current.b.path.blocked = blocked;
+    }
+    true
+}
+
+pub copy struct MeshActivity {
+    handshakes: u64,
+    max_handshake_steps: u64,
+    streams_opened: u64,
+    streams_received: u64,
+    open_streams: u64,
+    events_dropped: u64
+}
+
+fn active_streams(in e: Endpoint) -> u64 {
+    let mut open: u64 = 0;
+    for i in 0..e.streams.streams.len() {
+        if let Option::Some(s) = e.streams.streams.try_get(i) {
+            if !s.retired {
+                open = open +% 1;
+            }
+        }
+    }
+    open
+}
+
+fn dropped(in e: Endpoint) -> u64 {
+    endpoint_dropped_events(in e) +% endpoint_dropped_stream_events(in e)
+}
+
+// Chorus opens one unidirectional stream for each remote writer.
+// Report both sides of each confirmed pair, then restore the caller's
+// selected pair before returning.
+pub fn activity(inout mesh: Mesh) -> MeshActivity {
+    let saved = mesh.earlier.len();
+    let mut stats = MeshActivity {
+        handshakes: pair_count(in mesh),
+        max_handshake_steps: 0,
+        streams_opened: 0,
+        streams_received: 0,
+        open_streams: 0,
+        events_dropped: 0
+    };
+    for i in 0..stats.handshakes {
+        let _ = cursor(inout mesh, i);
+        if mesh.current.handshake_steps > stats.max_handshake_steps {
+            stats.max_handshake_steps = mesh.current.handshake_steps;
+        }
+        stats.streams_opened = stats.streams_opened
+            +% mesh.current.left.streams.local_uni
+            +% mesh.current.right.streams.local_uni;
+        stats.streams_received = stats.streams_received
+            +% mesh.current.left.streams.accepted_uni
+            +% mesh.current.right.streams.accepted_uni;
+        stats.open_streams = stats.open_streams
+            +% active_streams(in mesh.current.left)
+            +% active_streams(in mesh.current.right);
+        stats.events_dropped = stats.events_dropped
+            +% dropped(in mesh.current.left)
+            +% dropped(in mesh.current.right);
+    }
+    let _ = cursor(inout mesh, saved);
+    stats
+}
+
+fn healthy_endpoint(in e: Endpoint) -> bool {
+    endpoint_ready(in e) && dropped(in e) == 0
+}
+
+fn drained(in peer: Peer, in e: Endpoint) -> bool {
+    if peer.path.batch != 0 || peer.path.pending != 0 || peer.path.deferred != 0 {
+        return false;
+    }
+    for i in 0..e.streams.streams.len() {
+        if let Option::Some(stream) = e.streams.streams.try_get(i) {
+            if !stream.retired {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn inspect(inout mesh: Mesh, require_idle: bool) -> bool {
+    let saved = mesh.earlier.len();
+    let mut ok = true;
+    for i in 0..pair_count(in mesh) {
+        if !cursor(inout mesh, i)
+            || !healthy_endpoint(in mesh.current.left)
+            || !healthy_endpoint(in mesh.current.right)
+            || require_idle
+                && (!drained(in mesh.current.a, in mesh.current.left)
+                    || !drained(in mesh.current.b, in mesh.current.right))
+        {
+            ok = false;
+            break;
+        }
+    }
+    cursor(inout mesh, saved) && ok
+}
+
+pub fn healthy(inout mesh: Mesh) -> bool {
+    inspect(inout mesh, false)
+}
+
+// Wait for every held datagram and every stream direction to drain.
+// A successful protocol FIN alone does not imply delivery of its ACK.
+pub fn settle(
+    inout mesh: Mesh,
+    max_steps: u32
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError]
+] {
+    for _ in 0..max_steps {
+        if !turn(inout mesh) {
+            return false;
+        }
+        if inspect(inout mesh, true) {
+            return true;
+        }
+    }
+    false
+}

@@ -1,0 +1,231 @@
+// Cooperative execution of the three roles in tests/warp_session.rs.
+use self::exchange::{pipe, exchange, retire, TURN_LIMIT};
+use @vesper/chorus::parse;
+use @vesper/chorus::session::{auditor_new, auditor_counts, auditor_open, mon_parsed};
+use @vesper/chorus-warp::mesh::{Mesh, settle};
+use @vesper/chorus-warp::mail::MailError;
+use @vesper/chorus-warp::monitored::{bind, close};
+use @vesper/chorus-warp::network::NetworkError;
+use @vesper/chorus-warp::link::LinkError;
+use @vesper/chorus-warp::wire::ConfigError;
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::WarpError;
+
+const TWO_BUYER: Str = "roles B1, B2, S; B1 -> S: Title(String); S -> B1: Quote(u64); S -> B2: Quote(u64); B1 -> B2: Share(u64); B2 -> S { Ok() { B2 -> S: Address(String); S -> B2: Date(u64); } Quit() { } }";
+const FIRST: Str = "B1";
+const SECOND: Str = "B2";
+const SHOP: Str = "S";
+const TITLE: Str = "Title";
+const QUOTE: Str = "Quote";
+const SHARE: Str = "Share";
+const OK: Str = "Ok";
+const QUIT: Str = "Quit";
+const ADDRESS: Str = "Address";
+const DATE: Str = "Date";
+const STRING: Str = "String";
+const AMOUNT: Str = "u64";
+const BOOK: Str = "TAPL";
+const DELIVERY: Str = "1 Loop";
+const DELIVERY_DATE: u64 = 20261113;
+const BUYERS: u64 = 2;
+const ROLES: u64 = 3;
+const CHANNEL: u64 = 1;
+const NUMBER_BYTES: u64 = 8;
+const QUIT_MESSAGES: u64 = 5;
+const ORDER_MESSAGES: u64 = 7;
+
+fn number(inout bytes: Slice[u8], value: u64) {
+    let _ = bytes.try_write_u64_be(0, value);
+}
+
+pub fn run(
+    inout mesh: Mesh,
+    price: u64,
+    budget: u64,
+    accepted: bool
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    let mut c = parse(in TWO_BUYER);
+    let one = mon_parsed(inout c, in FIRST);
+    let two = mon_parsed(inout c, in SECOND);
+    let store = mon_parsed(inout c, in SHOP);
+    let mut audit = auditor_new();
+    let mut b1 = bind(inout audit, CHANNEL, sink one);
+    let mut b2 = bind(inout audit, CHANNEL, sink two);
+    let mut shop = bind(inout audit, CHANNEL, sink store);
+
+    let mut order = pipe(inout mesh, CHANNEL, 0, 2);
+    let mut first_quote = pipe(inout mesh, CHANNEL, 2, 0);
+    let mut second_quote = pipe(inout mesh, CHANNEL, 2, 1);
+    let mut offer = pipe(inout mesh, CHANNEL, 0, 1);
+    let mut reply = pipe(inout mesh, CHANNEL, 1, 2);
+    let mut bytes = zeros(NUMBER_BYTES);
+    let mut scratch = zeros(NUMBER_BYTES);
+    number(inout bytes.as_slice_mut(), price);
+    if !exchange(
+        inout mesh,
+        inout audit,
+        inout order,
+        inout b1,
+        in FIRST,
+        inout shop,
+        in SHOP,
+        in TITLE,
+        in STRING,
+        in BOOK.as_bytes(),
+        inout scratch.as_slice_mut()
+    )
+        || !exchange(
+            inout mesh,
+            inout audit,
+            inout first_quote,
+            inout shop,
+            in SHOP,
+            inout b1,
+            in FIRST,
+            in QUOTE,
+            in AMOUNT,
+            in bytes.as_slice(),
+            inout scratch.as_slice_mut()
+        )
+        || !exchange(
+            inout mesh,
+            inout audit,
+            inout second_quote,
+            inout shop,
+            in SHOP,
+            inout b2,
+            in SECOND,
+            in QUOTE,
+            in AMOUNT,
+            in bytes.as_slice(),
+            inout scratch.as_slice_mut()
+        )
+    {
+        return false;
+    }
+    let share = price / BUYERS;
+    number(inout bytes.as_slice_mut(), share);
+    if !exchange(
+        inout mesh,
+        inout audit,
+        inout offer,
+        inout b1,
+        in FIRST,
+        inout b2,
+        in SECOND,
+        in SHARE,
+        in AMOUNT,
+        in bytes.as_slice(),
+        inout scratch.as_slice_mut()
+    )
+        || !close(inout b1, inout audit)
+    {
+        return false;
+    }
+    let ok = price -% share <= budget;
+    let decision = if ok { OK } else { QUIT };
+    if ok != accepted
+        || !exchange(
+            inout mesh,
+            inout audit,
+            inout reply,
+            inout b2,
+            in SECOND,
+            inout shop,
+            in SHOP,
+            in decision,
+            in "",
+            in bytes[0..0],
+            inout scratch.as_slice_mut()
+        )
+    {
+        return false;
+    }
+    if ok {
+        number(inout bytes.as_slice_mut(), DELIVERY_DATE);
+        if !exchange(
+            inout mesh,
+            inout audit,
+            inout reply,
+            inout b2,
+            in SECOND,
+            inout shop,
+            in SHOP,
+            in ADDRESS,
+            in STRING,
+            in DELIVERY.as_bytes(),
+            inout scratch.as_slice_mut()
+        )
+            || !exchange(
+                inout mesh,
+                inout audit,
+                inout second_quote,
+                inout shop,
+                in SHOP,
+                inout b2,
+                in SECOND,
+                in DATE,
+                in AMOUNT,
+                in bytes.as_slice(),
+                inout scratch.as_slice_mut()
+            )
+        {
+            return false;
+        }
+    }
+    if !close(inout b2, inout audit)
+        || !close(inout shop, inout audit)
+        || !retire(inout mesh, inout order, inout scratch.as_slice_mut())
+        || !retire(inout mesh, inout first_quote, inout scratch.as_slice_mut())
+        || !retire(inout mesh, inout second_quote, inout scratch.as_slice_mut())
+        || !retire(inout mesh, inout offer, inout scratch.as_slice_mut())
+        || !retire(inout mesh, inout reply, inout scratch.as_slice_mut())
+        || !settle(inout mesh, TURN_LIMIT)
+    {
+        return false;
+    }
+    let counts = auditor_counts(in audit);
+    let expected = if accepted {
+        ORDER_MESSAGES
+    } else {
+        QUIT_MESSAGES
+    };
+    counts.opened == ROLES
+        && counts.closed == ROLES
+        && counts.leaked == 0
+        && counts.faulted == 0
+        && auditor_open(in audit) == 0
+        && b1.delivered +% b2.delivered +% shop.delivered == expected
+}

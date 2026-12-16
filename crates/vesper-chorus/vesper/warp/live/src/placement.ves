@@ -1,0 +1,322 @@
+// The same Get(0) session bytes on two independently authenticated
+// connections. Role C lives on host 0, role S lives on host 1.
+use @vesper/chorus::parse;
+use @vesper/chorus::session::{auditor_new, auditor_counts, auditor_open};
+use @vesper/chorus-warp::monitored::{bind, receive, abandoned};
+use @vesper/chorus::session::{Mon, MonStatus, mon_parsed, EpFrameStatus};
+use @vesper/chorus-warp::control::{open_remote, send_remote, flush_remote, finish_remote};
+use @vesper/chorus-warp::incoming::{accept_remote, route_next, discard_record, ended};
+use @vesper/chorus-warp::mesh::{Mesh, turn, settle};
+use @vesper/chorus-warp::network::NetworkError;
+use @vesper/chorus-warp::receiver::{Receiver, receiver, occupied, try_recv, recv};
+use @vesper/chorus-warp::mail::{MailError, MailStatus, pending, deliver};
+use @vesper/chorus-warp::link::LinkError;
+use @vesper/chorus-warp::wire::{Direction, Status, ConfigError};
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::WarpError;
+
+pub const KV: Str = "roles C, S; rec Loop { C -> S { Get(u64) { S -> C: Value(u64); continue Loop; } Put(u64) { S -> C: Done(); continue Loop; } Del(u64) { S -> C: Done(); continue Loop; } Stop() { } } }";
+pub const CLIENT: Str = "C";
+pub const SERVER: Str = "S";
+pub const GET: Str = "Get";
+pub const VALUE_TYPE: Str = "u64";
+pub const VALUE_BYTES: u64 = 8;
+const CLIENT_HOST: u32 = 0;
+const SERVER_HOST: u32 = 1;
+const BYSTANDER: u32 = 2;
+const CHANNEL: u64 = 5;
+const WAIT: u32 = 400;
+
+pub fn monitor(in role: Str) -> Mon {
+    let mut c = parse(in KV);
+    mon_parsed(inout c, in role)
+}
+
+pub fn run(
+    inout mesh: Mesh,
+    sender: u32
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    if sender != CLIENT_HOST && sender != BYSTANDER {
+        return false;
+    }
+    let mut client = monitor(in CLIENT);
+    let server = monitor(in SERVER);
+    if client.status != MonStatus::Ok || server.status != MonStatus::Ok {
+        return false;
+    }
+    let mut audit = auditor_new();
+    let mut listener = bind(inout audit, CHANNEL, sink server);
+    let key = Direction { channel: CHANNEL, source: 0, destination: 1 };
+    let mut q = self::mailbox::bound_for(key, false, WAIT);
+    let mut writer = open_remote(inout mesh, sender, SERVER_HOST, key, VALUE_BYTES);
+    let mut scratch = zeros(VALUE_BYTES);
+    if send_remote(
+        inout mesh,
+        inout writer,
+        inout client,
+        in SERVER,
+        in GET,
+        in VALUE_TYPE,
+        in scratch.as_slice()
+    )
+        != Status::Queued
+    {
+        return false;
+    }
+    finish_remote(inout writer, false);
+    let start = mesh.net.steps;
+    for _ in 0..WAIT {
+        let _ = flush_remote(inout mesh, inout writer);
+        if !turn(inout mesh) {
+            return false;
+        }
+        let mut stream = match accept_remote(inout mesh, SERVER_HOST, sender, VALUE_BYTES) {
+            Option::Some(stream) => stream,
+            Option::None => continue,
+        };
+        let mut saw_record = false;
+        while mesh.net.steps -% start <= widen_u64(WAIT) {
+            let status = route_next(
+                inout mesh,
+                inout stream,
+                inout q,
+                inout scratch.as_slice_mut()
+            );
+            if status == MailStatus::OtherRoute {
+                if sender != BYSTANDER || saw_record || pending(in q) != 0 {
+                    return false;
+                }
+                saw_record = true;
+                discard_record(inout stream);
+            } else if status == MailStatus::Enqueued {
+                if sender != CLIENT_HOST || saw_record {
+                    return false;
+                }
+                saw_record = true;
+            } else if status != MailStatus::NoMail {
+                return false;
+            }
+            if ended(in stream) {
+                break;
+            }
+            if !turn(inout mesh) {
+                return false;
+            }
+        }
+        if !ended(in stream) || !saw_record {
+            return false;
+        }
+        let mut rx = receiver(inout mesh, in q);
+        let wait_started = mesh.net.steps;
+        let matched = match receive(
+            inout mesh,
+            inout listener,
+            inout audit,
+            inout rx,
+            inout q,
+            in CLIENT,
+            inout scratch.as_slice_mut()
+        ) {
+            Result::Ok(frame) => {
+                let valid = sender == CLIENT_HOST
+                    && frame.sequence == 0
+                    && frame.body.as_slice().try_read_u64_be(0) == Option::Some(0);
+                abandoned(inout listener, inout audit, in SERVER, in GET);
+                valid && auditor_counts(in audit).leaked == 1
+            },
+            Result::Err(status) =>
+                sender == BYSTANDER
+                    && status == MailStatus::ReceiveTimeout
+                    && mesh.net.steps -% wait_started == q.wait_steps +% 1
+                    && auditor_counts(in audit).faulted == 1,
+        };
+        return matched && auditor_open(in audit) == 0 && settle(inout mesh, WAIT);
+    }
+    false
+}
+
+// Keep two complete records parked while a third channel times out,
+// then receive them in the reverse of their send order.
+const SILENT_CHANNEL: u64 = 1;
+const FIRST_QUERY: u64 = 2;
+const SECOND_QUERY: u64 = 3;
+const QUEUED_STREAMS: u64 = 2;
+
+fn direction(channel: u64) -> Direction {
+    Direction { channel, source: 0, destination: 1 }
+}
+
+fn submit(
+    inout mesh: Mesh,
+    key: Direction,
+    inout bytes: Slice[u8]
+) -> bool eff [Fail[ConfigError], Fail[TransportError]] {
+    let mut client = monitor(in CLIENT);
+    let mut writer = open_remote(inout mesh, CLIENT_HOST, SERVER_HOST, key, VALUE_BYTES);
+    let _ = bytes.try_write_u64_be(0, key.channel);
+    if send_remote(
+        inout mesh,
+        inout writer,
+        inout client,
+        in SERVER,
+        in GET,
+        in VALUE_TYPE,
+        in bytes
+    )
+        != Status::Queued
+    {
+        return false;
+    }
+    finish_remote(inout writer, false);
+    flush_remote(inout mesh, inout writer)
+}
+
+fn consume(
+    inout mesh: Mesh,
+    inout rx: Receiver,
+    key: Direction,
+    inout bytes: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    let mut q = self::mailbox::bound(key, false);
+    let mut server = monitor(in SERVER);
+    match recv(inout mesh, inout rx, inout q, inout bytes) {
+        Result::Err(_) => false,
+        Result::Ok(frame) =>
+            frame.sequence == 0
+                && frame.body.as_slice().try_read_u64_be(0) == Option::Some(key.channel)
+                && deliver(in frame, inout server, key, 0) == EpFrameStatus::AcceptedNow,
+    }
+}
+
+pub fn queued(
+    inout mesh: Mesh
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    let mut q = self::mailbox::bound(direction(SILENT_CHANNEL), false);
+    let mut rx = receiver(inout mesh, in q);
+    let mut bytes = zeros(VALUE_BYTES);
+    let first = direction(FIRST_QUERY);
+    let second = direction(SECOND_QUERY);
+    if !submit(inout mesh, first, inout bytes.as_slice_mut())
+        || !submit(inout mesh, second, inout bytes.as_slice_mut())
+    {
+        return false;
+    }
+    let start = mesh.net.steps;
+    let mut audit = auditor_new();
+    let listener = monitor(in SERVER);
+    let mut idle = bind(inout audit, SILENT_CHANNEL, sink listener);
+    let timed_out = match receive(
+        inout mesh,
+        inout idle,
+        inout audit,
+        inout rx,
+        inout q,
+        in CLIENT,
+        inout bytes.as_slice_mut()
+    ) {
+        Result::Err(status) => status == MailStatus::ReceiveTimeout,
+        Result::Ok(_) => false,
+    };
+    if !timed_out
+        || auditor_open(in audit) != 0
+        || auditor_counts(in audit).faulted != 1
+        || mesh.net.steps -% start != q.wait_steps +% 1
+        || occupied(in rx) != QUEUED_STREAMS
+        || !consume(inout mesh, inout rx, second, inout bytes.as_slice_mut())
+        || !consume(inout mesh, inout rx, first, inout bytes.as_slice_mut())
+    {
+        return false;
+    }
+    for _ in 0..WAIT {
+        let empty = match try_recv(inout mesh, inout rx, inout q, inout bytes.as_slice_mut()) {
+            Result::Err(status) => status == MailStatus::NoMail,
+            Result::Ok(_) => false,
+        };
+        if !empty {
+            return false;
+        }
+        if occupied(in rx) == 0 {
+            return settle(inout mesh, WAIT);
+        }
+        if !turn(inout mesh) {
+            return false;
+        }
+    }
+    false
+}

@@ -1,0 +1,189 @@
+// tests/warp_session.rs::malformed_and_off_protocol_stream_bytes_are_typed_errors
+use self::exchange::{Pipe, pipe, exchange, retire, TURN_LIMIT};
+use self::placement::{monitor, CLIENT, SERVER, GET, VALUE_TYPE, VALUE_BYTES};
+use self::Injected;
+use @vesper/chorus::session::{Auditor, auditor_new, auditor_counts, auditor_open};
+use @vesper/chorus-warp::control::{open_remote, finish_remote, flush_remote};
+use @vesper/chorus-warp::mesh::{Mesh, turn, settle, healthy};
+use @vesper/chorus-warp::mail::{MailError, MailStatus};
+use @vesper/chorus-warp::monitored::{BoundSession, SessionState, bind, poll, fault};
+use @vesper/chorus-warp::payload::decode_u64;
+use @vesper/chorus-warp::receiver::occupied;
+use @vesper/chorus-warp::network::NetworkError;
+use @vesper/chorus-warp::link::LinkError;
+use @vesper/chorus-warp::wire::ConfigError;
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::WarpError;
+
+const CHANNEL: u64 = 5;
+const SENDER: u32 = 0;
+const TARGET: u32 = 1;
+
+fn still_usable(
+    inout mesh: Mesh,
+    inout p: Pipe,
+    inout audit: Auditor,
+    inout server: BoundSession,
+    inout scratch: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    if occupied(in p.reader) != 0
+        || server.delivered != 0
+        || server.state != SessionState::Running
+    {
+        return false;
+    }
+    let key = p.queue.direction;
+    let limit = p.queue.limit;
+    p.writer = open_remote(inout mesh, SENDER, TARGET, key, limit);
+    let mut client = bind(inout audit, CHANNEL, sink monitor(in CLIENT));
+    let body = zeros(VALUE_BYTES);
+    let delivered = exchange(
+        inout mesh,
+        inout audit,
+        inout p,
+        inout client,
+        in CLIENT,
+        inout server,
+        in SERVER,
+        in GET,
+        in VALUE_TYPE,
+        in body.as_slice(),
+        inout scratch
+    );
+    let usable = delivered
+        && server.delivered == 1
+        && auditor_counts(in audit).faulted == 0
+        && retire(inout mesh, inout p, inout scratch);
+    fault(inout client, inout audit);
+    fault(inout server, inout audit);
+    usable && auditor_open(in audit) == 0
+}
+
+pub fn run(
+    inout mesh: Mesh,
+    in raw: Slice[u8]
+) -> Injected eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    let mut p = pipe(inout mesh, CHANNEL, SENDER, TARGET);
+    let mut audit = auditor_new();
+    let mut server = bind(inout audit, CHANNEL, sink monitor(in SERVER));
+    let mut scratch = zeros(VALUE_BYTES);
+    p.writer.wire.pending.clear();
+    p.writer.wire.pending.extend(in raw);
+    finish_remote(inout p.writer, false);
+    let mut problem = Injected::UnexpectedInput;
+    for _ in 0..TURN_LIMIT {
+        let _ = flush_remote(inout mesh, inout p.writer);
+        if !turn(inout mesh) {
+            return Injected::UnexpectedInput;
+        }
+        match poll(
+            inout mesh,
+            inout server,
+            inout audit,
+            inout p.reader,
+            inout p.queue,
+            in CLIENT,
+            inout scratch.as_slice_mut()
+        ) {
+            Result::Err(e) => {
+                if e == MailStatus::NoMail {
+                    if mesh.malformed_streams == 0 {
+                        continue;
+                    }
+                    if still_usable(
+                        inout mesh,
+                        inout p,
+                        inout audit,
+                        inout server,
+                        inout scratch.as_slice_mut()
+                    )
+                        && mesh.malformed_streams == 1
+                        && settle(inout mesh, TURN_LIMIT)
+                        && healthy(inout mesh)
+                    {
+                        return Injected::HeaderDropped;
+                    }
+                    return Injected::UnexpectedInput;
+                }
+                if e == MailStatus::BadRecord
+                    && mesh.malformed_streams == 1
+                    && occupied(in p.reader) == 0
+                {
+                    problem = Injected::RecordMalformed;
+                } else if e == MailStatus::BadSessionStep && mesh.malformed_streams == 0 {
+                    problem = Injected::WrongBranch;
+                }
+            },
+            Result::Ok(msg) => {
+                if let Result::Err(reason) = decode_u64(inout server, inout audit, in msg) {
+                    if reason == MailStatus::DecodeFailed && mesh.malformed_streams == 0 {
+                        problem = Injected::WrongEncoding;
+                    }
+                }
+            },
+        }
+        break;
+    }
+    if server.state == SessionState::Faulted
+        && auditor_counts(in audit).faulted == 1
+        && auditor_open(in audit) == 0
+        && healthy(inout mesh)
+    {
+        return problem;
+    }
+    Injected::UnexpectedInput
+}

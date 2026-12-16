@@ -1,0 +1,372 @@
+// Deterministic unidirectional transfers between software XSKs. Each
+// endpoint owns its rings, scratch descriptor and aligned UMEM offsets.
+use self::network::{Network, Decision, classify};
+use @vesper/warp-umem::util::{is_power_of_two, max_packet_number_exclusive};
+use @vesper/warp-xdp-codec::datagram::xdp_capacity;
+use @vesper/crypto::zeros;
+use @vesper/warp-xdp-codec::{DESCRIPTOR_BYTES, write_desc, xdp_receive, xdp_transmit};
+use @vesper/warp-umem::{
+    UmemConfig, Device, SoftNicMode, PortError, RetireOutcome, DeliverOutcome, soft_nic_new,
+    device_step, device_deliver, device_soft_stats, device_kernel_census, xsk_attach,
+    xsk_replenish_fill, xsk_frame_addr, xsk_alloc_tx, xsk_submit, xsk_retire, xsk_harvest_rx,
+    xsk_recycle, xsk_harvest_completions, xsk_audit
+};
+use @vesper/warp-umem::driver::{L_APP_RX, L_APP_TX};
+
+// Bound each UMEM to at most 8 MiB even with 4096-byte frames.
+pub const MAX_LINK_DEPTH: u32 = 1024;
+const HEADROOM: u32 = 64;
+
+pub copy enum LinkError {
+    InvalidLinkGeometry,
+    InvalidLinkPacket,
+    LinkBatchFull,
+    LinkCorrupt
+}
+
+pub struct Link {
+    dev: Device,
+    memory: ChunkSeq[u8],
+    descriptor: ChunkSeq[u8],
+    depth: u32,
+    chunk_size: u64,
+    capacity: u64,
+    local: ChunkSeq[u8],
+    peer: ChunkSeq[u8],
+    sent: u64,
+    dropped: u64
+}
+
+fn require(valid: bool) eff [Fail[LinkError]] {
+    if !valid {
+        Fail::raise(LinkError::LinkCorrupt);
+    }
+}
+
+fn ok(status: Option[PortError]) eff [Fail[LinkError]] {
+    if let Option::Some(_) = status {
+        Fail::raise(LinkError::LinkCorrupt);
+    }
+}
+
+// Endpoint bytes are MAC || UDP port || IPv4 or IPv6 in network order.
+pub fn new_link(in address: Slice[u8], frame_size: u32, depth: u32) -> Link eff [Fail[LinkError]] {
+    let chunk_size = widen_u64(frame_size);
+    let capacity = xdp_capacity(chunk_size, in address, in address);
+    if capacity <= widen_u64(HEADROOM)
+        || depth == 0
+        || depth > MAX_LINK_DEPTH
+        || !is_power_of_two(depth)
+    {
+        Fail::raise(LinkError::InvalidLinkGeometry);
+    }
+    let cfg = UmemConfig {
+        frame_count: depth +% depth,
+        frame_size,
+        headroom: HEADROOM,
+        fill_size: depth +% depth,
+        rx_size: depth,
+        tx_size: depth,
+        completion_size: depth
+    };
+    let mut dev = handle Fail[PortError] in {
+        soft_nic_new(cfg, SoftNicMode::Scripted)
+    } with {
+        return d => d,
+        raise(_, _) => Fail::raise(LinkError::InvalidLinkGeometry),
+    };
+    ok(xsk_attach(inout dev, cfg));
+    require(xsk_replenish_fill(inout dev, depth) == depth);
+    let mut local = ChunkSeq::new[u8]();
+    local.extend(in address);
+    Link {
+        dev,
+        memory: zeros(widen_u64(cfg.frame_count) *% chunk_size),
+        descriptor: zeros(DESCRIPTOR_BYTES),
+        depth,
+        chunk_size,
+        capacity: capacity -% widen_u64(HEADROOM),
+        local,
+        peer: zeros(address.len()),
+        sent: 0,
+        dropped: 0
+    }
+}
+
+// A quiescent endpoint holds exactly depth free TX frames and the same
+// number split between its fill ring and the software NIC's RX reserve.
+pub fn audit(inout link: Link) -> bool {
+    match xsk_audit(inout link.dev) {
+        Result::Ok(c) => c.free == link.depth && c.fill +% c.nic_rx == link.depth,
+        Result::Err(_) => false,
+    }
+}
+
+fn addr(in d: Device, chunk: u32, offset: u32, tag: u64) -> u64 eff [Fail[LinkError]] {
+    match xsk_frame_addr(in d, chunk, offset, tag) {
+        Result::Ok(n) => n,
+        Result::Err(_) => Fail::raise(LinkError::LinkCorrupt),
+    }
+}
+
+fn offer(inout link: Link, in frame: Slice[u8]) -> bool eff [Fail[LinkError]] {
+    match device_deliver(inout link.dev, inout link.memory.as_slice_mut(), in frame) {
+        DeliverOutcome::Delivered { chunk } => {
+            require(chunk < link.depth +% link.depth);
+            true
+        },
+        DeliverOutcome::Oversize => Fail::raise(LinkError::LinkCorrupt),
+        // Running out of RX buffers or ring space is ordinary packet loss.
+        _ => false,
+    }
+}
+
+fn read_frame(inout link: Link, inout dst: Slice[u8]) -> u64 eff [Fail[LinkError]] {
+    let (chunk, offset, len) = match xsk_harvest_rx(inout link.dev) {
+        Result::Ok(Option::Some(t)) => t,
+        Result::Ok(Option::None) => return 0,
+        Result::Err(_) => Fail::raise(LinkError::LinkCorrupt),
+    };
+    let at = addr(in link.dev, chunk, offset, L_APP_RX);
+    require(write_desc(inout link.descriptor.as_slice_mut(), 0, at, len, 0));
+    let received = xdp_receive(
+        in link.descriptor.as_slice(),
+        0,
+        in link.memory.as_slice(),
+        link.chunk_size,
+        in link.local.as_slice(),
+        inout link.peer.as_slice_mut(),
+        inout dst
+    );
+    ok(xsk_recycle(inout link.dev, chunk));
+    require(received > 0);
+    received
+}
+
+// Reserve enough space for any queued packet before consuming an RX descriptor.
+pub fn receive(inout link: Link, inout dst: Slice[u8]) -> u64 eff [Fail[LinkError]] {
+    if dst.len() < link.capacity {
+        Fail::raise(LinkError::InvalidLinkPacket);
+    }
+    read_frame(inout link, inout dst)
+}
+
+// QUIC recovery owns its own retained data. Handle either order in which
+// the frame lease and kernel completion can be returned to the allocator.
+fn complete(inout link: Link, chunk: u32, retire_first: bool) eff [Fail[LinkError]] {
+    if retire_first {
+        match xsk_retire(inout link.dev, chunk) {
+            Result::Ok(RetireOutcome::AwaitingCompletion) => (),
+            _ => Fail::raise(LinkError::LinkCorrupt),
+        }
+    }
+    let step = device_step(inout link.dev, inout link.memory.as_slice_mut(), 0, 0, 0);
+    require(step.completed == 1);
+    let report = xsk_harvest_completions(inout link.dev, 1);
+    if retire_first {
+        require(report.freed == 1);
+    } else {
+        require(report.completed_leased == 1);
+        match xsk_retire(inout link.dev, chunk) {
+            Result::Ok(RetireOutcome::Freed) => (),
+            _ => Fail::raise(LinkError::LinkCorrupt),
+        }
+    }
+    require(report.invalid == 0 && report.leaked == 0);
+}
+
+fn transmit(
+    inout a: Link,
+    in data: Slice[u8],
+    in b: Link
+) -> (u32, u64, u64) eff [Fail[LinkError]] {
+    let size = data.len();
+    if data.try_get(0) == Option::None
+        || a.local.len() != b.local.len()
+        || size > a.capacity
+        || size > b.capacity
+        || a.sent >= max_packet_number_exclusive()
+    {
+        Fail::raise(LinkError::InvalidLinkPacket);
+    }
+    let frame_size = a.chunk_size -% a.capacity -% widen_u64(HEADROOM) +% size;
+    let (chunk, offset) = match xsk_alloc_tx(
+        inout a.dev,
+        inout a.memory.as_slice_mut(),
+        wrapping_u32(frame_size)
+    ) {
+        Result::Ok(t) => t,
+        Result::Err(_) => Fail::raise(LinkError::LinkCorrupt),
+    };
+    let at = addr(in a.dev, chunk, offset, L_APP_TX);
+    let n = xdp_transmit(
+        inout a.descriptor.as_slice_mut(),
+        0,
+        inout a.memory.as_slice_mut(),
+        at,
+        a.chunk_size,
+        in a.local.as_slice(),
+        in b.local.as_slice(),
+        in data
+    );
+    require(n == frame_size);
+    ok(xsk_submit(inout a.dev, chunk, offset, wrapping_u32(n), a.sent));
+    a.sent = a.sent +% 1;
+    let step = device_step(inout a.dev, inout a.memory.as_slice_mut(), 0, 1, 0);
+    require(step.tx_consumed == 1 && device_soft_stats(in a.dev).tx_invalid == 0);
+    (chunk, at, at +% n)
+}
+
+// A deterministic network drop still consumes the TX descriptor and
+// returns its frame. Preflight refusals leave both endpoints untouched.
+// LinkCorrupt denotes a broken ownership invariant. Discard that pair.
+pub fn transfer(
+    inout a: Link,
+    in data: Slice[u8],
+    inout b: Link,
+    inout dst: Slice[u8],
+    drop_packet: bool
+) -> u64 eff [Fail[LinkError]] {
+    if !drop_packet && (data.len() > dst.len() || device_kernel_census(in b.dev).rx_ring != 0) {
+        Fail::raise(LinkError::InvalidLinkPacket);
+    }
+    let (chunk, start, end) = transmit(inout a, in data, in b);
+    if drop_packet {
+        a.dropped = a.dropped +% 1;
+    } else {
+        require(offer(inout b, in a.memory[start..end]));
+    }
+    complete(inout a, chunk, drop_packet);
+    if drop_packet {
+        return 0;
+    }
+    let n = read_frame(inout b, inout dst);
+    require(n == data.len());
+    n
+}
+
+// One queue per direction. The previous step's held frames and this
+// step's held frames use opposite halves of a fixed-capacity buffer.
+pub struct Lane {
+    blocked: bool,
+    source: ChunkSeq[u8],
+    destination: ChunkSeq[u8],
+    stride: u64,
+    peer_capacity: u64,
+    depth: u64,
+    batch: u64,
+    bank: u64,
+    pending: u64,
+    deferred: u64,
+    lengths: ChunkSeq[u64],
+    bytes: ChunkSeq[u8]
+}
+
+pub fn lane(in a: Link, in b: Link) -> Lane eff [Fail[LinkError]] {
+    if a.local.len() != b.local.len() {
+        Fail::raise(LinkError::InvalidLinkGeometry);
+    }
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in a.local.as_slice());
+    let mut destination = ChunkSeq::new[u8]();
+    destination.extend(in b.local.as_slice());
+    let depth = widen_u64(a.depth);
+    let slots = depth +% depth;
+    let mut lengths = ChunkSeq::new[u64]();
+    lengths.resize(slots, 0);
+    Lane {
+        blocked: false,
+        source,
+        destination,
+        stride: a.chunk_size,
+        peer_capacity: b.capacity,
+        depth,
+        batch: 0,
+        bank: 0,
+        pending: 0,
+        deferred: 0,
+        lengths,
+        bytes: zeros(slots *% a.chunk_size)
+    }
+}
+
+fn same(in address: ChunkSeq[u8], in endpoint: Link) -> bool {
+    if address.len() != endpoint.local.len() {
+        return false;
+    }
+    for i in 0..address.len() {
+        if address.try_get(i) != endpoint.local.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn put(inout net: Network, inout b: Link, in frame: Slice[u8]) eff [Fail[LinkError]] {
+    if !offer(inout b, in frame) {
+        net.nic_dropped = net.nic_dropped +% 1;
+    }
+}
+
+pub fn matches(in path: Lane, in a: Link, in b: Link) -> bool {
+    same(in path.source, in a)
+        && same(in path.destination, in b)
+        && a.chunk_size == path.stride
+        && b.capacity == path.peer_capacity
+        && widen_u64(a.depth) == path.depth
+}
+
+// Each submission spends one actual TX descriptor. Duplicates and held
+// frames are wire effects that consume separate receiving ring slots.
+pub fn submit(
+    inout net: Network,
+    inout path: Lane,
+    inout a: Link,
+    in data: Slice[u8],
+    inout b: Link
+) -> Decision eff [Fail[LinkError]] {
+    if !matches(in path, in a, in b) {
+        Fail::raise(LinkError::InvalidLinkPacket);
+    }
+    if path.batch >= path.depth {
+        Fail::raise(LinkError::LinkBatchFull);
+    }
+    let (chunk, start, end) = transmit(inout a, in data, in b);
+    let decision = classify(inout net, path.blocked);
+    path.batch = path.batch +% 1;
+    let lost = decision == Decision::WireDrop || decision == Decision::WirePartition;
+    if lost {
+        a.dropped = a.dropped +% 1;
+    } else if decision == Decision::WireHold {
+        let slot = path.bank +% path.deferred;
+        require(path.bytes.try_copy_from(slot *% path.stride, in a.memory[start..end]));
+        path.lengths.try_set(slot, end -% start);
+        path.deferred = path.deferred +% 1;
+    } else {
+        put(inout net, inout b, in a.memory[start..end]);
+        if decision == Decision::WireDuplicate {
+            put(inout net, inout b, in a.memory[start..end]);
+        }
+    }
+    complete(inout a, chunk, lost);
+    decision
+}
+
+// Call even when the sender produced nothing. Previously held datagrams
+// follow this step's fresh traffic, including across a new partition.
+pub fn advance(inout net: Network, inout path: Lane, inout b: Link) eff [Fail[LinkError]] {
+    if !same(in path.destination, in b) || b.capacity != path.peer_capacity {
+        Fail::raise(LinkError::InvalidLinkPacket);
+    }
+    let previous = path.depth -% path.bank;
+    for i in 0..path.pending {
+        let slot = previous +% i;
+        let start = slot *% path.stride;
+        let len = path.lengths.try_get(slot).unwrap_or(0);
+        put(inout net, inout b, in path.bytes[start..start +% len]);
+    }
+    path.bank = previous;
+    path.pending = path.deferred;
+    path.deferred = 0;
+    path.batch = 0;
+}

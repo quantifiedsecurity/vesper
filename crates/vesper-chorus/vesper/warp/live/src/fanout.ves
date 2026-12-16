@@ -1,0 +1,463 @@
+// tests/warp_session.rs::fan_out_and_fan_in_replicate_slots_over_lossy_warp
+use self::exchange::{Pipe, pipe, retire, TURN_LIMIT};
+use @vesper/chorus::parse;
+use @vesper/chorus::session::{Auditor, auditor_new, auditor_open, auditor_counts, mon_parsed};
+use @vesper/chorus-warp::control::{finish_remote, flush_remote};
+use @vesper/chorus-warp::monitored::{BoundSession, bind, send, poll, action, close};
+use @vesper/chorus-warp::mesh::{Mesh, turn, settle, select_pair};
+use @vesper/chorus-warp::mail::{MailError, MailStatus};
+use @vesper/chorus-warp::network::NetworkError;
+use @vesper/chorus-warp::link::LinkError;
+use @vesper/chorus-warp::wire::{ConfigError, Status};
+use @vesper/prism-h3-endpoint::{Endpoint, endpoint_stream_event};
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{AckErr, FrameErr, FrameW, PktType, frame_parse_at, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::WarpError;
+
+pub const SLOT_PROTOCOL: Str = "roles Leader, F1, F2, F3; Leader -> F1: Append(Slot); Leader -> F2: Append(Slot); Leader -> F3: Append(Slot); F1: persist; F2: persist; F3: persist; F1 -> Leader: Ack(u64); F2 -> Leader: Ack(u64); F3 -> Leader: Ack(u64);";
+pub const LEADER: Str = "Leader";
+pub const FIRST: Str = "F1";
+const SECOND: Str = "F2";
+const THIRD: Str = "F3";
+pub const APPEND: Str = "Append";
+pub const SLOT_TYPE: Str = "Slot";
+pub const ACK: Str = "Ack";
+pub const ACK_TYPE: Str = "u64";
+const PERSIST: Str = "persist";
+const PREFIX: Str = "slot-";
+const DIGIT_ZERO: u8 = 48;
+const DECIMAL_BASE: u64 = 10;
+const FOLLOWERS: u64 = 3;
+const SIDES: u64 = 2;
+const SLOT_COUNT: u64 = 40;
+const ACK_BYTES: u64 = 8;
+const ACK_SCALE: u64 = 10;
+const SETTLE_STEPS: u32 = 20000;
+
+struct Totals {
+    delivered: u64,
+    retransmitted: bool
+}
+
+fn slot_bytes(slot: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in PREFIX.as_bytes());
+    if slot >= DECIMAL_BASE {
+        bytes.push(DIGIT_ZERO +% wrapping_u8(slot / DECIMAL_BASE));
+    }
+    bytes.push(DIGIT_ZERO +% wrapping_u8(slot % DECIMAL_BASE));
+    bytes
+}
+
+fn ack_bytes(inout bytes: Slice[u8], value: u64) {
+    let _ = bytes.try_write_u64_be(0, value);
+}
+
+// Observe reliable STREAM payloads before encryption in Warp's retained
+// send history. A second packet number carrying byte zero of this same
+// stream is evidence of retransmission even if the first packet was lost.
+fn contains_start(in payload: Slice[u8], id: u64) -> bool eff [Fail[FrameErr]] {
+    let mut at: u64 = 0;
+    while at < payload.len() {
+        let parsed = frame_parse_at(in payload, at, PktType::OneRtt);
+        at = parsed.end;
+        match parsed.f {
+            FrameW::Stream { stream_id, offset, data, .. } => {
+                if stream_id == id && offset == 0 && data.len > 0 {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+fn sent_start(in e: Endpoint, id: u64) -> Option[u64] eff [Fail[FrameErr]] {
+    for i in 0..e.io.path.packets.len() {
+        if let Option::Some(attempt) = e.io.path.packets.try_get(i) {
+            if attempt.active {
+                if let Option::Some(slot) = e.io.path.slots.try_get(attempt.slot) {
+                    let start = attempt.slot *% e.io.path.limit;
+                    let end = start +% slot.len;
+                    if contains_start(in e.io.path.data[start..end], id) {
+                        return Option::Some(attempt.pn);
+                    }
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+fn stage(
+    inout mesh: Mesh,
+    inout audit: Auditor,
+    inout s: BoundSession,
+    inout p: Pipe,
+    in peer: Str,
+    in label: Str,
+    in ty: Str,
+    in bytes: Slice[u8]
+) -> bool eff [Fail[TransportError]] {
+    if send(inout mesh, inout s, inout audit, inout p.writer, in peer, in label, in ty, in bytes)
+        != Status::Queued
+    {
+        return false;
+    }
+    finish_remote(inout p.writer, false);
+    flush_remote(inout mesh, inout p.writer)
+}
+
+fn consume(
+    inout mesh: Mesh,
+    inout audit: Auditor,
+    inout s: BoundSession,
+    inout p: Pipe,
+    in peer: Str,
+    in bytes: Slice[u8],
+    inout totals: Totals
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    let mut scratch = zeros(ACK_BYTES);
+    let mut previous: Option[u64] = Option::None;
+    for _ in 0..TURN_LIMIT {
+        if !turn(inout mesh) || !select_pair(inout mesh, p.writer.local, p.writer.remote) {
+            return false;
+        }
+        if !totals.retransmitted {
+            let id = p.writer.wire.id;
+            let sent = if p.writer.local < p.writer.remote {
+                sent_start(in mesh.current.left, id)
+            } else {
+                sent_start(in mesh.current.right, id)
+            };
+            if let Option::Some(pn) = sent {
+                totals.retransmitted = previous != Option::None && previous != sent;
+                previous = Option::Some(pn);
+            }
+        }
+        match poll(
+            inout mesh,
+            inout s,
+            inout audit,
+            inout p.reader,
+            inout p.queue,
+            in peer,
+            inout scratch.as_slice_mut()
+        ) {
+            Result::Err(e) => {
+                if e != MailStatus::NoMail {
+                    return false;
+                }
+            },
+            Result::Ok(frame) => {
+                if frame.body.len() != bytes.len() {
+                    return false;
+                }
+                for i in 0..bytes.len() {
+                    if frame.body.try_get(i) != bytes.try_get(i) {
+                        return false;
+                    }
+                }
+                totals.delivered = totals.delivered +% 1;
+                return true;
+            },
+        }
+    }
+    false
+}
+
+struct Replica {
+    endpoint: BoundSession,
+    request: Pipe,
+    response: Pipe,
+    ack: ChunkSeq[u8]
+}
+
+fn replica(
+    inout mesh: Mesh,
+    inout audit: Auditor,
+    slot: u64,
+    host: u32,
+    in name: Str
+) -> Replica eff [Fail[NetworkError], Fail[MailError], Fail[TransportError], Fail[ConfigError]] {
+    let request = pipe(inout mesh, slot, 0, host);
+    let response = pipe(inout mesh, slot, host, 0);
+    let mut c = parse(in SLOT_PROTOCOL);
+    let role = mon_parsed(inout c, in name);
+    let endpoint = bind(inout audit, slot, sink role);
+    let mut ack = zeros(ACK_BYTES);
+    ack_bytes(inout ack.as_slice_mut(), slot *% ACK_SCALE +% widen_u64(host -% 1));
+    Replica { endpoint, request, response, ack }
+}
+
+fn persist(
+    inout mesh: Mesh,
+    inout audit: Auditor,
+    inout r: Replica,
+    in bytes: Slice[u8],
+    inout totals: Totals
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    consume(
+        inout mesh,
+        inout audit,
+        inout r.endpoint,
+        inout r.request,
+        in LEADER,
+        in bytes,
+        inout totals
+    )
+        && action(inout r.endpoint, inout audit, in PERSIST)
+        && stage(
+            inout mesh,
+            inout audit,
+            inout r.endpoint,
+            inout r.response,
+            in LEADER,
+            in ACK,
+            in ACK_TYPE,
+            in r.ack.as_slice()
+        )
+        && close(inout r.endpoint, inout audit)
+}
+
+fn gather(
+    inout mesh: Mesh,
+    inout audit: Auditor,
+    inout leader: BoundSession,
+    inout r: Replica,
+    in peer: Str,
+    inout totals: Totals
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    let mut scratch = zeros(ACK_BYTES);
+    consume(
+        inout mesh,
+        inout audit,
+        inout leader,
+        inout r.response,
+        in peer,
+        in r.ack.as_slice(),
+        inout totals
+    )
+        && retire(inout mesh, inout r.request, inout scratch.as_slice_mut())
+        && retire(inout mesh, inout r.response, inout scratch.as_slice_mut())
+}
+
+fn replicate(
+    inout mesh: Mesh,
+    inout audit: Auditor,
+    slot: u64,
+    inout totals: Totals
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    let mut c = parse(in SLOT_PROTOCOL);
+    let role = mon_parsed(inout c, in LEADER);
+    let mut leader = bind(inout audit, slot, sink role);
+    let mut one = replica(inout mesh, inout audit, slot, 1, in FIRST);
+    let mut two = replica(inout mesh, inout audit, slot, 2, in SECOND);
+    let mut three = replica(inout mesh, inout audit, slot, 3, in THIRD);
+    let bytes = slot_bytes(slot);
+    // Stage the entire broadcast before any follower receives. Likewise
+    // each follower performs persist and sends before the leader gathers.
+    stage(
+        inout mesh,
+        inout audit,
+        inout leader,
+        inout one.request,
+        in FIRST,
+        in APPEND,
+        in SLOT_TYPE,
+        in bytes.as_slice()
+    )
+        && stage(
+            inout mesh,
+            inout audit,
+            inout leader,
+            inout two.request,
+            in SECOND,
+            in APPEND,
+            in SLOT_TYPE,
+            in bytes.as_slice()
+        )
+        && stage(
+            inout mesh,
+            inout audit,
+            inout leader,
+            inout three.request,
+            in THIRD,
+            in APPEND,
+            in SLOT_TYPE,
+            in bytes.as_slice()
+        )
+        && persist(inout mesh, inout audit, inout one, in bytes.as_slice(), inout totals)
+        && persist(inout mesh, inout audit, inout two, in bytes.as_slice(), inout totals)
+        && persist(inout mesh, inout audit, inout three, in bytes.as_slice(), inout totals)
+        && gather(inout mesh, inout audit, inout leader, inout one, in FIRST, inout totals)
+        && gather(inout mesh, inout audit, inout leader, inout two, in SECOND, inout totals)
+        && gather(inout mesh, inout audit, inout leader, inout three, in THIRD, inout totals)
+        && close(inout leader, inout audit)
+}
+
+fn count_streams(inout e: Endpoint) -> u64 {
+    loop {
+        if endpoint_stream_event(inout e) == Option::None {
+            break;
+        }
+    }
+    e.streams.local_uni
+}
+
+pub fn run(
+    inout mesh: Mesh
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    let mut audit = auditor_new();
+    let mut totals = Totals { delivered: 0, retransmitted: false };
+    for i in 0..SLOT_COUNT {
+        let slot = i +% 1;
+        if !replicate(inout mesh, inout audit, slot, inout totals) {
+            return false;
+        }
+        let mut opened: u64 = 0;
+        for f in 0..FOLLOWERS {
+            if !select_pair(inout mesh, 0, wrapping_u32(f +% 1)) {
+                return false;
+            }
+            opened = opened
+                +% count_streams(inout mesh.current.left)
+                +% count_streams(inout mesh.current.right);
+        }
+        if opened != slot *% FOLLOWERS *% SIDES
+            || opened != totals.delivered
+            || !settle(inout mesh, SETTLE_STEPS)
+        {
+            return false;
+        }
+    }
+    let counts = auditor_counts(in audit);
+    counts.opened == SLOT_COUNT *% (FOLLOWERS +% 1)
+        && counts.closed == counts.opened
+        && counts.faulted == 0
+        && counts.leaked == 0
+        && auditor_open(in audit) == 0
+        && mesh.net.dropped > 0
+        && totals.retransmitted
+        && mesh.net.stream_bytes_retransmitted > 0
+}

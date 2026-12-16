@@ -1,0 +1,106 @@
+// WarpNet's deterministic loss model. All directed lanes of a network
+// share a single generator. Visit pairs in host order, low host first.
+use @vesper/chorus::simnet::{sm_next, sm_range};
+
+pub const PPM: u64 = 1000000;
+const SEED_WARPNET_XOR: u64 = 0x776172706e657421;
+const MAX_NS: u64 = 18446744073709551615;
+
+pub copy enum NetworkError {
+    InvalidNetworkRate,
+    InvalidNetworkStep
+}
+
+pub copy enum Decision {
+    WireForward,
+    WireDrop,
+    WirePartition,
+    WireHold,
+    WireDuplicate
+}
+
+pub copy struct Rates {
+    loss_ppm: u64,
+    reorder_ppm: u64,
+    duplicate_ppm: u64
+}
+
+pub copy struct Network {
+    rates: Rates,
+    state: u64,
+    now_ns: u64,
+    step_ns: u64,
+    steps: u64,
+    datagrams: u64,
+    dropped: u64,
+    partitioned: u64,
+    reordered: u64,
+    duplicated: u64,
+    stream_bytes_retransmitted: u64,
+    nic_dropped: u64
+}
+
+pub fn network(seed: u64, rates: Rates, step_ns: u64) -> Network eff [Fail[NetworkError]] {
+    if rates.loss_ppm >= PPM || rates.reorder_ppm > PPM || rates.duplicate_ppm > PPM {
+        Fail::raise(NetworkError::InvalidNetworkRate);
+    }
+    if step_ns == 0 {
+        Fail::raise(NetworkError::InvalidNetworkStep);
+    }
+    Network {
+        rates,
+        state: seed ^ SEED_WARPNET_XOR,
+        now_ns: 0,
+        step_ns,
+        steps: 0,
+        datagrams: 0,
+        dropped: 0,
+        partitioned: 0,
+        reordered: 0,
+        duplicated: 0,
+        stream_bytes_retransmitted: 0,
+        nic_dropped: 0
+    }
+}
+
+// Reproduce the simulated link's original destination CID draw before
+// its handshake. Never use the deterministic seed for a live transport.
+pub fn simulated_cid(inout net.{state}: Network) -> u64 {
+    sm_next(inout net.state)
+}
+
+fn chance(inout state: u64, ppm: u64) -> bool {
+    ppm > 0 && sm_range(inout state, 0, PPM -% 1) < ppm
+}
+
+// A blocked direction consumes no draws. Stop sampling as soon as an
+// earlier policy wins, including the one-step delay before duplication.
+pub fn classify(inout net: Network, blocked: bool) -> Decision {
+    net.datagrams = net.datagrams +% 1;
+    if blocked {
+        net.partitioned = net.partitioned +% 1;
+        return Decision::WirePartition;
+    }
+    if chance(inout net.state, net.rates.loss_ppm) {
+        net.dropped = net.dropped +% 1;
+        return Decision::WireDrop;
+    }
+    if chance(inout net.state, net.rates.reorder_ppm) {
+        net.reordered = net.reordered +% 1;
+        return Decision::WireHold;
+    }
+    if chance(inout net.state, net.rates.duplicate_ppm) {
+        net.duplicated = net.duplicated +% 1;
+        return Decision::WireDuplicate;
+    }
+    Decision::WireForward
+}
+
+pub fn tick(inout net.{steps, now_ns, step_ns}: Network) {
+    net.steps = net.steps +% 1;
+    net.now_ns = if net.step_ns > MAX_NS -% net.now_ns {
+        MAX_NS
+    } else {
+        net.now_ns +% net.step_ns
+    };
+}

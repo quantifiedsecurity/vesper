@@ -1,0 +1,342 @@
+// A serialized two-role RPC on an exclusively owned mesh. Each message
+// gets its own unidirectional stream. An older stream might first arrive
+// after the caller has timed out and moved on to another channel.
+use self::mesh::{Mesh, select_pair, settle, turn};
+use self::mail::{Config, MailError, MailStatus, Message, placement, inbox};
+use self::wire::{Direction, Status, ConfigError};
+use self::incoming::accept_remote;
+use self::control::{RemoteWriter, active, open_remote, finish_remote, flush_remote};
+use self::receiver::{receiver, occupied};
+use self::monitored::{BoundSession, send, poll, fault};
+use self::link::LinkError;
+use self::network::NetworkError;
+use @vesper/chorus::session::Auditor;
+use @vesper/prism-h3-endpoint::{
+    Endpoint, endpoint_stream_event, endpoint_accept, endpoint_reset, endpoint_stop
+};
+use @vesper/prism-h3-warp::streams::warp_read;
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::WarpError;
+
+const REQUESTER: u16 = 0;
+const RESPONDER: u16 = 1;
+const ONE_RECORD: u64 = 1;
+const CANCEL_CODE: u64 = 0x56430002;
+const READ_BUFFER: u64 = 256;
+
+pub copy struct Call {
+    requester: u32,
+    responder: u32,
+    channel: u64
+}
+
+fn discard(inout endpoint: Endpoint, id: u64) {
+    endpoint_stop(inout endpoint, id, CANCEL_CODE);
+    // A reset that preceded acceptance carries no bytes. Acknowledge
+    // that state too, even when STOP_SENDING no longer applies.
+    let mut empty = ChunkSeq::new[u8]();
+    let _ = warp_read(inout endpoint.streams, id, inout empty.as_slice_mut());
+}
+
+// This synchronous driver polls data directly. Consume the readiness
+// notifications as well, so a long sequence of calls cannot fill the
+// protected endpoint's bounded event queue.
+fn events(inout endpoint: Endpoint) {
+    loop {
+        if endpoint_stream_event(inout endpoint) == Option::None {
+            break;
+        }
+    }
+}
+
+fn drop_pending(inout endpoint: Endpoint) {
+    events(inout endpoint);
+    for _ in 0..endpoint.streams.slots {
+        if let Option::Some(id) = endpoint_accept(inout endpoint) {
+            discard(inout endpoint, id);
+        } else {
+            return;
+        }
+    }
+}
+
+// Only between calls. Every newly accepted stream here has expired.
+fn sweep(inout mesh: Mesh) {
+    for a in 0..mesh.nodes {
+        let first = a +% 1;
+        for b in first..mesh.nodes {
+            if select_pair(inout mesh, a, b) {
+                drop_pending(inout mesh.current.left);
+                drop_pending(inout mesh.current.right);
+            }
+        }
+    }
+}
+
+pub fn drain(
+    inout mesh: Mesh,
+    steps: u32
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    for _ in 0..steps {
+        sweep(inout mesh);
+        if settle(inout mesh, 1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn opened(
+    inout mesh: Mesh,
+    src: u32,
+    dst: u32,
+    key: Direction,
+    limit: u64
+) -> Option[RemoteWriter] eff [Fail[ConfigError]] {
+    handle Fail[TransportError] in {
+        let writer = open_remote(inout mesh, src, dst, key, limit);
+        Option::Some(writer)
+    } with {
+        return sent => sent,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn wait_open(
+    inout mesh: Mesh,
+    src: u32,
+    dst: u32,
+    key: Direction,
+    config: Config,
+    start: u64,
+    wait_steps: u64
+) -> Result[RemoteWriter, MailStatus] eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    loop {
+        match opened(inout mesh, src, dst, key, config.max_body) {
+            Option::Some(w) => return Result::Ok(w),
+            Option::None => {
+                if !active(inout mesh, src, dst) {
+                    return Result::Err(MailStatus::ConnectionLost);
+                }
+                if mesh.net.steps -% start >= wait_steps {
+                    return Result::Err(MailStatus::ReceiveTimeout);
+                }
+                sweep(inout mesh);
+                if !turn(inout mesh) {
+                    return Result::Err(MailStatus::ConnectionLost);
+                }
+            },
+        }
+    }
+}
+
+fn cancel(inout mesh: Mesh, src: u32, dst: u32, id: u64) {
+    if select_pair(inout mesh, src, dst) {
+        if src < dst {
+            endpoint_reset(inout mesh.current.left, id, CANCEL_CODE);
+        } else {
+            endpoint_reset(inout mesh.current.right, id, CANCEL_CODE);
+        }
+    }
+}
+
+fn abandon_reader(inout mesh: Mesh, src: u32, dst: u32, id: u64) {
+    if src < dst {
+        discard(inout mesh.current.right, id);
+    } else {
+        discard(inout mesh.current.left, id);
+    }
+}
+
+pub fn transfer(
+    inout mesh: Mesh,
+    config: Config,
+    call: Call,
+    reply: bool,
+    inout audit: Auditor,
+    inout sender: BoundSession,
+    in sender_name: Str,
+    inout receiver_session: BoundSession,
+    in recipient: Str,
+    in label: Str,
+    in ty: Str,
+    in body: Slice[u8]
+) -> Result[Message, MailStatus] eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    let src = if reply {
+        call.responder
+    } else {
+        call.requester
+    };
+    let dst = if reply {
+        call.requester
+    } else {
+        call.responder
+    };
+    let key = Direction {
+        channel: call.channel,
+        source: if reply { RESPONDER } else { REQUESTER },
+        destination: if reply { REQUESTER } else { RESPONDER }
+    };
+    let mut hosts = ChunkSeq::new[u32]();
+    hosts.push(call.requester);
+    hosts.push(call.responder);
+    let p = placement(config, dst, in hosts.as_slice());
+    let mut q = inbox(in p, key, ONE_RECORD);
+    let mut rx = receiver(inout mesh, in q);
+    events(inout mesh.current.left);
+    events(inout mesh.current.right);
+    let start = mesh.net.steps;
+    let mut writer = match wait_open(inout mesh, src, dst, key, config, start, q.wait_steps) {
+        Result::Ok(w) => w,
+        Result::Err(status) => {
+            fault(inout receiver_session, inout audit);
+            return Result::Err(status);
+        },
+    };
+    let id = writer.wire.id;
+    if send(
+        inout mesh,
+        inout sender,
+        inout audit,
+        inout writer,
+        in recipient,
+        in label,
+        in ty,
+        in body
+    )
+        != Status::Queued
+    {
+        cancel(inout mesh, src, dst, id);
+        return Result::Err(MailStatus::BadSessionStep);
+    }
+    finish_remote(inout writer, false);
+    let mut scratch = zeros(READ_BUFFER);
+    let mut flushed = false;
+    while mesh.net.steps -% start < q.wait_steps {
+        if !flushed {
+            flushed = flush_remote(inout mesh, inout writer);
+        }
+        if !turn(inout mesh) {
+            return Result::Err(MailStatus::ConnectionLost);
+        }
+        if occupied(in rx) == 0 {
+            for _ in 0..rx.slots {
+                if let Option::Some(stream) = accept_remote(inout mesh, dst, src, config.max_body) {
+                    let incoming_id = stream.wire.id;
+                    if incoming_id == id {
+                        rx.waiting.push(sink stream);
+                        break;
+                    }
+                    abandon_reader(inout mesh, src, dst, incoming_id);
+                } else {
+                    break;
+                }
+            }
+        }
+        if occupied(in rx) != 0 {
+            match poll(
+                inout mesh,
+                inout receiver_session,
+                inout audit,
+                inout rx,
+                inout q,
+                in sender_name,
+                inout scratch.as_slice_mut()
+            ) {
+                Result::Ok(msg) => {
+                    // One record is the entire RPC direction. Finish
+                    // a receive half whose FIN traveled separately.
+                    abandon_reader(inout mesh, src, dst, id);
+                    return Result::Ok(msg);
+                },
+                Result::Err(status) => {
+                    if status != MailStatus::NoMail {
+                        return Result::Err(status);
+                    }
+                },
+            }
+        }
+    }
+    cancel(inout mesh, src, dst, id);
+    if occupied(in rx) != 0 {
+        abandon_reader(inout mesh, src, dst, id);
+    }
+    fault(inout receiver_session, inout audit);
+    Result::Err(MailStatus::ReceiveTimeout)
+}

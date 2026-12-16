@@ -1,0 +1,186 @@
+// WarpNet placement, queue order and bounded receive fixture.
+use @vesper/chorus::session::{Mon, EpFrameStatus};
+use @vesper/chorus-warp::network::{NetworkError, Rates, tick};
+use @vesper/chorus-warp::wire::Direction;
+use @vesper/chorus-warp::reader::Reader;
+use @vesper/chorus-warp::mail::{
+    Config, Inbox, MailError, MailStatus, configured, placement, inbox, send_local, route, pending,
+    deliver, try_receive, receive_until, abandon, disconnected
+};
+
+const HOSTS: u32 = 3;
+const SOURCE: u32 = 0;
+const DESTINATION: u32 = 1;
+const BYSTANDER: u32 = 2;
+const WAIT: u32 = 50;
+const BUDGET: u64 = 8192;
+
+pub fn config() -> Config {
+    Config {
+        nodes: HOSTS,
+        seed: 9,
+        rates: Rates { loss_ppm: 50000, reorder_ppm: 0, duplicate_ppm: 0 },
+        step_ns: 1000000,
+        max_wait_steps: WAIT,
+        max_streams_uni: 4,
+        max_body: BUDGET,
+        handshake_steps: 300
+    }
+}
+
+fn refused(c: Config) -> bool eff [Fail[NetworkError]] {
+    handle Fail[MailError] in {
+        let _ = configured(c);
+        false
+    } with {
+        return ok => ok,
+        raise(e, _) => e == MailError::InvalidNetworkConfig,
+    }
+}
+
+pub fn bad_config() -> bool eff [Fail[NetworkError]] {
+    let mut c = config();
+    c.nodes = 1;
+    if !refused(c) {
+        return false;
+    }
+    c.nodes = 17;
+    if !refused(c) {
+        return false;
+    }
+    c = config();
+    c.max_body = 0;
+    if !refused(c) {
+        return false;
+    }
+    c = config();
+    c.max_streams_uni = 0;
+    if !refused(c) {
+        return false;
+    }
+    c = config();
+    c.max_wait_steps = 0;
+    if !refused(c) {
+        return false;
+    }
+    let mut locations = ChunkSeq::new[u32]();
+    locations.push(SOURCE);
+    locations.push(DESTINATION);
+    let bad_node = handle Fail[MailError] in {
+        let _ = placement(config(), HOSTS, in locations.as_slice());
+        false
+    } with {
+        return ok => ok,
+        raise(e, _) => e == MailError::InvalidPlacement,
+    };
+    locations.push(HOSTS);
+    let bad_role = handle Fail[MailError] in {
+        let _ = placement(config(), SOURCE, in locations.as_slice());
+        false
+    } with {
+        return ok => ok,
+        raise(e, _) => e == MailError::InvalidPlacement,
+    };
+    bad_node && bad_role
+}
+
+pub fn bound(key: Direction, local: bool) -> Inbox eff [Fail[NetworkError], Fail[MailError]] {
+    bound_for(key, local, WAIT)
+}
+
+pub fn bound_for(
+    key: Direction,
+    local: bool,
+    wait: u32
+) -> Inbox eff [Fail[NetworkError], Fail[MailError]] {
+    let mut c = config();
+    c.max_wait_steps = wait;
+    let mut locations = ChunkSeq::new[u32]();
+    locations.push(if local { DESTINATION } else { SOURCE });
+    locations.push(DESTINATION);
+    let p = placement(c, DESTINATION, in locations.as_slice());
+    inbox(in p, key, 1)
+}
+
+fn status(inout q: Inbox, expected: MailStatus) -> bool {
+    match try_receive(inout q) {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == expected,
+    }
+}
+
+pub fn accept(inout q: Inbox, in r: Reader, inout m: Mon) -> bool {
+    if route(inout q, BYSTANDER, in r) != MailStatus::OtherRoute || pending(in q) != 0 {
+        return false;
+    }
+    if route(inout q, SOURCE, in r) != MailStatus::Enqueued
+        || route(inout q, SOURCE, in r) != MailStatus::InboxFull
+    {
+        return false;
+    }
+    match try_receive(inout q) {
+        Result::Err(_) => false,
+        Result::Ok(frame) => {
+            let key = q.direction;
+            let mut wrong = key;
+            wrong.channel = wrong.channel +% 1;
+            frame.body.len() == r.body.len()
+                && deliver(in frame, inout m, wrong, 0) == EpFrameStatus::Misrouted
+                && deliver(in frame, inout m, key, 0) == EpFrameStatus::AcceptedNow
+        },
+    }
+}
+
+pub fn gone(inout q: Inbox, in r: Reader) -> bool {
+    route(inout q, SOURCE, in r) == MailStatus::SenderGone
+        && status(inout q, MailStatus::SenderGone)
+}
+
+pub fn timeout(key: Direction) -> bool eff [Fail[NetworkError], Fail[MailError]] {
+    let mut q = bound(key, false);
+    let mut net = configured(config());
+    let start = net.steps;
+    for _ in 0..widen_u64(WAIT) +% 1 {
+        match receive_until(inout q, start, in net) {
+            Result::Err(MailStatus::NoMail) => tick(inout net),
+            _ => return false,
+        }
+    }
+    let expired = match receive_until(inout q, start, in net) {
+        Result::Err(MailStatus::ReceiveTimeout) => true,
+        _ => false,
+    };
+    disconnected(inout q);
+    expired && status(inout q, MailStatus::ConnectionLost)
+}
+
+pub fn same_host(
+    key: Direction,
+    inout sender: Mon,
+    inout recipient: Mon
+) -> bool eff [Fail[NetworkError], Fail[MailError]] {
+    let mut q = bound(key, true);
+    let result = send_local(
+        inout q,
+        inout sender,
+        in "B",
+        in "msg",
+        in "bytes",
+        in "abc".as_bytes()
+    );
+    let busy = send_local(inout q, inout sender, in "B", in "msg", in "bytes", in "abc".as_bytes());
+    if result != MailStatus::Enqueued || busy != MailStatus::InboxFull {
+        return false;
+    }
+    abandon(inout q);
+    disconnected(inout q);
+    let delivered = match try_receive(inout q) {
+        Result::Err(_) => false,
+        Result::Ok(frame) => {
+            frame.body.len() == 3
+                && frame.sequence == 0
+                && deliver(in frame, inout recipient, key, 0) == EpFrameStatus::AcceptedNow
+        },
+    };
+    delivered && status(inout q, MailStatus::SenderGone) && pending(in q) == 0 && q.bytes == 0
+}

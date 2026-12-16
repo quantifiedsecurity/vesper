@@ -1,0 +1,309 @@
+// Session lifetimes and protocol transitions use the same monitor and
+// auditor as Chorus. A bound role has one channel and can communicate
+// on several directed links. Writers and readers remain with the mesh.
+use self::mesh::{Mesh, turn};
+use self::control::{RemoteWriter, send_remote};
+use self::receiver::{Receiver, try_recv};
+use self::mail::{MailError, MailStatus, Inbox, Message, deliver};
+use self::wire::{Status, ConfigError};
+use @vesper/chorus::C;
+use @vesper/chorus::local::alpha_eq;
+use @vesper/chorus::project::project_role;
+use @vesper/chorus::session::{
+    Mon, MonStatus, Auditor, StepErr, EpPreRecvStatus, EpFrameStatus, mon_is_end, mon_role_id,
+    mon_parsed, mon_on_action, mon_ep_pre_recv, auditor_opened, auditor_faulted, auditor_closed,
+    auditor_dup, auditor_leak
+};
+use self::link::LinkError;
+use @vesper/prism-h3::TransportError;
+use @vesper/crypto::CryptoError;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3-warp::streams::WarpError;
+
+pub copy enum SessionState {
+    Running,
+    Completed,
+    Faulted,
+    SessionLeaked
+}
+
+pub struct BoundSession {
+    channel: u64,
+    monitor: Mon,
+    state: SessionState,
+    buffered: ChunkSeq[Message],
+    sent: u64,
+    delivered: u64
+}
+
+// Accept an already projected monitor or a checked typestate binding.
+// Reject a failed projection before registering an open session.
+pub fn bind(
+    inout audit: Auditor,
+    channel: u64,
+    sink monitor: Mon
+) -> BoundSession eff [Fail[MailError]] {
+    if monitor.status != MonStatus::Ok {
+        Fail::raise(MailError::InvalidMonitor);
+    }
+    auditor_opened(inout audit);
+    BoundSession {
+        channel,
+        monitor,
+        state: SessionState::Running,
+        buffered: ChunkSeq::new[Message](),
+        sent: 0,
+        delivered: 0
+    }
+}
+
+// Expected is a LocalType node built in this parse's arena. Compare
+// the recursive projection before unfolding it for the running monitor.
+// Binding failures must not register an open session with the auditor.
+pub fn bind_local(
+    inout audit: Auditor,
+    channel: u64,
+    inout c: C,
+    in role: Str,
+    expected: u64
+) -> BoundSession eff [Fail[MailError]] {
+    if expected >= c.lt.len() {
+        Fail::raise(MailError::TypestateMismatch);
+    }
+    let monitor = mon_parsed(inout c, in role);
+    if monitor.status != MonStatus::Ok {
+        Fail::raise(MailError::InvalidMonitor);
+    }
+    // The monitor stores its unfolded head. Reuse the interned tree
+    // for a binder-independent comparison of the complete protocol.
+    let id = mon_role_id(in monitor, in role);
+    let actual = project_role(inout c, id);
+    if c.failed || !alpha_eq(inout c, expected, actual) {
+        Fail::raise(MailError::TypestateMismatch);
+    }
+    bind(inout audit, channel, sink monitor)
+}
+
+pub fn fault(inout s: BoundSession, inout audit: Auditor) {
+    if s.state == SessionState::Running {
+        s.state = SessionState::Faulted;
+        auditor_faulted(inout audit);
+    }
+}
+
+pub fn abandoned(inout s: BoundSession, inout audit: Auditor, in role: Str, in state: Str) {
+    if s.state == SessionState::Running {
+        s.state = SessionState::SessionLeaked;
+        auditor_leak(inout audit, s.channel, in role, in state);
+    }
+}
+
+pub fn close(inout s: BoundSession, inout audit: Auditor) -> bool {
+    if s.state != SessionState::Running {
+        return false;
+    }
+    if !mon_is_end(in s.monitor) {
+        fault(inout s, inout audit);
+        return false;
+    }
+    s.state = SessionState::Completed;
+    auditor_closed(inout audit);
+    true
+}
+
+pub fn action(inout s: BoundSession, inout audit: Auditor, in name: Str) -> bool {
+    if s.state != SessionState::Running {
+        return false;
+    }
+    if mon_on_action(inout s.monitor, in name) != StepErr::Ok {
+        fault(inout s, inout audit);
+        return false;
+    }
+    true
+}
+
+pub fn send(
+    inout mesh: Mesh,
+    inout s: BoundSession,
+    inout audit: Auditor,
+    inout tx: RemoteWriter,
+    in peer: Str,
+    in label: Str,
+    in ty: Str,
+    in body: Slice[u8]
+) -> Status {
+    if s.state != SessionState::Running {
+        return Status::WriterClosed;
+    }
+    if tx.wire.key.channel != s.channel {
+        fault(inout s, inout audit);
+        return Status::WrongRole;
+    }
+    let status = send_remote(
+        inout mesh,
+        inout tx,
+        inout s.monitor,
+        in peer,
+        in label,
+        in ty,
+        in body
+    );
+    if status == Status::Queued {
+        s.sent = s.sent +% 1;
+    } else if status != Status::Busy {
+        fault(inout s, inout audit);
+    }
+    status
+}
+
+// VCS1 sequence numbers are unique per sender. Use that number as
+// the monitor's opaque slot and retain ownership of the full record.
+fn take(inout s: BoundSession, peer: u64, slot: u64) -> Result[Message, MailStatus] {
+    let mut rest = replace(inout s.buffered, ChunkSeq::new[Message]());
+    let mut hit: Option[Message] = Option::None;
+    for _ in 0..rest.len() {
+        if let Option::Some(msg) = rest.pop() {
+            if widen_u64(msg.direction.source) == peer && msg.sequence == slot {
+                hit = Option::Some(msg);
+            } else {
+                s.buffered.push(sink msg);
+            }
+        }
+    }
+    match hit {
+        Option::Some(msg) => Result::Ok(msg),
+        Option::None => Result::Err(MailStatus::BadSessionStep),
+    }
+}
+
+fn next_message(
+    inout mesh: Mesh,
+    inout s: BoundSession,
+    inout audit: Auditor,
+    inout rx: Receiver,
+    inout q: Inbox,
+    in peer: Str,
+    inout scratch: Slice[u8]
+) -> Result[Message, MailStatus] eff [Fail[ConfigError], Fail[TransportError]] {
+    if s.channel != q.direction.channel
+        || mon_role_id(in s.monitor, in peer) != widen_u64(q.direction.source)
+        || s.monitor.ro.try_get(widen_u64(q.direction.destination))
+            != Option::Some(s.monitor.role_sym)
+    {
+        return Result::Err(MailStatus::OtherRoute);
+    }
+    let pre = mon_ep_pre_recv(inout s.monitor, in peer);
+    if pre.status == EpPreRecvStatus::Hit {
+        return take(inout s, pre.peer, pre.slot);
+    }
+    if pre.status != EpPreRecvStatus::NeedTransport {
+        return Result::Err(MailStatus::BadSessionStep);
+    }
+    let msg = match try_recv(inout mesh, inout rx, inout q, inout scratch) {
+        Result::Err(status) => return Result::Err(status),
+        Result::Ok(frame) => frame,
+    };
+    let outcome = deliver(in msg, inout s.monitor, q.direction, msg.sequence);
+    if outcome == EpFrameStatus::AcceptedNow {
+        return Result::Ok(msg);
+    }
+    if outcome == EpFrameStatus::Buffered {
+        s.buffered.push(sink msg);
+        return Result::Err(MailStatus::NoMail);
+    }
+    if outcome == EpFrameStatus::Duplicate {
+        auditor_dup(inout audit);
+        return Result::Err(MailStatus::NoMail);
+    }
+    Result::Err(MailStatus::BadSessionStep)
+}
+
+pub fn poll(
+    inout mesh: Mesh,
+    inout s: BoundSession,
+    inout audit: Auditor,
+    inout rx: Receiver,
+    inout q: Inbox,
+    in peer: Str,
+    inout scratch: Slice[u8]
+) -> Result[Message, MailStatus] eff [Fail[ConfigError], Fail[TransportError]] {
+    if s.state != SessionState::Running {
+        return Result::Err(MailStatus::ConnectionLost);
+    }
+    match next_message(
+        inout mesh,
+        inout s,
+        inout audit,
+        inout rx,
+        inout q,
+        in peer,
+        inout scratch
+    ) {
+        Result::Ok(m) => {
+            s.delivered = s.delivered +% 1;
+            Result::Ok(m)
+        },
+        Result::Err(e) => {
+            if e != MailStatus::NoMail {
+                fault(inout s, inout audit);
+            }
+            Result::Err(e)
+        },
+    }
+}
+
+pub fn receive(
+    inout mesh: Mesh,
+    inout s: BoundSession,
+    inout audit: Auditor,
+    inout rx: Receiver,
+    inout q: Inbox,
+    in peer: Str,
+    inout scratch: Slice[u8]
+) -> Result[Message, MailStatus] eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError],
+    Fail[TransportError],
+    Fail[ConfigError]
+] {
+    let start = mesh.net.steps;
+    while mesh.net.steps -% start <= q.wait_steps {
+        match poll(inout mesh, inout s, inout audit, inout rx, inout q, in peer, inout scratch) {
+            Result::Ok(msg) => return Result::Ok(msg),
+            Result::Err(e) => {
+                if e != MailStatus::NoMail {
+                    return Result::Err(e);
+                }
+            },
+        }
+        if !turn(inout mesh) {
+            fault(inout s, inout audit);
+            return Result::Err(MailStatus::ConnectionLost);
+        }
+    }
+    fault(inout s, inout audit);
+    Result::Err(MailStatus::ReceiveTimeout)
+}

@@ -1,0 +1,146 @@
+// Replay WarpNet's seeded decision order and the corresponding NIC behavior.
+use @vesper/chorus-warp::network::{
+    Rates, NetworkError, Decision, PPM, network, classify, tick, simulated_cid
+};
+use @vesper/chorus-warp::link::{Link, LinkError, audit, lane, submit, advance, receive};
+use @vesper/crypto::zeros;
+
+const SEED: u64 = 7;
+const STEP_NS: u64 = 1000000;
+const FIRST_CID: u64 = 9636812187677372406;
+const FINAL_STATE: u64 = 9722979270169900747;
+const DECISIONS: Str = "FFHHHFFHFHFDLDDDDHDFHLLDDDDHHDHD";
+
+fn seeded() -> bool eff [Fail[NetworkError]] {
+    let rates = Rates { loss_ppm: 100000, reorder_ppm: 250000, duplicate_ppm: 500000 };
+    let mut net = network(SEED, rates, STEP_NS);
+    if simulated_cid(inout net) != FIRST_CID {
+        return false;
+    }
+    let expected = DECISIONS.as_bytes();
+    for i in 0..expected.len() {
+        let action = classify(inout net, false);
+        let code = match action {
+            Decision::WireForward => "F",
+            Decision::WireDrop => "L",
+            Decision::WirePartition => "P",
+            Decision::WireHold => "H",
+            Decision::WireDuplicate => "D",
+        };
+        if expected.try_get(i) != code.as_bytes().try_get(0) {
+            return false;
+        }
+        tick(inout net);
+    }
+    net.datagrams == expected.len()
+        && net.now_ns == expected.len() *% STEP_NS
+        && net.steps == expected.len()
+        && net.state == FINAL_STATE
+        && net.dropped == 3
+        && net.reordered == 10
+        && net.duplicated == 12
+}
+
+fn invalid() -> bool {
+    let invalid_rate = handle Fail[NetworkError] in {
+        let _ = network(SEED, Rates { loss_ppm: PPM, reorder_ppm: 0, duplicate_ppm: 0 }, STEP_NS);
+        false
+    } with {
+        return v => v,
+        raise(e, _) => e == NetworkError::InvalidNetworkRate,
+    };
+    let invalid_step = handle Fail[NetworkError] in {
+        let _ = network(SEED, Rates { loss_ppm: 0, reorder_ppm: 0, duplicate_ppm: 0 }, 0);
+        false
+    } with {
+        return v => v,
+        raise(e, _) => e == NetworkError::InvalidNetworkStep,
+    };
+    invalid_rate && invalid_step
+}
+
+fn next(inout b: Link, inout dst: Slice[u8], in expected: Str) -> bool eff [Fail[LinkError]] {
+    let n = receive(inout b, inout dst);
+    let value = expected.as_bytes();
+    if n != value.len() {
+        return false;
+    }
+    for i in 0..n {
+        if dst.try_get(i) != value.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// One-slot RX. A duplicate encounters backpressure and an earlier held
+// packet still arrives when the direction is subsequently partitioned.
+pub fn replay(inout a: Link, inout b: Link) -> bool eff [Fail[LinkError], Fail[NetworkError]] {
+    if !seeded() || !invalid() {
+        return false;
+    }
+    let mut path = lane(in a, in b);
+    let rates = Rates { loss_ppm: 0, reorder_ppm: 0, duplicate_ppm: PPM };
+    let mut net = network(SEED, rates, STEP_NS);
+    let mut dst = zeros(b.capacity);
+    let d = submit(inout net, inout path, inout a, in "double".as_bytes(), inout b);
+    let full = handle Fail[LinkError] in {
+        let _ = submit(inout net, inout path, inout a, in "full".as_bytes(), inout b);
+        false
+    } with {
+        return v => v,
+        raise(e, _) => e == LinkError::LinkBatchFull,
+    };
+    advance(inout net, inout path, inout b);
+    if d != Decision::WireDuplicate
+        || net.nic_dropped != 1
+        || !full
+        || !next(inout b, inout dst.as_slice_mut(), in "double")
+        || !next(inout b, inout dst.as_slice_mut(), in "")
+    {
+        return false;
+    }
+    net.rates.reorder_ppm = PPM;
+    let held = submit(inout net, inout path, inout a, in "old".as_bytes(), inout b);
+    advance(inout net, inout path, inout b);
+    if held != Decision::WireHold || !next(inout b, inout dst.as_slice_mut(), in "") {
+        return false;
+    }
+    path.blocked = true;
+    let state = net.state;
+    let p = submit(inout net, inout path, inout a, in "blocked".as_bytes(), inout b);
+    advance(inout net, inout path, inout b);
+    p == Decision::WirePartition
+        && net.state == state && net.partitioned == 1
+        && net.datagrams == 3
+        && net.duplicated == 1
+        && net.reordered == 1
+        && next(inout b, inout dst.as_slice_mut(), in "old")
+        && next(inout b, inout dst.as_slice_mut(), in "")
+        && audit(inout a)
+        && audit(inout b)
+}
+
+// A two-packet step arrives before the previous step's two held packets.
+pub fn ordered(inout a: Link, inout b: Link) -> bool eff [Fail[LinkError], Fail[NetworkError]] {
+    let mut path = lane(in a, in b);
+    let rates = Rates { loss_ppm: 0, reorder_ppm: PPM, duplicate_ppm: 0 };
+    let mut net = network(SEED, rates, STEP_NS);
+    let mut dst = zeros(b.capacity);
+    let _ = submit(inout net, inout path, inout a, in "first".as_bytes(), inout b);
+    let _ = submit(inout net, inout path, inout a, in "second".as_bytes(), inout b);
+    advance(inout net, inout path, inout b);
+    net.rates.reorder_ppm = 0;
+    let _ = submit(inout net, inout path, inout a, in "fresh".as_bytes(), inout b);
+    net.rates.duplicate_ppm = PPM;
+    let _ = submit(inout net, inout path, inout a, in "clone".as_bytes(), inout b);
+    advance(inout net, inout path, inout b);
+    net.nic_dropped == 1
+        && next(inout b, inout dst.as_slice_mut(), in "fresh")
+        && next(inout b, inout dst.as_slice_mut(), in "clone")
+        && next(inout b, inout dst.as_slice_mut(), in "clone")
+        && next(inout b, inout dst.as_slice_mut(), in "first")
+        && next(inout b, inout dst.as_slice_mut(), in "")
+        && audit(inout a)
+        && audit(inout b)
+}

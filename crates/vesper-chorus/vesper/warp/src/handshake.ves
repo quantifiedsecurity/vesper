@@ -1,0 +1,188 @@
+// Drive both sides of mutual TLS before the caller attaches the stream
+// endpoints. Signing keys are borrowed only during this call. The caller
+// owns the clock policy, identity verification time and trust anchors.
+use self::ALPN;
+use self::link::{LinkError, submit, advance, receive};
+use self::network::{Network, tick};
+use self::transport::{Peer, fits};
+use @vesper/crypto::CryptoError;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{
+    BufferError, HandshakeError, ServerChain, ServerSignature, TrustStore, channel_accept_mutual,
+    channel_verify_mutual, channel_verify_client
+};
+use @vesper/warp-tls::channel::{
+    ChannelError, Progress, require, channel_deadline, channel_timeout, channel_send,
+    channel_receive
+};
+use @vesper/warp-tls::params::TransportParameterError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+
+pub struct Identity {
+    chain: ServerChain,
+    scheme: ServerSignature
+}
+
+fn emit(
+    inout net: Network,
+    inout a: Peer,
+    inout b: Peer
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[LinkError]
+] {
+    if channel_deadline(in a.channel) <= net.now_ns {
+        let _ = channel_timeout(inout a.channel, net.now_ns);
+    }
+    let mtu = a.channel.path.recovery.cc.max_datagram;
+    for _ in 0..a.path.depth {
+        let n = channel_send(inout a.channel, in a.tls, net.now_ns, inout a.packet[0..mtu]);
+        if n == 0 {
+            break;
+        }
+        let _ = submit(inout net, inout a.path, inout a.link, in a.packet[0..n], inout b.link);
+    }
+    advance(inout net, inout a.path, inout b.link);
+}
+
+fn ingest(
+    inout peer: Peer,
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[LinkError]
+] {
+    for _ in 0..widen_u64(peer.link.depth) {
+        let n = receive(inout peer.link, inout peer.packet.as_slice_mut());
+        if n == 0 {
+            return;
+        }
+        let used = channel_receive(
+            inout peer.channel,
+            inout peer.tls,
+            inout peer.packet[0..n],
+            now_ns
+        );
+        require(used == n, ChannelError::ChannelPhase);
+    }
+}
+
+// The lower-numbered side initiates the connection. Give the same
+// identity arguments when continuing after an exhausted step budget.
+pub fn authenticate(
+    inout net: Network,
+    inout client: Peer,
+    inout server: Peer,
+    in trust: TrustStore,
+    in client_name: Slice[u8],
+    in client_identity: Identity,
+    in client_key: Slice[u8],
+    in server_identity: Identity,
+    in server_key: Slice[u8],
+    in server_params: Slice[u8],
+    now_secs: u64,
+    steps: u32
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[TransportParameterError],
+    Fail[LinkError]
+] {
+    require(
+        !client.tls.server
+            && server.tls.server
+            && !client.channel.attached
+            && !server.channel.attached,
+        ChannelError::ChannelPhase
+    );
+    if !fits(in client, client.channel.path.recovery.cc.max_datagram, in server)
+        || !fits(in server, server.channel.path.recovery.cc.max_datagram, in client)
+    {
+        Fail::raise(LinkError::InvalidLinkGeometry);
+    }
+    for _ in 0..widen_u64(steps) {
+        emit(inout net, inout client, inout server);
+        emit(inout net, inout server, inout client);
+        ingest(inout client, net.now_ns);
+        ingest(inout server, net.now_ns);
+        if server.channel.progress == Progress::AcceptClient {
+            channel_accept_mutual(
+                inout server.channel,
+                inout server.tls,
+                in ALPN.as_bytes(),
+                in server_params,
+                in server_identity.chain,
+                server_identity.scheme,
+                in server_key
+            );
+        }
+        if client.channel.progress == Progress::VerifyServer {
+            channel_verify_mutual(
+                inout client.channel,
+                inout client.tls,
+                in trust,
+                now_secs,
+                in client_identity.chain,
+                client_identity.scheme,
+                in client_key
+            );
+        }
+        if server.channel.progress == Progress::VerifyClient {
+            channel_verify_client(
+                inout server.channel,
+                inout server.tls,
+                in trust,
+                in client_name,
+                now_secs,
+                net.now_ns
+            );
+        }
+        tick(inout net);
+        if client.channel.progress == Progress::AttachApplication
+            && server.channel.progress == Progress::ChannelDone
+        {
+            return true;
+        }
+        require(
+            client.channel.progress != Progress::ChannelFailed
+                && server.channel.progress != Progress::ChannelFailed,
+            ChannelError::ChannelPhase
+        );
+    }
+    false
+}

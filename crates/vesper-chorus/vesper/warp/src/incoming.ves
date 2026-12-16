@@ -1,0 +1,96 @@
+// A stream's peer identity comes from its authenticated host pair. The
+// VCS1 header names roles within that pair's session and cannot replace
+// the sender's host ID.
+use self::control::active;
+use self::mesh::Mesh;
+use self::mail::{Inbox, MailStatus, route, disconnected};
+use self::wire::{ConfigError, validate_limit};
+use self::reader::{Reader, ReadStatus, reader, poll};
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-endpoint::endpoint_accept;
+
+pub struct Incoming {
+    local: u32,
+    remote: u32,
+    wire: Reader,
+    staged: bool
+}
+
+pub fn accept_remote(
+    inout mesh: Mesh,
+    local: u32,
+    remote: u32,
+    limit: u64
+) -> Option[Incoming] eff [Fail[ConfigError]] {
+    validate_limit(limit);
+    if !active(inout mesh, local, remote) {
+        return Option::None;
+    }
+    let next = if local < remote {
+        endpoint_accept(inout mesh.current.left)
+    } else {
+        endpoint_accept(inout mesh.current.right)
+    };
+    if let Option::Some(id) = next {
+        return Option::Some(Incoming { local, remote, wire: reader(id, limit), staged: false });
+    }
+    Option::None
+}
+
+// Retry a held record against a different inbox, or discard it explicitly.
+// Neither a full inbox nor a routing miss consumes a second record.
+pub fn route_next(
+    inout mesh: Mesh,
+    inout stream: Incoming,
+    inout q: Inbox,
+    inout scratch: Slice[u8]
+) -> MailStatus eff [Fail[TransportError]] {
+    if ended(in stream) {
+        return MailStatus::NoMail;
+    }
+    if stream.local != q.local {
+        return MailStatus::OtherRoute;
+    }
+    if !stream.staged {
+        if !active(inout mesh, stream.local, stream.remote) {
+            if stream.remote != q.remote {
+                return MailStatus::OtherRoute;
+            }
+            disconnected(inout q);
+            return q.terminal;
+        }
+        let status = if stream.local < stream.remote {
+            poll(inout stream.wire, inout mesh.current.left, inout scratch)
+        } else {
+            poll(inout stream.wire, inout mesh.current.right, inout scratch)
+        };
+        if status == ReadStatus::NeedBytes || status == ReadStatus::EndOfStream {
+            return MailStatus::NoMail;
+        }
+        if status == ReadStatus::MalformedRecord {
+            mesh.malformed_streams = mesh.malformed_streams +% 1;
+            // A rejected header has no direction. No inbox can claim
+            // it. The reader has already stopped this stream on wire.
+            if let Option::None = stream.wire.key {
+                return MailStatus::BadRecord;
+            }
+        }
+        stream.staged = true;
+    }
+    let result = route(inout q, stream.remote, in stream.wire);
+    if result != MailStatus::InboxFull && result != MailStatus::OtherRoute {
+        stream.staged = false;
+    }
+    result
+}
+
+pub fn discard_record(inout stream.{staged}: Incoming) {
+    stream.staged = false;
+}
+
+pub fn ended(in stream: Incoming) -> bool {
+    !stream.staged
+        && (stream.wire.status == ReadStatus::EndOfStream
+            || stream.wire.status == ReadStatus::PeerGone
+            || stream.wire.status == ReadStatus::MalformedRecord)
+}

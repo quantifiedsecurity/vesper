@@ -1,0 +1,177 @@
+// tests/warp_tls.rs::connection_close_fails_sessions_on_both_hosts
+use self::rotation::{
+    stream, stream_items, ITEM_BYTES, ITEM_TYPE, ITEM, PRODUCER, CONSUMER, CLOSE_CODE, MAX_STEPS
+};
+use @vesper/chorus-warp::mesh::{Mesh, turn};
+use @vesper/chorus-warp::control::{
+    active, link_info, key_update, close_link, open_remote, flush_remote
+};
+use @vesper/chorus-warp::network::NetworkError;
+use @vesper/chorus-warp::link::LinkError;
+use @vesper/chorus-warp::mail::{MailError, MailStatus};
+use @vesper/chorus-warp::receiver::receiver;
+use @vesper/chorus-warp::monitored::{bind, send, receive, poll};
+use @vesper/chorus-warp::wire::{Direction, Status, ConfigError};
+use @vesper/chorus::session::{auditor_new, auditor_open, auditor_counts};
+use @vesper/prism-h3-endpoint::CloseReason;
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::WarpError;
+
+const CLOSE_TURNS: u32 = 200;
+const FAULTED_SESSIONS: u64 = 3;
+const FAULT_LIMIT: u64 = 1000;
+const SURVIVING_ITEMS: u64 = 5;
+const SESSION_CHANNEL: u64 = 1;
+const NEXT_CHANNEL: u64 = 2;
+
+fn item(inout bytes: Slice[u8], value: u64) {
+    let _ = bytes.try_write_u64_be(0, value);
+}
+
+fn closed(inout mesh: Mesh) -> bool {
+    if let Option::Some(info) = link_info(inout mesh, 0, 1) {
+        return info.left.reason == CloseReason::PeerApplication(CLOSE_CODE)
+            && info.right.reason == CloseReason::Application(CLOSE_CODE);
+    }
+    false
+}
+
+pub fn run(
+    inout mesh: Mesh
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError]
+] {
+    let key = Direction { channel: SESSION_CHANNEL, source: 0, destination: 1 };
+    let mut writer = open_remote(inout mesh, 0, 1, key, ITEM_BYTES);
+    let mut inbox = self::mailbox::bound_for(key, false, wrapping_u32(MAX_STEPS));
+    let mut rx = receiver(inout mesh, in inbox);
+    let mut audit = auditor_new();
+    let tx_mon = stream(in PRODUCER);
+    let rx_mon = stream(in CONSUMER);
+    let mut producer = bind(inout audit, SESSION_CHANNEL, sink tx_mon);
+    let mut consumer = bind(inout audit, SESSION_CHANNEL, sink rx_mon);
+    let mut bytes = zeros(ITEM_BYTES);
+    item(inout bytes.as_slice_mut(), 1);
+    if send(
+        inout mesh,
+        inout producer,
+        inout audit,
+        inout writer,
+        in CONSUMER,
+        in ITEM,
+        in ITEM_TYPE,
+        in bytes.as_slice()
+    )
+        != Status::Queued
+    {
+        return false;
+    }
+    if !flush_remote(inout mesh, inout writer) {
+        return false;
+    }
+    let received = match receive(
+        inout mesh,
+        inout consumer,
+        inout audit,
+        inout rx,
+        inout inbox,
+        in PRODUCER,
+        inout bytes.as_slice_mut()
+    ) {
+        Result::Ok(msg) => msg.body.as_slice().try_read_u64_be(0) == Option::Some(1),
+        Result::Err(_) => false,
+    };
+    let absent = mesh.nodes;
+    if !received
+        || key_update(inout mesh, 0, absent)
+        || !close_link(inout mesh, 1, 0, CLOSE_CODE)
+        || close_link(inout mesh, 1, 0, CLOSE_CODE)
+    {
+        return false;
+    }
+    let start = mesh.net.steps;
+    let fault = match receive(
+        inout mesh,
+        inout consumer,
+        inout audit,
+        inout rx,
+        inout inbox,
+        in PRODUCER,
+        inout bytes.as_slice_mut()
+    ) {
+        Result::Err(e) => e == MailStatus::ConnectionLost,
+        Result::Ok(_) => false,
+    };
+    if !fault || mesh.net.steps -% start >= FAULT_LIMIT {
+        return false;
+    }
+    for _ in 0..CLOSE_TURNS {
+        if !turn(inout mesh) {
+            return false;
+        }
+    }
+    let probe = Direction { channel: NEXT_CHANNEL, source: 0, destination: 1 };
+    let mut fresh = self::mailbox::bound(probe, false);
+    let new_mon = stream(in CONSUMER);
+    let mut listener = bind(inout audit, NEXT_CHANNEL, sink new_mon);
+    let terminal = match poll(
+        inout mesh,
+        inout listener,
+        inout audit,
+        inout rx,
+        inout fresh,
+        in PRODUCER,
+        inout bytes.as_slice_mut()
+    ) {
+        Result::Err(e) => e == MailStatus::ConnectionLost,
+        Result::Ok(_) => false,
+    };
+    item(inout bytes.as_slice_mut(), 2);
+    terminal
+        && closed(inout mesh)
+        && !active(inout mesh, 0, 1)
+        && send(
+            inout mesh,
+            inout producer,
+            inout audit,
+            inout writer,
+            in CONSUMER,
+            in ITEM,
+            in ITEM_TYPE,
+            in bytes.as_slice()
+        )
+            == Status::WriterClosed
+        && auditor_open(in audit) == 0
+        && auditor_counts(in audit).faulted == FAULTED_SESSIONS
+        && stream_items(inout mesh, 0, 2, NEXT_CHANNEL, SURVIVING_ITEMS, false)
+}

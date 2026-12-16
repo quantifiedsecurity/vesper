@@ -1,0 +1,249 @@
+// Read exactly one field at a time. Stop on the first malformed
+// prefix before reserving body storage. A complete earlier record is
+// delivered even when the next one is malformed or truncated at FIN.
+use self::wire::{
+    Direction, ConfigError, MAGIC, HEADER_LEN, CHANNEL_AT, SOURCE_AT, DESTINATION_AT, FRAME,
+    ABANDON, SEQUENCE_LEN, NAME_LIMIT, BODY_PREFIX, ERR_MALFORMED, validate_limit
+};
+use @vesper/prism-h3-endpoint::{Endpoint, endpoint_read, endpoint_stop};
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::is_uni;
+use @vesper/chorus::session::{Mon, mon_ep_on_frame, EpFrameStatus};
+
+pub copy enum Field {
+    StreamHeader,
+    RecordTag,
+    Sequence,
+    LabelLength,
+    FrameLabel,
+    TypeLength,
+    PayloadType,
+    BodyLength,
+    FrameBody
+}
+
+pub copy enum ReadStatus {
+    NeedBytes,
+    ReceivedFrame,
+    PeerGone,
+    MalformedRecord,
+    EndOfStream
+}
+
+pub struct Reader {
+    id: u64,
+    limit: u64,
+    key: Option[Direction],
+    seq: u64,
+    label: String,
+    payload_ty: String,
+    body: ChunkSeq[u8],
+    field: Field,
+    need: u64,
+    bytes: ChunkSeq[u8],
+    fin: bool,
+    status: ReadStatus
+}
+
+pub fn reader(id: u64, limit: u64) -> Reader eff [Fail[ConfigError]] {
+    validate_limit(limit);
+    if !is_uni(id) {
+        Fail::raise(ConfigError::BadDirection);
+    }
+    Reader {
+        id,
+        limit,
+        key: Option::None,
+        seq: 0,
+        label: String::new(),
+        payload_ty: String::new(),
+        body: ChunkSeq::new[u8](),
+        field: Field::StreamHeader,
+        need: HEADER_LEN,
+        bytes: ChunkSeq::new[u8](),
+        fin: false,
+        status: ReadStatus::NeedBytes
+    }
+}
+
+fn magic_prefix(in src: Slice[u8]) -> bool {
+    let magic = MAGIC.as_bytes();
+    for i in 0..magic.len() {
+        if i == src.len() {
+            break;
+        }
+        if src.try_get(i) != magic.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn next(inout r: Reader, field: Field, need: u64) {
+    r.bytes.clear();
+    r.field = field;
+    r.need = need;
+}
+
+fn consume(inout r: Reader) -> ReadStatus {
+    match r.field {
+        Field::StreamHeader => {
+            let source = r.bytes.as_slice().try_read_u16_be(SOURCE_AT).unwrap_or(0);
+            let destination = r.bytes.as_slice().try_read_u16_be(DESTINATION_AT).unwrap_or(0);
+            if source == destination {
+                return ReadStatus::MalformedRecord;
+            }
+            let channel = r.bytes.as_slice().try_read_u64_be(CHANNEL_AT).unwrap_or(0);
+            r.key = Option::Some(Direction { channel, source, destination });
+            next(inout r, Field::RecordTag, 1);
+        },
+        Field::RecordTag => {
+            let tag = r.bytes.try_get(0).unwrap_or(0);
+            if tag == ABANDON {
+                next(inout r, Field::RecordTag, 1);
+                return ReadStatus::PeerGone;
+            }
+            if tag != FRAME {
+                return ReadStatus::MalformedRecord;
+            }
+            next(inout r, Field::Sequence, SEQUENCE_LEN);
+        },
+        Field::Sequence => {
+            r.seq = r.bytes.as_slice().try_read_u64_be(0).unwrap_or(0);
+            next(inout r, Field::LabelLength, 1);
+        },
+        Field::LabelLength => {
+            let size = widen_u64(r.bytes.try_get(0).unwrap_or(0));
+            if size > NAME_LIMIT {
+                return ReadStatus::MalformedRecord;
+            }
+            next(inout r, Field::FrameLabel, size);
+        },
+        Field::FrameLabel => {
+            r.label = match String::from_utf8(in r.bytes.as_slice()) {
+                Option::Some(s) => s,
+                Option::None => return ReadStatus::MalformedRecord,
+            };
+            next(inout r, Field::TypeLength, 1);
+        },
+        Field::TypeLength => {
+            let size = widen_u64(r.bytes.try_get(0).unwrap_or(0));
+            if size > NAME_LIMIT {
+                return ReadStatus::MalformedRecord;
+            }
+            next(inout r, Field::PayloadType, size);
+        },
+        Field::PayloadType => {
+            r.payload_ty = match String::from_utf8(in r.bytes.as_slice()) {
+                Option::Some(s) => s,
+                Option::None => return ReadStatus::MalformedRecord,
+            };
+            next(inout r, Field::BodyLength, BODY_PREFIX);
+        },
+        Field::BodyLength => {
+            let size = widen_u64(r.bytes.as_slice().try_read_u32_be(0).unwrap_or(0));
+            if size > r.limit {
+                return ReadStatus::MalformedRecord;
+            }
+            next(inout r, Field::FrameBody, size);
+        },
+        Field::FrameBody => {
+            swap(inout r.body, inout r.bytes);
+            next(inout r, Field::RecordTag, 1);
+            return ReadStatus::ReceivedFrame;
+        }
+    }
+    ReadStatus::NeedBytes
+}
+
+fn incomplete(in r: Reader) -> ReadStatus {
+    if !r.fin {
+        return ReadStatus::NeedBytes;
+    }
+    if (r.field == Field::StreamHeader || r.field == Field::RecordTag)
+        && r.bytes.try_get(0) == Option::None
+    {
+        return ReadStatus::EndOfStream;
+    }
+    ReadStatus::MalformedRecord
+}
+
+fn decode(
+    inout r: Reader,
+    inout e: Endpoint,
+    inout scratch: Slice[u8]
+) -> ReadStatus eff [Fail[TransportError]] {
+    loop {
+        let used = r.bytes.len();
+        if used < r.need {
+            if r.fin || scratch.try_get(0) == Option::None {
+                return incomplete(in r);
+            }
+            let left = r.need -% used;
+            let cap = if left < scratch.len() {
+                left
+            } else {
+                scratch.len()
+            };
+            let got = endpoint_read(inout e, r.id, inout scratch[0..cap]);
+            r.fin = got.fin;
+            r.bytes.extend(in scratch[0..got.len]);
+            if r.field == Field::StreamHeader && !magic_prefix(in r.bytes.as_slice()) {
+                return ReadStatus::MalformedRecord;
+            }
+            if r.bytes.len() < r.need {
+                return incomplete(in r);
+            }
+        }
+        let status = consume(inout r);
+        if status != ReadStatus::NeedBytes {
+            return status;
+        }
+    }
+}
+
+// The frame fields are valid until the next poll. A caller passing a
+// one-byte scratch slice can drive the same decoder at every split.
+pub fn poll(
+    inout r: Reader,
+    inout e: Endpoint,
+    inout scratch: Slice[u8]
+) -> ReadStatus eff [Fail[TransportError]] {
+    if r.status == ReadStatus::MalformedRecord || r.status == ReadStatus::EndOfStream {
+        return r.status;
+    }
+    r.status = ReadStatus::NeedBytes;
+    let status = decode(inout r, inout e, inout scratch);
+    if status == ReadStatus::MalformedRecord {
+        endpoint_stop(inout e, r.id, ERR_MALFORMED);
+        r.bytes.clear();
+    }
+    r.status = status;
+    status
+}
+
+pub fn deliver(in r: Reader, inout m: Mon, expected: Direction, slot: u64) -> u64 {
+    let key = match r.key {
+        Option::Some(k) => k,
+        Option::None => return EpFrameStatus::Misrouted,
+    };
+    if r.status != ReadStatus::ReceivedFrame
+        || m.ro.try_get(widen_u64(expected.destination)) != Option::Some(m.role_sym)
+        || widen_u64(expected.source) >= m.ro.len()
+    {
+        return EpFrameStatus::Misrouted;
+    }
+    mon_ep_on_frame(
+        inout m,
+        expected.channel,
+        widen_u64(expected.destination),
+        widen_u64(expected.source),
+        key.channel,
+        widen_u64(key.source),
+        widen_u64(key.destination),
+        r.seq,
+        in r.label.as_str(),
+        in r.payload_ty.as_str(),
+        slot
+    )
+}

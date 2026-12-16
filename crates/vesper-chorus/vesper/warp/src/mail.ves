@@ -1,0 +1,306 @@
+// Per-direction WarpNet mailboxes. The link identity comes from host
+// placement, independently of the role and channel in the VCS1 header.
+use self::wire::{Direction, BODY_LIMIT, NAME_LIMIT};
+use self::reader::{Reader, ReadStatus};
+use self::network::{Rates, Network, NetworkError, network};
+use @vesper/chorus::session::{
+    Mon, EpFrameStatus, EpSendStatus, mon_role_id, mon_ep_send, mon_ep_on_frame
+};
+
+pub const MIN_HOSTS: u32 = 2;
+pub const MAX_HOSTS: u32 = 16;
+const MAX_ROLES: u64 = 65535;
+const MAX_STREAMS: u64 = 1024;
+
+pub copy struct Config {
+    nodes: u32,
+    seed: u64,
+    rates: Rates,
+    step_ns: u64,
+    max_wait_steps: u32,
+    max_streams_uni: u64,
+    max_body: u64,
+    handshake_steps: u32
+}
+
+pub copy enum MailError {
+    InvalidNetworkConfig,
+    InvalidPlacement,
+    InvalidInbox,
+    InvalidMonitor,
+    TypestateMismatch
+}
+
+pub fn configured(c: Config) -> Network eff [Fail[NetworkError], Fail[MailError]] {
+    if c.nodes < MIN_HOSTS
+        || c.nodes > MAX_HOSTS
+        || c.max_wait_steps == 0
+        || c.max_streams_uni == 0
+        || c.max_streams_uni > MAX_STREAMS
+        || c.max_body == 0
+        || c.max_body > BODY_LIMIT
+    {
+        Fail::raise(MailError::InvalidNetworkConfig);
+    }
+    network(c.seed, c.rates, c.step_ns)
+}
+
+pub struct Placement {
+    node: u32,
+    roles: ChunkSeq[u32],
+    max_body: u64,
+    wait_steps: u64
+}
+
+pub fn placement(
+    c: Config,
+    node: u32,
+    in hosts: Slice[u32]
+) -> Placement eff [Fail[NetworkError], Fail[MailError]] {
+    let _ = configured(c);
+    if node >= c.nodes || hosts.len() > MAX_ROLES {
+        Fail::raise(MailError::InvalidPlacement);
+    }
+    let mut roles = ChunkSeq::new[u32]();
+    for i in 0..hosts.len() {
+        let id = hosts.try_get(i).unwrap_or(c.nodes);
+        if id >= c.nodes {
+            Fail::raise(MailError::InvalidPlacement);
+        }
+        roles.push(id);
+    }
+    Placement { node, roles, max_body: c.max_body, wait_steps: widen_u64(c.max_wait_steps) }
+}
+
+pub copy enum MailStatus {
+    Enqueued,
+    NoMail,
+    InboxFull,
+    OtherRoute,
+    SenderGone,
+    BadRecord,
+    ConnectionLost,
+    ReceiveTimeout,
+    BadSessionStep,
+    DecodeFailed
+}
+
+pub struct Message {
+    direction: Direction,
+    sequence: u64,
+    label: String,
+    payload_type: String,
+    body: ChunkSeq[u8]
+}
+
+pub struct Inbox {
+    direction: Direction,
+    local: u32,
+    remote: u32,
+    limit: u64,
+    wait_steps: u64,
+    slots: u64,
+    bytes: u64,
+    incoming: ChunkSeq[Message],
+    outgoing: ChunkSeq[Message],
+    terminal: MailStatus
+}
+
+// Bound both the number of queued records and their total body bytes.
+pub fn inbox(in p: Placement, key: Direction, slots: u64) -> Inbox eff [Fail[MailError]] {
+    let src = widen_u64(key.source);
+    let dst = widen_u64(key.destination);
+    if src == dst
+        || slots == 0
+        || slots > MAX_STREAMS
+        || src >= p.roles.len()
+        || p.roles.try_get(dst) != Option::Some(p.node)
+    {
+        Fail::raise(MailError::InvalidInbox);
+    }
+    Inbox {
+        direction: key,
+        local: p.node,
+        remote: p.roles.try_get(src).unwrap_or(MAX_HOSTS),
+        limit: p.max_body,
+        wait_steps: p.wait_steps,
+        slots,
+        bytes: 0,
+        incoming: ChunkSeq::new[Message](),
+        outgoing: ChunkSeq::new[Message](),
+        terminal: MailStatus::NoMail
+    }
+}
+
+pub fn pending(in q: Inbox) -> u64 {
+    q.incoming.len() +% q.outgoing.len()
+}
+
+fn admission(in q: Inbox, size: u64) -> MailStatus {
+    if q.terminal != MailStatus::NoMail {
+        return q.terminal;
+    }
+    if size > q.limit {
+        return MailStatus::BadRecord;
+    }
+    if pending(in q) >= q.slots || size > BODY_LIMIT -% q.bytes {
+        return MailStatus::InboxFull;
+    }
+    MailStatus::Enqueued
+}
+
+fn own(in text: Str) -> String {
+    let mut value = String::new();
+    value.push_str(in text);
+    value
+}
+
+fn append(inout q: Inbox, sequence: u64, in label: Str, in ty: Str, in body: Slice[u8]) {
+    let mut owned = ChunkSeq::new[u8]();
+    owned.extend(in body);
+    q.bytes = q.bytes +% body.len();
+    q.incoming.push(sink Message {
+        direction: q.direction,
+        sequence,
+        label: own(in label),
+        payload_type: own(in ty),
+        body: owned
+    });
+}
+
+// A backpressured writer must be able to retry the same session step.
+pub fn send_local(
+    inout q: Inbox,
+    inout m: Mon,
+    in peer: Str,
+    in label: Str,
+    in ty: Str,
+    in body: Slice[u8]
+) -> MailStatus {
+    if q.local != q.remote
+        || m.ro.try_get(widen_u64(q.direction.source)) != Option::Some(m.role_sym)
+        || mon_role_id(in m, in peer) != widen_u64(q.direction.destination)
+    {
+        return MailStatus::OtherRoute;
+    }
+    if label.as_bytes().len() > NAME_LIMIT || ty.as_bytes().len() > NAME_LIMIT {
+        return MailStatus::BadRecord;
+    }
+    let status = admission(in q, body.len());
+    if status != MailStatus::Enqueued {
+        return status;
+    }
+    let sent = mon_ep_send(inout m, in peer, in label, in ty);
+    if sent.status != EpSendStatus::Ok {
+        return MailStatus::BadSessionStep;
+    }
+    append(inout q, sent.seq, in label, in ty, in body);
+    MailStatus::Enqueued
+}
+
+pub fn abandon(inout q.{terminal}: Inbox) {
+    if q.terminal == MailStatus::NoMail || q.terminal == MailStatus::ConnectionLost {
+        q.terminal = MailStatus::SenderGone;
+    }
+}
+
+pub fn disconnected(inout q.{terminal}: Inbox) {
+    if q.terminal == MailStatus::NoMail {
+        q.terminal = MailStatus::ConnectionLost;
+    }
+}
+
+// Supply the host index of the authenticated connection. On InboxFull,
+// keep the current reader fields and retry before polling that stream.
+pub fn route(inout q: Inbox, sender: u32, in r: Reader) -> MailStatus {
+    if q.local == q.remote || sender != q.remote {
+        return MailStatus::OtherRoute;
+    }
+    let d = match r.key {
+        Option::Some(k) => k,
+        Option::None => return MailStatus::OtherRoute,
+    };
+    if d.channel != q.direction.channel
+        || d.source != q.direction.source
+        || d.destination != q.direction.destination
+    {
+        return MailStatus::OtherRoute;
+    }
+    if r.status == ReadStatus::MalformedRecord {
+        q.terminal = MailStatus::BadRecord;
+        return q.terminal;
+    }
+    if r.status == ReadStatus::PeerGone {
+        abandon(inout q);
+        return q.terminal;
+    }
+    if r.status != ReadStatus::ReceivedFrame {
+        return MailStatus::NoMail;
+    }
+    let status = admission(in q, r.body.len());
+    if status == MailStatus::Enqueued {
+        append(inout q, r.seq, in r.label.as_str(), in r.payload_ty.as_str(), in r.body.as_slice());
+    }
+    status
+}
+
+// FIFO via two stacks. Drain all preceding records before exposing the
+// terminal state of a malformed, abandoned or closed direction.
+fn oldest(inout q: Inbox) -> Option[Message] {
+    if let Option::Some(next) = q.outgoing.pop() {
+        return Option::Some(next);
+    }
+    let n = q.incoming.len();
+    for _ in 0..n {
+        if let Option::Some(m) = q.incoming.pop() {
+            q.outgoing.push(sink m);
+        }
+    }
+    q.outgoing.pop()
+}
+
+pub fn try_receive(inout q: Inbox) -> Result[Message, MailStatus] {
+    match oldest(inout q) {
+        Option::Some(m) => {
+            q.bytes = q.bytes -% m.body.len();
+            Result::Ok(m)
+        },
+        Option::None => Result::Err(q.terminal),
+    }
+}
+
+// Poll once at the start step and once after each permitted network
+// step. Preserve any later arrival for the next receive operation.
+pub fn receive_until(inout q: Inbox, start: u64, in net: Network) -> Result[Message, MailStatus] {
+    if net.steps -% start > q.wait_steps {
+        return Result::Err(MailStatus::ReceiveTimeout);
+    }
+    try_receive(inout q)
+}
+
+pub fn deliver(in msg: Message, inout m: Mon, expected: Direction, slot: u64) -> u64 {
+    let d = msg.direction;
+    let src = widen_u64(d.source);
+    let dst = widen_u64(d.destination);
+    if d.channel != expected.channel
+        || d.destination != expected.destination
+        || d.source != expected.source
+        || m.ro.try_get(dst) != Option::Some(m.role_sym)
+        || src >= m.ro.len()
+    {
+        return EpFrameStatus::Misrouted;
+    }
+    mon_ep_on_frame(
+        inout m,
+        d.channel,
+        dst,
+        src,
+        d.channel,
+        src,
+        dst,
+        msg.sequence,
+        in msg.label.as_str(),
+        in msg.payload_type.as_str(),
+        slot
+    )
+}

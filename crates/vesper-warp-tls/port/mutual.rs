@@ -299,6 +299,8 @@ fn required_proof_cannot_be_omitted_or_downgraded() {
     let empty = client
         .verified_server_flight(&flight, TEST_CA, NOW_SECS, SERVER_SCID, ODCID, false, &[])
         .unwrap();
+    assert!(!client.as_ref().session().client_auth());
+    assert!(!client.as_ref().session().supports_tickets());
     assert!(peer.receive(vec![(Space::Handshake, 0, empty)]).is_err());
     client.close();
 }
@@ -399,6 +401,10 @@ fn scheduled_channel_waits_for_identity_and_closes_on_failure() {
             )
             .unwrap();
         }
+        assert_eq!(
+            client.as_ref().session().client_auth(),
+            failure != Some(CERTIFICATE_REQUIRED)
+        );
         transfer(
             &mut left,
             &client,

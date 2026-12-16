@@ -1,0 +1,123 @@
+// tests/warp_session.rs::bind_rejects_wrong_nary_and_fan_out_types
+// Build the expected local types independently of global projection.
+use self::placement::{KV, CLIENT, GET, VALUE_TYPE};
+use self::kv::{PUT, DEL, STOP, DONE, VALUE};
+use self::fanout::{SLOT_PROTOCOL, LEADER, FIRST, APPEND, SLOT_TYPE, ACK, ACK_TYPE};
+use @vesper/chorus::{C, parse};
+use @vesper/chorus::session::{Auditor, auditor_new, auditor_open, auditor_counts};
+use @vesper/chorus::local::{l_var, l_msg, l_rec, choice};
+use @vesper/chorus::util::intern_str;
+use @vesper/chorus-warp::mail::MailError;
+use @vesper/chorus-warp::monitored::{bind_local, abandoned};
+
+const CHANNEL: u64 = 1;
+const SERVER_ID: u64 = 1;
+const LEADER_ID: u64 = 0;
+const FIRST_ID: u64 = 1;
+const SECOND_ID: u64 = 2;
+const THIRD_ID: u64 = 3;
+const BINDER: Str = "Z";
+const OPEN_STATE: Str = "select";
+
+copy enum Client {
+    Reordered,
+    MissingDelete,
+    WrongNext,
+    Flipped,
+    EmptySelection
+}
+
+fn branch(inout c: C, in label: Str, in payload: Str, next: u64) {
+    let l = intern_str(inout c, in label);
+    let p = intern_str(inout c, in payload);
+    c.tmp.push(l);
+    c.tmp.push(p);
+    c.tmp.push(next);
+}
+
+fn client(inout c: C, shape: Client) -> u64 {
+    let flipped = shape == Client::Flipped;
+    let binder = intern_str(inout c, in BINDER);
+    let resume = l_var(inout c, binder);
+    let value_label = intern_str(inout c, in VALUE);
+    let done_label = intern_str(inout c, in DONE);
+    let payload = intern_str(inout c, in VALUE_TYPE);
+    let unit = intern_str(inout c, in "");
+    let value = l_msg(inout c, flipped, SERVER_ID, value_label, payload, resume);
+    let done = l_msg(inout c, flipped, SERVER_ID, done_label, unit, resume);
+    let start = c.tmp.len();
+    if shape != Client::EmptySelection {
+        let end = c.l_end;
+        branch(inout c, in STOP, in "", end);
+        if shape != Client::MissingDelete {
+            let next = if shape == Client::WrongNext {
+                value
+            } else {
+                done
+            };
+            branch(inout c, in DEL, in VALUE_TYPE, next);
+        }
+        branch(inout c, in PUT, in VALUE_TYPE, done);
+        branch(inout c, in GET, in VALUE_TYPE, value);
+    }
+    let body = choice(inout c, !flipped, SERVER_ID, start);
+    l_rec(inout c, binder, body)
+}
+
+fn refused(inout audit: Auditor, inout c: C, in role: Str, expected: u64) -> bool {
+    handle Fail[MailError] in {
+        let _ = bind_local(inout audit, CHANNEL, inout c, in role, expected);
+        false
+    } with {
+        return ok => ok,
+        raise(e, _) => e == MailError::TypestateMismatch,
+    }
+}
+
+fn fanout(inout audit: Auditor) -> bool {
+    let mut c = parse(in SLOT_PROTOCOL);
+    let append = intern_str(inout c, in APPEND);
+    let slot = intern_str(inout c, in SLOT_TYPE);
+    let ack = intern_str(inout c, in ACK);
+    let amount = intern_str(inout c, in ACK_TYPE);
+    let end = c.l_end;
+    let third = l_msg(inout c, false, THIRD_ID, ack, amount, end);
+    let second = l_msg(inout c, false, SECOND_ID, ack, amount, third);
+    let gather = l_msg(inout c, false, FIRST_ID, ack, amount, second);
+    let last = l_msg(inout c, true, THIRD_ID, append, slot, gather);
+    let first = l_msg(inout c, true, FIRST_ID, append, slot, last);
+    let swapped = l_msg(inout c, true, SECOND_ID, append, slot, first);
+    let short_last = l_msg(inout c, true, SECOND_ID, append, slot, gather);
+    let short = l_msg(inout c, true, FIRST_ID, append, slot, short_last);
+    let reply = l_msg(inout c, true, LEADER_ID, ack, amount, end);
+    let no_persist = l_msg(inout c, false, LEADER_ID, append, slot, reply);
+    refused(inout audit, inout c, in LEADER, swapped)
+        && refused(inout audit, inout c, in LEADER, short)
+        && refused(inout audit, inout c, in FIRST, no_persist)
+}
+
+pub fn run() -> bool eff [Fail[MailError]] {
+    let mut c = parse(in KV);
+    let mut audit = auditor_new();
+    let missing = client(inout c, Client::MissingDelete);
+    let wrong = client(inout c, Client::WrongNext);
+    let flipped = client(inout c, Client::Flipped);
+    let empty = client(inout c, Client::EmptySelection);
+    let reordered = client(inout c, Client::Reordered);
+    if !refused(inout audit, inout c, in CLIENT, missing)
+        || !refused(inout audit, inout c, in CLIENT, wrong)
+        || !refused(inout audit, inout c, in CLIENT, flipped)
+        || !refused(inout audit, inout c, in CLIENT, empty)
+        || !fanout(inout audit)
+    {
+        return false;
+    }
+    let mut session = bind_local(inout audit, CHANNEL, inout c, in CLIENT, reordered);
+    abandoned(inout session, inout audit, in CLIENT, in OPEN_STATE);
+    let counts = auditor_counts(in audit);
+    counts.opened == 1
+        && counts.leaked == 1
+        && counts.closed == 0
+        && counts.faulted == 0
+        && auditor_open(in audit) == 0
+}

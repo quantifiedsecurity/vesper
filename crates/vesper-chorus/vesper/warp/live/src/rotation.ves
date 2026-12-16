@@ -1,0 +1,293 @@
+// Replay tests/warp_tls.rs on mutually authenticated Vesper peers.
+use @vesper/chorus-warp::mesh::{Mesh, select_pair, turn};
+use @vesper/chorus-warp::control::{
+    key_update, link_info, close_link, open_remote, send_remote, finish_remote, flush_remote
+};
+use @vesper/chorus-warp::link::{LinkError, audit};
+use @vesper/chorus-warp::network::Rates;
+use @vesper/chorus-warp::wire::{Direction, ConfigError, Status};
+use @vesper/chorus-warp::reader::{ReadStatus, reader, poll, deliver};
+use @vesper/chorus::parse;
+use @vesper/chorus::session::{Mon, MonStatus, mon_parsed, mon_is_end, EpFrameStatus};
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/prism-h3-endpoint::{endpoint_reason, endpoint_ready, endpoint_accept, CloseReason};
+
+const ITEMS: u64 = 40;
+const UPDATE_AT: u64 = 10;
+pub const ITEM_BYTES: u64 = 8;
+const PAYLOAD_FACTOR: u64 = 7;
+const FIRST_CHANNEL: u64 = 5;
+const SECOND_CHANNEL: u64 = 6;
+const FINAL_GENERATION: u64 = 2;
+pub const CLOSE_CODE: u64 = 0x77;
+pub const MAX_STEPS: u64 = 4096;
+pub const PRODUCER: Str = "P";
+pub const CONSUMER: Str = "C";
+pub const ITEM: Str = "Item";
+pub const ITEM_TYPE: Str = "u64";
+const FIN: Str = "Fin";
+
+const STREAM: Str = "roles P, C; rec L { P -> C { Item(u64) { continue L; } Fin() { } } }";
+pub fn stream(in role: Str) -> Mon {
+    let mut protocol = parse(in STREAM);
+    mon_parsed(inout protocol, in role)
+}
+
+fn payload(inout bytes: Slice[u8], item: u64) {
+    let _ = bytes.try_write_u64_be(0, item *% PAYLOAD_FACTOR);
+}
+
+fn update(
+    inout mesh: Mesh,
+    src: u32,
+    dst: u32
+) -> bool eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
+    if !key_update(inout mesh, src, dst) {
+        return false;
+    }
+    handle Fail[WcErr] in {
+        let _ = key_update(inout mesh, src, dst);
+        false
+    } with {
+        return ok => ok,
+        raise(err, _) => err == WcErr::KeyUpdateNotPermitted,
+    }
+}
+
+fn transmit(
+    inout mesh: Mesh,
+    src: u32,
+    dst: u32,
+    channel: u64,
+    count: u64,
+    rotate: bool
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError],
+    Fail[TransportError],
+    Fail[ConfigError],
+] {
+    let key = Direction { channel, source: 0, destination: 1 };
+    let reverse = src > dst;
+    let mut writer = open_remote(inout mesh, src, dst, key, ITEM_BYTES);
+    let mut rx = reader(writer.wire.id, ITEM_BYTES);
+    let mut tx_mon = stream(in PRODUCER);
+    let mut rx_mon = stream(in CONSUMER);
+    if tx_mon.status != MonStatus::Ok || rx_mon.status != MonStatus::Ok {
+        return false;
+    }
+    let mut bytes = zeros(ITEM_BYTES);
+    let mut scratch = zeros(ITEM_BYTES);
+    let mut opened = false;
+    let mut item: u64 = 0;
+    let mut queued = false;
+    for _ in 0..MAX_STEPS {
+        if !queued && item <= count {
+            if item == count {
+                if send_remote(
+                    inout mesh,
+                    inout writer,
+                    inout tx_mon,
+                    in CONSUMER,
+                    in FIN,
+                    in "",
+                    in bytes[0..0]
+                )
+                    != Status::Queued
+                {
+                    return false;
+                }
+                finish_remote(inout writer, false);
+            } else {
+                payload(inout bytes.as_slice_mut(), item);
+                if send_remote(
+                    inout mesh,
+                    inout writer,
+                    inout tx_mon,
+                    in CONSUMER,
+                    in ITEM,
+                    in ITEM_TYPE,
+                    in bytes.as_slice()
+                )
+                    != Status::Queued
+                {
+                    return false;
+                }
+            }
+            queued = true;
+        }
+        let _ = flush_remote(inout mesh, inout writer);
+        if !turn(inout mesh) {
+            return false;
+        }
+        if !opened {
+            let incoming = if reverse {
+                endpoint_accept(inout mesh.current.left)
+            } else {
+                endpoint_accept(inout mesh.current.right)
+            };
+            if let Option::Some(id) = incoming {
+                if id != writer.wire.id {
+                    return false;
+                }
+                opened = true;
+            } else {
+                continue;
+            }
+        }
+        let status = if reverse {
+            poll(inout rx, inout mesh.current.left, inout scratch.as_slice_mut())
+        } else {
+            poll(inout rx, inout mesh.current.right, inout scratch.as_slice_mut())
+        };
+        if status == ReadStatus::NeedBytes {
+            continue;
+        }
+        if status == ReadStatus::EndOfStream {
+            return item == count +% 1 && mon_is_end(in tx_mon) && mon_is_end(in rx_mon);
+        }
+        if status != ReadStatus::ReceivedFrame
+            || rx.seq != item
+            || deliver(in rx, inout rx_mon, key, 0) != EpFrameStatus::AcceptedNow
+        {
+            return false;
+        }
+        if item < count {
+            if rx.body.as_slice().try_read_u64_be(0) != Option::Some(item *% PAYLOAD_FACTOR) {
+                return false;
+            }
+        } else if rx.body.try_get(0) != Option::None {
+            return false;
+        }
+        if rotate && item == UPDATE_AT && !update(inout mesh, src, dst) {
+            return false;
+        }
+        item = item +% 1;
+        queued = false;
+    }
+    false
+}
+
+pub fn stream_items(
+    inout mesh: Mesh,
+    src: u32,
+    dst: u32,
+    channel: u64,
+    count: u64,
+    rotate: bool
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError],
+    Fail[TransportError],
+    Fail[ConfigError]
+] {
+    select_pair(inout mesh, src, dst) && transmit(inout mesh, src, dst, channel, count, rotate)
+}
+
+fn updated(inout mesh: Mesh) -> bool {
+    if let Option::Some(info) = link_info(inout mesh, 1, 0) {
+        return info.client == 0
+            && info.server == 1
+            && info.left.sent_generation == FINAL_GENERATION
+            && info.left.received_generation == FINAL_GENERATION
+            && info.right.sent_generation == FINAL_GENERATION
+            && info.right.received_generation == FINAL_GENERATION;
+    }
+    false
+}
+
+pub fn loss_rates() -> Rates {
+    Rates { loss_ppm: 100000, reorder_ppm: 50000, duplicate_ppm: 10000 }
+}
+
+pub fn exchange(
+    inout mesh: Mesh
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError],
+    Fail[TransportError],
+    Fail[ConfigError],
+] {
+    mesh.net.rates = loss_rates();
+    mesh.current.a.path.blocked = false;
+    mesh.current.b.path.blocked = false;
+    if !stream_items(inout mesh, 0, 1, FIRST_CHANNEL, ITEMS, true)
+        || !stream_items(inout mesh, 1, 0, SECOND_CHANNEL, ITEMS, true)
+        || !updated(inout mesh)
+        || mesh.net.dropped == 0
+        || mesh.net.reordered == 0
+    {
+        return false;
+    }
+    if !close_link(inout mesh, 1, 0, CLOSE_CODE) {
+        return false;
+    }
+    for _ in 0..MAX_STEPS {
+        if !turn(inout mesh) {
+            return false;
+        }
+        if !endpoint_ready(in mesh.current.left) {
+            return endpoint_reason(in mesh.current.left) == CloseReason::PeerApplication(CLOSE_CODE)
+                && endpoint_reason(in mesh.current.right) == CloseReason::Application(CLOSE_CODE)
+                && audit(inout mesh.current.a.link)
+                && audit(inout mesh.current.b.link);
+        }
+    }
+    false
+}

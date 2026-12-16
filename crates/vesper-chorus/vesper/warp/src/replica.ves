@@ -1,0 +1,565 @@
+// The replicated-log scenario in Chorus uses a dedicated mesh. The
+// existing consensus engine owns election, partition, log and invariant
+// decisions. All vote and append payloads pass through typed VCS1 sessions.
+use self::rpc::{Call, transfer, drain};
+use self::mesh::{Mesh, block};
+use self::mail::{Config, MailStatus, MailError};
+use self::monitored::{bind, action, close, fault};
+use self::wire::ConfigError;
+use self::network::NetworkError;
+use self::link::LinkError;
+use @vesper/chorus::{C, parse};
+use @vesper/chorus::session::{Auditor, auditor_new, mon_parsed};
+use @vesper/chorus::replog::{
+    ReplogCore, ReplogCfgErr, replog_validate_cfg, replog_new, replog_partition, replog_start_elect,
+    replog_prep_vote, replog_on_vote_req, replog_on_vote_fault, replog_on_vote_resp,
+    replog_finish_elect, replog_begin_lead, replog_propose_round, replog_prep_append,
+    replog_on_append_req, replog_check_follower, replog_on_append_fault, replog_on_append_resp,
+    replog_converged
+};
+use @vesper/chorus::wire::{
+    WireErr, RaftEntry, ack_encode_seq, ack_decode, batch_encode_arena_seq, batch_decode,
+    votereq_encode_seq, votereq_decode, term_encode_seq, term_decode
+};
+use @vesper/crypto::CryptoError;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::WarpError;
+
+const VOTE: Str = "roles Candidate, Voter; Candidate -> Voter: RequestVote(VoteReq); Voter -> Candidate { Grant(VoteResp) { } Deny(VoteResp) { } }";
+const APPEND: Str = "roles Leader, Follower; Leader -> Follower: AppendEntries(AppendBatch); Follower: persist; Follower -> Leader { Accept(AppendAck) { } Reject(AppendAck) { } }";
+const CANDIDATE: Str = "Candidate";
+const VOTER: Str = "Voter";
+const LEADER: Str = "Leader";
+const FOLLOWER: Str = "Follower";
+const REQUEST: Str = "RequestVote";
+const REQUEST_TYPE: Str = "VoteReq";
+const GRANT: Str = "Grant";
+const DENY: Str = "Deny";
+const RESPONSE_TYPE: Str = "VoteResp";
+const ENTRIES: Str = "AppendEntries";
+const BATCH_TYPE: Str = "AppendBatch";
+const PERSIST: Str = "persist";
+const ACCEPT: Str = "Accept";
+const REJECT: Str = "Reject";
+const ACK_TYPE: Str = "AppendAck";
+const HEAL_ATTEMPTS_PER_NODE: u64 = 4;
+const SETTLE_STEPS: u32 = 200000;
+
+pub copy enum ReplicaError {
+    BadReplicaConfig,
+    SessionFailed,
+    NoConvergence,
+    FailedInvariant
+}
+
+pub copy struct LogOptions {
+    net: Config,
+    terms: u32,
+    rounds_per_term: u32,
+    proposals_per_round: u32,
+    partition_per_mille: u32,
+    max_batch: u32,
+    max_heal_rounds: u32
+}
+
+pub fn defaults(net: Config) -> LogOptions {
+    LogOptions {
+        net,
+        terms: 6,
+        rounds_per_term: 4,
+        proposals_per_round: 2,
+        partition_per_mille: 150,
+        max_batch: 32,
+        max_heal_rounds: 200
+    }
+}
+
+pub struct LogRun {
+    options: LogOptions,
+    core: ReplogCore,
+    audit: Auditor,
+    vote: C,
+    append: C,
+    settled: bool
+}
+
+fn require_log(ok: bool, why: ReplicaError) eff [Fail[ReplicaError]] {
+    if !ok {
+        Fail::raise(why);
+    }
+}
+
+pub fn valid(options: LogOptions) -> bool {
+    replog_validate_cfg(widen_u64(options.net.nodes), widen_u64(options.max_batch))
+        == ReplogCfgErr::Ok
+}
+
+fn start(options: LogOptions) -> LogRun {
+    LogRun {
+        options,
+        core: replog_new(
+            options.net.seed,
+            widen_u64(options.net.nodes),
+            widen_u64(options.max_batch),
+            widen_u64(options.proposals_per_round),
+            widen_u64(options.partition_per_mille)
+        ),
+        vote: parse(in VOTE),
+        append: parse(in APPEND),
+        audit: auditor_new(),
+        settled: false
+    }
+}
+
+fn apply_partitions(inout mesh: Mesh, inout core: ReplogCore, on: bool) eff [Fail[ReplicaError]] {
+    replog_partition(inout core, on);
+    for src in 0..core.n {
+        for dst in 0..core.n {
+            if src != dst {
+                let at = src *% core.n +% dst;
+                let blocked = core.blocked.try_get(at) == Option::Some(true);
+                require_log(
+                    block(inout mesh, wrapping_u32(src), wrapping_u32(dst), blocked),
+                    ReplicaError::BadReplicaConfig
+                );
+            }
+        }
+    }
+}
+
+fn same(in a: Str, in b: Str) -> bool {
+    a.as_bytes().eq(in b.as_bytes())
+}
+
+copy enum VoteState {
+    YesVote,
+    NoVote,
+    StepDown
+}
+
+fn vote(
+    inout mesh: Mesh,
+    inout run: LogRun,
+    c: u64,
+    v: u64,
+    term: u64
+) -> VoteState eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError],
+    Fail[ReplicaError],
+    Fail[WireErr]
+] {
+    let prep = replog_prep_vote(inout run.core, c);
+    let call = Call {
+        requester: wrapping_u32(c),
+        responder: wrapping_u32(v),
+        channel: prep.channel
+    };
+    let candidate_projection = mon_parsed(inout run.vote, in CANDIDATE);
+    let mut candidate = bind(inout run.audit, call.channel, sink candidate_projection);
+    let voter_projection = mon_parsed(inout run.vote, in VOTER);
+    let mut voter = bind(inout run.audit, call.channel, sink voter_projection);
+    let mut body = ChunkSeq::new[u8]();
+    votereq_encode_seq(in prep.req, inout body);
+    let request = match transfer(
+        inout mesh,
+        run.options.net,
+        call,
+        false,
+        inout run.audit,
+        inout candidate,
+        in CANDIDATE,
+        inout voter,
+        in VOTER,
+        in REQUEST,
+        in REQUEST_TYPE,
+        in body.as_slice()
+    ) {
+        Result::Ok(msg) => msg,
+        Result::Err(reason) => {
+            fault(inout voter, inout run.audit);
+            fault(inout candidate, inout run.audit);
+            require_log(reason == MailStatus::ReceiveTimeout, ReplicaError::SessionFailed);
+            // The voter missed the request and the candidate missed its reply.
+            replog_on_vote_fault(inout run.core);
+            replog_on_vote_fault(inout run.core);
+            return VoteState::NoVote;
+        },
+    };
+    let req = votereq_decode(in request.body.as_slice());
+    let decision = replog_on_vote_req(inout run.core, v, in req);
+    body.clear();
+    term_encode_seq(decision.term, inout body);
+    let label = if decision.grant { GRANT } else { DENY };
+    let response = transfer(
+        inout mesh,
+        run.options.net,
+        call,
+        true,
+        inout run.audit,
+        inout voter,
+        in VOTER,
+        inout candidate,
+        in CANDIDATE,
+        in label,
+        in RESPONSE_TYPE,
+        in body.as_slice()
+    );
+    let sent = close(inout voter, inout run.audit);
+    let reply = match response {
+        Result::Ok(msg) => msg,
+        Result::Err(reason) => {
+            fault(inout candidate, inout run.audit);
+            require_log(reason == MailStatus::ReceiveTimeout, ReplicaError::SessionFailed);
+            replog_on_vote_fault(inout run.core);
+            if !sent {
+                replog_on_vote_fault(inout run.core);
+            }
+            return VoteState::NoVote;
+        },
+    };
+    require_log(sent && close(inout candidate, inout run.audit), ReplicaError::SessionFailed);
+    let answer = term_decode(in reply.body.as_slice());
+    let yes = same(in reply.label.as_str(), in GRANT);
+    if replog_on_vote_resp(inout run.core, c, term, yes, answer) {
+        return VoteState::StepDown;
+    }
+    if yes {
+        VoteState::YesVote
+    } else {
+        VoteState::NoVote
+    }
+}
+
+fn elect(
+    inout mesh: Mesh,
+    inout run: LogRun,
+    c: u64,
+    term: u64
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError],
+    Fail[ReplicaError],
+    Fail[WireErr]
+] {
+    if !replog_start_elect(inout run.core, c, term) {
+        return false;
+    }
+    let mut votes: u64 = 1;
+    for v in 0..run.core.n {
+        if v != c {
+            match vote(inout mesh, inout run, c, v, term) {
+                VoteState::YesVote => {
+                    votes = votes +% 1;
+                },
+                VoteState::StepDown => return false,
+                VoteState::NoVote => {},
+            }
+        }
+    }
+    replog_finish_elect(inout run.core, mesh.net.now_ns, c, term, votes)
+}
+
+fn append(
+    inout mesh: Mesh,
+    inout run: LogRun,
+    leader: u64,
+    follower: u64
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError],
+    Fail[ReplicaError],
+    Fail[WireErr]
+] {
+    let prep = replog_prep_append(inout run.core, leader, follower);
+    let call = Call {
+        requester: wrapping_u32(leader),
+        responder: wrapping_u32(follower),
+        channel: prep.channel
+    };
+    let left_projection = mon_parsed(inout run.append, in LEADER);
+    let mut left = bind(inout run.audit, call.channel, sink left_projection);
+    let right_projection = mon_parsed(inout run.append, in FOLLOWER);
+    let mut right = bind(inout run.audit, call.channel, sink right_projection);
+    let mut body = ChunkSeq::new[u8]();
+    batch_encode_arena_seq(
+        in prep.header,
+        in run.core.log_pool.as_slice(),
+        prep.entry_off,
+        prep.entry_len,
+        inout body
+    );
+    let request = match transfer(
+        inout mesh,
+        run.options.net,
+        call,
+        false,
+        inout run.audit,
+        inout left,
+        in LEADER,
+        inout right,
+        in FOLLOWER,
+        in ENTRIES,
+        in BATCH_TYPE,
+        in body.as_slice()
+    ) {
+        Result::Ok(msg) => msg,
+        Result::Err(reason) => {
+            fault(inout left, inout run.audit);
+            fault(inout right, inout run.audit);
+            require_log(reason == MailStatus::ReceiveTimeout, ReplicaError::SessionFailed);
+            replog_on_append_fault(inout run.core);
+            replog_on_append_fault(inout run.core);
+            return true;
+        },
+    };
+    let mut entries = ChunkSeq::new[RaftEntry]();
+    let header = batch_decode(in request.body.as_slice(), inout entries);
+    let received = replog_on_append_req(inout run.core, follower, in header, in entries.as_slice());
+    require_log(action(inout right, inout run.audit, in PERSIST), ReplicaError::SessionFailed);
+    let label = if received.ack.accepted {
+        ACCEPT
+    } else {
+        REJECT
+    };
+    body.clear();
+    ack_encode_seq(in received.ack, inout body);
+    replog_check_follower(
+        inout run.core,
+        mesh.net.now_ns,
+        follower,
+        received.changed,
+        received.committed
+    );
+    let response = transfer(
+        inout mesh,
+        run.options.net,
+        call,
+        true,
+        inout run.audit,
+        inout right,
+        in FOLLOWER,
+        inout left,
+        in LEADER,
+        in label,
+        in ACK_TYPE,
+        in body.as_slice()
+    );
+    let sent = close(inout right, inout run.audit);
+    let reply = match response {
+        Result::Ok(msg) => msg,
+        Result::Err(reason) => {
+            fault(inout left, inout run.audit);
+            require_log(reason == MailStatus::ReceiveTimeout, ReplicaError::SessionFailed);
+            replog_on_append_fault(inout run.core);
+            if !sent {
+                replog_on_append_fault(inout run.core);
+            }
+            return true;
+        },
+    };
+    require_log(sent && close(inout left, inout run.audit), ReplicaError::SessionFailed);
+    let ack = ack_decode(in reply.body.as_slice());
+    let ok = same(in reply.label.as_str(), in ACCEPT);
+    let result = replog_on_append_resp(
+        inout run.core,
+        mesh.net.now_ns,
+        leader,
+        follower,
+        prep.header.term,
+        prep.sent_last,
+        in ack,
+        ok
+    );
+    result.keep_leading
+}
+
+fn lead(
+    inout mesh: Mesh,
+    inout run: LogRun,
+    leader: u64,
+    healing: bool
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError],
+    Fail[ReplicaError],
+    Fail[WireErr]
+] {
+    replog_begin_lead(inout run.core, leader);
+    let rounds = if healing {
+        run.options.max_heal_rounds
+    } else {
+        run.options.rounds_per_term
+    };
+    for round in 0..rounds {
+        if !healing || round == 0 {
+            replog_propose_round(inout run.core, mesh.net.now_ns, leader);
+        }
+        for f in 0..run.core.n {
+            if f != leader && !append(inout mesh, inout run, leader, f) {
+                return false;
+            }
+        }
+        if healing && replog_converged(in run.core, leader) {
+            return true;
+        }
+    }
+    false
+}
+
+fn rotate(inout next: u64, nodes: u64) -> u64 {
+    let current = next;
+    next = if current +% 1 == nodes {
+        0
+    } else {
+        current +% 1
+    };
+    current
+}
+
+pub fn replicate(
+    inout mesh: Mesh,
+    options: LogOptions
+) -> LogRun eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[LinkError],
+    Fail[ConfigError],
+    Fail[MailError],
+    Fail[NetworkError],
+    Fail[ReplicaError],
+    Fail[WireErr]
+] {
+    require_log(valid(options) && options.net.nodes == mesh.nodes, ReplicaError::BadReplicaConfig);
+    let mut run = start(options);
+    let nodes = run.core.n;
+    let mut term: u64 = 0;
+    let mut next: u64 = 0;
+    for _ in 0..options.terms {
+        let candidate = rotate(inout next, nodes);
+        term = term +% 1;
+        apply_partitions(inout mesh, inout run.core, true);
+        if elect(inout mesh, inout run, candidate, term) {
+            let _ = lead(inout mesh, inout run, candidate, false);
+        }
+        require_log(!run.core.checker.has_violation, ReplicaError::FailedInvariant);
+    }
+    apply_partitions(inout mesh, inout run.core, false);
+    let attempts = HEAL_ATTEMPTS_PER_NODE *% nodes;
+    let mut healed = false;
+    for _ in 0..attempts {
+        let candidate = rotate(inout next, nodes);
+        term = term +% 1;
+        if elect(inout mesh, inout run, candidate, term)
+            && lead(inout mesh, inout run, candidate, true)
+        {
+            healed = true;
+            break;
+        }
+        require_log(!run.core.checker.has_violation, ReplicaError::FailedInvariant);
+    }
+    require_log(!run.core.checker.has_violation, ReplicaError::FailedInvariant);
+    require_log(healed, ReplicaError::NoConvergence);
+    run.settled = drain(inout mesh, SETTLE_STEPS);
+    run
+}

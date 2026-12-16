@@ -1,0 +1,224 @@
+// A mesh shares its trust anchors and verification time. Its caller
+// provides each pair's certificate chains and borrowed signing keys.
+use self::mail::{Config, MIN_HOSTS, MAX_HOSTS};
+use self::network::Network;
+use self::handshake::{Identity, authenticate};
+use self::link::LinkError;
+use self::transport::Peer;
+use @vesper/aegis::pki_anchor_check;
+use @vesper/aegis::pki_der::E_OK;
+use @vesper/aegis::pki_cert::CERT_WORDS;
+use @vesper/warp-tls::{
+    BufferError, HandshakeError, TrustStore, trust_store_new, trust_store_anchor
+};
+use @vesper/warp-tls::identity::{dns_length, ip_address};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/crypto::CryptoError;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::params::TransportParameterError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+
+pub copy enum EnrollmentStatus {
+    MissingHosts,
+    MissingRoots,
+    InvalidAnchor,
+    InvalidName,
+    InvalidPair,
+    ReadyToAuthenticate,
+    HandshakeTimeout,
+    Rejected,
+    Authenticated
+}
+
+pub copy struct Report {
+    client: u32,
+    server: u32,
+    status: EnrollmentStatus,
+    elapsed: u64
+}
+
+pub struct Enrollment {
+    nodes: u32,
+    steps: u32,
+    now_secs: u64,
+    trust: TrustStore,
+    expected_client: ChunkSeq[u8],
+    expected_server: ChunkSeq[u8],
+    report: Report
+}
+
+pub fn enrollment(config: Config, hosts: u64, now_secs: u64) -> Enrollment {
+    let nodes = config.nodes;
+    let status = if nodes < MIN_HOSTS || nodes > MAX_HOSTS || hosts < widen_u64(nodes) {
+        EnrollmentStatus::MissingHosts
+    } else {
+        EnrollmentStatus::MissingRoots
+    };
+    Enrollment {
+        nodes,
+        steps: config.handshake_steps,
+        now_secs,
+        trust: trust_store_new(false),
+        expected_client: ChunkSeq::new[u8](),
+        expected_server: ChunkSeq::new[u8](),
+        report: Report { client: 0, server: 0, status, elapsed: 0 }
+    }
+}
+
+// Reject malformed anchors before opening any channels. A failed
+// addition invalidates the setup even if earlier roots were accepted.
+pub fn anchor(inout e: Enrollment, in der: Slice[u8]) -> bool {
+    if e.report.status != EnrollmentStatus::MissingRoots
+        && e.report.status != EnrollmentStatus::ReadyToAuthenticate
+    {
+        return false;
+    }
+    let mut work = ChunkSeq::new[u64]();
+    work.resize(CERT_WORDS, 0);
+    if pki_anchor_check(in der, inout work.as_slice_mut()) != E_OK
+        || !trust_store_anchor(inout e.trust, in der)
+    {
+        e.report.status = EnrollmentStatus::InvalidAnchor;
+        return false;
+    }
+    e.report.status = EnrollmentStatus::ReadyToAuthenticate;
+    true
+}
+
+fn valid_name(in name: Slice[u8]) -> bool {
+    if dns_length(in name) != 0 {
+        return true;
+    }
+    let ip = ip_address(in name);
+    ip.try_get(0) != Option::None
+}
+
+pub fn prepare_pair(
+    inout e: Enrollment,
+    client: u32,
+    server: u32,
+    in client_name: Slice[u8],
+    in server_name: Slice[u8]
+) -> bool {
+    if e.report.status != EnrollmentStatus::ReadyToAuthenticate
+        && e.report.status != EnrollmentStatus::Authenticated
+    {
+        return false;
+    }
+    let status = if client >= server || server >= e.nodes {
+        EnrollmentStatus::InvalidPair
+    } else if !valid_name(in client_name) || !valid_name(in server_name) {
+        EnrollmentStatus::InvalidName
+    } else {
+        EnrollmentStatus::ReadyToAuthenticate
+    };
+    e.report = Report { client, server, status, elapsed: 0 };
+    if status != EnrollmentStatus::ReadyToAuthenticate {
+        return false;
+    }
+    e.expected_client.clear();
+    e.expected_client.extend(in client_name);
+    e.expected_server.clear();
+    e.expected_server.extend(in server_name);
+    true
+}
+
+fn same_name(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub struct Outcome {
+    status: EnrollmentStatus,
+    failure: Option[HandshakeError]
+}
+
+fn completed(ok: bool) -> Outcome {
+    let status = if ok {
+        EnrollmentStatus::Authenticated
+    } else {
+        EnrollmentStatus::HandshakeTimeout
+    };
+    Outcome { status, failure: Option::None }
+}
+
+fn rejected(err: HandshakeError) -> Outcome {
+    Outcome { status: EnrollmentStatus::Rejected, failure: Option::Some(err) }
+}
+
+// An exhausted budget and a rejected certificate are different outcomes.
+// Callers retain both peers and must dispose them after a failed attempt.
+pub fn confirm(
+    inout e: Enrollment,
+    inout net: Network,
+    inout client: Peer,
+    inout server: Peer,
+    in client_identity: Identity,
+    in client_key: Slice[u8],
+    in server_identity: Identity,
+    in server_key: Slice[u8],
+    in server_params: Slice[u8]
+) -> Outcome eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[TransportParameterError],
+    Fail[LinkError]
+] {
+    if e.report.status != EnrollmentStatus::ReadyToAuthenticate
+        || e.report.client >= e.report.server
+    {
+        return rejected(HandshakeError::WrongPhase);
+    }
+    if !same_name(in client.tls.session.name.as_slice(), in e.expected_server.as_slice()) {
+        e.report.status = EnrollmentStatus::InvalidName;
+        return Outcome {
+            status: e.report.status,
+            failure: Option::Some(HandshakeError::UntrustedCertificate)
+        };
+    }
+    let start = net.steps;
+    let result = handle Fail[HandshakeError] in {
+        authenticate(
+            inout net,
+            inout client,
+            inout server,
+            in e.trust,
+            in e.expected_client.as_slice(),
+            in client_identity,
+            in client_key,
+            in server_identity,
+            in server_key,
+            in server_params,
+            e.now_secs,
+            e.steps
+        )
+    } with {
+        return ok => completed(ok),
+        raise(err, _) => rejected(err),
+    };
+    e.report.elapsed = net.steps -% start;
+    e.report.status = result.status;
+    result
+}
