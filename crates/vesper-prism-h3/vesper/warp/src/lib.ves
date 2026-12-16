@@ -65,7 +65,8 @@ test {
     use @vesper/prism-h3::{TransportError, SessionError, h3_code_webtransport};
     use @vesper/warp::FrameErr;
     use self::streams::{
-        StreamEvent, warp_stream_event, warp_reset, warp_stage, warp_ack, warp_known
+        StreamEvent, warp_stream_event, warp_reset, warp_stage, warp_ack, warp_known, warp_priority,
+        warp_scheduled
     };
     use @vesper/prism-router::{RouterLimits, RouteFault, router_core_new, router_core_insert};
     use @vesper/prism-target::{TargetLimits, Utf8Policy};
@@ -366,6 +367,48 @@ test {
         }
     }
 
+    // Both writes are already staged. HTTP/3 cannot reorder them here.
+    fn test_priority_reorders_staged_streams() -> bool {
+        handle Fail[WarpError] in {
+            handle Fail[FrameErr] in {
+                let mut t = transport(false, params(), params(), 16);
+                let mut peer = transport(true, params(), params(), 16);
+                let mut buf = ChunkSeq::new[u8]();
+                buf.resize(32, 0);
+                let opened = warp_open(inout t, false) == Result::Ok(0)
+                    && warp_open(inout t, false) == Result::Ok(4);
+                let bulk = warp_stage(inout t, 0, in "bulk".as_bytes(), inout buf.as_slice_mut());
+                let page = warp_stage(inout t, 4, in "page".as_bytes(), inout buf.as_slice_mut());
+                warp_priority(inout t, 0, 6, false);
+                warp_priority(inout t, 4, 0, false);
+                let first = warp_scheduled(inout t, inout buf.as_slice_mut());
+                let got_page = first > 0
+                    && warp_receive(inout peer, in buf[0..first]) == Result::Ok(());
+                let mut dst = ChunkSeq::new[u8]();
+                dst.resize(4, 0);
+                let urgent = warp_read(inout peer, 4, inout dst.as_slice_mut());
+                let first_ok = urgent.len == 4 && dst.as_slice().eq(in "page".as_bytes());
+                let second = warp_scheduled(inout t, inout buf.as_slice_mut());
+                opened
+                    && bulk.len == 4
+                    && page.len == 4
+                    && got_page
+                    && first_ok
+                    && second > 0
+                    && warp_receive(inout peer, in buf[0..second]) == Result::Ok(())
+                    && warp_read(inout peer, 0, inout dst.as_slice_mut()).len == 4
+                    && dst.as_slice().eq(in "bulk".as_bytes())
+                    && warp_scheduled(inout t, inout buf.as_slice_mut()) == 0
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
     fn test_connection_credit_wakes_a_blocked_writer_once() -> bool {
         handle Fail[WarpError] in {
             let mut p = params();
@@ -466,9 +509,20 @@ test {
         inout sd: Driver,
         inout s: ServerCore
     ) -> bool {
+        pump(inout cd, inout c, inout sd, inout s, 19, 32)
+    }
+
+    fn pump(
+        inout cd: Driver,
+        inout c: ClientCore,
+        inout sd: Driver,
+        inout s: ServerCore,
+        packet_size: u64,
+        turns: u64
+    ) -> bool {
         let mut wire = ChunkSeq::new[u8]();
-        wire.resize(19, 0);
-        for _round in 0..32 {
+        wire.resize(packet_size, 0);
+        for _round in 0..turns {
             let n = warp_client_poll(inout cd, inout c, inout wire.as_slice_mut());
             if n > 0 && warp_receive(inout sd.io, in wire[0..n]) != Result::Ok(()) {
                 return false;
@@ -689,6 +743,99 @@ test {
                 error == h3_code_webtransport(code)
                     && warp_wt_session_of(in s.conn, stream) == Option::None,
             _ => false,
+        }
+    }
+
+    // Same windows, priority fields and response pattern as
+    // tests/warp_webtransport.rs::urgent_responses_finish_first_over_warp.
+    fn urgent_first(window: u64, connection: u64, urgent: u64) -> bool eff [Fail[WarpError]] {
+        let body_len: u64 = 150000;
+        let mut cfg = config();
+        cfg.max_body_bytes = body_len;
+        cfg.max_frame_payload = body_len;
+        cfg.max_stream_buffer = 262144;
+        cfg.max_connection_buffer = 1048576;
+        let mut p = params();
+        p.initial_max_data = connection;
+        p.initial_max_stream_data_bidi_local = window;
+        p.initial_max_stream_data_bidi_remote = window;
+        let client = transport(false, p, p, 16);
+        let server = transport(true, p, p, 16);
+        let mut cd = driver_new(sink client, cfg);
+        let mut sd = driver_new(sink server, cfg);
+        let mut c = client_core_new(cfg);
+        let mut s = server_core_new(cfg);
+        if !exchange(inout cd, inout c, inout sd, inout s) {
+            return false;
+        }
+        let mut ids = ChunkSeq::new[u64]();
+        for i in 0..2 {
+            let mut fields = headers_new();
+            let priority = if i == urgent { "u=0" } else { "u=6" };
+            let path = if i == urgent { "/page" } else { "/bulk" };
+            headers_add(inout fields, in "priority".as_bytes(), in priority.as_bytes(), false);
+            let id = match warp_request(
+                inout cd,
+                inout c,
+                in "GET".as_bytes(),
+                in "https".as_bytes(),
+                in "prism.test".as_bytes(),
+                in path.as_bytes(),
+                in "".as_bytes(),
+                in fields,
+                in "".as_bytes(),
+                false
+            ) {
+                Result::Ok(v) => v,
+                Result::Err(_) => return false,
+            };
+            ids.push(id);
+        }
+        if !exchange(inout cd, inout c, inout sd, inout s) {
+            return false;
+        }
+        let mut requests = warp_events(inout s.conn);
+        let mut body = ChunkSeq::new[u8]();
+        for i in 0..body_len {
+            body.push(wrapping_u8(i *% 31 +% 2));
+        }
+        let fields = headers_new();
+        for _request in 0..2 {
+            let req = next_event(inout requests);
+            if req.kind != EventKind::Request
+                || warp_response(inout sd, inout s, req.id, 200, in fields, in body.as_slice())
+                    != Result::Ok(())
+            {
+                return false;
+            }
+        }
+        if !pump(inout cd, inout c, inout sd, inout s, 1200, 5000) {
+            return false;
+        }
+        let mut replies = warp_events(inout c.conn);
+        for i in 0..2 {
+            let reply = next_event(inout replies);
+            let content = event_bytes(in replies, reply.body);
+            if reply.kind != EventKind::Response
+                || reply.status != 200
+                || ids.try_get(if i == 0 { urgent } else { 1 -% urgent }) != Option::Some(reply.id)
+                || !content.as_slice().eq(in body.as_slice())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_urgent_responses_finish_first_over_warp() -> bool {
+        handle Fail[WarpError] in {
+            urgent_first(32768, 262144, 1)
+                && urgent_first(524288, 1048576, 1)
+                && urgent_first(32768, 262144, 0)
+                && urgent_first(524288, 1048576, 0)
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
         }
     }
 

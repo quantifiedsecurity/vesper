@@ -899,6 +899,11 @@ mod interop {
                     }
                     tls::Progress::ChannelDone => break,
                     tls::Progress::PollHandshake => {}
+                    tls::Progress::VerifyClient => {
+                        panic!(
+                            "server-only TLS fixture unexpectedly requested a client certificate"
+                        )
+                    }
                     tls::Progress::AttachApplication
                     | tls::Progress::RetryRequested
                     | tls::Progress::RetryReady
