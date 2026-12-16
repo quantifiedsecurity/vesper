@@ -1,8 +1,8 @@
 // The caller can supply the fixed image or let TenantRings keep a
 // private image for each tenant. Both paths run the filter in place.
 use self::{
-    FilterRing, RingLease, GRANT_BYTES, CoreInstance, FilterMetrics, WasmRun, wasm_invoke,
-    wasm_filter_ring, wasm_add_filter, PAGE_BYTES
+    FilterRing, RingLease, PluginGrant, GRANT_BYTES, CoreInstance, FilterMetrics, WasmRun,
+    wasm_invoke, wasm_filter_ring, wasm_add_filter, PAGE_BYTES
 };
 use self::binary::{I32, CONFIG, LINK_ERROR, TENANT_BUSY, BOUNDS};
 use self::module::{function_at, lookup};
@@ -207,11 +207,68 @@ pub fn verify_slot(in h: FilterRing, tenant: u64, lease: RingLease) eff [Fail[u6
     Fail::raise(FOREIGN_LEASE)
 }
 
+// Only the lease locates the descriptor. A guest may have overwritten
+// any field, including ring_offset and byte_len, since publication.
+pub fn read_grant(
+    in h: FilterRing,
+    tenant: u64,
+    lease: RingLease,
+    in mem: Slice[u8]
+) -> PluginGrant eff [Fail[u64]] {
+    verify_slot(in h, tenant, lease);
+    if mem.len() != h.image_size {
+        return Fail::raise(CONFIG);
+    }
+    let at = lease.payload -% GRANT_BYTES;
+    PluginGrant {
+        ring_offset: mem.try_read_u32_le(at +% PAYLOAD_OFFSET).unwrap_or(0),
+        byte_len: mem.try_read_u32_le(at +% LENGTH_OFFSET).unwrap_or(0),
+        schema_id: mem.try_read_u32_le(at +% SCHEMA_OFFSET).unwrap_or(0),
+        tenant_flags: mem.try_read_u32_le(at +% FLAGS_OFFSET).unwrap_or(0),
+        record_timestamp_ns: mem.try_read_u64_le(at +% TIMESTAMP_OFFSET).unwrap_or(0)
+    }
+}
+
+pub fn publish_grant(
+    in h: FilterRing,
+    tenant: u64,
+    lease: RingLease,
+    inout mem: Slice[u8],
+    length: u32,
+    schema: u32,
+    flags: u32,
+    timestamp: u64
+) -> PluginGrant eff [Fail[u64]] {
+    verify_slot(in h, tenant, lease);
+    if mem.len() != h.image_size {
+        return Fail::raise(CONFIG);
+    }
+    if widen_u64(length) > lease.capacity {
+        return Fail::raise(BOUNDS);
+    }
+    let _ = publish(
+        inout mem,
+        lease,
+        widen_u64(length),
+        widen_u64(schema),
+        widen_u64(flags),
+        timestamp
+    );
+    PluginGrant {
+        ring_offset: wrapping_u32(lease.payload),
+        byte_len: length,
+        schema_id: schema,
+        tenant_flags: flags,
+        record_timestamp_ns: timestamp
+    }
+}
+
 fn publish(
     inout mem: Slice[u8],
     lease: RingLease,
     length: u64,
     schema: u64,
+    flags: u64,
     timestamp: u64
 ) -> u64 eff [Fail[u64]] {
     let at = lease.payload -% GRANT_BYTES;
@@ -219,7 +276,7 @@ fn publish(
     let _ = memory(inout mem, end, STORE32, at, PAYLOAD_OFFSET, lease.payload);
     let _ = memory(inout mem, end, STORE32, at, LENGTH_OFFSET, length);
     let _ = memory(inout mem, end, STORE32, at, SCHEMA_OFFSET, schema);
-    let _ = memory(inout mem, end, STORE32, at, FLAGS_OFFSET, APPLY_TENANT_FLAGS);
+    let _ = memory(inout mem, end, STORE32, at, FLAGS_OFFSET, flags);
     let _ = memory(inout mem, end, STORE64, at, TIMESTAMP_OFFSET, timestamp);
     at
 }
@@ -273,7 +330,7 @@ pub fn apply_filter(
     if length > lease.capacity {
         return Fail::raise(BOUNDS);
     }
-    let at = publish(inout mem, lease, length, schema, timestamp);
+    let at = publish(inout mem, lease, length, schema, APPLY_TENANT_FLAGS, timestamp);
     if let Option::Some(f) = h.filters.try_get_mut(index) {
         return invoke_filter(inout f, inout mem, at, length);
     }

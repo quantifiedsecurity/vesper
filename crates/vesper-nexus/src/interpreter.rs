@@ -19,6 +19,10 @@
 //! call `wasm_apply_filter` and release the slot. A host-side error returns
 //! `Err` before publication. Guest traps and invalid returned lengths
 //! update metrics and return a `WasmRun` with a nonzero status.
+//! `wasm_publish_grant` writes a descriptor with caller-defined flags
+//! without invoking a filter. `wasm_read_grant` and `wasm_tenant_grant`
+//! decode its five fields, locating it by the validated lease even when
+//! the guest has changed its contents.
 //! `wasm_filter_text` lowers the ring's WAT subset to a binary module.
 //! Registration accepts either encoding and validates the binary before
 //! running startup. `wasm_core_text` also lowers the WasmFX Yield profile.
@@ -263,3 +267,7 @@ pub const FILTER_CONTRACT: u64 = 34;
 pub const UNSUPPORTED_WAT: u64 = 35;
 /// Bit set on immediate i31 values, including zero.
 pub const I31_MARKER: u64 = 1 << 31;
+
+pub use crate::binding::{
+    repr::PluginGrant, wasm_publish_grant, wasm_read_grant, wasm_tenant_grant,
+};

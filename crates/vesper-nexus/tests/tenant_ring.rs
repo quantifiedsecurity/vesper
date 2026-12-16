@@ -180,6 +180,12 @@ mod owned_images {
             let mut grant = [0; GRANT_BYTES as usize];
             port::wasm_tenant_read(&h, tenant, &token, true, &mut grant).unwrap();
             let g = rust.read_grant(tenant, &lease).unwrap();
+            let decoded = port::wasm_tenant_grant(&h, tenant, &token).unwrap();
+            assert_eq!(decoded.ring_offset.get(), g.ring_offset);
+            assert_eq!(decoded.byte_len.get(), g.byte_len);
+            assert_eq!(decoded.schema_id.get(), g.schema_id);
+            assert_eq!(decoded.tenant_flags.get(), g.tenant_flags);
+            assert_eq!(decoded.record_timestamp_ns, g.record_timestamp_ns);
             let mut expected_grant = Vec::new();
             for word in [g.ring_offset, g.byte_len, g.schema_id, g.tenant_flags] {
                 expected_grant.extend(word.to_le_bytes());
@@ -272,6 +278,7 @@ mod owned_images {
             port::wasm_tenant_release(&mut h, A, &b),
             Err(port::FOREIGN_LEASE)
         );
+        assert_eq!(port::wasm_tenant_grant(&h, A, &b), Err(port::FOREIGN_LEASE));
         assert_eq!(
             port::wasm_tenant_read(&h, A, &b, false, &mut []),
             Err(port::FOREIGN_LEASE)

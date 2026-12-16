@@ -121,6 +121,116 @@ mod interpreted {
         wasm_add_filter(h, tenant, text.as_bytes(), image, BUDGET).unwrap();
     }
 
+    fn check_grant(actual: PluginGrant, expected: vesper_nexus::ring::PluginSliceGrant) {
+        assert_eq!(actual.ring_offset.get(), expected.ring_offset);
+        assert_eq!(actual.byte_len.get(), expected.byte_len);
+        assert_eq!(actual.schema_id.get(), expected.schema_id);
+        assert_eq!(actual.tenant_flags.get(), expected.tenant_flags);
+        assert_eq!(actual.record_timestamp_ns, expected.record_timestamp_ns);
+    }
+
+    #[test]
+    fn publish_and_read_grants_match_the_wire_view() {
+        use vesper_nexus::ring::SharedPluginRing;
+        #[cfg(feature = "ring-host")]
+        use wasmi::{Engine, Store};
+        #[cfg(not(feature = "ring-host"))]
+        use wasmtime::{Engine, Store};
+
+        let mut store = Store::new(&Engine::default(), ());
+        let mut rust = SharedPluginRing::new(&mut store, SLOTS as u32, STRIDE as u32).unwrap();
+        let mut image = vec![0; PAGE_BYTES];
+        let mut port = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true).unwrap();
+        let first = rust.lease(A).unwrap();
+        let token = wasm_lease_slot(&mut port, A).unwrap();
+        let second = rust.lease(B).unwrap();
+        let other = wasm_lease_slot(&mut port, B).unwrap();
+        let capacity = rust.payload_capacity();
+        for (tenant, lease, handle) in [(A, &first, &token), (B, &second, &other)] {
+            for (len, schema, flags, timestamp) in [
+                (0, 0, 0, 0),
+                (1, SCHEMA, 0x8000_0000, STAMP),
+                (capacity, u32::MAX, u32::MAX, u64::MAX),
+            ] {
+                let expected = rust
+                    .publish(&mut store, lease, len, schema, flags, timestamp)
+                    .unwrap();
+                let actual = wasm_publish_grant(
+                    &port, tenant, handle, &mut image, len, schema, flags, timestamp,
+                )
+                .unwrap();
+                check_grant(actual, expected);
+                assert_eq!(image, rust.memory().data(&store));
+                assert_eq!(rust.read_grant(&store, lease).unwrap(), expected);
+                assert_eq!(wasm_read_grant(&port, tenant, handle, &image), Ok(actual));
+            }
+        }
+        // The descriptor contents are guest-controlled. The host must
+        // locate it by the validated token even after the offset changes.
+        let start = rust.grant_offset(&second) as usize;
+        let grant = start..start + GRANT_BYTES as usize;
+        for seed in u8::MIN..=u8::MAX {
+            for (index, byte) in image[grant.clone()].iter_mut().enumerate() {
+                *byte = seed.wrapping_add(index as u8);
+            }
+            rust.memory().data_mut(&mut store)[grant.clone()]
+                .copy_from_slice(&image[grant.clone()]);
+            let expected = rust.read_grant(&store, &second).unwrap();
+            let actual = wasm_read_grant(&port, B, &other, &image).unwrap();
+            check_grant(actual, expected);
+        }
+        assert_eq!(
+            wasm_read_grant(&port, A, &token, &image)
+                .unwrap()
+                .ring_offset
+                .get(),
+            rust.read_grant(&store, &first).unwrap().ring_offset
+        );
+        wasm_release_slot(&mut port, A, &token).unwrap();
+        wasm_release_slot(&mut port, B, &other).unwrap();
+        rust.release(first).unwrap();
+        rust.release(second).unwrap();
+    }
+
+    #[test]
+    fn rejected_grants_preserve_the_image_and_live_lease() {
+        let mut port = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true).unwrap();
+        let mut image = vec![0xa5; PAGE_BYTES];
+        let initial = image.clone();
+        let old = wasm_lease_slot(&mut port, A).unwrap();
+        wasm_release_slot(&mut port, A, &old).unwrap();
+        let live = wasm_lease_slot(&mut port, A).unwrap();
+        let oversize = u32::try_from(live.capacity).unwrap() + 1;
+        for (tenant, lease, size, length, status) in [
+            (A, &old, PAGE_BYTES, 0, FOREIGN_LEASE),
+            (B, &live, PAGE_BYTES, 0, FOREIGN_LEASE),
+            (A, &live, PAGE_BYTES - 1, 0, CONFIG),
+            (A, &live, PAGE_BYTES, oversize, BOUNDS),
+        ] {
+            assert_eq!(
+                wasm_publish_grant(
+                    &port,
+                    tenant,
+                    lease,
+                    &mut image[..size],
+                    length,
+                    SCHEMA,
+                    0,
+                    STAMP
+                ),
+                Err(status)
+            );
+            if status != BOUNDS {
+                assert_eq!(
+                    wasm_read_grant(&port, tenant, lease, &image[..size]),
+                    Err(status)
+                );
+            }
+            assert_eq!(image, initial);
+        }
+        assert_eq!(wasm_release_slot(&mut port, A, &live), Ok(SLOTS));
+    }
+
     #[test]
     fn folded_and_flat_filter_text_matches_the_binary_sections() {
         const CUSTOM: u8 = 0;

@@ -3,10 +3,11 @@
 use self::{
     FilterRing, TenantRings, RingLease, WasmRun, GRANT_BYTES, wasm_lease_slot, wasm_release_slot,
     wasm_apply_filter, wasm_tenant_lease, wasm_tenant_release, wasm_tenant_apply, wasm_tenant_write,
-    wasm_tenant_read, wasm_filter_ring, wasm_tenant_rings, wasm_tenant_add, wasm_tenant_remove
+    wasm_tenant_read, wasm_filter_ring, wasm_tenant_rings, wasm_tenant_add, wasm_tenant_remove,
+    PluginGrant, wasm_publish_grant, wasm_read_grant, wasm_tenant_grant
 };
-use self::binary::{TENANT_BUSY};
-use self::ring::{FOREIGN_LEASE, tenant_index, verify_slot};
+use self::binary::{CONFIG, TENANT_BUSY, BOUNDS};
+use self::ring::{FOREIGN_LEASE, UNKNOWN_TENANT, tenant_index, verify_slot};
 
 pub copy struct Image {}
 pub copy struct Private {}
@@ -29,7 +30,7 @@ pub fn slot[Kind](in lease: Lease[Kind]) -> u64 {
     lease.token.slot
 }
 
-pub fn grant_offset(in lease: Lease[Image]) -> u64 {
+pub fn grant_offset[Kind](in lease: Lease[Kind]) -> u64 {
     lease.token.payload -% GRANT_BYTES
 }
 
@@ -49,6 +50,149 @@ pub fn acquire(inout ring: FilterRing, tenant: u64) -> Lease[Image] eff [Fail[u6
 pub fn acquire_private(inout rings: TenantRings, tenant: u64) -> Lease[Private] eff [Fail[u64]] {
     let token = wasm_tenant_lease(inout rings, tenant);
     Lease { tenant, token }
+}
+
+// Locate the slot by its lease, never by a guest-writable descriptor.
+fn payload_start(
+    in ring: FilterRing,
+    tenant: u64,
+    token: RingLease,
+    size: u64
+) -> u64 eff [Fail[u64]] {
+    verify_slot(in ring, tenant, token);
+    if size != ring.image_size {
+        return Fail::raise(CONFIG);
+    }
+    token.payload
+}
+
+pub trait PayloadReader {
+    fn read_payload(inout self, in bytes: Slice[u8]) eff [Fail[u64]];
+}
+
+pub trait PayloadWriter {
+    fn write_payload(inout self, inout bytes: Slice[u8]) eff [Fail[u64]];
+}
+
+fn inspect_payload[R: PayloadReader](
+    in ring: FilterRing,
+    tenant: u64,
+    token: RingLease,
+    in image: Slice[u8],
+    length: u64,
+    inout reader: R
+) eff [Fail[u64]] {
+    let start = payload_start(in ring, tenant, token, image.len());
+    if length > token.capacity {
+        return Fail::raise(BOUNDS);
+    }
+    reader.read_payload(in image[start..start +% length]);
+}
+
+fn change_payload[W: PayloadWriter](
+    in ring: FilterRing,
+    tenant: u64,
+    token: RingLease,
+    inout image: Slice[u8],
+    inout writer: W
+) eff [Fail[u64]] {
+    let start = payload_start(in ring, tenant, token, image.len());
+    writer.write_payload(inout image[start..start +% token.capacity]);
+}
+
+pub fn with_payload[R: PayloadReader](
+    in ring: FilterRing,
+    in lease: Lease[Image],
+    in image: Slice[u8],
+    length: u64,
+    inout reader: R
+) eff [Fail[u64]] {
+    inspect_payload(in ring, lease.tenant, lease.token, in image, length, inout reader);
+}
+
+pub fn with_payload_mut[W: PayloadWriter](
+    in ring: FilterRing,
+    in lease: Lease[Image],
+    inout image: Slice[u8],
+    inout writer: W
+) eff [Fail[u64]] {
+    change_payload(in ring, lease.tenant, lease.token, inout image, inout writer);
+}
+
+pub fn with_private_payload[R: PayloadReader](
+    in rings: TenantRings,
+    in lease: Lease[Private],
+    length: u64,
+    inout reader: R
+) eff [Fail[u64]] {
+    let i = tenant_index(in rings.images.as_slice(), lease.tenant);
+    if let Option::Some(image) = rings.images.try_get(i) {
+        inspect_payload(
+            in image.ring,
+            lease.tenant,
+            lease.token,
+            in image.memory.as_slice(),
+            length,
+            inout reader
+        );
+        return;
+    }
+    Fail::raise(UNKNOWN_TENANT);
+}
+
+pub fn with_private_payload_mut[W: PayloadWriter](
+    inout rings.{images}: TenantRings,
+    in lease: Lease[Private],
+    inout writer: W
+) eff [Fail[u64]] {
+    let i = tenant_index(in rings.images.as_slice(), lease.tenant);
+    if let Option::Some(image) = rings.images.try_get_mut(i) {
+        change_payload(
+            in image.ring,
+            lease.tenant,
+            lease.token,
+            inout image.memory.as_slice_mut(),
+            inout writer
+        );
+        return;
+    }
+    Fail::raise(UNKNOWN_TENANT);
+}
+
+pub fn publish(
+    in ring: FilterRing,
+    in lease: Lease[Image],
+    inout image: Slice[u8],
+    length: u32,
+    schema: u32,
+    flags: u32,
+    timestamp: u64
+) -> PluginGrant eff [Fail[u64]] {
+    wasm_publish_grant(
+        in ring,
+        lease.tenant,
+        lease.token,
+        inout image,
+        length,
+        schema,
+        flags,
+        timestamp
+    )
+}
+
+pub fn grant(
+    in ring: FilterRing,
+    in lease: Lease[Image],
+    in image: Slice[u8]
+) -> PluginGrant eff [Fail[u64]] {
+    wasm_read_grant(in ring, lease.tenant, lease.token, in image)
+}
+
+pub fn private_grant(
+    in rings: TenantRings,
+    in lease: Lease[Private]
+) -> PluginGrant eff [Fail[u64]] {
+    wasm_tenant_grant(in rings, lease.tenant, lease.token)
 }
 
 pub fn apply(
@@ -153,6 +297,115 @@ pub fn forget_revoked(
 }
 
 test {
+    struct Probe {
+        calls: u64,
+        size: u64,
+        first: u8,
+        last: u8,
+        stop: bool
+    }
+
+    impl PayloadReader for Probe {
+        fn read_payload(inout self, in bytes: Slice[u8]) eff [Fail[u64]] {
+            self.calls = self.calls +% 1;
+            self.size = bytes.len();
+            self.first = bytes.try_get(0).unwrap_or(0);
+            self.last = bytes.try_get(bytes.len() -% 1).unwrap_or(0);
+        }
+    }
+
+    impl PayloadWriter for Probe {
+        fn write_payload(inout self, inout bytes: Slice[u8]) eff [Fail[u64]] {
+            self.calls = self.calls +% 1;
+            bytes.try_set(0, self.first);
+            if self.stop {
+                Fail::raise(TENANT_BUSY);
+            }
+            bytes.try_set(bytes.len() -% 1, self.last);
+        }
+    }
+
+    fn shared_borrow(in a: FilterRing, in b: FilterRing, in lease: Lease[Image]) -> bool {
+        let mut bytes = ChunkSeq::with_capacity[u8](a.image_size);
+        let block_size: u64 = 256;
+        let mut block = ChunkSeq::with_capacity[u8](block_size);
+        for i in 0..block_size {
+            block.push(0);
+        }
+        for i in 0..(a.image_size / block_size) {
+            bytes.extend(in block.as_slice());
+        }
+        let mut probe = Probe { calls: 0, size: 0, first: 4, last: 8, stop: true };
+        let denied = handle Fail[u64] in {
+            with_payload(in b, in lease, in bytes.as_slice(), 0, inout probe);
+            0
+        } with {
+            return n => n,
+            raise(code, _) => code,
+        };
+        let oversize = handle Fail[u64] in {
+            with_payload(in a, in lease, in bytes.as_slice(), capacity(in lease) +% 1, inout probe);
+            0
+        } with {
+            return n => n,
+            raise(code, _) => code,
+        };
+        let _ = bytes.pop();
+        let short = handle Fail[u64] in {
+            with_payload_mut(in a, in lease, inout bytes.as_slice_mut(), inout probe);
+            0
+        } with {
+            return n => n,
+            raise(code, _) => code,
+        };
+        if denied != FOREIGN_LEASE || oversize != BOUNDS || short != CONFIG || probe.calls != 0 {
+            return false;
+        }
+        bytes.push(0);
+        let start = payload(in lease);
+        let end = start +% capacity(in lease);
+        bytes.try_set(start -% 1, 17);
+        bytes.try_set(end, 31);
+        let stopped = handle Fail[u64] in {
+            with_payload_mut(in a, in lease, inout bytes.as_slice_mut(), inout probe);
+            0
+        } with {
+            return n => n,
+            raise(code, _) => code,
+        };
+        if stopped != TENANT_BUSY
+            || probe.calls != 1
+            || bytes.try_get(start).unwrap_or(0) != 4
+            || bytes.try_get(end -% 1).unwrap_or(8) != 0
+        {
+            return false;
+        }
+        probe.stop = false;
+        handle Fail[u64] in {
+            with_payload_mut(in a, in lease, inout bytes.as_slice_mut(), inout probe);
+            probe.first = 0;
+            probe.last = 0;
+            with_payload(in a, in lease, in bytes.as_slice(), 0, inout probe);
+            if probe.size != 0 {
+                return false;
+            }
+            with_payload(in a, in lease, in bytes.as_slice(), 1, inout probe);
+            if probe.size != 1 || probe.first != 4 || probe.last != 4 {
+                return false;
+            }
+            with_payload(in a, in lease, in bytes.as_slice(), capacity(in lease), inout probe);
+            probe.calls == 5
+                && probe.first == 4
+                && probe.last == 8
+                && probe.size == capacity(in lease)
+                && bytes.try_get(start -% 1).unwrap_or(0) == 17
+                && bytes.try_get(end).unwrap_or(0) == 31
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
     fn shared() -> bool eff [Fail[u64]] {
         let mut a = wasm_filter_ring(1, 1, 64, true);
         let mut b = wasm_filter_ring(2, 1, 64, true);
@@ -165,7 +418,8 @@ test {
         let intact = capacity(in lease) +% payload(in lease) == 64
             && tenant(in lease) == 7
             && slot(in lease) == 0
-            && grant_offset(in lease) == 0;
+            && grant_offset(in lease) == 0
+            && shared_borrow(in a, in b, in lease);
         match release(inout a, sink lease) {
             Result::Ok(count) => count == 1 && intact && status == FOREIGN_LEASE,
             Result::Err(err) => failed(sink err),
@@ -199,8 +453,24 @@ test {
             write(inout rings, in lease, in bytes.as_slice());
             bytes.try_set(0, 0);
             read(in rings, in lease, false, inout bytes.as_slice_mut());
-            let applied = apply_private(inout rings, in lease, 0, 0, 0);
-            applied.status == 0 && bytes.try_get(0).unwrap_or(0) == 42
+            let applied = apply_private(inout rings, in lease, 0, 17, 19);
+            let mut probe = Probe { calls: 0, size: 0, first: 4, last: 8, stop: false };
+            with_private_payload_mut(inout rings, in lease, inout probe);
+            probe.first = 0;
+            probe.last = 0;
+            with_private_payload(in rings, in lease, capacity(in lease), inout probe);
+            let decoded = private_grant(in rings, in lease);
+            applied.status == 0
+                && probe.calls == 2
+                && probe.size == capacity(in lease)
+                && probe.first == 4
+                && probe.last == 8
+                && bytes.try_get(0).unwrap_or(0) == 42
+                && widen_u64(decoded.ring_offset) == grant_offset(in lease) +% GRANT_BYTES
+                && decoded.byte_len == 0
+                && decoded.schema_id == 17
+                && decoded.tenant_flags == 1
+                && decoded.record_timestamp_ns == 19
         } with {
             return ok => ok,
             raise(_, _) => false,
@@ -255,12 +525,26 @@ test {
                 return false;
             },
         };
+        let mut probe = Probe { calls: 0, size: 0, first: 4, last: 8, stop: false };
+        let stale = handle Fail[u64] in {
+            with_private_payload_mut(inout rings, in lease, inout probe);
+            0
+        } with {
+            return n => n,
+            raise(code, _) => code,
+        };
         let retired = retire(inout rings, sink lease);
         let free = match release_private(inout rings, sink next) {
             Result::Ok(count) => count == 1,
             Result::Err(err) => failed(sink err),
         };
-        foreign == FOREIGN_LEASE && status == TENANT_BUSY && applied && retired && free
+        foreign == FOREIGN_LEASE
+            && status == TENANT_BUSY
+            && applied
+            && stale == FOREIGN_LEASE
+            && probe.calls == 0
+            && retired
+            && free
     }
 
     fn test_teardown_revokes_only_leases_of_that_collection() -> bool {
