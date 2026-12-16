@@ -27,7 +27,8 @@
 use self::terms::{
     Context, Term, KIND_BOOL, KIND_UNSIGNED, MAX_TERM_WIDTH, MAX_QUERY_GATES, PROOF_BUDGET, PROVED,
     REFUTED, TOO_LARGE, DEFAULT_INPUT_BITS, Op, term, fresh, constant, binary, holds, prove_within,
-    lit_and, lit_implies, assume_literal, truth, logical_not, context, boolean
+    lit_and, lit_implies, assume_literal, assume_under, from_literal, truth, logical_not, context,
+    boolean
 };
 use self::word_proof::{predicate};
 
@@ -383,6 +384,26 @@ pub fn check(inout ctx: Context, in fs: Functions, in goal: Term, in limits: Lim
     }
 }
 
+// `check` for a goal that only has to hold on the paths where `reach` does.
+pub fn check_under(
+    inout ctx: Context,
+    in fs: Functions,
+    reach: u64,
+    in goal: Term,
+    in limits: Limits
+) -> Outcome {
+    let claim = match holds(inout ctx, in goal) {
+        Option::Some(v) => v,
+        Option::None => return outcome(UNKNOWN, WHY_UNSUPPORTED),
+    };
+    let guarded = match lit_implies(inout ctx, reach, claim) {
+        Option::Some(v) => v,
+        Option::None => return outcome(UNKNOWN, WHY_QUERY_TOO_LARGE),
+    };
+    let wrapped = from_literal(in ctx, guarded, truth(in ctx));
+    check(inout ctx, in fs, in wrapped, in limits)
+}
+
 // ---- Bounded invariant inference -----------------------------------------
 
 pub const SHAPE_LE_CONST: u64 = 0;
@@ -418,7 +439,8 @@ pub fn candidate_count(in c: Candidates) -> u64 {
     c.shape.len()
 }
 
-fn add_candidate(inout c: Candidates, shape: u64, left: u64, right: u64, in limits: Limits) {
+// One candidate of a given shape over variable indices (or a constant).
+pub fn add_shape(inout c: Candidates, shape: u64, left: u64, right: u64, in limits: Limits) {
     if c.shape.len() >= limits.max_qualifiers {
         c.truncated = true;
         return;
@@ -432,24 +454,24 @@ fn add_candidate(inout c: Candidates, shape: u64, left: u64, right: u64, in limi
 pub fn add_bounds(inout c: Candidates, var: u64, in constants: ChunkSeq[u64], in limits: Limits) {
     for i in 0..constants.len() {
         let k = constants.try_get(i).unwrap_or(0);
-        add_candidate(inout c, SHAPE_LE_CONST, var, k, in limits);
-        add_candidate(inout c, SHAPE_GE_CONST, var, k, in limits);
-        add_candidate(inout c, SHAPE_EQ_CONST, var, k, in limits);
+        add_shape(inout c, SHAPE_LE_CONST, var, k, in limits);
+        add_shape(inout c, SHAPE_GE_CONST, var, k, in limits);
+        add_shape(inout c, SHAPE_EQ_CONST, var, k, in limits);
     }
 }
 
 // `a <= b`, `a < b`, `a == b` and `a != b`.
 pub fn add_relations(inout c: Candidates, a: u64, b: u64, in limits: Limits) {
-    add_candidate(inout c, SHAPE_LE_VAR, a, b, in limits);
-    add_candidate(inout c, SHAPE_LT_VAR, a, b, in limits);
-    add_candidate(inout c, SHAPE_EQ_VAR, a, b, in limits);
-    add_candidate(inout c, SHAPE_NE_VAR, a, b, in limits);
+    add_shape(inout c, SHAPE_LE_VAR, a, b, in limits);
+    add_shape(inout c, SHAPE_LT_VAR, a, b, in limits);
+    add_shape(inout c, SHAPE_EQ_VAR, a, b, in limits);
+    add_shape(inout c, SHAPE_NE_VAR, a, b, in limits);
 }
 
 // `flag` and `!flag` for a Boolean state variable.
 pub fn add_flag(inout c: Candidates, flag: u64, in limits: Limits) {
-    add_candidate(inout c, SHAPE_FLAG_SET, flag, 0, in limits);
-    add_candidate(inout c, SHAPE_FLAG_CLEAR, flag, 0, in limits);
+    add_shape(inout c, SHAPE_FLAG_SET, flag, 0, in limits);
+    add_shape(inout c, SHAPE_FLAG_CLEAR, flag, 0, in limits);
 }
 
 fn compare(inout ctx: Context, op: Op, in vars: TermList, left: u64, right: u64) -> Option[Term] {
@@ -551,6 +573,20 @@ pub fn is_alive(in inf: Inference, index: u64) -> bool {
     inf.alive.try_get(index).unwrap_or(0) == 1
 }
 
+// Whether the candidate of this shape over these variables is still alive.
+pub fn alive_shape(in inf: Inference, in c: Candidates, shape: u64, left: u64, right: u64) -> bool {
+    for i in 0..c.shape.len() {
+        if c.shape.try_get(i).unwrap_or(0) == shape
+            && c.left.try_get(i).unwrap_or(0) == left
+            && c.right.try_get(i).unwrap_or(0) == right
+            && is_alive(in inf, i)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn alive_count(in inf: Inference) -> u64 {
     let mut n: u64 = 0;
     for i in 0..inf.alive.len() {
@@ -602,13 +638,27 @@ pub fn retire_unproved(
     in vars: TermList,
     in limits: Limits
 ) -> u64 {
+    let always = truth(in ctx);
+    retire_unproved_under(inout inf, inout ctx, always, in fs, in c, in vars, in limits)
+}
+
+// `retire_unproved` for candidates that only have to hold where `reach` does.
+pub fn retire_unproved_under(
+    inout inf: Inference,
+    inout ctx: Context,
+    reach: u64,
+    in fs: Functions,
+    in c: Candidates,
+    in vars: TermList,
+    in limits: Limits
+) -> u64 {
     let mut retired: u64 = 0;
     for i in 0..c.shape.len() {
         if !is_alive(in inf, i) {
             continue;
         }
         let proved = match instantiate(inout ctx, in c, i, in vars) {
-            Option::Some(q) => admits(check(inout ctx, in fs, in q, in limits)),
+            Option::Some(q) => admits(check_under(inout ctx, in fs, reach, in q, in limits)),
             Option::None => false,
         };
         if !proved {
@@ -627,6 +677,18 @@ pub fn assume_alive(
     in c: Candidates,
     in vars: TermList
 ) -> bool {
+    let always = truth(in ctx);
+    assume_alive_under(inout inf, inout ctx, always, in c, in vars)
+}
+
+// `assume_alive` for facts that only hold where `reach` does.
+pub fn assume_alive_under(
+    inout inf: Inference,
+    inout ctx: Context,
+    reach: u64,
+    in c: Candidates,
+    in vars: TermList
+) -> bool {
     for i in 0..c.shape.len() {
         if !is_alive(in inf, i) {
             continue;
@@ -642,7 +704,7 @@ pub fn assume_alive(
             Option::Some(v) => v,
             Option::None => return false,
         };
-        if !assume_literal(inout ctx, wire) {
+        if !assume_under(inout ctx, reach, wire) {
             return false;
         }
     }
@@ -1160,5 +1222,42 @@ test {
         list_push(inout vars, in x);
         let retired = retire_unproved(inout inf, inout ctx, in fs, in c, in vars, in limits);
         retired == 2 && alive_count(in inf) == 0
+    }
+
+    fn test_reach_guards_the_goal_of_a_query() -> bool {
+        let limits = default_limits();
+        let fs = functions();
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let x = word(inout ctx);
+        let three = num(in ctx, 3);
+        let five = num(in ctx, 5);
+        let small = rel(inout ctx, Op::TermLe, in x, in three);
+        let goal = rel(inout ctx, Op::TermLe, in x, in five);
+        let reach = match holds(inout ctx, in small) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        // Only where x <= 3 does x <= 5 follow; everywhere it can fail.
+        admits(check_under(inout ctx, in fs, reach, in goal, in limits))
+            && !admits(check_under(inout ctx, in fs, truth(in ctx), in goal, in limits))
+    }
+
+    fn test_alive_shape_follows_retirement() -> bool {
+        let limits = default_limits();
+        let mut c = candidates();
+        add_shape(inout c, SHAPE_EQ_VAR, 0, 1, in limits);
+        add_shape(inout c, SHAPE_LE_VAR, 0, 1, in limits);
+        let mut inf = inference(in c, in limits);
+        if !alive_shape(in inf, in c, SHAPE_EQ_VAR, 0, 1)
+            || alive_shape(in inf, in c, SHAPE_EQ_VAR, 1, 0)
+        {
+            return false;
+        }
+        retire(inout inf, 0);
+        !alive_shape(in inf, in c, SHAPE_EQ_VAR, 0, 1)
+            && alive_shape(in inf, in c, SHAPE_LE_VAR, 0, 1)
     }
 }

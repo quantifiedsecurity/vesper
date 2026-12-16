@@ -87,6 +87,15 @@ fn reject(source: &str) {
     );
 }
 
+/// A program the contract pass cannot settle: no counterexample is reported.
+fn decline(source: &str) {
+    let (ok, codes) = Source::new(source).codes();
+    assert!(
+        !ok && !codes.iter().any(|code| code == REFINEMENT),
+        "{source}\n{codes:?}"
+    );
+}
+
 const BUMP: &str = "type Small = { v: u8 | v < 10 };
     fn bump(inout x: Small ~> { v: u8 | v == x + 1 }) { x = x + 1; }
     fn consume(x: { n: u8 | n == 5 }) -> u8 { x }
@@ -276,4 +285,83 @@ fn programs_with_contracts_run_once_the_proof_holds() {
     // A program the proof rejects never runs.
     let (ok, stdout) = run(&ARRAY.replace("== 7", "== 8"));
     assert!(!ok && stdout.is_empty(), "{stdout}");
+}
+
+const COUNTING: &str = "fn count(c: { c: u64 | c <= 4 }) -> { r: u64 | r <= 4 } {
+        let mut a: u64 = 0;
+        for i in 0..c {
+            a = a +% 1;
+        }
+        a
+    }
+    fn main() -> u64 { count(3) }";
+
+#[test]
+fn counting_loops_prove_from_an_inferred_invariant() {
+    accept(COUNTING);
+    accept(&COUNTING.replace("u64", "u8"));
+    // Two locals that move together keep their own relation to the index.
+    accept(
+        "fn tally(n: { n: u64 | n <= 10 }) -> { r: u64 | r <= 10 } {
+            let mut count: u64 = 0;
+            let mut total: u64 = 0;
+            for i in 0..n {
+                count = count +% 1;
+                total = total +% 1;
+            }
+            count
+        }
+        fn main() -> u64 { tally(7) }",
+    );
+    // A claim the loop does not support is never accepted, whatever the
+    // invariant: the state after a loop holds more than the real executions,
+    // so a counterexample there is not reported either.
+    decline(&COUNTING.replace("r <= 4", "r <= 3"));
+    decline(&COUNTING.replace("c <= 4", "c <= 5"));
+    decline(&COUNTING.replace("a +% 1", "a +% 2"));
+    decline(&COUNTING.replace("{ c: u64 | c <= 4 }", "u64"));
+}
+
+const INDEXED: &str = "fn need(v: { v: u64 | v < 4 }) -> { r: u64 | r < 4 } { v }
+    fn walk(c: { c: u64 | c <= 4 }) -> u64 {
+        let mut a: u64 = 0;
+        for i in 0..c {
+            a = need(i);
+        }
+        a
+    }
+    fn main() -> u64 { walk(2) }";
+
+#[test]
+fn loop_bodies_keep_their_own_obligations() {
+    // The index stays below a bound of four, so the precondition holds.
+    accept(INDEXED);
+    decline(&INDEXED.replace("c <= 4", "c <= 5"));
+    accept(
+        "fn bump(x: { v: u64 | v <= 100 }) -> { r: u64 | r == x + 1 } { x +% 1 }
+        fn climb(c: { c: u64 | c <= 4 }) -> { r: u64 | r <= 4 } {
+            let mut a: u64 = 0;
+            for i in 0..c {
+                a = bump(a);
+            }
+            a
+        }
+        fn main() -> u64 { climb(4) }",
+    );
+}
+
+const DESTINATION: &str = "fn bump(x: { v: u8 | v < 10 }) -> { r: u8 | r < 11 } { x +% 1 }
+    fn fill(out slot: u8) { slot = 5; }
+    fn main() -> u8 {
+        let mut s: u8;
+        fill(out s);
+        bump(3) +% s
+    }";
+
+#[test]
+fn local_destinations_beside_contract_calls() {
+    accept(DESTINATION);
+    // The destination holds whatever `fill` wrote, which the contract of
+    // `bump` does not admit.
+    reject(&DESTINATION.replace("bump(3)", "bump(s)"));
 }

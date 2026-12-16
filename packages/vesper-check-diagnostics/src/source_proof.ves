@@ -12,11 +12,11 @@ use @vesper/ast::{
     Ast, ExprNode, FnNode, ParamNode, StmtNode, ArgNode, EffectsNode, AdtNode, VariantNode, PatNode,
     FieldNode, ItemNode, EX_BLOCK, EX_CALL, EX_IF, EX_LITERAL, EX_NAME, EX_BINARY, EX_UNARY,
     EX_FIELD, LIT_BOOL, LIT_INT, TYPE_PART_I_EXPR, TYPE_TUPLE, TYPE_NAMED, expr_at, list_at,
-    list_len, lit_at, none, pat_at, type_at, type_name, PAT_CONSTRUCTOR
+    list_len, lit_at, none, pat_at, type_at, type_name, PAT_CONSTRUCTOR, OUT_STORAGE
 };
 use @vesper/ast::generators::{
-    EX_ASSIGN, EX_RETURN, EX_INDEX, EX_STRUCT, EX_MATCH, INFERRED_TYPE, PAT_BIND, PAT_TUPLE,
-    PAT_WILD, STMT_LET, EX_CLOSURE, EX_TRY
+    EX_ASSIGN, EX_RETURN, EX_INDEX, EX_STRUCT, EX_MATCH, EX_FOR, EX_RANGE, INFERRED_TYPE, PAT_BIND,
+    PAT_TUPLE, PAT_WILD, STMT_LET, EX_CLOSURE, EX_TRY
 };
 use @vesper/ast::{EX_TUPLE, GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR};
 use @vesper/check-collect::{word32};
@@ -31,10 +31,10 @@ use @vesper-std/arena::{idx_from_raw};
 use @vesper/sundance::terms::{
     Context, Term, Op, KIND_BOOL, KIND_UNSIGNED, KIND_SIGNED, PROVED, REFUTED, context, truth,
     boolean, constant, fresh, term, logical_not, bit_not, negate, binary, ite, holds, lit_and,
-    lit_or, assume_under, prove_under
+    lit_or, assume_under, prove_under_within, MAX_QUERY_GATES
 };
 use @vesper/sundance::word_proof::{opposite};
-use self::source_contracts::{Decision, named, base, before, after, storage};
+use self::source_contracts::{Decision, named, base, before, after};
 
 const SET: Str = "=";
 const WRAP_ADD: Str = "wrapping_add";
@@ -166,6 +166,14 @@ const METHOD_FETCH_SUB: Str = "fetch_sub";
 const METHOD_FETCH_AND: Str = "fetch_and";
 const METHOD_FETCH_OR: Str = "fetch_or";
 const METHOD_FETCH_XOR: Str = "fetch_xor";
+// The solver's default budget leaves relational queries over two free words
+// undecided (`i < n` implies `i + 1 <= n`); this is the pipeline's default.
+const PROVER_PROOF_BUDGET: u64 = 131072;
+const LOOP_MAX_WRITTEN: u64 = 6;
+const LOOP_MAX_QUALIFIERS: u64 = 128;
+// The state a loop invariant speaks about: the written locals, the next
+// iteration index, the range bounds and the locals' values at entry.
+const LOOP_FIXED_VARS: u64 = 3;
 
 copy struct Shape {
     kind: u64,
@@ -213,6 +221,12 @@ struct Prover {
     fuel: u64,
     proofs: u64,
     declined: bool,
+    // Obligations are assumed instead of proved, while loop inference runs
+    // a body to learn what its invariant must cover.
+    quiet: bool,
+    // Set once a loop has been summarised by its invariant: that state holds
+    // more than the real executions, so a counterexample may be spurious.
+    approximate: bool,
     // A parameter with a postcondition has been written, so an abort now
     // leaves the caller a state that postcondition must cover.
     dirty: bool,
@@ -1146,6 +1160,9 @@ fn step(
     }
     if e.kind == EX_BLOCK {
         return block_value(in a, inout p, inout fr, in entry, e, want, next);
+    }
+    if e.kind == EX_FOR {
+        return for_value(in a, inout p, inout fr, in entry, e, next);
     }
     if e.kind == EX_FIELD || e.kind == EX_INDEX {
         return read_place(in a, in p, in fr, id);
@@ -2222,11 +2239,13 @@ fn check(
     start: u32,
     end: u32
 ) -> bool {
-    if pred.state != PRED_OK || p.proofs >= MAX_PROOFS {
+    if pred.state != PRED_OK || (!p.quiet && p.proofs >= MAX_PROOFS) {
         p.declined = true;
         return false;
     }
-    p.proofs = wrapping_add(p.proofs, 1);
+    if !p.quiet {
+        p.proofs = wrapping_add(p.proofs, 1);
+    }
     let goal = match encode_pred(in a, inout p, in pred, value, in old) {
         Option::Some(t) => t,
         Option::None => {
@@ -2234,11 +2253,29 @@ fn check(
             return false;
         },
     };
-    let verdict = prove_under(inout p.ctx, reach, in goal);
+    if p.quiet {
+        // Inference only needs what the path may rely on afterwards: the
+        // real pass over the settled invariant proves this obligation.
+        let fact = match holds(inout p.ctx, in goal) {
+            Option::Some(w) => w,
+            Option::None => {
+                p.declined = true;
+                return false;
+            },
+        };
+        return assume_under(inout p.ctx, reach, fact);
+    }
+    let verdict = prove_under_within(
+        inout p.ctx,
+        reach,
+        in goal,
+        MAX_QUERY_GATES,
+        PROVER_PROOF_BUDGET
+    );
     if verdict == PROVED {
         return true;
     }
-    if verdict == REFUTED {
+    if verdict == REFUTED && !p.approximate {
         p.failure = Option::Some(Decision::FailedProof(start, end, pred.expr));
     } else {
         p.declined = true;
@@ -2434,6 +2471,11 @@ fn dropped_exchange(in a: Ast, stmt: StmtNode) -> bool {
     callee.kind == EX_FIELD && cell_op(in a, callee.b) == OP_COMPARE_EXCHANGE
 }
 
+// What a `let` without a value holds in place of an initializer.
+fn destination_marker(in a: Ast, e: ExprNode) -> bool {
+    named(in a, e.a, in OUT_STORAGE)
+}
+
 fn block_value(
     in a: Ast,
     inout p: Prover,
@@ -2514,7 +2556,13 @@ fn block_value(
         if !inferred && !supported(declared) {
             return unknown();
         }
-        let mut value = evaluate(in a, inout p, inout fr, in entry, stmt.value, declared, depth);
+        // `let mut slot: T;` is a destination: some value until an `out`
+        // call gives it one (its initializer is the storage marker).
+        let mut value = if !inferred && destination_marker(in a, expr_at(in a, stmt.value)) {
+            fresh_val(inout p, declared)
+        } else {
+            evaluate(in a, inout p, inout fr, in entry, stmt.value, declared, depth)
+        };
         if p.declined {
             return unknown();
         }
@@ -2570,13 +2618,570 @@ fn block_value(
     result
 }
 
+// ---- Counted loops -------------------------------------------------------
+
+// What one `for i in lo..hi` loop writes and where it starts.
+struct LoopSite {
+    slots: ChunkSeq[u64],
+    names: ChunkSeq[u32],
+    entry_vals: ChunkSeq[Val],
+    lo: Val,
+    hi: Val,
+    shape: Shape,
+    var: u32,
+    body: u32,
+    outer: u64
+}
+
+fn same_val(x: Val, y: Val) -> bool {
+    x.kind == y.kind && x.width == y.width && x.at == y.at
+}
+
+// The fact that a Boolean value holds, on the paths where `reach` does.
+fn assume_fact(inout p: Prover, reach: u64, v: Val) -> bool {
+    let t = match term_of(in p, v) {
+        Option::Some(t) => t,
+        Option::None => {
+            p.declined = true;
+            return false;
+        },
+    };
+    let wire = match holds(inout p.ctx, in t) {
+        Option::Some(w) => w,
+        Option::None => {
+            p.declined = true;
+            return false;
+        },
+    };
+    if !assume_under(inout p.ctx, reach, wire) {
+        p.declined = true;
+        return false;
+    }
+    true
+}
+
+// The solver's view of the loop state: the written locals, the next index,
+// the range bounds, then the locals' values at entry.
+fn loop_state(
+    in p: Prover,
+    in ws: ChunkSeq[Val],
+    k: Val,
+    in site: LoopSite
+) -> Option[@vesper/sundance::refine::TermList] {
+    let mut list = @vesper/sundance::refine::term_list();
+    for i in 0..ws.len() {
+        let t = term_of(in p, ws.try_get(i).unwrap_or(unknown()))?;
+        @vesper/sundance::refine::list_push(inout list, in t);
+    }
+    @vesper/sundance::refine::list_push(inout list, in term_of(in p, k)?);
+    @vesper/sundance::refine::list_push(inout list, in term_of(in p, site.lo)?);
+    @vesper/sundance::refine::list_push(inout list, in term_of(in p, site.hi)?);
+    for i in 0..site.entry_vals.len() {
+        let t = term_of(in p, site.entry_vals.try_get(i).unwrap_or(unknown()))?;
+        @vesper/sundance::refine::list_push(inout list, in t);
+    }
+    Option::Some(list)
+}
+
+// Bounded qualifiers over the loop state: each written local against the
+// next index, the bounds, its entry value and the other written locals.
+fn loop_candidates(
+    n: u64,
+    in limits: @vesper/sundance::refine::Limits
+) -> @vesper/sundance::refine::Candidates {
+    let mut c = @vesper/sundance::refine::candidates();
+    let index = n;
+    let low = wrapping_add(n, 1);
+    let high = wrapping_add(n, 2);
+    for j in 0..n {
+        let entry_j = wrapping_add(wrapping_add(n, LOOP_FIXED_VARS), j);
+        @vesper/sundance::refine::add_shape(
+            inout c,
+            @vesper/sundance::refine::SHAPE_LE_VAR,
+            j,
+            index,
+            in limits
+        );
+        @vesper/sundance::refine::add_shape(
+            inout c,
+            @vesper/sundance::refine::SHAPE_LE_VAR,
+            index,
+            j,
+            in limits
+        );
+        @vesper/sundance::refine::add_shape(
+            inout c,
+            @vesper/sundance::refine::SHAPE_EQ_VAR,
+            j,
+            index,
+            in limits
+        );
+        @vesper/sundance::refine::add_shape(
+            inout c,
+            @vesper/sundance::refine::SHAPE_LE_VAR,
+            j,
+            high,
+            in limits
+        );
+        @vesper/sundance::refine::add_shape(
+            inout c,
+            @vesper/sundance::refine::SHAPE_LE_VAR,
+            low,
+            j,
+            in limits
+        );
+        @vesper/sundance::refine::add_shape(
+            inout c,
+            @vesper/sundance::refine::SHAPE_LE_VAR,
+            entry_j,
+            j,
+            in limits
+        );
+        @vesper/sundance::refine::add_shape(
+            inout c,
+            @vesper/sundance::refine::SHAPE_LE_VAR,
+            j,
+            entry_j,
+            in limits
+        );
+        for m in 0..n {
+            if m != j {
+                @vesper/sundance::refine::add_shape(
+                    inout c,
+                    @vesper/sundance::refine::SHAPE_LE_VAR,
+                    j,
+                    m,
+                    in limits
+                );
+            }
+        }
+    }
+    c
+}
+
+// A fresh value for each local the loop writes, in the frame.
+fn havoc_written(inout p: Prover, inout fr: Frame, in site: LoopSite) -> ChunkSeq[Val] {
+    let mut ws = ChunkSeq::new[Val]();
+    for i in 0..site.slots.len() {
+        let slot = site.slots.try_get(i).unwrap_or(0);
+        let model = site.entry_vals.try_get(i).unwrap_or(unknown());
+        let v = fresh_val(inout p, shape_of(model));
+        if v.kind == V_UNKNOWN {
+            p.declined = true;
+            return ws;
+        }
+        let _ = fr.locals
+            .try_set(slot, Local { name: site.names.try_get(i).unwrap_or(none()), val: v });
+        ws.push(v);
+    }
+    ws
+}
+
+fn written_now(in fr: Frame, in site: LoopSite) -> ChunkSeq[Val] {
+    let mut ws = ChunkSeq::new[Val]();
+    for i in 0..site.slots.len() {
+        let slot = site.slots.try_get(i).unwrap_or(0);
+        ws.push(fr.locals.try_get(slot).unwrap_or(Local { name: none(), val: unknown() }).val);
+    }
+    ws
+}
+
+// A written local that equals the loop index is that term itself: no fresh
+// word for the solver to relate, so equalities stay trivial to prove. Whether
+// a local equals the index is the alive state of its equality candidate.
+fn bind_index_equalities(
+    inout p: Prover,
+    inout fr: Frame,
+    in site: LoopSite,
+    in inf: @vesper/sundance::refine::Inference,
+    in cands: @vesper/sundance::refine::Candidates,
+    index: Val,
+    in ws: ChunkSeq[Val]
+) -> ChunkSeq[Val] {
+    let mut bound = ChunkSeq::new[Val]();
+    for i in 0..site.slots.len() {
+        let current = ws.try_get(i).unwrap_or(unknown());
+        let equal = @vesper/sundance::refine::alive_shape(
+            in inf,
+            in cands,
+            @vesper/sundance::refine::SHAPE_EQ_VAR,
+            i,
+            site.slots.len()
+        );
+        if equal && same_shape(shape_of(index), shape_of(current)) {
+            let slot = site.slots.try_get(i).unwrap_or(0);
+            let _ = fr.locals.try_set(
+                slot,
+                Local { name: site.names.try_get(i).unwrap_or(none()), val: index }
+            );
+            bound.push(index);
+        } else {
+            bound.push(current);
+        }
+    }
+    bound
+}
+
+// A pre-state on which one iteration may start: written locals fresh, the
+// index inside the bounds, and the alive invariant. The answer is the index.
+fn start_iteration(
+    inout p: Prover,
+    inout fr: Frame,
+    in site: LoopSite,
+    inout inf: @vesper/sundance::refine::Inference,
+    in cands: @vesper/sundance::refine::Candidates
+) -> Val {
+    let havoc = havoc_written(inout p, inout fr, in site);
+    let k = fresh_val(inout p, site.shape);
+    if p.declined || k.kind == V_UNKNOWN {
+        p.declined = true;
+        return unknown();
+    }
+    let ws = bind_index_equalities(inout p, inout fr, in site, in inf, in cands, k, in havoc);
+    let above = apply(inout p, Op::TermLe, site.lo, k, site.outer);
+    let below = apply(inout p, Op::TermLt, k, site.hi, site.outer);
+    if p.declined
+        || !assume_fact(inout p, site.outer, above)
+        || !assume_fact(inout p, site.outer, below)
+    {
+        p.declined = true;
+        return unknown();
+    }
+    let pre = match loop_state(in p, in ws, k, in site) {
+        Option::Some(v) => v,
+        Option::None => {
+            p.declined = true;
+            return unknown();
+        },
+    };
+    if !@vesper/sundance::refine::assume_alive_under(
+        inout inf,
+        inout p.ctx,
+        site.outer,
+        in cands,
+        in pre
+    ) {
+        p.declined = true;
+        return unknown();
+    }
+    k
+}
+
+// Run the body once with the loop variable bound to `k`. The answer is the
+// reach after it: the paths that finished the iteration.
+fn run_iteration(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    in site: LoopSite,
+    k: Val,
+    depth: u64
+) -> u64 {
+    let saved = fr.locals.len();
+    fr.locals.push(Local { name: site.var, val: k });
+    fr.reach = site.outer;
+    let _ = evaluate(in a, inout p, inout fr, in entry, site.body, unknown_shape(), depth);
+    let after = fr.reach;
+    fr.locals.truncate(saved);
+    after
+}
+
+// One Houdini round: from a pre-state satisfying the alive invariant, run the
+// body and retire every candidate that the next state does not keep.
+fn inference_round(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    in site: LoopSite,
+    inout inf: @vesper/sundance::refine::Inference,
+    in cands: @vesper/sundance::refine::Candidates,
+    in limits: @vesper/sundance::refine::Limits,
+    depth: u64
+) -> bool {
+    let k = start_iteration(inout p, inout fr, in site, inout inf, in cands);
+    if p.declined {
+        return false;
+    }
+    let after = run_iteration(in a, inout p, inout fr, in entry, in site, k, depth);
+    if p.declined {
+        return false;
+    }
+    let one = match constant(in p.ctx, site.shape.kind, site.shape.width, 1) {
+        Option::Some(t) => intern(inout p, in t),
+        Option::None => {
+            p.declined = true;
+            return false;
+        },
+    };
+    let next = apply(inout p, Op::TermAdd, k, one, site.outer);
+    let ws = written_now(in fr, in site);
+    let post = match loop_state(in p, in ws, next, in site) {
+        Option::Some(v) => v,
+        Option::None => {
+            p.declined = true;
+            return false;
+        },
+    };
+    let none_functions = @vesper/sundance::refine::functions();
+    let round_dbg = @vesper/sundance::refine::retire_unproved_under(
+        inout inf,
+        inout p.ctx,
+        after,
+        in none_functions,
+        in cands,
+        in post,
+        in limits
+    );
+    let _ = round_dbg;
+    !p.declined
+}
+
+// `for i in lo..hi { body }`. The body may write locals of the enclosing
+// function. Its invariant comes from a finite qualifier set filtered by
+// Houdini rounds (@vesper/sundance::refine): every candidate that holds at
+// entry and after one iteration from the others stays. The body is then
+// proved once from a state that satisfies only that invariant, and the code
+// after the loop sees fresh locals that satisfy it at the exit index.
+fn for_value(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    depth: u64
+) -> Val {
+    let pat = pat_at(in a, e.a);
+    let range = expr_at(in a, e.b);
+    if pat.kind != PAT_BIND || range.kind != EX_RANGE || range.c != 0 {
+        return unknown();
+    }
+    let literal = shape(V_LITERAL, 0);
+    let mut lo = evaluate(in a, inout p, inout fr, in entry, range.a, literal, depth);
+    let mut hi = evaluate(in a, inout p, inout fr, in entry, range.b, literal, depth);
+    if p.declined {
+        return unknown();
+    }
+    let s = if typed(shape_of(lo)) {
+        shape_of(lo)
+    } else {
+        shape_of(hi)
+    };
+    if s.kind != KIND_UNSIGNED && s.kind != KIND_SIGNED {
+        return unknown();
+    }
+    lo = fit(inout p, lo, s);
+    hi = fit(inout p, hi, s);
+    if !same_shape(shape_of(lo), s) || !same_shape(shape_of(hi), s) {
+        return unknown();
+    }
+    let outer = fr.reach;
+    let saved = fr.locals.len();
+    let before = copy_locals(in fr.locals);
+    let was_quiet = p.quiet;
+    // What the path knew on entry. Facts about the fresh states of probes
+    // and rounds are dropped after each, so later queries keep small cones.
+    let base = p.ctx.assumed;
+    let base_inputs = p.ctx.next;
+    // Probe: which locals does one iteration write?
+    p.quiet = true;
+    let probe_k = fresh_val(inout p, s);
+    if probe_k.kind == V_UNKNOWN {
+        p.quiet = was_quiet;
+        return unknown();
+    }
+    fr.locals.push(Local { name: pat.a, val: probe_k });
+    let _ = evaluate(in a, inout p, inout fr, in entry, e.c, unknown_shape(), depth);
+    fr.locals.truncate(saved);
+    let mut slots = ChunkSeq::new[u64]();
+    let mut names = ChunkSeq::new[u32]();
+    let mut entry_vals = ChunkSeq::new[Val]();
+    for i in 0..saved {
+        let now = fr.locals.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
+        let was = before.try_get(i).unwrap_or(now);
+        if !same_val(now.val, was.val) {
+            slots.push(i);
+            names.push(was.name);
+            entry_vals.push(was.val);
+        }
+    }
+    restore(inout fr.locals, in before);
+    fr.reach = outer;
+    p.ctx.assumed = base;
+    p.ctx.next = base_inputs;
+    if p.declined || slots.len() > LOOP_MAX_WRITTEN {
+        p.quiet = was_quiet;
+        p.declined = true;
+        return unknown();
+    }
+    for i in 0..entry_vals.len() {
+        if !typed(shape_of(entry_vals.try_get(i).unwrap_or(unknown()))) {
+            p.quiet = was_quiet;
+            p.declined = true;
+            return unknown();
+        }
+    }
+    let site = LoopSite {
+        slots: slots,
+        names: names,
+        entry_vals: entry_vals,
+        lo: lo,
+        hi: hi,
+        shape: s,
+        var: pat.a,
+        body: e.c,
+        outer: outer
+    };
+    let mut limits = @vesper/sundance::refine::default_limits();
+    limits.max_qualifiers = LOOP_MAX_QUALIFIERS;
+    let cands = loop_candidates(site.slots.len(), in limits);
+    let mut inf = @vesper/sundance::refine::inference(in cands, in limits);
+    // The invariant has to hold when the loop is entered, at index `lo`.
+    let none_functions = @vesper/sundance::refine::functions();
+    let start = match loop_state(in p, in site.entry_vals, lo, in site) {
+        Option::Some(v) => v,
+        Option::None => {
+            p.quiet = was_quiet;
+            p.declined = true;
+            return unknown();
+        },
+    };
+    let entry_dbg = @vesper/sundance::refine::retire_unproved_under(
+        inout inf,
+        inout p.ctx,
+        outer,
+        in none_functions,
+        in cands,
+        in start,
+        in limits
+    );
+    let mut dbg_rounds: u64 = 0;
+    while @vesper/sundance::refine::next_round(inout inf, in limits) {
+        dbg_rounds = wrapping_add(dbg_rounds, 1);
+        let ok = inference_round(
+            in a,
+            inout p,
+            inout fr,
+            in entry,
+            in site,
+            inout inf,
+            in cands,
+            in limits,
+            depth
+        );
+        restore(inout fr.locals, in before);
+        fr.reach = outer;
+        p.ctx.assumed = base;
+        p.ctx.next = base_inputs;
+        if !ok {
+            p.quiet = was_quiet;
+            p.declined = true;
+            return unknown();
+        }
+    }
+    p.quiet = was_quiet;
+    if !@vesper/sundance::refine::admits(@vesper/sundance::refine::conclude(in inf)) {
+        p.declined = true;
+        return unknown();
+    }
+    // The real pass: every obligation in the body, from the settled invariant.
+    p.approximate = true;
+    let k = start_iteration(inout p, inout fr, in site, inout inf, in cands);
+    if p.declined {
+        return unknown();
+    }
+    let _ = run_iteration(in a, inout p, inout fr, in entry, in site, k, depth);
+    p.ctx.assumed = base;
+    p.ctx.next = base_inputs;
+    if p.declined || p.failure.is_some() {
+        return unknown();
+    }
+    // After the loop: fresh locals that satisfy the invariant at the exit
+    // index, the larger of the bounds.
+    restore(inout fr.locals, in before);
+    fr.reach = outer;
+    let havoc = havoc_written(inout p, inout fr, in site);
+    if p.declined {
+        return unknown();
+    }
+    let ordered = apply(inout p, Op::TermLe, lo, hi, outer);
+    let wire = match term_of(in p, ordered) {
+        Option::Some(t) => t.bits.try_get(0).unwrap_or(p.ctx.falsity),
+        Option::None => {
+            p.declined = true;
+            return unknown();
+        },
+    };
+    let exit_index = choose(inout p, wire, hi, lo);
+    let exits = bind_index_equalities(
+        inout p,
+        inout fr,
+        in site,
+        in inf,
+        in cands,
+        exit_index,
+        in havoc
+    );
+    let end = match loop_state(in p, in exits, exit_index, in site) {
+        Option::Some(v) => v,
+        Option::None => {
+            p.declined = true;
+            return unknown();
+        },
+    };
+    if exit_index.kind == V_UNKNOWN
+        || !@vesper/sundance::refine::assume_alive_under(
+            inout inf,
+            inout p.ctx,
+            outer,
+            in cands,
+            in end
+        )
+    {
+        p.declined = true;
+        return unknown();
+    }
+    unit()
+}
+
 fn effect_free(in a: Ast, f: FnNode) -> bool {
     let row = a.effects
         .get_or(idx_from_raw[EffectsNode](f.effects), EffectsNode { instances: 0, tail: none() });
     list_len(in a, row.instances) == 0 && row.tail == none()
 }
 
+// A call that hands a destination to its callee. When the call is not
+// modelled the destination would keep a value it no longer has, so the
+// function is declined instead of read with a stale one.
 fn call_value(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    want: Shape,
+    depth: u64
+) -> Val {
+    let value = call_modelled(in a, inout p, inout fr, in entry, e, want, depth);
+    if value.kind == V_UNKNOWN && passes_destination(in a, e) {
+        p.declined = true;
+    }
+    value
+}
+
+fn passes_destination(in a: Ast, e: ExprNode) -> bool {
+    for i in 0..list_len(in a, e.c) {
+        if let Option::Some(arg) = a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i))) {
+            if arg.pass == TyPass::Out {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn call_modelled(
     in a: Ast,
     inout p: Prover,
     inout fr: Frame,
@@ -2665,10 +3270,19 @@ fn call_value(
         let s = type_shape(in a, before(in a, pm.ty));
         if !supported(s)
             || pm.pass != arg.pass
-            || (pm.pass != TyPass::In && pm.pass != TyPass::Inout)
+            || (pm.pass != TyPass::In && pm.pass != TyPass::Inout && pm.pass != TyPass::Out)
             || (pm.pass == TyPass::Inout && refined_option(in a, pm.ty))
         {
             return unknown();
+        }
+        if pm.pass == TyPass::Out {
+            // A destination has no value before the call, and no condition.
+            if pred_of(in a, before(in a, pm.ty)).state != PRED_NONE {
+                return unknown();
+            }
+            old.push(Local { name: pm.name, val: unknown() });
+            moved.push(true);
+            continue;
         }
         let mut value = unknown();
         if pm.pass == TyPass::Inout {
@@ -3475,6 +4089,8 @@ fn verify_function(in a: Ast, f: FnNode, builtin_from: u64, user_end: u64) -> De
         fuel: WORK_LIMIT,
         proofs: 0,
         declined: false,
+        quiet: false,
+        approximate: false,
         dirty: false,
         failure: Option::None,
         result: result_shape,
@@ -3696,10 +4312,11 @@ fn builtin_fn(in p: Prover, index: u64) -> bool {
 // Every function Rust would verify is proved symbolically, or the answer is
 // `ContractUnsupported` and the enumerating verifier gets its turn.
 pub fn prove_module(in a: Ast, builtin_from: u64, user_end: u64) -> Decision {
-    // Destinations keep their own bookkeeping in the enumerating verifier,
-    // and so do functions that are used as values: only a direct call is
-    // checked against a contract.
-    if destinations_present(in a)
+    // Contracted functions that write through `out` keep their bookkeeping in
+    // the enumerating verifier, and so do functions that are used as values:
+    // only a direct call is checked against a contract. A local destination
+    // and an `out` argument to a plain function are modelled here.
+    if unmodelled_destinations(in a)
         || contracted_reference(in a)
         || method_contract(in a)
         || incomplete_alias(in a)
@@ -3728,24 +4345,23 @@ pub fn prove_module(in a: Ast, builtin_from: u64, user_end: u64) -> Decision {
     Decision::ContractVerified
 }
 
-fn destinations_present(in a: Ast) -> bool {
-    for i in 0..a.params.len() {
-        if let Option::Some(pm) = a.params.get(idx_from_raw[ParamNode](wrapping_u32(i))) {
-            if pm.pass == TyPass::Out {
-                return true;
-            }
+fn unmodelled_destinations(in a: Ast) -> bool {
+    for i in 0..a.fns.len() {
+        let f = match a.fns.at(i) {
+            Option::Some(v) => v,
+            Option::None => return true,
+        };
+        if !relevant(in a, f) {
+            continue;
         }
-    }
-    for i in 0..a.args.len() {
-        if let Option::Some(arg) = a.args.get(idx_from_raw[ArgNode](wrapping_u32(i))) {
-            if arg.pass == TyPass::Out {
-                return true;
+        for j in 0..list_len(in a, f.params) {
+            if let Option::Some(pm) = a.params
+                .get(idx_from_raw[ParamNode](list_at(in a, f.params, j)))
+            {
+                if pm.pass == TyPass::Out {
+                    return true;
+                }
             }
-        }
-    }
-    for i in 0..a.exprs.len() {
-        if storage(in a, expr_at(in a, wrapping_u32(i))) {
-            return true;
         }
     }
     false
