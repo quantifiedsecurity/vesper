@@ -71,6 +71,15 @@ immediate 8
 
 Entry lines give stage, name and compute workgroup dimensions. A buffer line gives slot, access and record size in bytes. For runtime arrays the size is the element stride. Indented lines give member offsets, names and types, including array counts and strides. Image bindings give access and image type. Records include unused fields. The check compares the exact text, including its final newline. The declaration order of bindings can change without changing this layout.
 
+## Function-local values
+
+The frontend checks explicit types on scalar and vector `let` and `var` declarations.
+An uninitialized typed `var` starts at zero each time execution reaches its declaration,
+including on later iterations of a loop. A `let` always needs an initializer.
+Boolean negation uses `!` and unsigned bitwise complement uses `~`.
+The short-circuit dispatch fixture combines these declarations with a loop counter
+to check initialization on the device.
+
 ## Bundled compute kernels
 
 The `vesper-wgsl` Cargo feature on `vesper-gpu-compute` and `vesper-kinetic-gpu`

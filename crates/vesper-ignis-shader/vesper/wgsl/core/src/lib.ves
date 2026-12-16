@@ -7,7 +7,7 @@ use self::module::{compiler, preamble};
 use self::raster::signature;
 use self::reflection::{describe, descriptor_slots};
 use self::values::load_value;
-use self::spirv::{OP_COMPOSITE_EXTRACT, OP_COMPOSITE_INSERT, OP_FNEGATE, FLOAT};
+use self::spirv::{OP_COMPOSITE_EXTRACT, OP_COMPOSITE_INSERT, OP_FNEGATE, OP_CONSTANT_NULL, FLOAT};
 use self::spirv::{
     OP_TYPE_ARRAY, OP_CONSTRUCT, F2, F4, VERTEX, FRAGMENT, ORIGIN_UPPER_LEFT, VOID_SIGNATURE,
     OP_IMAGE_WRITE, WRITE_IMAGE, I2, OP_UDIV, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_FUNCTION,
@@ -190,20 +190,39 @@ impl Compiler {
 
     fn local(inout self, mutable: bool) eff [Fail[Bad]] {
         let name = self.lex.ident();
-        if mutable && self.lex.take(in ":") {
-            let ty = self.lex.ident();
-            require(self.raster.uses_record && self.lex.same(ty, self.raster.record));
+        let annotated = self.lex.take(in ":");
+        if annotated
+            && mutable
+            && self.raster.uses_record
+            && self.lex.same(self.lex.token, self.raster.record)
+        {
+            let _ = self.lex.ident();
             self.lex.expect(in ";");
             let value = Value { id: self.raster.result, ty: F4 };
             declare(in self.lex, inout self.symbols, name, value, Role::VertexResult, 0);
             return;
         }
-        self.lex.expect(in "=");
-        if mutable && self.lex.take(in "array") {
+        let ty = if annotated {
+            value_type(inout self)
+        } else {
+            VOID
+        };
+        let initialized = self.lex.take(in "=");
+        if initialized && mutable && !annotated && self.lex.take(in "array") {
             self.array_local(name);
             return;
         }
-        let value = self.expression(PREC_OR);
+        let value = if initialized {
+            let expr = self.expression(PREC_OR);
+            typecheck(!annotated || expr.ty == ty);
+            expr
+        } else {
+            require(mutable && annotated);
+            // Store the zero value at the declaration, including on loop reentry.
+            let id = fresh(inout self.bound);
+            op2(inout self.declarations, OP_CONSTANT_NULL, ty, id);
+            Value { id, ty }
+        };
         if mutable {
             let ptr = type_pointer(inout self, FUNCTION, value.ty);
             let id = fresh(inout self.bound);
