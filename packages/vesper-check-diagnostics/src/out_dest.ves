@@ -138,6 +138,17 @@ const ARM_BODY_INDEX: u64 = 1;
 const HANDLE: u8 = 16;
 const FOR_LOOP: u8 = 18;
 const DEPTH_LIMIT: u64 = 32;
+// An element child of an array or tuple destination is named by its
+// position above every symbol the source can intern.
+const ELEMENT_BASE: u32 = 1073741824;
+// The most iterations of one counted loop the coverage walk unrolls, and the
+// most expression visits one destination's walk may make.
+const LOOP_LIMIT: u64 = 4096;
+const STEP_LIMIT: u64 = 1048576;
+const LOOP: u8 = 17;
+const RANGE: u8 = 19;
+const BREAK: u8 = 20;
+const CONTINUE: u8 = 22;
 // The compiler's checked field-schema budget (out_tree::Limits).
 const MAX_LAYOUT_NODES: u64 = 4096;
 const MATCH: u8 = 14;
@@ -210,6 +221,26 @@ fn layout(
     let start = tree.leaves;
     tree.first.push(start);
     tree.limit.push(start);
+    let shape = type_at(in a, ty);
+    if shape.kind == TYPE_TUPLE {
+        // An array is the homogeneous tuple of its elements. Each element is
+        // a child named by its position.
+        for k in 0..list_len(in a, shape.a) {
+            let _ = layout(
+                in a,
+                wrapping_add(ELEMENT_BASE, n32(k)),
+                list_at(in a, shape.a, k),
+                n32(id),
+                wrapping_add(depth, 1),
+                inout tree
+            )?;
+        }
+        if tree.leaves == start {
+            tree.leaves = wrapping_add(tree.leaves, 1);
+        }
+        tree.limit.try_set(id, tree.leaves);
+        return Option::Some(tree.leaves);
+    }
     let type_id = type_name(in a, ty);
     if type_id == none() {
         return Option::None;
@@ -358,71 +389,143 @@ struct Writes {
     equalities: ChunkSeq[u32],
     initialized: ChunkSeq[u8],
     approved: ChunkSeq[u32],
+    // Root mentions that read leaves not yet written when they ran. A later
+    // unrolled iteration must not approve them again.
+    denied: ChunkSeq[u32],
     duplicate: u32,
     incomplete: u32,
     unwind: u32,
+    // The place whose index or interval lies outside its array.
+    invalid: u32,
+    // (name, value) pairs of the counted loops being unrolled, innermost last.
+    counters: ChunkSeq[u64],
+    // The state at each `break` of the loops being walked, with the bits
+    // of `initialized` it left, one run of leaves per entry.
+    breaks: ChunkSeq[Flow],
+    break_bits: ChunkSeq[u8],
+    steps: u64,
 }
 
 fn initialize(in a: Ast, in tree: Layout, expr: u32, inout writes: Writes) -> Option[u64] {
     access_leaves(in a, in tree, expr, inout writes, true)
 }
 
-// Before a local is complete, only an explicitly shared argument can
-// borrow an already initialized sibling. An out parameter stays write-only.
-fn access_leaves(
-    in a: Ast,
-    in tree: Layout,
-    expr: u32,
-    inout writes: Writes,
-    write: bool
-) -> Option[u64] {
-    let mut root = expr;
-    let mut fields = ChunkSeq::new[u32]();
-    loop {
-        let e = expr_at(in a, root);
-        if e.kind != EX_FIELD {
-            if e.kind != EX_NAME || e.a != tree.names.try_get(0).unwrap_or(none()) {
-                return Option::Some(0);
-            }
-            break;
+const SEGMENT_FIELD: u64 = 0;
+const SEGMENT_INDEX: u64 = 1;
+const SEGMENT_VIEW: u64 = 2;
+const SEGMENT_WORDS: u64 = 3;
+// A counter record is its name followed by its value.
+const COUNTER_WORDS: u64 = 2;
+const COUNTER_VALUE: u64 = 1;
+const OPEN_END: u64 = 18446744073709551615;
+
+// The value of an index or an interval bound that needs no run-time fact: an
+// integer literal, or the counter of a loop being unrolled.
+fn proven_index(in a: Ast, in writes: Writes, id: u32) -> Option[u64] {
+    let e = expr_at(in a, id);
+    if e.kind == EX_LITERAL {
+        let lit = lit_at(in a, e.a);
+        if lit.kind == LIT_INT && !lit.neg && lit.hi == 0 {
+            return Option::Some(lit.bits);
         }
-        if fields.len() >= DEPTH_LIMIT {
-            return Option::Some(0);
-        }
-        fields.push(e.b);
-        root = e.a;
+        return Option::None;
     }
-    let mut node: u64 = 0;
-    let mut left = fields.len();
-    while left != 0 {
-        left = wrapping_sub(left, 1);
-        let field = fields.try_get(left).unwrap_or(none());
-        let mut next = node;
-        for i in wrapping_add(node, 1)..tree.names.len() {
-            if tree.parents.try_get(i) == Option::Some(n32(node))
-                && tree.names.try_get(i) == Option::Some(field)
-            {
-                next = i;
+    if e.kind == EX_NAME {
+        let mut k = writes.counters.len();
+        while k != 0 {
+            k = wrapping_sub(k, COUNTER_WORDS);
+            if writes.counters.try_get(k) == Option::Some(widen_u64(e.a)) {
+                return writes.counters.try_get(wrapping_add(k, COUNTER_VALUE));
+            }
+        }
+    }
+    Option::None
+}
+
+// The upper bound of an interval: a proven index, or the `len()` call the
+// parser spells for an omitted bound, which stands for the whole extent.
+fn proven_limit(in a: Ast, inout writes: Writes, id: u32, base: u32) -> Option[u64] {
+    let e = expr_at(in a, id);
+    if e.kind == EX_CALL && list_len(in a, e.c) == 0 {
+        let method = expr_at(in a, e.a);
+        if method.kind == EX_FIELD && named(in a, method.b, LENGTH) {
+            // Only the indexed base's own `len()` is its whole extent.
+            if !same_place(in a, in writes, method.a, base) {
+                return Option::None;
+            }
+            // The copy of the base in `base.len()` never reads it.
+            let mut receiver = method.a;
+            loop {
+                let node = expr_at(in a, receiver);
+                if node.kind == EX_FIELD || node.kind == INDEX {
+                    receiver = node.a;
+                    continue;
+                }
                 break;
             }
+            writes.approved.push(receiver);
+            return Option::Some(OPEN_END);
         }
-        if next == node {
-            return Option::Some(0);
-        }
-        node = next;
     }
+    proven_index(in a, in writes, id)
+}
+
+// Whether two expressions spell the same place: names, fields and indices
+// that are proven constants.
+fn same_place(in a: Ast, in writes: Writes, left: u32, right: u32) -> bool {
+    let x = expr_at(in a, left);
+    let y = expr_at(in a, right);
+    if x.kind != y.kind {
+        return false;
+    }
+    if x.kind == EX_NAME {
+        return x.a == y.a;
+    }
+    if x.kind == EX_FIELD {
+        return x.b == y.b && same_place(in a, in writes, x.a, y.a);
+    }
+    if x.kind == INDEX {
+        let at = match proven_index(in a, in writes, x.b) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        return proven_index(in a, in writes, y.b) == Option::Some(at)
+            && same_place(in a, in writes, x.a, y.a);
+    }
+    false
+}
+
+// The direct child of `parent` named `name`.
+fn find_child(in tree: Layout, parent: u64, name: u32) -> Option[u64] {
+    for i in wrapping_add(parent, 1)..tree.names.len() {
+        if tree.parents.try_get(i) == Option::Some(n32(parent))
+            && tree.names.try_get(i) == Option::Some(name)
+        {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+// How many element children `parent` has: zero unless it is an array.
+fn element_count(in tree: Layout, parent: u64) -> u64 {
+    let mut count: u64 = 0;
+    for i in wrapping_add(parent, 1)..tree.names.len() {
+        if tree.parents.try_get(i) == Option::Some(n32(parent)) {
+            if tree.names.try_get(i).unwrap_or(0) < ELEMENT_BASE {
+                return 0;
+            }
+            count = wrapping_add(count, 1);
+        }
+    }
+    count
+}
+
+// Initialize the leaves of `node`, which must all be unwritten. Returns how
+// many it initialized.
+fn claim_leaves(in tree: Layout, node: u64, inout writes: Writes, expr: u32) -> Option[u64] {
     let start = tree.first.try_get(node)?;
     let end = tree.limit.try_get(node)?;
-    if !write {
-        for i in start..end {
-            if writes.initialized.try_get(i)? != 1 {
-                return Option::Some(0);
-            }
-        }
-        writes.approved.push(root);
-        return Option::Some(0);
-    }
-    writes.approved.push(root);
     for i in start..end {
         if writes.initialized.try_get(i)? != 0 {
             writes.duplicate = expr;
@@ -431,6 +534,164 @@ fn access_leaves(
         writes.initialized.try_set(i, 1);
     }
     Option::Some(wrapping_sub(end, start))
+}
+
+// Before a local is complete, only an explicitly shared argument can
+// borrow an already initialized sibling. An out parameter stays write-only.
+// A path is fields, indices and half-open intervals of an array. Each
+// projection through an interval translates to the destination's own
+// index space, so `xs[1..][1..3]` names the elements 2 and 3.
+// Whether the field and index projections of `expr` end at the destination.
+fn rooted(in a: Ast, in tree: Layout, expr: u32) -> bool {
+    let mut at = expr;
+    loop {
+        let e = expr_at(in a, at);
+        if e.kind == EX_FIELD || (e.kind == INDEX && !tree.slice) {
+            at = e.a;
+            continue;
+        }
+        return e.kind == EX_NAME && e.a == tree.names.try_get(0).unwrap_or(none());
+    }
+}
+
+fn access_leaves(
+    in a: Ast,
+    in tree: Layout,
+    expr: u32,
+    inout writes: Writes,
+    write: bool
+) -> Option[u64] {
+    // A projection of another place contributes nothing, whatever its indices.
+    if !rooted(in a, in tree, expr) {
+        return Option::Some(0);
+    }
+    let mut root = expr;
+    // Innermost projection first, SEGMENT_WORDS entries each.
+    let mut segments = ChunkSeq::new[u64]();
+    loop {
+        let e = expr_at(in a, root);
+        if e.kind == EX_FIELD {
+            if segments.len() >= wrapping_mul(DEPTH_LIMIT, SEGMENT_WORDS) {
+                return Option::Some(0);
+            }
+            segments.push(SEGMENT_FIELD);
+            segments.push(widen_u64(e.b));
+            segments.push(0);
+            root = e.a;
+            continue;
+        }
+        if e.kind == INDEX && !tree.slice {
+            if segments.len() >= wrapping_mul(DEPTH_LIMIT, SEGMENT_WORDS) {
+                return Option::Some(0);
+            }
+            let range = expr_at(in a, e.b);
+            if range.kind == EX_BINARY && named(in a, range.a, HALF_OPEN) {
+                let low = proven_index(in a, in writes, range.b)?;
+                let high = proven_limit(in a, inout writes, range.c, e.a)?;
+                segments.push(SEGMENT_VIEW);
+                segments.push(low);
+                segments.push(high);
+            } else {
+                let at = proven_index(in a, in writes, e.b)?;
+                segments.push(SEGMENT_INDEX);
+                segments.push(at);
+                segments.push(0);
+            }
+            root = e.a;
+            continue;
+        }
+        if e.kind != EX_NAME || e.a != tree.names.try_get(0).unwrap_or(none()) {
+            return Option::Some(0);
+        }
+        break;
+    }
+    let mut node: u64 = 0;
+    // The half-open window of `node`'s elements a view selected.
+    let mut windowed = false;
+    let mut low: u64 = 0;
+    let mut high: u64 = 0;
+    let mut left = segments.len() / SEGMENT_WORDS;
+    while left != 0 {
+        left = wrapping_sub(left, 1);
+        let at = wrapping_mul(left, SEGMENT_WORDS);
+        let kind = segments.try_get(at)?;
+        let x = segments.try_get(wrapping_add(at, 1))?;
+        let y = segments.try_get(wrapping_add(at, 2))?;
+        if kind == SEGMENT_FIELD {
+            if windowed {
+                return Option::Some(0);
+            }
+            node = match find_child(in tree, node, n32(x)) {
+                Option::Some(child) => child,
+                Option::None => return Option::Some(0),
+            };
+            continue;
+        }
+        let size = element_count(in tree, node);
+        let floor = if windowed { low } else { 0 };
+        let ceiling = if windowed { high } else { size };
+        if kind == SEGMENT_INDEX {
+            let position = wrapping_add(floor, x);
+            if position >= ceiling || position < floor {
+                writes.invalid = expr;
+                return Option::None;
+            }
+            node = match find_child(in tree, node, wrapping_add(ELEMENT_BASE, n32(position))) {
+                Option::Some(child) => child,
+                Option::None => return Option::Some(0),
+            };
+            windowed = false;
+        } else {
+            let bottom = wrapping_add(floor, x);
+            let top = if y == OPEN_END {
+                ceiling
+            } else {
+                wrapping_add(floor, y)
+            };
+            if bottom >= top || top > ceiling || bottom < floor {
+                writes.invalid = expr;
+                return Option::None;
+            }
+            low = bottom;
+            high = top;
+            windowed = true;
+        }
+    }
+    if !write {
+        // A read approves the root only once everything it reads is written.
+        let mut nodes = ChunkSeq::new[u64]();
+        if windowed {
+            for position in low..high {
+                nodes.push(find_child(in tree, node, wrapping_add(ELEMENT_BASE, n32(position)))?);
+            }
+        } else {
+            nodes.push(node);
+        }
+        for member in nodes {
+            for i in tree.first.try_get(member)?..tree.limit.try_get(member)? {
+                if writes.initialized.try_get(i)? != 1 {
+                    writes.denied.push(root);
+                    return Option::Some(0);
+                }
+            }
+        }
+        writes.approved.push(root);
+        return Option::Some(0);
+    }
+    let mut written: u64 = 0;
+    if windowed {
+        for position in low..high {
+            let child = match find_child(in tree, node, wrapping_add(ELEMENT_BASE, n32(position))) {
+                Option::Some(found) => found,
+                Option::None => return Option::Some(0),
+            };
+            written = wrapping_add(written, claim_leaves(in tree, child, inout writes, expr)?);
+        }
+    } else {
+        written = claim_leaves(in tree, node, inout writes, expr)?;
+    }
+    writes.approved.push(root);
+    Option::Some(written)
 }
 
 fn same_leaves(in left: Slice[u8], in right: Slice[u8]) -> bool {
@@ -697,6 +958,130 @@ fn call_exit(in a: Ast, callee: ExprNode) -> Exit {
     Exit { abortable: false, never: false }
 }
 
+// Whether the destination's name occurs inside expression `id`.
+fn mentions(in a: Ast, id: u32, root: u32) -> bool {
+    let span = expr_at(in a, id);
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if e.kind == EX_NAME && e.a == root && e.start >= span.start && e.end <= span.end {
+            return true;
+        }
+    }
+    false
+}
+
+// A loop that never names the destination cannot write it. Otherwise a
+// `loop` may repeat only if its back edge carries no write, and a `for`
+// over literal bounds is unrolled with its counter known in each iteration.
+// The state after the loop is the one every exit agrees on: each `break`
+// and, for a `for`, running out of iterations.
+fn walk_loop(
+    in a: Ast,
+    in tree: Layout,
+    e: ExprNode,
+    state: Flow,
+    inout writes: Writes,
+    depth: u64
+) -> Option[Flow] {
+    let body = if e.kind == LOOP { e.a } else { e.c };
+    let root = tree.names.try_get(0).unwrap_or(none());
+    if !mentions(in a, body, root) && (e.kind == LOOP || !mentions(in a, e.b, root)) {
+        return Option::Some(state);
+    }
+    let width = writes.initialized.len();
+    let mark = writes.breaks.len();
+    let bit_mark = writes.break_bits.len();
+    let mut entry = ChunkSeq::new[u8]();
+    entry.extend(in writes.initialized.as_slice());
+    let mut current = state;
+    if e.kind == LOOP {
+        let after = walk(in a, in tree, body, state, inout writes, depth)?;
+        if after.live
+            && (!same_leaves(in entry.as_slice(), in writes.initialized.as_slice())
+                || after.pending != state.pending
+                || after.upper != state.upper)
+        {
+            // Another iteration would write the destination again.
+            return Option::None;
+        }
+        current.live = false;
+    } else {
+        let range = expr_at(in a, e.b);
+        let pattern = pat_at(in a, e.a);
+        if range.kind != RANGE || pattern.kind != BIND {
+            return Option::None;
+        }
+        // A counter is known only by name: any other binding of that name
+        // inside the loop could stand for a different value.
+        for i in 0..a.pats.len() {
+            if let Option::Some(p) = a.pats.at(i) {
+                if p.kind == BIND
+                    && p.a == pattern.a
+                    && p.start >= e.start
+                    && p.end <= e.end
+                    && p.start != pattern.start
+                {
+                    return Option::None;
+                }
+            }
+        }
+        let first = proven_index(in a, in writes, range.a)?;
+        let last = proven_index(in a, in writes, range.b)?;
+        let end = if range.c != 0 {
+            wrapping_add(last, 1)
+        } else {
+            last
+        };
+        if end < first || wrapping_sub(end, first) > LOOP_LIMIT {
+            return Option::None;
+        }
+        for value in first..end {
+            writes.counters.push(widen_u64(pattern.a));
+            writes.counters.push(value);
+            let after = walk(in a, in tree, body, current, inout writes, depth)?;
+            writes.counters.truncate(wrapping_sub(writes.counters.len(), COUNTER_WORDS));
+            current = after;
+            if !current.live {
+                break;
+            }
+        }
+    }
+    let mut result = state;
+    let mut joined = ChunkSeq::new[u8]();
+    let mut have = false;
+    if current.live {
+        joined.extend(in writes.initialized.as_slice());
+        result = current;
+        have = true;
+    }
+    for k in 0..wrapping_sub(writes.breaks.len(), mark) {
+        let flow = writes.breaks.try_get(wrapping_add(mark, k))?;
+        let from = wrapping_add(bit_mark, wrapping_mul(k, width));
+        let bits = writes.break_bits.as_slice()[from..wrapping_add(from, width)];
+        if !have {
+            joined.extend(in bits);
+            result = flow;
+            have = true;
+        } else if !same_leaves(in joined.as_slice(), in bits)
+            || flow.pending != result.pending
+            || flow.upper != result.upper
+            || flow.written != result.written
+        {
+            return Option::None;
+        }
+    }
+    writes.breaks.truncate(mark);
+    writes.break_bits.truncate(bit_mark);
+    if !have {
+        result.live = false;
+        return Option::Some(result);
+    }
+    writes.initialized.clear();
+    writes.initialized.extend(in joined.as_slice());
+    result.live = true;
+    Option::Some(result)
+}
+
 fn walk(
     in a: Ast,
     in tree: Layout,
@@ -708,12 +1093,31 @@ fn walk(
     if id == none() || !state.live {
         return Option::Some(state);
     }
-    if depth > DEPTH_LIMIT {
+    writes.steps = wrapping_add(writes.steps, 1);
+    if depth > DEPTH_LIMIT || writes.steps > STEP_LIMIT {
         return Option::None;
     }
     let e = expr_at(in a, id);
     let next = wrapping_add(depth, 1);
     let mut result = state;
+    if e.kind == LOOP || e.kind == FOR_LOOP {
+        return walk_loop(in a, in tree, e, state, inout writes, next);
+    }
+    if e.kind == BREAK {
+        // The state at a `break` is a candidate state after its loop.
+        if e.a != none() {
+            return Option::None;
+        }
+        let mut snapshot = ChunkSeq::new[u8]();
+        snapshot.extend(in writes.initialized.as_slice());
+        writes.breaks.push(state);
+        writes.break_bits.extend(in snapshot.as_slice());
+        result.live = false;
+        return Option::Some(result);
+    }
+    if e.kind == CONTINUE {
+        return Option::None;
+    }
     if e.kind == EX_BLOCK {
         for i in 0..list_len(in a, e.a) {
             let stmt = a.stmts.get(idx_from_raw[StmtNode](list_at(in a, e.a, i)))?;
@@ -903,6 +1307,12 @@ fn unexpected(in a: Ast, param: u32, body: ExprNode, in writes: Writes) -> Optio
                 break;
             }
         }
+        for read in writes.denied {
+            if read == n32(i) {
+                allowed = false;
+                break;
+            }
+        }
         if allowed {
             continue;
         }
@@ -912,7 +1322,7 @@ fn unexpected(in a: Ast, param: u32, body: ExprNode, in writes: Writes) -> Optio
         let mut place = n32(i);
         for j in wrapping_add(i, 1)..a.exprs.len() {
             let parent = expr_at(in a, n32(j));
-            if parent.kind == EX_FIELD && parent.a == place {
+            if (parent.kind == EX_FIELD || parent.kind == INDEX) && parent.a == place {
                 place = n32(j);
             }
         }
@@ -944,9 +1354,15 @@ fn writes_new(full: u64) -> Writes {
         equalities: ChunkSeq::new[u32](),
         initialized,
         approved: ChunkSeq::new[u32](),
+        denied: ChunkSeq::new[u32](),
         duplicate: none(),
         incomplete: none(),
-        unwind: none()
+        unwind: none(),
+        invalid: none(),
+        counters: ChunkSeq::new[u64](),
+        breaks: ChunkSeq::new[Flow](),
+        break_bits: ChunkSeq::new[u8](),
+        steps: 0
     }
 }
 
@@ -1035,6 +1451,10 @@ fn local_destinations(
                             let duplicate = Destinations::OutAccess(writes.duplicate, true);
                             return Option::Some(deferred(implicit, sink duplicate));
                         }
+                        if writes.invalid != none() {
+                            let invalid = Destinations::OutAccess(writes.invalid, false);
+                            return Option::Some(deferred(implicit, sink invalid));
+                        }
                         return Option::Some(Destinations::OutUnsupported);
                     },
                 };
@@ -1101,7 +1521,7 @@ fn crosses_boundary(in a: Ast, block: ExprNode, start: u32) -> bool {
 
 fn proven_destination(in a: Ast, id: u32, in proven: ChunkSeq[u32]) -> bool {
     let mut root = id;
-    while expr_at(in a, root).kind == EX_FIELD {
+    while expr_at(in a, root).kind == EX_FIELD || expr_at(in a, root).kind == INDEX {
         root = expr_at(in a, root).a;
     }
     for site in proven {
@@ -1222,7 +1642,7 @@ pub const STORAGE_REQUIRED: Str = "out requires fresh storage or an out paramete
 // ordinary name and place checks. Only diagnose a known binding here.
 fn bound_destination(in a: Ast, id: u32) -> bool {
     let mut root = expr_at(in a, id);
-    while root.kind == EX_FIELD {
+    while root.kind == EX_FIELD || root.kind == INDEX {
         root = expr_at(in a, root.a);
     }
     if root.kind != EX_NAME {
@@ -1512,6 +1932,9 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
                             }
                             if writes.duplicate != none() {
                                 return Destinations::OutAccess(writes.duplicate, true);
+                            }
+                            if writes.invalid != none() {
+                                return Destinations::OutAccess(writes.invalid, false);
                             }
                             if writes.incomplete != none() {
                                 let exit = expr_at(in a, writes.incomplete);
