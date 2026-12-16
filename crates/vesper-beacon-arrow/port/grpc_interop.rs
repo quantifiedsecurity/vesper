@@ -1095,7 +1095,15 @@ fn reject_interleaved_continuation_and_truncated_envelope() {
 }
 
 fn exercise(peer: SocketAddr, der: &[u8], public: &[u8], path: &str, request: &[u8]) {
-    exercise_streams(peer, der, public, &[(path, request.to_vec())], false, None);
+    exercise_streams(
+        peer,
+        der,
+        public,
+        &[(path, request.to_vec())],
+        false,
+        None,
+        None,
+    );
 }
 
 fn exercise_streams(
@@ -1104,6 +1112,7 @@ fn exercise_streams(
     public: &[u8],
     streams: &[(&str, Vec<u8>)],
     dynamic: bool,
+    token: Option<&str>,
     expected_error: Option<(u64, &[u8])>,
 ) {
     let mut tls = tls::tls_client(HOST.as_bytes(), ALPN, der, public).unwrap();
@@ -1130,7 +1139,17 @@ fn exercise_streams(
                 };
                 assert_eq!(call.compression(coding.as_bytes()), OK);
                 if path == ARROW_LOGS_PATH {
-                    assert_eq!(call.start(HOST.as_bytes(), path.as_bytes()), OK);
+                    let started = match token {
+                        Some(value) => call.start_bearer(
+                            HOST.as_bytes(),
+                            path.as_bytes(),
+                            value.as_bytes(),
+                            true,
+                            false,
+                        ),
+                        None => call.start(HOST.as_bytes(), path.as_bytes()),
+                    };
+                    assert_eq!(started, OK);
                     assert_eq!(call.batch(request, 1), OK);
                     assert_eq!(call.half_close(), OK);
                 } else {
@@ -1141,7 +1160,21 @@ fn exercise_streams(
                         OTLP_LOGS_PATH => Service::ExportLogs,
                         _ => panic!("unknown export path {path}"),
                     };
-                    assert_eq!(call.export_request(service, HOST.as_bytes(), request), OK);
+                    if let Some(value) = token {
+                        assert_eq!(
+                            call.start_bearer(
+                                HOST.as_bytes(),
+                                path.as_bytes(),
+                                value.as_bytes(),
+                                true,
+                                false
+                            ),
+                            OK
+                        );
+                        assert_eq!(call.send(request, true), OK);
+                    } else {
+                        assert_eq!(call.export_request(service, HOST.as_bytes(), request), OK);
+                    }
                 }
             }
             while tls::tls_connected(&tls) {
@@ -1406,7 +1439,13 @@ async fn receive_exports(
     server.await.unwrap();
 }
 
-fn recover_exchange(peer: SocketAddr, der: &[u8], public: &[u8], request: &[u8]) {
+fn recover_exchange(
+    peer: SocketAddr,
+    der: &[u8],
+    public: &[u8],
+    request: &[u8],
+    token: Option<&str>,
+) {
     use beacon_grpc::{Exchange, Service};
     const INVALID_ARGUMENT: u64 = 3;
     const BAD_HPACK_INDEX: u8 = 0x80;
@@ -1434,7 +1473,11 @@ fn recover_exchange(peer: SocketAddr, der: &[u8], public: &[u8], request: &[u8])
         let mut plaintext = Vec::new();
         loop {
             let elapsed = start.elapsed().as_nanos().try_into().unwrap();
-            match exchange.step(batch, &plaintext, elapsed) {
+            let step = match token {
+                Some(value) => exchange.step_bearer(batch, &plaintext, elapsed, value.as_bytes()),
+                None => exchange.step(batch, &plaintext, elapsed),
+            };
+            match step {
                 WAIT_CREDIT | WAIT_STATUS => (),
                 OK => break,
                 error => panic!("exchange failed: {error}"),
@@ -1459,6 +1502,21 @@ fn recover_exchange(peer: SocketAddr, der: &[u8], public: &[u8], request: &[u8])
 
 #[tokio::test]
 async fn logs_over_tls_to_tonic() {
+    export_logs(None).await;
+    export_logs(Some(SAMPLE_TOKEN)).await;
+}
+
+fn auth_config(token: Option<&str>) -> ServerConfig {
+    ServerConfig {
+        bearer_tokens: token
+            .map(|value| vesper_beacon_arrow::grpc::BearerToken::new(value).unwrap())
+            .into_iter()
+            .collect(),
+        ..ServerConfig::default()
+    }
+}
+
+async fn export_logs(token: Option<&'static str>) {
     let cert = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
     let der = cert.cert.der().to_vec();
     let public = cert.signing_key.public_key_raw().to_vec();
@@ -1469,7 +1527,7 @@ async fn logs_over_tls_to_tonic() {
     };
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let peer = listener.local_addr().unwrap();
-    let (service, mut rx) = OtapService::new(ServerConfig::default());
+    let (service, mut rx) = OtapService::new(auth_config(token));
     let (stop, shutdown) = oneshot::channel();
     let server = tokio::spawn(async move {
         serve_otap_tls(listener, service, Some(&tls), async {
@@ -1480,8 +1538,20 @@ async fn logs_over_tls_to_tonic() {
     });
     let request = log_request();
     tokio::task::spawn_blocking(move || {
-        exercise(peer, &der, &public, ARROW_LOGS_PATH, &request);
-        recover_exchange(peer, &der, &public, &request);
+        if token.is_some() {
+            exercise_streams(
+                peer,
+                &der,
+                &public,
+                &[(ARROW_LOGS_PATH, request.clone())],
+                false,
+                token,
+                None,
+            );
+        } else {
+            exercise(peer, &der, &public, ARROW_LOGS_PATH, &request);
+        }
+        recover_exchange(peer, &der, &public, &request, token);
     })
     .await
     .unwrap();
@@ -1496,7 +1566,62 @@ async fn logs_over_tls_to_tonic() {
     server.await.unwrap();
 }
 
-fn otlp_exports(peer: SocketAddr, der: &[u8], public: &[u8], dynamic: bool) {
+#[test]
+fn bearer_syntax_matches_the_tonic_client_and_denial_preserves_the_call() {
+    use vesper_beacon_arrow::grpc::BearerToken;
+    const INVALID_TOKEN: u64 = 17;
+    const INSECURE_AUTH: u64 = 18;
+    const OVER_LIMIT: u64 = 6;
+    const MAX_FRAME: usize = 16_384;
+    const NEVER_INDEXED: &[u8] = b"\x10\x0dauthorization";
+    let mut call = Call::new(MAX_MESSAGE);
+    call.drain();
+    assert_eq!(call.feed(EMPTY_SETTINGS), OK);
+    call.drain();
+    assert_eq!(call.feed(SETTINGS_ACK), OK);
+    let start = |call: &mut Call, token: &[u8], tls, allow| {
+        call.start_bearer(
+            HOST.as_bytes(),
+            OTLP_LOGS_PATH.as_bytes(),
+            token,
+            tls,
+            allow,
+        )
+    };
+    for byte in 0..=u8::MAX {
+        let raw = [b'a', byte, b'b'];
+        let valid = std::str::from_utf8(&raw).is_ok_and(|s| BearerToken::new(s).is_ok());
+        assert_eq!(
+            start(&mut call, &raw, false, false),
+            if valid { INSECURE_AUTH } else { INVALID_TOKEN },
+            "byte {byte}"
+        );
+    }
+    for token in ["", "=", "==", "a=b", "a\r\nb", "a b", "é"] {
+        assert_eq!(
+            start(&mut call, token.as_bytes(), true, false),
+            INVALID_TOKEN
+        );
+    }
+    assert_eq!(
+        start(&mut call, &vec![b'a'; MAX_FRAME], true, false),
+        OVER_LIMIT
+    );
+    assert!(!call.as_ref().started());
+    assert!(call.drain().is_empty());
+    assert_eq!(start(&mut call, SAMPLE_TOKEN.as_bytes(), false, true), OK);
+    let frames = call.drain();
+    assert!(
+        frames
+            .windows(NEVER_INDEXED.len())
+            .any(|w| w == NEVER_INDEXED)
+    );
+    assert!(frames.ends_with(format!("Bearer {SAMPLE_TOKEN}").as_bytes()));
+}
+
+const SAMPLE_TOKEN: &str = "Ac9-._~+/===";
+
+fn otlp_exports(peer: SocketAddr, der: &[u8], public: &[u8], dynamic: bool, token: Option<&str>) {
     const RESOURCE_GROUP: u64 = 1;
     const SCOPE_GROUP: u64 = 2;
     const RECORD: u64 = 2;
@@ -1543,17 +1668,29 @@ fn otlp_exports(peer: SocketAddr, der: &[u8], public: &[u8], dynamic: bool) {
         }
         streams.push((path, m.write().unwrap()));
     }
-    exercise_streams(peer, der, public, &streams, dynamic, None);
+    exercise_streams(peer, der, public, &streams, dynamic, token, None);
 }
 
 #[tokio::test]
 async fn otlp_all_signals_over_tls_to_tonic() {
     for dynamic in [false, true] {
-        export_signals(dynamic).await;
+        export_signals(dynamic, None).await;
+        export_signals(dynamic, Some(SAMPLE_TOKEN)).await;
+        // Force an HPACK literal length spanning multiple bytes.
+        if dynamic {
+            export_signals(
+                dynamic,
+                Some(concat!(
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+                )),
+            )
+            .await;
+        }
     }
 }
 
-async fn export_signals(dynamic: bool) {
+async fn export_signals(dynamic: bool, token: Option<&'static str>) {
     let cert = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
     let der = cert.cert.der().to_vec();
     let public = cert.signing_key.public_key_raw().to_vec();
@@ -1564,7 +1701,7 @@ async fn export_signals(dynamic: bool) {
     };
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let peer = listener.local_addr().unwrap();
-    let (service, mut rx) = OtlpService::new(ServerConfig::default());
+    let (service, mut rx) = OtlpService::new(auth_config(token));
     let (stop, shutdown) = oneshot::channel();
     let server = tokio::spawn(async move {
         serve_otlp_tls(listener, service, Some(&tls), async {
@@ -1574,7 +1711,21 @@ async fn export_signals(dynamic: bool) {
         .unwrap();
     });
     let (der, public) = tokio::task::spawn_blocking(move || {
-        otlp_exports(peer, &der, &public, dynamic);
+        if token.is_some() {
+            const UNAUTHENTICATED: u64 = 16;
+            for denied in [None, Some("different")] {
+                exercise_streams(
+                    peer,
+                    &der,
+                    &public,
+                    &[(OTLP_LOGS_PATH, Vec::new())],
+                    dynamic,
+                    denied,
+                    Some((UNAUTHENTICATED, b"")),
+                );
+            }
+        }
+        otlp_exports(peer, &der, &public, dynamic, token);
         (der, public)
     })
     .await
@@ -1613,6 +1764,7 @@ async fn export_signals(dynamic: bool) {
             &public,
             &[(OTLP_LOGS_PATH, Vec::new())],
             dynamic,
+            token,
             Some((UNAVAILABLE, b"receiver closed")),
         );
     })
@@ -1700,6 +1852,11 @@ impl Drop for Collector {
 #[test]
 #[ignore = "requires VESPER_OTELCOL pointing to otelcol-contrib"]
 fn logs_over_tls_to_collector() {
+    collector_exports(None);
+    collector_exports(Some(SAMPLE_TOKEN));
+}
+
+fn collector_exports(token: Option<&str>) {
     let binary = std::env::var_os("VESPER_OTELCOL").expect("set VESPER_OTELCOL");
     let listener = StdListener::bind(("127.0.0.1", 0)).unwrap();
     let peer = listener.local_addr().unwrap();
@@ -1710,19 +1867,27 @@ fn logs_over_tls_to_collector() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("cert.pem"), cert.cert.pem()).unwrap();
     std::fs::write(dir.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
+    let (extensions, auth, enabled) = match token {
+        Some(value) => (
+            format!("extensions:\n  bearertokenauth/server:\n    token: {value}\n"),
+            "\n        auth:\n          authenticator: bearertokenauth/server",
+            "\n  extensions: [bearertokenauth/server]",
+        ),
+        None => (String::new(), "", ""),
+    };
     let config = format!(
-        r#"receivers:
+        r#"{extensions}receivers:
   otlp:
     protocols:
       grpc:
-        endpoint: {otlp_peer}
+        endpoint: {otlp_peer}{auth}
         tls:
           cert_file: cert.pem
           key_file: key.pem
   otelarrow:
     protocols:
       grpc:
-        endpoint: {peer}
+        endpoint: {peer}{auth}
         tls:
           cert_file: cert.pem
           key_file: key.pem
@@ -1730,7 +1895,7 @@ exporters:
   file:
     path: logs.json
     flush_interval: 100ms
-service:
+service:{enabled}
   telemetry:
     metrics:
       level: none
@@ -1764,18 +1929,46 @@ service:
         assert!(Instant::now() < deadline, "collector startup timed out");
         std::thread::sleep(POLL_INTERVAL);
     }
-    exercise(
+    if token.is_some() {
+        const UNAUTHENTICATED: u64 = 16;
+        for (address, path, request) in [
+            (otlp_peer, OTLP_LOGS_PATH, Vec::new()),
+            (peer, ARROW_LOGS_PATH, log_request()),
+        ] {
+            for (denied, reason) in [
+                (None, "missing or empty authorization header: Authorization"),
+                (
+                    Some("wrong"),
+                    "provided authorization does not match expected scheme or token",
+                ),
+            ] {
+                exercise_streams(
+                    address,
+                    cert.cert.der(),
+                    cert.signing_key.public_key_raw(),
+                    &[(path, request.clone())],
+                    false,
+                    denied,
+                    Some((UNAUTHENTICATED, reason.as_bytes())),
+                );
+            }
+        }
+    }
+    exercise_streams(
         peer,
         cert.cert.der(),
         cert.signing_key.public_key_raw(),
-        ARROW_LOGS_PATH,
-        &log_request(),
+        &[(ARROW_LOGS_PATH, log_request())],
+        false,
+        token,
+        None,
     );
     otlp_exports(
         otlp_peer,
         cert.cert.der(),
         cert.signing_key.public_key_raw(),
         false,
+        token,
     );
     let output = collector.dir.join("logs.json");
     let deadline = Instant::now() + IO_TIMEOUT;

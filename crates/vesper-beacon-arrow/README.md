@@ -183,6 +183,13 @@ directly through their generated native bindings.
   and `Signal::Response`. Use `otlp_export_result` for partial-success
   presence, the signed rejection count and UTF-8 warning bytes.
   For streaming calls, `call_start` opens the stream after SETTINGS.
+  For bearer metadata, use `call_start_bearer` with the raw token and the
+  negotiated TLS state. It rejects plaintext unless explicitly enabled for
+  loopback tests. Invalid tokens and oversized headers leave the call
+  unopened. The authorization field uses an HPACK never-indexed literal.
+  Pass the token again after `call_reopen`. For OTAP over authenticated
+  TLS use `exchange_step_bearer` on each step, including after reconnect.
+  Supply the token from the host and treat queued HTTP/2 frames as sensitive.
   `call_send` queues a protobuf message, and `call_next` and `call_status`
   expose received messages and OTAP acknowledgements. The implementation
   defaults to a zero HPACK table and identity compression.

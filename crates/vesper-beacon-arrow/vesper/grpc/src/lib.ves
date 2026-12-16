@@ -5,8 +5,8 @@ use self::protocol::{
     PREFACE, ZERO_TABLE_DISABLE_PUSH, ZERO_TABLE_ONE_STREAM, STATUS_OK_INDEX, STATUS_NAME,
     FIRST_STREAM, STREAM_STEP, MAX_FRAME, WINDOW, MAX_MESSAGE, SETTINGS, SETTING_BYTES, PATH_START,
     ZERO_TABLE, POST, HTTPS, AUTHORITY_NAME, PATH_NAME, TE_TRAILERS, IDENTITY, ZERO, BASE,
-    STATUS_DIGITS, MAX_STATUS, UNSET, smaller, octet, valid, literal, begin_headers, write_mime,
-    replenish, same, LITERAL_NAME
+    STATUS_DIGITS, MAX_STATUS, UNSET, smaller, octet, valid, literal, literal_size, begin_headers,
+    write_mime, replenish, same, LITERAL_NAME
 };
 use self::reason::{encode_reason, reason_limit, GRPC_MESSAGE};
 use @vesper/beacon-arrow::proto::{is_utf8};
@@ -253,6 +253,100 @@ pub fn call_start(
     in authority: Slice[u8],
     in path: Slice[u8]
 ) -> u64 {
+    start_request(inout c, in authority, in path, in EMPTY.as_bytes(), HTTPS)
+}
+
+const AUTHORIZATION: Str = "authorization";
+const BEARER_PREFIX: Str = "Bearer ";
+const TOKEN_CHARACTERS: Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/";
+const TERMINAL_PADDING: u8 = 61;
+const NEVER_INDEXED_LITERAL: u8 = 0x10;
+const HTTP_SCHEME: u8 = 0x86;
+pub const INVALID_TOKEN: u64 = 17;
+pub const INSECURE_AUTH: u64 = 18;
+
+fn valid_bearer(in token: Slice[u8]) -> bool {
+    let mut padding = false;
+    let mut body = false;
+    for b in token {
+        if b == TERMINAL_PADDING {
+            padding = true;
+        } else {
+            if padding {
+                return false;
+            }
+            let mut allowed = false;
+            for symbol in TOKEN_CHARACTERS.as_bytes() {
+                if b == symbol {
+                    allowed = true;
+                    break;
+                }
+            }
+            if !allowed {
+                return false;
+            }
+            body = true;
+        }
+    }
+    body
+}
+
+// The transport owner supplies the negotiated security state. The token
+// belongs only to this stream and is never entered into the HPACK table.
+pub fn call_start_bearer(
+    inout c.{
+        error,
+        started,
+        ready,
+        permit,
+        control,
+        reader,
+        last_stream,
+        server,
+        outbound,
+        can_index,
+        indexed,
+        reset_table
+    }: Call,
+    in authority: Slice[u8],
+    in path: Slice[u8],
+    in token: Slice[u8],
+    tls: bool,
+    allow_insecure: bool
+) -> u64 {
+    if token.len() > MAX_FRAME {
+        return OVER_LIMIT;
+    }
+    if !valid_bearer(in token) {
+        return INVALID_TOKEN;
+    }
+    if !tls && !allow_insecure {
+        return INSECURE_AUTH;
+    }
+    let scheme = if tls { HTTPS } else { HTTP_SCHEME };
+    start_request(inout c, in authority, in path, in token, scheme)
+}
+
+fn start_request(
+    inout c.{
+        error,
+        started,
+        ready,
+        permit,
+        control,
+        reader,
+        last_stream,
+        server,
+        outbound,
+        can_index,
+        indexed,
+        reset_table
+    }: Call,
+    in authority: Slice[u8],
+    in path: Slice[u8],
+    in token: Slice[u8],
+    scheme: u8
+) -> u64 {
     if c.server || c.error != OK || c.started {
         return BAD_STATE;
     }
@@ -266,16 +360,30 @@ pub fn call_start(
         return BAD_HEADERS;
     }
     let mut block = ChunkSeq::new[u8]();
-    begin_headers(inout block, c.can_index, c.indexed, inout c.reset_table);
+    let mut reset = c.reset_table;
+    let mut indexed = c.indexed;
+    begin_headers(inout block, c.can_index, indexed, inout reset);
     block.push(POST);
-    block.push(HTTPS);
+    block.push(scheme);
     block.push(AUTHORITY_NAME);
     literal(inout block, in authority);
     block.push(PATH_NAME);
     literal(inout block, in path);
-    write_mime(inout block, c.can_index, inout c.indexed);
+    write_mime(inout block, c.can_index, inout indexed);
     block.extend(in TE_TRAILERS.as_bytes());
     encoding_headers(inout block, c.outbound);
+    if token.try_get(0) != Option::None {
+        block.push(NEVER_INDEXED_LITERAL);
+        literal(inout block, in AUTHORIZATION.as_bytes());
+        literal_size(inout block, BEARER_PREFIX.len() +% token.len());
+        block.extend(in BEARER_PREFIX.as_bytes());
+        block.extend(in token);
+    }
+    if block.len() > MAX_FRAME {
+        return OVER_LIMIT;
+    }
+    c.reset_table = reset;
+    c.indexed = indexed;
     append_http2_frame_header(
         inout c.control,
         c.reader.stream_id,
@@ -885,6 +993,25 @@ pub fn exchange_submit(
     }: Exchange,
     in bytes: Slice[u8]
 ) -> u64 {
+    submit_request(inout x, in bytes, in EMPTY.as_bytes())
+}
+
+fn submit_request(
+    inout x.{
+        call,
+        retired,
+        waiting,
+        authority,
+        coding,
+        service,
+        streams_opened,
+        batch_id,
+        status_code,
+        status_message
+    }: Exchange,
+    in bytes: Slice[u8],
+    in token: Slice[u8]
+) -> u64 {
     if x.retired {
         return RECONNECT;
     }
@@ -900,20 +1027,23 @@ pub fn exchange_submit(
     }
     if !x.call.started {
         x.call.outbound = x.coding;
-        let result = match x.service {
-            Service::ArrowTraces => call_start(
-                inout x.call,
-                in x.authority.as_slice(),
-                in ARROW_TRACES_PATH.as_bytes()
-            ),
-            Service::ArrowMetrics => call_start(
-                inout x.call,
-                in x.authority.as_slice(),
-                in ARROW_METRICS_PATH.as_bytes()
-            ),
-            Service::ArrowLogs =>
-                call_start(inout x.call, in x.authority.as_slice(), in ARROW_LOGS_PATH.as_bytes()),
+        let path = match x.service {
+            Service::ArrowTraces => ARROW_TRACES_PATH,
+            Service::ArrowMetrics => ARROW_METRICS_PATH,
+            Service::ArrowLogs => ARROW_LOGS_PATH,
             _ => return BAD_STATE,
+        };
+        let result = if token.try_get(0) == Option::None {
+            call_start(inout x.call, in x.authority.as_slice(), in path.as_bytes())
+        } else {
+            call_start_bearer(
+                inout x.call,
+                in x.authority.as_slice(),
+                in path.as_bytes(),
+                in token,
+                true,
+                false
+            )
         };
         if result != OK {
             if result == RECONNECT {
@@ -978,6 +1108,31 @@ pub fn exchange_step(
     in plaintext: Slice[u8],
     elapsed_ns: u64
 ) -> u64 eff [Ffi[Crypto]] {
+    drive(inout x, in batch, in plaintext, elapsed_ns, in EMPTY.as_bytes())
+}
+
+// Like exchange_step, the input belongs to the authenticated h2 transport.
+// Supply the token at each step. Only opening a new stream consumes it.
+pub fn exchange_step_bearer(
+    inout x: Exchange,
+    in batch: Slice[u8],
+    in plaintext: Slice[u8],
+    elapsed_ns: u64,
+    in token: Slice[u8]
+) -> u64 eff [Ffi[Crypto]] {
+    if token.try_get(0) == Option::None {
+        return INVALID_TOKEN;
+    }
+    drive(inout x, in batch, in plaintext, elapsed_ns, in token)
+}
+
+fn drive(
+    inout x: Exchange,
+    in batch: Slice[u8],
+    in plaintext: Slice[u8],
+    elapsed_ns: u64,
+    in token: Slice[u8]
+) -> u64 eff [Ffi[Crypto]] {
     if x.retired {
         return RECONNECT;
     }
@@ -994,7 +1149,7 @@ pub fn exchange_step(
         exchange_disconnect(inout x);
         return STATUS_TIMEOUT;
     }
-    let result = exchange_submit(inout x, in batch);
+    let result = submit_request(inout x, in batch, in token);
     if result == OK { WAIT_STATUS } else { result }
 }
 
