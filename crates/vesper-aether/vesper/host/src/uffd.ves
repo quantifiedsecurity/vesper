@@ -10,10 +10,11 @@ use super::events::{
     FaultEvent, wait_faults, read_fault
 };
 use super::hotset::{RUN_WORDS, BATCH_PAGES, page_runs};
-use super::workers::{WORKERS, concurrent_touch};
+use super::workers::{WORKERS, concurrent_touch, new_stop};
+use super::reader::{FaultReader, start_image_reader, ReaderResult, join_reader, collect_reader};
 use super::record::{
     UffdStats, FaultRecord, WORD_BYTES, ZEROED, RACED, expected, allocate, collect, account,
-    empty_stats
+    empty_stats, empty_record
 };
 
 use super::userfaultfd::{UffdError, ready_uffd, MINOR_SHMEM, EINVAL, ENOSYS};
@@ -40,20 +41,38 @@ pub copy enum Session {
     RepeatPrefetch,
     Concurrent,
     GuestFaults,
-    ReplayGuest
+    ReplayGuest,
+    ThreadedGuest,
+    ThreadedReplay,
+    ThreadedLoad
+}
+
+fn threaded(session: Session) -> bool {
+    session == Session::ThreadedGuest
+        || session == Session::ThreadedReplay
+        || session == Session::ThreadedLoad
 }
 
 pub fn demand(session: Session) -> bool {
-    session == Session::GuestFaults || session == Session::ReplayGuest
+    session == Session::GuestFaults || session == Session::ReplayGuest || threaded(session)
+}
+
+copy struct ImageReader {
+    worker: FaultReader,
+    fd: i32,
+    image: u64,
+    session: Session
 }
 
 pub struct Service {
     pid: i32,
     stop: i32,
+    reader: Option[ImageReader],
+    prefetch: UffdStats
 }
 
 pub fn inactive() -> Service {
-    Service { pid: -1, stop: -1 }
+    Service { pid: -1, stop: -1, reader: Option::None, prefetch: empty_stats() }
 }
 
 pub copy enum Restore {
@@ -753,7 +772,8 @@ fn populate(
     } else {
         0
     };
-    let fd = match ready_uffd(features, session == Session::GuestFaults) {
+    let kernel_faults = session == Session::GuestFaults || session == Session::ThreadedGuest;
+    let fd = match ready_uffd(features, kernel_faults) {
         Result::Ok(file) => file.fd,
         Result::Err(UffdError::Denied(err)) => return failure(err),
         Result::Err(UffdError::ApiRefused(err)) => return failure(err),
@@ -773,6 +793,9 @@ fn populate(
         }
     }
     let count = prefetch(fd, region, in runs, inout record.prefetch);
+    if threaded(session) {
+        service.prefetch = record.prefetch;
+    }
     if count == Option::None
         || count == Option::Some(region.capacity / PAGE)
         || (recording && order.try_get(0) == Option::None)
@@ -785,6 +808,9 @@ fn populate(
             visit(region.base, in touches);
         }
         return Option::Some(count != Option::None);
+    }
+    if threaded(session) {
+        return Option::Some(start_thread(fd, region, session, inout service));
     }
     let slots = if concurrent {
         order.len() *% WORKERS
@@ -828,7 +854,93 @@ fn visit(base: u64, in touches: Slice[u64]) eff [Ffi[KvmHost]] {
     }
 }
 
-pub fn finish(inout service: Service) -> bool eff [Ffi[KvmHost]] {
+fn start_thread(
+    fd: i32,
+    region: Region,
+    session: Session,
+    inout service: Service
+) -> bool eff [Ffi[KvmHost]] {
+    let stop = match new_stop() {
+        Result::Ok(stop) => stop,
+        Result::Err(_) => {
+            let _ = KvmHost::close(fd);
+            return false;
+        },
+    };
+    let minor = region.mode == Restore::Minor;
+    let image = if minor { 0 } else { region.source };
+    let job = FaultSession {
+        fd,
+        stop,
+        minor,
+        base: region.base,
+        capacity: region.capacity,
+        granule: PAGE,
+        budget: region.capacity / PAGE
+    };
+    match start_image_reader(job, image) {
+        Result::Ok(worker) => {
+            service.reader = Option::Some(ImageReader { worker, fd, image, session });
+            true
+        },
+        Result::Err(_) => {
+            let _ = KvmHost::close(stop);
+            let _ = KvmHost::close(fd);
+            false
+        },
+    }
+}
+
+// Only the parent owns the mappings and both descriptors. If pthread_join
+// itself fails, leave them live because the reader may still reference them.
+pub fn finish_image(
+    inout service: Service,
+    base: u64,
+    capacity: u64
+) -> Option[FaultRecord] eff [Ffi[KvmHost]] {
+    let mut record = empty_record();
+    record.prefetch = service.prefetch;
+    let ok = match service.reader {
+        Option::None => finish(inout service),
+        Option::Some(job) => {
+            let served = match join_reader(job.worker) {
+                ReaderResult::JoinFailed(_) => return Option::None,
+                ReaderResult::Recorded(count, raced, copied, zeroed) => {
+                    if job.session != Session::ThreadedLoad {
+                        record.order.resize(count, 0);
+                        record
+                            .served = UffdStats {
+                                faults: count,
+                                copied,
+                                zeroed,
+                                raced,
+                                continued: if job.image == 0 { count -% raced } else { 0 },
+                                prefetched: 0
+                            };
+                    }
+                    true
+                },
+                _ => false,
+            };
+            let collected = collect_reader(job.worker, inout record.order.as_slice_mut());
+            let _ = KvmHost::close(job.worker.stop);
+            let _ = KvmHost::close(job.fd);
+            if job.image != 0 {
+                let _ = KvmHost::munmap(job.image, capacity);
+            }
+            service.reader = Option::None;
+            served && collected
+        },
+    };
+    let _ = KvmHost::munmap(base, capacity);
+    if ok {
+        Option::Some(record)
+    } else {
+        Option::None
+    }
+}
+
+fn finish(inout service: Service) -> bool eff [Ffi[KvmHost]] {
     if service.pid < 0 {
         return true;
     }
@@ -940,7 +1052,7 @@ pub fn restore(
         inout record,
         inout service
     );
-    if mode == Restore::Missing {
+    if mode == Restore::Missing && service.reader == Option::None {
         let _ = KvmHost::munmap(source, capacity);
     }
     if result == Option::Some(true) {

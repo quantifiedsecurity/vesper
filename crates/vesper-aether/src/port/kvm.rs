@@ -19,6 +19,16 @@ use binding::{
 };
 use std::os::fd::{AsRawFd, BorrowedFd};
 
+// The host ABI returns only owned scalar counters. Re-export their
+// generated types so a caller can keep or compare individual snapshots.
+pub use binding::{
+    HostCounters as PvhDeviceCounters, HostFaults as PvhFaultCounters,
+    vesper__aether_2block__BlkStats as PvhBlockStats,
+    vesper__aether_2kvm__record__UffdStats as PvhUffdStats,
+    vesper__aether_2mmio__MmioStats as PvhMmioStats, vesper__aether_2net__NetStats as PvhNetStats,
+    vesper__aether_2vsock__VsockStats as PvhVsockStats,
+};
+
 const PORT_SLOTS: usize = 2;
 const PVH_BYTES: usize = 2;
 const EMPTY_REGION: Region = Region {
@@ -196,6 +206,10 @@ pub enum PvhBacking {
     Sealed,
     /// Require a sealed memfd backed by 2 MiB huge pages.
     RequireHuge,
+    /// Resolve MINOR faults on a private, sealed 4 KiB shmem image.
+    DemandMinor,
+    /// Resolve MISSING faults by copying into anonymous 4 KiB pages.
+    DemandCopy,
 }
 
 /// VirtIO settings borrowed for one PVH run. Reserve each descriptor
@@ -265,6 +279,18 @@ impl PvhDevices<'_> {
     }
 }
 
+/// Guest output and device counters captured at an orderly halt.
+#[derive(Debug, PartialEq)]
+pub struct PvhReport {
+    pub guest: PvhGuestRun,
+    pub devices: PvhDeviceCounters,
+    /// Counts for prefetch and the subsequent fault-serving session.
+    pub faults: PvhFaultCounters,
+    /// Page indices in resolution order, including races but excluding prefetch.
+    /// Use [`crate::hotset::HotSet::from_fault_order`] to plan a later run.
+    pub fault_order: Vec<usize>,
+}
+
 /// A caller-provided Xen PVH ELF and its single-vCPU boot settings.
 #[derive(Clone, Copy, Debug)]
 pub struct PvhBoot<'a> {
@@ -300,20 +326,47 @@ impl PvhBoot<'_> {
             shared: !matches!(self.backing, PvhBacking::Anonymous),
             irq: self.irq,
             huge: matches!(self.backing, PvhBacking::RequireHuge),
-            fault_mode: Restore::Direct,
+            fault_mode: match self.backing {
+                PvhBacking::DemandMinor => Restore::Minor,
+                PvhBacking::DemandCopy => Restore::Missing,
+                _ => Restore::Direct,
+            },
         }
     }
 
     /// Populate all RAM and return the entry address without opening
     /// KVM. The destination must be exactly `ram_bytes` bytes long.
+    /// Demand modes use a private user-mode fault reader for the copy.
     pub fn load(&self, ram: &mut [u8]) -> Result<u64, PvhBootError> {
-        binding::host_copy_image(self.setup(), self.elf, self.command_line.as_bytes(), ram)
-            .map_err(Into::into)
+        self.load_image(&[], ram)
+    }
+
+    /// Like [`Self::load`], prefetching the supplied set instead of page zero.
+    /// Requires a demand backing and a hot set sized for this RAM in 4 KiB pages.
+    /// An empty set starts the reader cold.
+    pub fn load_with_hotset(
+        &self,
+        hotset: &crate::hotset::HotSet,
+        ram: &mut [u8],
+    ) -> Result<u64, PvhBootError> {
+        self.load_image(&hotset.encode(), ram)
+    }
+
+    fn load_image(&self, hotset: &[u8], ram: &mut [u8]) -> Result<u64, PvhBootError> {
+        binding::host_copy_image(
+            self.setup(),
+            self.elf,
+            self.command_line.as_bytes(),
+            hotset,
+            ram,
+        )
+        .map_err(Into::into)
     }
 
     /// Boot with the default Vesper devices and no block image. Output
     /// contains the guest's test-port and VirtIO console bytes in order.
     /// The returned plan describes mappings already released by the host.
+    /// Demand modes require userfaultfd support for kernel-originated faults.
     pub fn run(&self) -> Result<PvhGuestRun, PvhBootError> {
         self.run_configured(&PvhDevices::default(), &mut [], &mut [])
     }
@@ -328,26 +381,88 @@ impl PvhBoot<'_> {
         disk: &mut [u8],
         flushed: &mut [u8],
     ) -> Result<PvhGuestRun, PvhBootError> {
+        self.run_with_counters(devices, disk, flushed)
+            .map(|report| report.guest)
+    }
+
+    /// Like [`Self::run_configured`], also return per-device and MMIO
+    /// counters. The report borrows neither guest RAM nor host sockets.
+    pub fn run_with_counters(
+        &self,
+        devices: &PvhDevices<'_>,
+        disk: &mut [u8],
+        flushed: &mut [u8],
+    ) -> Result<PvhReport, PvhBootError> {
+        self.run_image(&[], devices, disk, flushed)
+    }
+
+    /// Like [`Self::run_with_counters`], with the same prefetch policy as
+    /// [`Self::load_with_hotset`]. All prefetched pages are ready before
+    /// the guest starts.
+    pub fn run_with_hotset(
+        &self,
+        hotset: &crate::hotset::HotSet,
+        devices: &PvhDevices<'_>,
+        disk: &mut [u8],
+        flushed: &mut [u8],
+    ) -> Result<PvhReport, PvhBootError> {
+        self.run_image(&hotset.encode(), devices, disk, flushed)
+    }
+
+    fn run_image(
+        &self,
+        hotset: &[u8],
+        devices: &PvhDevices<'_>,
+        disk: &mut [u8],
+        flushed: &mut [u8],
+    ) -> Result<PvhReport, PvhBootError> {
         let mut ram = [EMPTY_REGION];
         let mut bytes = vec![0; binding::host_output_limit() as usize];
-        let run = binding::host_run_image(
-            self.setup(),
+        let options = self.setup();
+        let mut order = vec![0; binding::host_order_limit(options) as usize];
+        let report = binding::host_run_image(
+            options,
             devices.settings()?,
             self.elf,
             self.command_line.as_bytes(),
+            hotset,
             devices.disk_id,
             disk,
             flushed,
             &mut ram,
             &mut bytes,
+            &mut order,
         )?;
+        PvhReport::decode(report, &ram, bytes, order)
+    }
+}
+
+impl PvhReport {
+    fn decode(
+        report: binding::ImageReport,
+        ram: &[Region],
+        mut bytes: Vec<u8>,
+        mut order: Vec<u64>,
+    ) -> Result<Self, PvhBootError> {
+        let binding::ImageReport {
+            guest: run,
+            devices,
+            faults,
+        } = report;
         bytes.truncate(run.byte_count as usize);
-        let plan = verify(PVH_VM_ID, &ram, run.limits)
+        order.truncate(faults.served.faults as usize);
+        let plan = verify(PVH_VM_ID, ram, run.limits)
             .map_err(|error| PvhBootError::Guest(error.into()))?;
-        Ok(PvhGuestRun {
+        let guest = PvhGuestRun {
             port_bytes: bytes,
             exits: run.exits,
             plan,
+        };
+        Ok(PvhReport {
+            guest,
+            devices,
+            faults,
+            fault_order: order.into_iter().map(|page| page as usize).collect(),
         })
     }
 }
@@ -357,6 +472,192 @@ mod tests {
     use super::*;
     use crate::linux_host::{GUEST_PORT, kvm as reference};
     use crate::slot_plan::KVM_MEM_READONLY;
+
+    const REPLAY_RAM: usize = 2 << 20;
+    const REPLAY_PAGES: usize = REPLAY_RAM / crate::PAGE_BYTES;
+
+    // Submit the requests from trace.ves::disk_chain to the Rust block
+    // model through the common split-ring driver. Reuse the same data
+    // buffer so each write sees the previous read or GET_ID result.
+    fn check_disk_replay(read_only: bool) {
+        use crate::devices::block::{
+            ID_BYTES, REQUEST_HEADER_BYTES, ReferenceBlockDevice, SECTOR_BYTES,
+            VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_RO, VIRTIO_BLK_T_FLUSH,
+            VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+        };
+        use crate::devices::mmio::{MmioTransport, VIRTIO_F_VERSION_1, reg};
+        use crate::test_driver::{DriverQueue, init, ram, w32};
+
+        const CAPACITY: usize = 2 * SECTOR_BYTES as usize;
+        const HEADER: u64 = 0x9000;
+        const DATA: u64 = 0xa000;
+        const STATUS: u64 = 0xb000;
+        const UNSUPPORTED: u32 = 255;
+        const FLUSHED: u64 = 0x1122334455667788;
+        const UNFLUSHED: u64 = 0x123456789abcdef0;
+        let mut disk = [0; CAPACITY];
+        let mut flushed = [0; CAPACITY];
+        let counters = binding::host_replay_disk(read_only, &mut disk, &mut flushed).unwrap();
+        let block =
+            ReferenceBlockDevice::new(vec![0x5a; CAPACITY], read_only, "Aether RAM disk").unwrap();
+        let mut bus = MmioTransport::new(block, PVH_VM_ID);
+        let mut memory = ram();
+        let mut queue = DriverQueue::split(0, 0x3000, 4);
+        let features = VIRTIO_F_VERSION_1
+            | VIRTIO_BLK_F_BLK_SIZE
+            | VIRTIO_BLK_F_FLUSH
+            | if read_only { VIRTIO_BLK_F_RO } else { 0 };
+        init(&mut bus, &mut memory, features, &[&queue]);
+        let requests = [
+            (VIRTIO_BLK_T_IN, 1_u64),
+            (VIRTIO_BLK_T_OUT, 1),
+            (VIRTIO_BLK_T_IN, 1),
+            (VIRTIO_BLK_T_FLUSH, 1),
+            (VIRTIO_BLK_T_IN, 2),
+            (UNSUPPORTED, 1),
+            (VIRTIO_BLK_T_GET_ID, 1),
+            (VIRTIO_BLK_T_OUT, 1),
+        ];
+        for (kind, sector) in requests {
+            let mut header = [0_u8; REQUEST_HEADER_BYTES];
+            header[..size_of::<u32>()].copy_from_slice(&kind.to_le_bytes());
+            header[REQUEST_HEADER_BYTES - size_of::<u64>()..]
+                .copy_from_slice(&sector.to_le_bytes());
+            memory.write(HEADER, &header).unwrap();
+            let mut buffers = vec![(HEADER, REQUEST_HEADER_BYTES as u32, false)];
+            match kind {
+                VIRTIO_BLK_T_IN => buffers.push((DATA, SECTOR_BYTES as u32, true)),
+                VIRTIO_BLK_T_GET_ID => buffers.push((DATA, ID_BYTES as u32, true)),
+                VIRTIO_BLK_T_OUT => {
+                    let word = if bus.device().stats().flushes == 0 {
+                        memory
+                            .write(
+                                DATA + SECTOR_BYTES - size_of::<u64>() as u64,
+                                &0x8877665544332211_u64.to_le_bytes(),
+                            )
+                            .unwrap();
+                        FLUSHED
+                    } else {
+                        UNFLUSHED
+                    };
+                    memory.write(DATA, &word.to_le_bytes()).unwrap();
+                    buffers.push((DATA, SECTOR_BYTES as u32, false));
+                }
+                _ => {}
+            }
+            buffers.push((STATUS, 1, true));
+            let id = queue.post(&mut memory, &buffers);
+            w32(&mut bus, &mut memory, reg::QUEUE_NOTIFY, 0);
+            assert_eq!(queue.used(&memory).unwrap().0, id);
+            if read_only && kind == VIRTIO_BLK_T_OUT {
+                break;
+            }
+        }
+        let stats = bus.device().stats();
+        let b = counters.block;
+        assert_eq!(disk, bus.device().disk());
+        assert_eq!(flushed, bus.device().durable());
+        if read_only {
+            assert_eq!(disk, [0x5a; CAPACITY]);
+            assert_eq!(flushed, disk);
+        } else {
+            let second = SECTOR_BYTES as usize;
+            let first_word = second..second + size_of::<u64>();
+            assert_eq!(disk[first_word.clone()], UNFLUSHED.to_le_bytes());
+            assert_eq!(flushed[first_word], FLUSHED.to_le_bytes());
+            assert_eq!(disk[..second], [0x5a; SECTOR_BYTES as usize]);
+            assert_eq!(flushed[..second], [0x5a; SECTOR_BYTES as usize]);
+        }
+        assert_eq!(b.reads, stats.reads);
+        assert_eq!(b.writes, stats.writes);
+        assert_eq!(b.flushes, stats.flushes);
+        assert_eq!(b.io_errors, stats.io_errors);
+        assert_eq!(b.unsupported, stats.unsupported);
+        assert_eq!(b.write_zeroes, stats.write_zeroes);
+        assert_eq!(b.discards, stats.discards);
+        assert_eq!(
+            [b.q0, b.q1, b.q2, b.q3, b.q4, b.q5, b.q6, b.q7],
+            stats.per_queue
+        );
+        let t = bus.stats();
+        let actual = counters.block_bus;
+        assert_eq!(actual.notifications, t.notifications);
+        assert_eq!(actual.chains_captured, t.chains_captured);
+        assert_eq!(actual.chains_completed, t.chains_completed);
+        assert_eq!(actual.interrupts, t.interrupts);
+        assert_eq!(actual.interrupts_suppressed, t.interrupts_suppressed);
+        assert_eq!(actual.rejected_feature_sets, t.rejected_feature_sets);
+        assert_eq!(counters.network.tx_frames, 0);
+        assert_eq!(counters.vsock_commands, 0);
+        check_block_reports(read_only, &counters, &disk, &flushed);
+    }
+
+    fn check_block_reports(
+        read_only: bool,
+        expected: &PvhDeviceCounters,
+        expected_disk: &[u8],
+        expected_flushed: &[u8],
+    ) {
+        use crate::hotset::HotSet;
+
+        let replay = |mode: Restore, hotset: &[u8]| {
+            let mut ram = [EMPTY_REGION];
+            let mut bytes = vec![0; binding::host_output_limit() as usize];
+            let mut order = vec![0; REPLAY_PAGES];
+            let mut disk = vec![0xa5; expected_disk.len()];
+            let mut flushed = vec![0xa5; expected_flushed.len()];
+            let raw = binding::host_replay_block_report(
+                mode,
+                read_only,
+                hotset,
+                &mut disk,
+                &mut flushed,
+                &mut ram,
+                &mut bytes,
+                &mut order,
+            )?;
+            let report = PvhReport::decode(raw, &ram, bytes, order).unwrap();
+            assert_eq!(&report.devices, expected);
+            assert_eq!(disk, expected_disk);
+            assert_eq!(flushed, expected_flushed);
+            assert_eq!(
+                report.guest.plan.regions()[0].memory_size,
+                REPLAY_RAM as u64
+            );
+            assert!(report.guest.exits > 0);
+            Ok::<_, Error>(report)
+        };
+        let direct = replay(Restore::Direct, &[]).unwrap();
+        assert!(direct.fault_order.is_empty());
+        let cold = HotSet::new(REPLAY_PAGES, &[]).unwrap().encode();
+        for mode in [Restore::Minor, Restore::Missing] {
+            let initial = match replay(mode, &cold) {
+                Err(Error::RestoreUnavailable)
+                    if std::env::var_os("VESPER_REQUIRE_UFFD").is_none() =>
+                {
+                    eprintln!("userfaultfd unavailable for {mode:?} block replay");
+                    continue;
+                }
+                result => result.unwrap(),
+            };
+            assert_eq!(initial.faults.prefetch.prefetched, 0);
+            assert_eq!(
+                initial.fault_order.len() as u64,
+                initial.faults.served.faults
+            );
+            let selected =
+                HotSet::from_fault_order(REPLAY_PAGES, &initial.fault_order, REPLAY_PAGES).unwrap();
+            assert!((1..REPLAY_PAGES).contains(&selected.len()));
+            let warm = replay(mode, &selected.encode()).unwrap();
+            assert_eq!(warm.faults.prefetch.prefetched, selected.len() as u64);
+            assert_eq!(warm.faults.served.faults, 0);
+            assert!(warm.fault_order.is_empty());
+            for result in [initial, warm] {
+                assert_eq!(result.guest.exits, direct.guest.exits);
+                assert_eq!(result.guest.port_bytes, direct.guest.port_bytes);
+            }
+        }
+    }
 
     #[test]
     fn configured_disk_replay_returns_final_and_last_flushed_images() {
@@ -371,18 +672,8 @@ mod tests {
         );
         assert_eq!(disk, [0; CAPACITY]);
         assert_eq!(flushed, [0; CAPACITY]);
-        binding::host_replay_disk(false, &mut disk, &mut flushed).unwrap();
-        let first_word = SECTOR..SECTOR + size_of::<u64>();
-        assert_eq!(
-            disk[first_word.clone()],
-            0x123456789abcdef0_u64.to_le_bytes()
-        );
-        assert_eq!(flushed[first_word], 0x1122334455667788_u64.to_le_bytes());
-        assert_eq!(disk[..SECTOR], [0x5a; SECTOR]);
-        assert_eq!(flushed[..SECTOR], [0x5a; SECTOR]);
-        binding::host_replay_disk(true, &mut disk, &mut flushed).unwrap();
-        assert_eq!(disk, [0x5a; CAPACITY]);
-        assert_eq!(flushed, disk);
+        check_disk_replay(false);
+        check_disk_replay(true);
     }
 
     #[test]
@@ -459,7 +750,7 @@ mod tests {
         );
         assert_eq!(disk, original);
         assert!(flushed.iter().all(|&byte| byte == 0));
-        let result = boot.run_configured(&devices, &mut disk, &mut flushed);
+        let result = boot.run_with_counters(&devices, &mut disk, &mut flushed);
         match probe_kvm() {
             Err(reason) => {
                 assert!(
@@ -473,7 +764,11 @@ mod tests {
                 assert!(flushed.iter().all(|&byte| byte == 0));
             }
             Ok(_) => {
-                assert!(result.unwrap().port_bytes.is_empty());
+                let report = result.unwrap();
+                assert!(report.guest.port_bytes.is_empty());
+                assert_eq!(report.devices.block_bus.notifications, 0);
+                assert_eq!(report.devices.network_bus.notifications, 0);
+                assert_eq!(report.devices.vsock_bus.notifications, 0);
                 assert_eq!(flushed, original);
             }
         }
@@ -530,11 +825,70 @@ mod tests {
     }
 
     #[test]
-    fn image_abi_rejects_helper_modes_and_short_output_before_launch() {
+    fn threaded_replay_faults_a_proper_subset_of_each_image() {
+        let mut order = vec![u64::MAX; REPLAY_PAGES];
+        assert_eq!(
+            binding::host_replay_demand(Restore::Direct, &mut order),
+            Err(Error::LoadFailed)
+        );
+        assert_eq!(
+            binding::host_replay_demand(Restore::Minor, &mut order[1..]),
+            Err(Error::LoadFailed)
+        );
+        assert!(order.iter().all(|&slot| slot == u64::MAX));
+        let mut previous = None;
+        for mode in [Restore::Minor, Restore::Missing] {
+            order.fill(u64::MAX);
+            let status = binding::host_replay_demand(mode, &mut order);
+            if status == Err(Error::RestoreUnavailable)
+                && std::env::var_os("VESPER_REQUIRE_UFFD").is_none()
+            {
+                eprintln!("userfaultfd unavailable for threaded {mode:?} replay");
+                continue;
+            }
+            let binding::HostFaults { prefetch, served } = status.unwrap();
+            assert_eq!(prefetch.prefetched, 1);
+            assert_eq!(prefetch.faults, 0);
+            assert_eq!(served.prefetched, 0);
+            assert_eq!(served.raced + served.zeroed, 0);
+            let count = served.faults as usize;
+            assert!((1..REPLAY_PAGES).contains(&count));
+            assert_eq!(
+                served.continued,
+                if mode == Restore::Minor {
+                    served.faults
+                } else {
+                    0
+                }
+            );
+            assert_eq!(
+                served.copied,
+                if mode == Restore::Missing {
+                    served.faults
+                } else {
+                    0
+                }
+            );
+            let pages: Vec<_> = order[..count].iter().map(|&page| page as usize).collect();
+            assert!(!pages.contains(&0), "prefetched page was reported");
+            assert!(order[count..].iter().all(|&slot| slot == u64::MAX));
+            let hot = crate::hotset::HotSet::from_fault_order(REPLAY_PAGES, &pages, REPLAY_PAGES)
+                .unwrap();
+            assert_eq!(hot.len(), count);
+            if let Some(minor) = previous {
+                assert_eq!(pages, minor);
+            }
+            previous = Some(pages);
+        }
+    }
+
+    #[test]
+    fn image_abi_rejects_invalid_demand_layouts_and_short_output_before_launch() {
         let elf = crate::pvh::build_test_pvh_elf_reference(0x10_0000, &[0xf4]);
         let mut memory = vec![0xa5; 2 << 20];
         let mut regions = [EMPTY_REGION];
         let mut output = vec![0xa5; binding::host_output_limit() as usize];
+        let mut order = vec![u64::MAX; memory.len() / crate::PAGE_BYTES];
         let mut options = BootOptions {
             capacity: memory.len() as u64,
             shared: true,
@@ -549,19 +903,32 @@ mod tests {
                 &elf,
                 b"",
                 b"",
+                b"",
                 &mut [],
                 &mut [],
                 &mut regions,
-                &mut output[1..]
+                &mut output[1..],
+                &mut order
             ),
             Err(Error::LoadFailed)
         );
-        for mode in [Restore::Minor, Restore::Missing] {
+        for (mode, shared, huge, short) in [
+            (Restore::Minor, false, false, false),
+            (Restore::Missing, false, false, false),
+            (Restore::Minor, true, true, false),
+            (Restore::Missing, true, true, false),
+            (Restore::Minor, true, false, true),
+            (Restore::Missing, true, false, true),
+        ] {
             options.fault_mode = mode;
-            assert_eq!(
-                binding::host_copy_image(options, &elf, b"", &mut memory),
-                Err(Error::LoadFailed)
-            );
+            options.shared = shared;
+            options.huge = huge;
+            if !short {
+                assert_eq!(
+                    binding::host_copy_image(options, &elf, b"", b"", &mut memory),
+                    Err(Error::LoadFailed)
+                );
+            }
             assert_eq!(
                 binding::host_run_image(
                     options,
@@ -569,15 +936,20 @@ mod tests {
                     &elf,
                     b"",
                     b"",
+                    b"",
                     &mut [],
                     &mut [],
                     &mut regions,
-                    &mut output
+                    &mut output,
+                    &mut order[usize::from(short)..]
                 ),
                 Err(Error::LoadFailed)
             );
         }
         assert!(memory.iter().chain(&output).all(|&byte| byte == 0xa5));
+        assert!(order.iter().all(|&slot| slot == u64::MAX));
+        options.capacity = u64::MAX;
+        assert_eq!(binding::host_order_limit(options), 0);
         assert_eq!(regions, [EMPTY_REGION]);
     }
 

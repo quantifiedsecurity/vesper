@@ -91,6 +91,23 @@ the guest result.
 `replay_demand(mode)` exercises PVH boot, console, block and network
 ioctl replay with the same helper and live user-mode faults. It returns
 0 on success, 77 for unavailable restore support or 1 on failure.
+
+Use `run_threaded_image` from a library or a process with other threads.
+It accepts the same device options as `run_configured_image`. The
+backing selects direct or demand restore. No fork occurs on this path.
+The reader starts after registration and prefetch, before guest setup.
+It continues MINOR faults in place or resolves MISSING faults against
+the contiguous private snapshot. The host closes the VM and vCPU,
+signals the eventfd, joins the reader and then releases both mappings.
+If joining itself fails, the call fails and leaves the reader's mappings
+and descriptors live to avoid releasing memory it may still use.
+`replay_threaded_demand` exercises the same device replay with a
+user-mode reader. Both replay variants require cold faults on a nonempty
+proper subset of the image.
+`replay_threaded_record` returns the fault record from this replay.
+The test compares the page order for MINOR and MISSING and checks
+that the reader excludes the prefetched page.
+
 Use an external timeout for guest execution because the exit budget
 only counts returned calls.
 By default the disk, network and socket backends run in memory.
@@ -353,11 +370,41 @@ the final image and `flushed` holds the image at the last FLUSH, or the
 initial contents if the guest never flushed. An empty `disk_id` selects
 the default identifier. Longer identifiers use the first 20 bytes.
 
-Choose `PvhBacking::Anonymous`, `PvhBacking::Sealed` or
-`PvhBacking::RequireHuge`. A required huge-page allocation can return
-`PvhBootError::RestoreUnavailable`. The ABI rejects image modes that
-fork a userfaultfd helper. Use the single-threaded [runner](../kvm/README.md)
-for those modes.
+`boot.run_with_counters(&devices, &mut disk, &mut flushed)` returns a
+`host::PvhReport` with the same guest result in `guest` and a snapshot
+of the device and MMIO counters in `devices`. These include per-queue
+block counts, frame delivery errors, accepted and rejected vsock controls
+and interrupt counts. The snapshot owns its data after guest teardown.
+The disk replay compares both complete images and all block and transport
+counters with the Rust reference block device on the common ring driver.
+The same test repeats the read-only and writable disk traces with a
+threaded reader. It collects an initially cold page order, builds an
+AHS1 hot set, then checks that a second replay has zero demand faults.
+The test compares slot size, exit count, output bytes, device counters
+and both disk images across direct, MINOR and MISSING runs. The page
+faults are real Linux user-mode faults. The KVM exits are recorded.
+
+Direct backings are `PvhBacking::Anonymous`, `PvhBacking::Sealed` and
+`PvhBacking::RequireHuge`. Choose `PvhBacking::DemandMinor` or
+`PvhBacking::DemandCopy` for 4 KiB faults served by the reader thread.
+`load` copies the full image through a user-mode fault registration.
+By default demand restore prefetches page zero. Pass a `hotset::HotSet`
+to `boot.load_with_hotset(&set, &mut ram)` or
+`boot.run_with_hotset(&set, &devices, &mut disk, &mut flushed)` to
+override that selection. The set must match the number of 4 KiB pages
+in the guest. An empty set leaves all pages cold. Full coverage avoids
+starting a reader. The run returns a `PvhReport` with device counters.
+Its `faults.prefetch` and `faults.served` count the two phases separately.
+`fault_order` lists the 4 KiB pages in resolution order, including
+races and excluding prefetched pages. Pass this list to
+`HotSet::from_fault_order(page_count, &report.fault_order, limit)`
+to select the first distinct cold pages for the next run. The order
+comes from the joined reader. Direct runs return an empty list.
+
+Guest runs require a userfaultfd that permits kernel-originated faults.
+The host returns `PvhBootError::RestoreUnavailable` if the required fault
+mode or huge-page allocation is unavailable. The single-threaded
+[runner](../kvm/README.md) retains its fork-based helper.
 
 Selecting `vesper-port,uffd` also routes `host::probe_userfaultfd`,
 `host::free_huge_pages` and `LazyRegion` and `MinorRegion` setup through
@@ -564,6 +611,8 @@ bazel test --config=stage2-ports //crates/vesper-aether:host_port_tests
 Add `--test_env=VESPER_REQUIRE_UFFD=1` to require live user-mode fault
 handling. Use `--test_env=VESPER_REQUIRE_KVM=1` to require a guest run
 and `--test_env=VESPER_REQUIRE_HUGEPAGES=1` for live huge-page checks.
+Set `VESPER_AETHER_REQUIRE_DEMAND=1` to require kernel-originated guest
+faults for both demand backings.
 Without those options, the tests also accept supported refusal paths.
 
 The ignored `abba_uffd_resolution` test measures userfaultfd resolution

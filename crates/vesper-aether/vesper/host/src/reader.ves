@@ -1,5 +1,5 @@
 // A private reader thread serves MINOR faults from a sealed memfd
-// or MISSING faults from a borrowed immutable page table.
+// or MISSING faults from an immutable page table or sealed image.
 // pthread_create publishes the input words. Only the worker writes
 // results and only the joining thread reads or frees them.
 use super::workers::{word, put, notify_stop};
@@ -12,7 +12,8 @@ use super::userfaultfd::EINVAL;
 use super::snapshot::{RW, PAGE, PRIVATE_ANON};
 use super::trace::{MAP_FAILED, EINTR};
 use super::uffd::{
-    PageResolution, valid_session, CONTINUE, ZERO_PAGE, COPY, UNREGISTER, WAKE, EIO, EEXIST
+    PageResolution, valid_session, valid_range, CONTINUE, ZERO_PAGE, COPY, UNREGISTER, WAKE, EIO,
+    EEXIST
 };
 
 pub copy struct FaultReader {
@@ -46,7 +47,8 @@ enum Slot: _ {
     Table = 72,
     Copied = 80,
     Zeroed = 88,
-    First = 96
+    Image = 96,
+    First = 104
 }
 
 enum Exit: _ {
@@ -126,7 +128,8 @@ fn serve(context: u64, fd: i32, base: u64, length: u64) -> u64 eff [Ffi[KvmHost]
     let budget = word(context +% Slot::Budget);
     let granule = word(context +% Slot::Granule);
     let table = word(context +% Slot::Table);
-    let minor = table == 0;
+    let image = word(context +% Slot::Image);
+    let minor = table == 0 && image == 0;
     let mut current = context;
     let mut offset = Slot::First;
     let mut served: u64 = 0;
@@ -189,7 +192,9 @@ fn serve(context: u64, fd: i32, base: u64, length: u64) -> u64 eff [Ffi[KvmHost]
         }
         let start = message.address & ~(granule -% 1);
         let index = delta / PAGE;
-        let src = if minor {
+        let src = if image != 0 {
+            image +% index *% PAGE
+        } else if minor {
             0
         } else {
             word(table +% index *% WORD_BYTES)
@@ -266,6 +271,30 @@ pub fn start_reader(
     {
         return Result::Err(EINVAL);
     }
+    launch(session, table, 0)
+}
+
+// A contiguous guest image needs no address table. A MINOR reader
+// continues its own mapping. A MISSING reader borrows the sealed image
+// until its owner has stopped and joined the thread.
+pub fn start_image_reader(
+    session: FaultSession,
+    image: u64
+) -> Result[FaultReader, u32] eff [Ffi[KvmHost]] {
+    if !valid_session(session, 0) || session.granule != PAGE || session.minor != (image == 0) {
+        return Result::Err(EINVAL);
+    }
+    if image != 0 && !valid_range(image, session.capacity, PAGE) {
+        return Result::Err(EINVAL);
+    }
+    launch(session, 0, image)
+}
+
+fn launch(
+    session: FaultSession,
+    table: u64,
+    image: u64
+) -> Result[FaultReader, u32] eff [Ffi[KvmHost]] {
     let (context, err) = KvmHost::map_checked(0, PAGE, RW, PRIVATE_ANON, -1, 0);
     if context == MAP_FAILED {
         return Result::Err(err);
@@ -277,6 +306,7 @@ pub fn start_reader(
     put(context +% Slot::Granule, session.granule);
     put(context +% Slot::Budget, session.budget);
     put(context +% Slot::Table, table);
+    put(context +% Slot::Image, image);
     let mut thread: u64 = 0;
     let rc = KvmHost::pthread_create(inout thread, 0, reader, context);
     if rc != 0 {

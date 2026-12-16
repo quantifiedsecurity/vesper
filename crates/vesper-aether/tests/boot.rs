@@ -7,6 +7,16 @@ use vesper_aether::pvh::*;
 const CODE: [u8; 10] = [0x8B, 0x03, 0xE6, 0x10, 0x8B, 0x43, 0x04, 0xE6, 0x10, 0xF4];
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const ENTRY: u32 = 0x18_0000;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const HOTSET_PAGES: usize = 1024;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn prefetch_sets() -> [vesper_aether::hotset::HotSet; 3] {
+    let sparse: Vec<_> = (0..701).chain([712, 714, HOTSET_PAGES - 1]).collect();
+    let full: Vec<_> = (0..HOTSET_PAGES).collect();
+    [vec![], sparse, full]
+        .map(|pages| vesper_aether::hotset::HotSet::new(HOTSET_PAGES, &pages).unwrap())
+}
 
 fn mem() -> GuestMemory {
     GuestMemory::new(&[(0, 2 << 20), (0x1000_0000, 1 << 20)]).unwrap()
@@ -414,6 +424,15 @@ fn caller_pvh_boot_matches_portable_ram_and_rejects_before_open() {
     }
     ram.fill(0xa5);
     let failed = PvhBootError::LoadFailed;
+    let hotset = vesper_aether::hotset::HotSet::new(RAM / vesper_aether::PAGE_BYTES, &[]).unwrap();
+    assert_eq!(
+        boot.load_with_hotset(&hotset, &mut ram),
+        Err(failed.clone())
+    );
+    assert_eq!(
+        boot.run_with_hotset(&hotset, &Default::default(), &mut [], &mut []),
+        Err(failed.clone())
+    );
     assert_eq!(boot.load(&mut ram[..RAM - 1]), Err(failed.clone()));
     for invalid in [
         PvhBoot {
@@ -450,6 +469,137 @@ fn caller_pvh_boot_matches_portable_ram_and_rejects_before_open() {
             );
         }
     }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "kvm",
+    feature = "vesper-port"
+))]
+#[test]
+fn concurrent_pvh_readers_match_rust_and_preserve_kernel_fault_refusal() {
+    check_pvh_readers(2 << 20, &[None]);
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "kvm",
+    feature = "vesper-port"
+))]
+#[test]
+fn pvh_hotsets_match_rust_and_reject_invalid_requests_before_boot() {
+    let sets = prefetch_sets();
+    check_pvh_readers(
+        HOTSET_PAGES * vesper_aether::PAGE_BYTES,
+        &sets.each_ref().map(Some),
+    );
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "kvm",
+    feature = "vesper-port"
+))]
+fn check_pvh_readers(ram_bytes: usize, sets: &[Option<&vesper_aether::hotset::HotSet>]) {
+    use vesper_aether::host::{KvmError, PvhBacking, PvhBoot, PvhBootError, PvhDevices};
+    let elf = build_test_pvh_elf_reference(ENTRY, &CODE);
+    let mut memory = GuestMemory::new_reference(&[(0, ram_bytes as u64)]).unwrap();
+    let image = parse_pvh_elf_reference(&elf, &memory).unwrap();
+    let command_line = "console=hvc0 quiet";
+    let cpu = load_pvh_reference(&image, &elf, &mut memory, command_line).unwrap();
+    let expected = memory.region_bytes(0).unwrap().1;
+    std::thread::scope(|scope| {
+        for backing in [PvhBacking::DemandMinor, PvhBacking::DemandCopy] {
+            let boot = PvhBoot {
+                elf: &elf,
+                command_line,
+                ram_bytes: ram_bytes as u64,
+                backing,
+                irq: false,
+            };
+            scope.spawn(move || {
+                let mut ram = vec![0xa5; ram_bytes];
+                let devices = PvhDevices::default();
+                let wrong = vesper_aether::hotset::HotSet::new(
+                    ram_bytes / vesper_aether::PAGE_BYTES - 1,
+                    &[],
+                )
+                .unwrap();
+                assert_eq!(
+                    boot.load_with_hotset(&wrong, &mut ram),
+                    Err(PvhBootError::LoadFailed)
+                );
+                assert_eq!(
+                    boot.run_with_hotset(&wrong, &devices, &mut [], &mut []),
+                    Err(PvhBootError::LoadFailed)
+                );
+                let failed = PvhBoot {
+                    elf: &boot.elf[..boot.elf.len() - 1],
+                    ..boot
+                };
+                assert_eq!(failed.load(&mut ram), Err(PvhBootError::LoadFailed));
+                assert_eq!(failed.run(), Err(PvhBootError::LoadFailed));
+                assert!(ram.iter().all(|&byte| byte == 0xa5));
+                for &hotset in sets {
+                    ram.fill(0xa5);
+                    let loaded = if let Some(set) = hotset {
+                        boot.load_with_hotset(set, &mut ram)
+                    } else {
+                        boot.load(&mut ram)
+                    };
+                    if loaded == Err(PvhBootError::RestoreUnavailable)
+                        && std::env::var_os("VESPER_REQUIRE_UFFD").is_none()
+                        && std::env::var_os("VESPER_AETHER_REQUIRE_DEMAND").is_none()
+                    {
+                        eprintln!("userfaultfd unavailable for {backing:?}");
+                        return;
+                    }
+                    assert_eq!(loaded.unwrap(), cpu.rip);
+                    assert!(ram == expected, "RAM differs for {backing:?}");
+                    let run = if let Some(set) = hotset {
+                        boot.run_with_hotset(set, &devices, &mut [], &mut [])
+                            .map(|report| {
+                                assert_eq!(report.faults.prefetch.prefetched, set.len() as u64);
+                                assert_eq!(
+                                    report.faults.served.faults,
+                                    report.fault_order.len() as u64
+                                );
+                                assert!(report.fault_order.iter().all(|page| {
+                                    *page < set.page_count()
+                                        && set.pages().binary_search(page).is_err()
+                                }));
+                                if set.is_empty() {
+                                    assert!(!report.fault_order.is_empty());
+                                }
+                                report.guest
+                            })
+                    } else {
+                        boot.run()
+                    };
+                    match run {
+                        Ok(run) => {
+                            assert_eq!(run.port_bytes, [0x78, 1]);
+                            assert_eq!(run.plan.regions()[0].memory_size, ram_bytes as u64);
+                        }
+                        Err(
+                            error @ (PvhBootError::RestoreUnavailable
+                            | PvhBootError::Guest(KvmError::Unavailable(_))),
+                        ) => {
+                            assert!(
+                                std::env::var_os("VESPER_AETHER_REQUIRE_DEMAND").is_none(),
+                                "{error:?}"
+                            );
+                            eprintln!("guest unavailable for {backing:?}: {error:?}");
+                        }
+                        Err(error) => panic!("threaded guest failed for {backing:?}: {error:?}"),
+                    }
+                }
+            });
+        }
+    });
 }
 
 // Exercise the separately linked Vesper host, including ioctl replay.
@@ -560,7 +710,6 @@ fn vesper_pvh_matches_guest_memory() {
 
     // The same canonical AHS1 bytes used by the Rust prefetcher. A run
     // longer than 512 pages splits across two CONTINUE operations.
-    const PAGES: usize = 1024;
     let hot_file = dir.path().join("test.ahs");
     let prefetch = |mode: &str, encoded: &[u8]| {
         fs::write(&hot_file, encoded).unwrap();
@@ -576,13 +725,12 @@ fn vesper_pvh_matches_guest_memory() {
     let cold = invoke(LOAD, &elf, "", "4");
     assert!(cold.status.success());
     let encode = |indices: &[usize]| {
-        vesper_aether::hotset::HotSet::new(PAGES, indices)
+        vesper_aether::hotset::HotSet::new(HOTSET_PAGES, indices)
             .unwrap()
             .encode()
     };
-    let sparse: Vec<_> = (0..701).chain([712, 714, 1023]).collect();
-    let full: Vec<_> = (0..PAGES).collect();
-    for encoded in [encode(&[]), encode(&sparse), encode(&full)] {
+    for set in prefetch_sets() {
+        let encoded = set.encode();
         for mode in [UFFD_LOAD, COPY_LOAD] {
             let warm = prefetch(mode, &encoded);
             if warm.status.code() == Some(UNAVAILABLE)
@@ -599,7 +747,7 @@ fn vesper_pvh_matches_guest_memory() {
             );
         }
     }
-    let wrong_size = vesper_aether::hotset::HotSet::new(PAGES - 1, &[])
+    let wrong_size = vesper_aether::hotset::HotSet::new(HOTSET_PAGES - 1, &[])
         .unwrap()
         .encode();
     let mut duplicate = encode(&[0, 1]);

@@ -2,20 +2,21 @@
 // values and caller-owned slices cross the ABI. Dynamic buffers
 // returned by the host stay in the Vesper library.
 use @vesper/aether-kvm::{
-    DeviceOptions, NetworkOptions, SocketOptions, default_devices, disk_id, valid_disk,
-    run_configured_image, replay_block_image, BootOptions, GuestRun, MAX_TRANSFER, copy_image,
-    Restore, FaultReader, ReaderResult, start_reader, join_reader, collect_reader, PAGE,
-    MissingState, MissingStep, missing_begin, serve_missing, MinorBatch, serve_minor,
-    prefetch_resident, snapshot_resident, CopyRun, BatchProgress, stage_copy_page,
-    snapshot_preferred, snapshot_try_write, frame_number, snapshot_copy_page, unmap_guest,
-    FaultSession, FaultPhase, NextFault, next_fault, PageResolution, resolve_page, cancel_faults,
-    RegionError, register_memory, prefetch_minor, prefetch_range, FaultError, fault_target,
-    new_stop, notify_stop, snapshot_read_page, snapshot_write_page, GuestMapping, map_guest,
-    SnapshotError, snapshot_allocate, snapshot_seal, snapshot_seals, FaultEvent, wait_faults,
-    read_fault, UffdAction, uffd_register, uffd_range, UffdProbe, UffdError, UffdRoute,
-    probe_userfaultfd, free_huge_pages, ready_uffd, KvmError, KvmHostLimits, PlannedRegion,
-    capabilities, probe_kvm, replay_probe, run_pvh_guest, replay_pvh_guest, run_port_write_guest,
-    replay_port_write_guest
+    FaultReader, ReaderResult, start_reader, join_reader, collect_reader, PAGE, BlkStats, NetStats,
+    VsockStats, MmioStats, DeviceOptions, NetworkOptions, SocketOptions, default_devices, disk_id,
+    valid_disk, run_threaded_image, replay_threaded_record, replay_block_image,
+    replay_recorded_block, BootOptions, FaultRecord, UffdStats, RAM_BYTES, MIB, MAX_RAM_MIB,
+    GuestRun, MAX_TRANSFER, copy_image, Restore, MissingState, MissingStep, missing_begin,
+    serve_missing, CopyRun, BatchProgress, stage_copy_page, snapshot_preferred, snapshot_try_write,
+    frame_number, snapshot_copy_page, unmap_guest, FaultSession, FaultPhase, NextFault, next_fault,
+    MinorBatch, serve_minor, PageResolution, resolve_page, cancel_faults, RegionError,
+    register_memory, prefetch_minor, prefetch_range, prefetch_resident, snapshot_resident,
+    FaultError, fault_target, new_stop, notify_stop, snapshot_read_page, snapshot_write_page,
+    GuestMapping, map_guest, SnapshotError, snapshot_allocate, snapshot_seal, snapshot_seals,
+    FaultEvent, wait_faults, read_fault, UffdAction, uffd_register, uffd_range, UffdProbe,
+    UffdError, UffdRoute, probe_userfaultfd, free_huge_pages, ready_uffd, KvmError, KvmHostLimits,
+    PlannedRegion, capabilities, probe_kvm, replay_probe, run_pvh_guest, replay_pvh_guest,
+    run_port_write_guest, replay_port_write_guest
 };
 
 const PORT_SLOTS: u64 = 2;
@@ -75,18 +76,52 @@ pub fn host_guest(
     copy_report(in run, inout regions, inout bytes)
 }
 
-// A Rust library caller can have other threads. The userfaultfd image
-// helper forks, so keep those modes in the single-threaded runner.
+pub copy struct HostFaults {
+    pub prefetch: UffdStats,
+    pub served: UffdStats
+}
+
+// The reader accepts at most one fault per image page. Bound the
+// caller's allocation even for an invalid image size.
+pub fn host_order_limit(options: BootOptions) -> u64 {
+    if options.fault_mode == Restore::Direct || options.capacity > MAX_RAM_MIB *% MIB {
+        0
+    } else {
+        options.capacity / PAGE
+    }
+}
+
+fn copy_faults(in record: FaultRecord, inout order: Slice[u64]) -> Result[HostFaults, KvmError] {
+    if record.order.len() != record.served.faults
+        || !order.try_copy_from(0, in record.order.as_slice())
+    {
+        return Result::Err(KvmError::ReplayMismatch);
+    }
+    Result::Ok(HostFaults { prefetch: record.prefetch, served: record.served })
+}
+
+// Library fault modes use the thread-based service, including replay.
+pub fn host_replay_demand(
+    mode: Restore,
+    inout order: Slice[u64]
+) -> Result[HostFaults, KvmError] eff [Ffi[KvmHost]] {
+    if order.len() < RAM_BYTES / PAGE {
+        return Result::Err(KvmError::LoadFailed);
+    }
+    match replay_threaded_record(mode) {
+        Result::Ok(record) => copy_faults(in record, inout order),
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
 pub fn host_copy_image(
     options: BootOptions,
     in elf: Slice[u8],
     in cmdline: Slice[u8],
+    in hotset: Slice[u8],
     inout ram: Slice[u8]
 ) -> Result[u64, KvmError] eff [Ffi[KvmHost]] {
-    if options.fault_mode != Restore::Direct {
-        return Result::Err(KvmError::LoadFailed);
-    }
-    copy_image(options, in elf, in cmdline, in "".as_bytes(), inout ram)
+    copy_image(options, in elf, in cmdline, in hotset, inout ram)
 }
 
 pub fn host_output_limit() -> u64 {
@@ -110,31 +145,63 @@ pub fn host_default_devices() -> HostDevices {
     }
 }
 
-fn copy_disk(sink run: GuestRun, inout disk: Slice[u8], inout flushed: Slice[u8]) -> bool {
-    match run.devices {
-        Option::None => false,
-        Option::Some(report) => {
-            if disk.len() != report.disk.len() || flushed.len() != report.flushed.len() {
-                return false;
-            }
-            disk.try_copy_from(0, in report.disk.as_slice())
-                && flushed.try_copy_from(0, in report.flushed.as_slice())
-        },
+pub copy struct HostCounters {
+    pub block: BlkStats,
+    pub network: NetStats,
+    pub network_delivery_errors: u64,
+    pub vsock: VsockStats,
+    pub vsock_commands: u64,
+    pub vsock_rejected: u64,
+    pub console_bus: MmioStats,
+    pub block_bus: MmioStats,
+    pub network_bus: MmioStats,
+    pub vsock_bus: MmioStats
+}
+
+pub copy struct ImageReport {
+    pub guest: HostReport,
+    pub devices: HostCounters,
+    pub faults: HostFaults
+}
+
+fn device_report(
+    sink run: GuestRun,
+    inout disk: Slice[u8],
+    inout flushed: Slice[u8]
+) -> Result[HostCounters, KvmError] {
+    let report = match run.devices {
+        Option::None => return Result::Err(KvmError::ReplayMismatch),
+        Option::Some(report) => report,
+    };
+    if disk.len() != report.disk.len()
+        || flushed.len() != report.flushed.len()
+        || !disk.try_copy_from(0, in report.disk.as_slice())
+        || !flushed.try_copy_from(0, in report.flushed.as_slice())
+    {
+        return Result::Err(KvmError::LoadFailed);
     }
+    Result::Ok(HostCounters {
+        block: report.block,
+        network: report.network,
+        network_delivery_errors: report.network_delivery_errors,
+        vsock: report.vsock,
+        vsock_commands: report.vsock_commands,
+        vsock_rejected: report.vsock_rejected,
+        console_bus: report.console_bus,
+        block_bus: report.block_bus,
+        network_bus: report.network_bus,
+        vsock_bus: report.vsock_bus
+    })
 }
 
 pub fn host_replay_disk(
     read_only: bool,
     inout disk: Slice[u8],
     inout flushed: Slice[u8]
-) -> Result[(), KvmError] eff [Ffi[KvmHost]] {
+) -> Result[HostCounters, KvmError] eff [Ffi[KvmHost]] {
     match replay_block_image(read_only) {
         Result::Err(error) => Result::Err(error),
-        Result::Ok(run) => if copy_disk(sink run, inout disk, inout flushed) {
-            Result::Ok(())
-        } else {
-            Result::Err(KvmError::LoadFailed)
-        },
+        Result::Ok(run) => device_report(sink run, inout disk, inout flushed),
     }
 }
 
@@ -143,13 +210,15 @@ pub fn host_run_image(
     devices: HostDevices,
     in elf: Slice[u8],
     in cmdline: Slice[u8],
+    in hotset: Slice[u8],
     in serial: Slice[u8],
     inout disk: Slice[u8],
     inout flushed: Slice[u8],
     inout regions: Slice[PlannedRegion],
-    inout bytes: Slice[u8]
-) -> Result[HostReport, KvmError] eff [Ffi[KvmHost]] {
-    if options.fault_mode != Restore::Direct
+    inout bytes: Slice[u8],
+    inout order: Slice[u64]
+) -> Result[ImageReport, KvmError] eff [Ffi[KvmHost]] {
+    if order.len() < host_order_limit(options)
         || disk.len() != flushed.len()
         || (disk.try_get(0) != Option::None && !valid_disk(disk.len()))
         || regions.len() < PVH_SLOTS
@@ -170,26 +239,62 @@ pub fn host_run_image(
     };
     let mut image = ChunkSeq::new[u8]();
     image.extend(in disk);
-    let result = run_configured_image(
-        options,
-        configured,
-        false,
-        in elf,
-        in cmdline,
-        in "".as_bytes(),
-        sink image
-    );
+    let result = run_threaded_image(options, configured, in elf, in cmdline, in hotset, sink image);
+    image_report(sink result, inout disk, inout flushed, inout regions, inout bytes, inout order)
+}
+
+pub fn host_replay_block_report(
+    mode: Restore,
+    read_only: bool,
+    in hotset: Slice[u8],
+    inout disk: Slice[u8],
+    inout flushed: Slice[u8],
+    inout regions: Slice[PlannedRegion],
+    inout bytes: Slice[u8],
+    inout order: Slice[u64]
+) -> Result[ImageReport, KvmError] eff [Ffi[KvmHost]] {
+    if disk.len() != flushed.len()
+        || regions.len() < PVH_SLOTS
+        || bytes.len() < MAX_TRANSFER
+        || (mode != Restore::Direct && order.len() < RAM_BYTES / PAGE)
+        || (mode == Restore::Direct && hotset.try_get(0) != Option::None)
+    {
+        return Result::Err(KvmError::LoadFailed);
+    }
+    let result = if mode == Restore::Direct {
+        replay_block_image(read_only)
+    } else {
+        replay_recorded_block(mode, read_only, in hotset)
+    };
+    image_report(sink result, inout disk, inout flushed, inout regions, inout bytes, inout order)
+}
+
+fn image_report(
+    sink result: Result[GuestRun, KvmError],
+    inout disk: Slice[u8],
+    inout flushed: Slice[u8],
+    inout regions: Slice[PlannedRegion],
+    inout bytes: Slice[u8],
+    inout order: Slice[u64]
+) -> Result[ImageReport, KvmError] {
     match result {
         Result::Err(error) => Result::Err(error),
         Result::Ok(run) => {
             if run.regions.len() != PVH_SLOTS || run.port_bytes.len() > MAX_TRANSFER {
                 return Result::Err(KvmError::ReplayMismatch);
             }
-            let report = copy_report(in run, inout regions, inout bytes);
-            if !copy_disk(sink run, inout disk, inout flushed) {
-                return Result::Err(KvmError::ReplayMismatch);
+            let guest = match copy_report(in run, inout regions, inout bytes) {
+                Result::Err(error) => return Result::Err(error),
+                Result::Ok(report) => report,
+            };
+            let faults = match copy_faults(in run.faults, inout order) {
+                Result::Err(error) => return Result::Err(error),
+                Result::Ok(faults) => faults,
+            };
+            match device_report(sink run, inout disk, inout flushed) {
+                Result::Err(error) => Result::Err(error),
+                Result::Ok(devices) => Result::Ok(ImageReport { guest, devices, faults }),
             }
-            report
         },
     }
 }

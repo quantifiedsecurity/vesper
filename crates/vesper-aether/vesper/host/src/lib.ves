@@ -28,9 +28,8 @@ pub use self::uffd::{
 pub use self::probe::{frame_number, UffdProbe, probe_userfaultfd, free_huge_pages};
 pub use self::region::{RegisteredMemory, RegionError, register_memory, release_memory};
 pub use self::userfaultfd::{UffdRoute, UffdError, UffdFile, ready_uffd};
-use self::uffd::{restore, Session, Service, demand, inactive, finish};
-pub use self::record::{FaultRecord, UffdStats, MAX_TOUCHES};
-use self::record::empty_record;
+use self::uffd::{restore, Session, Service, demand, inactive, finish_image};
+pub use self::record::{FaultRecord, UffdStats, MAX_TOUCHES, empty_record};
 pub use self::hotset::{hotset_limit, CopyRun, BatchProgress, stage_copy_page};
 use self::hotset::{decode_runs, first_page};
 pub use self::disk::{DISK_LIMIT, valid_disk};
@@ -547,18 +546,26 @@ pub fn replay_block_image(read_only: bool) -> Result[GuestRun, KvmError] eff [Ff
         let _ = KvmHost::munmap(base, length);
         return Result::Err(KvmError::LoadFailed);
     }
+    let result = block_at(base, base +% RAM_BYTES, read_only);
+    let _ = KvmHost::munmap(base, length);
+    result
+}
+
+fn block_at(
+    base: u64,
+    area: u64,
+    read_only: bool
+) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
     let fixture = if read_only {
         Fixture::BlockReadOnly
     } else {
         Fixture::Block
     };
-    let mut host = pvh_driver(fixture, base, base +% RAM_BYTES);
-    let result = match probe(inout host, TRACE_KVM) {
+    let mut host = pvh_driver(fixture, base, area);
+    match probe(inout host, TRACE_KVM) {
         Option::None => Result::Err(KvmError::ReplayMismatch),
         Option::Some(limits) => verified_run(sink host, TRACE_KVM, base, 0, limits, true),
-    };
-    let _ = KvmHost::munmap(base, length);
-    result
+    }
 }
 
 fn inject_frame(peer: i32, in frame: Slice[u8]) -> bool eff [Ffi[KvmHost]] {
@@ -1110,13 +1117,21 @@ pub fn copy_image(
     if ram.len() != options.capacity {
         return Result::Err(KvmError::LoadFailed);
     }
-    match populated_image(options, in elf, in cmdline, in hotset) {
+    let mut service = inactive();
+    let session = if options.fault_mode == Restore::Direct {
+        Session::Populate
+    } else {
+        Session::ThreadedLoad
+    };
+    match load_image(options, in elf, in cmdline, in hotset, true, session, inout service) {
         Load::Invalid => Result::Err(KvmError::LoadFailed),
         Load::Unavailable => Result::Err(KvmError::RestoreUnavailable),
         Load::Loaded(base, entry) => {
             KvmHost::bcopy(base, inout ram);
-            let _ = KvmHost::munmap(base, options.capacity);
-            Result::Ok(entry)
+            match finish_image(inout service, base, options.capacity) {
+                Option::Some(_) => Result::Ok(entry),
+                Option::None => Result::Err(KvmError::LoadFailed),
+            }
         },
     }
 }
@@ -1183,6 +1198,36 @@ pub fn run_configured_image(
     } else {
         Session::Populate
     };
+    run_session(options, devices, session, in elf, in cmdline, in hotset, sink disk)
+}
+
+// A library caller may already have threads. Never fork a fault helper
+// in this entry point. KVM requires permission for kernel-mode faults.
+pub fn run_threaded_image(
+    options: BootOptions,
+    devices: DeviceOptions,
+    in elf: Slice[u8],
+    in cmdline: Slice[u8],
+    in hotset: Slice[u8],
+    sink disk: ChunkSeq[u8]
+) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
+    let session = if options.fault_mode == Restore::Direct {
+        Session::Populate
+    } else {
+        Session::ThreadedGuest
+    };
+    run_session(options, devices, session, in elf, in cmdline, in hotset, sink disk)
+}
+
+fn run_session(
+    options: BootOptions,
+    devices: DeviceOptions,
+    session: Session,
+    in elf: Slice[u8],
+    in cmdline: Slice[u8],
+    in hotset: Slice[u8],
+    sink disk: ChunkSeq[u8]
+) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
     let present = disk.try_get(0) != Option::None;
     if !valid_devices(devices, present)
         || !valid_backend(devices.network)
@@ -1197,28 +1242,97 @@ pub fn run_configured_image(
         Load::Unavailable => Result::Err(KvmError::RestoreUnavailable),
         Load::Loaded(base, entry) => {
             let result = start_pvh(base, options.capacity, entry, options.irq, devices, sink disk);
-            let ok = finish(inout service);
-            let _ = KvmHost::munmap(base, options.capacity);
-            if ok {
-                result
-            } else {
-                Result::Err(KvmError::LoadFailed)
-            }
+            finish_guest(sink result, inout service, base, options.capacity)
+        },
+    }
+}
+
+fn finish_guest(
+    sink result: Result[GuestRun, KvmError],
+    inout service: Service,
+    base: u64,
+    capacity: u64
+) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
+    let record = match finish_image(inout service, base, capacity) {
+        Option::Some(record) => record,
+        Option::None => return Result::Err(KvmError::LoadFailed),
+    };
+    match result {
+        Result::Err(error) => Result::Err(error),
+        Result::Ok(guest) => {
+            let mut run = guest;
+            run.faults = record;
+            Result::Ok(run)
         },
     }
 }
 
 // Exercise the same helper with real userspace page faults during
-// recorded ioctl sequences. The child requires a nonempty proper subset
+// recorded ioctl sequences. Both helpers require a nonempty proper subset
 // of pages to fault, catching accidental eager population.
 pub fn replay_demand(mode: Restore) -> i64 eff [Ffi[KvmHost]] {
-    let options = BootOptions {
-        capacity: RAM_BYTES,
-        shared: true,
-        irq: false,
-        huge: false,
-        fault_mode: mode
-    };
+    replay_status(in replay_session(mode, Session::ReplayGuest))
+}
+
+pub fn replay_threaded_demand(mode: Restore) -> i64 eff [Ffi[KvmHost]] {
+    replay_status(in replay_threaded_record(mode))
+}
+
+fn replay_status(in result: Result[FaultRecord, KvmError]) -> i64 {
+    match result {
+        Result::Ok(_) => 0,
+        Result::Err(KvmError::RestoreUnavailable) => SKIP,
+        Result::Err(_) => 1,
+    }
+}
+
+pub fn replay_threaded_record(mode: Restore) -> Result[FaultRecord, KvmError] eff [Ffi[KvmHost]] {
+    replay_session(mode, Session::ThreadedReplay)
+}
+
+fn replay_options(mode: Restore) -> BootOptions {
+    BootOptions { capacity: RAM_BYTES, shared: true, irq: false, huge: false, fault_mode: mode }
+}
+
+// Unlike the cold smoke test, replaying a trained hot set can resolve
+// every page that the device needs before the first queue notification.
+pub fn replay_recorded_block(
+    mode: Restore,
+    read_only: bool,
+    in hotset: Slice[u8]
+) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
+    let elf = guest_elf();
+    let mut service = inactive();
+    match load_image(
+        replay_options(mode),
+        in elf.as_slice(),
+        in CMDLINE.as_bytes(),
+        in hotset,
+        false,
+        Session::ThreadedReplay,
+        inout service
+    ) {
+        Load::Invalid => Result::Err(KvmError::LoadFailed),
+        Load::Unavailable => Result::Err(KvmError::RestoreUnavailable),
+        Load::Loaded(base, _) => {
+            let (area, err) = KvmHost::map_checked(0, TRACE_LENGTH, RW, PRIVATE_ANON, -1, 0);
+            let result = if area == MAP_FAILED {
+                Result::Err(KvmError::Kvm(Operation::MapGuest, err))
+            } else {
+                let replay = block_at(base, area, read_only);
+                let _ = KvmHost::munmap(area, TRACE_LENGTH);
+                replay
+            };
+            finish_guest(sink result, inout service, base, RAM_BYTES)
+        },
+    }
+}
+
+fn replay_session(
+    mode: Restore,
+    session: Session
+) -> Result[FaultRecord, KvmError] eff [Ffi[KvmHost]] {
+    let options = replay_options(mode);
     let elf = guest_elf();
     let hotset = ChunkSeq::new[u8]();
     let mut service = inactive();
@@ -1228,11 +1342,11 @@ pub fn replay_demand(mode: Restore) -> i64 eff [Ffi[KvmHost]] {
         in CMDLINE.as_bytes(),
         in hotset.as_slice(),
         false,
-        Session::ReplayGuest,
+        session,
         inout service
     ) {
-        Load::Invalid => 1,
-        Load::Unavailable => SKIP,
+        Load::Invalid => Result::Err(KvmError::LoadFailed),
+        Load::Unavailable => Result::Err(KvmError::RestoreUnavailable),
         Load::Loaded(base, _) => {
             let area = KvmHost::mmap(0, TRACE_LENGTH, RW, PRIVATE_ANON, -1, 0);
             let passed = area != MAP_FAILED
@@ -1243,9 +1357,19 @@ pub fn replay_demand(mode: Restore) -> i64 eff [Ffi[KvmHost]] {
             if area != MAP_FAILED {
                 let _ = KvmHost::munmap(area, TRACE_LENGTH);
             }
-            let ok = finish(inout service);
-            let _ = KvmHost::munmap(base, RAM_BYTES);
-            if ok && passed { 0 } else { 1 }
+            match finish_image(inout service, base, RAM_BYTES) {
+                Option::Some(record) => {
+                    let faults = record.served.faults;
+                    let sparse = session != Session::ThreadedReplay
+                        || (faults > 0 && faults < RAM_BYTES / PAGE);
+                    if passed && sparse {
+                        Result::Ok(record)
+                    } else {
+                        Result::Err(KvmError::ReplayMismatch)
+                    }
+                },
+                Option::None => Result::Err(KvmError::LoadFailed),
+            }
         },
     }
 }
@@ -1325,6 +1449,7 @@ fn verified_run(
         exits: host.exits,
         port: PORT,
         port_bytes: host.output,
+        faults: empty_record(),
         devices: host.devices
     })
 }
@@ -1368,6 +1493,8 @@ pub struct GuestRun {
     pub exits: u32,
     pub port: u16,
     pub port_bytes: ChunkSeq[u8],
+    // Only threaded image runs record prefetch and demand faults.
+    pub faults: FaultRecord,
     pub devices: Option[DeviceReport]
 }
 
