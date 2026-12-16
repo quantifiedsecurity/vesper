@@ -36,6 +36,8 @@ const WRAP_ADD_FN: Str = "wrapping_add";
 const WRAP_SUB_FN: Str = "wrapping_sub";
 const WRAP_MUL_FN: Str = "wrapping_mul";
 const WIDEN_PREFIX: Str = "widen_";
+const F32_KIND: Str = "f32";
+const F64_KIND: Str = "f64";
 const MAX_PROJECTED_FIELDS: u64 = 64;
 
 copy enum Project {
@@ -354,6 +356,34 @@ fn starts(in text: Str, in prefix: Str) -> bool {
     true
 }
 
+// Whether the module defines a function named `name`, which then shadows any
+// conversion or wrapping intrinsic of that name.
+fn user_function(in a: Ast, name: u32) -> bool {
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if f.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether `name` is the conversion `widen_k` for an integer or float kind `k`,
+// not a module function that only shares the prefix.
+fn widening_intrinsic(in a: Ast, sym: u32, in name: Str) -> bool {
+    if !starts(in name, in WIDEN_PREFIX) || user_function(in a, sym) {
+        return false;
+    }
+    let start = WIDEN_PREFIX.len();
+    let end = name.len();
+    let mut kind = String::new();
+    kind.push_str(in name[start..end]);
+    integer_fold_bounds(in kind.as_str()).is_some()
+        || kind.as_str() == F32_KIND
+        || kind.as_str() == F64_KIND
+}
+
 fn congruent_op(in a: Ast, r: Relation, op: u32) -> bool {
     let bits = spells(in a, op, in BIT_AND_OP)
         || spells(in a, op, in BIT_OR_OP)
@@ -474,7 +504,9 @@ fn respects_in(
                 }
                 let indep = respects_in(in a, ctx, st.value, false, false, in scoped);
                 let rel = indep || respects_in(in a, ctx, st.value, true, false, in scoped);
-                let hidden_ok = rel || respects_in(in a, ctx, st.value, false, true, in scoped);
+                let hidden_ok = rel
+                    || (!writes_projected(in a, ctx, st.value, in scoped)
+                        && respects_in(in a, ctx, st.value, false, true, in scoped));
                 if !hidden_ok {
                     return false;
                 }
@@ -510,6 +542,9 @@ fn respects_in(
                         let Option::Some(is_proj) = projected_field(in a, r, fname) else {
                             return false;
                         };
+                        if !is_proj && writes_projected(in a, ctx, fval, in locals) {
+                            return false;
+                        }
                         if !respects_in(in a, ctx, fval, false, !is_proj, in locals) {
                             return false;
                         }
@@ -544,7 +579,7 @@ fn respects_in(
         }
         let mut name = String::new();
         let _ = a.names.resolve_into(symbol_from_id(callee.a), inout name);
-        if starts(in name.as_str(), in WIDEN_PREFIX) && list_len(in a, e.c) == 1 {
+        if widening_intrinsic(in a, callee.a, in name.as_str()) && list_len(in a, e.c) == 1 {
             let arg = match a.args.at(w(list_at(in a, e.c, 0))) {
                 Option::Some(v) => v,
                 Option::None => return false,
@@ -555,6 +590,7 @@ fn respects_in(
             || spells(in a, callee.a, in WRAP_SUB_FN)
             || spells(in a, callee.a, in WRAP_MUL_FN))
             && list_len(in a, e.c) == RELATION_ARITY
+            && !user_function(in a, callee.a)
         {
             let lhs = match a.args.at(w(list_at(in a, e.c, 0))) {
                 Option::Some(v) => v,
@@ -582,6 +618,9 @@ fn respects_in(
             && self_representative(in a, expr_at(in a, target.a), in locals)
         {
             if let Option::Some(is_projected) = projected_field(in a, r, target.b) {
+                if !is_projected && writes_projected(in a, ctx, e.c, in locals) {
+                    return false;
+                }
                 return respects_in(in a, ctx, e.c, false, !is_projected, in locals);
             }
         }
@@ -603,6 +642,80 @@ fn respects_in(
         let related = replacement && congruent_op(in a, r, e.a);
         return respects_in(in a, ctx, e.b, related, allow_hidden, in locals)
             && respects_in(in a, ctx, e.c, related, allow_hidden, in locals);
+    }
+    false
+}
+
+// Whether evaluating `id` writes observable state of `self`: the whole
+// representation or a projected field. Code that may read hidden state must not,
+// or a hidden branch could pick which public write happens. Kinds that
+// `respects_in` refuses anyway write nothing here.
+fn writes_projected(in a: Ast, ctx: ProofCtx, id: u32, in locals: ChunkSeq[LocalCert]) -> bool {
+    if id == none() {
+        return false;
+    }
+    let e = expr_at(in a, id);
+    if e.kind == EX_ASSIGN {
+        let target = expr_at(in a, e.b);
+        if target.kind == EX_FIELD
+            && self_representative(in a, expr_at(in a, target.a), in locals)
+        {
+            if let Option::Some(is_projected) = projected_field(in a, ctx.relation, target.b) {
+                return is_projected || writes_projected(in a, ctx, e.c, in locals);
+            }
+        }
+        return true;
+    }
+    if e.kind == EX_BLOCK {
+        for i in 0..list_len(in a, e.a) {
+            let Option::Some(st) = a.stmts.at(w(list_at(in a, e.a, i))) else {
+                return true;
+            };
+            if writes_projected(in a, ctx, st.value, in locals) {
+                return true;
+            }
+        }
+        return writes_projected(in a, ctx, e.b, in locals);
+    }
+    if e.kind == EX_IF {
+        return writes_projected(in a, ctx, e.a, in locals)
+            || writes_projected(in a, ctx, e.b, in locals)
+            || writes_projected(in a, ctx, e.c, in locals);
+    }
+    if e.kind == EX_BINARY {
+        return writes_projected(in a, ctx, e.b, in locals)
+            || writes_projected(in a, ctx, e.c, in locals);
+    }
+    if e.kind == EX_UNARY {
+        return writes_projected(in a, ctx, e.b, in locals);
+    }
+    if e.kind == EX_TUPLE {
+        for i in 0..list_len(in a, e.a) {
+            if writes_projected(in a, ctx, list_at(in a, e.a, i), in locals) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if e.kind == EX_STRUCT {
+        for i in 0..(list_len(in a, e.b) / SINGLE_FIELD_WORDS) {
+            let item = list_at(in a, e.b, inc(i *% SINGLE_FIELD_WORDS));
+            if writes_projected(in a, ctx, item, in locals) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if e.kind == EX_CALL {
+        for i in 0..list_len(in a, e.c) {
+            let Option::Some(arg) = a.args.at(w(list_at(in a, e.c, i))) else {
+                return true;
+            };
+            if writes_projected(in a, ctx, arg.expr, in locals) {
+                return true;
+            }
+        }
+        return false;
     }
     false
 }

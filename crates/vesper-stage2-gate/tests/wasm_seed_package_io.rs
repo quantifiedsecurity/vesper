@@ -4156,6 +4156,43 @@ pub fn main() -> u64 { 42 }
                 .to_owned(),
             ),
             (
+                "quotient-hidden-branch-write",
+                r#"
+copy struct ListRepr { length: u64, capacity: u64 }
+fn same_len(in a: ListRepr, in b: ListRepr) -> bool { a.length == b.length }
+copy quotient ListView = repr ListRepr modulo same_len {
+    @respects pub fn reset(inout self) -> u64 {
+        let ignored = if self.repr.capacity == 0u64 {
+            self.repr.length = 0u64;
+            0u64
+        } else {
+            self.repr.length = 1u64;
+            0u64
+        };
+        0u64
+    }
+}
+pub fn main() -> u64 { 42 }
+"#
+                .to_owned(),
+            ),
+            (
+                "quotient-widen-helper",
+                r#"
+copy struct ListRepr { length: u64, capacity: u64 }
+fn same_len(in a: ListRepr, in b: ListRepr) -> bool { a.length == b.length }
+fn widen_probe(x: u64) -> u64 eff [Emit[u64]] { Emit::emit(x); 0u64 }
+copy quotient ListView = repr ListRepr modulo same_len {
+    @respects pub fn probe(in self) -> u64 eff [Emit[u64]] {
+        let ignored = widen_probe(self.repr.capacity);
+        0u64
+    }
+}
+pub fn main() -> u64 { 42 }
+"#
+                .to_owned(),
+            ),
+            (
                 "quotient-forge",
                 QUOTIENT.replace("Key::make(42)", "Key { repr: 42 }"),
             ),
