@@ -225,8 +225,10 @@ ones above. `refine_surface.ves` runs on a clone before the refinement gate:
   through a path such as `w.p.hi = n`) proves the new value against the
   field's predicate. The prover tracks no declared type for a place, so the
   field is found by its name: a name that several structs share, one of them
-  with a predicate, declines. Passing a field as an `inout` argument still
-  declines in a module that has a refined field.
+  with a predicate, declines. A field passed as an `inout` or `out` argument
+  (`step(inout c.a)`) is proved the same way: the value the callee hands back
+  satisfies the callee's own postcondition, and that must imply the field's
+  predicate.
 - An integer literal pattern (`x: u8 is 5`, `i8 is -3`) is the predicate
   `v == 5`. Boolean, constructor and or-patterns stay unsupported.
 

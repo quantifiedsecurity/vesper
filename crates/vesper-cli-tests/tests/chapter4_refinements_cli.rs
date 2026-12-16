@@ -599,3 +599,40 @@ fn field_names_shared_with_a_refined_field_are_declined_on_assignment() {
         "{codes:?}"
     );
 }
+
+#[test]
+fn fields_passed_as_inout_arguments_must_come_back_in_range() {
+    let cell = |callee: &str, call: &str| {
+        format!(
+            "struct Cell {{ a: u8 is 1..=9, b: u8 }}
+            {callee}
+            fn main() -> u8 {{
+                let mut c = Cell {{ a: 4, b: 5 }};
+                {call};
+                c.a +% c.b
+            }}"
+        )
+    };
+    // The callee's own refinement keeps the field in range.
+    let kept = cell(
+        "fn step(inout x: u8 is 1..=9) { x = 3; }",
+        "step(inout c.a)",
+    );
+    accept(&kept);
+    runs_to(&kept, "8");
+    // An unrefined callee may leave anything in a refined field.
+    reject(&cell(
+        "fn clobber(inout x: u8) { x = 0; }",
+        "clobber(inout c.a)",
+    ));
+    // A field with no predicate takes any value.
+    accept(&cell(
+        "fn clobber(inout x: u8) { x = 0; }",
+        "clobber(inout c.b)",
+    ));
+    // A field that comes back with a promise that is too weak.
+    reject(&cell(
+        "fn loose(inout x: u8 is 0..=20) { x = 15; }",
+        "loose(inout c.a)",
+    ));
+}
