@@ -325,7 +325,21 @@ applies to the prelude's `parallel_for` and to no function the program
 declares, whatever its name and generics. A local binding of the callee's
 name shadows a function. A `compare_exchange` whose `Result` is dropped (an
 expression statement or `let _ = ..;`) is stepped; a used `Result` is not a
-value this pass models yet, and the program declines.
+value this pass models yet, and the program declines. An annotated
+`let _: T = ..;` is a binding like any other, so it declines too.
+
+Two rules keep a call honest about the cells it lends. Every argument runs
+before any precondition is checked, so a lent place is read again after the
+last argument: a later argument may have written the cell. A worker's
+precondition is checked only where the worker's index is below the count, so
+a body that needs `j < 10` accepts `parallel_for(in data, 10, body)`, rejects
+a count of 20, and is not checked at all for a count of zero.
+
+A package reaches the prover as a merged module, so the prover reads the
+merged encoding: the `..base` slot of a struct literal is `none()` when
+absent and a field expression's receiver pass is 0 when the source spelled
+none. `Pulse::scope` is matched by name before any function lookup, because
+a package that depends on `@vesper-std/core` carries the declaration too.
 
 Not covered: payloads reached through `Box`, enums and pointer fields, linear
 payloads, and `into_inner`. The proof pass has no enum, `match` or `Box`

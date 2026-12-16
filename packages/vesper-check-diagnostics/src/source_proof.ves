@@ -146,6 +146,8 @@ const PARALLEL_FOR_ARGS: u64 = 3;
 const PARALLEL_FOR_DATA: u64 = 0;
 const PARALLEL_FOR_COUNT: u64 = 1;
 const PARALLEL_FOR_BODY: u64 = 2;
+// The index is the worker's second parameter, after the data.
+const WORKER_INDEX: u64 = 1;
 const WORKER_PARAMS: u64 = 2;
 const CELL_ORDER_ARGS: u64 = 1;
 // `compare_exchange(current, new, success, failure)`.
@@ -1961,9 +1963,15 @@ fn read_content(in p: Prover, v: Val) -> Val {
     v
 }
 
+// A product nested past the traversal's depth is not searched, so it is
+// answered as holding a cell: the caller then declines instead of leaving a
+// deep cell exclusive across a sharing boundary.
 fn has_cell(in p: Prover, v: Val, depth: u64) -> bool {
-    if v.kind != V_PRODUCT || depth >= PRODUCT_DEPTH {
+    if v.kind != V_PRODUCT {
         return false;
+    }
+    if depth >= PRODUCT_DEPTH {
+        return true;
     }
     if is_cell(in p, v) {
         return true;
@@ -1987,6 +1995,9 @@ fn has_cell(in p: Prover, v: Val, depth: u64) -> bool {
 fn contend(inout p: Prover, v: Val, depth: u64) -> Val {
     if !has_cell(in p, v, depth) {
         return v;
+    }
+    if depth >= PRODUCT_DEPTH {
+        return unknown();
     }
     if is_cell(in p, v) {
         // Its content is already unknowable: no read ever uses the old term.
@@ -2628,9 +2639,14 @@ fn return_value(
 }
 
 // A statement that calls `compare_exchange` and drops its `Result`: an
-// expression statement or `let _ = ..;`.
+// expression statement or `let _ = ..;`. An annotated wildcard names a type
+// the `Result` would have to satisfy, so it is not a dropped result.
 fn dropped_exchange(in a: Ast, stmt: StmtNode) -> bool {
-    if stmt.kind == STMT_LET && (stmt.mutable || pat_at(in a, stmt.pat).kind != PAT_WILD) {
+    if stmt.kind == STMT_LET
+        && (stmt.mutable
+            || pat_at(in a, stmt.pat).kind != PAT_WILD
+            || type_at(in a, stmt.ty).kind != INFERRED_TYPE)
+    {
         return false;
     }
     if stmt.value == none() {
@@ -3385,6 +3401,11 @@ fn call_modelled(
     if lookup(in fr.locals, callee.a) != fr.locals.len() {
         return unknown();
     }
+    // The standard library's scope is modelled whether or not its source is
+    // part of the module (a package that depends on std core carries it).
+    if named(in a, callee.a, in PULSE_SCOPE) {
+        return scope_call(in a, inout p, inout fr, in entry, e, depth);
+    }
     let mut target: Option[FnNode] = Option::None;
     let mut at = 0u64;
     let mut matches = 0u64;
@@ -3411,9 +3432,6 @@ fn call_modelled(
             // `parallel_for` that no function of the module declares is it.
             if named(in a, callee.a, in PARALLEL_FOR) {
                 return worker_call(in a, inout p, inout fr, in entry, e, depth);
-            }
-            if named(in a, callee.a, in PULSE_SCOPE) {
-                return scope_call(in a, inout p, inout fr, in entry, e, depth);
             }
             return builtin_call(in a, inout p, inout fr, in entry, e, callee, want, depth);
         },
@@ -3482,6 +3500,25 @@ fn call_modelled(
         }
         old.push(Local { name: pm.name, val: value });
         moved.push(pm.pass == TyPass::Inout);
+    }
+    // A later argument may have written a cell that an earlier one lends, so
+    // each lent place is read again once every argument has run.
+    for i in 0..count {
+        let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i))) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        let held = old.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
+        if arg.pass == TyPass::In && has_cell(in p, held.val, 0) {
+            let current = read_place(in a, in p, in fr, arg.expr);
+            if current.kind == V_UNKNOWN || current.kind != held.val.kind {
+                return unknown();
+            }
+            let renewed = Local { name: held.name, val: current };
+            if !old.try_set(i, renewed) {
+                return unknown();
+            }
+        }
     }
     // Every precondition sees the same snapshot of the arguments.
     for i in 0..count {
@@ -3589,6 +3626,11 @@ fn call_modelled(
                 {
                     return unknown();
                 }
+                // The callee may have written through the view: a parameter
+                // that owes a postcondition has been written.
+                if post_slot(in p, index) {
+                    p.dirty = true;
+                }
             }
         }
     }
@@ -3635,6 +3677,14 @@ fn cell_new(
         return unknown();
     }
     cell_of(inout p, content, CELL_LABEL)
+}
+
+// A field expression's receiver pass: `none()` when the lowering saw none,
+// 0 once a package merge copied the node (the Rust AST's spelling of it).
+const RECEIVER_PASS_DEFAULT: u32 = 0;
+
+fn explicit_receiver_pass(callee: ExprNode) -> bool {
+    callee.c != none() && callee.c != RECEIVER_PASS_DEFAULT
 }
 
 fn cell_op(in a: Ast, sym: u32) -> u64 {
@@ -3705,7 +3755,7 @@ fn cell_method(
     } else {
         CELL_ORDER_ARGS +% 1
     };
-    if op == OP_NONE || count != operands || callee.c != none() {
+    if op == OP_NONE || count != operands || explicit_receiver_pass(callee) {
         return unknown();
     }
     let mut steps = ChunkSeq::new[Step]();
@@ -3827,6 +3877,11 @@ fn cell_method(
     let stored = Local { name: holder.name, val: whole };
     if whole.kind == V_UNKNOWN || !fr.locals.try_set(index, stored) {
         return unknown();
+    }
+    // A write to a parameter that owes a postcondition is a write like any
+    // other: the aborting paths after it are no longer droppable.
+    if post_slot(in p, index) {
+        p.dirty = true;
     }
     if op == OP_STORE {
         return unit();
@@ -4011,7 +4066,7 @@ fn worker_call(
         return unknown();
     }
     let word = shape(KIND_UNSIGNED, DOUBLE_BITS);
-    let _ = evaluate(in a, inout p, inout fr, in entry, times.expr, word, depth);
+    let count = evaluate(in a, inout p, inout fr, in entry, times.expr, word, depth);
     if p.declined {
         return unknown();
     }
@@ -4040,6 +4095,22 @@ fn worker_call(
         }
         old.push(Local { name: pm.name, val: value });
     }
+    // The builtin runs the body for the indices below the count only: a
+    // worker's contract is checked on those paths, and on none when the
+    // count is zero.
+    let index = old.try_get(WORKER_INDEX).unwrap_or(Local { name: none(), val: unknown() }).val;
+    let below = apply(inout p, Op::TermLt, index, count, fr.reach);
+    let guard = match term_of(in p, below) {
+        Option::Some(t) => t.bits.try_get(0),
+        Option::None => Option::None,
+    };
+    let reach = match guard {
+        Option::Some(w) => match lit_and(inout p.ctx, fr.reach, w) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        },
+        Option::None => return unknown(),
+    };
     for i in 0..WORKER_PARAMS {
         let pm = match a.params.get(idx_from_raw[ParamNode](list_at(in a, body.params, i))) {
             Option::Some(v) => v,
@@ -4051,9 +4122,14 @@ fn worker_call(
         }
         if pre.state == PRED_OK {
             let value = old.try_get(i).unwrap_or(Local { name: none(), val: unknown() }).val;
-            if !check(in a, inout p, fr.reach, in pre, value, in old, e.start, e.end) {
+            if !check(in a, inout p, reach, in pre, value, in old, e.start, e.end) {
                 return unknown();
             }
+        }
+        // A refined `Option` payload is an obligation too.
+        let held = old.try_get(i).unwrap_or(Local { name: none(), val: unknown() }).val;
+        if !check_option(in a, inout p, reach, held, before(in a, pm.ty), in old, e.start, e.end) {
+            return unknown();
         }
     }
     contend_frame(inout p, inout fr);

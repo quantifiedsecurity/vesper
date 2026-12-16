@@ -12,7 +12,7 @@ use std::{fs, path::PathBuf};
 const FIXTURE_DIR: &str = "tests/accept/contend_strip";
 
 /// The number of programs in it. A lost file fails the count.
-const FIXTURE_COUNT: usize = 8;
+const FIXTURE_COUNT: usize = 9;
 
 fn fixtures() -> Vec<PathBuf> {
     let dir = support::repo_root().join(FIXTURE_DIR);
@@ -61,7 +61,7 @@ const DECLINE_DIR: &str = "tests/decline/contend_strip";
 const DECLINE_REASON: &str = "source-contracts";
 
 #[test]
-fn a_program_defined_worker_function_has_no_model() {
+fn programs_the_model_does_not_cover_stay_undecided() {
     let dir = support::repo_root().join(DECLINE_DIR);
     let mut seen = 0;
     for entry in fs::read_dir(&dir).unwrap() {
@@ -82,5 +82,60 @@ fn a_program_defined_worker_function_has_no_model() {
             path.display()
         );
     }
-    assert_eq!(seen, 1, "fixtures lost or added");
+    assert_eq!(seen, 5, "fixtures lost or added");
+}
+
+/// Package sources, relative to the repository root. `Pulse::scope` comes from
+/// `@vesper-std/core`, so these run as packages that depend on it.
+const PACKAGE_DIR: &str = "tests/package/contend_strip";
+
+/// The refinement failure the reject package must report.
+const REFINEMENT_CODE: &str = "E1599";
+
+/// Run one package source: a manifest that depends on the repository's std
+/// core, and the file as its `main.ves`.
+fn check_package(file: &str) -> (bool, String) {
+    let root = support::repo_root();
+    let dir = std::env::temp_dir().join(format!(
+        "vesper-contend-strip-{}-{file}",
+        std::process::id()
+    ));
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Loom.toml"),
+        format!(
+            "[package]\nname = \"@probe/contend-strip\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\
+             capability_ceiling = [\"Fail\", \"Alloc\"]\n\n[dependencies]\n\
+             \"@vesper-std/core\" = {{ version = \"^0.1\", path = \"{}\" }}\n",
+            root.join("packages/vesper-std/core")
+                .to_string_lossy()
+                .replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    fs::copy(
+        root.join(PACKAGE_DIR).join(format!("{file}.ves")),
+        dir.join("src/main.ves"),
+    )
+    .unwrap();
+    let out = support::vesper().arg("check").arg(&dir).output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+    (out.status.success(), text)
+}
+
+#[test]
+fn a_scope_keeps_the_fact_no_child_can_write() {
+    let (ok, text) = check_package("scope_keeps_the_immutable_fact");
+    assert!(ok, "{text}");
+}
+
+#[test]
+fn a_scope_forgets_the_content_of_a_cell_its_children_write() {
+    let (ok, text) = check_package("scope_forgets_the_cells");
+    assert!(!ok && text.contains(REFINEMENT_CODE), "{text}");
 }

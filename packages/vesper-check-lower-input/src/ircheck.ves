@@ -20,7 +20,8 @@ use @vesper/ast::{Ast};
 use @vesper/check-core-typing::exprs::{
     Ck, LENT_BODY_END, LENT_BODY_PARAMS, LENT_BODY_START, LENT_BODY_WORDS, actual_arg
 };
-use @vesper/check-data::names::{Names, OUT_INITIALIZE};
+use @vesper/check-data::names::{Names, OUT_INITIALIZE, PULSE_ARMS, PULSE_SCOPE};
+use @vesper/place-ir-lower::ast::{X_BLOCK, X_CALL, X_NAME, X_TUPLE};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, substitute_row, vars_new};
 use @vesper/place-ir::codes::{PoolKind};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
@@ -79,6 +80,18 @@ const F_NEVER: u64 = 16;
 // match binds `inout` (`F_VIEW_IN` and `F_VIEW_INOUT` of @vesper/ir-check).
 const F_VIEW_IN: u64 = 32;
 const F_VIEW_INOUT: u64 = 64;
+// The two child calls of the standard library's `Pulse::scope`, whose joint
+// ownership `check::apply` verifies at every direct application
+// (`F_PULSE_LEFT` and `F_PULSE_RIGHT` of @vesper/ir-check).
+// The arms of `Pulse::scope` and the layout of the span record kept for each:
+// its start word, then its end word.
+const PULSE_LEFT_ARM: u64 = 0;
+const PULSE_RIGHT_ARM: u64 = 1;
+const SPAN_START: u64 = 0;
+const SPAN_END: u64 = 1;
+const SPAN_WORDS: u64 = 2;
+const F_PULSE_LEFT: u64 = 128;
+const F_PULSE_RIGHT: u64 = 256;
 // Core typing's pass words in its element view table (`P_IN`, `P_INOUT`).
 const VIEW_PASS_IN: u64 = 0;
 // A row of that table: span start, span end, pass.
@@ -1057,6 +1070,63 @@ fn lent_captures(
     0
 }
 
+// The spans of the two child calls of `f` when it is the standard library's
+// `Pulse::scope` (`atomics::pulse_pair` and `checked_pulse_sites`): a body
+// that is only `(first(), second())` over its two `in` parameters.
+fn pulse_children(in l: L, f: FnRow) -> Option[(u64, u64, u64, u64)] {
+    if !l.ctx.names.has_prefix(f.name, in PULSE_SCOPE.as_bytes()) {
+        return Option::None;
+    }
+    let mut index: u64 = 0;
+    while index < l.ast.fns.len() && l.ast.function(index).name != f.name {
+        index = inc(index);
+    }
+    if index >= l.ast.fns.len() {
+        return Option::None;
+    }
+    let g = l.ast.function(index);
+    if g.param_count != PULSE_ARMS || !g.has_body {
+        return Option::None;
+    }
+    let block = l.ast.ex(g.body);
+    if block.kind != X_BLOCK || block.n != 0 || block.b == NONE64 {
+        return Option::None;
+    }
+    let pair = l.ast.ex(block.b);
+    if pair.kind != X_TUPLE || pair.n != PULSE_ARMS {
+        return Option::None;
+    }
+    let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..PULSE_ARMS {
+        let child = l.ast.ex(l.ast.x(add(pair.a, k)));
+        if child.kind != X_CALL || child.n != 0 {
+            return Option::None;
+        }
+        let callee = l.ast.ex(child.a);
+        let param = l.ast.param(add(g.param_start, k));
+        if callee.kind != X_NAME || callee.a != widen_u64(param.name) {
+            return Option::None;
+        }
+        spans.push(child.s0);
+        spans.push(child.s1);
+    }
+    let left = PULSE_LEFT_ARM;
+    let right = PULSE_RIGHT_ARM;
+    Option::Some(
+        (
+            span_word(in spans, left, SPAN_START),
+            span_word(in spans, left, SPAN_END),
+            span_word(in spans, right, SPAN_START),
+            span_word(in spans, right, SPAN_END)
+        )
+    )
+}
+
+// One word of the span record that `pulse_children` keeps per arm.
+fn span_word(in spans: ChunkSeq[u64], arm: u64, field: u64) -> u64 {
+    u64_at(in spans, add(arm *% SPAN_WORDS, field))
+}
+
 // One function (`ir_body`'s loop body).
 fn function(
     inout l: L,
@@ -1072,6 +1142,7 @@ fn function(
     inout body: IrBody
 ) {
     let f = l.program.function(fi);
+    let pulse = pulse_children(in l, f);
     let mut pos = f.ha;
     let np = l.program.op(pos);
     pos = inc(pos);
@@ -1166,6 +1237,14 @@ fn function(
                     flags = flags | F_VIEW_IN;
                 } else if pass != NO_VIEW {
                     flags = flags | F_VIEW_INOUT;
+                }
+            }
+            if let Option::Some((l0, l1, r0, r1)) = pulse {
+                if i.s0 == l0 && i.s1 == l1 {
+                    flags = flags | F_PULSE_LEFT;
+                }
+                if i.s0 == r0 && i.s1 == r1 {
+                    flags = flags | F_PULSE_RIGHT;
                 }
             }
             if i.op == Op::Call {

@@ -78,7 +78,7 @@ pub fn handle_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     }
     let row = ck.ctx.types.row(ck.ctx.types.node(outgoing).r2);
     if row.tail != 0 {
-        mark_unknown(inout ck);
+        observe_tail(inout ck, row.tail);
     }
     for i in 0..w(row.n) {
         let eff = ck.ctx.types.effect_at(add(w(row.a), i));
@@ -190,7 +190,7 @@ fn outgoing_row(inout ck: Ck) -> u32 {
         }
         effs.push(EffNode { label: inst.label, name: inst.name, a: arg_start, n: inst.arg_count });
     }
-    let row = ck.ctx.types.mk_row(in effs, in args, 0);
+    let row = ck.ctx.types.mk_row(in effs, in args, top.tail);
     row_type(inout ck, row)
 }
 
@@ -242,12 +242,37 @@ fn text_cmp(in ck: Ck, a: u32, b: u32) -> i64 {
     }
 }
 
+// The innermost handler's body left a row variable open: it joins the
+// observed effects as their tail.
+pub fn observe_tail(inout ck: Ck, tail: u32) {
+    let top = ck.handler_obs.len() -% 1;
+    match ck.handler_obs.try_get(top) {
+        Option::Some(h) => {
+            if h.tail == 0 {
+                let marked = HandlerObs {
+                    obs_start: h.obs_start,
+                    depth: h.depth,
+                    unknown: h.unknown,
+                    tail: tail
+                };
+                let ok = ck.handler_obs.try_set(top, marked);
+            }
+        },
+        Option::None => {},
+    }
+}
+
 // The innermost handler's observed effects are incomplete.
 pub fn mark_unknown(inout ck: Ck) {
     let top = wrapping_sub(ck.handler_obs.len(), 1);
     match ck.handler_obs.try_get(top) {
         Option::Some(h) => {
-            let marked = HandlerObs { obs_start: h.obs_start, depth: h.depth, unknown: true };
+            let marked = HandlerObs {
+                obs_start: h.obs_start,
+                depth: h.depth,
+                unknown: true,
+                tail: h.tail
+            };
             let ok = ck.handler_obs.try_set(top, marked);
         },
         Option::None => {},
@@ -278,9 +303,11 @@ fn resume_row(inout ck: Ck, inferred: u32) -> u32 {
         Option::None => return NONE32,
     };
     let row = ck.ctx.types.row(ck.ctx.types.node(inferred).r2);
-    if top.unknown || row.tail != 0 {
+    if top.unknown {
         return NONE32;
     }
+    // `union_effects`: the observed tail, else the previous round's.
+    let tail = if top.tail != 0 { top.tail } else { row.tail };
     let mut order: ChunkSeq[Inst] = ChunkSeq::new[Inst]();
     for i in top.obs_start..ck.handler_observed.len() {
         match ck.handler_observed.try_get(i) {
@@ -318,7 +345,7 @@ fn resume_row(inout ck: Ck, inferred: u32) -> u32 {
         }
         effs.push(EffNode { label: inst.label, name: inst.name, a: arg_start, n: inst.arg_count });
     }
-    ck.ctx.types.mk_row(in effs, in args, 0)
+    ck.ctx.types.mk_row(in effs, in args, tail)
 }
 
 fn scalar_word(in ck: Ck, ty: u32) -> bool {
@@ -441,7 +468,8 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     ck.handler_obs.push(HandlerObs {
         obs_start: ck.handler_observed.len(),
         depth: ck.frames.len(),
-        unknown: false
+        unknown: false,
+        tail: 0
     });
     let scalar_state = ck.verification_scalar_handlers && scalar_word(in ck, state_ty);
     let blocks_return = (region && !ck.verification_region_returns)

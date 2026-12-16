@@ -51,7 +51,7 @@ use self::report::{
     escape_error, fail, literal_range, mismatch, reported
 };
 use self::handler_groups::{assign_group};
-use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
+use self::handlers::{handle_expr, mark_unknown, observe_tail, rows_differ, write_rows};
 use self::unhandled::{
     callee_rows_unported, cannot_infer_row, declared_effect_rows, closure_observed, failure_here,
     open_row, resolved, undeclared, unhandled, unhandled_at, unported_argument
@@ -550,6 +550,9 @@ pub copy struct HandlerObs {
     obs_start: u64,
     depth: u64,
     unknown: bool,
+    // The row variable the handled body's calls left open (`union_effects`
+    // keeps the first), or 0.
+    tail: u32,
 }
 
 // One effect instance of a row: its name and type arguments.
@@ -1353,7 +1356,8 @@ fn handler_obs_rows_clone(in rows: ChunkSeq[HandlerObs]) -> ChunkSeq[HandlerObs]
                 copy.push(HandlerObs {
                     obs_start: r.obs_start,
                     depth: r.depth,
-                    unknown: r.unknown
+                    unknown: r.unknown,
+                    tail: r.tail
                 }),
             Option::None => {},
         }
@@ -8152,9 +8156,14 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 ck.skip = true;
                 return hole;
             }
-            // A row variable's instances leave the handler's effects
-            // unknown.
-            mark_unknown(inout ck);
+            // The checked function's own row variable stays open in the
+            // handler's effects (`Checker::apply` observes the tail); any
+            // other row variable's instances leave them unknown.
+            if row.tail == ck.fsig(ck.current).row_tail {
+                observe_tail(inout ck, row.tail);
+            } else {
+                mark_unknown(inout ck);
+            }
         }
         // Outside a closure and a handler the result's latent labels are
         // renamed to the capabilities the effects resolve to
