@@ -91,6 +91,12 @@ fn reject(source: &str) {
     );
 }
 
+/// The program is not accepted: rejected, or outside what the walk follows.
+fn not_accepted(source: &str) {
+    let (ok, _) = Source::new(source).codes();
+    assert!(!ok, "{source}");
+}
+
 /// The checker answers neither way: the shape is outside the walk.
 fn declines(source: &str) {
     let out = support::vesper()
@@ -265,4 +271,187 @@ fn f[T, @n: u32](inout c: C[T, @n] ~> C[T, @(n + 1)]) {}
 fn main() -> u64 { 0 }
 ",
     );
+}
+
+#[test]
+fn generic_index_arguments_are_read_off_the_states() {
+    let inferred = format!(
+        "{PRELUDE}fn twice[@slot: u32, @n: u32](inout s: Stats[@slot, @n] ~> Stats[@slot, @(n + 2)]) {{
+    bump(inout s);
+    bump(inout s);
+}}
+fn at_three(inout s: Stats[@7, @3]) {{ s.pkts = s.pkts +% 10; }}
+fn main() -> u64 {{
+    let mut s: Stats[@7, @0] = Stats {{ pkts: 0 }};
+    twice(inout s);
+    bump(inout s);
+    at_three(inout s);
+    s.pkts
+}}
+"
+    );
+    accept(&inferred);
+    runs_to(&inferred, "13");
+    // One more bump leaves state 4.
+    reject(&inferred.replace(
+        "    at_three(inout s);\n    s.pkts",
+        "    at_three(inout s);\n    bump(inout s);\n    at_three(inout s);\n    s.pkts",
+    ));
+}
+
+#[test]
+fn explicit_arguments_may_be_sums() {
+    accept(&program(
+        "    bump[@7, @(0 + 0)](inout s);
+    bump[@7, @(0 + 1)](inout s);
+    at_two(inout s);",
+    ));
+    reject(&program("    bump[@7, @(0 + 1)](inout s);"));
+}
+
+const JOINS: &str = "struct Stats[@slot: u32, @n: u32] { pkts: u64 }
+fn bump[@slot: u32, @n: u32](inout s: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]) {
+    s.pkts = s.pkts +% 1;
+}
+fn keep[@slot: u32, @n: u32](inout s: Stats[@slot, @n]) { s.pkts = s.pkts +% 100; }
+fn at_one(inout s: Stats[@7, @1]) { s.pkts = s.pkts +% 10; }
+fn at_two(inout s: Stats[@7, @2]) { s.pkts = s.pkts +% 10; }
+";
+
+fn joined(body: &str) -> String {
+    format!(
+        "{JOINS}fn main() -> u64 {{\n    let mut s: Stats[@7, @0] = Stats {{ pkts: 0 }};\n    let c: u64 = 1;\n{body}\n    s.pkts\n}}\n"
+    )
+}
+
+#[test]
+fn branches_and_loops_join_when_the_states_agree() {
+    // Both arms advance once.
+    let both = joined(
+        "    if c == 1 {
+        bump(inout s);
+    } else {
+        bump(inout s);
+    }
+    at_one(inout s);",
+    );
+    accept(&both);
+    runs_to(&both, "11");
+    // A branch that leaves the state alone.
+    accept(&joined(
+        "    bump(inout s);
+    if c == 1 {
+        keep(inout s);
+    }
+    at_one(inout s);",
+    ));
+    // A loop body that ends where it began.
+    accept(&joined(
+        "    for i in 0..3 {
+        keep(inout s);
+    }
+    bump(inout s);
+    at_one(inout s);",
+    ));
+}
+
+#[test]
+fn a_join_of_different_states_is_not_accepted() {
+    // Only one arm advances, so the state after is unknown.
+    not_accepted(&joined(
+        "    if c == 1 {
+        bump(inout s);
+    }
+    at_one(inout s);",
+    ));
+    not_accepted(&joined(
+        "    if c == 1 {
+        bump(inout s);
+    } else {
+        bump(inout s);
+    }
+    at_two(inout s);",
+    ));
+    // Each pass of the loop would find a different state.
+    not_accepted(&joined(
+        "    for i in 0..3 {
+        bump(inout s);
+    }",
+    ));
+}
+
+/// Calls that other index obligations ride on.
+const OBLIGATIONS: &str = "struct Stats[@slot: u32, @n: u32] { pkts: u64 }
+struct Tag[@t: u32] { x: u64 }
+fn at_one(inout s: Stats[@7, @1]) { s.pkts = s.pkts +% 10; }
+fn pass[T, @n: u32](in x: T, inout s: Stats[@7, @n] ~> Stats[@7, @(n + 1)]) {
+    s.pkts = s.pkts +% 1;
+}
+fn extra[@slot: u32, @n: u32, @e: u8](
+    inout s: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]
+) {
+    s.pkts = s.pkts +% 1;
+}
+fn tagged[@n: u32](inout s: Stats[@7, @n] ~> Stats[@7, @(n + 1)], in t: Tag[@n]) {
+    s.pkts = s.pkts +% 1;
+}
+fn scan() -> u64 {
+    let mut t: u64 = 0;
+    for i in 0..3 {
+        break;
+    }
+    t
+}
+";
+
+fn obligations(body: &str) -> String {
+    format!(
+        "{OBLIGATIONS}fn main() -> u64 {{\n    let mut s: Stats[@7, @0] = Stats {{ pkts: 0 }};\n{body}\n    s.pkts\n}}\n"
+    )
+}
+
+#[test]
+fn a_loop_elsewhere_does_not_stop_the_walk() {
+    // `scan` leaves its loop early but follows no stateful local.
+    let source = obligations(
+        "    extra[@7, @0, @5](inout s);
+    at_one(inout s);
+    let n = scan();",
+    );
+    accept(&source);
+    runs_to(&source, "11");
+}
+
+#[test]
+fn ordinary_type_arguments_are_left_alone() {
+    let source = obligations(
+        "    pass[u64, @0](5, inout s);
+    at_one(inout s);",
+    );
+    accept(&source);
+    runs_to(&source, "11");
+}
+
+#[test]
+fn written_indices_are_validated_before_they_are_erased() {
+    // `@e: u8` takes no 999.
+    reject(&obligations(
+        "    extra[@7, @0, @999](inout s);
+    at_one(inout s);",
+    ));
+}
+
+#[test]
+fn binders_used_by_other_indexed_types_are_not_erased() {
+    // `Tag[@n]` shares the binder, so the call is not followed.
+    not_accepted(&obligations(
+        "    let t: Tag[@0] = Tag { x: 0 };
+    tagged[@0](inout s, in t);
+    at_one(inout s);",
+    ));
+    not_accepted(&obligations(
+        "    let t: Tag[@7] = Tag { x: 0 };
+    tagged[@0](inout s, in t);
+    at_one(inout s);",
+    ));
 }
