@@ -264,7 +264,7 @@ the manuscript does not say how it relates to runtime fields, so nothing ties
 in the same state, an absent `else` ends in the state before) and `for` (the
 body must end in the state it began in and may not `break`, `continue`, `?` or
 `return`). A mention of the local anywhere the walk does not account for (a
-`match`, a `while` or `loop`, a closure, a method receiver, a bare use, a
+`match`, a `while` or `loop`, a closure, a bare use, a
 return), a stateful type written anywhere but a
 parameter or a `let` annotation, or an argument that is not a term the walk can
 add, leaves the module undecided and it declines as it did before. Once the
@@ -273,9 +273,15 @@ becomes its pre type and each such call's generic arguments become `@0`
 (written or not), so the ordinary index and mode gates, `run`, `emit` and
 `build` see plain types.
 
-Methods (`s.record()`) are not followed: index generics on a method are not
-supported by the checker at all today, with or without `~>` (the binders are
-owned by `Type::method`, which the gates do not look up).
+Methods are followed too. A method of an `impl` without generics of its own
+may declare index binders and `~>` on `self`; `s.record()` on a followed local
+checks the receiver against the method's pre state like any argument and moves
+it to the post state, with the binders read off the state or written out
+(`s.record[@7, @0]()`). The checker's own index lookups do not handle binders
+on methods (they are owned by `Type::method`, which the gates do not look up),
+so erasure removes a followed type's method binders and their bounds together
+with the indices, as it does for the types. A method call on a receiver the
+walk does not follow may not write index arguments of such a method.
 
 ## Sharing boundaries and atomic cells (#8148)
 
