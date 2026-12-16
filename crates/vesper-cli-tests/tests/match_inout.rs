@@ -328,3 +328,33 @@ fn main() -> u64 {
         15,
     );
 }
+
+/// An owned mutable local is borrowed by `match inout`, not moved: it is
+/// usable after the match, and a move before or after it is still a move.
+#[test]
+fn an_owned_local_is_borrowed_by_the_match() {
+    runs(
+        r#"affine struct A { v: u64 }
+fn take(sink a: A) -> u64 { a.v }
+fn main() -> u64 {
+    let mut a = A { v: 1 };
+    match inout a { A { v } => { v = wrapping_add(v, 1); } };
+    match inout a { A { v } => { v = wrapping_add(v, 1); } };
+    take(sink a)
+}
+"#,
+        3,
+    );
+    rejects(
+        r#"affine struct A { v: u64 }
+fn take(sink a: A) -> u64 { a.v }
+fn main() -> u64 {
+    let mut a = A { v: 1 };
+    match inout a { A { v } => { v = 2; } };
+    let n = take(sink a);
+    wrapping_add(n, a.v)
+}
+"#,
+        "E0303",
+    );
+}
