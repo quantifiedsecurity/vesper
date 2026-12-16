@@ -113,6 +113,22 @@ pub fn blake3_new() -> Blake3 {
     with_key(iv_words(), 0)
 }
 
+// Reserve one eight-word chaining value per level. A u64 byte count
+// spans at most 2^54 chunks of 1024 bytes each.
+const TREE_LEVELS: u64 = 54;
+const CV_WORDS: u64 = 8;
+const WORD_BYTES: u64 = 4;
+const DIGEST_BYTES: u64 = CV_WORDS * WORD_BYTES;
+const PARENT_BYTES: u32 = 64;
+
+// Unkeyed hashing with all storage reserved at construction. Use
+// finalize_reset_into between messages to reuse the same buffers.
+pub fn blake3_preallocated() -> Blake3 {
+    let mut hasher = blake3_new();
+    hasher.stack = ChunkSeq::with_capacity[u32](TREE_LEVELS *% CV_WORDS);
+    hasher
+}
+
 // Read `n` little-endian words, using zero for any incomplete word.
 fn le_words(in b: Slice[u8], n: u64) -> ChunkSeq[u32] {
     let mut w: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
@@ -158,6 +174,40 @@ fn digest_of(in b: Slice[u8]) -> Digest {
 
 fn read_word(in b: Slice[u8], at: u64) -> u64 {
     b.try_read_u64_le(at).unwrap_or(0)
+}
+
+// Fold completed subtrees into the final chunk. The XOF path supplies
+// copies, while a resetting hasher can use its own compression buffers.
+fn root_state(
+    in key: Slice[u32],
+    in stack: Slice[u32],
+    chunk: u64,
+    block_len: u64,
+    initial_flags: u32,
+    flags: u32,
+    inout cv: ChunkSeq[u32],
+    inout m: ChunkSeq[u32],
+    inout words: ChunkSeq[u32]
+) -> (u32, u32) {
+    let mut counter = chunk;
+    let mut blen = wrapping_u32(block_len);
+    let mut f = initial_flags;
+    let mut top = stack.len();
+    loop {
+        if top < CV_WORDS {
+            break;
+        }
+        compress(in cv.as_slice(), in m.as_slice(), counter, blen, f, inout words.as_slice_mut());
+        let at = wrapping_sub(top, CV_WORDS);
+        m.try_copy_from(0, in stack[at..top]);
+        m.try_copy_from(CV_WORDS, in words[0..CV_WORDS]);
+        cv.try_copy_from(0, in key);
+        counter = 0;
+        blen = PARENT_BYTES;
+        f = flags | parent_flag();
+        top = at;
+    }
+    (blen, f | root_flag())
 }
 
 impl Blake3 {
@@ -275,52 +325,75 @@ impl Blake3 {
         }
     }
 
+    // Write the 32-byte digest, then start a new message in the same
+    // mode with the same key. A short destination leaves both untouched.
+    pub fn finalize_reset_into(inout self, inout dst: Slice[u8]) -> bool {
+        if dst.len() < DIGEST_BYTES {
+            return false;
+        }
+        self.load_block();
+        let initial = self.flags | self.start_flag() | chunk_end();
+        let (blen, f) = root_state(
+            in self.key.as_slice(),
+            in self.stack.as_slice(),
+            self.chunk,
+            self.block_len,
+            initial,
+            self.flags,
+            inout self.cv,
+            inout self.words,
+            inout self.r#out
+        );
+        compress(
+            in self.cv.as_slice(),
+            in self.words.as_slice(),
+            0,
+            blen,
+            f,
+            inout self.r#out.as_slice_mut()
+        );
+        for i in 0..CV_WORDS {
+            let word = self.r#out.try_get(i).unwrap_or(0);
+            dst.try_write_u32_le(i *% WORD_BYTES, word);
+        }
+        self.cv.try_copy_from(0, in self.key.as_slice());
+        self.stack.truncate(0);
+        self.chunk = 0;
+        self.blocks = 0;
+        self.block_len = 0;
+        // Do not leave the final message block in the reusable buffers.
+        self.block.try_fill(0, self.block.len(), 0);
+        self.words.try_fill(0, self.words.len(), 0);
+        self.r#out.try_fill(0, self.r#out.len(), 0);
+        true
+    }
+
     // Append `n` bytes of extendable output to `out`. The first 32 are the
     // digest; the hasher is unchanged, so more input may follow.
     pub fn finalize_xof(in self, n: u64, inout r#out: ChunkSeq[u8]) {
         let mut cv: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](8);
         cv.extend(in self.cv.as_slice());
         let mut m = le_words(in self.block.as_slice(), 16);
-        let mut counter = self.chunk;
-        let mut blen = wrapping_u32(self.block_len);
-        let mut f = self.flags | self.start_flag() | chunk_end();
         let mut words = zeros_u32(16);
-        let mut top = self.stack.len();
-        loop {
-            if top < 8 {
-                break;
-            }
-            compress(
-                in cv.as_slice(),
-                in m.as_slice(),
-                counter,
-                blen,
-                f,
-                inout words.as_slice_mut()
-            );
-            let at = wrapping_sub(top, 8);
-            m.try_copy_from(0, in self.stack[at..top]);
-            m.try_copy_from(8, in words[0..8]);
-            cv.try_copy_from(0, in self.key.as_slice());
-            counter = 0;
-            blen = 64;
-            f = self.flags | parent_flag();
-            top = at;
-        }
+        let initial = self.flags | self.start_flag() | chunk_end();
+        let (blen, f) = root_state(
+            in self.key.as_slice(),
+            in self.stack.as_slice(),
+            self.chunk,
+            self.block_len,
+            initial,
+            self.flags,
+            inout cv,
+            inout m,
+            inout words
+        );
         let mut block: u64 = 0;
         let mut done: u64 = 0;
         loop {
             if done >= n {
                 break;
             }
-            compress(
-                in cv.as_slice(),
-                in m.as_slice(),
-                block,
-                blen,
-                f | root_flag(),
-                inout words.as_slice_mut()
-            );
+            compress(in cv.as_slice(), in m.as_slice(), block, blen, f, inout words.as_slice_mut());
             let mut i: u64 = 0;
             loop {
                 if i >= 16 || done >= n {
@@ -469,7 +542,7 @@ test {
     // @case tree_merge(2049, 1025, in "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030")
     fn test_hash_vectors(count: u64, split: u64, in expected: Str) -> bool {
         let input = vector_input(count);
-        let mut stream = blake3_new();
+        let mut stream = blake3_preallocated();
         stream.update(in input[0..split]);
         if stream.count() != split {
             return false;
@@ -477,7 +550,18 @@ test {
         stream.update(in input[split..count]);
         let one_shot = blake3(in input.as_slice());
         let streamed = stream.finalize();
-        stream.count() == count
+        let mut digest = zeros_u8(DIGEST_BYTES);
+        if stream.count() != count
+            || stream.finalize_reset_into(inout digest[0..DIGEST_BYTES -% 1])
+            || stream.count() != count
+            || !stream.finalize_reset_into(inout digest.as_slice_mut())
+            || digest_of(in digest.as_slice()) != streamed
+            || stream.count() != 0
+        {
+            return false;
+        }
+        stream.update(in input[0..split]);
+        stream.finalize() == blake3(in input[0..split])
             && digest_matches(one_shot, in expected)
             && digest_matches(streamed, in expected)
     }
@@ -499,6 +583,36 @@ test {
                 digest_matches(digest, in keyed) && digest_matches(got_derived, in derived),
             Option::None => false,
         }
+    }
+
+    fn test_reset_preserves_the_hash_mode() -> bool {
+        let input = vector_input(1025);
+        let key = "whats the Elvish word for friend";
+        let context = "BLAKE3 2019-12-27 16:29:52 test vectors context";
+        let mut keyed = match blake3_new_keyed(in key.as_bytes()) {
+            Option::Some(state) => state,
+            Option::None => return false,
+        };
+        let mut derived = blake3_new_derive_key(in context);
+        let mut dst = zeros_u8(DIGEST_BYTES);
+        keyed.update(in input.as_slice());
+        derived.update(in input.as_slice());
+        let before = keyed.finalize();
+        if !keyed.finalize_reset_into(inout dst.as_slice_mut())
+            || digest_of(in dst.as_slice()) != before
+        {
+            return false;
+        }
+        let expected = derived.finalize();
+        if !derived.finalize_reset_into(inout dst.as_slice_mut())
+            || digest_of(in dst.as_slice()) != expected
+        {
+            return false;
+        }
+        keyed.update(in input[0..1]);
+        derived.update(in input[0..1]);
+        Option::Some(keyed.finalize()) == blake3_keyed(in key.as_bytes(), in input[0..1])
+            && derived.finalize() == blake3_derive_key(in context, in input[0..1])
     }
 
     // @case empty(0)

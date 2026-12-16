@@ -1,6 +1,7 @@
 // Bounded always-on flight recorder (§31.3) with overwrite-oldest semantics.
-use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper-std/hash::blake3::{Blake3, blake3_preallocated};
 use super::wire::{
+    digest_bytes,
     inout_write_bytes,
     ObligationRecord,
     decode_event_header,
@@ -79,6 +80,7 @@ pub struct FlightRecorder {
     snapshot_buf: ChunkSeq[u8],
     next_snapshot_slot: u64,
     pub next_epoch: u32,
+    hasher: Blake3,
 }
 
 fn slot_at(in s: Slice[Slot], i: u64) -> Slot {
@@ -112,7 +114,7 @@ pub fn new_recorder(config: RecorderConfig) -> Result[FlightRecorder, u32] {
     if config.max_records == 0 {
         return Result::Err(1);
     }
-    let min_payload: u64 = 32;
+    let min_payload = digest_bytes();
     if config.max_payload < min_payload || config.max_payload > 4294967295 {
         return Result::Err(1);
     }
@@ -178,6 +180,7 @@ pub fn new_recorder(config: RecorderConfig) -> Result[FlightRecorder, u32] {
         snapshot_buf: snap_buf,
         next_snapshot_slot: 0,
         next_epoch: 1,
+        hasher: blake3_preallocated(),
     })
 }
 
@@ -377,16 +380,22 @@ pub fn record_effect_digest(
     if err != 0 {
         return Result::Err(err);
     }
-    let mut digest = ChunkSeq::new[u8]();
-    digest_bytes(blake3(in outcome), inout digest);
-    append_record(
+    let slot = match reserve_record(
         inout r,
         fiber_id,
         time_ns,
         effect_id,
         op_tag | op_tag_digest(),
-        in digest.as_slice()
-    )
+        digest_bytes()
+    ) {
+        Result::Err(code) => return Result::Err(code),
+        Result::Ok(value) => value,
+    };
+    // Reservation guarantees one contiguous digest-sized destination.
+    let end = slot.payload +% digest_bytes();
+    r.hasher.update(in outcome);
+    let _ = r.hasher.finalize_reset_into(inout r.buf[slot.payload..end]);
+    Result::Ok(slot.seq)
 }
 
 pub fn record_effect_internal(

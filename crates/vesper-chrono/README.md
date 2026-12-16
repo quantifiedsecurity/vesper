@@ -233,8 +233,22 @@ The opt-in `ring::vesper` module exposes the generated recorder bindings.
 Use `new_recorder`, append with `record_effect`, and inspect `status` for
 the oldest retained sequence, eviction count and ring occupancy. Export
 requires an explicit redaction policy and key. Writes, obligation hops and
-snapshot markers fill the reserved ring slots directly. Digest calculation
-still uses temporary sequences, so allocation parity remains open.
+snapshot markers fill the reserved ring slots directly. For digest-only
+outcomes each recorder owns preallocated BLAKE3 storage. A successful
+reservation provides a contiguous destination for the digest. The
+hasher resets after each message and clears its final block and words.
+Bundle export and the enumeration of owned events still allocate.
+
+Run `bazel test --config=stage2-ports //crates/vesper-chrono:native_recording_allocation`
+on Linux to count calls to `malloc`, `calloc` and `realloc` from native
+code. The test checks that allocation during recorder construction is
+visible, then requires zero calls while recording. It starts with a
+65,537-byte digest input, followed by 20,000 rounds of six records and
+313 interleaved snapshot markers. The Stage 2 build on Linux x86-64
+made 200,014 allocation calls for these records before the change and
+zero with the preallocated hasher. The ring suite also compares sealed
+bytes against Rust after digest inputs that cross BLAKE3 block and tree
+boundaries and after rejected writes.
 
 The overwrite test compares status and sealed bytes after each of 10,000
 writes. Another 512 steps include snapshots, clock regression, rejection

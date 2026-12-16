@@ -97,6 +97,58 @@ impl Rng {
     }
 }
 
+#[cfg(vesper_port)]
+fn tiny_native() -> vesper::FlightRecorder {
+    vesper::new_recorder(vesper::RecorderConfig {
+        ring_bytes: tiny().ring_bytes as u64,
+        max_records: tiny().max_records as u64,
+        max_payload: tiny().max_payload as u64,
+        snapshot_slots: tiny().snapshot_slots as u64,
+        snapshot_image_bytes: tiny().snapshot_image_bytes as u64,
+    })
+    .unwrap()
+}
+
+#[cfg(vesper_port)]
+#[test]
+fn digest_recording_reuses_state_across_tree_boundaries_and_rejections() {
+    use vesper_chrono::{Bundle, BundleKey, RedactionPolicy};
+
+    const KEY: [u8; 32] = [11; 32];
+    const LENGTHS: &[usize] = &[
+        0, 1, 63, 64, 65, 1023, 1024, 1025, 2048, 2049, 4097, 65_537, 257, 0, 17,
+    ];
+    let mut rec = FlightRecorder::new(tiny()).unwrap();
+    let mut native = tiny_native();
+    let mut rng = Rng(0x8aee_0211_c680_bc87);
+    for (step, &len) in LENGTHS.iter().enumerate() {
+        let time = step as u64 + 1;
+        let input: Vec<_> = (0..len).map(|_| rng.next() as u8).collect();
+        let seq = rec.record_effect_digest(1, time, 3, 1, &input).unwrap();
+        assert_eq!(
+            vesper::record_effect_digest(&mut native, 1, time, 3, 1, &input),
+            Ok(seq)
+        );
+        let before = vesper::status(&native);
+        assert!(vesper::record_effect_digest(&mut native, 1, time - 1, 3, 1, &input).is_err());
+        assert!(
+            vesper::record_effect_digest(&mut native, 1, time, 3, OP_TAG_DIGEST, &input).is_err()
+        );
+        assert_eq!(vesper::status(&native), before);
+        let state = native.as_ref().hasher();
+        assert!(state.block().iter().all(|b| b == 0));
+        assert!(state.words().iter().all(|word| word == 0));
+        assert!(state.stack().is_empty());
+        let expected =
+            Bundle::export(&rec, &RedactionPolicy::new(), b"", &BundleKey::new(KEY)).unwrap();
+        assert_eq!(
+            vesper::export_recording(&native, &vesper::new_policy(), b"", &KEY).unwrap(),
+            expected,
+            "digest input of {len} bytes"
+        );
+    }
+}
+
 #[test]
 fn overwrite_oldest_matches_reference_model() {
     #[cfg(vesper_port)]
@@ -105,14 +157,7 @@ fn overwrite_oldest_matches_reference_model() {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let mut rec = FlightRecorder::new(tiny()).unwrap();
         #[cfg(vesper_port)]
-        let mut native = vesper::new_recorder(vesper::RecorderConfig {
-            ring_bytes: tiny().ring_bytes as u64,
-            max_records: tiny().max_records as u64,
-            max_payload: tiny().max_payload as u64,
-            snapshot_slots: tiny().snapshot_slots as u64,
-            snapshot_image_bytes: tiny().snapshot_image_bytes as u64,
-        })
-        .unwrap();
+        let mut native = tiny_native();
         let mut written: Vec<(u64, Vec<u8>)> = Vec::new();
         for step in 0..500u64 {
             let len = (rng.next() % 65) as usize;

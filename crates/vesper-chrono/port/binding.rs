@@ -1650,6 +1650,95 @@ impl Abi for vesper__chrono__timeline__TimelineQuery {
     }
 }
 
+/// Owned handle of a Vesper `vesper_2std__hash__blake3__Blake3` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_chrono_vesper_2std__hash__blake3__Blake3_drop`.
+pub struct vesper_2std__hash__blake3__Blake3 {
+    words: [u64; 10],
+}
+
+impl vesper_2std__hash__blake3__Blake3 {
+    /// # Safety
+    /// `words` must hold a `vesper_2std__hash__blake3__Blake3` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 10];
+        owned.copy_from_slice(&words[..10]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> vesper_2std__hash__blake3__Blake3Ref<'_> {
+        vesper_2std__hash__blake3__Blake3Ref { words: &self.words }
+    }
+}
+
+impl Drop for vesper_2std__hash__blake3__Blake3 {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_chrono_vesper_2std__hash__blake3__Blake3_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for vesper_2std__hash__blake3__Blake3 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("vesper_2std__hash__blake3__Blake3 { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for vesper_2std__hash__blake3__Blake3 {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for vesper_2std__hash__blake3__Blake3 {}
+
+/// A borrowed view of a Vesper `vesper_2std__hash__blake3__Blake3` value, read in place.
+#[derive(Clone, Copy)]
+pub struct vesper_2std__hash__blake3__Blake3Ref<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> vesper_2std__hash__blake3__Blake3Ref<'a> {
+    pub fn key(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn cv(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+    pub fn block(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
+    }
+    pub fn words(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[3]) }
+    }
+    pub fn out(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[4]) }
+    }
+    pub fn stack(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[5]) }
+    }
+    pub fn block_len(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[6..])
+    }
+    pub fn blocks(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[7..])
+    }
+    pub fn chunk(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[8..])
+    }
+    pub fn flags(&self) -> u32 {
+        let w: &'a [u64] = self.words;
+        <u32 as Abi>::get(&w[9..])
+    }
+}
+
 /// Owned handle of a Vesper `vesper__chrono_2bundle__redact__RedactionPolicy` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_chrono_vesper__chrono_2bundle__redact__RedactionPolicy_drop`.
 pub struct vesper__chrono_2bundle__redact__RedactionPolicy {
@@ -1795,15 +1884,15 @@ impl<'a> vesper__chrono_2bundle__ring__FlightEventRef<'a> {
 /// Owned handle of a Vesper `vesper__chrono_2bundle__ring__FlightRecorder` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_chrono_vesper__chrono_2bundle__ring__FlightRecorder_drop`.
 pub struct vesper__chrono_2bundle__ring__FlightRecorder {
-    words: [u64; 19],
+    words: [u64; 29],
 }
 
 impl vesper__chrono_2bundle__ring__FlightRecorder {
     /// # Safety
     /// `words` must hold a `vesper__chrono_2bundle__ring__FlightRecorder` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 19];
-        owned.copy_from_slice(&words[..19]);
+        let mut owned = [0u64; 29];
+        owned.copy_from_slice(&words[..29]);
         Self { words: owned }
     }
 
@@ -1898,6 +1987,10 @@ impl<'a> vesper__chrono_2bundle__ring__FlightRecorderRef<'a> {
     pub fn next_epoch(&self) -> u32 {
         let w: &'a [u64] = self.words;
         <u32 as Abi>::get(&w[18..])
+    }
+    pub fn hasher(&self) -> vesper_2std__hash__blake3__Blake3Ref<'a> {
+        let w: &'a [u64] = self.words;
+        vesper_2std__hash__blake3__Blake3Ref { words: &w[19..29] }
     }
 }
 
@@ -2338,6 +2431,7 @@ unsafe extern "C" {
     fn vesper_chrono_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_chrono_seq_free(seq: i64) -> i64;
     fn vesper_chrono_live_allocations() -> i64;
+    fn vesper_chrono_vesper_2std__hash__blake3__Blake3_drop(value: *mut u64) -> i64;
     fn vesper_chrono_vesper__chrono_2bundle__redact__RedactionPolicy_drop(value: *mut u64) -> i64;
     fn vesper_chrono_vesper__chrono_2bundle__ring__FlightEvent_drop(value: *mut u64) -> i64;
     fn vesper_chrono_vesper__chrono_2bundle__ring__FlightRecorder_drop(value: *mut u64) -> i64;
@@ -2704,7 +2798,7 @@ pub fn chrono_record_write(recorder: &mut vesper__chrono_2bundle__ring__FlightRe
 
 /// Calls `chrono_recorder` of the Vesper library `chrono` (`vesper_chrono_chrono_recorder`).
 pub fn chrono_recorder(config: vesper__chrono_2bundle__ring__RecorderConfig) -> Result<vesper__chrono_2bundle__ring__FlightRecorder, u32> {
-    let mut result = [0u64; 19];
+    let mut result = [0u64; 29];
     let mut arg_config = [0u64; <vesper__chrono_2bundle__ring__RecorderConfig as Abi>::WORDS];
     Abi::put(&config, &mut arg_config);
     let mut fail = [0u64; 2];
