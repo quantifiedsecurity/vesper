@@ -5,9 +5,11 @@
 //! Calls must still cross an appropriately authorized, unsafe foreign boundary.
 mod assume;
 mod clayout;
-// The decoder serves the Vesper parser (`@vesper/vsys`), which is checked
-// against the Rust parser by the differential tests until it is the default.
-#[cfg(test)]
+// The decoder turns the canonical bytes the Vesper parser (`@vesper/vsys`)
+// writes back into a descriptor. The Rust parser stays as the reference the
+// differential tests check it against, and as the parser where no Vesper
+// object is built (wasm32).
+#[cfg(any(vesper_port, test))]
 mod decode;
 mod foreign;
 mod parser;
@@ -1022,7 +1024,33 @@ impl LibraryDescriptor {
 }
 /// Parse, validate and canonicalize one bounded `.vsys` library.
 pub fn parse(source: &str, limits: Limits) -> Result<LibraryDescriptor, Error> {
+    let limits = limits.check()?;
+    #[cfg(vesper_port)]
+    {
+        crate::port::parse_library(source, limits)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        parser::parse(source, limits)
+    }
+}
+
+/// The Rust parser, the reference the Vesper parser is checked against.
+#[cfg(test)]
+pub(crate) fn parse_reference(source: &str, limits: Limits) -> Result<LibraryDescriptor, Error> {
     parser::parse(source, limits.check()?)
+}
+
+/// The descriptor the canonical bytes `canonicalize` wrote spell.
+#[cfg(vesper_port)]
+pub(crate) fn decode_canonical(bytes: &[u8]) -> Result<LibraryDescriptor, Error> {
+    decode::library(bytes)
+}
+
+/// An error the Vesper parser reported, with the kind it numbers.
+#[cfg(vesper_port)]
+pub(crate) fn refusal(kind: ErrorKind, span: Range<usize>, message: String) -> Error {
+    Error::new(kind, span, message)
 }
 
 fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Error> {

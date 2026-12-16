@@ -1,8 +1,8 @@
 // Pure-logic validation, C-layout probe verification and artifact digests for
 // `vesper-ffi`.
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
-use @vesper/vsys::{parse_and_encode};
-use @vesper/vsys::lexer::{VsysError};
+use @vesper/vsys::{error_message, parse_and_encode_with};
+use @vesper/vsys::lexer::{NO_LAYOUT_TRACE, VsysError, VsysLimits};
 
 const MAX_PROBE_OUTPUT: u64 = 65536;
 const SCHEMA_LINE_TEXT: Str = "vesper-c-layout/1";
@@ -1136,7 +1136,7 @@ pub fn ffi_compile_layout(in names: Slice[u8], in meta: Slice[u64]) -> ChunkSeq[
 // error `@vesper/vsys` found.
 
 // First byte of a `ffi_vsys_parse` result: the canonical bytes follow, or an
-// error record follows (kind, start, end, code).
+// error record follows (kind, start, end, code, then Rust's message).
 const VSYS_PARSED: u8 = 0;
 const VSYS_REFUSED: u8 = 1;
 const VSYS_POSITION_BYTES: u64 = 8;
@@ -1152,9 +1152,38 @@ fn push_le(inout bytes: ChunkSeq[u8], value: u64, width: u64) {
     }
 }
 
-pub fn ffi_vsys_parse(in source: Slice[u8]) -> ChunkSeq[u8] {
+// The ten limits of `ffi_vsys_parse`, in `sys::Limits` field order.
+const VSYS_LIMIT_SOURCE_BYTES: u64 = 0;
+const VSYS_LIMIT_TOKENS: u64 = 1;
+const VSYS_LIMIT_FUNCTIONS: u64 = 2;
+const VSYS_LIMIT_PARAMETERS: u64 = 3;
+const VSYS_LIMIT_ENUMS: u64 = 4;
+const VSYS_LIMIT_VARIANTS: u64 = 5;
+const VSYS_LIMIT_STRING_BYTES: u64 = 6;
+const VSYS_LIMIT_CANONICAL_BYTES: u64 = 7;
+const VSYS_LIMIT_WIRE_STRUCTS: u64 = 8;
+const VSYS_LIMIT_WIRE_FIELDS: u64 = 9;
+
+fn vsys_limits(in words: Slice[u64]) -> VsysLimits {
+    VsysLimits {
+        source_bytes: words.try_get(VSYS_LIMIT_SOURCE_BYTES).unwrap_or(0),
+        tokens: words.try_get(VSYS_LIMIT_TOKENS).unwrap_or(0),
+        functions: words.try_get(VSYS_LIMIT_FUNCTIONS).unwrap_or(0),
+        parameters: words.try_get(VSYS_LIMIT_PARAMETERS).unwrap_or(0),
+        enums: words.try_get(VSYS_LIMIT_ENUMS).unwrap_or(0),
+        variants: words.try_get(VSYS_LIMIT_VARIANTS).unwrap_or(0),
+        string_bytes: words.try_get(VSYS_LIMIT_STRING_BYTES).unwrap_or(0),
+        canonical_bytes: words.try_get(VSYS_LIMIT_CANONICAL_BYTES).unwrap_or(0),
+        wire_structs: words.try_get(VSYS_LIMIT_WIRE_STRUCTS).unwrap_or(0),
+        wire_fields: words.try_get(VSYS_LIMIT_WIRE_FIELDS).unwrap_or(0),
+        layout_trace: NO_LAYOUT_TRACE,
+    }
+}
+
+pub fn ffi_vsys_parse(in source: Slice[u8], in limit_words: Slice[u64]) -> ChunkSeq[u8] {
+    let limits = vsys_limits(in limit_words);
     handle Fail[VsysError] in {
-        let canonical = parse_and_encode(in source);
+        let canonical = parse_and_encode_with(in source, in limits);
         let mut result: ChunkSeq[u8] = ChunkSeq::new[u8]();
         result.push(VSYS_PARSED);
         result.extend(in canonical.as_slice());
@@ -1162,12 +1191,14 @@ pub fn ffi_vsys_parse(in source: Slice[u8]) -> ChunkSeq[u8] {
     } with {
         return v => v,
         raise(err, _) => {
+            let message = error_message(in source, limits, err);
             let mut result: ChunkSeq[u8] = ChunkSeq::new[u8]();
             result.push(VSYS_REFUSED);
             result.push(err.kind);
             push_le(inout result, err.start, VSYS_POSITION_BYTES);
             push_le(inout result, err.end, VSYS_POSITION_BYTES);
             push_le(inout result, widen_u64(err.code), VSYS_CODE_BYTES);
+            result.extend(in message.as_slice());
             result
         }
     }

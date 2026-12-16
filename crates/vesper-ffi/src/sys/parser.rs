@@ -1,3 +1,6 @@
+// Where the Vesper parser is the default, only the helpers the rest of the crate uses are live;
+// the rest is the reference the differential tests check it against.
+#![cfg_attr(all(vesper_port, not(test)), allow(dead_code))]
 use super::*;
 use std::{collections::BTreeMap, ops::RangeInclusive};
 

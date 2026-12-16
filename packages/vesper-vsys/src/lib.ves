@@ -1,13 +1,45 @@
 // `@vesper/vsys`: `.vsys` parser, validator, and canonical encoder
 // (`crates/vesper-ffi/src/sys`).
 use self::lexer::{
-    Lexed, Tok, VsysError, err_duplicate, err_limit, err_syntax, err_type, err_unsupported,
-    fail_vsys, is_c_identifier, lex, tok_arrow, tok_ellipsis, tok_eof, tok_num, tok_punct, tok_text,
-    tok_word, PUNCT_PIPE, PUNCT_BANG, PUNCT_LESS, PUNCT_GREATER, PUNCT_AMPERSAND
+    Lexed, Tok, VsysError, VsysLimits, default_limits, err_duplicate, err_limit, err_link,
+    err_syntax, err_target, err_type, err_unsupported, fail_vsys, fail_vsys_with, is_c_identifier,
+    lex_with, tok_arrow, tok_ellipsis, tok_eof, tok_num, tok_punct, tok_text, tok_word, PUNCT_PIPE,
+    PUNCT_BANG, PUNCT_LESS, PUNCT_GREATER, PUNCT_AMPERSAND
 };
 use self::wire::{
     WireField, WireStructDef, compile_all, endian_be, endian_le, endian_native, wt_bytes, wt_int,
     wt_pad, wt_struct
+};
+use self::messages::{
+    E_ARTIFACT, E_ARTIFACT_DIGEST, E_BYTE_ARRAY_LENGTH, E_CALLBACK_CSTR, E_CALLBACK_CWSTR,
+    E_CALLBACK_HANDLE_ACCESS, E_CALLBACK_SLICE, E_CALLBACK_TAKES_FUNCTION, E_CALLBACK_VARIADIC,
+    E_CALLEE_NAME, E_CAPTURING_POINTER, E_CFG_ARCH, E_CFG_DUPLICATE, E_CFG_KEY, E_CFG_OS,
+    E_CONSTANT_COLLIDES, E_CONSTANT_DECLARATION_BUDGET, E_CONSTANT_DECLARATION_DUPLICATE,
+    E_CONSTANT_NEGATIVE, E_CONSTANT_RANGE, E_CONSTANT_SCALAR, E_CSLICE_OUT, E_CSTR_LIST_MODE,
+    E_CSTR_MODE, E_CSTR_SINK, E_CWSTR_MODE, E_DECLARATION_EXPECTED, E_DROP_IMPORT, E_DROP_LINEAR,
+    E_ELLIPSIS_PLACE, E_ELLIPSIS_TAIL, E_ENUM_CARRIER_MISSING, E_ENUM_CARRIER_WIDTH,
+    E_ENUM_DECLARATION_BUDGET, E_ENUM_DECLARATION_DUPLICATE, E_ENUM_DISCRIMINANT_DUPLICATE,
+    E_ENUM_DISCRIMINANT_WIDTH, E_ENUM_EMPTY, E_ENUM_VARIANT_BUDGET, E_ENUM_VARIANT_DUPLICATE,
+    E_EXPECT_IDENTIFIER, E_EXPECT_NUMBER, E_EXPECT_PUNCT, E_EXPECT_TEXT, E_EXPECT_WORD,
+    E_EXTERN_CALLBACK_DUPLICATE, E_EXTERN_COLLIDES, E_EXTERN_DECLARATION_BUDGET,
+    E_EXTERN_DECLARATION_DUPLICATE, E_FOREIGN_NON_NULL, E_FOREIGN_OPTION, E_FOREIGN_UNKNOWN,
+    E_FUNCTION_DECLARATION_BUDGET, E_FUNCTION_PARAMETER_MODE, E_HANDLE_MODE, E_HEADER,
+    E_LAYOUT_RECURSIVE, E_PARAMETER_DUPLICATE, E_LINK_ATTRIBUTE_DUPLICATE, E_LINK_ATTRIBUTE_FN,
+    E_LINK_KIND, E_LINK_NAME, E_LINK_NAME_IDENTIFIER, E_LP64D_FLOATS, E_MAPPING_ELEMENT,
+    E_MAPPING_LENGTH_DECLARE, E_MAPPING_LENGTH_PARAMETER, E_MAPPING_LENGTH_RESULT, E_MAPPING_LINEAR,
+    E_NESTED_LAYOUT, E_NOCAPTURE_MODE, E_NO_DECLARATIONS, E_NO_FINALIZER, E_NULLABLE_EXPLICIT,
+    E_OPTION_DUPLICATE, E_OPTION_MISSING, E_OPTION_UNSUPPORTED, E_PARAMETER_BUDGET,
+    E_PINNED_ELEMENT, E_PINNED_MODE, E_PKG_CONFIG, E_POINTEE_BIT_PATTERN, E_POINTEE_SCALAR,
+    E_POINTEE_UNKNOWN, E_POINTEE_VOID, E_POINTER_TO_POINTER, E_POINTER_TO_POINTER_NOCAPTURE,
+    E_REFINED_BASE, E_REFINED_BINDER, E_REFINED_CALLBACK, E_REFINED_EMPTY, E_REFINED_HOLE,
+    E_REFINED_LITERAL, E_REFINED_OPERATOR, E_REFINED_TOO_MANY, E_RESERVED_CONSTANT, E_RESERVED_TYPE,
+    E_RETURN_FOREIGN_VAL, E_SINK_EXTERN, E_SLICE_ELEMENT, E_SYMBOL_DUPLICATE, E_TARGET_ABI,
+    E_TARGET_TRIPLE, E_TRAILING, E_UNIT_PARAMETER, E_VARIADIC_WORD, E_WIRE_BYTE_ENDIAN,
+    E_WIRE_DECLARATION_BUDGET, E_WIRE_DECLARATION_DUPLICATE, E_WIRE_EMPTY, E_WIRE_ENUM_COLLIDES,
+    E_WIRE_FIELD_BUDGET, E_WIRE_FIELD_DUPLICATE, E_WIRE_FIELD_ENUM, E_WIRE_FIELD_TYPE,
+    E_WIRE_LENGTH_UNKNOWN, E_WIRE_USIZE, KEYWORD_IN, KEYWORD_INOUT, KEYWORD_NOCAPTURE, KEYWORD_OUT,
+    KEYWORD_RETAIN, KEYWORD_SINK, WHAT_POINTEE, WHAT_SLICE_ELEMENT, pack_word, render_message,
+    scalar_name, E_UNSUPPORTED_LAYOUT
 };
 use self::encode::{Encoder, new_encoder, put_bytes, put_count, put_decimal_const, put_str, put_u16};
 
@@ -59,65 +91,58 @@ fn push_str_arena(inout arena: ChunkSeq[u8], in text: Str) -> (u64, u64) {
 // ---------------------------------------------------------------------------
 // Scalar / float / integer descriptors.
 
-fn scalar_name(scalar: u8) -> Str {
-    if scalar == 1 {
-        "u8"
-    } else if scalar == 2 {
-        "i8"
-    } else if scalar == 3 {
-        "u16"
-    } else if scalar == 4 {
-        "i16"
-    } else if scalar == 5 {
-        "u32"
-    } else if scalar == 6 {
-        "i32"
-    } else if scalar == 7 {
-        "u64"
-    } else if scalar == 8 {
-        "i64"
-    } else {
-        "usize"
-    }
-}
+// The numbers the parser gives the scalars (`ParDef`, `ValTy.num_kind`, the canonical bytes).
+const SCALAR_U8: u8 = 1;
+const SCALAR_I8: u8 = 2;
+const SCALAR_U16: u8 = 3;
+const SCALAR_I16: u8 = 4;
+const SCALAR_U32: u8 = 5;
+const SCALAR_I32: u8 = 6;
+const SCALAR_U64: u8 = 7;
+const SCALAR_I64: u8 = 8;
+const SCALAR_USIZE: u8 = 9;
+const BITS_8: u8 = 8;
+const BITS_16: u8 = 16;
+const BITS_32: u8 = 32;
+const BITS_64: u8 = 64;
 
 fn parse_scalar(in name: Slice[u8]) -> u8 {
     if eq_bytes(in name, in "u8".as_bytes()) {
-        1
+        SCALAR_U8
     } else if eq_bytes(in name, in "i8".as_bytes()) {
-        2
+        SCALAR_I8
     } else if eq_bytes(in name, in "u16".as_bytes()) {
-        3
+        SCALAR_U16
     } else if eq_bytes(in name, in "i16".as_bytes()) {
-        4
+        SCALAR_I16
     } else if eq_bytes(in name, in "u32".as_bytes()) {
-        5
+        SCALAR_U32
     } else if eq_bytes(in name, in "i32".as_bytes()) {
-        6
+        SCALAR_I32
     } else if eq_bytes(in name, in "u64".as_bytes()) {
-        7
+        SCALAR_U64
     } else if eq_bytes(in name, in "i64".as_bytes()) {
-        8
+        SCALAR_I64
     } else if eq_bytes(in name, in "usize".as_bytes()) {
-        9
+        SCALAR_USIZE
     } else {
         0
     }
 }
 
 fn scalar_signed(scalar: u8) -> bool {
-    scalar == 2 || scalar == 4 || scalar == 6 || scalar == 8
+    scalar == SCALAR_I8 || scalar == SCALAR_I16 || scalar == SCALAR_I32 || scalar == SCALAR_I64
 }
 
 fn scalar_bits(scalar: u8) -> u8 {
-    if scalar == 1 || scalar == 2 {
-        8
-    } else if scalar == 3 || scalar == 4 {
-        16
-    } else if scalar == 5 || scalar == 6 {
-        32
+    if scalar == SCALAR_U8 || scalar == SCALAR_I8 {
+        BITS_8
+    } else if scalar == SCALAR_U16 || scalar == SCALAR_I16 {
+        BITS_16
+    } else if scalar == SCALAR_U32 || scalar == SCALAR_I32 {
+        BITS_32
     } else {
-        64
+        BITS_64
     }
 }
 
@@ -146,7 +171,6 @@ fn is_reserved_type(in name: Slice[u8]) -> bool {
         || eq_bytes(in name, in "NonNull".as_bytes())
         || eq_bytes(in name, in "ForeignVal".as_bytes())
         || eq_bytes(in name, in "CStr".as_bytes())
-        || eq_bytes(in name, in "CWStr".as_bytes())
         || eq_bytes(in name, in "CStrList".as_bytes())
         || eq_bytes(in name, in "CSlice".as_bytes())
         || eq_bytes(in name, in "Pinned".as_bytes())
@@ -216,6 +240,12 @@ copy struct ParDef {
     pointee_start: u64,
     pointee_end: u64,
     is_struct: bool,
+    // The token span of the type word (a handle, callback, element or pointee),
+    // and of the whole declaration of a parameter without `nocapture`.
+    type_span_start: u64,
+    type_span_end: u64,
+    decl_span_start: u64,
+    decl_span_end: u64,
 }
 
 copy struct FunDef {
@@ -245,6 +275,7 @@ struct P {
     toks: ChunkSeq[Tok],
     arena: ChunkSeq[u8],
     at: u64,
+    limits: VsysLimits,
 }
 
 fn cur(in parser: P) -> Tok {
@@ -280,6 +311,22 @@ fn err_at[T](in parser: P, kind: u8, code: u32) -> T eff [Fail[VsysError]] {
     fail_vsys(kind, tok.span_start, tok.span_end, code)
 }
 
+// `err_at` with the arguments the message of `code` names (`messages.ves`).
+fn err_at_with[T](
+    in parser: P,
+    kind: u8,
+    code: u32,
+    a0: u64,
+    a1: u64,
+    b0: u64,
+    b1: u64,
+    c0: u64,
+    c1: u64
+) -> T eff [Fail[VsysError]] {
+    let tok = cur(in parser);
+    fail_vsys_with(kind, tok.span_start, tok.span_end, code, a0, a1, b0, b1, c0, c1)
+}
+
 fn bump(inout parser: P) -> Tok {
     let tok = cur(in parser);
     if tok.kind != tok_eof() {
@@ -300,7 +347,7 @@ fn eat_punct(inout parser: P, punct: u8) -> bool {
 
 fn expect_punct(inout parser: P, punct: u8) eff [Fail[VsysError]] {
     if !eat_punct(inout parser, punct) {
-        err_at(in parser, err_syntax(), 300)
+        err_at_with(in parser, err_syntax(), E_EXPECT_PUNCT, widen_u64(punct), 0, 0, 0, 0, 0)
     }
 }
 
@@ -325,14 +372,15 @@ fn expect_word(inout parser: P, in word: Str) eff [Fail[VsysError]] {
     if is_word(in parser, in word) {
         let _ = bump(inout parser);
     } else {
-        err_at(in parser, err_syntax(), 301)
+        let (low, high) = pack_word(in word);
+        err_at_with(in parser, err_syntax(), E_EXPECT_WORD, low, high, 0, 0, 0, 0)
     }
 }
 
 fn take_word(inout parser: P) -> (u64, u64) eff [Fail[VsysError]] {
     let tok = cur(in parser);
     if tok.kind != tok_word() {
-        return err_at(in parser, err_syntax(), 302);
+        return err_at(in parser, err_syntax(), E_EXPECT_IDENTIFIER);
     }
     let _ = bump(inout parser);
     (tok.text_start, tok.text_end)
@@ -341,7 +389,7 @@ fn take_word(inout parser: P) -> (u64, u64) eff [Fail[VsysError]] {
 fn take_text(inout parser: P) -> (u64, u64) eff [Fail[VsysError]] {
     let tok = cur(in parser);
     if tok.kind != tok_text() {
-        return err_at(in parser, err_syntax(), 303);
+        return err_at(in parser, err_syntax(), E_EXPECT_TEXT);
     }
     let _ = bump(inout parser);
     (tok.text_start, tok.text_end)
@@ -350,7 +398,7 @@ fn take_text(inout parser: P) -> (u64, u64) eff [Fail[VsysError]] {
 fn take_num(inout parser: P) -> u64 eff [Fail[VsysError]] {
     let tok = cur(in parser);
     if tok.kind != tok_num() {
-        return err_at(in parser, err_syntax(), 304);
+        return err_at(in parser, err_syntax(), E_EXPECT_NUMBER);
     }
     let _ = bump(inout parser);
     tok.num
@@ -368,6 +416,14 @@ const ASCII_UPPER_A_BYTE: u8 = 65;
 const ASCII_UPPER_Z_BYTE: u8 = 90;
 const ASCII_DIGIT_0: u8 = 48;
 const ASCII_DIGIT_9: u8 = 57;
+const ASCII_QUOTE: u8 = 34;
+const ASCII_SPACE: u8 = 32;
+// `blake3:` and the 64 hex digits of a 32-byte digest.
+const ARTIFACT_PREFIX_BYTES: u64 = 7;
+const ARTIFACT_BYTES: u64 = 71;
+const ASCII_EQUALS: u8 = 61;
+const ASCII_CARET: u8 = 94;
+const ASCII_TILDE: u8 = 126;
 
 fn is_alphanumeric_byte(c: u8) -> bool {
     (c >= ASCII_LOWER_A_BYTE && c <= ASCII_LOWER_Z_BYTE)
@@ -414,21 +470,123 @@ fn parse_hex_nibble(c: u8) -> u8 {
     }
 }
 
+// The refusal of a missing library option `key` (no source position).
+fn option_missing[T](in key: Str) -> T eff [Fail[VsysError]] {
+    let (low, high) = pack_word(in key);
+    fail_vsys_with(err_syntax(), 0, 0, E_OPTION_MISSING, low, high, 0, 0, 0, 0)
+}
+
+const ASCII_SLASH: u8 = 47;
+const PKG_CONFIG_VERSION_COMPONENTS: u64 = 3;
+const PKG_CONFIG_COMPONENT_MAX: u64 = 4294967295;
+const DECIMAL_BASE: u64 = 10;
+
+// A normalized relative include path: `/`-separated parts of letters, digits
+// and `_.-`, none of them empty, `.` or `..`.
+fn is_header_reference(in path: Slice[u8]) -> bool {
+    if path.len() == 0 {
+        return false;
+    }
+    let mut part_start: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        if at > path.len() {
+            break;
+        }
+        if at == path.len() || u8_at(in path, at) == ASCII_SLASH {
+            let part = path[part_start..at];
+            if part.len() == 0 {
+                return false;
+            }
+            if part.len() == 1 && u8_at(in part, 0) == ASCII_DOT {
+                return false;
+            }
+            if part.len() == 2 && u8_at(in part, 0) == ASCII_DOT && u8_at(in part, 1) == ASCII_DOT {
+                return false;
+            }
+            part_start = wrapping_add(at, 1);
+        } else {
+            let c = u8_at(in path, at);
+            if !(is_alphanumeric_byte(c)
+                || c == ASCII_UNDERSCORE
+                || c == ASCII_DOT
+                || c == ASCII_HYPHEN)
+            {
+                return false;
+            }
+        }
+        at = wrapping_add(at, 1);
+    }
+    true
+}
+
+// `name =A.B.C`, `name ^A.B.C` or `name ~A.B.C`: a bare library name, one
+// space, a comparison byte and three decimal components that fit a u32.
+fn is_pkg_config(in value: Slice[u8]) -> bool {
+    let mut space = value.len();
+    for i in 0..value.len() {
+        if u8_at(in value, i) == ASCII_SPACE {
+            space = i;
+            break;
+        }
+    }
+    if space == value.len() {
+        return false;
+    }
+    if !is_bare_link_name(in value[0..space]) {
+        return false;
+    }
+    let version = value[wrapping_add(space, 1)..value.len()];
+    let comparison = u8_at(in version, 0);
+    if comparison != ASCII_EQUALS && comparison != ASCII_CARET && comparison != ASCII_TILDE {
+        return false;
+    }
+    let mut components: u64 = 1;
+    let mut digits: u64 = 0;
+    let mut number: u64 = 0;
+    for i in 1..version.len() {
+        let c = u8_at(in version, i);
+        if c == ASCII_DOT {
+            if digits == 0 {
+                return false;
+            }
+            components = wrapping_add(components, 1);
+            digits = 0;
+            number = 0;
+        } else if c >= ASCII_DIGIT_0 && c <= ASCII_DIGIT_9 {
+            digits = wrapping_add(digits, 1);
+            let digit = widen_u64(wrapping_sub(c, ASCII_DIGIT_0));
+            number = wrapping_add(wrapping_mul(number, DECIMAL_BASE), digit);
+            if number > PKG_CONFIG_COMPONENT_MAX {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    digits != 0 && components == PKG_CONFIG_VERSION_COMPONENTS
+}
+
 fn parse_artifact_blake3(
     in parser: P,
     text_start: u64,
     text_end: u64
 ) -> ChunkSeq[u8] eff [Fail[VsysError]] {
     let text = parser.arena[text_start..text_end];
-    if text.len() != 71 || !eq_bytes(in text[0..7], in "blake3:".as_bytes()) {
-        return err_at(in parser, err_syntax(), 310);
+    if text.len() < ARTIFACT_PREFIX_BYTES
+        || !eq_bytes(in text[0..ARTIFACT_PREFIX_BYTES], in "blake3:".as_bytes())
+    {
+        return err_at(in parser, err_link(), E_ARTIFACT);
+    }
+    if text.len() != ARTIFACT_BYTES {
+        return err_at(in parser, err_link(), E_ARTIFACT_DIGEST);
     }
     let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](32);
     for i in 0..32 {
         let hi = parse_hex_nibble(u8_at(in text, wrapping_add(7, wrapping_mul(i, 2))));
         let lo = parse_hex_nibble(u8_at(in text, wrapping_add(8, wrapping_mul(i, 2))));
         if hi > 15 || lo > 15 {
-            return err_at(in parser, err_syntax(), 311);
+            return err_at(in parser, err_link(), E_ARTIFACT_DIGEST);
         }
         r#out.push(wrapping_shl_u8(hi, 4) | lo);
     }
@@ -437,6 +595,22 @@ fn parse_artifact_blake3(
 
 // ---------------------------------------------------------------------------
 // Type parsing (value types, wire types, parameters).
+
+// Value types Rust refuses by name: only explicit carriers are supported.
+fn is_unsupported_layout_name(in name: Slice[u8]) -> bool {
+    eq_bytes(in name, in "CSlice".as_bytes())
+        || eq_bytes(in name, in "ForeignVal".as_bytes())
+        || eq_bytes(in name, in "Option".as_bytes())
+        || eq_bytes(in name, in "fn".as_bytes())
+        || eq_bytes(in name, in "bool32".as_bytes())
+        || eq_bytes(in name, in "c_long".as_bytes())
+        || eq_bytes(in name, in "long".as_bytes())
+        || eq_bytes(in name, in "char".as_bytes())
+}
+
+fn is_unsupported_layout(in parser: P, name_start: u64, name_end: u64) -> bool {
+    is_unsupported_layout_name(in parser.arena[name_start..name_end])
+}
 
 fn parse_raw_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
     let (name_start, name_end) = take_word(inout parser);
@@ -451,7 +625,7 @@ fn parse_raw_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
         let (pointee_start, pointee_end) = take_word(inout parser);
         let scalar = parse_scalar(in parser.arena[pointee_start..pointee_end]);
         if scalar == 0 {
-            return err_at(in parser, err_unsupported(), 320);
+            return err_at(in parser, err_unsupported(), E_POINTEE_SCALAR);
         }
         expect_punct(inout parser, 93);
         return ValTy {
@@ -461,48 +635,37 @@ fn parse_raw_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
             name_end: 0,
         };
     }
-    let name = parser.arena[name_start..name_end];
+    let val = named_val_type(in parser.arena[name_start..name_end], name_start, name_end);
+    if val.tag == TAG_NAMED && is_unsupported_layout(in parser, name_start, name_end) {
+        return unsupported_layout(in parser);
+    }
+    val
+}
+
+// Rust refuses these names as value layouts.
+fn unsupported_layout(in parser: P) -> ValTy eff [Fail[VsysError]] {
+    err_at(in parser, err_unsupported(), E_UNSUPPORTED_LAYOUT)
+}
+
+// A value type spelled by a name: `Unit`, `bool`, a scalar, a float, or an enum or handle.
+fn named_val_type(in name: Slice[u8], name_start: u64, name_end: u64) -> ValTy {
+    // The word's span rides along: Rust resolves a name against the extern types and callbacks
+    // before the scalars, so `resolve_val_ty` must be able to look it up again.
     if eq_bytes(in name, in "Unit".as_bytes()) {
-        return ValTy {
-            tag: 1,
-            num_kind: 0,
-            name_start: 0,
-            name_end: 0,
-        };
+        return ValTy { tag: 1, num_kind: 0, name_start: name_start, name_end: name_end };
     }
     if eq_bytes(in name, in "bool".as_bytes()) {
-        return ValTy {
-            tag: 4,
-            num_kind: 0,
-            name_start: 0,
-            name_end: 0,
-        };
+        return ValTy { tag: 4, num_kind: 0, name_start: name_start, name_end: name_end };
     }
     let scalar = parse_scalar(in name);
     if scalar != 0 {
-        return ValTy {
-            tag: 2,
-            num_kind: scalar,
-            name_start: 0,
-            name_end: 0,
-        };
+        return ValTy { tag: 2, num_kind: scalar, name_start: name_start, name_end: name_end };
     }
     let float_kind = parse_float(in name);
     if float_kind != 0 {
-        return ValTy {
-            tag: 3,
-            num_kind: float_kind,
-            name_start: 0,
-            name_end: 0,
-        };
+        return ValTy { tag: 3, num_kind: float_kind, name_start: name_start, name_end: name_end };
     }
-    // Named enum or handle (resolved later).
-    ValTy {
-        tag: 5,
-        num_kind: 0,
-        name_start: name_start,
-        name_end: name_end,
-    }
+    ValTy { tag: TAG_NAMED, num_kind: 0, name_start: name_start, name_end: name_end }
 }
 
 // ---------------------------------------------------------------------------
@@ -517,6 +680,9 @@ fn parse_raw_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
 // low and high ends, as the scalar's values widened to 64 bits (sign-extended when signed), are
 // kept in `name_start` and `name_end`.
 const TAG_RANGE: u8 = 13;
+// A `ValTy` tag: an enum or handle named by a word, resolved later.
+const TAG_NAMED: u8 = 5;
+const TAG_BOOL: u8 = 4;
 const SIGN_BIT: u64 = 9223372036854775808;
 const U64_MAX: u64 = 18446744073709551615;
 const BITS_PER_WORD: u64 = 64;
@@ -533,21 +699,6 @@ const CMP_GT: u8 = 5;
 const CMP_GE: u8 = 6;
 // The most comparisons one predicate may hold.
 const MAX_COMPARISONS: u64 = 16;
-// A refined result in a callback, which cannot return a checked value.
-const CODE_REFINED_CALLBACK: u32 = 629;
-// The refined type's base is not an integer scalar.
-const CODE_REFINED_BASE: u32 = 630;
-// A comparison does not start with the binder.
-const CODE_REFINED_BINDER: u32 = 631;
-// An operator other than `==`, `!=`, `<`, `<=`, `>` or `>=`.
-const CODE_REFINED_OPERATOR: u32 = 632;
-// A literal outside the scalar's 64-bit range, or negative for an unsigned scalar.
-const CODE_REFINED_LITERAL: u32 = 633;
-// A predicate no value satisfies.
-const CODE_REFINED_EMPTY: u32 = 634;
-// A `!=` that removes a value from inside the interval.
-const CODE_REFINED_HOLE: u32 = 635;
-const CODE_REFINED_TOO_MANY: u32 = 636;
 
 // Eats `punct` when it directly follows a token that ended at `after`.
 fn eat_adjacent(inout parser: P, punct: u8, after: u64) -> bool {
@@ -561,18 +712,18 @@ fn eat_adjacent(inout parser: P, punct: u8, after: u64) -> bool {
 fn parse_comparison(inout parser: P) -> u8 eff [Fail[VsysError]] {
     let first = cur(in parser);
     if first.kind != tok_punct() {
-        return err_at(in parser, err_syntax(), CODE_REFINED_OPERATOR);
+        return err_at(in parser, err_syntax(), E_REFINED_OPERATOR);
     }
     let _ = bump(inout parser);
     if first.text_start == widen_u64(PUNCT_EQUALS) {
         if !eat_adjacent(inout parser, PUNCT_EQUALS, first.span_end) {
-            return err_at(in parser, err_syntax(), CODE_REFINED_OPERATOR);
+            return err_at(in parser, err_syntax(), E_REFINED_OPERATOR);
         }
         return CMP_EQ;
     }
     if first.text_start == widen_u64(PUNCT_BANG) {
         if !eat_adjacent(inout parser, PUNCT_EQUALS, first.span_end) {
-            return err_at(in parser, err_syntax(), CODE_REFINED_OPERATOR);
+            return err_at(in parser, err_syntax(), E_REFINED_OPERATOR);
         }
         return CMP_NE;
     }
@@ -588,7 +739,7 @@ fn parse_comparison(inout parser: P) -> u8 eff [Fail[VsysError]] {
         }
         return CMP_GT;
     }
-    err_at(in parser, err_syntax(), CODE_REFINED_OPERATOR)
+    err_at(in parser, err_syntax(), E_REFINED_OPERATOR)
 }
 
 // A literal as its position in the scalar's order, counted as an unsigned 64-bit word: a signed
@@ -598,18 +749,18 @@ fn parse_bound_key(inout parser: P, signed: bool) -> u64 eff [Fail[VsysError]] {
     let magnitude = take_num(inout parser);
     if !signed {
         if negative {
-            return err_at(in parser, err_unsupported(), CODE_REFINED_LITERAL);
+            return err_at(in parser, err_unsupported(), E_REFINED_LITERAL);
         }
         return magnitude;
     }
     if negative {
         if magnitude > SIGN_BIT {
-            return err_at(in parser, err_unsupported(), CODE_REFINED_LITERAL);
+            return err_at(in parser, err_unsupported(), E_REFINED_LITERAL);
         }
         return 0 -% magnitude +% SIGN_BIT;
     }
     if magnitude >= SIGN_BIT {
-        return err_at(in parser, err_unsupported(), CODE_REFINED_LITERAL);
+        return err_at(in parser, err_unsupported(), E_REFINED_LITERAL);
     }
     magnitude +% SIGN_BIT
 }
@@ -622,7 +773,7 @@ fn parse_refined_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
     let (base_start, base_end) = take_word(inout parser);
     let scalar = parse_scalar(in parser.arena[base_start..base_end]);
     if scalar == 0 {
-        return err_at(in parser, err_unsupported(), CODE_REFINED_BASE);
+        return err_at(in parser, err_unsupported(), E_REFINED_BASE);
     }
     expect_punct(inout parser, PUNCT_PIPE);
     let signed = scalar_signed(scalar);
@@ -646,13 +797,13 @@ fn parse_refined_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
                 in parser.arena[binder_start..binder_end]
             )
         {
-            return err_at(in parser, err_syntax(), CODE_REFINED_BINDER);
+            return err_at(in parser, err_syntax(), E_REFINED_BINDER);
         }
         let _ = bump(inout parser);
         let op = parse_comparison(inout parser);
         let key = parse_bound_key(inout parser, signed);
         if ops.len() >= MAX_COMPARISONS {
-            return err_at(in parser, err_limit(), CODE_REFINED_TOO_MANY);
+            return err_at(in parser, err_limit(), E_REFINED_TOO_MANY);
         }
         ops.push(op);
         keys.push(key);
@@ -663,7 +814,7 @@ fn parse_refined_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
         }
         let first = bump(inout parser);
         if !eat_adjacent(inout parser, PUNCT_AMPERSAND, first.span_end) {
-            return err_at(in parser, err_syntax(), CODE_REFINED_OPERATOR);
+            return err_at(in parser, err_syntax(), E_REFINED_OPERATOR);
         }
     }
     expect_punct(inout parser, PUNCT_RBRACE);
@@ -719,12 +870,12 @@ fn parse_refined_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
         }
     }
     if empty || low > high {
-        return err_at(in parser, err_unsupported(), CODE_REFINED_EMPTY);
+        return err_at(in parser, err_unsupported(), E_REFINED_EMPTY);
     }
     for i in 0..ops.len() {
         let key = keys.try_get(i).unwrap_or(0);
         if ops.try_get(i).unwrap_or(0) == CMP_NE && key > low && key < high {
-            return err_at(in parser, err_unsupported(), CODE_REFINED_HOLE);
+            return err_at(in parser, err_unsupported(), E_REFINED_HOLE);
         }
     }
     // The interval's ends as the scalar's own values.
@@ -740,6 +891,88 @@ fn parse_refined_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
     }
 }
 
+// The extern types a library declares itself, not its callback types.
+fn count_plain_externs(in externs: Slice[ExternDef]) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..externs.len() {
+        match externs.try_get(i) {
+            Option::Some(def) => {
+                if def.linearity != LINEARITY_CALLBACK {
+                    count = wrapping_add(count, 1);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    count
+}
+
+fn access_keyword(access: u8) -> u64 {
+    if access == ACCESS_IN {
+        KEYWORD_IN
+    } else if access == ACCESS_INOUT {
+        KEYWORD_INOUT
+    } else if access == ACCESS_SINK {
+        KEYWORD_SINK
+    } else {
+        KEYWORD_OUT
+    }
+}
+
+// `u8`, `u32`, `u64`, `i64` and `usize`: the elements of pinned buffers and
+// mappings, whose stride is their C size.
+fn is_in_place_scalar(scalar: u8) -> bool {
+    scalar == SCALAR_U8
+        || scalar == SCALAR_U32
+        || scalar == SCALAR_U64
+        || scalar == SCALAR_I64
+        || scalar == SCALAR_USIZE
+}
+
+// Rust's `wire_array_type` bound: a byte array holds 1..=1 MiB.
+const MAX_WIRE_ARRAY_BYTES: u64 = 1048576;
+
+fn wire_field(
+    name_start: u64,
+    name_end: u64,
+    span_start: u64,
+    span_end: u64,
+    kind: u8
+) -> WireField {
+    WireField {
+        name_start: name_start,
+        name_end: name_end,
+        kind: kind,
+        signed: false,
+        bits: 0,
+        endian: 0,
+        count: 0,
+        length_name_start: 0,
+        length_name_end: 0,
+        struct_name_start: 0,
+        struct_name_end: 0,
+        span_start: span_start,
+        span_end: span_end,
+        length_span_start: 0,
+        length_span_end: 0,
+    }
+}
+
+fn is_unsupported_wire_type(in name: Slice[u8]) -> bool {
+    eq_bytes(in name, in "bool".as_bytes())
+        || eq_bytes(in name, in "Unit".as_bytes())
+        || eq_bytes(in name, in "CSlice".as_bytes())
+        || eq_bytes(in name, in "ForeignVal".as_bytes())
+        || eq_bytes(in name, in "Option".as_bytes())
+        || eq_bytes(in name, in "Ptr".as_bytes())
+        || eq_bytes(in name, in "NullablePtr".as_bytes())
+        || eq_bytes(in name, in "f32".as_bytes())
+        || eq_bytes(in name, in "f64".as_bytes())
+        || eq_bytes(in name, in "char".as_bytes())
+        || eq_bytes(in name, in "long".as_bytes())
+        || eq_bytes(in name, in "c_long".as_bytes())
+}
+
 fn parse_wire_field_type(
     inout parser: P,
     name_start: u64,
@@ -752,28 +985,25 @@ fn parse_wire_field_type(
     let is_zero_pad = eq_bytes(in parser.arena[type_start..type_end], in "ZeroPad".as_bytes());
     if is_byte_array || is_zero_pad {
         expect_punct(inout parser, 91);
-        let (count, length_name_start, length_name_end) = if cur(in parser).kind == tok_word() {
+        let kind = if is_zero_pad { wt_pad() } else { wt_bytes() };
+        let mut field = wire_field(name_start, name_end, span_start, span_end, kind);
+        if cur(in parser).kind == tok_word() {
+            let length_tok = cur(in parser);
             let (start, end) = take_word(inout parser);
-            (0, start, end)
-        } else {
-            (take_num(inout parser), 0, 0)
-        };
+            expect_punct(inout parser, 93);
+            field.length_name_start = start;
+            field.length_name_end = end;
+            field.length_span_start = length_tok.span_start;
+            field.length_span_end = length_tok.span_end;
+            return field;
+        }
+        let count = take_num(inout parser);
         expect_punct(inout parser, 93);
-        return WireField {
-            name_start: name_start,
-            name_end: name_end,
-            kind: if is_zero_pad { wt_pad() } else { wt_bytes() },
-            signed: false,
-            bits: 0,
-            endian: 0,
-            count: count,
-            length_name_start: length_name_start,
-            length_name_end: length_name_end,
-            struct_name_start: 0,
-            struct_name_end: 0,
-            span_start: span_start,
-            span_end: span_end,
-        };
+        if count == 0 || count > MAX_WIRE_ARRAY_BYTES {
+            return err_at(in parser, err_limit(), E_BYTE_ARRAY_LENGTH);
+        }
+        field.count = count;
+        return field;
     }
     let type_name = parser.arena[type_start..type_end];
     let mut endian = endian_native();
@@ -791,42 +1021,27 @@ fn parse_wire_field_type(
     }
     let base_name = parser.arena[type_start..wrapping_add(type_start, base_len)];
     let scalar = parse_scalar(in base_name);
-    if scalar != 0 && scalar != 9 {
+    if scalar == SCALAR_USIZE {
+        return err_at(in parser, err_unsupported(), E_WIRE_USIZE);
+    }
+    if scalar != 0 {
         let bits = scalar_bits(scalar);
         if bits == 8 && endian != endian_native() {
-            return err_at(in parser, err_type(), 330);
+            return err_at(in parser, err_unsupported(), E_WIRE_BYTE_ENDIAN);
         }
-        return WireField {
-            name_start: name_start,
-            name_end: name_end,
-            kind: wt_int(),
-            signed: scalar_signed(scalar),
-            bits: bits,
-            endian: endian,
-            count: 0,
-            length_name_start: 0,
-            length_name_end: 0,
-            struct_name_start: 0,
-            struct_name_end: 0,
-            span_start: span_start,
-            span_end: span_end,
-        };
+        let mut field = wire_field(name_start, name_end, span_start, span_end, wt_int());
+        field.signed = scalar_signed(scalar);
+        field.bits = bits;
+        field.endian = endian;
+        return field;
     }
-    WireField {
-        name_start: name_start,
-        name_end: name_end,
-        kind: wt_struct(),
-        signed: false,
-        bits: 0,
-        endian: 0,
-        count: 0,
-        length_name_start: 0,
-        length_name_end: 0,
-        struct_name_start: type_start,
-        struct_name_end: type_end,
-        span_start: span_start,
-        span_end: span_end,
+    if is_unsupported_wire_type(in type_name) {
+        return err_at(in parser, err_unsupported(), E_WIRE_FIELD_TYPE);
     }
+    let mut field = wire_field(name_start, name_end, span_start, span_end, wt_struct());
+    field.struct_name_start = type_start;
+    field.struct_name_end = type_end;
+    field
 }
 
 fn parse_borrowed_param(
@@ -857,40 +1072,69 @@ fn parse_borrowed_param(
         pointee_start: 0,
         pointee_end: 0,
         is_struct: false,
+        type_span_start: 0,
+        type_span_end: 0,
+        decl_span_start: 0,
+        decl_span_end: 0,
     };
     if is_word(in parser, in "CStr") {
-        if access != 1 || nullable {
-            return err_at(in parser, err_unsupported(), 340);
+        if access != ACCESS_IN || nullable {
+            return err_at(in parser, err_unsupported(), E_CSTR_MODE);
         }
         let _ = bump(inout parser);
         param.kind = 5;
         return param;
     }
     if is_word(in parser, in "CStrList") {
-        if access != 1 || nullable {
-            return err_at(in parser, err_unsupported(), 341);
+        if access != ACCESS_IN || nullable {
+            return err_at(in parser, err_unsupported(), E_CSTR_LIST_MODE);
         }
         let _ = bump(inout parser);
         param.kind = 7;
         return param;
     }
     if is_word(in parser, in "CWStr") {
-        if access != 1 || nullable {
-            return err_at(in parser, err_unsupported(), 342);
+        if access != ACCESS_IN || nullable {
+            return err_at(in parser, err_unsupported(), E_CWSTR_MODE);
         }
         let _ = bump(inout parser);
         param.kind = 6;
         return param;
     }
     if is_word(in parser, in "CSlice") {
-        if access == 3 {
-            return err_at(in parser, err_unsupported(), 343);
+        if access == ACCESS_OUT {
+            return err_at(in parser, err_unsupported(), E_CSLICE_OUT);
         }
         let _ = bump(inout parser);
         expect_punct(inout parser, 91);
+        let elem_tok = cur(in parser);
         let (elem_start, elem_end) = take_word(inout parser);
-        let scalar = parse_scalar(in parser.arena[elem_start..elem_end]);
+        let element = parser.arena[elem_start..elem_end];
+        if eq_bytes(in element, in "Option".as_bytes())
+            || eq_bytes(in element, in "Ptr".as_bytes())
+            || eq_bytes(in element, in "NullablePtr".as_bytes())
+        {
+            return fail_vsys(
+                err_unsupported(),
+                elem_tok.span_start,
+                elem_tok.span_end,
+                E_SLICE_ELEMENT
+            );
+        }
+        if eq_bytes(in element, in "CSlice".as_bytes())
+            || eq_bytes(in element, in "ForeignVal".as_bytes())
+        {
+            return fail_vsys(
+                err_unsupported(),
+                elem_tok.span_start,
+                elem_tok.span_end,
+                E_NESTED_LAYOUT
+            );
+        }
+        let scalar = parse_scalar(in element);
         param.kind = 2;
+        param.type_span_start = elem_tok.span_start;
+        param.type_span_end = elem_tok.span_end;
         if scalar != 0 {
             param.pointee_scalar = scalar;
         } else {
@@ -904,14 +1148,52 @@ fn parse_borrowed_param(
         }
         return param;
     }
+    let pointee_tok = cur(in parser);
     let (pointee_start, pointee_end) = take_word(inout parser);
-    let scalar = parse_scalar(in parser.arena[pointee_start..pointee_end]);
+    let pointee = parser.arena[pointee_start..pointee_end];
+    let is_pointer = eq_bytes(in pointee, in "Ptr".as_bytes());
+    let is_nullable_pointer = eq_bytes(in pointee, in "NullablePtr".as_bytes());
+    if (is_pointer || is_nullable_pointer) && nullable {
+        return fail_vsys(
+            err_unsupported(),
+            pointee_tok.span_start,
+            pointee_tok.span_end,
+            E_POINTER_TO_POINTER
+        );
+    }
+    if is_pointer {
+        return fail_vsys(
+            err_unsupported(),
+            pointee_tok.span_start,
+            pointee_tok.span_end,
+            E_POINTER_TO_POINTER_NOCAPTURE
+        );
+    }
+    if is_nullable_pointer {
+        return fail_vsys(
+            err_type(),
+            pointee_tok.span_start,
+            pointee_tok.span_end,
+            E_NULLABLE_EXPLICIT
+        );
+    }
+    if eq_bytes(in pointee, in "Option".as_bytes())
+        || eq_bytes(in pointee, in "ForeignVal".as_bytes())
+    {
+        return fail_vsys(
+            err_unsupported(),
+            pointee_tok.span_start,
+            pointee_tok.span_end,
+            E_NESTED_LAYOUT
+        );
+    }
+    param.kind = 3;
+    param.type_span_start = pointee_tok.span_start;
+    param.type_span_end = pointee_tok.span_end;
+    let scalar = parse_scalar(in pointee);
     if scalar != 0 {
-        param.kind = 3;
         param.pointee_scalar = scalar;
     } else {
-        // Could be WireStruct (Pointer) or Handle (resolved later).
-        param.kind = 3;
         param.is_struct = true;
         param.pointee_start = pointee_start;
         param.pointee_end = pointee_end;
@@ -984,7 +1266,7 @@ fn sort_consts(inout consts: ChunkSeq[ConstDef], in arena: Slice[u8]) eff [Fail[
             let left_name = arena[left.name_start..left.name_end];
             let right_name = arena[right.name_start..right.name_end];
             if eq_bytes(in left_name, in right_name) {
-                return fail_vsys(err_duplicate(), 0, 0, CODE_DUPLICATE_CONST);
+                return fail_vsys(err_duplicate(), 0, 0, E_CONSTANT_DECLARATION_DUPLICATE);
             }
             if !lt_bytes(in right_name, in left_name) {
                 break;
@@ -1024,40 +1306,99 @@ fn find_const(
     Option::None
 }
 
-fn resolve_wire_lengths(
+// Rust's checks of the wire structs, in declaration order: a name an enum
+// holds, each field's array length constant and each field that names an enum.
+fn resolve_wire_declarations(
     inout fields: ChunkSeq[WireField],
+    in wires: Slice[WireStructDef],
     in consts: Slice[ConstDef],
+    in enums: Slice[EnumDef],
     in arena: Slice[u8]
 ) eff [Fail[VsysError]] {
-    for i in 0..fields.len() {
-        let mut field = match fields.try_get(i) {
+    for left in 0..wires.len() {
+        for right in 0..left {
+            let (earlier, later) = (wires.try_get(right), wires.try_get(left));
+            match (earlier, later) {
+                (Option::Some(first), Option::Some(second)) => {
+                    if eq_bytes(
+                        in arena[first.name_start..first.name_end],
+                        in arena[second.name_start..second.name_end]
+                    ) {
+                        return fail_vsys(err_duplicate(), 0, 0, E_WIRE_DECLARATION_DUPLICATE);
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    for wire_index in 0..wires.len() {
+        let wire = match wires.try_get(wire_index) {
             Option::Some(value) => value,
             Option::None => continue,
         };
-        if field.length_name_start == field.length_name_end {
-            continue;
+        if name_exists(find_enum(in enums, in arena, wire.name_start, wire.name_end)) {
+            return fail_vsys(err_duplicate(), wire.span_start, wire.span_end, E_WIRE_ENUM_COLLIDES);
         }
-        let name = arena[field.length_name_start..field.length_name_end];
-        let constant = match find_const(in consts, in arena, in name) {
-            Option::Some(value) => value,
-            Option::None =>
-                return fail_vsys(
-                    err_type(),
-                    field.span_start,
-                    field.span_end,
-                    CODE_UNKNOWN_WIRE_LENGTH
-                ),
-        };
-        if constant.negative {
-            return fail_vsys(
-                err_limit(),
-                field.span_start,
-                field.span_end,
-                CODE_NEGATIVE_WIRE_LENGTH
-            );
+        for field_pos in 0..wire.field_count {
+            let field_index = wrapping_add(wire.field_start, field_pos);
+            let mut field = match fields.try_get(field_index) {
+                Option::Some(value) => value,
+                Option::None => continue,
+            };
+            if field.length_name_start != field.length_name_end {
+                let name = arena[field.length_name_start..field.length_name_end];
+                let constant = match find_const(in consts, in arena, in name) {
+                    Option::Some(value) => value,
+                    Option::None =>
+                        return fail_vsys_with(
+                            err_type(),
+                            field.length_span_start,
+                            field.length_span_end,
+                            E_WIRE_LENGTH_UNKNOWN,
+                            field.length_name_start,
+                            field.length_name_end,
+                            0,
+                            0,
+                            0,
+                            0
+                        ),
+                };
+                if constant.negative
+                    || constant.magnitude == 0
+                    || constant.magnitude > MAX_WIRE_ARRAY_BYTES
+                {
+                    return fail_vsys(
+                        err_limit(),
+                        field.length_span_start,
+                        field.length_span_end,
+                        E_BYTE_ARRAY_LENGTH
+                    );
+                }
+                field.count = constant.magnitude;
+                fields.try_set(field_index, field);
+            }
+            if field.kind == wt_struct()
+                && name_exists(find_enum(
+                    in enums,
+                    in arena,
+                    field.struct_name_start,
+                    field.struct_name_end
+                ))
+            {
+                return fail_vsys_with(
+                    err_unsupported(),
+                    wire.span_start,
+                    wire.span_end,
+                    E_WIRE_FIELD_ENUM,
+                    field.name_start,
+                    field.name_end,
+                    field.struct_name_start,
+                    field.struct_name_end,
+                    0,
+                    0
+                );
+            }
         }
-        field.count = constant.magnitude;
-        fields.try_set(i, field);
     }
 }
 
@@ -1080,7 +1421,7 @@ fn sort_enums(inout enums: ChunkSeq[EnumDef], in arena: Slice[u8]) eff [Fail[Vsy
             let left_name = arena[left.name_start..left.name_end];
             let right_name = arena[right.name_start..right.name_end];
             if eq_bytes(in left_name, in right_name) {
-                return fail_vsys(err_duplicate(), 0, 0, CODE_DUPLICATE_DECLARATION);
+                return fail_vsys(err_duplicate(), 0, 0, E_ENUM_DECLARATION_DUPLICATE);
             }
             if !lt_bytes(in right_name, in left_name) {
                 break;
@@ -1111,7 +1452,7 @@ fn sort_externs(inout externs: ChunkSeq[ExternDef], in arena: Slice[u8]) eff [Fa
             let left_name = arena[left.name_start..left.name_end];
             let right_name = arena[right.name_start..right.name_end];
             if eq_bytes(in left_name, in right_name) {
-                return fail_vsys(err_duplicate(), 0, 0, CODE_DUPLICATE_DECLARATION);
+                return fail_vsys(err_duplicate(), 0, 0, E_EXTERN_CALLBACK_DUPLICATE);
             }
             if !lt_bytes(in right_name, in left_name) {
                 break;
@@ -1142,7 +1483,7 @@ fn sort_wires(inout wires: ChunkSeq[WireStructDef], in arena: Slice[u8]) eff [Fa
             let left_name = arena[left.name_start..left.name_end];
             let right_name = arena[right.name_start..right.name_end];
             if eq_bytes(in left_name, in right_name) {
-                return fail_vsys(err_duplicate(), 0, 0, CODE_DUPLICATE_DECLARATION);
+                return fail_vsys(err_duplicate(), 0, 0, E_WIRE_DECLARATION_DUPLICATE);
             }
             if !lt_bytes(in right_name, in left_name) {
                 break;
@@ -1173,7 +1514,7 @@ fn sort_funs(inout funs: ChunkSeq[FunDef], in arena: Slice[u8]) eff [Fail[VsysEr
             let left_name = arena[left.sym_start..left.sym_end];
             let right_name = arena[right.sym_start..right.sym_end];
             if eq_bytes(in left_name, in right_name) {
-                return fail_vsys(err_duplicate(), 0, 0, CODE_DUPLICATE_DECLARATION);
+                return fail_vsys(err_duplicate(), 0, 0, E_SYMBOL_DUPLICATE);
             }
             if !lt_bytes(in right_name, in left_name) {
                 break;
@@ -1255,26 +1596,154 @@ fn name_exists(index: Option[u64]) -> bool {
     }
 }
 
-fn check_type_names(
+// Whether two of the `count` names `at` reads are the same.
+// Whether two of the declared parameters `first..end` of `pars` share a name.
+fn has_duplicate_parameter(
+    in pars: Slice[ParDef],
+    in arena: Slice[u8],
+    first: u64,
+    end: u64
+) -> bool {
+    for later in first..end {
+        let later_param = match pars.try_get(later) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        for earlier in first..later {
+            let earlier_param = match pars.try_get(earlier) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            if eq_bytes(
+                in arena[earlier_param.name_start..earlier_param.name_end],
+                in arena[later_param.name_start..later_param.name_end]
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Words of one flattened name range: its start and its end.
+const RANGE_WORDS: u64 = 2;
+
+fn has_duplicate_name(count: u64, in arena: Slice[u8], in ranges: Slice[u64]) -> bool {
+    for later in 1..count {
+        let later_at = wrapping_mul(later, RANGE_WORDS);
+        for earlier in 0..later {
+            let earlier_at = wrapping_mul(earlier, RANGE_WORDS);
+            if eq_bytes(
+                in arena[
+                    ranges
+                        .try_get(earlier_at)
+                        .unwrap_or(0)..ranges
+                        .try_get(wrapping_add(earlier_at, 1))
+                        .unwrap_or(0)
+                ],
+                in arena[
+                    ranges
+                        .try_get(later_at)
+                        .unwrap_or(0)..ranges
+                        .try_get(wrapping_add(later_at, 1))
+                        .unwrap_or(0)
+                ]
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The duplicate-name checks Rust runs before it lays out any wire struct.
+fn check_unique_declarations(
+    in enums: Slice[EnumDef],
+    in consts: Slice[ConstDef],
+    in funs: Slice[FunDef],
+    in externs: Slice[ExternDef],
+    in arena: Slice[u8]
+) eff [Fail[VsysError]] {
+    let mut ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..enums.len() {
+        match enums.try_get(i) {
+            Option::Some(def) => {
+                ranges.push(def.name_start);
+                ranges.push(def.name_end);
+            },
+            Option::None => (),
+        }
+    }
+    if has_duplicate_name(enums.len(), in arena, in ranges.as_slice()) {
+        return fail_vsys(err_duplicate(), 0, 0, E_ENUM_DECLARATION_DUPLICATE);
+    }
+    ranges = ChunkSeq::new[u64]();
+    for i in 0..consts.len() {
+        match consts.try_get(i) {
+            Option::Some(def) => {
+                ranges.push(def.name_start);
+                ranges.push(def.name_end);
+            },
+            Option::None => (),
+        }
+    }
+    if has_duplicate_name(consts.len(), in arena, in ranges.as_slice()) {
+        return fail_vsys(err_duplicate(), 0, 0, E_CONSTANT_DECLARATION_DUPLICATE);
+    }
+    ranges = ChunkSeq::new[u64]();
+    for i in 0..funs.len() {
+        match funs.try_get(i) {
+            Option::Some(def) => {
+                ranges.push(def.sym_start);
+                ranges.push(def.sym_end);
+            },
+            Option::None => (),
+        }
+    }
+    if has_duplicate_name(funs.len(), in arena, in ranges.as_slice()) {
+        return fail_vsys(err_duplicate(), 0, 0, E_SYMBOL_DUPLICATE);
+    }
+    // The extern types a library declares come first, then its callbacks.
+    ranges = ChunkSeq::new[u64]();
+    let mut plain: u64 = 0;
+    for i in 0..externs.len() {
+        match externs.try_get(i) {
+            Option::Some(def) => {
+                if def.linearity != LINEARITY_CALLBACK {
+                    ranges.push(def.name_start);
+                    ranges.push(def.name_end);
+                    plain = wrapping_add(plain, 1);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    if has_duplicate_name(plain, in arena, in ranges.as_slice()) {
+        return fail_vsys(err_duplicate(), 0, 0, E_EXTERN_DECLARATION_DUPLICATE);
+    }
+    ranges = ChunkSeq::new[u64]();
+    for i in 0..externs.len() {
+        match externs.try_get(i) {
+            Option::Some(def) => {
+                ranges.push(def.name_start);
+                ranges.push(def.name_end);
+            },
+            Option::None => (),
+        }
+    }
+    if has_duplicate_name(externs.len(), in arena, in ranges.as_slice()) {
+        return fail_vsys(err_duplicate(), 0, 0, E_EXTERN_CALLBACK_DUPLICATE);
+    }
+}
+
+// An extern type named like an enum or a wire struct; `externs` are sorted by
+// name, so the first one found is the one Rust names.
+fn check_extern_collisions(
     in enums: Slice[EnumDef],
     in externs: Slice[ExternDef],
     in wires: Slice[WireStructDef],
     in arena: Slice[u8]
 ) eff [Fail[VsysError]] {
-    for i in 0..wires.len() {
-        let def = match wires.try_get(i) {
-            Option::Some(value) => value,
-            Option::None => continue,
-        };
-        if name_exists(find_enum(in enums, in arena, def.name_start, def.name_end)) {
-            return fail_vsys(
-                err_duplicate(),
-                def.span_start,
-                def.span_end,
-                CODE_DUPLICATE_DECLARATION
-            );
-        }
-    }
     for i in 0..externs.len() {
         let def = match externs.try_get(i) {
             Option::Some(value) => value,
@@ -1283,9 +1752,56 @@ fn check_type_names(
         if name_exists(find_enum(in enums, in arena, def.name_start, def.name_end))
             || name_exists(find_wire(in wires, in arena, def.name_start, def.name_end))
         {
-            return fail_vsys(err_duplicate(), 0, 0, CODE_DUPLICATE_DECLARATION);
+            return fail_vsys_with(
+                err_duplicate(),
+                0,
+                0,
+                E_EXTERN_COLLIDES,
+                def.name_start,
+                def.name_end,
+                0,
+                0,
+                0,
+                0
+            );
         }
     }
+}
+
+// Rust's `resolve_pointee` refusal of the wire struct `param` names: an enum or
+// `bool` does not admit every bit pattern, `Unit` is void, anything else unknown.
+fn pointee_refusal[T](
+    in param: ParDef,
+    in enums: Slice[EnumDef],
+    in arena: Slice[u8]
+) -> T eff [Fail[VsysError]] {
+    let name = arena[param.pointee_start..param.pointee_end];
+    let what = if param.kind == KIND_SLICE {
+        WHAT_SLICE_ELEMENT
+    } else {
+        WHAT_POINTEE
+    };
+    let code = if eq_bytes(in name, in "bool".as_bytes())
+        || name_exists(find_enum(in enums, in arena, param.pointee_start, param.pointee_end))
+    {
+        E_POINTEE_BIT_PATTERN
+    } else if eq_bytes(in name, in "Unit".as_bytes()) {
+        E_POINTEE_VOID
+    } else {
+        E_POINTEE_UNKNOWN
+    };
+    fail_vsys_with(
+        err_type(),
+        param.type_span_start,
+        param.type_span_end,
+        code,
+        param.pointee_start,
+        param.pointee_end,
+        0,
+        0,
+        what,
+        0
+    )
 }
 
 fn resolve_val_ty(
@@ -1295,6 +1811,20 @@ fn resolve_val_ty(
     in arena: Slice[u8]
 ) -> ValTy eff [Fail[VsysError]] {
     if val_ty.tag != 5 {
+        // A callback named like a builtin type wins over the builtin, as in Rust.
+        if val_ty.name_end > val_ty.name_start && val_ty.tag <= TAG_BOOL {
+            match find_extern(in externs, in arena, val_ty.name_start, val_ty.name_end) {
+                Option::Some(_) => {
+                    return ValTy {
+                        tag: TAG_HANDLE,
+                        num_kind: 0,
+                        name_start: val_ty.name_start,
+                        name_end: val_ty.name_end,
+                    };
+                }
+                Option::None => (),
+            }
+        }
         return val_ty;
     }
     match find_enum(in enums, in arena, val_ty.name_start, val_ty.name_end) {
@@ -1313,7 +1843,18 @@ fn resolve_val_ty(
                 name_start: val_ty.name_start,
                 name_end: val_ty.name_end,
             },
-            Option::None => fail_vsys(err_type(), 0, 0, 401),
+            Option::None => fail_vsys_with(
+                err_type(),
+                0,
+                0,
+                E_FOREIGN_UNKNOWN,
+                val_ty.name_start,
+                val_ty.name_end,
+                0,
+                0,
+                0,
+                0
+            ),
         },
     }
 }
@@ -1381,7 +1922,11 @@ fn encode_fun(
             put_str(inout encoder, in "value");
             encode_val_ty(inout encoder, in param.val_ty, in arena);
         } else if param.kind == 2 {
-            let access_name = if param.access == 1 { "in" } else { "inout" };
+            let access_name = if param.access == ACCESS_IN {
+                "in"
+            } else {
+                "inout"
+            };
             if !param.is_struct && !param.flag {
                 put_str(inout encoder, in "nocapture-slice");
                 put_str(inout encoder, in access_name);
@@ -1400,9 +1945,9 @@ fn encode_fun(
             }
         } else if param.kind == 3 {
             put_str(inout encoder, in "nocapture-pointer");
-            let access_name = if param.access == 1 {
+            let access_name = if param.access == ACCESS_IN {
                 "in"
-            } else if param.access == 2 {
+            } else if param.access == ACCESS_INOUT {
                 "inout"
             } else {
                 "out"
@@ -1418,11 +1963,11 @@ fn encode_fun(
             }
         } else if param.kind == 4 {
             put_str(inout encoder, in "extern-handle");
-            let access_name = if param.access == 1 {
+            let access_name = if param.access == ACCESS_IN {
                 "in"
-            } else if param.access == 2 {
+            } else if param.access == ACCESS_INOUT {
                 "inout"
-            } else if param.access == 3 {
+            } else if param.access == ACCESS_OUT {
                 "out"
             } else {
                 "sink"
@@ -1441,7 +1986,14 @@ fn encode_fun(
             put_bytes(inout encoder, in arena[param.pointee_start..param.pointee_end]);
         } else {
             put_str(inout encoder, in "pinned-buffer");
-            put_str(inout encoder, in if param.access == 1 { "in" } else { "inout" });
+            put_str(
+                inout encoder,
+                in if param.access == ACCESS_IN {
+                    "in"
+                } else {
+                    "inout"
+                }
+            );
             put_str(inout encoder, in scalar_name(param.pointee_scalar));
         }
     }
@@ -1471,33 +2023,20 @@ fn encode_fun(
 const KIND_HANDLE: u8 = 4;
 const KIND_CSTR: u8 = 5;
 const KIND_CWSTR: u8 = 6;
+// The access modes a parameter records (`ParDef.access`).
+const ACCESS_IN: u8 = 1;
+const ACCESS_INOUT: u8 = 2;
 const ACCESS_SINK: u8 = 4;
 const LINEAR: u8 = 1;
 const TAG_UNIT: u8 = 1;
-// `fail_vsys` codes of these checks.
-const CODE_CSTR_SINK: u32 = 610;
-const CODE_DROP_IMPORT: u32 = 611;
-const CODE_NO_FINALIZER: u32 = 612;
-const CODE_EMPTY_WIRE: u32 = 613;
-const CODE_NO_DECLARATIONS: u32 = 614;
-const CODE_CAPTURING_POINTER: u32 = 615;
-const CODE_UNKNOWN_HANDLE: u32 = 616;
-const CODE_UNKNOWN_WIRE_LENGTH: u32 = 617;
-const CODE_NEGATIVE_WIRE_LENGTH: u32 = 618;
-const CODE_DUPLICATE_CONST: u32 = 619;
-const CODE_CFG_PLATFORM: u32 = 620;
-const CODE_CFG_KEY: u32 = 621;
-const CODE_CFG_DUPLICATE: u32 = 622;
-const CODE_LINK_ATTRIBUTE: u32 = 623;
-const CODE_DUPLICATE_DECLARATION: u32 = 624;
-// A `nocapture`/`retain` parameter names no callback type.
-const CODE_NOT_A_CALLBACK: u32 = 625;
-// A callback type's call takes a function parameter.
-const CODE_CALLBACK_TAKES_FUNCTION: u32 = 626;
-// A handle parameter with no mode.
-const CODE_HANDLE_NEEDS_MODE: u32 = 627;
-// More float arguments than RISC-V LP64D passes in registers.
-const CODE_LP64D_FLOAT_ARGUMENTS: u32 = 628;
+const CALLEE_NAME: Str = "callee";
+const KIND_SLICE: u8 = 2;
+const KIND_POINTER: u8 = 3;
+const TAG_SCALAR: u8 = 2;
+const TAG_ADDRESS: u8 = 6;
+const TAG_NULLABLE_ADDRESS: u8 = 7;
+const TAG_OPTION_HANDLE: u8 = 9;
+const TAG_NON_NULL_HANDLE: u8 = 10;
 const LINEARITY_CALLBACK: u8 = 3;
 const KIND_VALUE: u8 = 1;
 const KIND_FUNCTION: u8 = 8;
@@ -1517,52 +2056,19 @@ fn sinks(in param: ParDef, in arena: Slice[u8], start: u64, end: u64) -> bool {
         && eq_bytes(in arena[param.pointee_start..param.pointee_end], in arena[start..end])
 }
 
-fn check_handles(
+// The checks Rust makes once every function is resolved: a drop import is
+// `fn symbol(sink h: T) -> ForeignVal[Unit];`, a linear handle has a
+// finalizer and no constant takes another declaration's name. `externs` and
+// `consts` are sorted by name, so the first failure is the one Rust names.
+fn check_finalizers(
     in funs: Slice[FunDef],
     in pars: Slice[ParDef],
     in externs: Slice[ExternDef],
+    in consts: Slice[ConstDef],
+    in enums: Slice[EnumDef],
+    in wires: Slice[WireStructDef],
     in arena: Slice[u8]
 ) eff [Fail[VsysError]] {
-    // A refused C string skips the call, so it must not take a handle
-    // whose ownership the call would consume.
-    for fun_index in 0..funs.len() {
-        let func = match funs.try_get(fun_index) {
-            Option::Some(v) => v,
-            Option::None => continue,
-        };
-        let mut cstr = false;
-        let mut r#sink = false;
-        for param_pos in 0..func.param_count {
-            match pars.try_get(wrapping_add(func.param_start, param_pos)) {
-                Option::Some(param) => {
-                    if param.kind == KIND_CSTR || param.kind == KIND_CWSTR {
-                        cstr = true;
-                    }
-                    if param.kind == KIND_HANDLE && param.access == ACCESS_SINK {
-                        r#sink = true;
-                    }
-                },
-                Option::None => (),
-            }
-        }
-        if cstr && r#sink {
-            return fail_vsys(err_unsupported(), 0, 0, CODE_CSTR_SINK);
-        }
-    }
-    // A handle parameter names a declared extern or callback type.
-    for param_index in 0..pars.len() {
-        match pars.try_get(param_index) {
-            Option::Some(param) => {
-                if param.kind == KIND_HANDLE
-                    && find_extern(in externs, in arena, param.pointee_start, param.pointee_end)
-                        .is_none()
-                {
-                    return fail_vsys(err_type(), 0, 0, CODE_UNKNOWN_HANDLE);
-                }
-            },
-            Option::None => (),
-        }
-    }
     for extern_index in 0..externs.len() {
         let t = match externs.try_get(extern_index) {
             Option::Some(v) => v,
@@ -1594,9 +2100,27 @@ fn check_handles(
                 break;
             }
             if !ok {
-                return fail_vsys(err_type(), 0, 0, CODE_DROP_IMPORT);
+                return fail_vsys_with(
+                    err_type(),
+                    0,
+                    0,
+                    E_DROP_IMPORT,
+                    t.drop_start,
+                    t.drop_end,
+                    t.name_start,
+                    t.name_end,
+                    0,
+                    0
+                );
             }
         }
+    }
+    // Every drop import is checked before any finalizer, as in Rust.
+    for extern_index in 0..externs.len() {
+        let t = match externs.try_get(extern_index) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
         // A linear handle must have a way out: at least one finalizer.
         if t.linearity == LINEAR {
             let mut finalized = false;
@@ -1612,8 +2136,55 @@ fn check_handles(
                 }
             }
             if !finalized {
-                return fail_vsys(err_type(), 0, 0, CODE_NO_FINALIZER);
+                return fail_vsys_with(
+                    err_type(),
+                    0,
+                    0,
+                    E_NO_FINALIZER,
+                    t.name_start,
+                    t.name_end,
+                    0,
+                    0,
+                    0,
+                    0
+                );
             }
+        }
+    }
+    for const_index in 0..consts.len() {
+        let c = match consts.try_get(const_index) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let mut taken = name_exists(find_enum(in enums, in arena, c.name_start, c.name_end))
+            || name_exists(find_wire(in wires, in arena, c.name_start, c.name_end))
+            || name_exists(find_extern(in externs, in arena, c.name_start, c.name_end));
+        for fun_index in 0..funs.len() {
+            match funs.try_get(fun_index) {
+                Option::Some(func) => {
+                    if eq_bytes(
+                        in arena[func.sym_start..func.sym_end],
+                        in arena[c.name_start..c.name_end]
+                    ) {
+                        taken = true;
+                    }
+                },
+                Option::None => (),
+            }
+        }
+        if taken {
+            return fail_vsys_with(
+                err_duplicate(),
+                0,
+                0,
+                E_CONSTANT_COLLIDES,
+                c.name_start,
+                c.name_end,
+                0,
+                0,
+                0,
+                0
+            );
         }
     }
 }
@@ -1646,31 +2217,31 @@ fn cfg_attribute(inout parser: P, in os: Str, in arch: Str) -> bool eff [Fail[Vs
         {
             let arena = parser.arena.as_slice();
             if eq_str(in arena, key_start, key_end, in "os") {
-                if saw_os {
-                    return err_at(in parser, err_duplicate(), CODE_CFG_DUPLICATE);
-                }
-                saw_os = true;
                 if !eq_str(in arena, start, end, in "linux")
                     && !eq_str(in arena, start, end, in "macos")
                     && !eq_str(in arena, start, end, in "windows")
                 {
-                    return err_at(in parser, err_type(), CODE_CFG_PLATFORM);
+                    return err_at(in parser, err_target(), E_CFG_OS);
                 }
+                if saw_os {
+                    return err_at(in parser, err_duplicate(), E_CFG_DUPLICATE);
+                }
+                saw_os = true;
                 active = active && eq_str(in arena, start, end, in os);
             } else if eq_str(in arena, key_start, key_end, in "arch") {
-                if saw_arch {
-                    return err_at(in parser, err_duplicate(), CODE_CFG_DUPLICATE);
-                }
-                saw_arch = true;
                 if !eq_str(in arena, start, end, in CFG_ARCH_X86_64)
                     && !eq_str(in arena, start, end, in CFG_ARCH_AARCH64)
                     && !eq_str(in arena, start, end, in CFG_ARCH_RISCV64)
                 {
-                    return err_at(in parser, err_type(), CODE_CFG_PLATFORM);
+                    return err_at(in parser, err_target(), E_CFG_ARCH);
                 }
+                if saw_arch {
+                    return err_at(in parser, err_duplicate(), E_CFG_DUPLICATE);
+                }
+                saw_arch = true;
                 active = active && eq_str(in arena, start, end, in arch);
             } else {
-                return err_at(in parser, err_syntax(), CODE_CFG_KEY);
+                return err_at(in parser, err_syntax(), E_CFG_KEY);
             }
         };
         if eat_punct(inout parser, 41) {
@@ -1702,9 +2273,6 @@ fn declaration_attributes(
             if !modern && !eat_punct(inout parser, 35) {
                 break;
             }
-            if has_link {
-                return err_at(in parser, err_duplicate(), CODE_LINK_ATTRIBUTE);
-            }
             if !modern {
                 expect_punct(inout parser, 91);
             }
@@ -1713,7 +2281,10 @@ fn declaration_attributes(
             let (start, end) = take_text(inout parser);
             expect_punct(inout parser, if modern { 41 } else { 93 });
             if !is_c_identifier(in parser.arena[start..end]) {
-                return err_at(in parser, err_syntax(), 559);
+                return err_at(in parser, err_syntax(), E_LINK_NAME_IDENTIFIER);
+            }
+            if has_link {
+                return err_at(in parser, err_duplicate(), E_LINK_ATTRIBUTE_DUPLICATE);
             }
             has_link = true;
             link_start = start;
@@ -1721,7 +2292,7 @@ fn declaration_attributes(
         }
     }
     if has_link && !is_word(in parser, in "fn") {
-        return err_at(in parser, err_syntax(), CODE_LINK_ATTRIBUTE);
+        return err_at(in parser, err_syntax(), E_LINK_ATTRIBUTE_FN);
     }
     (active, has_link, link_start, link_end)
 }
@@ -1747,7 +2318,15 @@ pub fn read_wire_declarations(in source: Slice[u8]) -> WireDeclarations eff [Fai
     let mut names = ChunkSeq::new[ChunkSeq[u8]]();
     let mut statically = false;
     let mut wires = empty_wire_declarations();
-    let _ = parse_library_impl(in source, inout names, inout statically, true, inout wires);
+    let limits = default_limits();
+    let _ = parse_library_impl(
+        in source,
+        in limits,
+        inout names,
+        inout statically,
+        true,
+        inout wires
+    );
     wires
 }
 
@@ -1761,22 +2340,35 @@ pub fn parse_library(
     inout names: ChunkSeq[ChunkSeq[u8]],
     inout statically: bool
 ) -> ChunkSeq[u8] eff [Fail[VsysError]] {
+    let limits = default_limits();
+    parse_library_with(in source, in limits, inout names, inout statically)
+}
+
+// `parse_library` under the work limits `limits` (never above the defaults).
+pub fn parse_library_with(
+    in source: Slice[u8],
+    in limits: VsysLimits,
+    inout names: ChunkSeq[ChunkSeq[u8]],
+    inout statically: bool
+) -> ChunkSeq[u8] eff [Fail[VsysError]] {
     let mut wires = empty_wire_declarations();
-    parse_library_impl(in source, inout names, inout statically, false, inout wires)
+    parse_library_impl(in source, in limits, inout names, inout statically, false, inout wires)
 }
 
 fn parse_library_impl(
     in source: Slice[u8],
+    in limits: VsysLimits,
     inout names: ChunkSeq[ChunkSeq[u8]],
     inout statically: bool,
     retain_wires: bool,
     inout declarations: WireDeclarations
 ) -> ChunkSeq[u8] eff [Fail[VsysError]] {
-    let lexed = lex(in source);
+    let lexed = lex_with(in source, limits);
     let mut parser = P {
         toks: lexed.toks,
         arena: lexed.arena,
         at: 0,
+        limits: limits,
     };
     expect_word(inout parser, in "sys");
     expect_word(inout parser, in "library");
@@ -1804,71 +2396,82 @@ fn parse_library_impl(
     let mut pkg_config_start: u64 = 0;
     let mut pkg_config_end: u64 = 0;
     loop {
-        if eat_punct(inout parser, 41) {
+        if eat_punct(inout parser, RPAREN) {
             break;
         }
         let (key_start, key_end) = take_word(inout parser);
-        expect_punct(inout parser, 61);
+        let key = parser.arena[key_start..key_end];
+        let known = eq_bytes(in key, in "target".as_bytes())
+            || eq_bytes(in key, in "abi".as_bytes())
+            || eq_bytes(in key, in "link".as_bytes())
+            || eq_bytes(in key, in "name".as_bytes())
+            || eq_bytes(in key, in "artifact".as_bytes())
+            || eq_bytes(in key, in "header".as_bytes())
+            || eq_bytes(in key, in "pkg_config".as_bytes());
+        if !known {
+            return err_at(in parser, err_unsupported(), E_OPTION_UNSUPPORTED);
+        }
+        expect_punct(inout parser, PUNCT_EQUALS);
         let (value_start, value_end) = take_text(inout parser);
         if eq_str(in parser.arena.as_slice(), key_start, key_end, in "target") {
             if has_target {
-                return err_at(in parser, err_duplicate(), 500);
+                return err_at(in parser, err_duplicate(), E_OPTION_DUPLICATE);
             }
             has_target = true;
             target_start = value_start;
             target_end = value_end;
         } else if eq_str(in parser.arena.as_slice(), key_start, key_end, in "abi") {
             if has_abi {
-                return err_at(in parser, err_duplicate(), 500);
+                return err_at(in parser, err_duplicate(), E_OPTION_DUPLICATE);
             }
             has_abi = true;
             abi_start = value_start;
             abi_end = value_end;
         } else if eq_str(in parser.arena.as_slice(), key_start, key_end, in "link") {
             if has_link {
-                return err_at(in parser, err_duplicate(), 500);
+                return err_at(in parser, err_duplicate(), E_OPTION_DUPLICATE);
             }
             has_link = true;
             link_start = value_start;
             link_end = value_end;
         } else if eq_str(in parser.arena.as_slice(), key_start, key_end, in "name") {
             if has_name {
-                return err_at(in parser, err_duplicate(), 500);
+                return err_at(in parser, err_duplicate(), E_OPTION_DUPLICATE);
             }
             has_name = true;
             name_start = value_start;
             name_end = value_end;
         } else if eq_str(in parser.arena.as_slice(), key_start, key_end, in "artifact") {
             if has_artifact {
-                return err_at(in parser, err_duplicate(), 500);
+                return err_at(in parser, err_duplicate(), E_OPTION_DUPLICATE);
             }
             has_artifact = true;
             artifact_start = value_start;
             artifact_end = value_end;
         } else if eq_str(in parser.arena.as_slice(), key_start, key_end, in "header") {
             if has_header {
-                return err_at(in parser, err_duplicate(), 500);
+                return err_at(in parser, err_duplicate(), E_OPTION_DUPLICATE);
             }
             has_header = true;
             header_start = value_start;
             header_end = value_end;
-        } else if eq_str(in parser.arena.as_slice(), key_start, key_end, in "pkg_config") {
+        } else {
             if has_pkg_config {
-                return err_at(in parser, err_duplicate(), 500);
+                return err_at(in parser, err_duplicate(), E_OPTION_DUPLICATE);
             }
             has_pkg_config = true;
             pkg_config_start = value_start;
             pkg_config_end = value_end;
-        } else {
-            return err_at(in parser, err_unsupported(), 501);
         }
-        if !eat_punct(inout parser, 44) {
-            expect_punct(inout parser, 41);
+        if !eat_punct(inout parser, COMMA) {
+            expect_punct(inout parser, RPAREN);
             break;
         }
     }
-    if !has_target || !has_abi || !has_link || !has_name || !has_artifact {
-        return err_at(in parser, err_syntax(), 502);
+    // Rust reads and checks the options in this order, so the first refusal
+    // it reports is the first here.
+    if !has_target {
+        return option_missing("target");
     }
     let (expected_abi, target_os, target_arch) = if eq_str(
         in parser.arena.as_slice(),
@@ -1906,18 +2509,36 @@ fn parse_library_impl(
     ) {
         ("lp64d", "linux", "riscv64")
     } else {
-        return err_at(in parser, err_type(), 503);
+        return err_at(in parser, err_target(), E_TARGET_TRIPLE);
     };
+    if !has_abi {
+        return option_missing("abi");
+    }
     if !eq_str(in parser.arena.as_slice(), abi_start, abi_end, in expected_abi) {
-        return err_at(in parser, err_type(), 504);
+        return err_at(in parser, err_target(), E_TARGET_ABI);
+    }
+    if !has_link {
+        return option_missing("link");
     }
     if !eq_str(in parser.arena.as_slice(), link_start, link_end, in "static")
         && !eq_str(in parser.arena.as_slice(), link_start, link_end, in "dynamic")
     {
-        return err_at(in parser, err_type(), 505);
+        return err_at(in parser, err_link(), E_LINK_KIND);
+    }
+    if !has_name {
+        return option_missing("name");
     }
     if !is_bare_link_name(in parser.arena[name_start..name_end]) {
-        return err_at(in parser, err_type(), 506);
+        return err_at(in parser, err_link(), E_LINK_NAME);
+    }
+    if has_header && !is_header_reference(in parser.arena[header_start..header_end]) {
+        return err_at(in parser, err_link(), E_HEADER);
+    }
+    if has_pkg_config && !is_pkg_config(in parser.arena[pkg_config_start..pkg_config_end]) {
+        return err_at(in parser, err_link(), E_PKG_CONFIG);
+    }
+    if !has_artifact {
+        return option_missing("artifact");
     }
     let blake3_bytes = parse_artifact_blake3(in parser, artifact_start, artifact_end);
     expect_punct(inout parser, 123);
@@ -1953,31 +2574,56 @@ fn parse_library_impl(
             pars.len()
         );
         if is_word(in parser, in "const") {
+            if active && consts.len() >= parser.limits.variants {
+                return err_at(in parser, err_limit(), E_CONSTANT_DECLARATION_BUDGET);
+            }
             let _ = bump(inout parser);
             let (const_start, const_end) = take_word(inout parser);
-            if is_reserved_type(in parser.arena[const_start..const_end])
-                || eq_str(in parser.arena.as_slice(), const_start, const_end, in "true")
+            if is_reserved_type(in parser.arena[const_start..const_end]) {
+                return fail_vsys(err_type(), 0, 0, E_RESERVED_TYPE);
+            }
+            if eq_str(in parser.arena.as_slice(), const_start, const_end, in "true")
                 || eq_str(in parser.arena.as_slice(), const_start, const_end, in "false")
             {
-                return err_at(in parser, err_type(), 510);
+                return err_at(in parser, err_type(), E_RESERVED_CONSTANT);
             }
             expect_punct(inout parser, 58);
             let (scalar_start, scalar_end) = take_word(inout parser);
             let scalar = parse_scalar(in parser.arena[scalar_start..scalar_end]);
             if scalar == 0 {
-                return err_at(in parser, err_unsupported(), 511);
+                return err_at(in parser, err_unsupported(), E_CONSTANT_SCALAR);
             }
             expect_punct(inout parser, 61);
             let negative = eat_punct(inout parser, 45);
             let magnitude = take_num(inout parser);
             if negative && !scalar_signed(scalar) {
-                return err_at(in parser, err_type(), 512);
+                return err_at_with(
+                    in parser,
+                    err_type(),
+                    E_CONSTANT_NEGATIVE,
+                    const_start,
+                    const_end,
+                    0,
+                    0,
+                    widen_u64(scalar),
+                    0
+                );
             }
             let bits = scalar_bits(scalar);
             if negative {
                 let max_neg = wrapping_shl_u64(1, wrapping_sub(widen_u32(bits), 1));
                 if magnitude > max_neg {
-                    return err_at(in parser, err_type(), 513);
+                    return err_at_with(
+                        in parser,
+                        err_type(),
+                        E_CONSTANT_RANGE,
+                        const_start,
+                        const_end,
+                        0,
+                        0,
+                        widen_u64(scalar),
+                        0
+                    );
                 }
             } else {
                 let max_pos: u64 = if scalar_signed(scalar) {
@@ -1988,7 +2634,17 @@ fn parse_library_impl(
                     wrapping_sub(wrapping_shl_u64(1, widen_u32(bits)), 1)
                 };
                 if magnitude > max_pos {
-                    return err_at(in parser, err_type(), 514);
+                    return err_at_with(
+                        in parser,
+                        err_type(),
+                        E_CONSTANT_RANGE,
+                        const_start,
+                        const_end,
+                        0,
+                        0,
+                        widen_u64(scalar),
+                        0
+                    );
                 }
             }
             expect_punct(inout parser, 59);
@@ -2000,16 +2656,22 @@ fn parse_library_impl(
                 magnitude: magnitude,
             });
         } else if is_word(in parser, in "enum") {
+            if active && enums.len() >= parser.limits.enums {
+                return err_at(in parser, err_limit(), E_ENUM_DECLARATION_BUDGET);
+            }
             let _ = bump(inout parser);
             let (enum_start, enum_end) = take_word(inout parser);
             if is_reserved_type(in parser.arena[enum_start..enum_end]) {
-                return err_at(in parser, err_type(), 520);
+                return fail_vsys(err_type(), 0, 0, E_RESERVED_TYPE);
             }
             expect_punct(inout parser, 58);
             let (scalar_start, scalar_end) = take_word(inout parser);
             let scalar = parse_scalar(in parser.arena[scalar_start..scalar_end]);
-            if scalar == 0 || scalar_signed(scalar) || scalar == 9 {
-                return err_at(in parser, err_unsupported(), 521);
+            if scalar == 0 {
+                return err_at(in parser, err_unsupported(), E_ENUM_CARRIER_MISSING);
+            }
+            if scalar_signed(scalar) || scalar == 9 {
+                return err_at(in parser, err_unsupported(), E_ENUM_CARRIER_WIDTH);
             }
             expect_punct(inout parser, 123);
             let variant_start = enum_vars.len();
@@ -2018,12 +2680,15 @@ fn parse_library_impl(
                 if eat_punct(inout parser, 125) {
                     break;
                 }
+                if variant_count >= parser.limits.variants {
+                    return err_at(in parser, err_limit(), E_ENUM_VARIANT_BUDGET);
+                }
                 let (variant_name_start, variant_name_end) = take_word(inout parser);
                 expect_punct(inout parser, 61);
                 let value = take_num(inout parser);
                 let bits = scalar_bits(scalar);
                 if bits < 64 && value >= wrapping_shl_u64(1, widen_u32(bits)) {
-                    return err_at(in parser, err_type(), 522);
+                    return err_at(in parser, err_type(), E_ENUM_DISCRIMINANT_WIDTH);
                 }
                 for k in 0..variant_count {
                     let prev = match enum_vars.try_get(wrapping_add(variant_start, k)) {
@@ -2031,13 +2696,7 @@ fn parse_library_impl(
                         Option::None => continue,
                     };
                     if prev.value == value {
-                        return err_at(in parser, err_duplicate(), 523);
-                    }
-                    if eq_bytes(
-                        in parser.arena[prev.name_start..prev.name_end],
-                        in parser.arena[variant_name_start..variant_name_end]
-                    ) {
-                        return err_at(in parser, err_duplicate(), 524);
+                        return err_at(in parser, err_duplicate(), E_ENUM_DISCRIMINANT_DUPLICATE);
                     }
                 }
                 enum_vars.push(EnumVar {
@@ -2052,7 +2711,25 @@ fn parse_library_impl(
                 }
             }
             if variant_count == 0 {
-                return err_at(in parser, err_type(), 525);
+                return err_at(in parser, err_type(), E_ENUM_EMPTY);
+            }
+            for j in 1..variant_count {
+                let later = match enum_vars.try_get(wrapping_add(variant_start, j)) {
+                    Option::Some(v) => v,
+                    Option::None => continue,
+                };
+                for k in 0..j {
+                    let earlier = match enum_vars.try_get(wrapping_add(variant_start, k)) {
+                        Option::Some(v) => v,
+                        Option::None => continue,
+                    };
+                    if eq_bytes(
+                        in parser.arena[earlier.name_start..earlier.name_end],
+                        in parser.arena[later.name_start..later.name_end]
+                    ) {
+                        return fail_vsys(err_duplicate(), 0, 0, E_ENUM_VARIANT_DUPLICATE);
+                    }
+                }
             }
             sort_vars(inout enum_vars, variant_start, variant_count, in parser.arena.as_slice());
             enums.push(EnumDef {
@@ -2065,6 +2742,9 @@ fn parse_library_impl(
         } else if (is_word(in parser, in "linear") || is_word(in parser, in "affine"))
             && peek_is_word(in parser, 1, in "extern")
         {
+            if active && count_plain_externs(in externs.as_slice()) >= parser.limits.enums {
+                return err_at(in parser, err_limit(), E_EXTERN_DECLARATION_BUDGET);
+            }
             let linearity: u8 = if is_word(in parser, in "linear") {
                 1
             } else {
@@ -2074,23 +2754,18 @@ fn parse_library_impl(
             let _ = bump(inout parser);
             if is_word(in parser, in "mapping") {
                 if linearity != 1 {
-                    return err_at(in parser, err_type(), 530);
+                    return err_at(in parser, err_type(), E_MAPPING_LINEAR);
                 }
                 let _ = bump(inout parser);
                 let (extern_start, extern_end) = take_word(inout parser);
                 if is_reserved_type(in parser.arena[extern_start..extern_end]) {
-                    return err_at(in parser, err_type(), 531);
+                    return fail_vsys(err_type(), 0, 0, E_RESERVED_TYPE);
                 }
                 expect_punct(inout parser, 91);
                 let (mapping_start, mapping_end) = take_word(inout parser);
                 let mapping_scalar = parse_scalar(in parser.arena[mapping_start..mapping_end]);
-                if mapping_scalar != 1
-                    && mapping_scalar != 5
-                    && mapping_scalar != 7
-                    && mapping_scalar != 8
-                    && mapping_scalar != 9
-                {
-                    return err_at(in parser, err_unsupported(), 532);
+                if !is_in_place_scalar(mapping_scalar) {
+                    return err_at(in parser, err_unsupported(), E_MAPPING_ELEMENT);
                 }
                 expect_punct(inout parser, 93);
                 expect_punct(inout parser, 59);
@@ -2107,14 +2782,14 @@ fn parse_library_impl(
                 expect_word(inout parser, in "type");
                 let (extern_start, extern_end) = take_word(inout parser);
                 if is_reserved_type(in parser.arena[extern_start..extern_end]) {
-                    return err_at(in parser, err_type(), 533);
+                    return fail_vsys(err_type(), 0, 0, E_RESERVED_TYPE);
                 }
                 let mut has_drop = false;
                 let mut drop_start: u64 = 0;
                 let mut drop_end: u64 = 0;
                 if is_word(in parser, in "drop") {
                     if linearity == 1 {
-                        return err_at(in parser, err_type(), 534);
+                        return err_at(in parser, err_type(), E_DROP_LINEAR);
                     }
                     let _ = bump(inout parser);
                     let (word_start, word_end) = take_word(inout parser);
@@ -2134,12 +2809,15 @@ fn parse_library_impl(
                 });
             }
         } else if is_word(in parser, in "wire") {
+            if active && wires.len() >= parser.limits.wire_structs {
+                return err_at(in parser, err_limit(), E_WIRE_DECLARATION_BUDGET);
+            }
             let wire_tok = cur(in parser);
             let _ = bump(inout parser);
             expect_word(inout parser, in "struct");
             let (wire_start, wire_end) = take_word(inout parser);
             if is_reserved_type(in parser.arena[wire_start..wire_end]) {
-                return err_at(in parser, err_type(), 540);
+                return fail_vsys(err_type(), 0, 0, E_RESERVED_TYPE);
             }
             expect_punct(inout parser, 123);
             let field_start = wire_fields.len();
@@ -2147,6 +2825,9 @@ fn parse_library_impl(
             loop {
                 if eat_punct(inout parser, 125) {
                     break;
+                }
+                if field_count >= parser.limits.wire_fields {
+                    return err_at(in parser, err_limit(), E_WIRE_FIELD_BUDGET);
                 }
                 let field_tok = cur(in parser);
                 let (field_name_start, field_name_end) = take_word(inout parser);
@@ -2165,8 +2846,29 @@ fn parse_library_impl(
                     break;
                 }
             }
+            // The span of the whole declaration runs to its closing brace.
+            let closing = parser.toks.try_get(wrapping_sub(parser.at, 1)).unwrap_or(wire_tok);
+            let closing_end = closing.span_end;
             if field_count == 0 {
-                return err_at(in parser, err_type(), CODE_EMPTY_WIRE);
+                return err_at(in parser, err_type(), E_WIRE_EMPTY);
+            }
+            for j in 1..field_count {
+                let later = match wire_fields.try_get(wrapping_add(field_start, j)) {
+                    Option::Some(v) => v,
+                    Option::None => continue,
+                };
+                for k in 0..j {
+                    let earlier = match wire_fields.try_get(wrapping_add(field_start, k)) {
+                        Option::Some(v) => v,
+                        Option::None => continue,
+                    };
+                    if eq_bytes(
+                        in parser.arena[earlier.name_start..earlier.name_end],
+                        in parser.arena[later.name_start..later.name_end]
+                    ) {
+                        return fail_vsys(err_duplicate(), 0, 0, E_WIRE_FIELD_DUPLICATE);
+                    }
+                }
             }
             wires.push(WireStructDef {
                 name_start: wire_start,
@@ -2175,10 +2877,14 @@ fn parse_library_impl(
                 field_count: field_count,
                 size: 0,
                 alignment: 0,
+                cost: 0,
                 span_start: wire_tok.span_start,
-                span_end: wire_tok.span_end,
+                span_end: closing_end,
             });
         } else if is_word(in parser, in "fn") || is_word(in parser, in "callback") {
+            if active && funs.len() >= parser.limits.functions {
+                return err_at(in parser, err_limit(), E_FUNCTION_DECLARATION_BUDGET);
+            }
             let is_callback = is_word(in parser, in "callback");
             if is_callback {
                 let _ = bump(inout parser);
@@ -2195,7 +2901,7 @@ fn parse_library_impl(
                     name_start: callee_start,
                     name_end: callee_end,
                     kind: 4,
-                    access: 1,
+                    access: ACCESS_IN,
                     flag: false,
                     val_ty: ValTy {
                         tag: 1,
@@ -2207,22 +2913,33 @@ fn parse_library_impl(
                     pointee_start: sym_start,
                     pointee_end: sym_end,
                     is_struct: false,
+                    type_span_start: 0,
+                    type_span_end: 0,
+                    decl_span_start: 0,
+                    decl_span_end: 0,
                 });
                 param_count = 1;
             }
             let mut has_variadic = false;
             let mut variadic_from: u64 = 0;
+            // A callback's own pointer is no declared parameter.
+            let callee_count: u64 = if is_callback { 1 } else { 0 };
             loop {
                 if eat_punct(inout parser, 41) {
                     break;
                 }
+                let declared = wrapping_sub(param_count, callee_count);
+                if declared >= parser.limits.parameters {
+                    return err_at(in parser, err_limit(), E_PARAMETER_BUDGET);
+                }
+                let param_first = cur(in parser);
                 if cur(in parser).kind == tok_ellipsis() {
-                    if has_variadic || param_count == 0 {
-                        return err_at(in parser, err_syntax(), 550);
+                    if has_variadic || declared == 0 {
+                        return err_at(in parser, err_syntax(), E_ELLIPSIS_PLACE);
                     }
                     let _ = bump(inout parser);
                     if !eat_punct(inout parser, 44) || peek_is_punct(in parser, 0, 41) {
-                        return err_at(in parser, err_syntax(), 551);
+                        return err_at(in parser, err_syntax(), E_ELLIPSIS_TAIL);
                     }
                     has_variadic = true;
                     variadic_from = param_count;
@@ -2238,12 +2955,13 @@ fn parse_library_impl(
                     let _ = bump(inout parser);
                     let (param_name_start, param_name_end) = take_word(inout parser);
                     expect_punct(inout parser, 58);
+                    let callback_tok = cur(in parser);
                     let (callback_start, callback_end) = take_word(inout parser);
                     pars.push(ParDef {
                         name_start: param_name_start,
                         name_end: param_name_end,
                         kind: 8,
-                        access: 1,
+                        access: ACCESS_IN,
                         flag: retain,
                         val_ty: ValTy {
                             tag: 1,
@@ -2255,6 +2973,10 @@ fn parse_library_impl(
                         pointee_start: callback_start,
                         pointee_end: callback_end,
                         is_struct: false,
+                        type_span_start: callback_tok.span_start,
+                        type_span_end: callback_tok.span_end,
+                        decl_span_start: 0,
+                        decl_span_end: 0,
                     });
                     param_count = wrapping_add(param_count, 1);
                     if !eat_punct(inout parser, 44) {
@@ -2274,12 +2996,13 @@ fn parse_library_impl(
                     let _ = bump(inout parser);
                     let (param_name_start, param_name_end) = take_word(inout parser);
                     expect_punct(inout parser, 58);
+                    let handle_tok = cur(in parser);
                     let (handle_start, handle_end) = take_word(inout parser);
                     pars.push(ParDef {
                         name_start: param_name_start,
                         name_end: param_name_end,
                         kind: 4,
-                        access: 4,
+                        access: ACCESS_SINK,
                         flag: false,
                         val_ty: ValTy {
                             tag: 1,
@@ -2291,6 +3014,10 @@ fn parse_library_impl(
                         pointee_start: handle_start,
                         pointee_end: handle_end,
                         is_struct: false,
+                        type_span_start: handle_tok.span_start,
+                        type_span_end: handle_tok.span_end,
+                        decl_span_start: 0,
+                        decl_span_end: 0,
                     });
                     param_count = wrapping_add(param_count, 1);
                     if !eat_punct(inout parser, 44) {
@@ -2317,15 +3044,15 @@ fn parse_library_impl(
                         && is_word(in parser, in "Pinned")
                         && peek_is_punct(in parser, 1, 91)
                     {
-                        if access == 3 {
-                            return err_at(in parser, err_unsupported(), 552);
+                        if access == ACCESS_OUT {
+                            return err_at(in parser, err_unsupported(), E_PINNED_MODE);
                         }
                         let _ = bump(inout parser);
                         expect_punct(inout parser, 91);
                         let (elem_start, elem_end) = take_word(inout parser);
                         let scalar = parse_scalar(in parser.arena[elem_start..elem_end]);
-                        if scalar == 0 {
-                            return err_at(in parser, err_unsupported(), 553);
+                        if !is_in_place_scalar(scalar) {
+                            return err_at(in parser, err_unsupported(), E_PINNED_ELEMENT);
                         }
                         expect_punct(inout parser, 93);
                         pars.push(ParDef {
@@ -2344,6 +3071,10 @@ fn parse_library_impl(
                             pointee_start: 0,
                             pointee_end: 0,
                             is_struct: false,
+                            type_span_start: 0,
+                            type_span_end: 0,
+                            decl_span_start: 0,
+                            decl_span_end: 0,
                         });
                     } else if is_nocapture {
                         pars.push(parse_borrowed_param(
@@ -2353,13 +3084,25 @@ fn parse_library_impl(
                             access
                         ));
                     } else {
+                        let handle_tok = cur(in parser);
                         let (handle_start, handle_end) = take_word(inout parser);
                         // Without `nocapture`, `in`/`inout` name an extern-type
                         // handle; anything else is a capturing pointer.
                         let ends = peek_is_punct(in parser, 0, COMMA)
                             || peek_is_punct(in parser, 0, RPAREN);
                         if access == ACCESS_OUT || !ends {
-                            return err_at(in parser, err_unsupported(), CODE_CAPTURING_POINTER);
+                            return fail_vsys_with(
+                                err_unsupported(),
+                                param_first.span_start,
+                                handle_tok.span_end,
+                                E_CAPTURING_POINTER,
+                                0,
+                                0,
+                                0,
+                                0,
+                                access_keyword(access),
+                                0
+                            );
                         }
                         pars.push(ParDef {
                             name_start: param_name_start,
@@ -2377,11 +3120,15 @@ fn parse_library_impl(
                             pointee_start: handle_start,
                             pointee_end: handle_end,
                             is_struct: false,
+                            type_span_start: handle_tok.span_start,
+                            type_span_end: handle_tok.span_end,
+                            decl_span_start: param_first.span_start,
+                            decl_span_end: handle_tok.span_end,
                         });
                     }
                 } else {
                     if is_nocapture {
-                        return err_at(in parser, err_unsupported(), 554);
+                        return err_at(in parser, err_unsupported(), E_NOCAPTURE_MODE);
                     }
                     let (param_name_start, param_name_end) = take_word(inout parser);
                     expect_punct(inout parser, 58);
@@ -2397,6 +3144,10 @@ fn parse_library_impl(
                         pointee_start: 0,
                         pointee_end: 0,
                         is_struct: false,
+                        type_span_start: 0,
+                        type_span_end: 0,
+                        decl_span_start: 0,
+                        decl_span_end: 0,
                     });
                 }
                 param_count = wrapping_add(param_count, 1);
@@ -2404,6 +3155,14 @@ fn parse_library_impl(
                     expect_punct(inout parser, 41);
                     break;
                 }
+            }
+            if has_duplicate_parameter(
+                in pars.as_slice(),
+                in parser.arena.as_slice(),
+                wrapping_add(param_start, if is_callback { 1 } else { 0 }),
+                wrapping_add(param_start, param_count)
+            ) {
+                return fail_vsys(err_duplicate(), 0, 0, E_PARAMETER_DUPLICATE);
             }
             let mut has_len = false;
             let mut len_name_start: u64 = 0;
@@ -2416,10 +3175,10 @@ fn parse_library_impl(
             };
             let mut errno = false;
             if is_callback || !peek_is_punct(in parser, 0, 59) {
-                if cur(in parser).kind != tok_arrow() {
-                    return err_at(in parser, err_syntax(), 560);
+                // Rust reads the token before it checks it, so it blames the next one.
+                if bump(inout parser).kind != tok_arrow() {
+                    return err_at(in parser, err_syntax(), E_RETURN_FOREIGN_VAL);
                 }
-                let _ = bump(inout parser);
                 expect_word(inout parser, in "ForeignVal");
                 expect_punct(inout parser, 91);
                 if is_word(in parser, in "Option") && peek_is_punct(in parser, 1, 91) {
@@ -2438,14 +3197,14 @@ fn parse_library_impl(
                         && eq_str(in parser.arena.as_slice(), result_start, result_end, in "CStr")
                     {
                         if is_callback {
-                            return err_at(in parser, err_unsupported(), 561);
+                            return err_at(in parser, err_unsupported(), E_CALLBACK_CSTR);
                         }
                         result.tag = 11;
                     } else if !has_len
                         && eq_str(in parser.arena.as_slice(), result_start, result_end, in "CWStr")
                     {
                         if is_callback {
-                            return err_at(in parser, err_unsupported(), 562);
+                            return err_at(in parser, err_unsupported(), E_CALLBACK_CWSTR);
                         }
                         result.tag = 12;
                     } else {
@@ -2465,7 +3224,7 @@ fn parse_library_impl(
                     && cur(in parser).text_start == widen_u64(PUNCT_LBRACE)
                 {
                     if is_callback {
-                        return err_at(in parser, err_unsupported(), CODE_REFINED_CALLBACK);
+                        return err_at(in parser, err_unsupported(), E_REFINED_CALLBACK);
                     }
                     result = parse_refined_val_type(inout parser);
                 } else {
@@ -2478,6 +3237,9 @@ fn parse_library_impl(
                 }
             }
             expect_punct(inout parser, 59);
+            if is_callback && has_variadic {
+                return err_at(in parser, err_unsupported(), E_CALLBACK_VARIADIC);
+            }
             if is_callback {
                 externs.push(ExternDef {
                     name_start: sym_start,
@@ -2509,7 +3271,7 @@ fn parse_library_impl(
                 indirect: is_callback,
             });
         } else {
-            return err_at(in parser, err_syntax(), 570);
+            return err_at(in parser, err_unsupported(), E_DECLARATION_EXPECTED);
         }
         // The declaration is syntactically checked on every target. Only
         // active declarations take part in resolution and encoding.
@@ -2525,25 +3287,43 @@ fn parse_library_impl(
         }
     }
     if cur(in parser).kind != tok_eof() {
-        return err_at(in parser, err_syntax(), 571);
+        return err_at(in parser, err_syntax(), E_TRAILING);
     }
     if funs.len() == 0 && consts.len() == 0 {
-        return err_at(in parser, err_type(), CODE_NO_DECLARATIONS);
+        return err_at(in parser, err_type(), E_NO_DECLARATIONS);
     }
 
-    // Resolve byte counts before laying out wire structs.
+    // Rust refuses the first clash it meets in this order.
+    check_unique_declarations(
+        in enums.as_slice(),
+        in consts.as_slice(),
+        in funs.as_slice(),
+        in externs.as_slice(),
+        in parser.arena.as_slice()
+    );
     sort_consts(inout consts, in parser.arena.as_slice());
-    resolve_wire_lengths(inout wire_fields, in consts.as_slice(), in parser.arena.as_slice());
-    compile_all(inout wires, in wire_fields.as_slice(), in parser.arena.as_slice());
     sort_enums(inout enums, in parser.arena.as_slice());
     sort_externs(inout externs, in parser.arena.as_slice());
-    sort_wires(inout wires, in parser.arena.as_slice());
-    check_type_names(
+    check_extern_collisions(
         in enums.as_slice(),
         in externs.as_slice(),
         in wires.as_slice(),
         in parser.arena.as_slice()
     );
+    resolve_wire_declarations(
+        inout wire_fields,
+        in wires.as_slice(),
+        in consts.as_slice(),
+        in enums.as_slice(),
+        in parser.arena.as_slice()
+    );
+    compile_all(
+        inout wires,
+        in wire_fields.as_slice(),
+        in parser.arena.as_slice(),
+        parser.limits.layout_trace
+    );
+    sort_wires(inout wires, in parser.arena.as_slice());
 
     // Resolve parameter & return types.
     for fun_index in 0..funs.len() {
@@ -2551,13 +3331,39 @@ fn parse_library_impl(
             Option::Some(v) => v,
             Option::None => continue,
         };
+        if func.indirect && is_reserved_type(in parser.arena[func.sym_start..func.sym_end]) {
+            return fail_vsys(err_type(), 0, 0, E_RESERVED_TYPE);
+        }
         let mut float_arguments: u64 = 0;
+        let mut has_cstr = false;
+        let mut has_sink = false;
         for param_pos in 0..func.param_count {
             let param_index = wrapping_add(func.param_start, param_pos);
             let mut param = match pars.try_get(param_index) {
                 Option::Some(v) => v,
                 Option::None => continue,
             };
+            let declared = param_pos >= (if func.indirect { 1 } else { 0 });
+            if declared
+                && func.indirect
+                && eq_bytes(
+                    in parser.arena[param.name_start..param.name_end],
+                    in CALLEE_NAME.as_bytes()
+                )
+            {
+                return fail_vsys_with(
+                    err_duplicate(),
+                    0,
+                    0,
+                    E_CALLEE_NAME,
+                    func.sym_start,
+                    func.sym_end,
+                    0,
+                    0,
+                    0,
+                    0
+                );
+            }
             if param.kind == KIND_VALUE {
                 param
                     .val_ty = resolve_val_ty(
@@ -2567,10 +3373,81 @@ fn parse_library_impl(
                         in parser.arena.as_slice()
                     );
                 if param.val_ty.tag == TAG_HANDLE {
-                    return fail_vsys(err_unsupported(), 0, 0, CODE_HANDLE_NEEDS_MODE);
+                    return fail_vsys_with(
+                        err_unsupported(),
+                        0,
+                        0,
+                        E_HANDLE_MODE,
+                        param.name_start,
+                        param.name_end,
+                        param.val_ty.name_start,
+                        param.val_ty.name_end,
+                        0,
+                        0
+                    );
+                }
+                if param.val_ty.tag == TAG_UNIT
+                    || param.val_ty.tag == TAG_ADDRESS
+                    || param.val_ty.tag == TAG_NULLABLE_ADDRESS
+                {
+                    return err_at(in parser, err_unsupported(), E_UNIT_PARAMETER);
                 }
                 if param.val_ty.tag == TAG_FLOAT {
                     float_arguments = wrapping_add(float_arguments, 1);
+                }
+            } else if param.kind == KIND_HANDLE {
+                match find_extern(
+                    in externs.as_slice(),
+                    in parser.arena.as_slice(),
+                    param.pointee_start,
+                    param.pointee_end
+                ) {
+                    Option::Some(_) => (),
+                    Option::None => {
+                        if param.access == ACCESS_SINK {
+                            return fail_vsys_with(
+                                err_type(),
+                                param.type_span_start,
+                                param.type_span_end,
+                                E_SINK_EXTERN,
+                                param.name_start,
+                                param.name_end,
+                                param.pointee_start,
+                                param.pointee_end,
+                                0,
+                                0
+                            );
+                        }
+                        return fail_vsys_with(
+                            err_unsupported(),
+                            param.decl_span_start,
+                            param.decl_span_end,
+                            E_CAPTURING_POINTER,
+                            0,
+                            0,
+                            0,
+                            0,
+                            access_keyword(param.access),
+                            0
+                        );
+                    },
+                }
+                if param.access == ACCESS_SINK {
+                    has_sink = true;
+                }
+            } else if (param.kind == KIND_SLICE || param.kind == KIND_POINTER) && param.is_struct {
+                let at = find_wire(
+                    in wires.as_slice(),
+                    in parser.arena.as_slice(),
+                    param.pointee_start,
+                    param.pointee_end
+                );
+                if at.is_none() {
+                    return pointee_refusal(
+                        in param,
+                        in enums.as_slice(),
+                        in parser.arena.as_slice()
+                    );
                 }
             } else if param.kind == KIND_FUNCTION {
                 // `nocapture f: T` and `retain f: T` take a function: `T`
@@ -2589,47 +3466,40 @@ fn parse_library_impl(
                     Option::None => false,
                 };
                 if !is_callback {
-                    return fail_vsys(err_unsupported(), 0, 0, CODE_NOT_A_CALLBACK);
+                    return fail_vsys_with(
+                        err_unsupported(),
+                        param.type_span_start,
+                        param.type_span_end,
+                        E_FUNCTION_PARAMETER_MODE,
+                        param.name_start,
+                        param.name_end,
+                        param.pointee_start,
+                        param.pointee_end,
+                        if param.flag {
+                            KEYWORD_RETAIN
+                        } else {
+                            KEYWORD_NOCAPTURE
+                        },
+                        0
+                    );
                 }
                 if func.indirect {
-                    return fail_vsys(err_unsupported(), 0, 0, CODE_CALLBACK_TAKES_FUNCTION);
+                    return fail_vsys_with(
+                        err_unsupported(),
+                        param.type_span_start,
+                        param.type_span_end,
+                        E_CALLBACK_TAKES_FUNCTION,
+                        func.sym_start,
+                        func.sym_end,
+                        param.name_start,
+                        param.name_end,
+                        0,
+                        0
+                    );
                 }
-            } else if param.kind == 2 && param.is_struct {
-                match find_wire(
-                    in wires.as_slice(),
-                    in parser.arena.as_slice(),
-                    param.pointee_start,
-                    param.pointee_end
-                ) {
-                    Option::Some(_) => (),
-                    Option::None => return fail_vsys(err_type(), 0, 0, 600),
-                }
-            } else if param.kind == 3 && param.is_struct {
-                match find_wire(
-                    in wires.as_slice(),
-                    in parser.arena.as_slice(),
-                    param.pointee_start,
-                    param.pointee_end
-                ) {
-                    Option::Some(_) => (),
-                    Option::None => {
-                        match find_extern(
-                            in externs.as_slice(),
-                            in parser.arena.as_slice(),
-                            param.pointee_start,
-                            param.pointee_end
-                        ) {
-                            Option::Some(_) => {
-                                if param.flag {
-                                    return fail_vsys(err_type(), 0, 0, 601);
-                                }
-                                param.kind = 4;
-                                param.is_struct = false;
-                            }
-                            Option::None => return fail_vsys(err_type(), 0, 0, 602),
-                        }
-                    }
-                }
+            }
+            if param.kind == KIND_CSTR || param.kind == KIND_CWSTR {
+                has_cstr = true;
             }
             if func.has_variadic && param_pos >= func.variadic_from {
                 let word_ok = if param.kind == 1 {
@@ -2638,27 +3508,142 @@ fn parse_library_impl(
                     true
                 };
                 if !word_ok {
-                    return fail_vsys(err_unsupported(), 0, 0, 605);
+                    return fail_vsys_with(
+                        err_unsupported(),
+                        0,
+                        0,
+                        E_VARIADIC_WORD,
+                        param.name_start,
+                        param.name_end,
+                        func.sym_start,
+                        func.sym_end,
+                        0,
+                        0
+                    );
+                }
+            }
+            // A callback's arguments are each one machine word.
+            if func.indirect && param.kind == KIND_SLICE {
+                return fail_vsys_with(
+                    err_unsupported(),
+                    0,
+                    0,
+                    E_CALLBACK_SLICE,
+                    param.name_start,
+                    param.name_end,
+                    func.sym_start,
+                    func.sym_end,
+                    0,
+                    0
+                );
+            }
+            // A function pointer is a copyable word: lent `in`, never replaced or consumed.
+            if param.kind == KIND_HANDLE && param.access != ACCESS_IN {
+                let is_callback_handle = match find_extern(
+                    in externs.as_slice(),
+                    in parser.arena.as_slice(),
+                    param.pointee_start,
+                    param.pointee_end
+                ) {
+                    Option::Some(at) => match externs.try_get(at) {
+                        Option::Some(t) => t.linearity == LINEARITY_CALLBACK,
+                        Option::None => false,
+                    },
+                    Option::None => false,
+                };
+                if is_callback_handle {
+                    return fail_vsys_with(
+                        err_unsupported(),
+                        0,
+                        0,
+                        E_CALLBACK_HANDLE_ACCESS,
+                        param.name_start,
+                        param.name_end,
+                        param.pointee_start,
+                        param.pointee_end,
+                        access_keyword(param.access),
+                        0
+                    );
                 }
             }
             pars.try_set(param_index, param);
+        }
+        // A refused C string skips the call, so it must not take a handle
+        // whose ownership the call would consume.
+        if has_cstr && has_sink {
+            return fail_vsys_with(
+                err_unsupported(),
+                0,
+                0,
+                E_CSTR_SINK,
+                func.sym_start,
+                func.sym_end,
+                0,
+                0,
+                0,
+                0
+            );
         }
         // LP64D spills a ninth float argument into an integer register,
         // where the native backend puts it on the stack: refuse it.
         if eq_bytes(in expected_abi.as_bytes(), in ABI_LP64D.as_bytes())
             && float_arguments > LP64D_FLOAT_ARGUMENT_REGISTERS
         {
-            return fail_vsys(err_unsupported(), 0, 0, CODE_LP64D_FLOAT_ARGUMENTS);
+            return fail_vsys_with(
+                err_unsupported(),
+                0,
+                0,
+                E_LP64D_FLOATS,
+                func.sym_start,
+                func.sym_end,
+                0,
+                0,
+                0,
+                0
+            );
         }
-        if func.result.tag == 9 || func.result.tag == 10 {
+        // The result, and a mapping's length parameter.
+        let mut mapped = false;
+        let mut mapped_nullable = false;
+        let mut mapped_start: u64 = 0;
+        let mut mapped_end: u64 = 0;
+        if func.result.tag == TAG_OPTION_HANDLE || func.result.tag == TAG_NON_NULL_HANDLE {
+            let result_code = if func.result.tag == TAG_OPTION_HANDLE {
+                E_FOREIGN_OPTION
+            } else {
+                E_FOREIGN_NON_NULL
+            };
             match find_extern(
                 in externs.as_slice(),
                 in parser.arena.as_slice(),
                 func.result.name_start,
                 func.result.name_end
             ) {
-                Option::Some(_) => (),
-                Option::None => return fail_vsys(err_type(), 0, 0, 603),
+                Option::Some(at) => {
+                    let handle = match externs.try_get(at) {
+                        Option::Some(t) => t,
+                        Option::None => continue,
+                    };
+                    if handle.mapping != 0 {
+                        mapped = true;
+                        mapped_nullable = func.result.tag == TAG_OPTION_HANDLE;
+                        mapped_start = func.result.name_start;
+                        mapped_end = func.result.name_end;
+                    }
+                },
+                Option::None =>
+                    return fail_vsys_with(
+                        err_unsupported(),
+                        0,
+                        0,
+                        result_code,
+                        func.result.name_start,
+                        func.result.name_end,
+                        0,
+                        0,
+                        0,
+                        0
+                    ),
             }
         } else {
             func.result = resolve_val_ty(
@@ -2667,8 +3652,58 @@ fn parse_library_impl(
                 in externs.as_slice(),
                 in parser.arena.as_slice()
             );
+            // A mapping named plainly as the result still owes a length.
+            if func.result.tag == TAG_HANDLE {
+                match find_extern(
+                    in externs.as_slice(),
+                    in parser.arena.as_slice(),
+                    func.result.name_start,
+                    func.result.name_end
+                ) {
+                    Option::Some(at) => {
+                        let handle = match externs.try_get(at) {
+                            Option::Some(t) => t,
+                            Option::None => continue,
+                        };
+                        if handle.mapping != 0 {
+                            mapped = true;
+                            mapped_start = func.result.name_start;
+                            mapped_end = func.result.name_end;
+                        }
+                    },
+                    Option::None => (),
+                }
+            }
         }
-        if func.has_len {
+        if !mapped && func.has_len {
+            return fail_vsys_with(
+                err_type(),
+                0,
+                0,
+                E_MAPPING_LENGTH_RESULT,
+                func.sym_start,
+                func.sym_end,
+                0,
+                0,
+                0,
+                0
+            );
+        }
+        if mapped {
+            if !func.has_len || !mapped_nullable {
+                return fail_vsys_with(
+                    err_type(),
+                    0,
+                    0,
+                    E_MAPPING_LENGTH_DECLARE,
+                    func.sym_start,
+                    func.sym_end,
+                    mapped_start,
+                    mapped_end,
+                    0,
+                    0
+                );
+            }
             let mut found = false;
             for param_pos in 0..func.param_count {
                 let param = match pars.try_get(wrapping_add(func.param_start, param_pos)) {
@@ -2678,7 +3713,13 @@ fn parse_library_impl(
                 if eq_bytes(
                     in parser.arena[param.name_start..param.name_end],
                     in parser.arena[func.len_name_start..func.len_name_end]
-                ) {
+                )
+                    && param.kind == KIND_VALUE
+                    && param.val_ty.tag == TAG_SCALAR
+                    && (param.val_ty.num_kind == SCALAR_U32
+                        || param.val_ty.num_kind == SCALAR_U64
+                        || param.val_ty.num_kind == SCALAR_USIZE)
+                {
                     func.mapping_len = param_pos;
                     func.has_mapping_len = true;
                     found = true;
@@ -2686,21 +3727,35 @@ fn parse_library_impl(
                 }
             }
             if !found {
-                return fail_vsys(err_type(), 0, 0, 604);
+                return fail_vsys_with(
+                    err_type(),
+                    0,
+                    0,
+                    E_MAPPING_LENGTH_PARAMETER,
+                    func.sym_start,
+                    func.sym_end,
+                    mapped_start,
+                    mapped_end,
+                    func.len_name_start,
+                    func.len_name_end
+                );
             }
         }
         funs.try_set(fun_index, func);
     }
     sort_funs(inout funs, in parser.arena.as_slice());
-    check_handles(
+    check_finalizers(
         in funs.as_slice(),
         in pars.as_slice(),
         in externs.as_slice(),
+        in consts.as_slice(),
+        in enums.as_slice(),
+        in wires.as_slice(),
         in parser.arena.as_slice()
     );
 
     // Canonicalize!
-    let mut encoder = new_encoder(1048576);
+    let mut encoder = new_encoder(parser.limits.canonical_bytes);
     put_str(inout encoder, in "vesper.vsys/1");
     put_bytes(inout encoder, in parser.arena[lib_start..lib_end]);
     put_bytes(inout encoder, in parser.arena[target_start..target_end]);
@@ -2953,11 +4008,13 @@ fn parse_library_impl(
 // lexer's tokens so comments and any whitespace between the words are handled
 // as `parse_library` handles them.
 pub fn library_name(in source: Slice[u8]) -> ChunkSeq[u8] eff [Fail[VsysError]] {
-    let lexed = lex(in source);
+    let limits = default_limits();
+    let lexed = lex_with(in source, limits);
     let mut parser = P {
         toks: lexed.toks,
         arena: lexed.arena,
         at: 0,
+        limits: limits,
     };
     expect_word(inout parser, in "sys");
     expect_word(inout parser, in "library");
@@ -2967,10 +4024,75 @@ pub fn library_name(in source: Slice[u8]) -> ChunkSeq[u8] eff [Fail[VsysError]] 
     name
 }
 
+// The text Rust gives the refusal `err` of `source` (`vesper_ffi::sys::Error`'s
+// message), read from the arena the lexer builds again.
+pub fn error_message(in source: Slice[u8], limits: VsysLimits, err: VsysError) -> ChunkSeq[u8] {
+    let no_arena: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    handle Fail[VsysError] in {
+        let lexed = lex_with(in source, limits);
+        if err.code == E_LAYOUT_RECURSIVE {
+            return recursive_message(in source, limits, err, in lexed.arena.as_slice());
+        }
+        render_message(err, in lexed.arena.as_slice())
+    } with {
+        return v => v,
+        raise(_lexer, _) => render_message(err, in no_arena.as_slice())
+    }
+}
+
+// Rust's message of a wire struct cycle, with the whole path from the root:
+// `wire layout A: RecursiveStruct(["R", "A", "B", "A"])`. The path is read back one struct at
+// a time from parses that report position `trace` of it.
+fn recursive_message(
+    in source: Slice[u8],
+    limits: VsysLimits,
+    err: VsysError,
+    in arena: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in "wire layout ".as_bytes());
+    text.extend(in arena[err.a0..err.a1]);
+    text.extend(in ": RecursiveStruct([".as_bytes());
+    for position in 0..err.c0 {
+        if position != 0 {
+            text.extend(in ", ".as_bytes());
+        }
+        let mut traced = limits;
+        traced.layout_trace = position;
+        let (name_start, name_end) = traced_name(in source, in traced);
+        text.push(ASCII_QUOTE);
+        text.extend(in arena[name_start..name_end]);
+        text.push(ASCII_QUOTE);
+    }
+    text.extend(in "])".as_bytes());
+    text
+}
+
+// The struct a parse under `limits.layout_trace` reports, as an arena range.
+fn traced_name(in source: Slice[u8], in limits: VsysLimits) -> (u64, u64) {
+    handle Fail[VsysError] in {
+        let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+        let mut statically = false;
+        let _ = parse_library_with(in source, in limits, inout names, inout statically);
+        (0, 0)
+    } with {
+        return v => v,
+        raise(error, _) => (error.a0, error.a1)
+    }
+}
+
 pub fn parse_and_encode(in source: Slice[u8]) -> ChunkSeq[u8] eff [Fail[VsysError]] {
+    let limits = default_limits();
+    parse_and_encode_with(in source, in limits)
+}
+
+pub fn parse_and_encode_with(
+    in source: Slice[u8],
+    in limits: VsysLimits
+) -> ChunkSeq[u8] eff [Fail[VsysError]] {
     let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
     let mut statically = false;
-    parse_library(in source, inout names, inout statically)
+    parse_library_with(in source, in limits, inout names, inout statically)
 }
 
 fn pack_bytes(in bytes: Slice[u8]) -> ChunkSeq[u64] {

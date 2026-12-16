@@ -1,0 +1,1180 @@
+// Rust's error text for every refusal of the `.vsys` parser
+// (`vesper_ffi::sys::parser`): a site raises its code and the arguments its
+// message names, and `render_message` writes the text.
+use self::lexer::{VsysError};
+
+// Names of the access keywords a message mentions (`VsysError.c0`).
+pub const KEYWORD_IN: u64 = 1;
+pub const KEYWORD_OUT: u64 = 2;
+pub const KEYWORD_INOUT: u64 = 3;
+pub const KEYWORD_NOCAPTURE: u64 = 4;
+pub const KEYWORD_RETAIN: u64 = 5;
+pub const KEYWORD_SINK: u64 = 6;
+
+// What a pointee message calls the type it rejects (`VsysError.c0`).
+pub const WHAT_SLICE_ELEMENT: u64 = 1;
+pub const WHAT_POINTEE: u64 = 2;
+
+// The scalar spellings of `VsysError.c0` in a message.
+pub fn scalar_name(scalar: u8) -> Str {
+    if scalar == 1 {
+        "u8"
+    } else if scalar == 2 {
+        "i8"
+    } else if scalar == 3 {
+        "u16"
+    } else if scalar == 4 {
+        "i16"
+    } else if scalar == 5 {
+        "u32"
+    } else if scalar == 6 {
+        "i32"
+    } else if scalar == 7 {
+        "u64"
+    } else if scalar == 8 {
+        "i64"
+    } else {
+        "usize"
+    }
+}
+
+fn keyword_name(keyword: u64) -> Str {
+    if keyword == KEYWORD_IN {
+        "in"
+    } else if keyword == KEYWORD_OUT {
+        "out"
+    } else if keyword == KEYWORD_INOUT {
+        "inout"
+    } else if keyword == KEYWORD_NOCAPTURE {
+        "nocapture"
+    } else if keyword == KEYWORD_SINK {
+        "sink"
+    } else {
+        "retain"
+    }
+}
+
+fn what_name(what: u64) -> Str {
+    if what == WHAT_SLICE_ELEMENT {
+        "slice element"
+    } else {
+        "pointee"
+    }
+}
+
+fn put(inout dst: ChunkSeq[u8], in text: Str) {
+    dst.extend(in text.as_bytes());
+}
+
+// The arena bytes `start..end`, nothing when the range is not inside it.
+fn put_range(inout dst: ChunkSeq[u8], in arena: Slice[u8], start: u64, end: u64) {
+    if start <= end && end <= arena.len() {
+        dst.extend(in arena[start..end]);
+    }
+}
+
+// The bytes packed little-endian into `low` and `high`, up to the first zero.
+fn put_packed(inout dst: ChunkSeq[u8], low: u64, high: u64) {
+    let mut rest = low;
+    for _ in 0..PACKED_HALF_BYTES {
+        let byte = wrapping_u8(rest & BYTE_MASK);
+        if byte == 0 {
+            return;
+        }
+        dst.push(byte);
+        rest = wrapping_shr_u64(rest, BITS_PER_BYTE);
+    }
+    rest = high;
+    for _ in 0..PACKED_HALF_BYTES {
+        let byte = wrapping_u8(rest & BYTE_MASK);
+        if byte == 0 {
+            return;
+        }
+        dst.push(byte);
+        rest = wrapping_shr_u64(rest, BITS_PER_BYTE);
+    }
+}
+
+// The two words that carry up to sixteen bytes of `text` for `put_packed`.
+pub fn pack_word(in text: Str) -> (u64, u64) {
+    let bytes = text.as_bytes();
+    let mut low: u64 = 0;
+    let mut high: u64 = 0;
+    for i in 0..bytes.len() {
+        let byte = widen_u64(bytes.try_get(i).unwrap_or(0));
+        if i < PACKED_HALF_BYTES {
+            low = low | wrapping_shl_u64(byte, wrapping_mul(wrapping_u32(i), BITS_PER_BYTE_U32));
+        } else if i < PACKED_BYTES {
+            let offset = wrapping_u32(wrapping_sub(i, PACKED_HALF_BYTES));
+            let shift = wrapping_mul(offset, BITS_PER_BYTE_U32);
+            high = high | wrapping_shl_u64(byte, shift);
+        }
+    }
+    (low, high)
+}
+
+const DECIMAL_BASE: u64 = 10;
+const DECIMAL_TOP_PLACE: u64 = 10000000000000000000;
+const ASCII_ZERO: u8 = 48;
+
+// `value` in decimal, as Rust formats a `usize`.
+fn put_decimal(inout dst: ChunkSeq[u8], value: u64) {
+    let mut places: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    places.push(1);
+    let mut place: u64 = 1;
+    loop {
+        if place >= DECIMAL_TOP_PLACE {
+            break;
+        }
+        let next = wrapping_mul(place, DECIMAL_BASE);
+        if next > value {
+            break;
+        }
+        places.push(next);
+        place = next;
+    }
+    let mut rest = value;
+    let mut at = places.len();
+    loop {
+        if at == 0 {
+            break;
+        }
+        at = wrapping_sub(at, 1);
+        let place_value = places.try_get(at).unwrap_or(1);
+        let mut digit: u8 = 0;
+        loop {
+            if rest < place_value {
+                break;
+            }
+            rest = wrapping_sub(rest, place_value);
+            digit = wrapping_add(digit, 1);
+        }
+        dst.push(wrapping_add(ASCII_ZERO, digit));
+    }
+}
+
+// The padding that brings `offset` to the power-of-two `alignment`.
+fn padding_to_alignment(offset: u64, alignment: u64) -> u64 {
+    wrapping_sub(alignment, offset & wrapping_sub(alignment, 1))
+}
+
+const PACKED_HALF_BYTES: u64 = 8;
+const PACKED_BYTES: u64 = 16;
+const BITS_PER_BYTE: u64 = 8;
+const BITS_PER_BYTE_U32: u32 = 8;
+const BYTE_MASK: u64 = 255;
+
+// Codes of the refusals.
+pub const E_INVALID_DIGIT: u32 = 1;
+pub const E_INTEGER_OVERFLOW: u32 = 2;
+pub const E_INTEGER_NO_DIGITS: u32 = 3;
+pub const E_BAD_ESCAPE: u32 = 4;
+pub const E_NOT_PRINTABLE: u32 = 5;
+pub const E_UNTERMINATED: u32 = 6;
+pub const E_SOURCE_BUDGET: u32 = 10;
+pub const E_TOKEN_BUDGET: u32 = 11;
+pub const E_IDENTIFIER_BUDGET: u32 = 12;
+pub const E_STRING_BUDGET: u32 = 13;
+pub const E_UNSUPPORTED_TOKEN: u32 = 20;
+pub const E_EXPECT_PUNCT: u32 = 300;
+pub const E_EXPECT_WORD: u32 = 301;
+pub const E_EXPECT_IDENTIFIER: u32 = 302;
+pub const E_EXPECT_TEXT: u32 = 303;
+pub const E_EXPECT_NUMBER: u32 = 304;
+pub const E_RESERVED_TYPE: u32 = 305;
+pub const E_RESERVED_CONSTANT: u32 = 306;
+pub const E_CONSTANT_SCALAR: u32 = 307;
+pub const E_CONSTANT_NEGATIVE: u32 = 308;
+pub const E_CONSTANT_RANGE: u32 = 309;
+pub const E_ENUM_CARRIER_MISSING: u32 = 310;
+pub const E_ENUM_CARRIER_WIDTH: u32 = 311;
+pub const E_ENUM_VARIANT_BUDGET: u32 = 312;
+pub const E_ENUM_DISCRIMINANT_WIDTH: u32 = 313;
+pub const E_ENUM_DISCRIMINANT_DUPLICATE: u32 = 314;
+pub const E_ENUM_EMPTY: u32 = 315;
+pub const E_ENUM_VARIANT_DUPLICATE: u32 = 316;
+pub const E_POINTEE_SCALAR: u32 = 317;
+pub const E_UNSUPPORTED_LAYOUT: u32 = 318;
+pub const E_MAPPING_LINEAR: u32 = 319;
+pub const E_MAPPING_ELEMENT: u32 = 320;
+pub const E_DROP_LINEAR: u32 = 321;
+pub const E_WIRE_FIELD_BUDGET: u32 = 322;
+pub const E_WIRE_EMPTY: u32 = 323;
+pub const E_WIRE_FIELD_DUPLICATE: u32 = 324;
+pub const E_WIRE_USIZE: u32 = 325;
+pub const E_WIRE_BYTE_ENDIAN: u32 = 326;
+pub const E_WIRE_FIELD_TYPE: u32 = 327;
+pub const E_LINK_NAME_IDENTIFIER: u32 = 328;
+pub const E_CFG_OS: u32 = 329;
+pub const E_CFG_ARCH: u32 = 330;
+pub const E_CFG_KEY: u32 = 331;
+pub const E_CFG_DUPLICATE: u32 = 332;
+pub const E_PARAMETER_BUDGET: u32 = 333;
+pub const E_ELLIPSIS_PLACE: u32 = 334;
+pub const E_ELLIPSIS_TAIL: u32 = 335;
+pub const E_NOCAPTURE_MODE: u32 = 336;
+pub const E_PINNED_MODE: u32 = 337;
+pub const E_PINNED_ELEMENT: u32 = 338;
+pub const E_CAPTURING_POINTER: u32 = 339;
+pub const E_PARAMETER_DUPLICATE: u32 = 340;
+pub const E_RETURN_FOREIGN_VAL: u32 = 341;
+pub const E_CALLBACK_CSTR: u32 = 342;
+pub const E_CALLBACK_CWSTR: u32 = 343;
+pub const E_CSTR_MODE: u32 = 344;
+pub const E_CSTR_LIST_MODE: u32 = 345;
+pub const E_CWSTR_MODE: u32 = 346;
+pub const E_CSLICE_OUT: u32 = 347;
+pub const E_SLICE_ELEMENT: u32 = 348;
+pub const E_NESTED_LAYOUT: u32 = 349;
+pub const E_POINTER_TO_POINTER: u32 = 350;
+pub const E_POINTER_TO_POINTER_NOCAPTURE: u32 = 351;
+pub const E_NULLABLE_EXPLICIT: u32 = 352;
+pub const E_BYTE_ARRAY_LENGTH: u32 = 353;
+pub const E_FOREIGN_OPTION: u32 = 354;
+pub const E_FOREIGN_NON_NULL: u32 = 355;
+pub const E_FOREIGN_UNKNOWN: u32 = 356;
+pub const E_MAPPING_LENGTH_RESULT: u32 = 357;
+pub const E_MAPPING_LENGTH_DECLARE: u32 = 358;
+pub const E_MAPPING_LENGTH_PARAMETER: u32 = 359;
+pub const E_OPTION_MISSING: u32 = 360;
+pub const E_OPTION_UNSUPPORTED: u32 = 361;
+pub const E_OPTION_DUPLICATE: u32 = 362;
+pub const E_TARGET_TRIPLE: u32 = 363;
+pub const E_TARGET_ABI: u32 = 364;
+pub const E_LINK_KIND: u32 = 365;
+pub const E_LINK_NAME: u32 = 366;
+pub const E_HEADER: u32 = 367;
+pub const E_PKG_CONFIG: u32 = 368;
+pub const E_ARTIFACT: u32 = 369;
+pub const E_ARTIFACT_DIGEST: u32 = 370;
+pub const E_LINK_ATTRIBUTE_DUPLICATE: u32 = 371;
+pub const E_LINK_ATTRIBUTE_FN: u32 = 372;
+pub const E_WIRE_DECLARATION_BUDGET: u32 = 373;
+pub const E_ENUM_DECLARATION_BUDGET: u32 = 374;
+pub const E_CONSTANT_DECLARATION_BUDGET: u32 = 375;
+pub const E_EXTERN_DECLARATION_BUDGET: u32 = 376;
+pub const E_FUNCTION_DECLARATION_BUDGET: u32 = 377;
+pub const E_CALLBACK_VARIADIC: u32 = 378;
+pub const E_DECLARATION_EXPECTED: u32 = 379;
+pub const E_TRAILING: u32 = 380;
+pub const E_NO_DECLARATIONS: u32 = 381;
+pub const E_ENUM_DECLARATION_DUPLICATE: u32 = 382;
+pub const E_CONSTANT_DECLARATION_DUPLICATE: u32 = 383;
+pub const E_SYMBOL_DUPLICATE: u32 = 384;
+pub const E_EXTERN_DECLARATION_DUPLICATE: u32 = 385;
+pub const E_EXTERN_COLLIDES: u32 = 386;
+pub const E_EXTERN_CALLBACK_DUPLICATE: u32 = 387;
+pub const E_CALLEE_NAME: u32 = 388;
+pub const E_HANDLE_MODE: u32 = 389;
+pub const E_UNIT_PARAMETER: u32 = 390;
+pub const E_SINK_EXTERN: u32 = 391;
+pub const E_CALLBACK_TAKES_FUNCTION: u32 = 392;
+pub const E_FUNCTION_PARAMETER_MODE: u32 = 393;
+pub const E_VARIADIC_WORD: u32 = 394;
+pub const E_CALLBACK_SLICE: u32 = 395;
+pub const E_CALLBACK_HANDLE_ACCESS: u32 = 396;
+pub const E_CSTR_SINK: u32 = 397;
+pub const E_LP64D_FLOATS: u32 = 398;
+pub const E_DROP_IMPORT: u32 = 399;
+pub const E_NO_FINALIZER: u32 = 400;
+pub const E_CONSTANT_COLLIDES: u32 = 401;
+pub const E_WIRE_ENUM_COLLIDES: u32 = 402;
+pub const E_WIRE_LENGTH_UNKNOWN: u32 = 403;
+pub const E_WIRE_FIELD_ENUM: u32 = 404;
+pub const E_WIRE_POINTEE_SIZE: u32 = 405;
+pub const E_WIRE_DECLARATION_DUPLICATE: u32 = 406;
+pub const E_POINTEE_BIT_PATTERN: u32 = 407;
+pub const E_POINTEE_VOID: u32 = 408;
+pub const E_POINTEE_UNKNOWN: u32 = 409;
+pub const E_CANONICAL_FIELD: u32 = 410;
+pub const E_CANONICAL_BUDGET: u32 = 411;
+pub const E_LAYOUT_RECURSIVE: u32 = 100;
+pub const E_LAYOUT_DEPTH: u32 = 101;
+pub const E_LAYOUT_COMPLEXITY: u32 = 102;
+pub const E_LAYOUT_EMPTY_NAME: u32 = 103;
+pub const E_LAYOUT_DUPLICATE_FIELD: u32 = 104;
+pub const E_LAYOUT_UNKNOWN: u32 = 105;
+pub const E_LAYOUT_PADDING: u32 = 106;
+pub const E_LAYOUT_OVERFLOW: u32 = 107;
+pub const E_LAYOUT_PADDING_STRUCT: u32 = 108;
+pub const E_REFINED_CALLBACK: u32 = 629;
+pub const E_REFINED_BASE: u32 = 630;
+pub const E_REFINED_BINDER: u32 = 631;
+pub const E_REFINED_OPERATOR: u32 = 632;
+pub const E_REFINED_LITERAL: u32 = 633;
+pub const E_REFINED_EMPTY: u32 = 634;
+pub const E_REFINED_HOLE: u32 = 635;
+pub const E_REFINED_TOO_MANY: u32 = 636;
+
+fn render_group_0(err: VsysError, in arena: Slice[u8], inout dst: ChunkSeq[u8]) -> bool {
+    if err.code == E_INVALID_DIGIT {
+        put(inout dst, in "invalid digit '");
+        dst.push(wrapping_u8(err.a0));
+        put(inout dst, in "' in integer literal");
+        return true;
+    }
+    if err.code == E_INTEGER_OVERFLOW {
+        put(inout dst, in "integer literal exceeds u64");
+        return true;
+    }
+    if err.code == E_INTEGER_NO_DIGITS {
+        put(inout dst, in "integer literal has no digits");
+        return true;
+    }
+    if err.code == E_BAD_ESCAPE {
+        put(inout dst, in "invalid manifest string escape");
+        return true;
+    }
+    if err.code == E_NOT_PRINTABLE {
+        put(inout dst, in "manifest strings must be printable ASCII");
+        return true;
+    }
+    if err.code == E_UNTERMINATED {
+        put(inout dst, in "unterminated string");
+        return true;
+    }
+    if err.code == E_SOURCE_BUDGET {
+        put(inout dst, in "source byte budget exceeded");
+        return true;
+    }
+    if err.code == E_TOKEN_BUDGET {
+        put(inout dst, in "token budget exceeded");
+        return true;
+    }
+    if err.code == E_IDENTIFIER_BUDGET {
+        put(inout dst, in "identifier byte budget exceeded");
+        return true;
+    }
+    if err.code == E_STRING_BUDGET {
+        put(inout dst, in "string byte budget exceeded");
+        return true;
+    }
+    if err.code == E_UNSUPPORTED_TOKEN {
+        put(
+            inout dst,
+            in "unsupported token (variadics, attributes and imperative code are forbidden)"
+        );
+        return true;
+    }
+    if err.code == E_EXPECT_PUNCT {
+        put(inout dst, in "expected '");
+        dst.push(wrapping_u8(err.a0));
+        put(inout dst, in "'");
+        return true;
+    }
+    false
+}
+
+fn render_group_1(err: VsysError, in arena: Slice[u8], inout dst: ChunkSeq[u8]) -> bool {
+    if err.code == E_EXPECT_WORD {
+        put(inout dst, in "expected '");
+        put_packed(inout dst, err.a0, err.a1);
+        put(inout dst, in "'");
+        return true;
+    }
+    if err.code == E_EXPECT_IDENTIFIER {
+        put(inout dst, in "expected identifier");
+        return true;
+    }
+    if err.code == E_EXPECT_TEXT {
+        put(inout dst, in "expected quoted text");
+        return true;
+    }
+    if err.code == E_EXPECT_NUMBER {
+        put(inout dst, in "expected integer literal");
+        return true;
+    }
+    if err.code == E_RESERVED_TYPE {
+        put(inout dst, in "reserved type name");
+        return true;
+    }
+    if err.code == E_RESERVED_CONSTANT {
+        put(inout dst, in "reserved constant name");
+        return true;
+    }
+    if err.code == E_CONSTANT_SCALAR {
+        put(
+            inout dst,
+            in "constant type must be an integer scalar (u8, i8, u16, i16, u32, i32, u64, i64, usize)"
+        );
+        return true;
+    }
+    if err.code == E_CONSTANT_NEGATIVE {
+        put(inout dst, in "unsigned constant `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in ": ");
+        put(inout dst, in scalar_name(wrapping_u8(err.c0)));
+        put(inout dst, in "` cannot be negative");
+        return true;
+    }
+    if err.code == E_CONSTANT_RANGE {
+        put(inout dst, in "constant `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "` is out of range for ");
+        put(inout dst, in scalar_name(wrapping_u8(err.c0)));
+        return true;
+    }
+    if err.code == E_ENUM_CARRIER_MISSING {
+        put(inout dst, in "enum needs an unsigned fixed-width integer carrier");
+        return true;
+    }
+    if err.code == E_ENUM_CARRIER_WIDTH {
+        put(inout dst, in "enum carrier must be u8/u16/u32/u64");
+        return true;
+    }
+    if err.code == E_ENUM_VARIANT_BUDGET {
+        put(inout dst, in "enum variant budget exceeded");
+        return true;
+    }
+    false
+}
+
+fn render_group_2(err: VsysError, in arena: Slice[u8], inout dst: ChunkSeq[u8]) -> bool {
+    if err.code == E_ENUM_DISCRIMINANT_WIDTH {
+        put(inout dst, in "enum discriminant exceeds carrier width");
+        return true;
+    }
+    if err.code == E_ENUM_DISCRIMINANT_DUPLICATE {
+        put(inout dst, in "enum discriminants must be unique");
+        return true;
+    }
+    if err.code == E_ENUM_EMPTY {
+        put(inout dst, in "empty enum is unsupported");
+        return true;
+    }
+    if err.code == E_ENUM_VARIANT_DUPLICATE {
+        put(inout dst, in "duplicate enum variant");
+        return true;
+    }
+    if err.code == E_POINTEE_SCALAR {
+        put(inout dst, in "pointer pointee must be an integer scalar");
+        return true;
+    }
+    if err.code == E_UNSUPPORTED_LAYOUT {
+        put(inout dst, in "unsupported value layout; use explicit supported carriers");
+        return true;
+    }
+    if err.code == E_MAPPING_LINEAR {
+        put(
+            inout dst,
+            in "a mapping is `linear extern mapping M[T];`: its memory is released only by a `sink` import"
+        );
+        return true;
+    }
+    if err.code == E_MAPPING_ELEMENT {
+        put(
+            inout dst,
+            in "a mapping's elements are u8, u32, u64, i64 or usize (their packed stride is their C size)"
+        );
+        return true;
+    }
+    if err.code == E_DROP_LINEAR {
+        put(
+            inout dst,
+            in "only an affine extern type declares a drop import; a linear handle is finalized explicitly"
+        );
+        return true;
+    }
+    if err.code == E_WIRE_FIELD_BUDGET {
+        put(inout dst, in "wire struct field budget exceeded");
+        return true;
+    }
+    if err.code == E_WIRE_EMPTY {
+        put(inout dst, in "empty wire struct is unsupported");
+        return true;
+    }
+    if err.code == E_WIRE_FIELD_DUPLICATE {
+        put(inout dst, in "duplicate wire struct field");
+        return true;
+    }
+    false
+}
+
+fn render_group_3(err: VsysError, in arena: Slice[u8], inout dst: ChunkSeq[u8]) -> bool {
+    if err.code == E_WIRE_USIZE {
+        put(inout dst, in "wire struct fields use fixed-width integers, not usize");
+        return true;
+    }
+    if err.code == E_WIRE_BYTE_ENDIAN {
+        put(inout dst, in "8-bit wire integers have no byte order; write u8/i8");
+        return true;
+    }
+    if err.code == E_WIRE_FIELD_TYPE {
+        put(
+            inout dst,
+            in "wire struct fields must admit every bit pattern: fixed-width integers, ByteArray[N], ZeroPad[N] or wire structs"
+        );
+        return true;
+    }
+    if err.code == E_LINK_NAME_IDENTIFIER {
+        put(inout dst, in "link_name must be a C identifier");
+        return true;
+    }
+    if err.code == E_CFG_OS {
+        put(inout dst, in "unknown @cfg operating system");
+        return true;
+    }
+    if err.code == E_CFG_ARCH {
+        put(inout dst, in "unknown @cfg architecture");
+        return true;
+    }
+    if err.code == E_CFG_KEY {
+        put(inout dst, in "@cfg accepts os and arch");
+        return true;
+    }
+    if err.code == E_CFG_DUPLICATE {
+        put(inout dst, in "duplicate @cfg option");
+        return true;
+    }
+    if err.code == E_PARAMETER_BUDGET {
+        put(inout dst, in "function parameter budget exceeded");
+        return true;
+    }
+    if err.code == E_ELLIPSIS_PLACE {
+        put(inout dst, in "`...` comes once, after at least one fixed parameter");
+        return true;
+    }
+    if err.code == E_ELLIPSIS_TAIL {
+        put(inout dst, in "`...` must be followed by the variadic parameters every call passes");
+        return true;
+    }
+    if err.code == E_NOCAPTURE_MODE {
+        put(inout dst, in "nocapture must be followed by in, out or inout");
+        return true;
+    }
+    false
+}
+
+fn render_group_4(err: VsysError, in arena: Slice[u8], inout dst: ChunkSeq[u8]) -> bool {
+    if err.code == E_PINNED_MODE {
+        put(inout dst, in "a pinned buffer is lent `in` or `inout`");
+        return true;
+    }
+    if err.code == E_PINNED_ELEMENT {
+        put(inout dst, in "a pinned buffer's elements are u8, u32, u64, i64 or usize");
+        return true;
+    }
+    if err.code == E_CAPTURING_POINTER {
+        put(inout dst, in "borrowed `");
+        put(inout dst, in keyword_name(err.c0));
+        put(
+            inout dst,
+            in "` pointer parameters must be declared `nocapture`; capturing foreign pointers are unsupported"
+        );
+        return true;
+    }
+    if err.code == E_PARAMETER_DUPLICATE {
+        put(inout dst, in "duplicate parameter");
+        return true;
+    }
+    if err.code == E_RETURN_FOREIGN_VAL {
+        put(inout dst, in "foreign returns must explicitly use -> ForeignVal[T]");
+        return true;
+    }
+    if err.code == E_CALLBACK_CSTR {
+        put(inout dst, in "a callback cannot return a C string: nothing would own or free it");
+        return true;
+    }
+    if err.code == E_CALLBACK_CWSTR {
+        put(inout dst, in "a callback cannot return a wide C string: nothing would own or free it");
+        return true;
+    }
+    if err.code == E_CSTR_MODE {
+        put(
+            inout dst,
+            in "a C string parameter is `nocapture in s: CStr`: C may only read it, and it is never NULL"
+        );
+        return true;
+    }
+    if err.code == E_CSTR_LIST_MODE {
+        put(
+            inout dst,
+            in "a C string list parameter is `nocapture in argv: CStrList`: C may only read it, and it is never NULL"
+        );
+        return true;
+    }
+    if err.code == E_CWSTR_MODE {
+        put(
+            inout dst,
+            in "a wide C string parameter is `nocapture in s: CWStr`: C may only read it, and it is never NULL"
+        );
+        return true;
+    }
+    if err.code == E_CSLICE_OUT {
+        put(
+            inout dst,
+            in "CSlice is in or inout; an out slice would expose uninitialized elements"
+        );
+        return true;
+    }
+    if err.code == E_SLICE_ELEMENT {
+        put(
+            inout dst,
+            in "slice elements are values; arrays of pointers or nullable elements are unsupported"
+        );
+        return true;
+    }
+    false
+}
+
+fn render_group_5(err: VsysError, in arena: Slice[u8], inout dst: ChunkSeq[u8]) -> bool {
+    if err.code == E_NESTED_LAYOUT {
+        put(inout dst, in "nested borrowed layouts are unsupported");
+        return true;
+    }
+    if err.code == E_POINTER_TO_POINTER {
+        put(inout dst, in "pointer-to-pointer parameters are unsupported");
+        return true;
+    }
+    if err.code == E_POINTER_TO_POINTER_NOCAPTURE {
+        put(
+            inout dst,
+            in "pointer-to-pointer parameters are unsupported; a nocapture pointee is one scalar or wire struct"
+        );
+        return true;
+    }
+    if err.code == E_NULLABLE_EXPLICIT {
+        put(
+            inout dst,
+            in "a nullable single pointer must be declared explicitly as Option[T]; pointer-to-pointer parameters are unsupported"
+        );
+        return true;
+    }
+    if err.code == E_BYTE_ARRAY_LENGTH {
+        put(inout dst, in "byte array length must be 1..=1048576 bytes");
+        return true;
+    }
+    if err.code == E_FOREIGN_OPTION {
+        put(inout dst, in "ForeignVal[Option[");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "]] needs `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(
+            inout dst,
+            in "` to be a linear or affine extern type; other nullable results are unsupported"
+        );
+        return true;
+    }
+    if err.code == E_FOREIGN_NON_NULL {
+        put(inout dst, in "ForeignVal[NonNull[");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "]] needs `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "` to be a linear or affine extern type");
+        return true;
+    }
+    if err.code == E_FOREIGN_UNKNOWN {
+        put(inout dst, in "unknown foreign type '");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "'; aggregates/handles are unsupported");
+        return true;
+    }
+    if err.code == E_MAPPING_LENGTH_RESULT {
+        put(inout dst, in "`");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "`: only a mapping result names a length (`Option[M[len]]`)");
+        return true;
+    }
+    if err.code == E_MAPPING_LENGTH_DECLARE {
+        put(inout dst, in "`");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "` returns the mapping `");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in "`: declare it `ForeignVal[Option[");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in "[len]]]`, where `len` is the parameter giving its length");
+        return true;
+    }
+    if err.code == E_MAPPING_LENGTH_PARAMETER {
+        put(inout dst, in "`");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "`: the length of `");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in "[");
+        put_range(inout dst, in arena, err.c0, err.c1);
+        put(inout dst, in "]` must be a by-value u32, u64 or usize parameter of `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "`");
+        return true;
+    }
+    if err.code == E_OPTION_MISSING {
+        put(inout dst, in "required library option '");
+        put_packed(inout dst, err.a0, err.a1);
+        put(inout dst, in "' is missing");
+        return true;
+    }
+    false
+}
+
+fn render_group_6(err: VsysError, in arena: Slice[u8], inout dst: ChunkSeq[u8]) -> bool {
+    if err.code == E_OPTION_UNSUPPORTED {
+        put(inout dst, in "unsupported library option");
+        return true;
+    }
+    if err.code == E_OPTION_DUPLICATE {
+        put(inout dst, in "duplicate library option");
+        return true;
+    }
+    if err.code == E_TARGET_TRIPLE {
+        put(inout dst, in "unsupported explicit target triple");
+        return true;
+    }
+    if err.code == E_TARGET_ABI {
+        put(inout dst, in "calling convention does not match explicit target");
+        return true;
+    }
+    if err.code == E_LINK_KIND {
+        put(inout dst, in "link must be static or dynamic");
+        return true;
+    }
+    if err.code == E_LINK_NAME {
+        put(inout dst, in "link name must be a bare library name, never flags/paths");
+        return true;
+    }
+    if err.code == E_HEADER {
+        put(inout dst, in "header must be a normalized relative include path");
+        return true;
+    }
+    if err.code == E_PKG_CONFIG {
+        put(inout dst, in "pkg_config must be 'name =A.B.C', 'name ^A.B.C', or 'name ~A.B.C'");
+        return true;
+    }
+    if err.code == E_ARTIFACT {
+        put(inout dst, in "artifact requires blake3: plus 64 lowercase hex digits");
+        return true;
+    }
+    if err.code == E_ARTIFACT_DIGEST {
+        put(inout dst, in "invalid canonical artifact digest");
+        return true;
+    }
+    if err.code == E_LINK_ATTRIBUTE_DUPLICATE {
+        put(inout dst, in "duplicate link_name attribute");
+        return true;
+    }
+    if err.code == E_LINK_ATTRIBUTE_FN {
+        put(inout dst, in "link_name applies to the `fn` that follows it");
+        return true;
+    }
+    false
+}
+
+fn render_group_7(err: VsysError, in arena: Slice[u8], inout dst: ChunkSeq[u8]) -> bool {
+    if err.code == E_WIRE_DECLARATION_BUDGET {
+        put(inout dst, in "wire struct declaration budget exceeded");
+        return true;
+    }
+    if err.code == E_ENUM_DECLARATION_BUDGET {
+        put(inout dst, in "enum declaration budget exceeded");
+        return true;
+    }
+    if err.code == E_CONSTANT_DECLARATION_BUDGET {
+        put(inout dst, in "constant declaration budget exceeded");
+        return true;
+    }
+    if err.code == E_EXTERN_DECLARATION_BUDGET {
+        put(inout dst, in "extern type declaration budget exceeded");
+        return true;
+    }
+    if err.code == E_FUNCTION_DECLARATION_BUDGET {
+        put(inout dst, in "function declaration budget exceeded");
+        return true;
+    }
+    if err.code == E_CALLBACK_VARIADIC {
+        put(inout dst, in "a callback type cannot be variadic");
+        return true;
+    }
+    if err.code == E_DECLARATION_EXPECTED {
+        put(
+            inout dst,
+            in "expected fn/callback/const/enum/wire struct/linear extern type/affine extern type; C structs and code are unsupported"
+        );
+        return true;
+    }
+    if err.code == E_TRAILING {
+        put(inout dst, in "trailing declarations after library");
+        return true;
+    }
+    if err.code == E_NO_DECLARATIONS {
+        put(inout dst, in "library must declare at least one function or constant");
+        return true;
+    }
+    if err.code == E_ENUM_DECLARATION_DUPLICATE {
+        put(inout dst, in "duplicate enum declaration");
+        return true;
+    }
+    if err.code == E_CONSTANT_DECLARATION_DUPLICATE {
+        put(inout dst, in "duplicate constant declaration");
+        return true;
+    }
+    if err.code == E_SYMBOL_DUPLICATE {
+        put(inout dst, in "duplicate foreign symbol");
+        return true;
+    }
+    false
+}
+
+fn render_group_8(err: VsysError, in arena: Slice[u8], inout dst: ChunkSeq[u8]) -> bool {
+    if err.code == E_EXTERN_DECLARATION_DUPLICATE {
+        put(inout dst, in "duplicate extern type declaration");
+        return true;
+    }
+    if err.code == E_EXTERN_COLLIDES {
+        put(inout dst, in "extern type `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "` collides with an enum or wire struct");
+        return true;
+    }
+    if err.code == E_EXTERN_CALLBACK_DUPLICATE {
+        put(inout dst, in "duplicate extern or callback type declaration");
+        return true;
+    }
+    if err.code == E_CALLEE_NAME {
+        put(inout dst, in "`callee` names the pointer of callback `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "`");
+        return true;
+    }
+    if err.code == E_HANDLE_MODE {
+        put(inout dst, in "handle parameter `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in ": ");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in "` needs a mode: in, inout or sink");
+        return true;
+    }
+    if err.code == E_UNIT_PARAMETER {
+        put(inout dst, in "unit/raw-pointer parameters unsupported; use nocapture CSlice");
+        return true;
+    }
+    if err.code == E_SINK_EXTERN {
+        put(inout dst, in "`sink ");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in ": ");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in "` needs `");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in "` to be a linear or affine extern type");
+        return true;
+    }
+    if err.code == E_CALLBACK_TAKES_FUNCTION {
+        put(inout dst, in "callback `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "` cannot take a function `");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in "`; declare it on a `fn`");
+        return true;
+    }
+    if err.code == E_FUNCTION_PARAMETER_MODE {
+        put(inout dst, in "`");
+        put(inout dst, in keyword_name(err.c0));
+        put(inout dst, in " ");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in ": ");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in "` needs a pointer mode (in, out or inout), or `");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in "` to be a callback type");
+        return true;
+    }
+    if err.code == E_VARIADIC_WORD {
+        put(inout dst, in "variadic parameter `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "` of `");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(
+            inout dst,
+            in "` must be word-sized: declare an `int` argument as i64 (C promotes it), or pass a pointer"
+        );
+        return true;
+    }
+    if err.code == E_CALLBACK_SLICE {
+        put(inout dst, in "parameter `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "` of callback `");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(
+            inout dst,
+            in "` is a slice, which is two words; a callback takes word-sized carriers (integers, bool, enums, handles, pointers, CStr)"
+        );
+        return true;
+    }
+    if err.code == E_CALLBACK_HANDLE_ACCESS {
+        put(inout dst, in "callback parameter `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in ": ");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in "` is passed `in`; `");
+        put(inout dst, in keyword_name(err.c0));
+        put(inout dst, in "` has no meaning for a function pointer");
+        return true;
+    }
+    false
+}
+
+fn render_group_9(err: VsysError, in arena: Slice[u8], inout dst: ChunkSeq[u8]) -> bool {
+    if err.code == E_CSTR_SINK {
+        put(inout dst, in "`");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(
+            inout dst,
+            in "` takes both a CStr and a `sink` handle: a refused C string would skip the finalizer"
+        );
+        return true;
+    }
+    if err.code == E_LP64D_FLOATS {
+        put(inout dst, in "`");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(
+            inout dst,
+            in "` takes more than 8 floating-point arguments, which the lp64d calling convention passes differently from the native backend"
+        );
+        return true;
+    }
+    if err.code == E_DROP_IMPORT {
+        put(inout dst, in "drop import `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "` of `");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in "` must be declared as `fn ");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "(sink h: ");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in ") -> ForeignVal[Unit];`");
+        return true;
+    }
+    if err.code == E_NO_FINALIZER {
+        put(inout dst, in "linear extern type `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "` has no finalizer: declare an import taking `sink h: ");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "`");
+        return true;
+    }
+    if err.code == E_CONSTANT_COLLIDES {
+        put(inout dst, in "constant `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "` collides with another declaration in library");
+        return true;
+    }
+    if err.code == E_WIRE_ENUM_COLLIDES {
+        put(inout dst, in "wire struct name collides with an enum");
+        return true;
+    }
+    if err.code == E_WIRE_LENGTH_UNKNOWN {
+        put(inout dst, in "unknown wire array length constant `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "`");
+        return true;
+    }
+    if err.code == E_WIRE_FIELD_ENUM {
+        put(inout dst, in "field `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "` uses enum `");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in "`; sparse enums do not admit every bit pattern");
+        return true;
+    }
+    if err.code == E_WIRE_POINTEE_SIZE {
+        put(inout dst, in "wire struct pointee exceeds 1048576 bytes");
+        return true;
+    }
+    if err.code == E_WIRE_DECLARATION_DUPLICATE {
+        put(inout dst, in "duplicate wire struct declaration");
+        return true;
+    }
+    if err.code == E_POINTEE_BIT_PATTERN {
+        put(inout dst, in what_name(err.c0));
+        put(inout dst, in " `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(
+            inout dst,
+            in "` does not admit every bit pattern foreign code may write; use its integer carrier"
+        );
+        return true;
+    }
+    if err.code == E_POINTEE_VOID {
+        put(inout dst, in "void ");
+        put(inout dst, in what_name(err.c0));
+        put(inout dst, in "s are opaque and unsupported");
+        return true;
+    }
+    false
+}
+
+fn render_group_10(err: VsysError, in arena: Slice[u8], inout dst: ChunkSeq[u8]) -> bool {
+    if err.code == E_POINTEE_UNKNOWN {
+        put(inout dst, in "unknown ");
+        put(inout dst, in what_name(err.c0));
+        put(inout dst, in " `");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "`; declare it as a wire struct");
+        return true;
+    }
+    if err.code == E_CANONICAL_FIELD {
+        put(inout dst, in "canonical field too large");
+        return true;
+    }
+    if err.code == E_CANONICAL_BUDGET {
+        put(inout dst, in "canonical descriptor budget exceeded");
+        return true;
+    }
+    if err.code == E_LAYOUT_RECURSIVE {
+        put(inout dst, in "wire layout ");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in ": RecursiveStruct([\"");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "\"])");
+        return true;
+    }
+    if err.code == E_LAYOUT_DEPTH {
+        put(inout dst, in "wire layout ");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in ": DepthLimit");
+        return true;
+    }
+    if err.code == E_LAYOUT_COMPLEXITY {
+        put(inout dst, in "wire layout ");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in ".");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in ": ComplexityLimit");
+        return true;
+    }
+    if err.code == E_LAYOUT_EMPTY_NAME {
+        put(inout dst, in "wire layout ");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in ".");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in ": EmptyName");
+        return true;
+    }
+    if err.code == E_LAYOUT_DUPLICATE_FIELD {
+        put(inout dst, in "wire layout ");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in ".");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in ": DuplicateField");
+        return true;
+    }
+    if err.code == E_LAYOUT_UNKNOWN {
+        put(inout dst, in "wire layout ");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in ": UnknownStruct(\"");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in "\")");
+        return true;
+    }
+    if err.code == E_LAYOUT_PADDING {
+        put(inout dst, in "wire layout ");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in ".");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in ": offset ");
+        put_decimal(inout dst, err.c0);
+        put(inout dst, in " requires alignment ");
+        put_decimal(inout dst, err.c1);
+        put(inout dst, in "; add explicit ZeroPad[");
+        put_decimal(inout dst, padding_to_alignment(err.c0, err.c1));
+        put(inout dst, in "]");
+        return true;
+    }
+    if err.code == E_LAYOUT_OVERFLOW {
+        put(inout dst, in "wire layout ");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in ".");
+        put_range(inout dst, in arena, err.b0, err.b1);
+        put(inout dst, in ": SizeOverflow");
+        return true;
+    }
+    if err.code == E_LAYOUT_PADDING_STRUCT {
+        put(inout dst, in "wire layout ");
+        put_range(inout dst, in arena, err.a0, err.a1);
+        put(inout dst, in ": offset ");
+        put_decimal(inout dst, err.c0);
+        put(inout dst, in " requires alignment ");
+        put_decimal(inout dst, err.c1);
+        put(inout dst, in "; add explicit ZeroPad[");
+        put_decimal(inout dst, padding_to_alignment(err.c0, err.c1));
+        put(inout dst, in "]");
+        return true;
+    }
+    false
+}
+
+fn render_group_11(err: VsysError, in arena: Slice[u8], inout dst: ChunkSeq[u8]) -> bool {
+    if err.code == E_REFINED_CALLBACK {
+        put(inout dst, in "a callback cannot return a refined scalar: nothing would check it");
+        return true;
+    }
+    if err.code == E_REFINED_BASE {
+        put(inout dst, in "a refined type is based on an integer scalar");
+        return true;
+    }
+    if err.code == E_REFINED_BINDER {
+        put(inout dst, in "a comparison of a refined type starts with its binder");
+        return true;
+    }
+    if err.code == E_REFINED_OPERATOR {
+        put(inout dst, in "expected a comparison operator: ==, !=, <, <=, > or >=");
+        return true;
+    }
+    if err.code == E_REFINED_LITERAL {
+        put(inout dst, in "a refinement bound does not fit its scalar");
+        return true;
+    }
+    if err.code == E_REFINED_EMPTY {
+        put(inout dst, in "a refinement admits no value");
+        return true;
+    }
+    if err.code == E_REFINED_HOLE {
+        put(inout dst, in "a refinement cannot exclude a value inside its range");
+        return true;
+    }
+    if err.code == E_REFINED_TOO_MANY {
+        put(inout dst, in "a refinement has too many comparisons");
+        return true;
+    }
+    false
+}
+
+// The text of `err`; `arena` is the lexer's arena of the source it refused.
+pub fn render_message(err: VsysError, in arena: Slice[u8]) -> ChunkSeq[u8] {
+    let mut dst: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if render_group_0(err, in arena, inout dst) {
+        return dst;
+    }
+    if render_group_1(err, in arena, inout dst) {
+        return dst;
+    }
+    if render_group_2(err, in arena, inout dst) {
+        return dst;
+    }
+    if render_group_3(err, in arena, inout dst) {
+        return dst;
+    }
+    if render_group_4(err, in arena, inout dst) {
+        return dst;
+    }
+    if render_group_5(err, in arena, inout dst) {
+        return dst;
+    }
+    if render_group_6(err, in arena, inout dst) {
+        return dst;
+    }
+    if render_group_7(err, in arena, inout dst) {
+        return dst;
+    }
+    if render_group_8(err, in arena, inout dst) {
+        return dst;
+    }
+    if render_group_9(err, in arena, inout dst) {
+        return dst;
+    }
+    if render_group_10(err, in arena, inout dst) {
+        return dst;
+    }
+    if render_group_11(err, in arena, inout dst) {
+        return dst;
+    }
+    dst
+}

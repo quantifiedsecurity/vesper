@@ -48,11 +48,29 @@ pub fn err_unsupported() -> u8 {
     5
 }
 
+pub fn err_target() -> u8 {
+    6
+}
+
+pub fn err_link() -> u8 {
+    7
+}
+
+// A refusal: the kind (`vesper_ffi::sys::ErrorKind`), the byte range of the
+// source it blames and the code of the site that raised it. The three
+// argument pairs are what the site's message names: an arena range of a name,
+// or a number (see `messages.ves`).
 pub copy struct VsysError {
     pub kind: u8,
     pub start: u64,
     pub end: u64,
     pub code: u32,
+    pub a0: u64,
+    pub a1: u64,
+    pub b0: u64,
+    pub b1: u64,
+    pub c0: u64,
+    pub c1: u64,
 }
 
 pub fn fail_vsys[T](kind: u8, start: u64, end: u64, code: u32) -> T eff [Fail[VsysError]] {
@@ -61,7 +79,86 @@ pub fn fail_vsys[T](kind: u8, start: u64, end: u64, code: u32) -> T eff [Fail[Vs
         start: start,
         end: end,
         code: code,
+        a0: 0,
+        a1: 0,
+        b0: 0,
+        b1: 0,
+        c0: 0,
+        c1: 0,
     })
+}
+
+// `fail_vsys` with the arguments of the site's message.
+pub fn fail_vsys_with[T](
+    kind: u8,
+    start: u64,
+    end: u64,
+    code: u32,
+    a0: u64,
+    a1: u64,
+    b0: u64,
+    b1: u64,
+    c0: u64,
+    c1: u64
+) -> T eff [Fail[VsysError]] {
+    Fail::raise(VsysError {
+        kind: kind,
+        start: start,
+        end: end,
+        code: code,
+        a0: a0,
+        a1: a1,
+        b0: b0,
+        b1: b1,
+        c0: c0,
+        c1: c1,
+    })
+}
+
+// Work and allocation limits, as `vesper_ffi::sys::Limits`.
+pub copy struct VsysLimits {
+    pub source_bytes: u64,
+    pub tokens: u64,
+    pub functions: u64,
+    pub parameters: u64,
+    pub enums: u64,
+    pub variants: u64,
+    pub string_bytes: u64,
+    pub canonical_bytes: u64,
+    pub wire_structs: u64,
+    pub wire_fields: u64,
+    // Only the message renderer sets this: the position of the wire layout cycle's path to report
+    // in place of the cycle itself (`NO_LAYOUT_TRACE` for a normal parse).
+    pub layout_trace: u64,
+}
+
+pub const DEFAULT_SOURCE_BYTES: u64 = 262144;
+pub const DEFAULT_TOKENS: u64 = 32768;
+pub const DEFAULT_FUNCTIONS: u64 = 256;
+pub const DEFAULT_PARAMETERS: u64 = 32;
+pub const DEFAULT_ENUMS: u64 = 64;
+pub const DEFAULT_VARIANTS: u64 = 256;
+pub const DEFAULT_STRING_BYTES: u64 = 4096;
+pub const DEFAULT_CANONICAL_BYTES: u64 = 1048576;
+pub const DEFAULT_WIRE_STRUCTS: u64 = 64;
+pub const DEFAULT_WIRE_FIELDS: u64 = 256;
+pub const MAX_IDENTIFIER_BYTES: u64 = 128;
+pub const NO_LAYOUT_TRACE: u64 = 18446744073709551615;
+
+pub fn default_limits() -> VsysLimits {
+    VsysLimits {
+        source_bytes: DEFAULT_SOURCE_BYTES,
+        tokens: DEFAULT_TOKENS,
+        functions: DEFAULT_FUNCTIONS,
+        parameters: DEFAULT_PARAMETERS,
+        enums: DEFAULT_ENUMS,
+        variants: DEFAULT_VARIANTS,
+        string_bytes: DEFAULT_STRING_BYTES,
+        canonical_bytes: DEFAULT_CANONICAL_BYTES,
+        wire_structs: DEFAULT_WIRE_STRUCTS,
+        wire_fields: DEFAULT_WIRE_FIELDS,
+        layout_trace: NO_LAYOUT_TRACE,
+    }
 }
 
 pub copy struct Tok {
@@ -254,7 +351,18 @@ fn lex_number(in bytes: Slice[u8], start: u64) -> (u64, u64) eff [Fail[VsysError
             valid = true;
             digit = widen_u64(wrapping_add(wrapping_sub(byte, 65), 10));
         } else if is_alnum(byte) {
-            return fail_vsys(err_syntax(), start, wrapping_add(at, 1), 1);
+            return fail_vsys_with(
+                err_syntax(),
+                start,
+                wrapping_add(at, 1),
+                1,
+                widen_u64(byte),
+                0,
+                0,
+                0,
+                0,
+                0
+            );
         } else {
             break;
         }
@@ -292,9 +400,15 @@ fn lex_number(in bytes: Slice[u8], start: u64) -> (u64, u64) eff [Fail[VsysError
     (value, at)
 }
 
+// `lex_with` under the default work limits.
 pub fn lex(in bytes: Slice[u8]) -> Lexed eff [Fail[VsysError]] {
+    let limits = default_limits();
+    lex_with(in bytes, limits)
+}
+
+pub fn lex_with(in bytes: Slice[u8], limits: VsysLimits) -> Lexed eff [Fail[VsysError]] {
     let n = bytes.len();
-    if n > 1048576 {
+    if n > limits.source_bytes {
         return fail_vsys(err_limit(), 0, n, 10);
     }
     let mut toks: ChunkSeq[Tok] = ChunkSeq::new[Tok]();
@@ -318,7 +432,7 @@ pub fn lex(in bytes: Slice[u8]) -> Lexed eff [Fail[VsysError]] {
             }
             continue;
         }
-        if toks.len() >= 65536 {
+        if toks.len() >= limits.tokens {
             return fail_vsys(err_limit(), at, at, 11);
         }
         let start = at;
@@ -330,7 +444,7 @@ pub fn lex(in bytes: Slice[u8]) -> Lexed eff [Fail[VsysError]] {
                 }
                 at = wrapping_add(at, 1);
             }
-            if wrapping_sub(at, start) > 128 {
+            if wrapping_sub(at, start) > MAX_IDENTIFIER_BYTES {
                 return fail_vsys(err_limit(), start, at, 12);
             }
             let text_start = arena.len();
@@ -381,7 +495,7 @@ pub fn lex(in bytes: Slice[u8]) -> Lexed eff [Fail[VsysError]] {
                 if scalar < 32 || scalar > 126 {
                     return fail_vsys(err_syntax(), start, next, 5);
                 }
-                if wrapping_sub(arena.len(), text_start) >= 4096 {
+                if wrapping_sub(arena.len(), text_start) >= limits.string_bytes {
                     return fail_vsys(err_limit(), start, at, 13);
                 }
                 arena.push(wrapping_u8(scalar));

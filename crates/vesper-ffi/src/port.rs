@@ -368,33 +368,73 @@ fn read_layout(words: &[u64], at: &mut usize, names: &[u8]) -> WireLayout {
     }
 }
 
-/// The `.vsys` parser entry point is exercised by the differential tests until
-/// the Rust parser's error texts are derived from its refusal codes.
+pub(crate) use vsys::parse_library;
 #[cfg(test)]
-pub(crate) use vsys::parse_canonical;
+pub(crate) use vsys::{error_kind, parse_canonical};
 
-#[cfg(test)]
 mod vsys {
+    use crate::sys::{Error, ErrorKind, LibraryDescriptor, Limits, decode_canonical, refusal};
+
     /// Result of `ffi_vsys_parse`: the first byte, then the payload.
     const VSYS_PARSED: u8 = 0;
     /// Bytes of the `u64` start and end positions of an error record.
     const VSYS_POSITION_BYTES: usize = 8;
     /// Bytes of the `u32` code of an error record.
     const VSYS_CODE_BYTES: usize = 4;
-    /// Offsets inside an error record `[1, kind, start, end, code]`.
+    /// Offsets inside an error record `[1, kind, start, end, code, message..]`.
     const VSYS_AT_KIND: usize = 1;
     const VSYS_AT_START: usize = 2;
     const VSYS_AT_END: usize = VSYS_AT_START + VSYS_POSITION_BYTES;
     const VSYS_AT_CODE: usize = VSYS_AT_END + VSYS_POSITION_BYTES;
+    const VSYS_AT_MESSAGE: usize = VSYS_AT_CODE + VSYS_CODE_BYTES;
 
-    /// Why the Vesper `.vsys` parser refused a library: its error kind, the byte
-    /// range it blames and the site's code.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    /// Why the Vesper `.vsys` parser refused a library: its error kind (the
+    /// discriminant of `sys::ErrorKind` plus one), the byte range it blames,
+    /// the site's code and Rust's message text.
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct VsysRefusal {
         pub(crate) kind: u8,
         pub(crate) start: u64,
         pub(crate) end: u64,
         pub(crate) code: u32,
+        pub(crate) message: String,
+    }
+
+    /// The error kinds of `@vesper/vsys`' refusals, as numbered in `lexer.ves`.
+    const KIND_SYNTAX: u8 = 1;
+    const KIND_LIMIT: u8 = 2;
+    const KIND_TYPE: u8 = 3;
+    const KIND_DUPLICATE: u8 = 4;
+    const KIND_UNSUPPORTED: u8 = 5;
+    const KIND_TARGET: u8 = 6;
+    const KIND_LINK: u8 = 7;
+
+    /// The `sys` error kind `kind` numbers; `None` for a number `@vesper/vsys`
+    /// does not use.
+    pub(crate) fn error_kind(kind: u8) -> Option<ErrorKind> {
+        match kind {
+            KIND_SYNTAX => Some(ErrorKind::Syntax),
+            KIND_LIMIT => Some(ErrorKind::Limit),
+            KIND_TYPE => Some(ErrorKind::Type),
+            KIND_DUPLICATE => Some(ErrorKind::Duplicate),
+            KIND_UNSUPPORTED => Some(ErrorKind::Unsupported),
+            KIND_TARGET => Some(ErrorKind::Target),
+            KIND_LINK => Some(ErrorKind::Link),
+            _ => None,
+        }
+    }
+
+    /// The descriptor of the library `source`, parsed by `@vesper/vsys` under
+    /// `limits` (already checked) and decoded from its canonical bytes.
+    pub(crate) fn parse_library(source: &str, limits: Limits) -> Result<LibraryDescriptor, Error> {
+        match parse_canonical(source, limits) {
+            Ok(bytes) => decode_canonical(&bytes),
+            Err(why) => Err(refusal(
+                error_kind(why.kind).unwrap_or(ErrorKind::Syntax),
+                why.start as usize..why.end as usize,
+                why.message,
+            )),
+        }
     }
 
     fn le_word(bytes: &[u8], at: usize, width: usize) -> u64 {
@@ -403,9 +443,23 @@ mod vsys {
         })
     }
 
-    /// The canonical bytes of the library `source`, parsed by `@vesper/vsys`.
-    pub(crate) fn parse_canonical(source: &str) -> Result<Vec<u8>, VsysRefusal> {
-        let mut bytes = super::binding::ffi_vsys_parse(source.as_bytes());
+    /// The canonical bytes of the library `source`, parsed by `@vesper/vsys`
+    /// under `limits`.
+    pub(crate) fn parse_canonical(source: &str, limits: Limits) -> Result<Vec<u8>, VsysRefusal> {
+        let words = [
+            limits.source_bytes,
+            limits.tokens,
+            limits.functions,
+            limits.parameters,
+            limits.enums,
+            limits.variants,
+            limits.string_bytes,
+            limits.canonical_bytes,
+            limits.wire_structs,
+            limits.wire_fields,
+        ]
+        .map(|limit| limit as u64);
+        let mut bytes = super::binding::ffi_vsys_parse(source.as_bytes(), &words);
         if bytes.first() == Some(&VSYS_PARSED) {
             bytes.remove(0);
             return Ok(bytes);
@@ -415,6 +469,8 @@ mod vsys {
             start: le_word(&bytes, VSYS_AT_START, VSYS_POSITION_BYTES),
             end: le_word(&bytes, VSYS_AT_END, VSYS_POSITION_BYTES),
             code: le_word(&bytes, VSYS_AT_CODE, VSYS_CODE_BYTES) as u32,
+            message: String::from_utf8_lossy(bytes.get(VSYS_AT_MESSAGE..).unwrap_or_default())
+                .into_owned(),
         })
     }
 }

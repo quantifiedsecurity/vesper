@@ -719,7 +719,7 @@ mod corpus {
 mod tests {
     use super::corpus::{MIN_CORPUS, libraries};
     use super::*;
-    use crate::sys::{Limits, parse};
+    use crate::sys::{Limits, parse_reference as parse};
 
     /// Every `.vsys` library of the corpus decodes back to exactly the
     /// descriptor the Rust parser built from it.
@@ -760,19 +760,41 @@ mod tests {
 mod port_differential {
     use super::corpus::{MIN_CORPUS, libraries};
     use super::*;
-    use crate::port;
-    use crate::sys::{Limits, parse};
+    use crate::port::{self, error_kind};
+    use crate::sys::{Limits, parse_reference as parse};
 
     const LCG_MULTIPLIER: u64 = 6364136223846793005;
     const LCG_INCREMENT: u64 = 1442695040888963407;
     const LCG_SHIFT: u32 = 33;
     const SEED: u64 = 0x5eed;
     /// Damaged libraries tried on top of the corpus.
-    const MUTATION_ROUNDS: u32 = 4000;
+    const MUTATION_ROUNDS: u32 = 40_000;
     /// Kinds of damage `damage` applies.
-    const DAMAGE_KINDS: usize = 4;
+    const DAMAGE_KINDS: usize = 6;
     /// Tokens spliced into a library to break it.
     const JUNK: [&str; 10] = [";", ",", "(", ")", "{", "}", "[", "]", "in ", "ForeignVal"];
+    /// Words swapped in for a word of the library, so the damage is a
+    /// well-formed token in the wrong place.
+    const WORDS: [&str; 14] = [
+        "u8",
+        "u64",
+        "i32",
+        "usize",
+        "Ptr",
+        "nocapture",
+        "sink",
+        "wire",
+        "enum",
+        "const",
+        "linear",
+        "Unit",
+        "bool",
+        "CStr",
+    ];
+    /// Fields of `Limits`.
+    const LIMIT_FIELDS: usize = 10;
+    /// Lengths tried for each limit, lowest to highest.
+    const LIMIT_STEPS: [usize; 7] = [1, 2, 3, 4, 8, 16, 64];
 
     struct Rng(u64);
     impl Rng {
@@ -797,6 +819,8 @@ mod port_differential {
             0 => text[..at].to_string(),
             1 => format!("{}{}", &text[..at], &text[after..]),
             2 => format!("{}{}{}", &text[..at], &text[at..after], &text[at..]),
+            4 => replace_word(text, at, WORDS[rng.below(WORDS.len())]),
+            5 => replace_word(text, at, &rng.below(300).to_string()),
             _ => format!(
                 "{}{}{}",
                 &text[..at],
@@ -806,10 +830,69 @@ mod port_differential {
         }
     }
 
-    /// Compares both parsers on one source; returns whether it was accepted.
-    fn compare(text: &str, differences: &mut u64, report: &str) -> bool {
-        let reference = parse(text, Limits::default());
-        let ours = port::parse_canonical(text);
+    /// `text` with the word (or number) at or after byte `at` replaced.
+    fn replace_word(text: &str, at: usize, with: &str) -> String {
+        let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let start = text[at..].find(is_word).map_or(text.len(), |i| at + i);
+        let end = text[start..]
+            .find(|c: char| !is_word(c))
+            .map_or(text.len(), |i| start + i);
+        format!("{}{}{}", &text[..start], with, &text[end..])
+    }
+
+    /// `limits` with the `field`th limit lowered to `to`.
+    fn lowered(limits: Limits, field: usize, to: usize) -> Limits {
+        let mut limits = limits;
+        let slot = match field {
+            0 => &mut limits.source_bytes,
+            1 => &mut limits.tokens,
+            2 => &mut limits.functions,
+            3 => &mut limits.parameters,
+            4 => &mut limits.enums,
+            5 => &mut limits.variants,
+            6 => &mut limits.string_bytes,
+            7 => &mut limits.canonical_bytes,
+            8 => &mut limits.wire_structs,
+            _ => &mut limits.wire_fields,
+        };
+        *slot = (*slot).min(to);
+        limits
+    }
+
+    /// The bytes the Vesper lexer takes as predicate punctuation of a refined
+    /// scalar, which the Rust lexer refuses as an unsupported token.
+    const REFINED_PUNCT: &[u8] = b"|!<>&";
+    const UNSUPPORTED_TOKEN: &str = "unsupported token";
+    const EXPECTED_IDENTIFIER: &str = "expected identifier";
+    /// The brace that opens the predicate of a refined scalar.
+    const REFINED_OPEN: u8 = b'{';
+
+    /// Whether Rust refuses `text` at a byte only the refined syntax of
+    /// `@vesper/vsys` admits: the Vesper parser is a superset there.
+    fn refined_extension(text: &str, reference: &Error) -> bool {
+        let at = reference.span.start;
+        let byte = text.as_bytes().get(at).copied();
+        let unsupported = reference.message.starts_with(UNSUPPORTED_TOKEN)
+            && byte.is_some_and(|byte| REFINED_PUNCT.contains(&byte));
+        // `ForeignVal[{ v: ... }]`: Rust wants a type name where the brace opens a predicate.
+        let predicate = reference.message == EXPECTED_IDENTIFIER
+            && byte == Some(REFINED_OPEN)
+            && text
+                .get(..at)
+                .is_some_and(|before| before.trim_end().ends_with('['));
+        unsupported || predicate
+    }
+
+    /// Compares both parsers on one source under `limits`; returns whether it
+    /// was accepted.
+    fn compare_with(text: &str, limits: Limits, differences: &mut u64, report: &str) -> bool {
+        let reference = parse(text, limits);
+        if let Err(reference) = &reference
+            && refined_extension(text, reference)
+        {
+            return false;
+        }
+        let ours = port::parse_canonical(text, limits);
         match (reference, ours) {
             (Ok(reference), Ok(bytes)) => {
                 match library(&bytes) {
@@ -821,10 +904,39 @@ mod port_differential {
                 }
                 true
             }
-            // Both refuse. The error texts and kinds are the next slice: the
-            // Vesper parser reports a site code the Rust kinds and messages
-            // are not yet derived from.
-            (Err(_), Err(_)) => false,
+            (Err(reference), Err(refusal)) => {
+                let same = error_kind(refusal.kind) == Some(reference.kind)
+                    && refusal.start == reference.span.start as u64
+                    && refusal.end == reference.span.end as u64
+                    && refusal.message == reference.message;
+                if !same {
+                    *differences += 1;
+                    eprintln!(
+                        "{report}: refused differently\n  rust:   {:?} {}..{} {}\n  vesper: {:?} {}..{} code {} {}",
+                        reference.kind,
+                        reference.span.start,
+                        reference.span.end,
+                        reference.message,
+                        error_kind(refusal.kind),
+                        refusal.start,
+                        refusal.end,
+                        refusal.code,
+                        refusal.message,
+                    );
+                    if std::env::var("VSYS_GAP").is_ok() {
+                        eprintln!(
+                            "GAP\tkind={}\tspan={}\tcode={}\t{}\t{}",
+                            error_kind(refusal.kind) == Some(reference.kind),
+                            refusal.start == reference.span.start as u64
+                                && refusal.end == reference.span.end as u64,
+                            refusal.code,
+                            reference.message,
+                            refusal.message,
+                        );
+                    }
+                }
+                false
+            }
             (Ok(_), Err(refusal)) => {
                 *differences += 1;
                 eprintln!("{report}: vesper refuses a valid library: {refusal:?}");
@@ -836,6 +948,150 @@ mod port_differential {
                 false
             }
         }
+    }
+
+    fn compare(text: &str, differences: &mut u64, report: &str) -> bool {
+        compare_with(text, Limits::default(), differences, report)
+    }
+
+    /// The name Rust gives a cycle in its message, and how many of the cycle cases must show it.
+    const CYCLE_NAME: &str = "RecursiveStruct";
+    const MIN_CYCLES: u64 = 9;
+
+    /// ABBA windows: calls per window and window groups timed.
+    const ABBA_WINDOW_CALLS: usize = 50;
+    const ABBA_EPOCHS: usize = 12;
+
+    fn window(f: impl Fn()) -> u64 {
+        let start = std::time::Instant::now();
+        for _ in 0..ABBA_WINDOW_CALLS {
+            f();
+        }
+        (start.elapsed().as_nanos() as u64).max(1)
+    }
+
+    /// Parse time of the largest library the crate's corpus holds: the Rust
+    /// parser against the Vesper one, in ABBA order.
+    #[test]
+    #[ignore = "timing; ABBA benchmark"]
+    fn abba_vsys_parse() {
+        let (_, libraries) = libraries();
+        let text = libraries
+            .iter()
+            .map(|(_, text)| text)
+            .filter(|text| parse(text, Limits::default()).is_ok())
+            .max_by_key(|text| text.len())
+            .expect("a valid library");
+        let rust = || {
+            std::hint::black_box(parse(std::hint::black_box(text), Limits::default()).unwrap());
+        };
+        let vesper = || {
+            std::hint::black_box(
+                crate::sys::parse(std::hint::black_box(text), Limits::default()).unwrap(),
+            );
+        };
+        rust();
+        vesper();
+        let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+        for _ in 0..ABBA_EPOCHS {
+            let (r1, v1, v2, r2) = (window(rust), window(vesper), window(vesper), window(rust));
+            pairs.push(format!("{}:{}", r1 + r2, v1 + v2));
+        }
+        println!("flip-gate pairs vsys_parse {}", pairs.join(" "));
+    }
+
+    /// The digest the test libraries declare.
+    const ARTIFACT_DIGEST: &str =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// A library with the wire structs `wires` and one function taking the
+    /// first by pointer.
+    fn with_wires(wires: &str, root: &str) -> String {
+        format!(
+            "sys library L (target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"dynamic\", name = \"l\", artifact = \"blake3:{ARTIFACT_DIGEST}\") {{ {wires} fn f(nocapture out p: {root}) -> ForeignVal[Unit]; }}"
+        )
+    }
+
+    /// Wire layout refusals: cycles (with and without a prefix leading in),
+    /// a chain at the depth limit, unknown structs and oversized nests.
+    #[test]
+    fn the_vesper_parser_matches_on_wire_layout_cycles() {
+        let mut sources = vec![
+            with_wires("wire struct A { a: A }", "A"),
+            with_wires("wire struct A { b: B } wire struct B { a: A }", "A"),
+            with_wires(
+                "wire struct R { a: A } wire struct A { b: B } wire struct B { a: A }",
+                "R",
+            ),
+            with_wires(
+                "wire struct R { x: u8, s: S, a: A } wire struct S { x: u8 } wire struct A { b: B } wire struct B { c: C } wire struct C { b: B }",
+                "R",
+            ),
+            with_wires("wire struct A { b: Missing }", "A"),
+        ];
+        // A chain deeper than the layout compiler's depth limit, then the
+        // same chain closed into a cycle.
+        let chain = |depth: usize, close: bool| {
+            let mut wires = String::new();
+            for index in 0..depth {
+                let next = if index + 1 < depth {
+                    format!("W{}", index + 1)
+                } else if close {
+                    "W0".to_string()
+                } else {
+                    String::new()
+                };
+                if next.is_empty() {
+                    wires.push_str(&format!("wire struct W{index} {{ x: u8 }} "));
+                } else {
+                    wires.push_str(&format!("wire struct W{index} {{ n: {next} }} "));
+                }
+            }
+            with_wires(&wires, "W0")
+        };
+        // Two ownership errors at once: the drop import is refused first.
+        sources.push(with_wires(
+            "linear extern type A; affine extern type Z drop missing; wire struct B { x: u8 }",
+            "B",
+        ));
+        // A reserved-looking name Rust does not reserve, and a mapping returned plainly.
+        sources.push(with_wires(
+            "const CWStr: u32 = 1; wire struct A { x: u8 }",
+            "A",
+        ));
+        sources.push(with_wires(
+            "linear extern mapping M[u8]; fn make() -> ForeignVal[M]; fn release(sink m: M); wire struct A { x: u8 }",
+            "A",
+        ));
+        // Shared nested structs: each level holds two of the one below, so the
+        // expansion outgrows the layout budget while every struct is small.
+        for levels in [14, 15, 16, 17] {
+            let mut wires = String::new();
+            for level in (1..=levels).rev() {
+                wires.push_str(&format!(
+                    "wire struct W{level} {{ a: W{below}, b: W{below} }} ",
+                    below = level - 1
+                ));
+            }
+            wires.push_str("wire struct W0 { x: u8 }");
+            sources.push(with_wires(&wires, &format!("W{levels}")));
+        }
+        for depth in [2, 3, 7, 40, 63] {
+            sources.push(chain(depth, true));
+            sources.push(chain(depth, false));
+        }
+        let (mut differences, mut cases, mut cycles) = (0u64, 0u64, 0u64);
+        for (index, text) in sources.iter().enumerate() {
+            cases += 1;
+            compare(text, &mut differences, &format!("layout case {index}"));
+            cycles += u64::from(
+                parse(text, Limits::default())
+                    .is_err_and(|error| error.message.contains(CYCLE_NAME)),
+            );
+        }
+        assert!(cycles >= MIN_CYCLES, "{cycles} cycles refused");
+        println!("flip-gate differential differences={differences} cases={cases}");
+        assert_eq!(differences, 0, "the layout refusals differ");
     }
 
     #[test]
@@ -862,6 +1118,16 @@ mod port_differential {
             cases += 1;
             let report = format!("mutation {round}");
             accepted += u64::from(compare(&damaged, &mut differences, &report));
+        }
+        for (name, text) in &originals {
+            for field in 0..LIMIT_FIELDS {
+                for step in LIMIT_STEPS {
+                    cases += 1;
+                    let limits = lowered(Limits::default(), field, step);
+                    let report = format!("{name} with limit {field} at {step}");
+                    accepted += u64::from(compare_with(text, limits, &mut differences, &report));
+                }
+            }
         }
         println!("flip-gate differential differences={differences} cases={cases}");
         println!("accepted {accepted}");

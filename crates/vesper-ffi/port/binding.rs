@@ -17,7 +17,7 @@ unsafe extern "C" {
     fn vesper_ffi_ffi_compile_layout(names: *mut u64, meta: *mut u64) -> i64;
     fn vesper_ffi_ffi_header_valid(s: *mut u64) -> i64;
     fn vesper_ffi_ffi_registry_check(names: *mut u64, meta: *mut u64) -> i64;
-    fn vesper_ffi_ffi_vsys_parse(source: *mut u64) -> i64;
+    fn vesper_ffi_ffi_vsys_parse(source: *mut u64, limit_words: *mut u64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `ffi`.
@@ -87,10 +87,10 @@ pub fn ffi_registry_check(names: &[u8], meta: &[u64]) -> Vec<u64> {
 }
 
 /// Calls `ffi_vsys_parse` of the Vesper library `ffi` (`vesper_ffi_ffi_vsys_parse`).
-pub fn ffi_vsys_parse(source: &[u8]) -> Vec<u8> {
+pub fn ffi_vsys_parse(source: &[u8], limit_words: &[u64]) -> Vec<u8> {
     // SAFETY: `vesper_ffi_ffi_vsys_parse` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = vesper_port_abi::with_slice(source, |view_source| unsafe { vesper_ffi_ffi_vsys_parse(view_source) });
+    let raw = vesper_port_abi::with_slice(source, |view_source| vesper_port_abi::with_slice(limit_words, |view_limit_words| unsafe { vesper_ffi_ffi_vsys_parse(view_source, view_limit_words) }));
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }

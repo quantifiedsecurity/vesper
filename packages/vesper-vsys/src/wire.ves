@@ -1,7 +1,17 @@
 // Wire struct layout compiler (`vesper_ffi::Registry::compile`).
-use self::lexer::{VsysError, err_duplicate, err_limit, err_type, fail_vsys};
+use self::lexer::{
+    NO_LAYOUT_TRACE, VsysError, err_duplicate, err_limit, err_type, fail_vsys, fail_vsys_with
+};
+use self::messages::{
+    E_BYTE_ARRAY_LENGTH, E_LAYOUT_COMPLEXITY, E_LAYOUT_DEPTH, E_LAYOUT_DUPLICATE_FIELD,
+    E_LAYOUT_EMPTY_NAME, E_LAYOUT_OVERFLOW, E_LAYOUT_PADDING, E_LAYOUT_PADDING_STRUCT,
+    E_LAYOUT_RECURSIVE, E_LAYOUT_UNKNOWN, E_WIRE_POINTEE_SIZE
+};
 
 const MAX_WIRE_STRUCT_BYTES: u64 = 1048576;
+// Rust's `MAX_LAYOUT_DEPTH` and `LAYOUT_FIELD_BUDGET`.
+const MAX_LAYOUT_DEPTH: u64 = 128;
+const LAYOUT_FIELD_BUDGET: u64 = 65536;
 
 pub fn wt_int() -> u8 {
     1
@@ -45,6 +55,9 @@ pub copy struct WireField {
     pub struct_name_end: u64,
     pub span_start: u64,
     pub span_end: u64,
+    // The token span of the constant a `ByteArray[N]` length names.
+    pub length_span_start: u64,
+    pub length_span_end: u64,
 }
 
 pub copy struct WireStructDef {
@@ -54,6 +67,9 @@ pub copy struct WireStructDef {
     pub field_count: u64,
     pub size: u64,
     pub alignment: u64,
+    // The fields a full expansion of this struct charges to the layout budget (nested ones
+    // included), known once it is laid out.
+    pub cost: u64,
     pub span_start: u64,
     pub span_end: u64,
 }
@@ -90,38 +106,128 @@ fn find_struct(
     Option::None
 }
 
+// The refusal of a layout error: Rust blames the wire struct being compiled,
+// `root_start..root_end`, and names the record and field where it went wrong.
+fn layout_refusal[T](
+    kind: u8,
+    root_start: u64,
+    root_end: u64,
+    code: u32,
+    def: WireStructDef,
+    field: Option[WireField],
+    offset: u64,
+    alignment: u64
+) -> T eff [Fail[VsysError]] {
+    let (field_start, field_end) = match field {
+        Option::Some(value) => (value.name_start, value.name_end),
+        Option::None => (0, 0),
+    };
+    fail_vsys_with(
+        kind,
+        root_start,
+        root_end,
+        code,
+        def.name_start,
+        def.name_end,
+        field_start,
+        field_end,
+        offset,
+        alignment
+    )
+}
+
+// The refusal of a struct that contains itself. Rust names the whole path from the root,
+// `visiting` plus the struct met again. The error carries the path's length in its offset; a parse
+// with `trace` set to a position reports that position's struct name instead, which is how the
+// message renderer reads the path back.
+fn cycle_refusal(
+    root_start: u64,
+    root_end: u64,
+    in defs: Slice[WireStructDef],
+    in visiting: Slice[u64],
+    def: WireStructDef,
+    trace: u64
+) -> (u64, u64) eff [Fail[VsysError]] {
+    let length = wrapping_add(visiting.len(), 1);
+    if trace == NO_LAYOUT_TRACE || trace >= length {
+        return layout_refusal(
+            err_type(),
+            root_start,
+            root_end,
+            E_LAYOUT_RECURSIVE,
+            def,
+            Option::None,
+            length,
+            0
+        );
+    }
+    let mut named = def;
+    if trace < visiting.len() {
+        let index = visiting.try_get(trace).unwrap_or(0);
+        named = match defs.try_get(index) {
+            Option::Some(w) => w,
+            Option::None => def,
+        };
+    }
+    layout_refusal(
+        err_type(),
+        root_start,
+        root_end,
+        E_LAYOUT_RECURSIVE,
+        named,
+        Option::None,
+        length,
+        0
+    )
+}
+
 fn visit_struct(
     def_index: u64,
+    root_start: u64,
+    root_end: u64,
     inout defs: ChunkSeq[WireStructDef],
     in fields: Slice[WireField],
     in arena: Slice[u8],
     inout visiting: ChunkSeq[u64],
-    inout budget: u64
+    inout budget: u64,
+    trace: u64
 ) -> (u64, u64) eff [Fail[VsysError]] {
-    for i in 0..visiting.len() {
-        let seen = visiting.try_get(i).unwrap_or(0);
-        if seen == def_index {
-            let def = match defs.try_get(def_index) {
-                Option::Some(w) => w,
-                Option::None => return (0, 1),
-            };
-            return fail_vsys(err_type(), def.span_start, def.span_end, 100);
-        }
-    }
-    if visiting.len() >= 128 {
-        let def = match defs.try_get(def_index) {
-            Option::Some(w) => w,
-            Option::None => return (0, 1),
-        };
-        return fail_vsys(err_limit(), def.span_start, def.span_end, 101);
-    }
     let def = match defs.try_get(def_index) {
         Option::Some(w) => w,
         Option::None => return (0, 1),
     };
-    if def.alignment != 0 {
+    for i in 0..visiting.len() {
+        let seen = visiting.try_get(i).unwrap_or(0);
+        if seen == def_index {
+            return cycle_refusal(
+                root_start,
+                root_end,
+                in defs.as_slice(),
+                in visiting.as_slice(),
+                def,
+                trace
+            );
+        }
+    }
+    if visiting.len() >= MAX_LAYOUT_DEPTH {
+        return layout_refusal(
+            err_type(),
+            root_start,
+            root_end,
+            E_LAYOUT_DEPTH,
+            def,
+            Option::None,
+            0,
+            0
+        );
+    }
+    // A struct laid out already still charges its whole expansion, as Rust (which keeps no cache)
+    // does; when the budget is short the walk is repeated, so the field that runs it out is named.
+    if def.alignment != 0 && budget >= def.cost {
+        budget = wrapping_sub(budget, def.cost);
         return (def.size, def.alignment);
     }
+    let budget_at_entry = budget;
     visiting.push(def_index);
     let mut size: u64 = 0;
     let mut alignment: u64 = 1;
@@ -133,11 +239,29 @@ fn visit_struct(
             Option::None => continue,
         };
         if budget == 0 {
-            return fail_vsys(err_limit(), field.span_start, field.span_end, 102);
+            return layout_refusal(
+                err_type(),
+                root_start,
+                root_end,
+                E_LAYOUT_COMPLEXITY,
+                def,
+                Option::Some(field),
+                0,
+                0
+            );
         }
         budget = wrapping_sub(budget, 1);
         if field.name_start == field.name_end {
-            return fail_vsys(err_type(), field.span_start, field.span_end, 103);
+            return layout_refusal(
+                err_type(),
+                root_start,
+                root_end,
+                E_LAYOUT_EMPTY_NAME,
+                def,
+                Option::Some(field),
+                0,
+                0
+            );
         }
         for prev_pos in 0..field_pos {
             let prev_field = match fields.try_get(wrapping_add(def.field_start, prev_pos)) {
@@ -148,7 +272,16 @@ fn visit_struct(
                 in arena[prev_field.name_start..prev_field.name_end],
                 in arena[field.name_start..field.name_end]
             ) {
-                return fail_vsys(err_duplicate(), field.span_start, field.span_end, 104);
+                return layout_refusal(
+                    err_type(),
+                    root_start,
+                    root_end,
+                    E_LAYOUT_DUPLICATE_FIELD,
+                    def,
+                    Option::Some(field),
+                    0,
+                    0
+                );
             }
         }
         let mut field_size: u64 = 0;
@@ -164,7 +297,7 @@ fn visit_struct(
         } else if field.kind == wt_bytes() || field.kind == wt_pad() {
             field_size = field.count;
             if field_size == 0 || field_size > MAX_WIRE_STRUCT_BYTES {
-                return fail_vsys(err_limit(), field.span_start, field.span_end, 109);
+                return fail_vsys(err_limit(), root_start, root_end, E_BYTE_ARRAY_LENGTH);
             }
             field_align = 1;
         } else {
@@ -175,24 +308,57 @@ fn visit_struct(
                 field.struct_name_end
             ) {
                 Option::Some(si) => si,
-                Option::None => return fail_vsys(err_type(), field.span_start, field.span_end, 105),
+                Option::None =>
+                    return fail_vsys_with(
+                        err_type(),
+                        root_start,
+                        root_end,
+                        E_LAYOUT_UNKNOWN,
+                        field.struct_name_start,
+                        field.struct_name_end,
+                        0,
+                        0,
+                        0,
+                        0
+                    ),
             };
             let (sub_size, sub_align) = visit_struct(
                 sub_index,
+                root_start,
+                root_end,
                 inout defs,
                 in fields,
                 in arena,
                 inout visiting,
-                inout budget
+                inout budget,
+                trace
             );
             field_size = sub_size;
             field_align = sub_align;
         }
         if (size & wrapping_sub(field_align, 1)) != 0 {
-            return fail_vsys(err_type(), field.span_start, field.span_end, 106);
+            return layout_refusal(
+                err_type(),
+                root_start,
+                root_end,
+                E_LAYOUT_PADDING,
+                def,
+                Option::Some(field),
+                size,
+                field_align
+            );
         }
         if size > wrapping_sub(max_u64, field_size) {
-            return fail_vsys(err_type(), field.span_start, field.span_end, 107);
+            return layout_refusal(
+                err_type(),
+                root_start,
+                root_end,
+                E_LAYOUT_OVERFLOW,
+                def,
+                Option::Some(field),
+                0,
+                0
+            );
         }
         size = wrapping_add(size, field_size);
         if field_align > alignment {
@@ -200,10 +366,16 @@ fn visit_struct(
         }
     }
     if (size & wrapping_sub(alignment, 1)) != 0 {
-        return fail_vsys(err_type(), def.span_start, def.span_end, 108);
-    }
-    if size > MAX_WIRE_STRUCT_BYTES {
-        return fail_vsys(err_limit(), def.span_start, def.span_end, 110);
+        return layout_refusal(
+            err_type(),
+            root_start,
+            root_end,
+            E_LAYOUT_PADDING_STRUCT,
+            def,
+            Option::None,
+            size,
+            alignment
+        );
     }
     let _ = visiting.pop();
     let updated = WireStructDef {
@@ -213,6 +385,7 @@ fn visit_struct(
         field_count: def.field_count,
         size: size,
         alignment: alignment,
+        cost: wrapping_sub(budget_at_entry, budget),
         span_start: def.span_start,
         span_end: def.span_end,
     };
@@ -220,14 +393,34 @@ fn visit_struct(
     (size, alignment)
 }
 
+// Lays out every wire struct in declaration order; Rust also refuses a
+// struct (not a nested one) over the pointee limit once it is compiled.
 pub fn compile_all(
     inout defs: ChunkSeq[WireStructDef],
     in fields: Slice[WireField],
-    in arena: Slice[u8]
+    in arena: Slice[u8],
+    trace: u64
 ) eff [Fail[VsysError]] {
-    let mut visiting: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut budget: u64 = 65536;
     for i in 0..defs.len() {
-        let _ = visit_struct(i, inout defs, in fields, in arena, inout visiting, inout budget);
+        let root = match defs.try_get(i) {
+            Option::Some(w) => w,
+            Option::None => continue,
+        };
+        let mut visiting: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut budget: u64 = LAYOUT_FIELD_BUDGET;
+        let (size, _) = visit_struct(
+            i,
+            root.span_start,
+            root.span_end,
+            inout defs,
+            in fields,
+            in arena,
+            inout visiting,
+            inout budget,
+            trace
+        );
+        if size > MAX_WIRE_STRUCT_BYTES {
+            return fail_vsys(err_limit(), root.span_start, root.span_end, E_WIRE_POINTEE_SIZE);
+        }
     }
 }
