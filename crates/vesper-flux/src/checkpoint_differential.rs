@@ -317,6 +317,108 @@ fn checkpoint_codec_matches_the_rust_codec() {
     }
 }
 
+fn accumulate(
+    candidate: bool,
+    parts: &[(&ZSet, bool)],
+    max_rows: usize,
+    remaining: usize,
+) -> (Result<Vec<i64>, Error>, usize) {
+    let mut budget = crate::Budget { remaining };
+    let mut acc = crate::zset::Accumulator::new(
+        &[parts[0].0.width],
+        Limits {
+            max_rows,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    let result = (|| {
+        for &(set, subtract) in parts {
+            if candidate {
+                acc.acc.durable_batch(set, subtract, &mut budget)?;
+            } else {
+                for (row, weight) in set.entries() {
+                    let w = i128::from(weight);
+                    acc.add(0, row, if subtract { -w } else { w }, &mut budget)?;
+                }
+            }
+        }
+        acc.acc.finish(0)
+    })();
+    (result, budget.remaining)
+}
+
+#[test]
+fn signed_batches_match_row_charges_and_failures() {
+    for width in 0..=3 {
+        let batch = |weights: &[i64]| {
+            let mut cells = Vec::new();
+            for (key, &weight) in weights.iter().enumerate() {
+                cells.extend(std::iter::repeat_n(key as i64, width));
+                cells.push(weight);
+                if width == 0 {
+                    break;
+                }
+            }
+            ZSet::from_cells(width, cells)
+        };
+        let a = batch(&[i64::MIN, i64::MAX, -1, 1]);
+        let b = batch(&[1, -1, i64::MIN]);
+        for parts in [
+            &[(&a, true)][..],
+            &[(&a, false), (&a, true)],
+            &[(&a, true), (&b, true)],
+            &[(&b, true), (&a, false)],
+            &[(&a, false), (&b, false)],
+            &[(&b, true), (&b, true)],
+        ] {
+            for rows in 0..=4 {
+                for work in 0..=32 {
+                    assert_eq!(
+                        accumulate(true, parts, rows, work),
+                        accumulate(false, parts, rows, work),
+                        "width={width} rows={rows} work={work} parts={parts:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual ABBA timing in an optimized build"]
+fn signed_batch_abba() {
+    use std::{hint::black_box, time::Instant};
+    const EPOCHS: usize = 9;
+    const ROWS: usize = 4096;
+    const REPEATS: usize = 8;
+    let set = ZSet::from_cells(1, (0..ROWS as i64).flat_map(|i| [i, i + 1]).collect());
+    let parts = [(&set, false), (&set, true)];
+    let run = |candidate: bool| {
+        let start = Instant::now();
+        for _ in 0..REPEATS {
+            let (result, _) = accumulate(candidate, black_box(&parts), ROWS, usize::MAX);
+            assert!(result.unwrap().is_empty());
+        }
+        start.elapsed().as_nanos()
+    };
+    run(false);
+    run(true);
+    let mut ratios = [0.0; EPOCHS];
+    for ratio in &mut ratios {
+        let a = run(false);
+        let b = run(true);
+        let b2 = run(true);
+        let a2 = run(false);
+        *ratio = (b + b2) as f64 / (a + a2) as f64;
+    }
+    ratios.sort_by(f64::total_cmp);
+    eprintln!(
+        "Batch Vesper/Rust median {:.3}, {ratios:?}",
+        ratios[EPOCHS / 2]
+    );
+}
+
 fn view(p: &super::durable::ParsedManifest) -> String {
     format!("{} {:?} {:?} {:?}", p.ticks, p.source, p.nodes, p.parent)
 }
@@ -391,6 +493,77 @@ fn mutate(rng: &mut Rng, blob: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "manual ABBA timing in an optimized build"]
+fn spine_fold_abba() {
+    use std::{hint::black_box, time::Instant};
+    const EPOCHS: usize = 9;
+    const CASES: u64 = 128;
+    const REPEATS: usize = 256;
+    let mut rng = Rng(0);
+    let cases: Vec<_> = (0..CASES)
+        .map(|seed| {
+            let e = executor(seed, true);
+            (spines(&mut rng, &e), e, limits(&mut rng, 600))
+        })
+        .collect();
+    let mut sizes = Vec::new();
+    let mut run = |candidate: bool| {
+        let start = Instant::now();
+        for _ in 0..REPEATS {
+            for (sp, e, l) in black_box(&cases) {
+                black_box(if candidate {
+                    super::durable::fold_vesper(sp, e, *l, &mut sizes)
+                } else {
+                    super::durable::fold_reference(sp, e, *l)
+                });
+            }
+        }
+        start.elapsed().as_nanos()
+    };
+    run(false);
+    run(true);
+    let mut ratios = [0.0; EPOCHS];
+    for ratio in &mut ratios {
+        let a = run(false);
+        let b = run(true);
+        let b2 = run(true);
+        let a2 = run(false);
+        *ratio = (b + b2) as f64 / (a + a2) as f64;
+    }
+    ratios.sort_by(f64::total_cmp);
+    eprintln!(
+        "Fold selection Vesper/Rust median {:.3}, {ratios:?}",
+        ratios[EPOCHS / 2]
+    );
+}
+
+#[test]
+fn durable_spine_boundaries() {
+    use crate::port::binding::{dur_fold_node, dur_merge_tail};
+    let levels = super::durable::MAX_SPINE_LEVELS as u64;
+    assert!(dur_merge_tail(levels, 10, 5));
+    assert!(!dur_merge_tail(levels, 11, 5));
+    assert!(dur_merge_tail(levels + 1, 11, 5));
+    assert!(dur_merge_tail(levels, u64::MAX, u64::MAX));
+
+    // Two nodes with equal excess. The second has a larger batch.
+    let sizes = [2, 4, 2, 3, 3, 1, 4, 2, 5, 1];
+    assert_eq!(dur_fold_node(&sizes, 5, 12, 18), 0);
+    assert_eq!(dur_fold_node(&sizes, 5, 11, 18), 1);
+    assert_eq!(dur_fold_node(&sizes, 5, 12, 17), 1);
+    assert_eq!(dur_fold_node(&sizes, 4, 12, 18), 2);
+    assert_eq!(dur_fold_node(&sizes, 2, 12, 18), 1);
+    assert_eq!(dur_fold_node(&[1, 0, 1, 5], 2, 2, 2), 0);
+    assert_eq!(
+        dur_fold_node(&[u64::MAX, 1, 2, 1, 1], 2, 2, u64::MAX - 1),
+        1
+    );
+    for truncated in [&sizes[..2], &sizes[..4], &sizes[..9]] {
+        assert_eq!(dur_fold_node(truncated, 1, 1, 1), 0);
+    }
+}
+
+#[test]
 fn durable_codecs_match_the_rust_codecs() {
     use super::durable::{BatchRef, blob_id, decode_batch, decode_manifest, encode_manifest};
     use crate::Budget;
@@ -416,6 +589,22 @@ fn durable_codecs_match_the_rust_codecs() {
         // Manifests: encode under seeded limits and budgets, then decode
         // seeded mutations of the valid one.
         let sp = spines(&mut rng, &e);
+        let mut sizes = Vec::new();
+        for spine in &sp {
+            if let [.., older, newer] = spine.as_slice() {
+                assert_eq!(
+                    crate::port::binding::dur_merge_tail(
+                        spine.len() as u64,
+                        older.rows as u64,
+                        newer.rows as u64,
+                    ),
+                    spine.len() > super::durable::MAX_SPINE_LEVELS
+                        || older.rows
+                            <= newer.rows.saturating_mul(super::durable::COMPACTION_RATIO),
+                    "merge seed {seed}"
+                );
+            }
+        }
         let parent = (rng.below(2) == 0).then(|| blob_id(std::array::from_fn(|i| i as u8)));
         let mut valid = None;
         for round in 0..3 {
@@ -430,6 +619,11 @@ fn durable_codecs_match_the_rust_codecs() {
                 1 << 20
             };
             let (mut a, mut b) = (Budget { remaining: work }, Budget { remaining: work });
+            assert_eq!(
+                super::durable::fold_vesper(&sp, &e, l, &mut sizes),
+                super::durable::fold_reference(&sp, &e, l),
+                "fold seed {seed} round {round}"
+            );
             let port = encode_manifest(&e, &fingerprint, &sp, parent.as_ref(), l, &mut a);
             let refr =
                 reference::encode_manifest(&e, &fingerprint, &sp, parent.as_ref(), l, &mut b);

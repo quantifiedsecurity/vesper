@@ -36,6 +36,26 @@ failures by replacing that connection.
 
 `channel_dial` takes a resolved IPv4 or IPv6 address, port, scope ID, timeout, server name and trusted leaf and key. Vesper owns this nonblocking Linux socket through connection setup, TLS and retirement. `channel_open` also accepts a borrowed descriptor. After negotiation, use `channel_next_id` with a Flux encoder and `channel_request` to check its ID and receive the response body. This handles classic and flexible response headers and wraps the signed counter. The lower-level `channel_call` returns the response including its header and excluding the length prefix. The host calls `channel_close` before dropping the TCP stream. The channel makes a best-effort TLS close notification on a clean shutdown.
 
+## Durable checkpoint policy
+
+Enable `vesper-spine-policy` to accumulate whole signed batches, choose
+geometric merges, and select the next node to rewrite when a manifest
+would exceed the restore limits. The Vesper accumulator charges work
+before inserting each row. Its two-word weights let a subtraction negate
+the minimum signed 64-bit value before cancellations. The host still
+validates executor identity, reads and writes CAS objects, and publishes
+the checkpoint only after validation. The default uses the row-at-a-time
+adapter and Rust policy until the full parity gate passes.
+
+Run `cargo test -p vesper-flux --release --features vesper-spine-policy --lib --test checkpoints --test durable`
+and repeat without the feature. The differential tests cover 1,500 seeded
+spine states, 4,500 fold choices, and 3,960 signed-batch comparisons,
+including the remaining work budget on failure. For timing, run
+`cargo test -p vesper-flux --release --features vesper-spine-policy --lib -- --ignored --nocapture --test-threads=1`.
+The fold benchmark includes conversion to the Vesper word slice. The
+batch benchmark adds and subtracts the same 4,096-row set with warm row
+views. Neither benchmark includes CAS access.
+
 ## Durable source positions
 
 `@vesper/flux-client` supports the group and fixed-assignment epoch index formats. The storage host creates and syncs the header, then syncs the parent directory. On reopening it passes the complete file to `group_index_open` or `source_index_open`, truncates to the returned `keep` length and syncs any change. For a new epoch, the host appends the frame at `keep`, syncs it and calls the matching `accept` function with the same bytes. A failed write requires reopening and recovery before another append.

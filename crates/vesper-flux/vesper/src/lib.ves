@@ -55,7 +55,7 @@ use self::cdc::cdc_decode;
 use self::circuit::{circuit_assemble, circuit_plan};
 use self::log::{frame_bytes, frame_decode, frame_ok, header_bytes};
 use self::image::{identity, image_bytes, image_check, image_head, image_sets};
-use self::spine::{batch_bytes, batch_read, manifest_bytes, manifest_nodes};
+use self::spine::{batch_bytes, batch_read, fold_node, manifest_bytes, manifest_nodes, merge_tail};
 use self::wide::{Acc, acc_add, acc_fits, acc_is_zero, acc_value, acc_zero, mul_fits};
 use self::quarry_sink::{
     sink_check_commit, sink_decode_epoch, sink_decode_output, sink_decode_record, sink_encode_epoch,
@@ -960,6 +960,59 @@ pub fn cp_sets(
 
 // ---------------------------------------------------------------------
 // durable checkpoints (durable.rs, module spine)
+
+pub fn dur_merge_tail(levels: u64, older: u64, newer: u64) -> bool {
+    merge_tail(levels, older, newer)
+}
+
+pub fn dur_fold_node(
+    in sizes: Slice[u64],
+    batch_limit: u64,
+    row_limit: u64,
+    cell_limit: u64
+) -> u64 {
+    fold_node(in sizes, batch_limit, row_limit, cell_limit)
+}
+
+// Add or subtract one canonical batch on the durable checkpoint input.
+// Charge each row before insertion so the first error and remaining work
+// agree with the row-at-a-time caller, even on partial failure.
+pub fn dur_accumulate(
+    inout a: ZAcc,
+    in cells: Slice[i64],
+    subtract: bool,
+    inout budget: u64
+) eff [Fail[ZErr]] {
+    let width = word(in a.widths, 0);
+    let stride = width +% 1;
+    if a.widths.len() != 1 || stride == 0 {
+        Fail::raise(ZErr::Columns);
+    }
+    let mut at: u64 = 0;
+    while at < cells.len() {
+        if cells.len() -% at < stride {
+            Fail::raise(ZErr::Columns);
+        }
+        if budget < stride {
+            Fail::raise(ZErr::Work);
+        }
+        budget = budget -% stride;
+        let weight = cell(in cells, at +% width);
+        // Negating i64::MIN needs a positive high word of zero.
+        let negative = if subtract { weight > 0 } else { weight < 0 };
+        let high: i64 = if negative { -1 } else { 0 };
+        let bits = wrapping_u64(weight);
+        let low: u64 = if subtract { 0 -% bits } else { bits };
+        let status = acc_insert(inout a, 0, in cells, at, high, low);
+        if status == ROWS_FULL {
+            Fail::raise(ZErr::Rows);
+        }
+        if status == SUM_OVERFLOW {
+            Fail::raise(ZErr::Overflow);
+        }
+        at = at +% stride;
+    }
+}
 
 // One spine batch blob (see spine.ves).
 pub fn dur_batch(

@@ -229,6 +229,18 @@ impl Acc {
         )
         .map_err(zset_error)
     }
+    #[cfg(any(test, feature = "vesper-spine-policy"))]
+    pub(crate) fn durable_batch(
+        &mut self,
+        set: &ZSet,
+        subtract: bool,
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
+        charged(budget, |left| {
+            binding::dur_accumulate(&mut self.0, &set.cells, subtract, left)
+        })
+    }
+
     pub(crate) fn finish(&self, input: usize) -> Result<Vec<i64>, Error> {
         binding::zacc_finish(&self.0, w(input)).map_err(zset_error)
     }

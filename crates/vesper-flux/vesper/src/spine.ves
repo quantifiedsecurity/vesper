@@ -1,7 +1,5 @@
-// Module spine of @vesper/flux: the manifest and batch codecs of durable.rs
-// (`DurableCheckpointer`). The Rust side keeps the store, the spine
-// policy and the sums: it hands this module the words of a manifest or a
-// batch to encode, and the blobs it reads back to decode.
+// Durable checkpoint codecs and compaction policy. The host supplies
+// batch sizes and performs the selected store reads and writes.
 //
 // A batch is `VFLUXSB1`, version 1 (u16), flags 0 (u16), the 32-byte
 // circuit fingerprint, its node (u32), width (u32), tick range lo and hi
@@ -21,13 +19,75 @@ use self::image::{
 };
 
 const SUM: u64 = 32;
+const BATCH_WORDS: u64 = 7;
+const WORD_BYTES: u64 = 8;
 const MAX_LEVELS: u64 = 8;
 const MAX_U64: u64 = 18446744073709551615;
+const COMPACTION_RATIO: u64 = 2;
+const NODE_HEADER: u64 = 3;
+const NODE_ROWS: u64 = 1;
+const NODE_BATCHES: u64 = 2;
+const NO_FOLD: u64 = 0;
+
+pub fn merge_tail(levels: u64, older: u64, newer: u64) -> bool {
+    levels > MAX_LEVELS || older <= sat_mul(COMPACTION_RATIO, newer)
+}
+
+// Each node supplies width, integral rows, batch count, then each batch's
+// rows. Return a one-based node, reserving zero for no fold. A strict
+// comparison keeps the first tie. Oversized batches take priority even
+// when the aggregate limits fit.
+pub fn fold_node(in sizes: Slice[u64], batch_limit: u64, row_limit: u64, cell_limit: u64) -> u64 {
+    let mut cursor: u64 = 0;
+    let mut node: u64 = 0;
+    let mut choice = NO_FOLD;
+    let mut worst: u64 = 0;
+    let mut rows: u64 = 0;
+    let mut cells: u64 = 0;
+    while cursor < sizes.len() {
+        if sizes.len() -% cursor < NODE_HEADER {
+            return NO_FOLD;
+        }
+        let width = get(in sizes, cursor);
+        let integral = get(in sizes, cursor +% NODE_ROWS);
+        let count = get(in sizes, cursor +% NODE_BATCHES);
+        cursor = cursor +% NODE_HEADER;
+        if count > sizes.len() -% cursor {
+            return NO_FOLD;
+        }
+        node = node +% 1;
+        let mut total: u64 = 0;
+        let mut oversized = false;
+        for i in 0..count {
+            let batch = get(in sizes, cursor +% i);
+            oversized = oversized || batch > batch_limit;
+            total = sat_add(total, batch);
+        }
+        cursor = cursor +% count;
+        rows = sat_add(rows, total);
+        cells = sat_add(cells, sat_mul(total, width));
+        let extra = if oversized {
+            MAX_U64
+        } else if total > integral {
+            total -% integral
+        } else {
+            0
+        };
+        if count > 1 && extra > worst {
+            worst = extra;
+            choice = node;
+        }
+    }
+    if rows > row_limit || cells > cell_limit || worst == MAX_U64 {
+        return choice;
+    }
+    NO_FOLD
+}
 
 // Whether the 8 bytes of `body` at `at` are `tag`.
 fn is_tag(in body: Slice[u8], at: u64, in tag: Slice[u8]) -> bool {
     for k in 0..8 {
-        if byte(in body, wrapping_add(at, k)) != byte(in tag, k) {
+        if byte(in body, at +% k) != byte(in tag, k) {
             return false;
         }
     }
@@ -37,7 +97,7 @@ fn is_tag(in body: Slice[u8], at: u64, in tag: Slice[u8]) -> bool {
 // Whether the 32 bytes of `body` at `at` are `expected`.
 fn is_digest(in body: Slice[u8], at: u64, in expected: Slice[u8]) -> bool {
     for k in 0..SUM {
-        if byte(in body, wrapping_add(at, k)) != byte(in expected, k) {
+        if byte(in body, at +% k) != byte(in expected, k) {
             return false;
         }
     }
@@ -153,10 +213,10 @@ pub fn manifest_bytes(
         let batches = get(in spines, at);
         size = sat_add(size, sat_add(16, sat_mul(batches, 56)));
         for b in 0..batches {
-            let rows = get(in spines, wrapping_add(wrapping_add(at, 7), wrapping_mul(b, 7)));
+            let rows = get(in spines, at +% (b +% 1) *% BATCH_WORDS);
             work = add(add(mul(rows, per_row), 13), work);
         }
-        at = wrapping_add(wrapping_add(at, 1), wrapping_mul(batches, 7));
+        at = at +% 1 +% batches *% BATCH_WORDS;
     }
     charge(inout budget, work);
     if size > limit {
@@ -176,19 +236,19 @@ pub fn manifest_bytes(
         put_u32(inout r#out, get(in widths, i));
         put_u64(inout r#out, get(in counts, i));
         put_u32(inout r#out, batches);
-        at = wrapping_add(at, 1);
-        for _ in 0..wrapping_mul(batches, 7) {
+        at = at +% 1;
+        for _ in 0..(batches *% BATCH_WORDS) {
             put_u64(inout r#out, get(in spines, at));
-            at = wrapping_add(at, 1);
+            at = at +% 1;
         }
     }
-    if parent.len() == 0 {
-        put_u8(inout r#out, 0);
-    } else {
+    if parent.len() > 0 {
         put_u8(inout r#out, 1);
         for k in 0..4 {
             put_u64(inout r#out, get(in parent, k));
         }
+    } else {
+        put_u8(inout r#out, 0);
     }
     r#out
 }
@@ -262,7 +322,7 @@ pub fn manifest_nodes(
             }
             digest.clear();
             for k in 0..4 {
-                digest.push(wrapping_i64(le64(in body, wrapping_add(d, wrapping_mul(k, 8)))));
+                digest.push(wrapping_i64(le64(in body, d +% k *% WORD_BYTES)));
             }
             let before = word(in seen.counts, 0);
             acc_insert(inout seen, 0, in digest.as_slice(), 0, 0, 1);
@@ -283,7 +343,7 @@ pub fn manifest_nodes(
     if tag == 1 {
         let d = take(in body, inout cursor, SUM, inout budget);
         for k in 0..4 {
-            r#out.push(le64(in body, wrapping_add(d, wrapping_mul(k, 8))));
+            r#out.push(le64(in body, d +% k *% WORD_BYTES));
         }
     } else if tag != 0 {
         Fail::raise(CpErr::ParentTag);

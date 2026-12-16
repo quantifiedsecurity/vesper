@@ -43,9 +43,10 @@ pub(crate) const MANIFEST_MAGIC: &[u8; 8] = b"VFLUXDM2";
 pub(crate) const BATCH_MAGIC: &[u8; 8] = b"VFLUXSB1";
 /// Most batches one node's spine holds after a checkpoint.
 pub const MAX_SPINE_LEVELS: usize = 8;
-/// Compaction merges the two newest batches unless the older holds more
-/// than this many times the newer's rows.
-const COMPACTION_RATIO: usize = 2;
+/// The newest pair is eligible for geometric compaction.
+const MERGE_BATCHES: usize = 2;
+#[cfg(any(test, not(feature = "vesper-spine-policy")))]
+pub(super) const COMPACTION_RATIO: usize = 2;
 
 /// A digest as manifest words (little-endian u64s).
 const WORD_BYTES: usize = size_of::<u64>();
@@ -230,6 +231,9 @@ fn signed_sum(
         if set.width != width {
             return Err(Error::Schema);
         }
+        #[cfg(feature = "vesper-spine-policy")]
+        acc.acc.durable_batch(set, *sign < 0, budget)?;
+        #[cfg(not(feature = "vesper-spine-policy"))]
         for (row, w) in set.entries() {
             acc.add(0, row, i128::from(w) * sign, budget)?;
         }
@@ -367,6 +371,58 @@ pub(crate) fn encode_manifest(
     )
 }
 
+#[cfg(any(test, not(feature = "vesper-spine-policy")))]
+pub(super) fn fold_reference(
+    spines: &[Vec<BatchRef>],
+    exec: &Executor,
+    limits: CheckpointLimits,
+) -> Option<usize> {
+    let cells = |s: &[BatchRef], w: usize| s.iter().map(|b| b.rows.saturating_mul(w)).sum();
+
+    let (mut rows, mut cell_total) = (0usize, 0usize);
+    let mut worst: Option<(usize, usize)> = None;
+    for (node, (spine, set)) in spines.iter().zip(&exec.prior).enumerate() {
+        let r: usize = spine.iter().map(|b| b.rows).sum();
+        rows = rows.saturating_add(r);
+        cell_total = cell_total.saturating_add(cells(spine, set.width));
+        let oversized = spine.iter().any(|b| b.rows > exec.circuit.limits.max_rows);
+        let extra = if oversized {
+            usize::MAX
+        } else {
+            r - r.min(set.len())
+        };
+        if spine.len() > 1 && extra > 0 && worst.is_none_or(|(_, e)| extra > e) {
+            worst = Some((node, extra));
+        }
+    }
+    let over = rows > limits.max_total_rows || cell_total > limits.max_total_cells;
+
+    worst
+        .filter(|(_, e)| over || *e == usize::MAX)
+        .map(|(node, _)| node)
+}
+
+#[cfg(any(test, feature = "vesper-spine-policy"))]
+pub(super) fn fold_vesper(
+    spines: &[Vec<BatchRef>],
+    exec: &Executor,
+    limits: CheckpointLimits,
+    sizes: &mut Vec<u64>,
+) -> Option<usize> {
+    sizes.clear();
+    for (spine, set) in spines.iter().zip(&exec.prior) {
+        sizes.extend([set.width as u64, set.len() as u64, spine.len() as u64]);
+        sizes.extend(spine.iter().map(|batch| batch.rows as u64));
+    }
+    let choice = port::binding::dur_fold_node(
+        sizes,
+        exec.circuit.limits.max_rows as u64,
+        limits.max_total_rows as u64,
+        limits.max_total_cells as u64,
+    );
+    (choice as usize).checked_sub(1)
+}
+
 impl DurableCheckpointer {
     pub fn new() -> Self {
         Self::default()
@@ -464,11 +520,16 @@ impl DurableCheckpointer {
                 }
             }
             // Geometric compaction of the newest batches.
-            while spine.len() >= 2 {
+            while spine.len() >= MERGE_BATCHES {
                 let n = spine.len();
-                let (older, newer) = (spine[n - 2], spine[n - 1]);
-                if n <= MAX_SPINE_LEVELS && older.rows > newer.rows.saturating_mul(COMPACTION_RATIO)
-                {
+                let (older, newer) = (spine[n - MERGE_BATCHES], spine[n - 1]);
+                #[cfg(not(feature = "vesper-spine-policy"))]
+                let merge = n > MAX_SPINE_LEVELS
+                    || older.rows <= newer.rows.saturating_mul(COMPACTION_RATIO);
+                #[cfg(feature = "vesper-spine-policy")]
+                let merge =
+                    port::binding::dur_merge_tail(n as u64, older.rows as u64, newer.rows as u64);
+                if !merge {
                     break;
                 }
                 let a = read_batch(
@@ -490,7 +551,7 @@ impl DurableCheckpointer {
                     &mut budget,
                 )?;
                 let sum = signed_sum(&[(&a, 1), (&b, 1)], set.width, eval, &mut budget)?;
-                spine.truncate(n - 2);
+                spine.truncate(n - MERGE_BATCHES);
                 merged += 1;
                 if !sum.is_empty() {
                     let (m, size) =
@@ -507,26 +568,14 @@ impl DurableCheckpointer {
         // retained base plus deltas can exceed what the integrals need. Fold
         // the spines that cost the most extra rows into one full batch each
         // until the manifest parses under the same limits.
-        let cells = |s: &[BatchRef], w: usize| s.iter().map(|b| b.rows.saturating_mul(w)).sum();
+        #[cfg(feature = "vesper-spine-policy")]
+        let mut sizes = Vec::new();
         loop {
-            let (mut rows, mut cell_total) = (0usize, 0usize);
-            let mut worst: Option<(usize, usize)> = None;
-            for (node, (spine, set)) in spines.iter().zip(&exec.prior).enumerate() {
-                let r: usize = spine.iter().map(|b| b.rows).sum();
-                rows = rows.saturating_add(r);
-                cell_total = cell_total.saturating_add(cells(spine, set.width));
-                let oversized = spine.iter().any(|b| b.rows > c.limits.max_rows);
-                let extra = if oversized {
-                    usize::MAX
-                } else {
-                    r - r.min(set.len())
-                };
-                if spine.len() > 1 && extra > 0 && worst.is_none_or(|(_, e)| extra > e) {
-                    worst = Some((node, extra));
-                }
-            }
-            let over = rows > limits.max_total_rows || cell_total > limits.max_total_cells;
-            let Some((node, _)) = worst.filter(|(_, e)| over || *e == usize::MAX) else {
+            #[cfg(not(feature = "vesper-spine-policy"))]
+            let choice = fold_reference(&spines, exec, limits);
+            #[cfg(feature = "vesper-spine-policy")]
+            let choice = fold_vesper(&spines, exec, limits, &mut sizes);
+            let Some(node) = choice else {
                 break;
             };
             let set = &exec.prior[node];
@@ -606,6 +655,9 @@ impl DurableCheckpointer {
             let mut acc = Accumulator::new(&[*width], eval)?;
             for b in spine {
                 let batch = read_batch(store, b, &fingerprint, node, *width, limits, &mut budget)?;
+                #[cfg(feature = "vesper-spine-policy")]
+                acc.acc.durable_batch(&batch, false, &mut budget)?;
+                #[cfg(not(feature = "vesper-spine-policy"))]
                 for (row, w) in batch.entries() {
                     acc.add(0, row, i128::from(w), &mut budget)?;
                 }
