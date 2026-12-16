@@ -25,7 +25,7 @@ const FIXTURE_ROOT: &str = "tests/run";
 /// count, as `converted.json` does for tests/vesper.
 const FAMILIES: [(&str, usize); 7] = [
     ("continuation_fission", 1),
-    ("out_destinations", 13),
+    ("out_destinations", 16),
     ("vector", 40),
     ("wide_aggregates", 5),
     ("wide_aggregates_division", 92),
