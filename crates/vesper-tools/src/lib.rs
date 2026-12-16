@@ -18,81 +18,10 @@
 //! moved `highlight` and `shot`, so vesper-highlight (with its rasterizer)
 //! left too.
 //!
-//! The tools that are Vesper packages (`attest`, `audit`, `cas`, `fuzz`, `grammar`,
-//! `highlight`, `json`, `migrate`, `publish`, `refute`, `replay`, `resolve`, `sbom`, `semver`, `simd`, `tee`,
-//! `top` and `traceparent`, #6647) have no Rust binary any more: `tests/vesper_tools.rs` checks each package against the
-//! recorded answers of its Rust twin (`goldens/`).
-pub mod bench;
+//! Every tool is a Vesper package now (`attest`, `audit`, `bench`, `cas`, `fuzz`,
+//! `grammar`, `highlight`, `json`, `migrate`, `publish`, `refute`, `replay`, `resolve`,
+//! `sbom`, `semver`, `simd`, `tee`, `top` and `traceparent`, #6647, #7765), so the
+//! crate has no binary and only the compiler lookup of the tests: `tests/vesper_tools.rs` checks the packages
+//! against the recorded answers of their Rust twins (`goldens/`).
+
 pub mod compiler;
-pub mod native_kernel;
-
-use std::process;
-
-/// Stack for the tool thread, the same as the compiler CLI's (see
-/// `CLI_STACK_BYTES` in the root `src/main.rs`): tools check and lower source.
-const TOOL_STACK_BYTES: usize = 64 * 1024 * 1024;
-
-/// Run one tool's entry point the way the compiler ran it: on a large-stack
-/// thread, with errors printed as `vesper: <error>` and exit status 1.
-pub fn main(run: fn(Vec<String>) -> Result<(), String>) {
-    let result = std::thread::Builder::new()
-        .name("vesper".to_owned())
-        .stack_size(TOOL_STACK_BYTES)
-        .spawn(move || run(std::env::args().skip(1).collect()))
-        .expect("spawn the vesper tool thread")
-        .join();
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            eprintln!("vesper: {e}");
-            process::exit(1);
-        }
-        Err(panic) => std::panic::resume_unwind(panic),
-    }
-}
-
-#[cfg(test)]
-mod compiler_free {
-    //! The tools are leaving the Rust compiler library (#2670, part of
-    //! #1397): the shipped `vesper` answers them over a process boundary
-    //! instead. This table lists the modules that still link it, and may only
-    //! shrink. When it is empty, the `vesper` dependency goes.
-
-    /// The path every use of the compiler library starts with.
-    const COMPILER_PATH: &str = "vesper::";
-
-    /// Every source file of this crate, with whether it may still link the
-    /// compiler library.
-    const SOURCES: &[(&str, &str, bool)] = &[
-        ("bench.rs", include_str!("bench.rs"), false),
-        ("compiler.rs", include_str!("compiler.rs"), false),
-        ("native_kernel.rs", include_str!("native_kernel.rs"), false),
-    ];
-
-    /// Whether `source` names the compiler library: `vesper::` not preceded
-    /// by an identifier character (so `vesper_span::` and `crate::` paths do
-    /// not count).
-    fn links_compiler(source: &str) -> bool {
-        source.match_indices(COMPILER_PATH).any(|(at, _)| {
-            !source[..at]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_')
-        })
-    }
-
-    #[test]
-    fn only_listed_modules_link_the_compiler() {
-        for (name, source, allowed) in SOURCES {
-            let links = links_compiler(source);
-            assert!(
-                *allowed || !links,
-                "{name} links the Rust compiler library; ask the shipped `vesper` instead (#2670)"
-            );
-            assert!(
-                !*allowed || links,
-                "{name} no longer links the compiler library: remove it from the table"
-            );
-        }
-    }
-}
