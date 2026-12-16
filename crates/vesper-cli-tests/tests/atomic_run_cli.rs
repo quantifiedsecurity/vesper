@@ -9,7 +9,7 @@ use std::{fs, path::PathBuf};
 const FIXTURE_DIR: &str = "tests/accept/atomic_run";
 
 /// The number of programs in it. A lost file fails the count.
-const FIXTURE_COUNT: usize = 3;
+const FIXTURE_COUNT: usize = 4;
 
 /// The marker line that names the value a program prints.
 const PRINTS_MARKER: &str = "// prints: ";
