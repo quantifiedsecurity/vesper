@@ -365,15 +365,23 @@ a package that depends on `@vesper-std/core` carries the declaration too.
 
 ### Values behind the boundary (#8148)
 
-Three more values give the boundary something to reach through.
+More values give the boundary something to reach through.
 
 - `Result[T, E]` of two scalars is a three-element product: whether it is `Ok`,
   the `Ok` payload, the `Err` payload. The side not held keeps a placeholder
   that a written type settles to a fresh value, as `None` does for `Option`.
   `Ok(e)` and `Err(e)` build one, and a `match` with one arm for each variant
   runs the `Ok` arm where the tag holds and the `Err` arm where it does not;
-  each arm binds its payload. A payload with a refinement is not modelled, so
-  such a type declines.
+  each arm binds its payload. A payload may carry a refinement: it is proved
+  where the side is built and returned, and assumed for a value from outside,
+  under the side's tag (the `Ok` predicate where the value is `Ok`, the `Err`
+  predicate where it is not). Such a `Result` may not be `inout`.
+- `e?` on a `Result` or an `Option`, in a function that returns one, splits the
+  path on the tag. Where the operand fails, the function returns the failure
+  (`Err` with the operand's `Err` payload, or `None`), which owes the function's
+  postconditions and the predicate of its own `Err` payload under that path's
+  reach. Where it holds a value, the body continues with that payload, which
+  keeps the predicate its producer proved.
 - The `Result` of `compare_exchange` is a `Result[T, T]` whose tag is the
   exchange's hit and whose two payloads both hold the content the cell had
   before the call. On an exclusive cell the hit is decided by the content and
@@ -391,8 +399,16 @@ Three more values give the boundary something to reach through.
   box. That program is undecided, and the box is unpacked freely once a
   boundary has contended the cell.
 
-Not covered: enums other than `Option` and `Result`, pointer fields, linear
-payloads, a payload type that carries a refinement and `into_inner`.
+- A user enum with two variants, each a unit or holding one unrefined scalar,
+  is a product of its tag and one slot for each variant that has a payload.
+  The variant not held keeps a placeholder a written type settles to a fresh
+  value. `Variant(e)` and a unit variant build one, and a `match` with one arm
+  for each variant runs the arm whose tag holds, binding the payload. A third
+  variant, a generic enum, a named-field variant and an enum payload that is
+  itself an enum are not modelled and the program is undecided.
+
+Not covered: pointer fields, linear payloads, a refinement under a `Box`, an
+enum payload or a struct field's `Result`, and `into_inner`.
 
 ## Self-hosted diagnostics
 

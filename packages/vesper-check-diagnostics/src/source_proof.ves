@@ -19,6 +19,7 @@ use @vesper/ast::generators::{
     PAT_TUPLE, PAT_WILD, STMT_LET, EX_CLOSURE, EX_TRY
 };
 use @vesper/ast::{EX_TUPLE, GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR};
+use @vesper/ast::contracts::{qualified_symbol};
 use @vesper/check-collect::{word32};
 use @vesper/check-collect::codes::{I_FN};
 use @vesper/check-data::names::{PULSE_SCOPE, NONZERO_U64_NAME, CONTRACTS_ERASED_NAME};
@@ -132,7 +133,7 @@ const OPTION_KIDS: u64 = 2;
 const RESULT_NAME: Str = "Result";
 const OK_NAME: Str = "Ok";
 const ERR_NAME: Str = "Err";
-const RESULT_ARGS: u64 = 2;
+pub const RESULT_ARGS: u64 = 2;
 const RESULT_KIDS: u64 = 3;
 // `Some(e)`, `Ok(e)` and `Err(e)` each take one argument.
 const VARIANT_CONSTRUCTOR_ARGS: u64 = 1;
@@ -140,6 +141,17 @@ const RESULT_OK: u64 = 1;
 const RESULT_ERR: u64 = 2;
 const RESULT_OK_ARG: u64 = 0;
 const RESULT_ERR_ARG: u64 = 1;
+// A user-declared enum with two variants is a tagged product too: whether it is the
+// first variant, then one slot for each variant that holds a scalar.
+const ENUM_VARIANTS: u64 = 2;
+const SUM_OPTION: u64 = 0;
+const SUM_RESULT: u64 = 1;
+const SUM_ENUM: u64 = 2;
+const SOME_SLOT: u64 = 1;
+const OK_SLOT: u64 = 1;
+const ERR_SLOT: u64 = 2;
+// The slot of a variant that holds nothing.
+const NO_SLOT: u64 = MAX_STORE;
 const OPTION_TAG: u64 = 0;
 const OPTION_PAYLOAD: u64 = 1;
 const SOME_PATTERN_WORDS: u64 = 2;
@@ -387,12 +399,13 @@ fn type_shape_at(in a: Ast, ty: u32, depth: u64) -> Shape {
         }
         return unknown_shape();
     }
+    if let Option::Some(_) = enum_of_type(in a, plain) {
+        return shape(V_PRODUCT, 0);
+    }
     if result_type(in a, plain) {
         let ok = result_arg(in a, plain, RESULT_OK_ARG);
         let err = result_arg(in a, plain, RESULT_ERR_ARG);
         if depth < PRODUCT_DEPTH
-            && !refined_type(in a, ok)
-            && !refined_type(in a, err)
             && typed(type_shape_at(in a, ok, depth +% 1))
             && typed(type_shape_at(in a, err, depth +% 1))
         {
@@ -692,8 +705,129 @@ pub fn option_payload(in a: Ast, ty: u32) -> u32 {
     none()
 }
 
+// A user-declared enum this pass models: no generics, two variants, each holding
+// nothing or one unrefined scalar.
+copy struct EnumInfo {
+    adt: u32,
+    first: u32,
+    second: u32,
+    first_payload: u32,
+    second_payload: u32
+}
+
+// A variant's payload type, none for a unit variant; none of them for a shape not modelled.
+fn variant_payload(in a: Ast, v: VariantNode) -> Option[u32] {
+    let count = list_len(in a, v.fields);
+    if count == 0 {
+        return Option::Some(none());
+    }
+    if count != 1 || v.named {
+        return Option::None;
+    }
+    let field = a.fields.get(idx_from_raw[FieldNode](list_at(in a, v.fields, 0)))?;
+    // Only a spelled scalar: a payload that names an enum would recurse.
+    let plain = base(in a, resolve(in a, field.ty));
+    if refined_type(in a, field.ty) || !typed(spelled_shape(in a, type_name(in a, plain))) {
+        return Option::None;
+    }
+    Option::Some(field.ty)
+}
+
+fn enum_info(in a: Ast, adt: AdtNode) -> Option[EnumInfo] {
+    if !adt.is_enum
+        || list_len(in a, adt.generics) != 0
+        || list_len(in a, adt.variants) != ENUM_VARIANTS
+    {
+        return Option::None;
+    }
+    let first = a.variants.get(idx_from_raw[VariantNode](list_at(in a, adt.variants, 0)))?;
+    let second = a.variants.get(idx_from_raw[VariantNode](list_at(in a, adt.variants, 1)))?;
+    let first_payload = variant_payload(in a, first)?;
+    let second_payload = variant_payload(in a, second)?;
+    Option::Some(EnumInfo {
+        adt: adt.name,
+        first: first.name,
+        second: second.name,
+        first_payload: first_payload,
+        second_payload: second_payload
+    })
+}
+
+// The enum a written type names.
+fn enum_of_type(in a: Ast, ty: u32) -> Option[EnumInfo] {
+    let plain = base(in a, resolve(in a, ty));
+    let node = type_at(in a, plain);
+    if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
+        return Option::None;
+    }
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if adt.name == node.a && adt.is_enum {
+                return enum_info(in a, adt);
+            }
+        }
+    }
+    Option::None
+}
+
+// A constructor of a modelled enum: its enum and whether it is the first variant.
+copy struct Ctor {
+    info: EnumInfo,
+    first: bool
+}
+
+fn enum_constructor(in a: Ast, sym: u32) -> Option[Ctor] {
+    if sym == none() {
+        return Option::None;
+    }
+    for i in 0..a.adts.len() {
+        let adt = a.adts.at(i)?;
+        if !adt.is_enum {
+            continue;
+        }
+        if let Option::Some(info) = enum_info(in a, adt) {
+            if qualified_symbol(in a, info.adt, info.first) == sym {
+                return Option::Some(Ctor { info: info, first: true });
+            }
+            if qualified_symbol(in a, info.adt, info.second) == sym {
+                return Option::Some(Ctor { info: info, first: false });
+            }
+        }
+    }
+    Option::None
+}
+
+fn enum_kids(info: EnumInfo) -> u64 {
+    let mut kids = 1u64;
+    if info.first_payload != none() {
+        kids = kids +% 1;
+    }
+    if info.second_payload != none() {
+        kids = kids +% 1;
+    }
+    kids
+}
+
+// The slot that holds a variant's payload, NO_SLOT for a variant with none.
+fn enum_slot(info: EnumInfo, first: bool) -> u64 {
+    if first {
+        return if info.first_payload != none() {
+            SOME_SLOT
+        } else {
+            NO_SLOT
+        };
+    }
+    if info.second_payload == none() {
+        return NO_SLOT;
+    }
+    if info.first_payload != none() {
+        return SOME_SLOT +% 1;
+    }
+    SOME_SLOT
+}
+
 // The `index`th type argument of a `Result[T, E]`, none for any other type.
-fn result_arg(in a: Ast, ty: u32, index: u64) -> u32 {
+pub fn result_arg(in a: Ast, ty: u32, index: u64) -> u32 {
     let plain = base(in a, resolve(in a, ty));
     let node = type_at(in a, plain);
     if node.kind == TYPE_NAMED
@@ -721,10 +855,23 @@ fn result_pack(inout p: Prover, tag: Val, ok: Val, err: Val) -> Val {
     make_product(inout p, in kids, in labels)
 }
 
-// An `Option` whose payload carries a predicate the proof must keep.
+// An `Option` or `Result` whose payload carries a predicate the proof must keep.
 fn refined_option(in a: Ast, ty: u32) -> bool {
     let payload = option_payload(in a, ty);
-    payload != none() && refined_type(in a, payload)
+    if payload != none() {
+        return refined_type(in a, payload);
+    }
+    result_type(in a, ty)
+        && (refined_type(in a, result_arg(in a, ty, RESULT_OK_ARG))
+            || refined_type(in a, result_arg(in a, ty, RESULT_ERR_ARG)))
+}
+
+// An `inout` parameter whose type, or either side of its strong update, is a sum with a
+// payload predicate: the update would not keep the predicate.
+fn refined_update(in a: Ast, ty: u32) -> bool {
+    refined_option(in a, ty)
+        || refined_option(in a, before(in a, ty))
+        || refined_option(in a, after(in a, ty))
 }
 
 fn option_pack(inout p: Prover, tag: Val, item: Val) -> Val {
@@ -739,7 +886,7 @@ fn option_pack(inout p: Prover, tag: Val, item: Val) -> Val {
 
 // The wire that is true when the option holds a value.
 fn option_wire(in p: Prover, v: Val) -> Option[u64] {
-    if v.kind != V_PRODUCT || (v.width != OPTION_KIDS && v.width != RESULT_KIDS) {
+    if v.kind != V_PRODUCT || v.width == 0 || v.width > RESULT_KIDS {
         return Option::None;
     }
     let tag = term_of(in p, kid(in p, v, OPTION_TAG))?;
@@ -1065,16 +1212,92 @@ fn evaluate(
     v
 }
 
-// `None`: no value, with a placeholder payload that settles to the type's width.
+// `None`: no value, with a placeholder payload that settles to the type's width. A unit
+// variant of a modelled enum is the same kind of value.
 fn absent_value(in a: Ast, inout p: Prover, e: ExprNode) -> Val {
     if !named(in a, e.a, in NONE_NAME) {
-        return unknown();
+        return match enum_constructor(in a, e.a) {
+            Option::Some(c) => enum_value(in a, inout p, e, c),
+            Option::None => unknown(),
+        };
     }
     let tag = match term_of_bool(inout p, false) {
         Option::Some(v) => v,
         Option::None => return unknown(),
     };
     option_pack(inout p, tag, Val { kind: V_LITERAL, width: ABSENT_PAYLOAD, at: 0 })
+}
+
+// A modelled enum's variant, with the payload the call gave it (evaluated by the
+// caller). A name holds no payload.
+fn enum_value(in a: Ast, inout p: Prover, e: ExprNode, c: Ctor) -> Val {
+    enum_pack(inout p, c, unknown(), e.kind == EX_CALL)
+}
+
+fn enum_pack(inout p: Prover, c: Ctor, item: Val, carries: bool) -> Val {
+    let own = if c.first {
+        c.info.first_payload
+    } else {
+        c.info.second_payload
+    };
+    if (own != none()) != carries {
+        return unknown();
+    }
+    let tag = match term_of_bool(inout p, c.first) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let absent = Val { kind: V_LITERAL, width: ABSENT_PAYLOAD, at: 0 };
+    let mut kids = ChunkSeq::new[Val]();
+    let mut labels = ChunkSeq::new[u32]();
+    kids.push(tag);
+    labels.push(none());
+    if c.info.first_payload != none() {
+        kids.push(if c.first { item } else { absent });
+        labels.push(none());
+    }
+    if c.info.second_payload != none() {
+        kids.push(if c.first { absent } else { item });
+        labels.push(none());
+    }
+    make_product(inout p, in kids, in labels)
+}
+
+// `Variant(e)` of a modelled enum: the argument has the variant's payload type.
+fn enum_call(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    c: Ctor,
+    depth: u64
+) -> Val {
+    let own = if c.first {
+        c.info.first_payload
+    } else {
+        c.info.second_payload
+    };
+    if own == none() || list_len(in a, e.c) != VARIANT_CONSTRUCTOR_ARGS {
+        return unknown();
+    }
+    let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, 0))) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    if arg.pass != TyPass::In {
+        return unknown();
+    }
+    let want = type_shape(in a, own);
+    let raw = evaluate(in a, inout p, inout fr, in entry, arg.expr, want, depth);
+    if p.declined {
+        return unknown();
+    }
+    let item = fit(inout p, raw, want);
+    if !same_shape(shape_of(item), want) {
+        return unknown();
+    }
+    enum_pack(inout p, c, item, true)
 }
 
 // `Some(e)`: a value, whose type the context settles.
@@ -1186,17 +1409,21 @@ fn result_value(
     result_pack(inout p, tag, absent, item)
 }
 
-// The arm of a two-variant `match`: which side it takes, the name its pattern
-// binds to the payload and its body.
+// The arm of a two-variant `match`: which sum it reads, which side it takes, the name
+// its pattern binds to the payload, the slot that holds that payload and its body.
 copy struct Arm {
-    result: bool,
+    sum: u64,
+    adt: u32,
     first: bool,
     bound: u32,
-    body: u32
+    body: u32,
+    slot: u64,
+    kids: u64,
+    item_ty: u32
 }
 
-// An arm pattern `Some(x)`, `None`, `Ok(x)` or `Err(x)`; none of them for a pattern the
-// model does not read.
+// An arm pattern for `Some`, `None`, `Ok`, `Err` or a variant of a modelled enum; none of
+// them for a pattern the model does not read.
 fn read_arm(in a: Ast, pat_id: u32, body: u32) -> Option[Arm] {
     let pat = pat_at(in a, pat_id);
     if pat.kind != PAT_CONSTRUCTOR {
@@ -1206,27 +1433,78 @@ fn read_arm(in a: Ast, pat_id: u32, body: u32) -> Option[Arm] {
     if !carries && list_len(in a, pat.b) != 0 {
         return Option::None;
     }
-    let result = named(in a, pat.a, in OK_NAME) || named(in a, pat.a, in ERR_NAME);
-    let first = named(in a, pat.a, in SOME_NAME) || named(in a, pat.a, in OK_NAME);
-    let second = named(in a, pat.a, in NONE_NAME) || named(in a, pat.a, in ERR_NAME);
-    // `None` is the only variant here that holds no payload.
-    if (!first && !second) || carries == named(in a, pat.a, in NONE_NAME) {
+    let mut arm = Arm {
+        sum: SUM_OPTION,
+        adt: none(),
+        first: true,
+        bound: none(),
+        body: body,
+        slot: SOME_SLOT,
+        kids: OPTION_KIDS,
+        item_ty: none()
+    };
+    let mut holds = true;
+    if named(in a, pat.a, in SOME_NAME) {
+        holds = true;
+    } else if named(in a, pat.a, in NONE_NAME) {
+        arm.first = false;
+        arm.slot = NO_SLOT;
+        holds = false;
+    } else if named(in a, pat.a, in OK_NAME) {
+        arm.sum = SUM_RESULT;
+        arm.kids = RESULT_KIDS;
+        arm.slot = OK_SLOT;
+    } else if named(in a, pat.a, in ERR_NAME) {
+        arm.sum = SUM_RESULT;
+        arm.kids = RESULT_KIDS;
+        arm.first = false;
+        arm.slot = ERR_SLOT;
+    } else {
+        let c = match enum_constructor(in a, pat.a) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        arm.sum = SUM_ENUM;
+        arm.adt = c.info.adt;
+        arm.first = c.first;
+        arm.kids = enum_kids(c.info);
+        arm.slot = enum_slot(c.info, c.first);
+        arm.item_ty = if c.first {
+            c.info.first_payload
+        } else {
+            c.info.second_payload
+        };
+        holds = arm.slot != NO_SLOT;
+    }
+    if carries != holds {
         return Option::None;
     }
-    let mut bound = none();
     if carries {
         let child = pat_at(in a, list_at(in a, pat.b, SOME_PATTERN_CHILD));
         if child.kind == PAT_BIND {
-            bound = child.a;
+            arm.bound = child.a;
         } else if child.kind != PAT_WILD {
             return Option::None;
         }
     }
-    Option::Some(Arm { result: result, first: first, bound: bound, body: body })
+    Option::Some(arm)
 }
 
-// `match` over an option or a result with one arm for each variant, in either
-// order. The arm that binds a payload runs where the value holds that variant.
+// What an arm's pattern binds: the payload slot, or a fresh value of the payload's type
+// where the scrutinee was built on the other variant (so the arm cannot run).
+fn arm_item(in a: Ast, inout p: Prover, scrutinee: Val, arm: Arm) -> Val {
+    if arm.bound == none() {
+        return unit();
+    }
+    let held = kid(in p, scrutinee, arm.slot);
+    if held.kind == V_LITERAL && held.width == ABSENT_PAYLOAD && arm.item_ty != none() {
+        return fresh_val(inout p, type_shape(in a, arm.item_ty));
+    }
+    held
+}
+
+// `match` over an option, a result or a modelled enum with one arm for each variant, in
+// either order. The arm that binds a payload runs where the value holds that variant.
 fn match_value(
     in a: Ast,
     inout p: Prover,
@@ -1242,7 +1520,16 @@ fn match_value(
     if list_len(in a, e.b) != MATCH_ARMS *% MATCH_ARM_WORDS {
         return unknown();
     }
-    let nothing = Arm { result: false, first: false, bound: none(), body: none() };
+    let nothing = Arm {
+        sum: SUM_OPTION,
+        adt: none(),
+        first: false,
+        bound: none(),
+        body: none(),
+        slot: NO_SLOT,
+        kids: 0,
+        item_ty: none()
+    };
     let mut yes_arm = nothing;
     let mut no_arm = nothing;
     let mut have_yes = false;
@@ -1263,7 +1550,7 @@ fn match_value(
             return unknown();
         }
     }
-    if !have_yes || !have_no || yes_arm.result != no_arm.result {
+    if !have_yes || !have_no || yes_arm.sum != no_arm.sum || yes_arm.adt != no_arm.adt {
         return unknown();
     }
     let scrutinee = evaluate(in a, inout p, inout fr, in entry, e.a, unknown_shape(), depth);
@@ -1274,13 +1561,13 @@ fn match_value(
         Option::Some(w) => w,
         Option::None => return unknown(),
     };
-    if yes_arm.result != (scrutinee.width == RESULT_KIDS) {
+    if scrutinee.width != yes_arm.kids || scrutinee.width != no_arm.kids {
         return unknown();
     }
-    let item = kid(in p, scrutinee, OPTION_PAYLOAD);
-    let failure = kid(in p, scrutinee, RESULT_ERR);
-    if (!typed(shape_of(item)) && item.kind != V_PRODUCT)
-        || (yes_arm.result && !typed(shape_of(failure)))
+    let item = arm_item(in a, inout p, scrutinee, yes_arm);
+    let failure = arm_item(in a, inout p, scrutinee, no_arm);
+    if (yes_arm.bound != none() && !typed(shape_of(item)) && item.kind != V_PRODUCT)
+        || (no_arm.bound != none() && !typed(shape_of(failure)) && failure.kind != V_PRODUCT)
     {
         return unknown();
     }
@@ -1435,6 +1722,9 @@ fn step(
     }
     if e.kind == EX_TUPLE {
         return tuple_value(in a, inout p, inout fr, in entry, e, next);
+    }
+    if e.kind == EX_TRY {
+        return try_value(in a, inout p, inout fr, in entry, e, next);
     }
     unknown()
 }
@@ -1602,6 +1892,47 @@ fn settle(in a: Ast, inout p: Prover, v: Val, written: u32, depth: u64) -> Val {
         }
         return option_pack(inout p, tag, item);
     }
+    if let Option::Some(info) = enum_of_type(in a, ty) {
+        if s.kind != V_PRODUCT
+            || v.kind != V_PRODUCT
+            || v.width != enum_kids(info)
+            || depth >= PRODUCT_DEPTH
+        {
+            return unknown();
+        }
+        let tag = kid(in p, v, OPTION_TAG);
+        if shape_of(tag).kind != KIND_BOOL {
+            return unknown();
+        }
+        let mut kids = ChunkSeq::new[Val]();
+        let mut labels = ChunkSeq::new[u32]();
+        kids.push(tag);
+        labels.push(none());
+        for k in 0..ENUM_VARIANTS {
+            let first = k == 0;
+            let payload = if first {
+                info.first_payload
+            } else {
+                info.second_payload
+            };
+            if payload == none() {
+                continue;
+            }
+            let held = settle_side(
+                in a,
+                inout p,
+                kid(in p, v, enum_slot(info, first)),
+                payload,
+                depth
+            );
+            if held.kind == V_UNKNOWN {
+                return unknown();
+            }
+            kids.push(held);
+            labels.push(none());
+        }
+        return make_product(inout p, in kids, in labels);
+    }
     if result_type(in a, ty) {
         if s.kind != V_PRODUCT
             || v.kind != V_PRODUCT
@@ -1666,6 +1997,10 @@ fn settle(in a: Ast, inout p: Prover, v: Val, written: u32, depth: u64) -> Val {
 // The value `v` with the shape of `model`, which a place already holds.
 fn settle_like(inout p: Prover, v: Val, model: Val) -> Val {
     if model.kind != V_PRODUCT {
+        // A side the new value does not hold: any value of the slot's type stands in.
+        if v.kind == V_LITERAL && v.width == ABSENT_PAYLOAD {
+            return fresh_val(inout p, shape_of(model));
+        }
         let fitted = fit(inout p, v, shape_of(model));
         if same_shape(shape_of(fitted), shape_of(model)) {
             return fitted;
@@ -2368,6 +2703,37 @@ fn fresh_typed(in a: Ast, inout p: Prover, written: u32, depth: u64) -> Val {
         }
         return option_pack(inout p, tag, item);
     }
+    if let Option::Some(info) = enum_of_type(in a, ty) {
+        if s.kind != V_PRODUCT || depth >= PRODUCT_DEPTH {
+            return unknown();
+        }
+        let tag = fresh_val(inout p, shape(KIND_BOOL, 1));
+        if tag.kind == V_UNKNOWN {
+            return unknown();
+        }
+        let mut kids = ChunkSeq::new[Val]();
+        let mut labels = ChunkSeq::new[u32]();
+        kids.push(tag);
+        labels.push(none());
+        for k in 0..ENUM_VARIANTS {
+            let first = k == 0;
+            let payload = if first {
+                info.first_payload
+            } else {
+                info.second_payload
+            };
+            if payload == none() {
+                continue;
+            }
+            let held = fresh_typed(in a, inout p, payload, depth +% 1);
+            if held.kind == V_UNKNOWN {
+                return unknown();
+            }
+            kids.push(held);
+            labels.push(none());
+        }
+        return make_product(inout p, in kids, in labels);
+    }
     if result_type(in a, ty) {
         if s.kind != V_PRODUCT || depth >= PRODUCT_DEPTH {
             return unknown();
@@ -2758,6 +3124,50 @@ fn assume_pred(
     true
 }
 
+// The predicate of each side of a `Result`, proved on the paths where that side is held.
+fn check_result(
+    in a: Ast,
+    inout p: Prover,
+    reach: u64,
+    v: Val,
+    written: u32,
+    in old: ChunkSeq[Local],
+    start: u32,
+    end: u32
+) -> bool {
+    if v.kind != V_PRODUCT || v.width != RESULT_KIDS {
+        p.declined = true;
+        return false;
+    }
+    let wire = match option_wire(in p, v) {
+        Option::Some(w) => w,
+        Option::None => {
+            p.declined = true;
+            return false;
+        },
+    };
+    for side in 0..RESULT_ARGS {
+        let ok_side = side == RESULT_OK_ARG;
+        let pred = pred_of(in a, result_arg(in a, written, side));
+        if pred.state == PRED_NONE {
+            continue;
+        }
+        let held = if ok_side { wire } else { opposite(wire) };
+        let present = match lit_and(inout p.ctx, reach, held) {
+            Option::Some(r) => r,
+            Option::None => {
+                p.declined = true;
+                return false;
+            },
+        };
+        let slot = if ok_side { RESULT_OK } else { RESULT_ERR };
+        if !check(in a, inout p, present, in pred, kid(in p, v, slot), in old, start, end) {
+            return false;
+        }
+    }
+    true
+}
+
 // The payload's predicate, proved on the paths where the option holds a value.
 fn check_option(
     in a: Ast,
@@ -2769,6 +3179,9 @@ fn check_option(
     start: u32,
     end: u32
 ) -> bool {
+    if result_type(in a, written) {
+        return check_result(in a, inout p, reach, v, written, in old, start, end);
+    }
     let payload = option_payload(in a, written);
     if payload == none() {
         return true;
@@ -2859,6 +3272,48 @@ fn assume_fields(in a: Ast, inout p: Prover, reach: u64, v: Val, written: u32, d
     true
 }
 
+// The same predicates as facts about a `Result` that came from outside.
+fn assume_result(
+    in a: Ast,
+    inout p: Prover,
+    reach: u64,
+    v: Val,
+    written: u32,
+    in old: ChunkSeq[Local]
+) -> bool {
+    if v.kind != V_PRODUCT || v.width != RESULT_KIDS {
+        p.declined = true;
+        return false;
+    }
+    let wire = match option_wire(in p, v) {
+        Option::Some(w) => w,
+        Option::None => {
+            p.declined = true;
+            return false;
+        },
+    };
+    for side in 0..RESULT_ARGS {
+        let ok_side = side == RESULT_OK_ARG;
+        let pred = pred_of(in a, result_arg(in a, written, side));
+        if pred.state == PRED_NONE {
+            continue;
+        }
+        let held = if ok_side { wire } else { opposite(wire) };
+        let present = match lit_and(inout p.ctx, reach, held) {
+            Option::Some(r) => r,
+            Option::None => {
+                p.declined = true;
+                return false;
+            },
+        };
+        let slot = if ok_side { RESULT_OK } else { RESULT_ERR };
+        if !assume_pred(in a, inout p, present, in pred, kid(in p, v, slot), in old) {
+            return false;
+        }
+    }
+    true
+}
+
 // The same predicate as a fact about an option that came from outside.
 fn assume_option(
     in a: Ast,
@@ -2868,6 +3323,9 @@ fn assume_option(
     written: u32,
     in old: ChunkSeq[Local]
 ) -> bool {
+    if result_type(in a, written) {
+        return assume_result(in a, inout p, reach, v, written, in old);
+    }
     if !assume_fields(in a, inout p, reach, v, written, 0) {
         return false;
     }
@@ -2971,6 +3429,68 @@ fn return_value(
     }
     fr.reach = p.ctx.falsity;
     Val { kind: V_NEVER, width: 0, at: 0 }
+}
+
+// `operand?` in a function that returns a `Result` or an `Option`. The path where the
+// operand fails returns from the function: the failure is checked against the function's
+// postconditions under that path's reach, and the rest of the body continues under the
+// reach where the operand holds a value, with that value as the result.
+fn try_value(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    depth: u64
+) -> Val {
+    let into_result = result_type(in a, p.result_ty);
+    if !into_result && option_payload(in a, p.result_ty) == none() {
+        return unknown();
+    }
+    let item = evaluate(in a, inout p, inout fr, in entry, e.a, shape(V_LITERAL, 0), depth);
+    let kids = if into_result {
+        RESULT_KIDS
+    } else {
+        OPTION_KIDS
+    };
+    if p.declined || item.kind != V_PRODUCT || item.width != kids {
+        return unknown();
+    }
+    let wire = match option_wire(in p, item) {
+        Option::Some(w) => w,
+        Option::None => return unknown(),
+    };
+    let held = match lit_and(inout p.ctx, fr.reach, wire) {
+        Option::Some(r) => r,
+        Option::None => return unknown(),
+    };
+    let failed = match lit_and(inout p.ctx, fr.reach, opposite(wire)) {
+        Option::Some(r) => r,
+        Option::None => return unknown(),
+    };
+    let tag = match term_of_bool(inout p, false) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let absent = Val { kind: V_LITERAL, width: ABSENT_PAYLOAD, at: 0 };
+    let failure = if into_result {
+        result_pack(inout p, tag, absent, kid(in p, item, RESULT_ERR))
+    } else {
+        option_pack(inout p, tag, absent)
+    };
+    let returned = settle(in a, inout p, failure, p.result_ty, 0);
+    if p.declined || returned.kind == V_UNKNOWN {
+        return unknown();
+    }
+    let outer = fr.reach;
+    fr.reach = failed;
+    let proved = exit_check(in a, inout p, in fr, in entry, returned, e.start, e.end);
+    fr.reach = outer;
+    if !proved {
+        return unknown();
+    }
+    fr.reach = held;
+    kid(in p, item, if into_result { RESULT_OK } else { SOME_SLOT })
 }
 
 // A statement that calls `compare_exchange` and drops its `Result`: an
@@ -3769,6 +4289,9 @@ fn call_modelled(
             if named(in a, callee.a, in ERR_NAME) {
                 return result_value(in a, inout p, inout fr, in entry, e, false, depth);
             }
+            if let Option::Some(c) = enum_constructor(in a, callee.a) {
+                return enum_call(in a, inout p, inout fr, in entry, e, c, depth);
+            }
             // The worker prelude is parsed apart from the program, so a
             // `parallel_for` that no function of the module declares is it.
             if named(in a, callee.a, in PARALLEL_FOR) {
@@ -3813,7 +4336,7 @@ fn call_modelled(
         if !supported(s)
             || pm.pass != arg.pass
             || (pm.pass != TyPass::In && pm.pass != TyPass::Inout && pm.pass != TyPass::Out)
-            || (pm.pass == TyPass::Inout && refined_option(in a, pm.ty))
+            || (pm.pass == TyPass::Inout && refined_update(in a, pm.ty))
         {
             return unknown();
         }
@@ -4868,7 +5391,7 @@ fn verify_function(in a: Ast, f: FnNode, builtin_from: u64, user_end: u64) -> De
         let s = type_shape(in a, before(in a, pm.ty));
         if !supported(s)
             || (pm.pass != TyPass::In && pm.pass != TyPass::Inout)
-            || (pm.pass == TyPass::Inout && refined_option(in a, pm.ty))
+            || (pm.pass == TyPass::Inout && refined_update(in a, pm.ty))
         {
             return unsupported;
         }
@@ -4980,7 +5503,7 @@ fn mark_placed(inout placed: ChunkSeq[bool], node: u32) {
     let _ = placed.try_set(widen_u64(node), true);
 }
 
-// A type a proof reads: the type itself and, for an `Option`, its payload,
+// A type a proof reads: the type itself and, for an `Option` or `Result`, its payloads,
 // whose predicate the pair of tag and payload keeps (`option_pack`). Only a
 // parameter, a result and a `let` are read that way: an alias declaration (its
 // uses can be struct fields) and a strong update's `before` and `after` types
@@ -4998,6 +5521,13 @@ fn mark_read(in a: Ast, inout placed: ChunkSeq[bool], node: u32) {
         && list_len(in a, plain.b) == 1
     {
         mark_placed(inout placed, list_at(in a, plain.b, 0));
+    }
+    if plain.kind == TYPE_NAMED
+        && named(in a, plain.a, in RESULT_NAME)
+        && list_len(in a, plain.b) == RESULT_ARGS
+    {
+        mark_placed(inout placed, list_at(in a, plain.b, RESULT_OK_ARG));
+        mark_placed(inout placed, list_at(in a, plain.b, RESULT_ERR_ARG));
     }
 }
 
