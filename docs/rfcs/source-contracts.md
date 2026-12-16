@@ -258,9 +258,13 @@ index (`7`, `n + 1`):
 - terms are sums of names and constants, compared as bags (`n + 1` equals
   `1 + n`).
 
-The callee's body is trusted to perform the transition: an index is ghost, and
-the manuscript does not say how it relates to runtime fields, so nothing ties
-`@n` to `pkts`. Straight-line code is followed, plus `if` (both arms must end
+A callee's body is checked as far as the walk can see it: when its calls move
+an `inout` parameter (`self.record(); self.record();`), the parameter must end
+in its declared post state (its pre state when it has no `~>`), else E1597 at
+the parameter, and a body that may return early (`?`, `return`) is not
+followed. A body that moves nothing is a primitive transition and its signature
+is what states it: an index is ghost, and the manuscript does not say how it
+relates to runtime fields, so nothing ties `@n` to `pkts`. Straight-line code is followed, plus `if` (both arms must end
 in the same state, an absent `else` ends in the state before) and `for` (the
 body must end in the state it began in and may not `break`, `continue`, `?` or
 `return`). A mention of the local anywhere the walk does not account for (a

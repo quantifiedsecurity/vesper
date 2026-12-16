@@ -567,3 +567,77 @@ impl Other {{
     accept(&source);
     runs_to(&source, "7");
 }
+
+/// A type whose body-level transitions the checker verifies.
+fn with_transition(declaration: &str, call: &str) -> String {
+    format!(
+        "struct Stats[@slot: u32, @n: u32] {{ pkts: u64 }}
+impl Stats {{
+    fn record[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]) {{
+        self.pkts = self.pkts +% 1;
+    }}
+    {declaration}
+}}
+fn main() -> u64 {{
+    let mut s: Stats[@7, @0] = Stats {{ pkts: 0 }};
+    s.{call};
+    s.pkts
+}}\n"
+    )
+}
+
+#[test]
+fn a_body_must_perform_the_transition_it_declares() {
+    let two = "fn two[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 2)]) { self.record(); self.record(); }";
+    let source = with_transition(two, "two()");
+    accept(&source);
+    runs_to(&source, "2");
+    // Two calls cannot end at `n + 3` or `n + 1`.
+    reject(&with_transition(&two.replace("n + 2", "n + 3"), "two()"));
+    reject(&with_transition(&two.replace("n + 2", "n + 1"), "two()"));
+}
+
+#[test]
+fn a_stationary_inout_parameter_stays_where_it_began() {
+    // `keep` has no `~>`, so its body may not advance the state.
+    reject(&with_transition(
+        "fn keep[@slot: u32, @n: u32](inout self: Stats[@slot, @n]) { self.record(); }",
+        "keep()",
+    ));
+}
+
+#[test]
+fn a_body_that_may_return_early_is_not_followed() {
+    not_accepted(&with_transition(
+        "fn two[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 2)]) { self.record(); self.record(); return; }",
+        "two()",
+    ));
+}
+
+#[test]
+fn a_state_preserving_update_is_no_transition() {
+    // `settle` keeps the state, so `step`'s own primitive `n + 1` stands.
+    let source = with_transition(
+        "fn settle[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @n]) {}
+    fn step[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]) {
+        self.settle();
+        self.pkts = self.pkts +% 1;
+    }",
+        "step()",
+    );
+    accept(&source);
+    runs_to(&source, "1");
+}
+
+#[test]
+fn a_return_inside_a_closure_does_not_leave_the_function() {
+    let source = with_transition(
+        "fn two[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 2)]) {
+        let f = || -> u64 { return 1; };
+        self.record();
+        self.record();
+    }",
+        "two()",
+    );
+    accept(&source);
+}
