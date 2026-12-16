@@ -792,3 +792,466 @@ fn sources_past_the_lexer_ceilings_keep_a_flat_lossless_stream() {
     assert_eq!(spans.len(), HARD_DIAGNOSTICS + 1);
     assert_eq!(digest(&spans), DIAGNOSTIC_CEILING_DIGEST);
 }
+
+const ADVERSARIAL_MODE_CHAIN_REPEATS: usize = 20_000;
+const MAX_ADVERSARIAL_MILLIS: u128 = 2_000;
+
+fn highlight_both_with_modal_parity(src: &str) -> [Vec<HighlightSpan>; 2] {
+    let cst = highlight_tier0(src).unwrap();
+    let tok = highlight_tier0_tokens(src).unwrap();
+    verify_lossless_spans(src.len(), &cst).unwrap();
+    verify_lossless_spans(src.len(), &tok).unwrap();
+    assert_eq!(cst.len(), tok.len(), "span count diverged on:\n{src}");
+    for (a, b) in cst.iter().zip(&tok) {
+        assert_eq!((a.start, a.end), (b.start, b.end));
+        if a.class == C::ModalSpecifier || b.class == C::ModalSpecifier {
+            assert_eq!(
+                a.class,
+                b.class,
+                "ModalSpecifier diverged between CST and token mode on {:?} in:\n{src}",
+                text(src, a)
+            );
+        }
+    }
+    [cst, tok]
+}
+
+#[test]
+fn highlights_four_axis_modal_keywords_contextually() {
+    let decls = "linear + lifo struct Guard { id: u64 }\n\
+pinned + uncontended struct Cell { raw: u64 @@ copy + portable + uncontended + unordered }\n\
+pub portable struct Msg { f: fn @linear + lifo(u64) }\n\
+contended + unordered enum Kind { A }\n\
+portable + lifo quotient Key\n\
+fn f[T: mod portable, U: Ord + mod linear + lifo, V: copy + portable, W: linear + lifo](x: T @ portable + lifo) -> T { x }\n";
+    for spans in highlight_both_with_modal_parity(decls) {
+        let c = |t, n| class_of(decls, &spans, t, n);
+
+        // Declaration prefix chains
+        assert_eq!(c("linear", 0), C::ModalSpecifier);
+        assert_eq!(c("+", 0), C::PunctLigature);
+        assert_eq!(c("lifo", 0), C::ModalSpecifier);
+        assert_eq!(c("pinned", 0), C::ModalSpecifier);
+        assert_eq!(c("uncontended", 0), C::ModalSpecifier);
+        assert_eq!(c("portable", 1), C::ModalSpecifier);
+        assert_eq!(c("contended", 0), C::ModalSpecifier);
+        assert_eq!(c("unordered", 1), C::ModalSpecifier);
+        assert_eq!(c("portable", 2), C::ModalSpecifier);
+        assert_eq!(c("lifo", 2), C::ModalSpecifier);
+
+        // `@@` and `@` mode chains (including inside TYPE nodes in CST mode)
+        assert_eq!(c("@@", 0), C::PunctLigature);
+        assert_eq!(c("copy", 0), C::ModalSpecifier);
+        assert_eq!(c("portable", 0), C::ModalSpecifier);
+        assert_eq!(c("uncontended", 1), C::ModalSpecifier);
+        assert_eq!(c("unordered", 0), C::ModalSpecifier);
+        assert_eq!(c("@", 0), C::PunctLigature);
+        assert_eq!(c("linear", 1), C::ModalSpecifier);
+        assert_eq!(c("lifo", 1), C::ModalSpecifier);
+        assert_eq!(c("portable", 5), C::ModalSpecifier);
+        assert_eq!(c("lifo", 5), C::ModalSpecifier);
+
+        // `mod` and bare usage+axis generic bounds
+        assert_eq!(c("mod", 0), C::ModalSpecifier);
+        assert_eq!(c("portable", 3), C::ModalSpecifier);
+        assert_eq!(c("mod", 1), C::ModalSpecifier);
+        assert_eq!(c("linear", 2), C::ModalSpecifier);
+        assert_eq!(c("lifo", 3), C::ModalSpecifier);
+        assert_eq!(c("copy", 1), C::ModalSpecifier);
+        assert_eq!(c("portable", 4), C::ModalSpecifier);
+        assert_eq!(c("linear", 3), C::ModalSpecifier);
+        assert_eq!(c("lifo", 4), C::ModalSpecifier);
+    }
+
+    // Negative cases: ordinary identifiers, functions, fields, expressions, strings, comments.
+    let negatives = "fn pinned() -> u64 {\n\
+    let portable = dst;\n\
+    let x = a + lifo;\n\
+    let y = s.contended;\n\
+    let z = M::unordered;\n\
+    let s = S { uncontended: portable };\n\
+    let lit = \"portable lifo pinned\";\n\
+    // contended unordered uncontended\n\
+    x\n\
+}\n";
+    let [neg_cst, neg_tok] = highlight_both_with_modal_parity(negatives);
+    assert_eq!(neg_cst, neg_tok);
+    for neg_spans in [neg_cst, neg_tok] {
+        let nc = |t, n| class_of(negatives, &neg_spans, t, n);
+        assert_eq!(nc("pinned", 0), C::FunctionIdent);
+        assert_eq!(nc("portable", 0), C::PassModeIn);
+        assert_eq!(nc("lifo", 0), C::PassModeIn);
+        assert_eq!(nc("contended", 0), C::PassModeIn);
+        assert_eq!(nc("unordered", 0), C::PassModeIn);
+        assert_eq!(nc("uncontended", 0), C::PassModeIn);
+        assert_eq!(nc("portable", 1), C::PassModeIn);
+    }
+}
+
+#[test]
+fn highlights_ghost_and_at_zero_contextually() {
+    let positives = "ghost linear struct DmaSlotPerm {}\n\
+pub ghost struct Witness {}\n\
+ghost portable struct Tag {}\n\
+ghost enum Ev { A }\n\
+ghost effect ProofEff { fn p(); }\n\
+ghost wire struct Frame {}\n\
+ghost fn check(ghost in a: u64, ghost inout b: u64, ghost out c: u64, ghost sink d: Witness, ghost x: u64) -> ghost (u64, u64) {\n\
+    ghost let w = ghost true;\n\
+    ghost measure cost;\n\
+    ghost calc;\n\
+    let p: ghost Witness = ghost { w };\n\
+    p\n\
+}\n\
+fn ret_prim(y: ghost u64, arr: ghost [u8; 4]) -> ghost u64 { y }\n\
+@0 linear struct Z {}\n\
+@0 fn zero_fn(@0 in a: u64, @0 p: Witness) -> u64 { @0 let q = a; 0 }\n";
+    for spans in highlight_both_with_modal_parity(positives) {
+        let c = |t, n| class_of(positives, &spans, t, n);
+
+        for idx in 0..20 {
+            assert_eq!(
+                c("ghost", idx),
+                C::ModalSpecifier,
+                "ghost occurrence {idx} should be ModalSpecifier"
+            );
+        }
+        assert_eq!(c("portable", 0), C::ModalSpecifier);
+        // All 5 `@0` pairs should classify both `@` and `0` as ModalSpecifier.
+        for idx in 0..5 {
+            assert_eq!(c("@", idx), C::ModalSpecifier, "@ occurrence {idx}");
+            assert_eq!(c("0", idx), C::ModalSpecifier, "0 occurrence {idx}");
+        }
+        // Standalone `0` return literal stays LiteralScalar.
+        assert_eq!(c("0", 5), C::LiteralScalar);
+    }
+
+    let negatives = "struct Holder { ghost: u64 }\n\
+fn ghost() -> u64 {\n\
+    let ghost = true;\n\
+    let a = ghost(1);\n\
+    let b = s.ghost;\n\
+    let c = M::ghost;\n\
+    let d = ghost_mode;\n\
+    let lit = \"ghost @0\";\n\
+    // ghost @0\n\
+    return ghost;\n\
+}\n";
+    let [neg_cst, neg_tok] = highlight_both_with_modal_parity(negatives);
+    assert_eq!(neg_cst, neg_tok);
+    for neg_spans in [neg_cst, neg_tok] {
+        let nc = |t, n| class_of(negatives, &neg_spans, t, n);
+        assert_eq!(nc("ghost", 0), C::PassModeIn);
+        assert_eq!(nc("ghost", 1), C::FunctionIdent);
+        assert_eq!(nc("ghost", 2), C::PassModeIn);
+        assert_eq!(nc("ghost", 3), C::FunctionIdent);
+        assert_eq!(nc("ghost", 4), C::PassModeIn);
+        assert_eq!(nc("ghost", 5), C::PassModeIn);
+        assert_eq!(nc("ghost", 6), C::PassModeIn);
+        assert_eq!(nc("ghost_mode", 0), C::PassModeIn);
+    }
+
+    // `@0` negative edge cases: `@00`, `@0x1`, `@0u64`, `@len`, `@` alone, `@@`, `@@0`, `let z = 0;`.
+    let at_edge_cases = [
+        ("@00", "@", C::PunctLigature, Some(("00", C::LiteralScalar))),
+        (
+            "@0x1",
+            "@",
+            C::PunctLigature,
+            Some(("0x1", C::LiteralScalar)),
+        ),
+        ("@0u64", "@", C::PunctLigature, None),
+        ("@len", "@", C::PunctLigature, Some(("len", C::PassModeIn))),
+        ("@", "@", C::PunctLigature, None),
+        ("@@", "@@", C::PunctLigature, None),
+        ("@@0", "@@", C::PunctLigature, Some(("0", C::LiteralScalar))),
+        ("let z = 0;", "0", C::LiteralScalar, None),
+    ];
+    for (src, first_tok, first_class, second) in at_edge_cases {
+        for edge_spans in highlight_both_with_modal_parity(src) {
+            assert_eq!(
+                class_of(src, &edge_spans, first_tok, 0),
+                first_class,
+                "input {src}"
+            );
+            if let Some((sec_tok, sec_class)) = second {
+                assert_eq!(
+                    class_of(src, &edge_spans, sec_tok, 0),
+                    sec_class,
+                    "input {src}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn four_axis_mode_chain_stays_linear_on_adversarial_input() {
+    let bare = "portable + ".repeat(ADVERSARIAL_MODE_CHAIN_REPEATS);
+    let start = Instant::now();
+    let tok_spans = highlight_tier0_tokens(&bare).unwrap();
+    verify_lossless_spans(bare.len(), &tok_spans).unwrap();
+    let tok_ms = start.elapsed().as_millis();
+    assert!(
+        tok_ms < MAX_ADVERSARIAL_MILLIS,
+        "token-mode adversarial chain took {tok_ms}ms (limit {MAX_ADVERSARIAL_MILLIS}ms)"
+    );
+
+    let in_fn = format!("fn f() -> u64 {{ {bare}0 }}");
+    let start = Instant::now();
+    let _spans = highlight_both_with_modal_parity(&in_fn);
+    let cst_ms = start.elapsed().as_millis();
+    assert!(
+        cst_ms < MAX_ADVERSARIAL_MILLIS,
+        "CST-mode adversarial chain took {cst_ms}ms (limit {MAX_ADVERSARIAL_MILLIS}ms)"
+    );
+}
+
+#[test]
+fn highlights_chapter3_generic_bounds_pub_at_zero_and_ghost_disambiguation() {
+    // Finding 1: valid Chapter 3 generic 4-axis bounds (bare and after trait bounds).
+    let generic_bounds = [
+        ("fn f[T: portable](x: T) -> T { x }", vec![("portable", 0)]),
+        (
+            "fn f[T: portable + uncontended](x: T) -> T { x }",
+            vec![("portable", 0), ("uncontended", 0)],
+        ),
+        (
+            "fn f[T: Ord + copy + portable](x: T) -> T { x }",
+            vec![("copy", 0), ("portable", 0)],
+        ),
+        (
+            "fn f[T: Ord + portable](x: T) -> T { x }",
+            vec![("portable", 0)],
+        ),
+    ];
+    for (src, modal_tokens) in generic_bounds {
+        for spans in highlight_both_with_modal_parity(src) {
+            for &(tok, occ) in &modal_tokens {
+                assert_eq!(
+                    class_of(src, &spans, tok, occ),
+                    C::ModalSpecifier,
+                    "expected {tok}#{occ} to be ModalSpecifier in `{src}`"
+                );
+            }
+        }
+    }
+
+    // Negative cases for generic bounds must remain non-modal.
+    let neg_bounds = "fn f() -> u64 {\n\
+        let s = S { x: portable };\n\
+        let a = x + lifo;\n\
+        let b = CONST + lifo;\n\
+        let c = S { x: a + portable };\n\
+        a\n\
+    }\n";
+    let [neg_cst, neg_tok] = highlight_both_with_modal_parity(neg_bounds);
+    assert_eq!(neg_cst, neg_tok);
+    for spans in [neg_cst, neg_tok] {
+        assert_eq!(class_of(neg_bounds, &spans, "portable", 0), C::PassModeIn);
+        assert_eq!(class_of(neg_bounds, &spans, "lifo", 0), C::PassModeIn);
+        assert_eq!(class_of(neg_bounds, &spans, "lifo", 1), C::PassModeIn);
+        assert_eq!(class_of(neg_bounds, &spans, "portable", 1), C::PassModeIn);
+    }
+
+    // Finding 2: `pub @0 struct` / `pub @0 fn` / `pub @fip fn` classify `pub` as KeywordControl.
+    for src in ["pub @0 struct S {}", "pub @0 fn f() {}"] {
+        for spans in highlight_both_with_modal_parity(src) {
+            assert_eq!(
+                class_of(src, &spans, "pub", 0),
+                C::KeywordControl,
+                "pub in `{src}`"
+            );
+            assert_eq!(
+                class_of(src, &spans, "@", 0),
+                C::ModalSpecifier,
+                "@ in `{src}`"
+            );
+            assert_eq!(
+                class_of(src, &spans, "0", 0),
+                C::ModalSpecifier,
+                "0 in `{src}`"
+            );
+        }
+    }
+
+    // Finding 3: `ghost` in expressions vs types.
+    let ghost_call = "fn f() { let s = S { x: ghost(1) }; }";
+    for spans in highlight_both_with_modal_parity(ghost_call) {
+        assert_eq!(class_of(ghost_call, &spans, "ghost", 0), C::FunctionIdent);
+    }
+
+    let ghost_index = "fn f() { let s = S { x: ghost[0] }; }";
+    for spans in highlight_both_with_modal_parity(ghost_index) {
+        assert_eq!(class_of(ghost_index, &spans, "ghost", 0), C::PassModeIn);
+    }
+
+    let ghost_if = "fn f(ghost: bool) -> u64 { if ghost { 1 } else { 0 } }";
+    for spans in highlight_both_with_modal_parity(ghost_if) {
+        assert_eq!(class_of(ghost_if, &spans, "ghost", 0), C::PassModeIn);
+        assert_eq!(class_of(ghost_if, &spans, "ghost", 1), C::PassModeIn);
+    }
+
+    let ghost_match = "fn f(ghost: bool) -> u64 { match ghost { true => 1, false => 0 } }";
+    for spans in highlight_both_with_modal_parity(ghost_match) {
+        assert_eq!(class_of(ghost_match, &spans, "ghost", 0), C::PassModeIn);
+        assert_eq!(class_of(ghost_match, &spans, "ghost", 1), C::PassModeIn);
+    }
+
+    let ghost_types = "fn f(x: ghost (u64, u64), y: ghost [u8; 4]) -> ghost (u64, u64) { x }";
+    for spans in highlight_both_with_modal_parity(ghost_types) {
+        assert_eq!(class_of(ghost_types, &spans, "ghost", 0), C::ModalSpecifier);
+        assert_eq!(class_of(ghost_types, &spans, "ghost", 1), C::ModalSpecifier);
+        assert_eq!(class_of(ghost_types, &spans, "ghost", 2), C::ModalSpecifier);
+    }
+}
+
+#[test]
+fn highlights_chapter3_bound_scan_and_ghost_block_regression() {
+    // Positive generic bound cases (Bugs 1 & 2): mode-first, trait-first, multi-axis, generic arg, where-clause.
+    let bound_positives: &[(&str, &[(&str, usize)])] = &[
+        ("fn f[T: portable](x: T) -> T { x }", &[("portable", 0)]),
+        (
+            "fn f[T: portable + uncontended](x: T) -> T { x }",
+            &[("portable", 0), ("uncontended", 0)],
+        ),
+        (
+            "fn f[T: portable + Ord](x: T) -> T { x }",
+            &[("portable", 0)],
+        ),
+        (
+            "fn f[T: Ord + portable](x: T) -> T { x }",
+            &[("portable", 0)],
+        ),
+        (
+            "fn f[T: Ord + copy + portable](x: T) -> T { x }",
+            &[("copy", 0), ("portable", 0)],
+        ),
+        (
+            "fn f[T: Ord + portable + uncontended + unordered](x: T) -> T { x }",
+            &[("portable", 0), ("uncontended", 0), ("unordered", 0)],
+        ),
+        (
+            "fn f[T: Foo[U] + portable](x: T) -> T { x }",
+            &[("portable", 0)],
+        ),
+        (
+            "fn f[T](x: T) -> T where T: portable + lifo { x }",
+            &[("portable", 0), ("lifo", 0)],
+        ),
+        (
+            "fn f[T: std::cmp::Ord + portable](x: T) -> T { x }",
+            &[("portable", 0)],
+        ),
+        (
+            "fn f[T: portable + core::Ord](x: T) -> T { x }",
+            &[("portable", 0)],
+        ),
+        (
+            "fn f[T: Ord + portable + core::Eq](x: T) -> T { x }",
+            &[("portable", 0)],
+        ),
+        (
+            "fn f[T: portable + mod copy](x: T) -> T { x }",
+            &[("portable", 0), ("mod", 0), ("copy", 0)],
+        ),
+    ];
+    for &(src, expected) in bound_positives {
+        for spans in highlight_both_with_modal_parity(src) {
+            for &(tok, occ) in expected {
+                assert_eq!(
+                    class_of(src, &spans, tok, occ),
+                    C::ModalSpecifier,
+                    "expected {tok}#{occ} to be ModalSpecifier in `{src}`"
+                );
+            }
+        }
+    }
+
+    // Negative cases (Bug 1): arithmetic with `+ portable`/`+ lifo` in arrays, calls, structs, and expressions.
+    let bound_negatives: &[(&str, &str)] = &[
+        (
+            "fn f(a: [u64; 1], portable: u64) -> [u64; 1] { [a[0] + portable] }",
+            "portable",
+        ),
+        (
+            "fn f(a: [u64; 1], portable: u64) -> u64 { g(a[0] + portable, 1) }",
+            "portable",
+        ),
+        ("fn f(lifo: u64) -> u64 { g(CONST + lifo, 1) }", "lifo"),
+        ("fn f(lifo: u64) -> [u64; 1] { [CONST + lifo] }", "lifo"),
+        (
+            "fn f(lifo: u64) -> S { S { x: CONST + lifo, y: 1 } }",
+            "lifo",
+        ),
+        ("fn f(portable: u64) -> S { S { x: portable } }", "portable"),
+        ("fn f(a: u64, lifo: u64) -> u64 { a + lifo }", "lifo"),
+        ("fn f(lifo: u64) -> u64 { CONST + lifo }", "lifo"),
+        (
+            "fn f(a: u64, portable: u64) -> S { S { x: a + portable } }",
+            "portable",
+        ),
+    ];
+    for &(src, ident) in bound_negatives {
+        for spans in highlight_both_with_modal_parity(src) {
+            assert_eq!(
+                class_of(src, &spans, ident, 0),
+                C::PassModeIn,
+                "param {ident}#0 should be PassModeIn in `{src}`"
+            );
+            assert_eq!(
+                class_of(src, &spans, ident, 1),
+                C::PassModeIn,
+                "expr {ident}#1 should be PassModeIn in `{src}`"
+            );
+        }
+    }
+
+    // Positive `ghost {` cases (Bug 3): expression-start positions.
+    let ghost_block_positives = [
+        "ghost { 1 }",
+        "fn f() -> u64 { let x = ghost { 1 }; x }",
+        "fn f() -> S { S { x: ghost { 1 } } }",
+        "fn f() -> u64 { return ghost { 1 }; }",
+        "fn f(b: bool) -> u64 { match b { true => ghost { 1 }, false => 0 } }",
+        "fn f(b: bool) -> u64 { if b { 0 } else ghost { 1 } }",
+        "fn f() -> u64 { g(ghost { 1 }) }",
+        "fn f() -> [u64; 1] { [ghost { 1 }] }",
+        "fn f(c: bool) { if c { a(); } ghost { b(); } }",
+        "fn f() { loop { break; } ghost { b(); } }",
+    ];
+    for src in ghost_block_positives {
+        for spans in highlight_both_with_modal_parity(src) {
+            assert_eq!(
+                class_of(src, &spans, "ghost", 0),
+                C::ModalSpecifier,
+                "expected ghost#0 to be ModalSpecifier in `{src}`"
+            );
+        }
+    }
+
+    // Negative `ghost {` cases (Bug 3): condition/scrutinee variables before `{`.
+    let ghost_block_negatives = [
+        "fn f(ghost: bool) { while ghost { break; } }",
+        "fn f(ghost: bool) -> u64 { if ghost { 1 } else { 0 } }",
+        "fn f(ghost: bool) -> u64 { if !ghost { 1 } else { 0 } }",
+        "fn f(a: bool, ghost: bool) -> u64 { if a && ghost { 1 } else { 0 } }",
+        "fn f(x: u64, ghost: u64) -> u64 { if x == ghost { 1 } else { 0 } }",
+        "fn f(ghost: bool) -> u64 { match ghost { true => 1, false => 0 } }",
+        "fn f(x: u64, ghost: u64) -> u64 { match x + ghost { _ => 0 } }",
+    ];
+    for src in ghost_block_negatives {
+        for spans in highlight_both_with_modal_parity(src) {
+            assert_eq!(
+                class_of(src, &spans, "ghost", 0),
+                C::PassModeIn,
+                "param ghost#0 should be PassModeIn in `{src}`"
+            );
+            assert_eq!(
+                class_of(src, &spans, "ghost", 1),
+                C::PassModeIn,
+                "expr ghost#1 should be PassModeIn in `{src}`"
+            );
+        }
+    }
+}

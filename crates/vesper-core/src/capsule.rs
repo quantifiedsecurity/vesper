@@ -129,4 +129,48 @@ mod tests {
         heap[1].edges.push(invalid);
         assert_eq!(seal(&heap, 0, true, &[]), Err(InvalidNode(heap.len())));
     }
+
+    #[test]
+    fn seals_uniquely_owned_copy_and_linear_pinned_graphs() {
+        let copy_pinned = Node {
+            mode: ModeVec::new(
+                Usage::Copy,
+                Portability::Pinned,
+                Contention::Uncontended,
+                Order::Unordered,
+            ),
+            edges: vec![],
+            outer_capability: false,
+            thread_affine: false,
+        };
+        assert_eq!(
+            seal(std::slice::from_ref(&copy_pinned), 0, true, &[]),
+            Ok(ModeVec::BOTTOM)
+        );
+        assert_eq!(
+            seal(&[copy_pinned], 0, false, &[]),
+            Err(IsolationError::MissingOwner)
+        );
+
+        let linear_pinned = Node {
+            mode: ModeVec::new(
+                Usage::Linear,
+                Portability::Pinned,
+                Contention::Uncontended,
+                Order::Unordered,
+            ),
+            edges: vec![],
+            outer_capability: false,
+            thread_affine: false,
+        };
+        assert_eq!(
+            seal(&[linear_pinned], 0, true, &[]),
+            Ok(ModeVec::new(
+                Usage::Linear,
+                Portability::Portable,
+                Contention::Uncontended,
+                Order::Unordered,
+            ))
+        );
+    }
 }

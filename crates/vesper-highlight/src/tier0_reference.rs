@@ -329,6 +329,247 @@ const CONTEXTUAL_DECL: [&str; 9] = [
     "pub", "use", "trait", "model", "wire", "type", "where", "region", "dim",
 ];
 
+const FOUR_AXIS_MODES: [&str; 6] = [
+    "portable",
+    "pinned",
+    "uncontended",
+    "contended",
+    "unordered",
+    "lifo",
+];
+
+const GHOST_KEYWORD: &str = "ghost";
+const ZERO_PRESENCE: &str = "0";
+const QUOTIENT_DECL: &str = "quotient";
+const GHOST_FOLLOW_WORDS: [&str; 3] = ["wire", "measure", "calc"];
+
+/// Maximum `+ <mode>` steps walked in either direction when classifying a
+/// 4-axis modal specifier (covers all 4 axes of `ModeVec` in O(1) per token).
+const MAX_MODE_CHAIN_STEPS: usize = 3;
+const MODE_CHAIN_STRIDE: usize = 2;
+/// Maximum significant tokens scanned backward when verifying a generic bound
+/// header (`T: ... + <mode>`), keeping classification O(1) per token.
+const MAX_BOUND_SCAN_TOKENS: usize = 16;
+
+fn is_four_axis_mode(word: &str) -> bool {
+    FOUR_AXIS_MODES.contains(&word)
+}
+
+fn is_usage_mode_kind(kind: K) -> bool {
+    matches!(kind, K::Copy | K::Affine | K::Linear)
+}
+
+fn is_mode_atom(src: &str, toks: &[Tok], sig: &[usize], pos: usize) -> bool {
+    let tok = &toks[sig[pos]];
+    is_usage_mode_kind(tok.kind)
+        || (tok.kind == K::Lower && is_four_axis_mode(&src[tok.start..tok.end]))
+}
+
+fn has_generic_bound_colon(src: &str, toks: &[Tok], sig: &[usize], lo: usize) -> bool {
+    let mut pos = lo;
+    let mut scanned = 0;
+    let mut bracket_depth: usize = 0;
+    while pos > 0 && scanned < MAX_BOUND_SCAN_TOKENS {
+        pos -= 1;
+        scanned += 1;
+        let tok = &toks[sig[pos]];
+        match tok.kind {
+            K::RBracket => bracket_depth += 1,
+            K::LBracket => {
+                if bracket_depth == 0 {
+                    return false;
+                }
+                bracket_depth -= 1;
+            }
+            K::Semi | K::Eq | K::LParen | K::RParen | K::LBrace | K::RBrace => return false,
+            _ if bracket_depth > 0 => {}
+            K::Colon => return pos >= 1 && toks[sig[pos - 1]].kind == K::Upper,
+            K::Plus | K::Upper | K::ColonColon | K::Copy | K::Affine | K::Linear | K::Mod => {}
+            K::Lower => {
+                let word = &src[tok.start..tok.end];
+                let is_path_seg = pos + 1 < sig.len() && toks[sig[pos + 1]].kind == K::ColonColon;
+                if !is_path_seg && !is_four_axis_mode(word) && word != parser::LEGACY_USAGE_MARKER {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_bound_plus_target(src: &str, toks: &[Tok], sig: &[usize], pos: usize) -> bool {
+    if pos >= sig.len() {
+        return false;
+    }
+    let tok = &toks[sig[pos]];
+    if matches!(tok.kind, K::Upper | K::Mod) || is_mode_atom(src, toks, sig, pos) {
+        return true;
+    }
+    if tok.kind == K::Lower {
+        if &src[tok.start..tok.end] == parser::LEGACY_USAGE_MARKER {
+            return true;
+        }
+        return pos + 1 < sig.len() && toks[sig[pos + 1]].kind == K::ColonColon;
+    }
+    false
+}
+
+fn is_four_axis_mode_at(src: &str, toks: &[Tok], sig: &[usize], p: usize) -> bool {
+    if p == usize::MAX {
+        return false;
+    }
+    let mut lo = p;
+    let mut steps = 0;
+    while steps < MAX_MODE_CHAIN_STEPS
+        && lo >= MODE_CHAIN_STRIDE
+        && toks[sig[lo - 1]].kind == K::Plus
+        && is_mode_atom(src, toks, sig, lo - MODE_CHAIN_STRIDE)
+    {
+        lo -= MODE_CHAIN_STRIDE;
+        steps += 1;
+    }
+    let mut hi = p;
+    let mut right_steps = 0;
+    while right_steps < MAX_MODE_CHAIN_STEPS
+        && hi + MODE_CHAIN_STRIDE < sig.len()
+        && toks[sig[hi + 1]].kind == K::Plus
+        && is_mode_atom(src, toks, sig, hi + MODE_CHAIN_STRIDE)
+    {
+        hi += MODE_CHAIN_STRIDE;
+        right_steps += 1;
+    }
+    let tail = (hi + 1 < sig.len()).then(|| &toks[sig[hi + 1]]);
+    let tail_is_bound_end = tail.is_some_and(|t| {
+        matches!(t.kind, K::Comma | K::RBracket | K::LBrace)
+            || (t.kind == K::Plus && is_bound_plus_target(src, toks, sig, hi + MODE_CHAIN_STRIDE))
+    });
+    if lo >= 1 {
+        let head = &toks[sig[lo - 1]];
+        if matches!(head.kind, K::At | K::AtAt | K::Mod) {
+            return true;
+        }
+        if head.kind == K::Lower
+            && &src[head.start..head.end] == parser::LEGACY_USAGE_MARKER
+            && lo >= MODE_CHAIN_STRIDE
+            && matches!(toks[sig[lo - MODE_CHAIN_STRIDE]].kind, K::Colon | K::Plus)
+        {
+            return true;
+        }
+        if head.kind == K::Colon
+            && ((lo < p && is_usage_mode_kind(toks[sig[lo]].kind))
+                || (lo >= MODE_CHAIN_STRIDE
+                    && toks[sig[lo - MODE_CHAIN_STRIDE]].kind == K::Upper
+                    && tail_is_bound_end))
+        {
+            return true;
+        }
+        if head.kind == K::Plus
+            && ((lo < p && is_usage_mode_kind(toks[sig[lo]].kind))
+                || (tail_is_bound_end && has_generic_bound_colon(src, toks, sig, lo)))
+        {
+            return true;
+        }
+        if matches!(head.kind, K::Dot | K::ColonColon | K::Fn | K::Let) {
+            return false;
+        }
+    }
+    if let Some(tail) = tail {
+        if matches!(tail.kind, K::Struct | K::Enum | K::Effect) {
+            return true;
+        }
+        if tail.kind == K::Lower && &src[tail.start..tail.end] == QUOTIENT_DECL {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ghost_keyword_at(
+    src: &str,
+    toks: &[Tok],
+    sig: &[usize],
+    p: usize,
+    before: Option<K>,
+    after: Option<K>,
+) -> bool {
+    if p == usize::MAX || matches!(before, Some(K::Dot | K::ColonColon | K::Fn | K::Let)) {
+        return false;
+    }
+    let Some(after_kind) = after else {
+        return false;
+    };
+    if matches!(
+        after_kind,
+        K::Fn
+            | K::Struct
+            | K::Enum
+            | K::Effect
+            | K::Let
+            | K::In
+            | K::Inout
+            | K::Out
+            | K::Sink
+            | K::Copy
+            | K::Affine
+            | K::Linear
+            | K::At
+            | K::SelfKw
+            | K::Upper
+            | K::True
+            | K::False
+    ) {
+        return true;
+    }
+    if after_kind == K::LBrace
+        && matches!(
+            before,
+            None | Some(
+                K::LBrace
+                    | K::RBrace
+                    | K::Semi
+                    | K::Eq
+                    | K::Comma
+                    | K::LParen
+                    | K::LBracket
+                    | K::FatArrow
+                    | K::Return
+                    | K::Else
+                    | K::Colon
+            )
+        )
+    {
+        return true;
+    }
+    if matches!(after_kind, K::LParen | K::LBracket)
+        && (before == Some(K::Arrow)
+            || (before == Some(K::Colon)
+                && sig
+                    .get(p + 1)
+                    .is_some_and(|&next_idx| toks[sig[p]].end != toks[next_idx].start)))
+    {
+        return true;
+    }
+    if after_kind == K::Lower {
+        if let Some(&next_idx) = sig.get(p + 1) {
+            let next_word = &src[toks[next_idx].start..toks[next_idx].end];
+            if is_four_axis_mode(next_word) || GHOST_FOLLOW_WORDS.contains(&next_word) {
+                return true;
+            }
+        }
+        if matches!(before, Some(K::Arrow | K::Colon)) {
+            return true;
+        }
+        if sig
+            .get(p + MODE_CHAIN_STRIDE)
+            .is_some_and(|&j| matches!(toks[j].kind, K::Colon | K::Eq))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a contextual keyword token (`effect` or `handle`)
 /// is a name: right after `fn`, `.` or `let`, or right before a token that
 /// follows a name (`:`, `(`, `,`, `)`, `.`, `=`, `;`, `}`). Before an
@@ -471,14 +712,16 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
                 C::PassModeInOut
             }
             K::Sink => C::PassModeSink,
-            K::True
-            | K::False
-            | K::Int
-            | K::Float
-            | K::String
-            | K::Character
-            | K::Byte
-            | K::ByteString => C::LiteralScalar,
+            K::Int => {
+                if prev(i).is_some_and(|p| p.kind == K::At) && text(t) == ZERO_PRESENCE {
+                    C::ModalSpecifier
+                } else {
+                    C::LiteralScalar
+                }
+            }
+            K::True | K::False | K::Float | K::String | K::Character | K::Byte | K::ByteString => {
+                C::LiteralScalar
+            }
             K::Upper => match effects.iter().find(|(n, _)| *n == text(t)) {
                 Some((_, true)) => C::EffectLinear,
                 Some((_, false)) => C::EffectAbortable,
@@ -528,9 +771,14 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
                     }),
                     _ => false,
                 };
-                if word == parser::LEGACY_USAGE_MARKER
+                if (word == parser::LEGACY_USAGE_MARKER
                     && matches!(before, Some(K::Colon | K::Plus))
-                    && matches!(after, Some(K::Copy | K::Affine | K::Linear))
+                    && (after.is_some_and(is_usage_mode_kind)
+                        || (after == Some(K::Lower)
+                            && next(i).is_some_and(|n| is_four_axis_mode(text(n))))))
+                    || (is_four_axis_mode(word) && is_four_axis_mode_at(src, toks, &sig, p))
+                    || (word == GHOST_KEYWORD
+                        && is_ghost_keyword_at(src, toks, &sig, p, before, after))
                 {
                     C::ModalSpecifier
                 } else if projection.is_some()
@@ -566,6 +814,7 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
                                 | K::Copy
                                 | K::Affine
                                 | K::LBrace
+                                | K::At
                         )
                     })
                     || matches!(word, "as" | "for")
@@ -590,6 +839,9 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
             }
             K::At if next(i).is_some_and(|n| n.kind == K::Lower && text(n) == "fip") => {
                 C::KeywordControl
+            }
+            K::At if next(i).is_some_and(|n| n.kind == K::Int && text(n) == ZERO_PRESENCE) => {
+                C::ModalSpecifier
             }
             K::Arrow
             | K::StrongUpdate

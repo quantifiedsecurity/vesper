@@ -261,6 +261,20 @@ const W_WHILE: u8 = 36;
 const W_GEN: u8 = 37;
 const W_YIELD: u8 = 38;
 const W_FROM: u8 = 39;
+const W_PORTABLE: u8 = 40;
+const W_PINNED: u8 = 41;
+const W_UNCONTENDED: u8 = 42;
+const W_CONTENDED: u8 = 43;
+const W_UNORDERED: u8 = 44;
+const W_LIFO: u8 = 45;
+const W_GHOST: u8 = 46;
+const W_QUOTIENT: u8 = 47;
+const W_MEASURE: u8 = 48;
+const W_CALC: u8 = 49;
+
+const WORD_LEN_7: u64 = 7;
+const WORD_LEN_9: u64 = 9;
+const WORD_LEN_11: u64 = 11;
 
 // The identifier words Tier 0 tests, by spelling (0 for none): one length
 // test and at most a few byte comparisons per identifier.
@@ -350,6 +364,12 @@ fn word_of(in src: Slice[u8], s: u64, e: u64) -> u8 {
         if is(in src, s, e, in "bool".as_bytes()) {
             return W_BOOL;
         }
+        if is(in src, s, e, in "lifo".as_bytes()) {
+            return W_LIFO;
+        }
+        if is(in src, s, e, in "calc".as_bytes()) {
+            return W_CALC;
+        }
     } else if n == 5 {
         if is(in src, s, e, in "yield".as_bytes()) {
             return W_YIELD;
@@ -381,12 +401,39 @@ fn word_of(in src: Slice[u8], s: u64, e: u64) -> u8 {
         if is(in src, s, e, in "isize".as_bytes()) {
             return W_ISIZE;
         }
+        if is(in src, s, e, in "ghost".as_bytes()) {
+            return W_GHOST;
+        }
     } else if n == 6 {
         if is(in src, s, e, in "region".as_bytes()) {
             return W_REGION;
         }
-    } else if n == 8 && is(in src, s, e, in "continue".as_bytes()) {
-        return W_CONTINUE;
+        if is(in src, s, e, in "pinned".as_bytes()) {
+            return W_PINNED;
+        }
+    } else if n == WORD_LEN_7 {
+        if is(in src, s, e, in "measure".as_bytes()) {
+            return W_MEASURE;
+        }
+    } else if n == 8 {
+        if is(in src, s, e, in "continue".as_bytes()) {
+            return W_CONTINUE;
+        }
+        if is(in src, s, e, in "portable".as_bytes()) {
+            return W_PORTABLE;
+        }
+        if is(in src, s, e, in "quotient".as_bytes()) {
+            return W_QUOTIENT;
+        }
+    } else if n == WORD_LEN_9 {
+        if is(in src, s, e, in "contended".as_bytes()) {
+            return W_CONTENDED;
+        }
+        if is(in src, s, e, in "unordered".as_bytes()) {
+            return W_UNORDERED;
+        }
+    } else if n == WORD_LEN_11 && is(in src, s, e, in "uncontended".as_bytes()) {
+        return W_UNCONTENDED;
     }
     0
 }
@@ -696,6 +743,12 @@ fn classify(
                 depth = 0;
             }
             C_PASS_MODE_INOUT
+        } else if k == K_INT {
+            if before == K_AT && is(in src, s, e, in ZERO_PRESENCE.as_bytes()) {
+                C_MODAL_SPECIFIER
+            } else {
+                C_LITERAL_SCALAR
+            }
         } else if k == K_UPPER {
             let f = effect_find(in fx, in src, s, e, sym_at(in t, i));
             if f < fx.start.len() {
@@ -744,6 +797,11 @@ fn classify(
             && next_is(in src, in t, in sig, p, in "fip".as_bytes())
         {
             C_KEYWORD_CONTROL
+        } else if k == K_AT
+            && after == K_INT
+            && next_is(in src, in t, in sig, p, in ZERO_PRESENCE.as_bytes())
+        {
+            C_MODAL_SPECIFIER
         } else if k == K_ARROW
             || k == K_FAT_ARROW
             || k == K_COLON_COLON
@@ -820,7 +878,6 @@ fn simple_class(k: u8) -> u64 {
         C_PASS_MODE_SINK
     } else if k == K_TRUE
         || k == K_FALSE
-        || k == K_INT
         || k == K_FLOAT
         || k == K_STRING
         || k == K_CHARACTER
@@ -970,6 +1027,357 @@ fn generator_keyword(
 
 // The class of an identifier (`K::Lower` in `classify`).
 const LEGACY_USAGE_MARKER: Str = "mod";
+const ZERO_PRESENCE: Str = "0";
+const MAX_MODE_CHAIN_STEPS: u64 = 3;
+const MODE_CHAIN_STRIDE: u64 = 2;
+const MAX_BOUND_SCAN_TOKENS: u64 = 16;
+
+fn is_four_axis_mode(w: u8) -> bool {
+    w >= W_PORTABLE && w <= W_LIFO
+}
+
+fn is_usage_mode_kind(k: u8) -> bool {
+    k == K_COPY || k == K_AFFINE || k == K_LINEAR
+}
+
+fn word_at_sig(in src: Slice[u8], in t: Tokens, in sig: ChunkSeq[u32], pos: u64) -> u8 {
+    if pos >= sig.len() {
+        return 0;
+    }
+    let j = w32(in sig, pos);
+    word_of(in src, w32(in t.start, j), token_end(in t, j))
+}
+
+fn sig_is_word(
+    in src: Slice[u8],
+    in t: Tokens,
+    in sig: ChunkSeq[u32],
+    pos: u64,
+    in word: Slice[u8]
+) -> bool {
+    if pos >= sig.len() {
+        return false;
+    }
+    let j = w32(in sig, pos);
+    is(in src, w32(in t.start, j), token_end(in t, j), in word)
+}
+
+fn is_mode_atom(
+    in src: Slice[u8],
+    in t: Tokens,
+    in sk: ChunkSeq[u8],
+    in sig: ChunkSeq[u32],
+    pos: u64
+) -> bool {
+    let k = sig_kind(in sk, pos, 0);
+    is_usage_mode_kind(k)
+        || (k == K_LOWER && is_four_axis_mode(word_at_sig(in src, in t, in sig, pos)))
+}
+
+fn is_bound_scan_abort(k: u8) -> bool {
+    k == K_SEMI || k == K_EQ || k == K_L_PAREN || k == K_R_PAREN || k == K_L_BRACE || k == K_R_BRACE
+}
+
+fn is_bound_scan_token(k: u8) -> bool {
+    k == K_PLUS
+        || k == K_UPPER
+        || k == K_COLON_COLON
+        || k == K_COPY
+        || k == K_AFFINE
+        || k == K_LINEAR
+        || k == K_MOD
+}
+
+fn has_generic_bound_colon(
+    in src: Slice[u8],
+    in t: Tokens,
+    in sk: ChunkSeq[u8],
+    in sig: ChunkSeq[u32],
+    lo: u64
+) -> bool {
+    let mut pos = lo;
+    let mut scanned: u64 = 0;
+    let mut bracket_depth: u64 = 0;
+    while pos > 0 && scanned < MAX_BOUND_SCAN_TOKENS {
+        pos = wrapping_sub(pos, 1);
+        scanned = wrapping_add(scanned, 1);
+        let k = sig_kind(in sk, pos, 0);
+        if k == K_R_BRACKET {
+            bracket_depth = wrapping_add(bracket_depth, 1);
+        } else if k == K_L_BRACKET {
+            if bracket_depth == 0 {
+                return false;
+            }
+            bracket_depth = wrapping_sub(bracket_depth, 1);
+        } else if is_bound_scan_abort(k) {
+            return false;
+        } else if bracket_depth == 0 {
+            if k == K_COLON {
+                return pos >= 1 && sig_kind(in sk, wrapping_sub(pos, 1), 0) == K_UPPER;
+            } else if k == K_LOWER {
+                let next_pos = wrapping_add(pos, 1);
+                let is_path_seg = next_pos < sig.len()
+                    && sig_kind(in sk, next_pos, 0) == K_COLON_COLON;
+                if !is_path_seg
+                    && !is_four_axis_mode(word_at_sig(in src, in t, in sig, pos))
+                    && !sig_is_word(in src, in t, in sig, pos, in LEGACY_USAGE_MARKER.as_bytes())
+                {
+                    return false;
+                }
+            } else if !is_bound_scan_token(k) {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+fn is_bound_plus_target(
+    in src: Slice[u8],
+    in t: Tokens,
+    in sk: ChunkSeq[u8],
+    in sig: ChunkSeq[u32],
+    pos: u64
+) -> bool {
+    if pos >= sig.len() {
+        return false;
+    }
+    let k = sig_kind(in sk, pos, 0);
+    if k == K_UPPER || k == K_MOD || is_mode_atom(in src, in t, in sk, in sig, pos) {
+        return true;
+    }
+    if k == K_LOWER {
+        if sig_is_word(in src, in t, in sig, pos, in LEGACY_USAGE_MARKER.as_bytes()) {
+            return true;
+        }
+        let after_pos = wrapping_add(pos, 1);
+        return after_pos < sig.len() && sig_kind(in sk, after_pos, 0) == K_COLON_COLON;
+    }
+    false
+}
+
+fn is_four_axis_mode_at(
+    in src: Slice[u8],
+    in t: Tokens,
+    in sk: ChunkSeq[u8],
+    in sig: ChunkSeq[u32],
+    p: u64
+) -> bool {
+    if p == SigPos::Trivia {
+        return false;
+    }
+    let mut lo = p;
+    let mut steps: u64 = 0;
+    while steps < MAX_MODE_CHAIN_STEPS
+        && lo >= MODE_CHAIN_STRIDE
+        && sig_kind(in sk, wrapping_sub(lo, 1), 0) == K_PLUS
+        && is_mode_atom(in src, in t, in sk, in sig, wrapping_sub(lo, MODE_CHAIN_STRIDE))
+    {
+        lo = wrapping_sub(lo, MODE_CHAIN_STRIDE);
+        steps = wrapping_add(steps, 1);
+    }
+    let mut hi = p;
+    let mut right_steps: u64 = 0;
+    while right_steps < MAX_MODE_CHAIN_STEPS
+        && wrapping_add(hi, MODE_CHAIN_STRIDE) < sig.len()
+        && sig_kind(in sk, hi, 1) == K_PLUS
+        && is_mode_atom(in src, in t, in sk, in sig, wrapping_add(hi, MODE_CHAIN_STRIDE))
+    {
+        hi = wrapping_add(hi, MODE_CHAIN_STRIDE);
+        right_steps = wrapping_add(right_steps, 1);
+    }
+    let tail_pos = wrapping_add(hi, 1);
+    let tail_k = if tail_pos < sig.len() {
+        sig_kind(in sk, tail_pos, 0)
+    } else {
+        K_EOF
+    };
+    let tail_next_pos = wrapping_add(hi, MODE_CHAIN_STRIDE);
+    let tail_is_bound_end = tail_k == K_COMMA
+        || tail_k == K_R_BRACKET
+        || tail_k == K_L_BRACE
+        || (tail_k == K_PLUS && is_bound_plus_target(in src, in t, in sk, in sig, tail_next_pos));
+    if lo >= 1 {
+        let head_pos = wrapping_sub(lo, 1);
+        let head_k = sig_kind(in sk, head_pos, 0);
+        if head_k == K_AT || head_k == K_AT_AT || head_k == K_MOD {
+            return true;
+        }
+        if head_k == K_LOWER
+            && sig_is_word(in src, in t, in sig, head_pos, in LEGACY_USAGE_MARKER.as_bytes())
+            && lo >= MODE_CHAIN_STRIDE
+        {
+            let before_mod = sig_kind(in sk, wrapping_sub(lo, MODE_CHAIN_STRIDE), 0);
+            if before_mod == K_COLON || before_mod == K_PLUS {
+                return true;
+            }
+        }
+        if head_k == K_COLON
+            && ((lo < p && is_usage_mode_kind(sig_kind(in sk, lo, 0)))
+                || (lo >= MODE_CHAIN_STRIDE
+                    && sig_kind(in sk, wrapping_sub(lo, MODE_CHAIN_STRIDE), 0) == K_UPPER
+                    && tail_is_bound_end))
+        {
+            return true;
+        }
+        if head_k == K_PLUS {
+            if lo < p && is_usage_mode_kind(sig_kind(in sk, lo, 0)) {
+                return true;
+            }
+            if tail_is_bound_end && has_generic_bound_colon(in src, in t, in sk, in sig, lo) {
+                return true;
+            }
+        }
+        if head_k == K_DOT || head_k == K_COLON_COLON || head_k == K_FN || head_k == K_LET {
+            return false;
+        }
+    }
+    if tail_pos < sig.len() {
+        if tail_k == K_STRUCT || tail_k == K_ENUM || tail_k == K_EFFECT {
+            return true;
+        }
+        if tail_k == K_LOWER && word_at_sig(in src, in t, in sig, tail_pos) == W_QUOTIENT {
+            return true;
+        }
+    }
+    false
+}
+
+fn ghost_after_decl_or_mode(after: u8) -> bool {
+    after == K_FN
+        || after == K_STRUCT
+        || after == K_ENUM
+        || after == K_EFFECT
+        || after == K_LET
+        || after == K_IN
+        || after == K_INOUT
+        || after == K_OUT
+}
+
+fn ghost_after_modal_or_expr(after: u8) -> bool {
+    after == K_SINK
+        || after == K_COPY
+        || after == K_AFFINE
+        || after == K_LINEAR
+        || after == K_AT
+        || after == K_SELF_KW
+        || after == K_UPPER
+}
+
+fn ghost_after_keyword(after: u8) -> bool {
+    ghost_after_decl_or_mode(after)
+        || ghost_after_modal_or_expr(after)
+        || after == K_TRUE
+        || after == K_FALSE
+}
+
+fn ghost_brace_before_delim(before: u8) -> bool {
+    before == K_EOF
+        || before == K_L_BRACE
+        || before == K_SEMI
+        || before == K_EQ
+        || before == K_COMMA
+        || before == K_L_PAREN
+        || before == K_L_BRACKET
+}
+
+fn ghost_brace_before(before: u8) -> bool {
+    ghost_brace_before_delim(before)
+        || before == K_R_BRACE
+        || before == K_FAT_ARROW
+        || before == K_RETURN
+        || before == K_ELSE
+        || before == K_COLON
+}
+
+fn is_ghost_keyword_at(
+    in src: Slice[u8],
+    in t: Tokens,
+    in sk: ChunkSeq[u8],
+    in sig: ChunkSeq[u32],
+    p: u64,
+    e: u64,
+    before: u8,
+    after: u8
+) -> bool {
+    if p == SigPos::Trivia
+        || before == K_DOT
+        || before == K_COLON_COLON
+        || before == K_FN
+        || before == K_LET
+        || after == K_EOF
+    {
+        return false;
+    }
+    if ghost_after_keyword(after) {
+        return true;
+    }
+    if after == K_L_BRACE && ghost_brace_before(before) {
+        return true;
+    }
+    if (after == K_L_PAREN || after == K_L_BRACKET)
+        && (before == K_ARROW
+            || (before == K_COLON
+                && wrapping_add(p, 1) < sig.len()
+                && e != w32(in t.start, w32(in sig, wrapping_add(p, 1)))))
+    {
+        return true;
+    }
+    if after == K_LOWER {
+        let next_w = word_at_sig(in src, in t, in sig, wrapping_add(p, 1));
+        if is_four_axis_mode(next_w)
+            || next_w == W_WIRE
+            || next_w == W_MEASURE
+            || next_w == W_CALC
+        {
+            return true;
+        }
+        if before == K_ARROW || before == K_COLON {
+            return true;
+        }
+        let after2 = sig_kind(in sk, p, MODE_CHAIN_STRIDE);
+        if after2 == K_COLON || after2 == K_EQ {
+            return true;
+        }
+    }
+    false
+}
+
+fn contextual_decl_after_item(after: u8) -> bool {
+    after == K_UPPER
+        || after == K_LOWER
+        || after == K_FN
+        || after == K_STRUCT
+        || after == K_ENUM
+        || after == K_EFFECT
+        || after == K_IMPL
+}
+
+fn contextual_decl_after(after: u8) -> bool {
+    contextual_decl_after_item(after)
+        || after == K_LINEAR
+        || after == K_COPY
+        || after == K_AFFINE
+        || after == K_L_BRACE
+        || after == K_AT
+}
+
+fn is_legacy_mod_at(
+    in src: Slice[u8],
+    in t: Tokens,
+    in sig: ChunkSeq[u32],
+    p: u64,
+    s: u64,
+    e: u64,
+    before: u8,
+    after: u8
+) -> bool {
+    (before == K_COLON || before == K_PLUS)
+        && is(in src, s, e, in LEGACY_USAGE_MARKER.as_bytes())
+        && (is_usage_mode_kind(after)
+            || (after == K_LOWER
+                && is_four_axis_mode(word_at_sig(in src, in t, in sig, wrapping_add(p, 1)))))
+}
 
 fn classify_lower(
     in src: Slice[u8],
@@ -998,9 +1406,9 @@ fn classify_lower(
         && (before == K_L_BRACE || before == K_COMMA)
         && after == K_LOWER
         && sig_kind(in sk, p, 2) == K_COLON;
-    if (before == K_COLON || before == K_PLUS)
-        && (after == K_COPY || after == K_AFFINE || after == K_LINEAR)
-        && is(in src, s, e, in LEGACY_USAGE_MARKER.as_bytes())
+    if is_legacy_mod_at(in src, in t, in sig, p, s, e, before, after)
+        || (is_four_axis_mode(w) && is_four_axis_mode_at(in src, in t, in sk, in sig, p))
+        || (w == W_GHOST && is_ghost_keyword_at(in src, in t, in sk, in sig, p, e, before, after))
     {
         C_MODAL_SPECIFIER
     } else if projection && (before == K_DOT || before == K_L_BRACE || before == K_COMMA) {
@@ -1019,18 +1427,7 @@ fn classify_lower(
         C_KEYWORD_CONTROL
     } else if before == K_FN || after == K_L_PAREN {
         C_FUNCTION_IDENT
-    } else if is_contextual_decl(w)
-        && (after == K_UPPER
-            || after == K_LOWER
-            || after == K_FN
-            || after == K_STRUCT
-            || after == K_ENUM
-            || after == K_EFFECT
-            || after == K_IMPL
-            || after == K_LINEAR
-            || after == K_COPY
-            || after == K_AFFINE
-            || after == K_L_BRACE)
+    } else if is_contextual_decl(w) && contextual_decl_after(after)
         || (w == W_AS || w == W_FOR)
             && (before == K_UPPER || before == K_R_BRACKET)
             && after == K_UPPER

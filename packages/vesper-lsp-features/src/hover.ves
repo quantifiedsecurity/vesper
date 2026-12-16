@@ -10,7 +10,10 @@
 // parameters, generic bounds and effects) from the @vesper/ast tree, as
 // `print_type` prints both from one `ast::Type`.
 
-use @vesper/ast::{Ast, TypeNode, EffectsNode, EffectNode, GenericNode, list_len, list_at};
+use @vesper/ast::{
+    Ast, TypeNode, EffectsNode, EffectNode, GenericNode, GHOST_DECL_NAME, GHOST_TYPE_NAME,
+    MODE_SPEC_TYPE_NAME, TYPE_INT_LITERAL, lit_at, list_len, list_at
+};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::world::{Bounds, bounds_new, mode_of};
 use @vesper-std/arena::{idx_from_raw};
@@ -20,7 +23,22 @@ use self::nav::{
     lo, n32, node_at, param_at, put_name, put_source_range, token_start, u32_at, u8_at, w
 };
 use @vesper/front::lex::{token_end};
+use @vesper/front::parse::{
+    MODE_COPY_BIT, MODE_AFFINE_BIT, MODE_LINEAR_BIT, MODE_PORTABLE_BIT, MODE_PINNED_BIT,
+    MODE_UNCONTENDED_BIT, MODE_CONTENDED_BIT, MODE_UNORDERED_BIT, MODE_LIFO_BIT
+};
 use self::proof_types::{effect_at};
+
+const MODE_SPEC_ARITY: u64 = 2;
+const GHOST_TYPE_ARITY: u64 = 1;
+const MODE_USAGE_MASK: u64 = MODE_COPY_BIT | MODE_AFFINE_BIT | MODE_LINEAR_BIT;
+const NON_USAGE_MODE_MASK: u64 = MODE_PORTABLE_BIT
+    | MODE_PINNED_BIT
+    | MODE_UNCONTENDED_BIT
+    | MODE_CONTENDED_BIT
+    | MODE_UNORDERED_BIT
+    | MODE_LIFO_BIT;
+const ALL_MODE_MASK: u64 = MODE_USAGE_MASK | NON_USAGE_MODE_MASK;
 
 const NONE: u32 = 4294967295;
 // The hover text starts with "type: ".
@@ -166,6 +184,89 @@ fn mode_name(mode: u8) -> Str {
     } else {
         "linear"
     }
+}
+
+fn ast_symbol(in ast: Ast, in name: Str) -> u32 {
+    match ast.names.lookup(in name) {
+        Option::Some(s) => s.id(),
+        Option::None => NONE,
+    }
+}
+
+fn bound_mode_mask(in ast: Ast, owner: u32, param: u32) -> u64 {
+    let mode_sym = ast_symbol(in ast, in MODE_SPEC_TYPE_NAME);
+    if mode_sym == NONE {
+        return 0;
+    }
+    let mut bits: u64 = 0;
+    for i in 0..ast.m_bounds.len() {
+        if let Option::Some(b) = ast.bounds.at(w(u32_at(in ast.m_bounds, i))) {
+            if b.owner == owner && b.param == param {
+                if let Option::Some(r) = ast.trait_refs.at(w(b.trait_ref)) {
+                    if r.name == mode_sym && list_len(in ast, r.args) > 0 {
+                        let arg = type_at(in ast, list_at(in ast, r.args, 0));
+                        if arg.kind == TYPE_INT_LITERAL {
+                            bits = bits | lit_at(in ast, arg.a).bits;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bits
+}
+
+fn is_ghost_decl(in ast: Ast, owner: u32) -> bool {
+    let ghost_sym = ast_symbol(in ast, in GHOST_DECL_NAME);
+    if ghost_sym == NONE {
+        return false;
+    }
+    for i in 0..ast.m_bounds.len() {
+        if let Option::Some(b) = ast.bounds.at(w(u32_at(in ast.m_bounds, i))) {
+            if b.owner == owner && b.param == owner {
+                if let Option::Some(r) = ast.trait_refs.at(w(b.trait_ref)) {
+                    if r.name == ghost_sym {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn write_axis(inout r#out: Out, mask: u64, bit: u64, in label: Str, inout wrote: bool) -> bool {
+    if (mask & bit) == 0 {
+        return true;
+    }
+    if wrote && !t(inout r#out, in " + ") {
+        return false;
+    }
+    if !t(inout r#out, in label) {
+        return false;
+    }
+    wrote = true;
+    true
+}
+
+fn write_mode_axes(inout r#out: Out, mask: u64, already_wrote: bool) -> bool {
+    let mut wrote = already_wrote;
+    if !write_axis(inout r#out, mask, MODE_COPY_BIT, in "copy", inout wrote)
+        || !write_axis(inout r#out, mask, MODE_AFFINE_BIT, in "affine", inout wrote)
+        || !write_axis(inout r#out, mask, MODE_LINEAR_BIT, in "linear", inout wrote)
+    {
+        return false;
+    }
+    write_axis(inout r#out, mask, MODE_PORTABLE_BIT, in "portable", inout wrote)
+        && write_axis(inout r#out, mask, MODE_PINNED_BIT, in "pinned", inout wrote)
+        && write_axis(inout r#out, mask, MODE_UNCONTENDED_BIT, in "uncontended", inout wrote)
+        && write_axis(inout r#out, mask, MODE_CONTENDED_BIT, in "contended", inout wrote)
+        && write_axis(inout r#out, mask, MODE_UNORDERED_BIT, in "unordered", inout wrote)
+        && write_axis(inout r#out, mask, MODE_LIFO_BIT, in "lifo", inout wrote)
+}
+
+fn write_non_usage_axes(inout r#out: Out, mask: u64) -> bool {
+    write_mode_axes(inout r#out, mask & NON_USAGE_MODE_MASK, true)
 }
 
 fn pass_name(pass: u8) -> Str {
@@ -356,10 +457,34 @@ fn source_type(inout r#out: Out, in ast: Ast, ty: u32, depth: u64) -> bool {
     let node = type_at(in ast, ty);
     let child_depth = wrapping_add(depth, 1);
     if node.kind == AT_NAMED {
+        let arg_count = list_len(in ast, node.b);
+        let ghost_sym = ast_symbol(in ast, in GHOST_TYPE_NAME);
+        if ghost_sym != NONE && node.a == ghost_sym && arg_count == GHOST_TYPE_ARITY {
+            if !t(inout r#out, in "@0 ") {
+                return false;
+            }
+            return source_type(inout r#out, in ast, list_at(in ast, node.b, 0), child_depth);
+        }
+        let mode_spec_sym = ast_symbol(in ast, in MODE_SPEC_TYPE_NAME);
+        if mode_spec_sym != NONE && node.a == mode_spec_sym && arg_count == MODE_SPEC_ARITY {
+            if !source_type(inout r#out, in ast, list_at(in ast, node.b, 0), child_depth) {
+                return false;
+            }
+            let flags_node = type_at(in ast, list_at(in ast, node.b, 1));
+            if flags_node.kind == TYPE_INT_LITERAL {
+                let known = lit_at(in ast, flags_node.a).bits & ALL_MODE_MASK;
+                if known != 0 {
+                    if !t(inout r#out, in " @@") {
+                        return false;
+                    }
+                    return write_mode_axes(inout r#out, known, false);
+                }
+            }
+            return true;
+        }
         if !ast_name(inout r#out, in ast, node.a) {
             return false;
         }
-        let arg_count = list_len(in ast, node.b);
         if arg_count == 0 {
             return true;
         }
@@ -739,8 +864,15 @@ fn signature(inout r#out: Out, in facts: Facts, in index: Ix, fnode: u32) -> boo
                 if !t(inout r#out, in ": eff") {
                     return false;
                 }
-            } else if !t(inout r#out, in ": mod ") || !t(inout r#out, in mode_name(generic.bound)) {
-                return false;
+            } else {
+                if !t(inout r#out, in ": mod ") || !t(inout r#out, in mode_name(generic.bound)) {
+                    return false;
+                }
+                let extra = bound_mode_mask(in index.ast, node.name, generic.name)
+                    & NON_USAGE_MODE_MASK;
+                if extra != 0 && !write_non_usage_axes(inout r#out, extra) {
+                    return false;
+                }
             }
         }
         if !t(inout r#out, in "]") {
@@ -1027,9 +1159,17 @@ fn hover_at(
                 let adt_index = facts.ctx.world.lookup(name_sym);
                 if adt_index != NONE {
                     let adt = facts.ctx.world.adt(adt_index);
-                    if !t(inout hover, in "\ndeclared mode: ")
-                        || !t(inout hover, in mode_name(adt.mode))
-                    {
+                    let extra = bound_mode_mask(in index.ast, name, name) & NON_USAGE_MODE_MASK;
+                    if !t(inout hover, in "\ndeclared mode: ") {
+                        return hover.err;
+                    }
+                    if is_ghost_decl(in index.ast, name) && !t(inout hover, in "ghost ") {
+                        return hover.err;
+                    }
+                    if !t(inout hover, in mode_name(adt.mode)) {
+                        return hover.err;
+                    }
+                    if extra != 0 && !write_non_usage_axes(inout hover, extra) {
                         return hover.err;
                     }
                 }
@@ -1055,4 +1195,57 @@ fn hover_at(
     r#out.push(82);
     put_bytes(inout r#out, in result_json.as_slice());
     ERR_NONE
+}
+
+test {
+    fn out_matches(in got: ChunkSeq[u8], in want: Str) -> bool {
+        let want_bytes = want.as_bytes();
+        if got.len() != want_bytes.len() {
+            return false;
+        }
+        for i in 0..want_bytes.len() {
+            if got.try_get(i) != want_bytes.try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_write_mode_axes() -> bool {
+        let mut a = Out { text: ChunkSeq::new[u8](), left: MAX_TYPE_WORK, err: ERR_NONE };
+        let ok_a = write_mode_axes(inout a, MODE_LINEAR_BIT | MODE_LIFO_BIT, false);
+        let mut b = Out { text: ChunkSeq::new[u8](), left: MAX_TYPE_WORK, err: ERR_NONE };
+        let ok_b = write_mode_axes(inout b, MODE_PINNED_BIT | MODE_UNCONTENDED_BIT, false);
+        let mut c = Out { text: ChunkSeq::new[u8](), left: MAX_TYPE_WORK, err: ERR_NONE };
+        let ok_c = write_mode_axes(
+            inout c,
+            MODE_COPY_BIT | MODE_PORTABLE_BIT | MODE_CONTENDED_BIT | MODE_UNORDERED_BIT,
+            false
+        );
+        let mut d = Out { text: ChunkSeq::new[u8](), left: MAX_TYPE_WORK, err: ERR_NONE };
+        let ok_d = write_mode_axes(inout d, 0, false);
+        ok_a
+            && out_matches(in a.text, in "linear + lifo")
+            && ok_b
+            && out_matches(in b.text, in "pinned + uncontended")
+            && ok_c
+            && out_matches(in c.text, in "copy + portable + contended + unordered")
+            && ok_d
+            && out_matches(in d.text, in "")
+    }
+
+    fn test_write_non_usage_axes() -> bool {
+        let mut a = Out { text: ChunkSeq::new[u8](), left: MAX_TYPE_WORK, err: ERR_NONE };
+        let ok_a = write_non_usage_axes(inout a, MODE_LINEAR_BIT | MODE_LIFO_BIT);
+        let mut b = Out { text: ChunkSeq::new[u8](), left: MAX_TYPE_WORK, err: ERR_NONE };
+        let ok_b = write_non_usage_axes(inout b, MODE_PINNED_BIT | MODE_UNCONTENDED_BIT);
+        let mut c = Out { text: ChunkSeq::new[u8](), left: MAX_TYPE_WORK, err: ERR_NONE };
+        let ok_c = write_non_usage_axes(inout c, MODE_COPY_BIT);
+        ok_a
+            && out_matches(in a.text, in " + lifo")
+            && ok_b
+            && out_matches(in b.text, in " + pinned + uncontended")
+            && ok_c
+            && out_matches(in c.text, in "")
+    }
 }

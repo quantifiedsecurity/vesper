@@ -64,10 +64,11 @@ use @vesper/front::lex::{
 use @vesper/front::diag::{diags_new, diag_push_limit, oversize_diag};
 use @vesper/front::util::{character_scalar, byte_string_byte, integer_suffix_start};
 use @vesper/front::parse::{
-    BracketType, LINT_ALLOW, LINT_DENY, LINT_WARN, MUST_INSPECT, bracket_member_at, bracket_type_at,
-    dyn_trait_start, value_type_arg, hard_depth, head_word, parse_surface_tokens,
-    parse_template_tokens, parse_test_tokens, parse_tokens, sugar_operator_at, integer_word,
-    integer_wide, operand_end, mode_axis_bit_at, wrapping_place_at, wrapping_update_kind
+    BracketType, LINT_ALLOW, LINT_DENY, LINT_WARN, MODE_AFFINE_BIT, MODE_COPY_BIT,
+    MODE_LINEAR_BIT, MUST_INSPECT, bracket_member_at, bracket_type_at, dyn_trait_start,
+    value_type_arg, hard_depth, head_word, parse_surface_tokens, parse_template_tokens,
+    parse_test_tokens, parse_tokens, sugar_operator_at, integer_word, integer_wide, operand_end,
+    mode_axis_bit_at, wrapping_place_at, wrapping_update_kind
 };
 use @vesper/front::lex::{lex_sugar_with_limits};
 use @vesper/front::tree::{NodeKind};
@@ -1423,7 +1424,9 @@ fn fields(inout l: L, cli: bool, owner: u32, generics: u32) -> u32 {
             expect(inout l, k_int());
         }
         if at(in l, k_at_at()) && node_ahead(in l, NodeKind::TypeModeSpec) {
-            t = lower_type_mode_spec(inout l, t);
+            let modes = read_mode_mask(inout l);
+            modality = field_usage_modality(modes, modality);
+            t = wrap_mode_spec(inout l, t, modes);
         } else if eat(inout l, k_at_at()) {
             let md = mode(inout l);
             modality = if md == 3 { 2 } else { md };
@@ -1564,6 +1567,7 @@ fn skip_test_block(inout l: L) {
 fn pub_item_follows(in l: L) -> bool {
     at_word(in l, 1, w_trait())
         || at_quotient(in l, 1)
+        || at_ghost_fn(in l, 1)
         || at_ghost_decl(in l, 1)
         || at_decl_mode_spec(in l, 1)
         || at_generator_item(in l, 1)
@@ -1614,6 +1618,22 @@ fn at_decl_mode_spec(in l: L, start: u64) -> bool {
 fn at_quotient(in l: L, start: u64) -> bool {
     let end = mode_prefix_end(in l, start);
     at_text(in l, end, in "quotient") && nth(in l, inc(end)) == k_upper()
+}
+
+const GHOST_MODIFIER_TEXT: Str = "ghost";
+const PROOF_ATTR_TEXT: Str = "proof";
+const TWO_TOKEN_GHOST_OFFSET: u64 = 2;
+
+fn at_ghost_fn(in l: L, offset: u64) -> bool {
+    (nth(in l, offset) == k_at()
+        && nth(in l, inc(offset)) == k_lower()
+        && at_text(in l, inc(offset), in PROOF_ATTR_TEXT)
+        && nth(in l, wrapping_add(offset, TWO_TOKEN_GHOST_OFFSET)) == k_fn())
+        || (at_zero(in l, offset)
+            && nth(in l, wrapping_add(offset, TWO_TOKEN_GHOST_OFFSET)) == k_fn())
+        || (nth(in l, offset) == k_lower()
+            && at_text(in l, offset, in GHOST_MODIFIER_TEXT)
+            && nth(in l, inc(offset)) == k_fn())
 }
 
 fn at_ghost_decl(in l: L, start: u64) -> bool {
@@ -1842,9 +1862,12 @@ fn declaration(inout l: L) -> u32 {
         return quotient_decl(inout l, public);
     }
     if node_ahead(in l, NodeKind::GhostMeasure)
-        || (node_ahead(in l, NodeKind::GhostDeclModifier) && nth(in l, 2) == k_fn())
+        || (node_ahead(in l, NodeKind::GhostDeclModifier) && at_ghost_fn(in l, 0))
     {
         let f = function(inout l, false, false);
+        if public {
+            set_fn_start(inout l, f, start);
+        }
         return item_node(inout l, 2, f);
     }
     let ghost_span = if node_ahead(in l, NodeKind::GhostDeclModifier) {
@@ -2435,7 +2458,17 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
     } else {
         unit(inout l)
     };
-    let result = wrap_ghost_type(inout l, result, proof);
+    let result = if proof {
+        let existing_name = type_name(in l.ast, result);
+        let ghost_name = l.ast.names.intern(in GHOST_TYPE_NAME).id();
+        if existing_name != ghost_name {
+            wrap_ghost_type(inout l, result, true)
+        } else {
+            result
+        }
+    } else {
+        result
+    };
     let declared = effects(inout l);
     let effs = region_parameters_into_row(inout l, declared);
     if at_word(in l, 0, w_where()) {
@@ -3906,11 +3939,14 @@ pub fn ty(inout l: L) -> u32 {
         } else {
             0
         };
-        let md = if modes == 0 && eat(inout l, k_at()) {
+        let default_md = if leading == MODALITY_NONE { MODALITY_AFFINE } else { leading };
+        let md = if modes != 0 {
+            field_usage_modality(modes, default_md)
+        } else if eat(inout l, k_at()) {
             let m = mode(inout l);
-            if m == 3 { 1 } else { m }
+            if m == MODALITY_NONE { MODALITY_AFFINE } else { m }
         } else {
-            if leading == 3 { 1 } else { leading }
+            default_md
         };
         let signature = function_signature(inout l, md);
         wrap_mode_spec(inout l, signature, modes)
@@ -4037,6 +4073,25 @@ pub fn ty(inout l: L) -> u32 {
         lower_type_mode_spec(inout l, result)
     } else {
         result
+    }
+}
+
+const MODE_USAGE_MASK: u64 = MODE_COPY_BIT | MODE_AFFINE_BIT | MODE_LINEAR_BIT;
+const MODALITY_COPY: u8 = 0;
+const MODALITY_AFFINE: u8 = 1;
+const MODALITY_LINEAR: u8 = 2;
+const MODALITY_NONE: u8 = 3;
+
+fn field_usage_modality(modes: u64, fallback: u8) -> u8 {
+    let usage = modes & MODE_USAGE_MASK;
+    if usage == MODE_COPY_BIT {
+        MODALITY_COPY
+    } else if usage == MODE_AFFINE_BIT {
+        MODALITY_AFFINE
+    } else if usage == MODE_LINEAR_BIT {
+        MODALITY_LINEAR
+    } else {
+        fallback
     }
 }
 
@@ -5623,10 +5678,12 @@ fn closure(inout l: L) -> u32 {
     } else {
         0
     };
-    let md = if modes == 0 && eat(inout l, k_at()) {
+    let md = if modes != 0 {
+        field_usage_modality(modes, MODALITY_NONE)
+    } else if eat(inout l, k_at()) {
         mode(inout l)
     } else {
-        3
+        MODALITY_NONE
     };
     let result = if eat(inout l, k_arrow()) {
         ty(inout l)

@@ -1093,7 +1093,10 @@ fn fields(inout p: P, cli: bool, allow_reap: bool) {
             && mode_axis_bit_at(in p.src.as_slice(), in p.t, idx(in p, 1)) != 0
             && (!is_mode_kind(nth(in p, 1)) || nth(in p, 2) == k_plus())
         {
-            read_type_mode_spec(inout p);
+            let modes = read_type_mode_spec(inout p);
+            if leading && (modes & MODE_USAGE_MASK) != 0 {
+                err(inout p, in "duplicate field modality");
+            }
         } else if eat(inout p, k_at_at()) {
             if leading {
                 err(inout p, in "duplicate field modality");
@@ -1261,6 +1264,7 @@ fn pub_item_follows(in p: P) -> bool {
     at_word(in p, 1, w_trait())
         || at_quotient(in p, 1)
         || at_ghost_decl(in p, 1)
+        || at_ghost_fn(in p, 1)
         || at_decl_mode_spec(in p, 1)
         || at_generator_item(in p, 1)
         || (at_word(in p, 1, w_const()) && nth(in p, 2) == k_upper())
@@ -1325,7 +1329,7 @@ fn declaration(inout p: P) -> bool {
         && !at_quotient(in p, 0)
         && !at_ghost_decl(in p, 0)
         && !at_ghost_measure(in p)
-        && !at_proof_fn(in p)
+        && !at_ghost_fn(in p, 0)
         && !at_decl_mode_spec(in p, 0)
     {
         sugar_phrase(inout p, NodeKind::SugarItem);
@@ -1475,7 +1479,7 @@ fn declaration(inout p: P) -> bool {
         quotient_decl(inout p);
         return true;
     }
-    if at_ghost_measure(in p) || at_proof_fn(in p) {
+    if at_ghost_measure(in p) || at_ghost_fn(in p, 0) {
         function(inout p, false);
         return true;
     }
@@ -1663,8 +1667,12 @@ fn proof_attribute() -> String {
     "proof"
 }
 
-fn at_proof_fn(in p: P) -> bool {
-    at(in p, k_at()) && at_lower(in p, 1, in proof_attribute()) && nth(in p, 2) == k_fn()
+fn at_ghost_fn(in p: P, offset: u64) -> bool {
+    (nth(in p, offset) == k_at()
+        && at_lower(in p, inc(offset), in proof_attribute())
+        && nth(in p, wrapping_add(offset, 2)) == k_fn())
+        || (at_zero(in p, offset) && nth(in p, wrapping_add(offset, 2)) == k_fn())
+        || (at_lower(in p, offset, in "ghost") && nth(in p, inc(offset)) == k_fn())
 }
 
 fn at_ghost_measure(in p: P) -> bool {
@@ -1876,7 +1884,7 @@ fn inline_generator(inout p: P) -> Ex {
 // `Parser::function_header`; whether the function is generic.
 fn function_header(inout p: P) -> bool {
     let measure = at_ghost_measure(in p);
-    if at_proof_fn(in p) {
+    if at_ghost_fn(in p, 0) {
         trivia(inout p);
         start_node(inout p, NodeKind::GhostDeclModifier);
         bump_ghost(inout p);
@@ -2198,15 +2206,16 @@ fn ty_with_pattern(inout p: P, allow_pattern: bool) -> u8 {
     shape
 }
 
-fn read_type_mode_spec(inout p: P) {
+fn read_type_mode_spec(inout p: P) -> u64 {
     trivia(inout p);
     start_node(inout p, NodeKind::TypeModeSpec);
     bump(inout p);
-    mode_axes(inout p);
+    let modes = mode_axes(inout p);
     finish_node(inout p);
+    modes
 }
 
-fn mode_axes(inout p: P) {
+fn mode_axes(inout p: P) -> u64 {
     let mut seen: u64 = 0;
     loop {
         let bit = mode_axis_bit_at(in p.src.as_slice(), in p.t, idx(in p, 0));
@@ -2223,11 +2232,13 @@ fn mode_axes(inout p: P) {
             break;
         }
     }
+    seen
 }
 
 pub const MODE_COPY_BIT: u64 = 1;
 pub const MODE_AFFINE_BIT: u64 = 2;
 pub const MODE_LINEAR_BIT: u64 = 4;
+pub const MODE_USAGE_MASK: u64 = MODE_COPY_BIT | MODE_AFFINE_BIT | MODE_LINEAR_BIT;
 pub const MODE_PORTABLE_BIT: u64 = 8;
 pub const MODE_PINNED_BIT: u64 = 16;
 pub const MODE_UNCONTENDED_BIT: u64 = 32;
@@ -2465,7 +2476,10 @@ fn ty_inner(inout p: P) -> u8 {
     } else if eat(inout p, k_fn()) {
         let modes = extended_mode_spec(in p, k_at());
         if modes {
-            read_type_mode_spec(inout p);
+            let mask = read_type_mode_spec(inout p);
+            if leading && (mask & MODE_USAGE_MASK) != 0 {
+                err(inout p, in "duplicate function type modality");
+            }
         } else if eat(inout p, k_at()) {
             if leading {
                 err(inout p, in "duplicate function type modality");

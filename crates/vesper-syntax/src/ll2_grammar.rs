@@ -363,6 +363,7 @@ fn p(lhs: &'static str, rhs: Vec<Symbol>) -> Production {
 /// 8. `LetInitExpr` excludes bare `if` without `else` before `let ... else { ... }` to prevent dangling-else.
 /// 9. `MatchArmList` and `OpClauseList` require `,` between arms/clauses (optional trailing `,` before `}`).
 /// 10. `PatAtom` left-factors range patterns (`..=`) and LL(2)-disambiguates `PatternSugar`.
+/// 11. `@0` is modeled as a single quantitative-zero presence terminal (matched as `@` + `0` in the parsers), disjoint from `@Attr` and `@index`.
 pub fn normative_ll2_grammar() -> Grammar {
     let productions = vec![
         // ==================== 1. MODULES & TOP-LEVEL DECLARATIONS ==============
@@ -417,7 +418,7 @@ pub fn normative_ll2_grammar() -> Grammar {
         // Items (left-factored for LL(2))
         p("Item", vec![n("PubItem")]),
         p("Item", vec![n("ItemSugar")]),
-        p("PubItem", vec![t("ghost"), n("GhostItem")]),
+        p("PubItem", vec![n("GhostMod"), n("GhostItem")]),
         p("PubItem", vec![n("StorageSpec"), n("StorageItem")]),
         p("PubItem", vec![t("open"), n("OpenEnumItem")]),
         p(
@@ -433,6 +434,7 @@ pub fn normative_ll2_grammar() -> Grammar {
         ),
         p("GhostItem", vec![t("struct"), n("StructTail")]),
         p("GhostItem", vec![t("enum"), n("EnumTail")]),
+        p("GhostItem", vec![t("fn"), n("FnTail")]),
         p("GhostItem", vec![t("measure"), n("MeasureTail")]),
         p("GhostModedItem", vec![t("struct"), n("StructTail")]),
         p("GhostModedItem", vec![t("enum"), n("EnumTail")]),
@@ -492,6 +494,10 @@ pub fn normative_ll2_grammar() -> Grammar {
             vec![t("+"), n("ModeAxis"), n("ModeSpecTail")],
         ),
         p("ModeSpecTail", vec![]),
+        p("ModeSpecOpt", vec![n("ModeSpec")]),
+        p("ModeSpecOpt", vec![]),
+        p("GhostMod", vec![t("ghost")]),
+        p("GhostMod", vec![t("@0")]),
         p("TypeParamsOpt", vec![t("["), n("TypeParamList"), t("]")]),
         p("TypeParamsOpt", vec![]),
         p(
@@ -533,8 +539,8 @@ pub fn normative_ll2_grammar() -> Grammar {
             vec![t("+"), n("ParamBound"), n("ParamBoundsTail")],
         ),
         p("ParamBoundsTail", vec![]),
-        p("ParamBound", vec![t("mod"), n("UsageMode")]),
-        p("ParamBound", vec![n("UsageMode")]),
+        p("ParamBound", vec![t("mod"), n("ModeAxis")]),
+        p("ParamBound", vec![n("ModeAxis")]),
         p("ParamBound", vec![n("Path")]),
         // ==================== 3. ADTS, QUOTIENTS, EFFECTS & TRAITS =============
         p(
@@ -565,14 +571,14 @@ pub fn normative_ll2_grammar() -> Grammar {
         ),
         p("VisOpt", vec![t("pub")]),
         p("VisOpt", vec![]),
-        p("GhostOpt", vec![t("ghost")]),
+        p("GhostOpt", vec![n("GhostMod")]),
         p("GhostOpt", vec![]),
         p("TempTierOpt", vec![t("hot")]),
         p("TempTierOpt", vec![t("cold")]),
         p("TempTierOpt", vec![]),
         p("UsageModeOpt", vec![n("UsageMode")]),
         p("UsageModeOpt", vec![]),
-        p("AtAtModeOpt", vec![t("@@"), n("UsageMode")]),
+        p("AtAtModeOpt", vec![t("@@"), n("ModeSpec")]),
         p("AtAtModeOpt", vec![]),
         p(
             "EnumTail",
@@ -1020,7 +1026,7 @@ pub fn normative_ll2_grammar() -> Grammar {
                 n("RetGhostTypeOpt"),
             ],
         ),
-        p("FnAtModeOpt", vec![t("@"), n("UsageModeOpt")]),
+        p("FnAtModeOpt", vec![t("@"), n("ModeSpecOpt")]),
         p("FnAtModeOpt", vec![]),
         p(
             "ParamTypeListOpt",
@@ -1401,7 +1407,7 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("ClosureParamsTail", vec![]),
         p("ClosureParam", vec![t("cap"), t("LowerIdent")]),
         p("ClosureParam", vec![n("Param")]),
-        p("GhostExpr", vec![t("ghost"), n("PrimaryExpr")]),
+        p("GhostExpr", vec![n("GhostMod"), n("PrimaryExpr")]),
         p(
             "RegionExpr",
             vec![t("region"), t("LowerIdent"), n("RegionCapOpt"), n("Block")],
@@ -1532,8 +1538,12 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("ArgListOpt", vec![]),
         p("ArgListTail", vec![t(","), n("ArgListOpt")]),
         p("ArgListTail", vec![]),
-        // `ghost` in an argument is parsed via `GhostExpr` inside `Expr` (or `ghost PassMode Expr`).
+        // `ghost`/`@0` in an argument is parsed via `GhostExpr` inside `Expr` (or `GhostMod PassMode Expr`).
         p("Arg", vec![n("PassMode"), n("Expr"), n("ArgPlaceOpt")]),
+        p(
+            "Arg",
+            vec![n("GhostMod"), n("PassMode"), n("Expr"), n("ArgPlaceOpt")],
+        ),
         p("Arg", vec![n("Expr"), n("ArgPlaceOpt")]),
         p(
             "ArgPlaceOpt",

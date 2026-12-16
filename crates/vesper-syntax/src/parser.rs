@@ -50,6 +50,7 @@ pub const GHOST_INDEX_ARGUMENT: SyntaxKind = SyntaxKind(252);
 pub const QUOTIENT_METHOD_ATTRIBUTE: SyntaxKind = SyntaxKind(253);
 const PROOF_ATTRIBUTE: &str = "proof";
 const LATER_TYPE_SPELLING: &str = "Later";
+const MODE_USAGE_MASK: i128 = MODE_COPY | MODE_AFFINE | MODE_LINEAR;
 mod effect_aliases;
 mod generators;
 mod macro_driver;
@@ -1468,8 +1469,13 @@ impl<'a> Parser<'a> {
                 && self.mode_axis_bit(1).is_some()
                 && (!self.at_mode(1) || self.nth(2) == K::Plus);
             let modality = if extended {
-                ty = self.read_type_mode_spec(ty);
-                leading
+                let modes = self.read_mode_mask();
+                let suffix_usage = Self::usage_mode_from_mask(modes);
+                if leading.is_some() && (modes & MODE_USAGE_MASK) != 0 {
+                    self.error("duplicate field modality");
+                }
+                ty = Type::Named(MODE_SPEC_TYPE.into(), vec![ty, Type::IntLiteral(modes)]);
+                suffix_usage.or(leading)
             } else if self.eat(K::AtAt) {
                 if leading.is_some() {
                     self.error("duplicate field modality");
@@ -1760,7 +1766,7 @@ impl<'a> Parser<'a> {
             && !self.at_quotient(0)
             && !self.at_ghost_decl(0)
             && !self.at_ghost_measure()
-            && !self.at_proof_fn()
+            && !self.at_ghost_fn(0)
             && !self.at_decl_mode_spec(0)
             && !matches!(
                 self.text(0),
@@ -1863,6 +1869,7 @@ impl<'a> Parser<'a> {
                     || matches!(self.nth(1), K::Fn | K::Struct | K::Enum | K::Effect)
                     || self.at_quotient(1)
                     || self.at_ghost_decl(1)
+                    || self.at_ghost_fn(1)
                     || self.at_decl_mode_spec(1)
                     || (matches!(self.nth(1), K::Copy | K::Affine | K::Linear)
                         && matches!(self.nth(2), K::Struct | K::Enum | K::Effect))
@@ -1907,8 +1914,12 @@ impl<'a> Parser<'a> {
                 public,
             ));
         }
-        if self.at_ghost_measure() || self.at_proof_fn() {
-            return Some((Item::Function(Box::new(self.function(false, false))), false));
+        if self.at_ghost_measure() || self.at_ghost_fn(0) {
+            let mut function = self.function(false, false);
+            if public {
+                function.span.start = start;
+            }
+            return Some((Item::Function(Box::new(function)), public));
         }
         if self.at_word(0, "type") {
             let alias = self.type_alias(start);
@@ -2286,8 +2297,12 @@ impl<'a> Parser<'a> {
                     )))
     }
 
-    fn at_proof_fn(&self) -> bool {
-        self.at(K::At) && self.at_word(1, PROOF_ATTRIBUTE) && self.nth(2) == K::Fn
+    fn at_ghost_fn(&self, offset: usize) -> bool {
+        (self.nth(offset) == K::At
+            && self.at_word(offset + 1, PROOF_ATTRIBUTE)
+            && self.nth(offset + 2) == K::Fn)
+            || (self.at_zero(offset) && self.nth(offset + 2) == K::Fn)
+            || (self.at_word(offset, "ghost") && self.nth(offset + 1) == K::Fn)
     }
 
     fn at_ghost_measure(&self) -> bool {
@@ -2422,7 +2437,7 @@ impl<'a> Parser<'a> {
     ) -> crate::macro_source::FunctionHeader {
         let start = self.start();
         let measure = self.at_ghost_measure();
-        let proof = self.at_proof_fn();
+        let proof = self.at_ghost_fn(0);
         if proof {
             self.trivia();
             self.builder.start_node(GHOST_DECL_MODIFIER);
@@ -2466,9 +2481,13 @@ impl<'a> Parser<'a> {
         } else {
             default_result
         };
-        // A legacy proof helper is a ghost function, even with implicit
-        // unit result. Keep its body for ownership, purity and Lean.
-        let result = Self::ghost_type(result, proof);
+        // A ghost or legacy proof helper is erased before Stage 5, even with
+        // an implicit unit result. Keep its body for ownership, purity and Lean.
+        let result = if proof && result.name() != GHOST_TYPE {
+            Self::ghost_type(result, true)
+        } else {
+            result
+        };
         let mut effects = self.effects();
         region_parameters_into_row(&mut effects, regions);
         if self.at_word(0, "where") {
@@ -3008,6 +3027,15 @@ impl<'a> Parser<'a> {
             && self.eat_ghost_type_modifier()
     }
 
+    fn usage_mode_from_mask(modes: i128) -> Option<Mode> {
+        match modes & MODE_USAGE_MASK {
+            MODE_COPY => Some(Mode::Copy),
+            MODE_AFFINE => Some(Mode::Affine),
+            MODE_LINEAR => Some(Mode::Linear),
+            _ => None,
+        }
+    }
+
     fn ghost_type(ty: Type, ghost: bool) -> Type {
         if ghost {
             Type::Named(GHOST_TYPE.into(), vec![ty])
@@ -3111,7 +3139,13 @@ impl<'a> Parser<'a> {
             let modes = self
                 .extended_mode_spec(K::At)
                 .then(|| self.read_mode_mask());
-            let mode = if modes.is_none() && self.eat(K::At) {
+            let mode = if let Some(bits) = modes {
+                let suffix_usage = Self::usage_mode_from_mask(bits);
+                if leading.is_some() && (bits & MODE_USAGE_MASK) != 0 {
+                    self.error("duplicate function type modality");
+                }
+                suffix_usage.or(leading).unwrap_or(Mode::Affine)
+            } else if self.eat(K::At) {
                 if leading.is_some() {
                     self.error("duplicate function type modality");
                 }
@@ -4625,7 +4659,9 @@ impl<'a> Parser<'a> {
         let modes = self
             .extended_mode_spec(K::At)
             .then(|| self.read_mode_mask());
-        let mode = if modes.is_none() && self.eat(K::At) {
+        let mode = if let Some(bits) = modes {
+            Self::usage_mode_from_mask(bits)
+        } else if self.eat(K::At) {
             self.mode()
         } else {
             None
