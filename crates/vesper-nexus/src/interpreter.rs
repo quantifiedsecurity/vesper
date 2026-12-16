@@ -232,7 +232,16 @@ pub use crate::binding::{
 pub const JOURNAL_SPAWN: u64 = 0;
 pub const JOURNAL_DISPATCH: u64 = 1;
 pub const JOURNAL_YIELD: u64 = 2;
+pub const JOURNAL_SLEEP: u64 = 3;
+pub const JOURNAL_SUBMIT_IO: u64 = 4;
+pub const JOURNAL_CLOCK_ADVANCE: u64 = 5;
+pub const JOURNAL_TIMER_ELAPSED: u64 = 6;
+pub const JOURNAL_IO_COMPLETED: u64 = 7;
+pub const JOURNAL_CANCEL_REQUESTED: u64 = 8;
 pub const JOURNAL_FINISH: u64 = 9;
+pub const JOURNAL_IO_SUCCESS: u64 = 0;
+pub const JOURNAL_IO_ERROR: u64 = 1;
+pub const JOURNAL_IO_CANCELLED: u64 = 2;
 pub const JOURNAL_TASK_RUNNING: u64 = 4;
 pub const JOURNAL_MISMATCH: u64 = 10;
 

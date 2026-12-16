@@ -1,12 +1,12 @@
-// The scheduler profile of SimPulse Journal v1 contains only spawns,
-// dispatches, yields and finishes. The simulator owns ordering and rounds.
+// Nexus emits spawns, dispatches, yields and finishes. Replay accepts every
+// SimPulse Journal v1 event so the simulator can report precise mismatches.
 use @vesper/simpulse::{
     Ev, Kernel, kernel_new, kernel_replay, kernel_spawn, kernel_next_task, kernel_yield_task,
     kernel_finish, kernel_unconsumed, kernel_mismatch, kernel_is_complete
 };
 use @vesper/json-doc::json::{
-    ARRAY, Doc, entries, entry_key, entry_value, failed, item, items, kind, parse, put, put_u64,
-    root, str_is, u64_value, unique_field
+    ARRAY, NONE, NULL, Doc, i64_value, entries, entry_key, entry_value, failed, item, items, kind,
+    parse, put, put_u64, root, str_is, u64_value, unique_field
 };
 use self::{PluginEvent, JournalRun, JournalStep, JournalInspection};
 use self::binary::{MAX_BINARY, CONFIG, BOUNDS, INVALID, INVALID_JOURNAL, BAD_VERSION, PREEMPTED};
@@ -18,12 +18,28 @@ const VERSION: u64 = 1;
 const FIRST_TASK: u64 = 1;
 const HEADER_FIELDS: u64 = 3;
 const TASK_FIELDS: u64 = 2;
-const DISPATCH_FIELDS: u64 = 3;
+const THREE_FIELDS: u64 = 3;
+const IO_COMPLETED_FIELDS: u64 = 4;
+const SCHEDULED_ITEMS: u64 = 2;
+const MIN_ERROR_CODE: i64 = -2147483648;
+const MAX_ERROR_CODE: i64 = 2147483647;
+const J_VERSION_MAX: u64 = 4294967295;
 // EvKind wire values exported by the SimPulse kernel.
 const SPAWN: u64 = 0;
 const DISPATCH: u64 = 1;
 const YIELD: u64 = 2;
+const SLEEP: u64 = 3;
+const SUBMIT_IO: u64 = 4;
+const CLOCK_ADVANCE: u64 = 5;
+const TIMER_ELAPSED: u64 = 6;
+const IO_COMPLETED: u64 = 7;
+const CANCEL_REQUESTED: u64 = 8;
 const FINISH: u64 = 9;
+// The kernel encodes scheduled operations and results as words.
+const SCHEDULED: u64 = 1;
+const SUCCESS: u64 = 0;
+const IO_ERROR: u64 = 1;
+const CANCELLED: u64 = 2;
 // Code::ReplayMismatch from the SimPulse kernel.
 const MISMATCH: u64 = 10;
 const VERSION_KEY: Str = "version";
@@ -36,6 +52,23 @@ const SPAWN_KEY: Str = "Spawn";
 const DISPATCH_KEY: Str = "Dispatch";
 const YIELD_KEY: Str = "Yield";
 const FINISH_KEY: Str = "Finish";
+const SLEEP_KEY: Str = "Sleep";
+const SUBMIT_IO_KEY: Str = "SubmitIo";
+const CLOCK_ADVANCE_KEY: Str = "ClockAdvance";
+const TIMER_ELAPSED_KEY: Str = "TimerElapsed";
+const IO_COMPLETED_KEY: Str = "IoCompleted";
+const CANCEL_REQUESTED_KEY: Str = "CancelRequested";
+const COMPLETION_KEY: Str = "completion";
+const DEADLINE_KEY: Str = "deadline_ns";
+const FROM_KEY: Str = "from_ns";
+const TO_KEY: Str = "to_ns";
+const SCHEDULED_KEY: Str = "scheduled";
+const RESULT_KEY: Str = "result";
+const SUCCESS_KEY: Str = "Success";
+const ERROR_KEY: Str = "Error";
+const CANCELLED_KEY: Str = "Cancelled";
+const BYTES_KEY: Str = "bytes";
+const CODE_KEY: Str = "code";
 
 fn member(inout dst: ChunkSeq[u8], in key: Str, value: u64) {
     put(inout dst, in "\"");
@@ -98,6 +131,38 @@ fn event_type(in d: Doc, id: u64, in key: Str) -> bool {
     str_is(in d, id, in key.as_bytes())
 }
 
+fn read_result(in d: Doc, id: u64, inout e: Ev) eff [Fail[u64]] {
+    if event_type(in d, id, in CANCELLED_KEY) {
+        e.rk = CANCELLED;
+        return;
+    }
+    if entries(in d, id) != 1 {
+        return Fail::raise(INVALID_JOURNAL);
+    }
+    let tag = entry_key(in d, id, 0);
+    let body = entry_value(in d, id, 0);
+    if event_type(in d, tag, in CANCELLED_KEY) && kind(in d, body) == NULL {
+        e.rk = CANCELLED;
+    } else if entries(in d, body) != 1 {
+        Fail::raise(INVALID_JOURNAL);
+    } else if event_type(in d, tag, in SUCCESS_KEY) {
+        e.rk = SUCCESS;
+        e.rv = number(in d, body, in BYTES_KEY);
+    } else if event_type(in d, tag, in ERROR_KEY) {
+        let code = match i64_value(in d, unique_field(in d, body, in CODE_KEY)) {
+            Option::Some(n) => n,
+            Option::None => return Fail::raise(INVALID_JOURNAL)
+        };
+        if code < MIN_ERROR_CODE || code > MAX_ERROR_CODE {
+            return Fail::raise(INVALID_JOURNAL);
+        }
+        e.rk = IO_ERROR;
+        e.rv = wrapping_u64(code);
+    } else {
+        Fail::raise(INVALID_JOURNAL);
+    }
+}
+
 fn read_event(in d: Doc, id: u64) -> Ev eff [Fail[u64]] {
     if entries(in d, id) != 1 {
         return Fail::raise(INVALID_JOURNAL);
@@ -112,25 +177,78 @@ fn read_event(in d: Doc, id: u64) -> Ev eff [Fail[u64]] {
         FINISH
     } else if event_type(in d, tag, in YIELD_KEY) {
         YIELD
+    } else if event_type(in d, tag, in SLEEP_KEY) {
+        SLEEP
+    } else if event_type(in d, tag, in SUBMIT_IO_KEY) {
+        SUBMIT_IO
+    } else if event_type(in d, tag, in CLOCK_ADVANCE_KEY) {
+        CLOCK_ADVANCE
+    } else if event_type(in d, tag, in TIMER_ELAPSED_KEY) {
+        TIMER_ELAPSED
+    } else if event_type(in d, tag, in IO_COMPLETED_KEY) {
+        IO_COMPLETED
+    } else if event_type(in d, tag, in CANCEL_REQUESTED_KEY) {
+        CANCEL_REQUESTED
     } else {
         return Fail::raise(INVALID_JOURNAL);
     };
-    let arity = if event == DISPATCH {
-        DISPATCH_FIELDS
+    let mut e = Ev { kind: event, task: 0, completion: 0, a: 0, b: 0, rk: 0, rv: 0 };
+    let n = entries(in d, body);
+    if event == CLOCK_ADVANCE {
+        if n != TASK_FIELDS {
+            return Fail::raise(INVALID_JOURNAL);
+        }
+        e.a = number(in d, body, in FROM_KEY);
+        e.b = number(in d, body, in TO_KEY);
+        return e;
+    }
+    e.task = number(in d, body, in TASK_KEY);
+    if event == SLEEP || event == SUBMIT_IO || event == TIMER_ELAPSED || event == IO_COMPLETED {
+        e.completion = number(in d, body, in COMPLETION_KEY);
+    }
+    if event == SUBMIT_IO {
+        // serde accepts either omission or explicit null for this Option.
+        if n == TASK_FIELDS {
+            return e;
+        }
+        let scheduled = unique_field(in d, body, in SCHEDULED_KEY);
+        if n != THREE_FIELDS || scheduled == NONE {
+            return Fail::raise(INVALID_JOURNAL);
+        }
+        if kind(in d, scheduled) != NULL {
+            if items(in d, scheduled) != SCHEDULED_ITEMS {
+                return Fail::raise(INVALID_JOURNAL);
+            }
+            e.a = match u64_value(in d, item(in d, scheduled, 0)) {
+                Option::Some(value) => value,
+                Option::None => return Fail::raise(INVALID_JOURNAL)
+            };
+            e.b = SCHEDULED;
+            read_result(in d, item(in d, scheduled, 1), inout e);
+        }
+        return e;
+    }
+    let required = if event == DISPATCH || event == SLEEP || event == TIMER_ELAPSED {
+        THREE_FIELDS
+    } else if event == IO_COMPLETED {
+        IO_COMPLETED_FIELDS
     } else {
         TASK_FIELDS
     };
-    if entries(in d, body) != arity {
+    if n != required {
         return Fail::raise(INVALID_JOURNAL);
     }
-    let task = number(in d, body, in TASK_KEY);
-    let time = number(in d, body, in AT_KEY);
-    let round = if event == DISPATCH {
-        number(in d, body, in ROUND_KEY)
+    e.a = if event == SLEEP {
+        number(in d, body, in DEADLINE_KEY)
     } else {
-        0
+        number(in d, body, in AT_KEY)
     };
-    Ev { kind: event, task, completion: 0, a: time, b: round, rk: 0, rv: 0 }
+    if event == DISPATCH {
+        e.b = number(in d, body, in ROUND_KEY);
+    } else if event == IO_COMPLETED {
+        read_result(in d, unique_field(in d, body, in RESULT_KEY), inout e);
+    }
+    e
 }
 
 fn read(in source: Slice[u8]) -> Kernel eff [Fail[u64]] {
@@ -145,7 +263,11 @@ fn read(in source: Slice[u8]) -> Kernel eff [Fail[u64]] {
     if entries(in d, id) != HEADER_FIELDS {
         return Fail::raise(INVALID_JOURNAL);
     }
-    if number(in d, id, in VERSION_KEY) != VERSION {
+    let version = number(in d, id, in VERSION_KEY);
+    if version > J_VERSION_MAX {
+        return Fail::raise(INVALID_JOURNAL);
+    }
+    if version != VERSION {
         return Fail::raise(BAD_VERSION);
     }
     let seed = number(in d, id, in SEED_KEY);
@@ -196,7 +318,10 @@ fn observe(
         expected_kind: 0,
         expected_task: 0,
         expected_at_ns: 0,
-        expected_round: 0
+        expected_round: 0,
+        expected_completion: 0,
+        expected_result_kind: 0,
+        expected_result_value: 0
     };
     if code == MISMATCH {
         let actual = kernel_mismatch(in k);
@@ -208,6 +333,9 @@ fn observe(
             step.expected_task = event.task;
             step.expected_at_ns = event.a;
             step.expected_round = event.b;
+            step.expected_completion = event.completion;
+            step.expected_result_kind = event.rk;
+            step.expected_result_value = event.rv;
         }
     } else if code == 0 && kind == DISPATCH {
         if let Option::Some(event) = k.expected.try_get(index) {

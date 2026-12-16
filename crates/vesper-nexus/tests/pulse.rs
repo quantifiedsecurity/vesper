@@ -17,13 +17,15 @@ mod native_journal {
     use super::*;
     use vesper_nexus::SimPulseFault;
     use vesper_nexus::interpreter::{
-        BAD_VERSION, BOUNDS, CONFIG, INVALID_JOURNAL, JOURNAL_DISPATCH, JOURNAL_FINISH,
-        JOURNAL_MISMATCH, JOURNAL_SPAWN, JOURNAL_TASK_RUNNING, JOURNAL_YIELD, JournalStep, OK,
-        PREEMPTED, PluginEvent, PluginHost, PluginRequest, wasm_admit, wasm_cancel, wasm_destroy,
-        wasm_host, wasm_inspect_replay, wasm_instantiate, wasm_play_journal, wasm_progress,
-        wasm_record_journal,
+        BAD_VERSION, BOUNDS, CONFIG, INVALID_JOURNAL, JOURNAL_CANCEL_REQUESTED,
+        JOURNAL_CLOCK_ADVANCE, JOURNAL_DISPATCH, JOURNAL_FINISH, JOURNAL_IO_CANCELLED,
+        JOURNAL_IO_COMPLETED, JOURNAL_IO_ERROR, JOURNAL_IO_SUCCESS, JOURNAL_MISMATCH,
+        JOURNAL_SLEEP, JOURNAL_SPAWN, JOURNAL_SUBMIT_IO, JOURNAL_TASK_RUNNING,
+        JOURNAL_TIMER_ELAPSED, JOURNAL_YIELD, JournalStep, OK, PREEMPTED, PluginEvent, PluginHost,
+        PluginRequest, wasm_admit, wasm_cancel, wasm_destroy, wasm_host, wasm_inspect_replay,
+        wasm_instantiate, wasm_play_journal, wasm_progress, wasm_record_journal,
     };
-    use vesper_simpulse::Error;
+    use vesper_simpulse::{Error, IoResult, Simulator};
 
     const SLOTS: u64 = 4;
     const EMPTY: PluginEvent = PluginEvent {
@@ -83,6 +85,9 @@ mod native_journal {
             expected_task: 0,
             expected_at_ns: 0,
             expected_round: 0,
+            expected_completion: 0,
+            expected_result_kind: 0,
+            expected_result_value: 0,
         }
     }
 
@@ -94,7 +99,53 @@ mod native_journal {
             }
             TraceEvent::Yield { task, at_ns } => (JOURNAL_YIELD, task.get(), *at_ns, 0),
             TraceEvent::Finish { task, at_ns } => (JOURNAL_FINISH, task.get(), *at_ns, 0),
-            other => panic!("{other:?}"),
+            TraceEvent::Sleep {
+                task, deadline_ns, ..
+            } => (JOURNAL_SLEEP, task.get(), *deadline_ns, 0),
+            TraceEvent::ClockAdvance { from_ns, to_ns } => {
+                (JOURNAL_CLOCK_ADVANCE, 0, *from_ns, *to_ns)
+            }
+            TraceEvent::SubmitIo {
+                task, scheduled, ..
+            } => (
+                JOURNAL_SUBMIT_IO,
+                task.get(),
+                scheduled.map_or(0, |(time, _)| time),
+                u64::from(scheduled.is_some()),
+            ),
+            TraceEvent::TimerElapsed { task, at_ns, .. } => {
+                (JOURNAL_TIMER_ELAPSED, task.get(), *at_ns, 0)
+            }
+            TraceEvent::IoCompleted { task, at_ns, .. } => {
+                (JOURNAL_IO_COMPLETED, task.get(), *at_ns, 0)
+            }
+            TraceEvent::CancelRequested { task, at_ns } => {
+                (JOURNAL_CANCEL_REQUESTED, task.get(), *at_ns, 0)
+            }
+        }
+    }
+
+    fn completion_fields(event: &TraceEvent) -> (u64, u64, u64) {
+        let (completion, result) = match event {
+            TraceEvent::SubmitIo {
+                completion,
+                scheduled,
+                ..
+            } => (completion, scheduled.map(|(_, result)| result)),
+            TraceEvent::IoCompleted {
+                completion, result, ..
+            } => (completion, Some(*result)),
+            TraceEvent::Sleep { completion, .. } | TraceEvent::TimerElapsed { completion, .. } => {
+                (completion, None)
+            }
+            _ => return (0, 0, 0),
+        };
+        let id = completion.get();
+        match result {
+            None => (id, 0, 0),
+            Some(IoResult::Success { bytes }) => (id, JOURNAL_IO_SUCCESS, bytes),
+            Some(IoResult::Error { code }) => (id, JOURNAL_IO_ERROR, i64::from(code) as u64),
+            Some(IoResult::Cancelled) => (id, JOURNAL_IO_CANCELLED, 0),
         }
     }
 
@@ -135,6 +186,14 @@ mod native_journal {
                             step.expected_round
                         ),
                         fields(expected)
+                    );
+                    assert_eq!(
+                        (
+                            step.expected_completion,
+                            step.expected_result_kind,
+                            step.expected_result_value
+                        ),
+                        completion_fields(expected)
                     );
                 }
             }
@@ -247,6 +306,108 @@ mod native_journal {
     }
 
     #[test]
+    fn simulator_events_report_exact_replay_mismatches_and_unconsumed_tails() {
+        let mut sim = Simulator::new(5);
+        let id = sim.spawn(()).unwrap();
+        let token = sim.next_task().unwrap().unwrap();
+        sim.sleep(token, 77).unwrap();
+        for result in [
+            IoResult::Success { bytes: u64::MAX },
+            IoResult::Error { code: i32::MIN },
+            IoResult::Error { code: i32::MAX },
+            IoResult::Cancelled,
+        ] {
+            let token = sim.next_task().unwrap().unwrap();
+            sim.schedule_io(token, 42, result).unwrap();
+        }
+        let token = sim.next_task().unwrap().unwrap();
+        let pending = sim.park_io(token).unwrap();
+        sim.request_cancel(id).unwrap();
+        sim.complete_io(pending, IoResult::Error { code: -5 })
+            .unwrap();
+        let token = sim.next_task().unwrap().unwrap();
+        sim.finish(token).unwrap();
+
+        let jobs = [(71, scenario::HAPPY, 0, BUDGET)];
+        // Nexus can reproduce the initial spawn and dispatch, then it
+        // finishes instead of sleeping. The replay cursor must not advance.
+        inspect(&jobs, sim.journal());
+        let mut recorder = SimPulseScheduler::new(5);
+        run_with(&jobs, &mut recorder);
+        let mut tail = recorder.journal().clone();
+        tail.events.extend(sim.journal().events.iter().cloned());
+        assert!(inspect(&jobs, &tail).iter().all(|s| s.code == OK));
+        for event in &sim.journal().events {
+            if matches!(
+                event,
+                TraceEvent::Spawn { .. } | TraceEvent::Dispatch { .. } | TraceEvent::Finish { .. }
+            ) {
+                continue;
+            }
+            let mut changed = recorder.journal().clone();
+            *changed.events.last_mut().unwrap() = event.clone();
+            let steps = inspect(&jobs, &changed);
+            assert!(
+                steps
+                    .iter()
+                    .any(|step| step.code == JOURNAL_MISMATCH && step.kind == JOURNAL_FINISH)
+            );
+        }
+    }
+
+    #[test]
+    fn noncanonical_optional_fields_follow_the_simulator() {
+        let jobs = [(71, scenario::HAPPY, 0, BUDGET)];
+        for event in [
+            r#"{"SubmitIo":{"task":1,"completion":1}}"#,
+            r#"{"IoCompleted":{"task":1,"completion":1,"at_ns":1,"result":{"Cancelled":null}}}"#,
+        ] {
+            let json = format!(r#"{{"version":1,"seed":0,"events":[{event}]}}"#);
+            let journal = Journal::from_json(&json).unwrap();
+            let expected = inspect(&jobs, &journal);
+            let (mut host, requests) = prepare(&jobs);
+            let mut steps = vec![blank_step(); expected.len()];
+            let report =
+                wasm_inspect_replay(&mut host, json.as_bytes(), &mut [EMPTY], &mut steps).unwrap();
+            assert_eq!(report.steps as usize, steps.len());
+            assert_eq!(steps, expected);
+            for r in requests {
+                wasm_destroy(&mut host, r.id).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_completion_events_preserve_the_ready_queue() {
+        let (mut host, _) = prepare(&SPINS);
+        let initial = wasm_progress(&host);
+        for event in [
+            r#"{"Sleep":{"task":1,"completion":1,"at_ns":1}}"#,
+            r#"{"TimerElapsed":{"task":1,"at_ns":1}}"#,
+            r#"{"ClockAdvance":{"from_ns":1,"to_ns":2,"task":1}}"#,
+            r#"{"SubmitIo":{"task":1,"completion":1,"scheduled":[0]}}"#,
+            r#"{"SubmitIo":{"task":1,"completion":1,"scheduled":[0,{"Error":{"code":-2147483649}}]}}"#,
+            r#"{"SubmitIo":{"task":1,"completion":1,"scheduled":[0,{"Success":{"bytes":-1}}]}}"#,
+            r#"{"SubmitIo":{"task":1,"completion":1,"unknown":null}}"#,
+            r#"{"IoCompleted":{"task":1,"completion":1,"at_ns":1,"result":{"Error":{"code":2147483648}}}}"#,
+            r#"{"IoCompleted":{"task":1,"completion":1,"at_ns":1,"result":{"Error":{"code":-0}}}}"#,
+            r#"{"IoCompleted":{"task":1,"completion":1,"at_ns":1,"result":{"Error":{"code":-1.0}}}}"#,
+            r#"{"IoCompleted":{"task":1,"completion":1,"at_ns":1,"result":{"Error":{"code":-2e1}}}}"#,
+            r#"{"IoCompleted":{"task":1,"completion":1,"at_ns":1,"result":"Unknown"}}"#,
+            r#"{"CancelRequested":{"task":1,"at_ns":1,"at_ns":2}}"#,
+        ] {
+            let json = format!(r#"{{"version":1,"seed":0,"events":[{event}]}}"#);
+            assert!(Journal::from_json(&json).is_err(), "{json}");
+            assert_eq!(
+                wasm_play_journal(&mut host, json.as_bytes(), &mut []),
+                Err(INVALID_JOURNAL),
+                "{json}"
+            );
+            assert_eq!(wasm_progress(&host), initial);
+        }
+    }
+
+    #[test]
     fn short_inspection_buffers_keep_the_prefix_and_leave_dispatch_unchanged() {
         let mut recorder = SimPulseScheduler::new(42);
         let expected = run_with(&JOBS, &mut recorder);
@@ -350,6 +511,7 @@ mod native_journal {
             "{}",
             r#"{"version":1,"version":1,"events":[]}"#,
             r#"{"version":1,"seed":-1,"events":[]}"#,
+            r#"{"version":4294967296,"seed":0,"events":[]}"#,
             r#"{"version":1,"seed":18446744073709551616,"events":[]}"#,
             r#"{"version":1,"seed":0,"events":[{"Spawn":{"at_ns":0}}]}"#,
             r#"{"version":1,"seed":0,"events":[{"Dispatch":{"at_ns":0,"task":1}}]}"#,

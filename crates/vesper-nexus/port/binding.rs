@@ -142,10 +142,10 @@ impl Abi for JournalRun {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct JournalStep { pub kind: u64, pub code: u64, pub job: u64, pub tenant: u64, pub task: u64, pub round: u64, pub index: u64, pub expected: bool, pub expected_kind: u64, pub expected_task: u64, pub expected_at_ns: u64, pub expected_round: u64 }
+pub struct JournalStep { pub kind: u64, pub code: u64, pub job: u64, pub tenant: u64, pub task: u64, pub round: u64, pub index: u64, pub expected: bool, pub expected_kind: u64, pub expected_task: u64, pub expected_at_ns: u64, pub expected_round: u64, pub expected_completion: u64, pub expected_result_kind: u64, pub expected_result_value: u64 }
 
 impl Abi for JournalStep {
-    const WORDS: usize = 12;
+    const WORDS: usize = 15;
     fn put(&self, out: &mut [u64]) {
         Abi::put(&self.kind, &mut out[0..]);
         Abi::put(&self.code, &mut out[1..]);
@@ -159,9 +159,12 @@ impl Abi for JournalStep {
         Abi::put(&self.expected_task, &mut out[9..]);
         Abi::put(&self.expected_at_ns, &mut out[10..]);
         Abi::put(&self.expected_round, &mut out[11..]);
+        Abi::put(&self.expected_completion, &mut out[12..]);
+        Abi::put(&self.expected_result_kind, &mut out[13..]);
+        Abi::put(&self.expected_result_value, &mut out[14..]);
     }
     fn get(words: &[u64]) -> Self {
-        JournalStep { kind: Abi::get(&words[0..]), code: Abi::get(&words[1..]), job: Abi::get(&words[2..]), tenant: Abi::get(&words[3..]), task: Abi::get(&words[4..]), round: Abi::get(&words[5..]), index: Abi::get(&words[6..]), expected: Abi::get(&words[7..]), expected_kind: Abi::get(&words[8..]), expected_task: Abi::get(&words[9..]), expected_at_ns: Abi::get(&words[10..]), expected_round: Abi::get(&words[11..]) }
+        JournalStep { kind: Abi::get(&words[0..]), code: Abi::get(&words[1..]), job: Abi::get(&words[2..]), tenant: Abi::get(&words[3..]), task: Abi::get(&words[4..]), round: Abi::get(&words[5..]), index: Abi::get(&words[6..]), expected: Abi::get(&words[7..]), expected_kind: Abi::get(&words[8..]), expected_task: Abi::get(&words[9..]), expected_at_ns: Abi::get(&words[10..]), expected_round: Abi::get(&words[11..]), expected_completion: Abi::get(&words[12..]), expected_result_kind: Abi::get(&words[13..]), expected_result_value: Abi::get(&words[14..]) }
     }
 }
 
@@ -3374,7 +3377,7 @@ pub mod repr {
         pub unconsumed: u64,
     }
 
-    /// Mirror of the Vesper copy struct `JournalStep` (12 words).
+    /// Mirror of the Vesper copy struct `JournalStep` (15 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct JournalStep {
@@ -3390,6 +3393,9 @@ pub mod repr {
         pub expected_task: u64,
         pub expected_at_ns: u64,
         pub expected_round: u64,
+        pub expected_completion: u64,
+        pub expected_result_kind: u64,
+        pub expected_result_value: u64,
     }
 
     /// Mirror of the Vesper copy struct `KvRun` (8 words).
@@ -4018,7 +4024,7 @@ impl repr::JournalRun {
 
 // The mirror of `JournalStep` has exactly the Vesper layout.
 const _: () = {
-    assert!(core::mem::size_of::<repr::JournalStep>() == 12 * 8);
+    assert!(core::mem::size_of::<repr::JournalStep>() == 15 * 8);
     assert!(core::mem::align_of::<repr::JournalStep>() == 8);
     assert!(core::mem::offset_of!(repr::JournalStep, kind) == 0 * 8);
     assert!(core::mem::offset_of!(repr::JournalStep, code) == 1 * 8);
@@ -4032,18 +4038,21 @@ const _: () = {
     assert!(core::mem::offset_of!(repr::JournalStep, expected_task) == 9 * 8);
     assert!(core::mem::offset_of!(repr::JournalStep, expected_at_ns) == 10 * 8);
     assert!(core::mem::offset_of!(repr::JournalStep, expected_round) == 11 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, expected_completion) == 12 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, expected_result_kind) == 13 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, expected_result_value) == 14 * 8);
 };
 
-// SAFETY: `repr::JournalStep` is `#[repr(C)]`, 12 words, eight-byte aligned
+// SAFETY: `repr::JournalStep` is `#[repr(C)]`, 15 words, eight-byte aligned
 // (asserted above), and every field is a word cell or a mirror.
 unsafe impl vesper_port_abi::Mirror for repr::JournalStep {
-    const WORDS: usize = 12;
+    const WORDS: usize = 15;
 }
 
 impl repr::JournalStep {
     /// The mirror of a Rust value.
     pub fn from_value(value: &JournalStep) -> Self {
-        let mut words = [0u64; 12];
+        let mut words = [0u64; 15];
         Abi::put(value, &mut words);
         vesper_port_abi::mirror_from_words(&words)
     }
@@ -5157,7 +5166,7 @@ const _: () = assert!(<HandleRun as Abi>::WORDS == 6);
 const _: () = assert!(<HostExit as Abi>::WORDS == 7);
 const _: () = assert!(<JournalInspection as Abi>::WORDS == 5);
 const _: () = assert!(<JournalRun as Abi>::WORDS == 3);
-const _: () = assert!(<JournalStep as Abi>::WORDS == 12);
+const _: () = assert!(<JournalStep as Abi>::WORDS == 15);
 const _: () = assert!(<KvRun as Abi>::WORDS == 8);
 const _: () = assert!(<PluginCall as Abi>::WORDS == 6);
 const _: () = assert!(<PluginEvent as Abi>::WORDS == 6);
