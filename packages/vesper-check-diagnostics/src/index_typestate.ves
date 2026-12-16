@@ -66,6 +66,8 @@ const PASS_INOUT: u8 = 1;
 
 // Expression, statement and pattern kinds the AST numbers but does not export.
 const EX_ASSIGN_KIND: u8 = 12;
+const EX_MATCH_KIND: u8 = 14;
+const EX_LOOP_KIND: u8 = 17;
 const EX_FOR_KIND: u8 = 18;
 // Expressions that leave a loop body or the function early.
 const EX_TRY_KIND: u8 = 9;
@@ -869,6 +871,10 @@ fn visit(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id: u32) {
         branches(in a, in states, inout w, e);
     } else if e.kind == EX_FOR_KIND {
         repeat(in a, in states, inout w, e);
+    } else if e.kind == EX_MATCH_KIND {
+        arms(in a, in states, inout w, e);
+    } else if e.kind == EX_LOOP_KIND {
+        while_loop(in a, in states, inout w, e);
     }
 }
 
@@ -923,6 +929,116 @@ fn branches(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
         return;
     }
     w.firsts = then_end;
+}
+
+fn copy_of(in x: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut copy = ChunkSeq::new[u64]();
+    for i in 0..x.len() {
+        copy.push(u64_at(in x, i));
+    }
+    copy
+}
+
+// Whether a pattern binds a name a followed local has.
+fn pattern_binds_followed(in a: Ast, in w: Walk, pat: u32) -> bool {
+    let arm = pat_at(in a, pat);
+    for i in 0..a.pats.len() {
+        let p = pat_at(in a, n32(i));
+        if p.kind == PAT_BIND && tracked(in w, p.a) && p.start >= arm.start && p.end <= arm.end {
+            return true;
+        }
+    }
+    false
+}
+
+// `match`: every arm starts from the state before the match and all of them
+// must end in the same state.
+fn arms(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
+    visit(in a, in states, inout w, e.a);
+    let before = snapshot(in w);
+    let n = before.len();
+    let count = list_len(in a, e.b) / PAIR_WORDS;
+    if count == 0 {
+        unsupported(inout w);
+        return;
+    }
+    let mut first = ChunkSeq::new[u64]();
+    for i in 0..count {
+        w.firsts = copy_of(in before);
+        if pattern_binds_followed(in a, in w, list_at(in a, e.b, wrapping_mul(i, PAIR_WORDS))) {
+            unsupported(inout w);
+            return;
+        }
+        let mut body = list_at(in a, e.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1));
+        // A guarded arm is lowered to `if guard { body } else { () }`, the
+        // empty else standing for falling through to the next arm: the
+        // selected body is what ends the arm, and a guard that touches a
+        // followed local would change the state the later arms start in.
+        let arm = expr_at(in a, body);
+        if arm.kind == EX_IF && arm.c != none() {
+            let fallback = expr_at(in a, arm.c);
+            if fallback.kind == EX_TUPLE && fallback.start == fallback.end {
+                if mentions_followed(in a, in w, arm.a) {
+                    unsupported(inout w);
+                    return;
+                }
+                body = arm.b;
+            }
+        }
+        visit(in a, in states, inout w, body);
+        if w.status != STATUS_OK {
+            return;
+        }
+        let end = snapshot(in w);
+        if i == 0 {
+            first = end;
+        } else if !same_states(in w, in first, in end, n) {
+            unsupported(inout w);
+            return;
+        }
+    }
+    w.firsts = first;
+}
+
+// `while c { body }` is `loop { if c { body } else { break } }`: the body must
+// end in the state the loop began in, and the loop ends in the state after the
+// condition. Any other `loop` is not followed.
+fn while_loop(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
+    if e.a == none() {
+        return;
+    }
+    let guard = expr_at(in a, e.a);
+    if guard.kind != EX_IF || guard.c == none() {
+        return;
+    }
+    let exit = expr_at(in a, guard.c);
+    if exit.kind != EX_BREAK_KIND || exit.a != none() {
+        return;
+    }
+    let before = snapshot(in w);
+    let n = before.len();
+    // A `break` in the condition would leave the loop in a state the join
+    // does not see.
+    if mentions_followed(in a, in w, guard.a) && leaves_early(in a, guard.a) {
+        unsupported(inout w);
+        return;
+    }
+    visit(in a, in states, inout w, guard.a);
+    let at_exit = snapshot(in w);
+    if mentions_followed(in a, in w, guard.b) && leaves_early(in a, guard.b) {
+        unsupported(inout w);
+        return;
+    }
+    visit(in a, in states, inout w, guard.b);
+    if w.status != STATUS_OK {
+        return;
+    }
+    let after = snapshot(in w);
+    if !same_states(in w, in before, in after, n) {
+        unsupported(inout w);
+        return;
+    }
+    w.firsts = at_exit;
 }
 
 // `for`: the body may run any number of times, so it must end in the state it

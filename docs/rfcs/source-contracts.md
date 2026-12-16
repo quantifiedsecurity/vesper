@@ -264,11 +264,14 @@ in its declared post state (its pre state when it has no `~>`), else E1597 at
 the parameter, and a body that may return early (`?`, `return`) is not
 followed. A body that moves nothing is a primitive transition and its signature
 is what states it: an index is ghost, and the manuscript does not say how it
-relates to runtime fields, so nothing ties `@n` to `pkts`. Straight-line code is followed, plus `if` (both arms must end
-in the same state, an absent `else` ends in the state before) and `for` (the
-body must end in the state it began in and may not `break`, `continue`, `?` or
-`return`). A mention of the local anywhere the walk does not account for (a
-`match`, a `while` or `loop`, a closure, a bare use, a
+relates to runtime fields, so nothing ties `@n` to `pkts`. Straight-line code
+is followed, plus `if` and `match` (every arm starts from the state before and
+all must end in the same state; an absent `else` ends in the state before),
+`for` and `while` (the body must end in the state it began in and may not
+`break`, `continue`, `?` or `return`; a `while` ends in the state after its
+condition). A mention of the local anywhere the walk does not account for (a
+`loop` that is not a `while`, a `match` arm that rebinds the local, a closure,
+a bare use, a
 return), a stateful type written anywhere but a
 parameter or a `let` annotation, or an argument that is not a term the walk can
 add, leaves the module undecided and it declines as it did before. Once the

@@ -641,3 +641,106 @@ fn a_return_inside_a_closure_does_not_leave_the_function() {
     );
     accept(&source);
 }
+
+#[test]
+fn match_arms_join_when_their_states_agree() {
+    let both = joined(
+        "    match c {
+        1 => bump(inout s),
+        _ => bump(inout s),
+    }
+    at_one(inout s);",
+    );
+    accept(&both);
+    runs_to(&both, "11");
+    // Arms that leave the state alone, after an earlier advance.
+    let stay = joined(
+        "    bump(inout s);
+    match c {
+        1 => keep(inout s),
+        2 => keep(inout s),
+        _ => {},
+    }
+    at_one(inout s);",
+    );
+    accept(&stay);
+    runs_to(&stay, "111");
+}
+
+#[test]
+fn match_arms_that_disagree_are_not_accepted() {
+    not_accepted(&joined(
+        "    match c {
+        1 => bump(inout s),
+        _ => keep(inout s),
+    }
+    at_one(inout s);",
+    ));
+}
+
+#[test]
+fn guarded_match_arms_join_on_their_bodies() {
+    // The synthetic empty else of a guard is a fall-through, not an exit.
+    let guarded = joined(
+        "    let flag = true;
+    match c {
+        1 if flag => bump(inout s),
+        _ => bump(inout s),
+    }
+    at_one(inout s);",
+    );
+    accept(&guarded);
+    runs_to(&guarded, "11");
+    // A guard that touches the followed local would change what later arms see.
+    not_accepted(&joined(
+        "    match c {
+        1 if { bump(inout s); true } => keep(inout s),
+        _ => keep(inout s),
+    }
+    at_one(inout s);",
+    ));
+}
+
+#[test]
+fn a_break_in_a_while_condition_is_not_followed() {
+    // `c == 1` leaves the loop before `bump` ran; the exit state is not the
+    // one after the condition.
+    not_accepted(&format!(
+        "{JOINS}fn reset[@slot: u32, @n: u32](inout s: Stats[@slot, @n] ~> Stats[@slot, @0]) {{
+    s.pkts = 0;
+}}
+fn main() -> u64 {{
+    let mut s: Stats[@7, @0] = Stats {{ pkts: 0 }};
+    let c: u64 = 1;
+    while {{ if c == 1 {{ break; }} bump(inout s); true }} {{
+        reset(inout s);
+    }}
+    at_one(inout s);
+    s.pkts
+}}
+"
+    ));
+}
+
+#[test]
+fn a_while_loop_joins_when_its_body_keeps_the_state() {
+    let source = joined(
+        "    bump(inout s);
+    let mut i: u64 = 0;
+    while i < 3 {
+        keep(inout s);
+        i = i +% 1;
+    }
+    at_one(inout s);",
+    );
+    accept(&source);
+    runs_to(&source, "311");
+    // Each pass would find a different state.
+    not_accepted(&joined(
+        "    let mut i: u64 = 0;
+    while i < 3 {
+        bump(inout s);
+        i = i +% 1;
+    }",
+    ));
+}
