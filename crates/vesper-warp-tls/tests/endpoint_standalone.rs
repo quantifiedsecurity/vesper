@@ -63,7 +63,18 @@ fn flight(
     panic!("did not reach {goal:?}");
 }
 
-fn exchange(cipher: Cipher) {
+const CLIENT_CA: &[u8] = include_bytes!("../../vesper-chorus/tests/fixtures/pki/chorus-ca.der");
+const CLIENT_CERT: &[u8] = include_bytes!("../../vesper-chorus/tests/fixtures/pki/node0.der");
+const CLIENT_KEY: &[u8] = include_bytes!("../../vesper-chorus/tests/fixtures/pki/node0.key.der");
+const CLIENT_NAME: &[u8] = b"node0.chorus.test";
+
+fn store(root: &[u8]) -> tls::TrustStore {
+    let mut trust = tls::TrustStore::new(false);
+    assert!(trust.anchor(root));
+    trust
+}
+
+fn exchange(cipher: Cipher, mutual: bool) {
     let mut client =
         QuicTls::client_with_cipher(cipher, HOST, ALPN, &parameters(false), &mut Vec::new())
             .unwrap();
@@ -91,16 +102,29 @@ fn exchange(cipher: Cipher) {
     );
     let mut chain = tls::ServerChain::new();
     assert!(chain.add(LEAF).unwrap());
-    tls::channel_accept(
-        &mut right,
-        &mut server,
-        ALPN,
-        &parameters(true),
-        &chain,
-        ServerSignature::EcdsaP256,
-        KEY,
-    )
-    .unwrap();
+    if mutual {
+        tls::channel_accept_mutual(
+            &mut right,
+            &mut server,
+            ALPN,
+            &parameters(true),
+            &chain,
+            ServerSignature::EcdsaP256,
+            KEY,
+        )
+        .unwrap();
+    } else {
+        tls::channel_accept(
+            &mut right,
+            &mut server,
+            ALPN,
+            &parameters(true),
+            &chain,
+            ServerSignature::EcdsaP256,
+            KEY,
+        )
+        .unwrap();
+    }
     flight(
         &mut right,
         &server,
@@ -109,15 +133,46 @@ fn exchange(cipher: Cipher) {
         &mut now,
         Progress::VerifyServer,
     );
-    tls::channel_verify(&mut left, &mut client, ROOT, NOW_SECS).unwrap();
+    if mutual {
+        let mut proof = tls::ServerChain::new();
+        assert!(proof.add(CLIENT_CERT).unwrap());
+        tls::channel_verify_mutual(
+            &mut left,
+            &mut client,
+            &store(ROOT),
+            NOW_SECS,
+            &proof,
+            ServerSignature::EcdsaP256,
+            CLIENT_KEY,
+        )
+        .unwrap();
+    } else {
+        tls::channel_verify(&mut left, &mut client, ROOT, NOW_SECS).unwrap();
+    }
     flight(
         &mut left,
         &client,
         &mut right,
         &mut server,
         &mut now,
-        Progress::ChannelDone,
+        if mutual {
+            Progress::VerifyClient
+        } else {
+            Progress::ChannelDone
+        },
     );
+    if mutual {
+        tls::channel_verify_client(
+            &mut right,
+            &mut server,
+            &store(CLIENT_CA),
+            CLIENT_NAME,
+            NOW_SECS,
+            now,
+        )
+        .unwrap();
+        assert_eq!(server.peer_certificate(0), CLIENT_CERT);
+    }
     assert_eq!(client.peer_certificate(0), LEAF);
 
     let mut local = client.one_rtt(KEY_ID, RETIRE_NS).unwrap();
@@ -147,7 +202,13 @@ fn standalone_handshake_recovers_loss_and_confirms_each_cipher() {
         Cipher::Aes256Gcm,
         Cipher::ChaCha20Poly1305,
     ] {
-        exchange(cipher);
-        assert_eq!(tls::live_allocations(), baseline, "{cipher:?}");
+        for mutual in [false, true] {
+            exchange(cipher, mutual);
+            assert_eq!(
+                tls::live_allocations(),
+                baseline,
+                "{cipher:?}, mutual {mutual}"
+            );
+        }
     }
 }
