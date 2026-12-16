@@ -1,34 +1,39 @@
-// Runtime clock primitives. A feedback step observes exactly the previous
-// iteration's payload. Its signature requires a closed, copy function.
+// Runtime clock primitives. A feedback step observes the previous iteration's
+// payload (copy or affine). Its signature requires a closed, copy function.
 use self::{
     Ast, ExprNode, FnNode, ItemNode, ParamNode, PatNode, expr_at, list_len, list_at, none, type_at,
-    pat_at, EX_BLOCK, type_name, EX_CALL, EX_UNARY, EX_NAME, EX_FIELD, LATER_TYPE_NAME,
-    GHOST_ARG_OPERATOR, GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR, GHOST_DECL_NAME
+    pat_at, EX_BLOCK, type_name, EX_CALL, EX_UNARY, EX_NAME, EX_FIELD, TYPE_NAMED, TYPE_TUPLE,
+    TYPE_FUNCTION, FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, LATER_TYPE_NAME,
+    CLOCK_BOUND_TYPE_NAME, GHOST_ARG_OPERATOR, GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR,
+    GHOST_DECL_NAME
 };
 use self::contracts::{spells, clock_bound, named, singleton, Problem, Reason, failure};
 use self::generators::{
-    EX_INDEX, EX_CLOSURE, EX_STRUCT, FN_ITEM, NO_AST_MODE, EX_MATCH, EX_FOR, EX_HANDLE, STMT_LET,
-    collect_pattern_bindings
+    EX_INDEX, EX_CLOSURE, EX_STRUCT, FN_ITEM, AFFINE_AST_MODE, NO_AST_MODE, EX_MATCH, EX_FOR,
+    EX_HANDLE, STMT_LET, collect_pattern_bindings
 };
 use self::generator_types::{COPY_AST_MODE, generator_local_mode};
 use self::lower::{lower_source};
 use self::merge::{copy_function_into};
-use @vesper/check-data::util::{n32, w, u32_at};
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{n32, w, u32_at, inc};
 use @vesper-std/arena::{idx_from_raw};
 
 pub const PAYLOAD: Str = "$delayed";
 const DELAY: Str = "delay";
 const FORCE: Str = "force_tick";
 const FIX: Str = "guarded_fix";
+const FIX_SINK_TEMPLATE: Str = "guarded_fix_sink";
 const MAKE: Str = "$clock_delay";
 const OPEN: Str = "$clock_force_tick";
 const DRIVE: Str = "$clock_guarded_fix";
+const DRIVE_SINK: Str = "$clock_guarded_fix_sink";
 const DRIVER_PARAMETERS: u64 = 3;
 const STEP: u64 = 2;
 const WRAP_ADD: Str = "wrapping_add";
 const WRAP_MUL: Str = "wrapping_mul";
 const WRAP_SUB: Str = "wrapping_sub";
-const OPERATIONS: Str = "fn delay[k: clock, T: mod affine](sink value: T) -> Later[k, T] { Payload { inner: value } }\nfn force_tick[k: clock, T: mod affine](sink previous: Later[k, T]) -> T { previous.inner }\nfn guarded_fix[k: clock, T: mod copy](seed: T, ticks: u64, step: copy fn(Later[k, T]) -> T) -> T {\n    let mut state_value = seed;\n    for i in 0..ticks {\n        let previous: Later[k, T] = Payload { inner: state_value };\n        state_value = step(previous);\n    }\n    state_value\n}";
+const OPERATIONS: Str = "fn delay[k: clock, T: mod affine](sink value: T) -> Later[k, T] { Payload { inner: value } }\nfn force_tick[k: clock, T: mod affine](sink previous: Later[k, T]) -> T { previous.inner }\nfn guarded_fix[k: clock, T: mod copy](seed: T, ticks: u64, step: copy fn(Later[k, T]) -> T) -> T {\n    let mut state_value = seed;\n    for i in 0..ticks {\n        let previous: Later[k, T] = Payload { inner: state_value };\n        state_value = step(previous);\n    }\n    state_value\n}\nfn guarded_fix_sink[k: clock, T: mod affine](sink seed: T, ticks: u64, step: copy fn(sink Later[k, T]) -> T) -> T {\n    let mut state_value = seed;\n    for i in 0..ticks {\n        let previous: Later[k, T] = Payload { inner: state_value };\n        state_value = step(sink previous);\n    }\n    state_value\n}";
 
 fn internal(in a: Ast, name: u32) -> Str {
     if spells(in a, name, in DELAY) {
@@ -39,6 +44,14 @@ fn internal(in a: Ast, name: u32) -> Str {
         DRIVE
     } else {
         ""
+    }
+}
+
+fn template_internal(in a: Ast, name: u32) -> Str {
+    if spells(in a, name, in FIX_SINK_TEMPLATE) {
+        DRIVE_SINK
+    } else {
+        internal(in a, name)
     }
 }
 
@@ -77,6 +90,95 @@ fn ghost(in a: Ast, f: FnNode, call: ExprNode) -> bool {
         }
     }
     false
+}
+
+fn type_mentions_symbol(in a: Ast, id: u32, symbol: u32) -> bool {
+    if id == none() {
+        return false;
+    }
+    let ty = type_at(in a, id);
+    if ty.kind == TYPE_NAMED {
+        if ty.a == symbol {
+            return true;
+        }
+        for i in 0..list_len(in a, ty.b) {
+            if type_mentions_symbol(in a, list_at(in a, ty.b, i), symbol) {
+                return true;
+            }
+        }
+    } else if ty.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, ty.a) {
+            if type_mentions_symbol(in a, list_at(in a, ty.a, i), symbol) {
+                return true;
+            }
+        }
+    } else if ty.kind == TYPE_FUNCTION {
+        for i in 0..(list_len(in a, ty.a) / FUNCTION_PARAM_WORDS) {
+            let pos = i *% FUNCTION_PARAM_WORDS +% FUNCTION_PARAM_TYPE;
+            if type_mentions_symbol(in a, list_at(in a, ty.a, pos), symbol) {
+                return true;
+            }
+        }
+        if type_mentions_symbol(in a, ty.b, symbol) {
+            return true;
+        }
+    }
+    false
+}
+
+// At `@0`, forcing `Later[k, T]` is sound iff `k: clock` is universally
+// quantified on `f` and absent from every ambient assumption in scope.
+fn fresh_ghost_clock(in a: Ast, f: FnNode, call: ExprNode, clock: u32) -> bool {
+    if !clock_bound(in a, f.name, clock) {
+        return false;
+    }
+    for i in 0..list_len(in a, f.params) {
+        let Option::Some(param) = a.params.at(w(list_at(in a, f.params, i))) else {
+            return false;
+        };
+        if type_mentions_symbol(in a, param.ty, clock) {
+            return false;
+        }
+    }
+    for i in 0..a.impls.len() {
+        if let Option::Some(imp) = a.impls.at(i) {
+            for j in 0..list_len(in a, imp.methods) {
+                if let Option::Some(method) = a.fns.at(w(list_at(in a, imp.methods, j))) {
+                    if method.name == f.name
+                        && method.start == f.start
+                        && type_mentions_symbol(in a, imp.ty, clock)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..a.m_bounds.len() {
+        if let Option::Some(b) = a.bounds.at(w(u32_at(in a.m_bounds, i))) {
+            if b.owner == f.name && b.param == clock {
+                if let Option::Some(tr) = a.trait_refs.at(w(b.trait_ref)) {
+                    if !spells(in a, tr.name, in CLOCK_BOUND_TYPE_NAME) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if e.kind == EX_CLOSURE && encloses(e, call) {
+            for j in 0..list_len(in a, e.a) {
+                let Option::Some(param) = a.params.at(w(list_at(in a, e.a, j))) else {
+                    return false;
+                };
+                if type_mentions_symbol(in a, param.ty, clock) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn parameter_named(in a: Ast, params: u32, name: u32) -> bool {
@@ -229,38 +331,44 @@ fn dependencies(in a: Ast, body: ExprNode, inout state: ChunkSeq[u8]) -> bool {
 const VISITING: u8 = 1;
 const COMPLETE: u8 = 2;
 
-fn step_ok(in a: Ast, f: FnNode, call: ExprNode, clock: u32) -> bool {
+fn step_driver_name(in a: Ast, f: FnNode, call: ExprNode, clock: u32) -> Option[Str] {
     if list_len(in a, call.c) != DRIVER_PARAMETERS {
-        return false;
+        return Option::None;
     }
-    let Option::Some(arg) = a.args.at(w(list_at(in a, call.c, STEP))) else {
-        return false;
-    };
+    let arg = a.args.at(w(list_at(in a, call.c, STEP)))?;
     let closure = expr_at(in a, arg.expr);
     if closure.kind != EX_CLOSURE || list_len(in a, closure.a) != 1 {
-        return false;
+        return Option::None;
     }
     let mode = wrapping_u8(w(closure.b));
-    let Option::Some(row) = a.effects.at(w(closure.d)) else {
-        return false;
-    };
+    let row = a.effects.at(w(closure.d))?;
     if (mode != COPY_AST_MODE && mode != NO_AST_MODE) || row.instances != 0 || row.tail != none() {
-        return false;
+        return Option::None;
     }
-    let Option::Some(previous) = a.params.at(w(list_at(in a, closure.a, 0))) else {
-        return false;
-    };
+    let previous = a.params.at(w(list_at(in a, closure.a, 0)))?;
     let ty = type_at(in a, previous.ty);
     if !spells(in a, ty.a, in LATER_TYPE_NAME)
+        || list_len(in a, ty.b) < inc(1)
         || type_name(in a, list_at(in a, ty.b, 0)) != clock
-        || generator_local_mode(in a, f.generics, list_at(in a, ty.b, 1)) != COPY_AST_MODE
     {
-        return false;
+        return Option::None;
     }
+    let payload_mode = generator_local_mode(in a, f.generics, list_at(in a, ty.b, 1));
+    let driver = if previous.pass == TyPass::Sink {
+        if payload_mode != COPY_AST_MODE && payload_mode != AFFINE_AST_MODE {
+            return Option::None;
+        }
+        DRIVE_SINK
+    } else if previous.pass == TyPass::In {
+        if payload_mode != COPY_AST_MODE {
+            return Option::None;
+        }
+        DRIVE
+    } else {
+        return Option::None;
+    };
     for i in 0..list_len(in a, f.params) {
-        let Option::Some(p) = a.params.at(w(list_at(in a, f.params, i))) else {
-            return false;
-        };
+        let p = a.params.at(w(list_at(in a, f.params, i)))?;
         if p.name == previous.name
             || generator_local_mode(in a, f.generics, p.ty) == COPY_AST_MODE
         {
@@ -273,13 +381,17 @@ fn step_ok(in a: Ast, f: FnNode, call: ExprNode, clock: u32) -> bool {
                 && read.start >= closure.start
                 && read.end <= closure.end
             {
-                return false;
+                return Option::None;
             }
         }
     }
     let mut state = ChunkSeq::new[u8]();
     state.resize(a.fns.len(), 0);
-    dependencies(in a, expr_at(in a, closure.e), inout state)
+    if dependencies(in a, expr_at(in a, closure.e), inout state) {
+        Option::Some(driver)
+    } else {
+        Option::None
+    }
 }
 
 fn install(inout a: Ast, base: u32) {
@@ -291,7 +403,7 @@ fn install(inout a: Ast, base: u32) {
     let params = a.params.len();
     for i in 0..templates.ast.fns.len() {
         if let Option::Some(source) = templates.ast.fns.at(i) {
-            let name = internal(in templates.ast, source.name);
+            let name = template_internal(in templates.ast, source.name);
             if let Option::Some(op) = a.names.lookup(in name) {
                 let node = copy_function_into(inout a, in templates.ast, n32(i));
                 if let Option::Some(f) = a.fns.at(w(node)) {
@@ -361,7 +473,7 @@ pub fn clock_calls(inout a: Ast) -> Option[Problem] {
         if target.kind != EX_NAME || clock.kind != EX_NAME {
             continue;
         }
-        let name = internal(in a, target.a);
+        let mut name = internal(in a, target.a);
         if name == "" {
             continue;
         }
@@ -371,11 +483,19 @@ pub fn clock_calls(inout a: Ast) -> Option[Problem] {
         if !clock_bound(in a, f.name, clock.a) {
             return failure(Reason::OperationClock, op.start, op.end);
         }
-        if name != MAKE && ghost(in a, f, call) {
+        if name != MAKE
+            && ghost(in a, f, call)
+            && (name != OPEN || !fresh_ghost_clock(in a, f, call, clock.a))
+        {
             return failure(Reason::GhostForce, call.start, call.end);
         }
-        if name == DRIVE && !step_ok(in a, f, call, clock.a) {
-            return failure(Reason::Step, call.start, call.end);
+        if name == DRIVE {
+            match step_driver_name(in a, f, call, clock.a) {
+                Option::Some(chosen) => {
+                    name = chosen;
+                },
+                Option::None => return failure(Reason::Step, call.start, call.end),
+            }
         }
         op.kind = EX_NAME;
         op.a = a.names.intern(in name).id();

@@ -132,6 +132,67 @@ theorem smaller_exact_cost_is_not_compatible :
 theorem equality_cannot_weaken_to_bound :
     ¬ Compatible (.atMost 100) (.exact 100) := by simp [Compatible]
 
+
+-- Bounded countdown recursion: `n` nested recursive step frames around a base case.
+def countdownProgram (n frameBytes : Nat) (stepWork base : Program) : Program :=
+  match n with
+  | 0 => .frame frameBytes base
+  | k + 1 => .frame frameBytes (.seq stepWork (countdownProgram k frameBytes stepWork base))
+
+def countdownStackBound (n frameBytes : Nat) (stepWork base : Program) : Nat :=
+  (n + 1) * frameBytes + max (stackBound stepWork) (stackBound base)
+
+theorem countdown_stack_bound_sound (n frameBytes : Nat) (stepWork base : Program)
+    (input : Input) :
+    stack (countdownProgram n frameBytes stepWork base) input ≤
+      countdownStackBound n frameBytes stepWork base := by
+  induction n with
+  | zero =>
+      simp only [countdownProgram, countdownStackBound, Nat.zero_add, Nat.one_mul, stack]
+      have hbase := stack_bound_sound base input
+      have hmax : stackBound base ≤ max (stackBound stepWork) (stackBound base) :=
+        Nat.le_max_right _ _
+      exact Nat.add_le_add_left (Nat.le_trans hbase hmax) frameBytes
+  | succ k ih =>
+      simp only [countdownProgram, countdownStackBound, stack]
+      have hstep := stack_bound_sound stepWork input
+      have hstep_max : stack stepWork input ≤ max (stackBound stepWork) (stackBound base) :=
+        Nat.le_trans hstep (Nat.le_max_left _ _)
+      have hrec : max (stack stepWork input)
+          (stack (countdownProgram k frameBytes stepWork base) input) ≤
+          (k + 1) * frameBytes + max (stackBound stepWork) (stackBound base) := by
+        apply Nat.max_le.mpr
+        constructor
+        · exact Nat.le_trans hstep_max (Nat.le_add_left _ _)
+        · exact ih
+      calc
+        frameBytes + max (stack stepWork input)
+            (stack (countdownProgram k frameBytes stepWork base) input)
+          ≤ frameBytes + ((k + 1) * frameBytes + max (stackBound stepWork) (stackBound base)) :=
+            Nat.add_le_add_left hrec frameBytes
+        _ = (k + 1 + 1) * frameBytes + max (stackBound stepWork) (stackBound base) := by
+            rw [Nat.succ_mul, Nat.add_comm ((k + 1) * frameBytes) frameBytes, Nat.add_assoc]
+
+theorem countdown_exact_time (n frameBytes stepCost baseCost : Nat) (stepWork base : Program)
+    (hstep : exactTime stepWork = some stepCost) (hbase : exactTime base = some baseCost) :
+    exactTime (countdownProgram n frameBytes stepWork base) =
+      some (n * stepCost + baseCost) := by
+  induction n with
+  | zero => simp [countdownProgram, exactTime, hbase]
+  | succ k ih =>
+      simp [countdownProgram, exactTime, hstep, ih, Nat.succ_mul, Nat.add_assoc,
+        Nat.add_comm stepCost (k * stepCost)]
+
+theorem countdown_exact_noninterference (n frameBytes stepCost baseCost : Nat)
+    (stepWork base : Program) (hstep : exactTime stepWork = some stepCost)
+    (hbase : exactTime base = some baseCost) (first second : Input) :
+    time (countdownProgram n frameBytes stepWork base) first =
+      time (countdownProgram n frameBytes stepWork base) second :=
+  exact_time_noninterference (countdownProgram n frameBytes stepWork base)
+    (n * stepCost + baseCost)
+    (countdown_exact_time n frameBytes stepCost baseCost stepWork base hstep hbase)
+    first second
+
 end Vesper.ResourceGrades
 
 #print axioms Vesper.ResourceGrades.stack_bound_sound
@@ -145,3 +206,6 @@ end Vesper.ResourceGrades
 #print axioms Vesper.ResourceGrades.compatible_contract_preserves_callers
 #print axioms Vesper.ResourceGrades.smaller_exact_cost_is_not_compatible
 #print axioms Vesper.ResourceGrades.equality_cannot_weaken_to_bound
+#print axioms Vesper.ResourceGrades.countdown_stack_bound_sound
+#print axioms Vesper.ResourceGrades.countdown_exact_time
+#print axioms Vesper.ResourceGrades.countdown_exact_noninterference

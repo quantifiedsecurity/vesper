@@ -47,6 +47,10 @@
 // tests/self_host_check_atomics_input.rs the atomics checks' diagnostics to
 // Rust's (`atomics_from_source` and its mutants).
 
+use @vesper/ast::contracts::{
+    elaborate as elaborate_contracts, ensure_emit_effect, has_contracts, needs_emit_effect,
+    problem_code, problem_message
+};
 use @vesper/ast::lower::{lower_source, source_may_name_upper};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/ast::{
@@ -887,7 +891,35 @@ pub fn editor_lens_of(in source: Str, in a: Ast, inout code: u64) -> Option[Edit
 // kept with its diagnostics. Declines, with the code in `code`, where the
 // world checks after errors decline (`error_world_rows`): a tensor program, a
 // collection diagnostic, a skipped function or a type left unknown.
+fn prepare_contracts_and_emit(in a: Ast) -> Option[Ast] {
+    let mut scratch = String::new();
+    let mut prepared = ast_clone_in_heap(in a, inout scratch);
+    if needs_emit_effect(in prepared) {
+        ensure_emit_effect(inout prepared);
+    }
+    if has_contracts(in prepared) {
+        if elaborate_contracts(inout prepared).is_some() {
+            return Option::None;
+        }
+    }
+    Option::Some(prepared)
+}
+
 pub fn editor_lens_partial_of(in source: Str, in a: Ast, inout code: u64) -> Option[EditorLens] {
+    if has_contracts(in a) || needs_emit_effect(in a) {
+        let prepared = match prepare_contracts_and_emit(in a) {
+            Option::Some(m) => m,
+            Option::None => {
+                code = DECLINED_WORLD;
+                return Option::None;
+            },
+        };
+        return editor_lens_partial_prepared(in source, in prepared, inout code);
+    }
+    editor_lens_partial_prepared(in source, in a, inout code)
+}
+
+fn editor_lens_partial_prepared(in source: Str, in a: Ast, inout code: u64) -> Option[EditorLens] {
     match elaborate_module(in a) {
         TensorStage::NoTensors => (),
         TensorStage::TensorLowered(_lowered) => {
@@ -1171,6 +1203,17 @@ fn typed_lowering_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed
 
 // The package builder shares the proof used by the single-source checker.
 pub fn lower_fission(inout a: Ast, inout err: ChunkSeq[u8]) -> bool {
+    if needs_emit_effect(in a) {
+        ensure_emit_effect(inout a);
+    }
+    if has_contracts(in a) {
+        if let Option::Some(problem) = elaborate_contracts(inout a) {
+            err.extend(in problem_code(problem.reason).as_bytes());
+            err.push(b' ');
+            err.extend(in problem_message(problem.reason).as_bytes());
+            return false;
+        }
+    }
     match elaborate_native(in a) {
         Fission::FissionOrdinary => true,
         Fission::FissionChecked(module) => {
@@ -1188,6 +1231,25 @@ pub fn lower_fission(inout a: Ast, inout err: ChunkSeq[u8]) -> bool {
 
 // `typed_of`, for a module whose generators were lowered when `generators`.
 fn typed_of_kind(in source: Str, in a: Ast, generators: bool, inout code: u64) -> Option[Typed] {
+    if has_contracts(in a) || needs_emit_effect(in a) {
+        let prepared = match prepare_contracts_and_emit(in a) {
+            Option::Some(m) => m,
+            Option::None => {
+                code = DECLINED_WORLD;
+                return Option::None;
+            },
+        };
+        return typed_of_prepared(in source, in prepared, generators, inout code);
+    }
+    typed_of_prepared(in source, in a, generators, inout code)
+}
+
+fn typed_of_prepared(
+    in source: Str,
+    in a: Ast,
+    generators: bool,
+    inout code: u64
+) -> Option[Typed] {
     match elaborate(in a, source.len(), false) {
         Fission::FissionOrdinary => typed_expanded(in source, in a, generators, inout code),
         Fission::FissionChecked(module) =>
@@ -2277,6 +2339,18 @@ pub fn post_checks_of(in source: Str, in a: Ast) -> CheckedFields {
 // The post-checks over the module `a` as given (`post_checks_of` has rewritten
 // its `?` on `Option` already when Rust would).
 fn post_checks_ast(in source: Str, in a: Ast) -> CheckedFields {
+    if has_contracts(in a) || needs_emit_effect(in a) {
+        let prepared = match prepare_contracts_and_emit(in a) {
+            Option::Some(m) => m,
+            Option::None => return post_declined_code(DECLINED_WORLD),
+        };
+        let mut code = PRODUCED;
+        let t = match typed_of_prepared(in source, in prepared, false, inout code) {
+            Option::Some(t) => t,
+            Option::None => return post_declined_code(code),
+        };
+        return post_checks_typed(in source, in prepared, in prepared, sink t, false);
+    }
     let mut code = PRODUCED;
     let t = match typed_of(in source, in a, inout code) {
         Option::Some(t) => t,
@@ -3554,6 +3628,15 @@ fn optimizer_types_kind(
     generators: bool,
     wasm: bool
 ) -> Option[OptimizerTypes] {
+    let mut ast = ast;
+    if needs_emit_effect(in ast) {
+        ensure_emit_effect(inout ast);
+    }
+    if has_contracts(in ast) {
+        if elaborate_contracts(inout ast).is_some() {
+            return Option::None;
+        }
+    }
     let mut code = PRODUCED;
     if has_modal(in ast) {
         match checked_fields_of_deferred(in source, in ast) {

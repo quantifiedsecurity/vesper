@@ -95,6 +95,55 @@ theorem state_only_congruence_insufficient :
   have impossible : (0 : Nat) = 1 := (certificate 0 1 True.intro).1
   cases impossible
 
+
+-- Concrete record-representation quotient: `ListRepr { length, capacity }`
+-- modulo observable length equality, certifying length observation, element push,
+-- and hidden capacity reservation while refuting raw capacity observation.
+structure ListRepr where
+  length : Nat
+  capacity : Nat
+  deriving DecidableEq, Repr
+
+def sameLength (a b : ListRepr) : Prop := a.length = b.length
+
+abbrev QuotientList := Quot sameLength
+
+def observeListLength (repr : ListRepr) : Nat := repr.length
+
+theorem observe_list_length_respects : Respects sameLength observeListLength := by
+  intro a b related
+  exact related
+
+def publicListLength : QuotientList → Nat :=
+  publicObserve sameLength observeListLength observe_list_length_respects
+
+def pushOneRepr (repr : ListRepr) : Nat × ListRepr :=
+  (repr.length + 1, { length := repr.length + 1, capacity := max (repr.length + 1) repr.capacity })
+
+theorem push_one_respects : StepRespects sameLength pushOneRepr := by
+  intro a b related
+  simp [pushOneRepr, sameLength, related]
+
+def publicPushOne : QuotientList → Nat × QuotientList :=
+  publicStep sameLength pushOneRepr push_one_respects
+
+def reserveDoubleRepr (repr : ListRepr) : Unit × ListRepr :=
+  ((), { length := repr.length, capacity := repr.capacity * 2 })
+
+theorem reserve_double_respects : StepRespects sameLength reserveDoubleRepr := by
+  intro a b related
+  exact ⟨rfl, related⟩
+
+def publicReserveDouble : QuotientList → Unit × QuotientList :=
+  publicStep sameLength reserveDoubleRepr reserve_double_respects
+
+theorem list_capacity_observer_rejected :
+    ¬ Respects sameLength (fun repr : ListRepr => repr.capacity) := by
+  intro certificate
+  have related : sameLength ⟨2, 4⟩ ⟨2, 8⟩ := rfl
+  have impossible : (4 : Nat) = 8 := certificate ⟨2, 4⟩ ⟨2, 8⟩ related
+  cases impossible
+
 end Vesper.ClockQuotientSafety
 
 #print axioms Vesper.ClockQuotientSafety.force_clock_closed
@@ -107,3 +156,7 @@ end Vesper.ClockQuotientSafety
 #print axioms Vesper.ClockQuotientSafety.step_independent_of_representative
 #print axioms Vesper.ClockQuotientSafety.representation_observer_rejected
 #print axioms Vesper.ClockQuotientSafety.state_only_congruence_insufficient
+#print axioms Vesper.ClockQuotientSafety.observe_list_length_respects
+#print axioms Vesper.ClockQuotientSafety.push_one_respects
+#print axioms Vesper.ClockQuotientSafety.reserve_double_respects
+#print axioms Vesper.ClockQuotientSafety.list_capacity_observer_rejected

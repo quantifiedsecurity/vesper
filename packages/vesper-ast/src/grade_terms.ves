@@ -2,8 +2,8 @@
 // slopes are an immutable range in the inference arena. Ordering by parameter
 // position is independent of the symbols used by callers and callees.
 use self::{
-    Ast, ParamNode, list_len, list_at, expr_at, lit_at, type_name, EX_NAME, EX_BINARY, EX_LITERAL,
-    LIT_INT
+    Ast, ParamNode, list_len, list_at, expr_at, lit_at, type_name, none, EX_NAME, EX_BINARY,
+    EX_LITERAL, LIT_INT
 };
 use self::contracts::{spells};
 use self::lower::{integer_fold_bounds};
@@ -14,11 +14,29 @@ use @vesper-std/intern::{symbol_from_id};
 pub const MAX_DEPTH: u64 = 64;
 const MAX_NODES: u64 = 4096;
 const MAX_GRADE: u64 = 18446744073709551615;
+const ADD_OP: Str = "+";
+const SUB_OP: Str = "-";
+const MUL_OP: Str = "*";
 
-// A lexical receiver maps to its effect. A value maps to none().
+// A lexical receiver maps to its effect. A value maps to none(), and an
+// immutable scalar binding may carry its proven affine cost term.
 pub copy struct Binding {
     name: u32,
-    effect: u32
+    effect: u32,
+    has_term: bool,
+    value: Cost
+}
+
+pub fn effect_binding(name: u32, effect: u32) -> Binding {
+    Binding { name, effect, has_term: false, value: constant(0) }
+}
+
+pub fn local_binding(name: u32) -> Binding {
+    Binding { name, effect: none(), has_term: false, value: constant(0) }
+}
+
+pub fn term_binding(name: u32, value: Cost) -> Binding {
+    Binding { name, effect: none(), has_term: true, value }
 }
 
 pub struct Proof {
@@ -206,7 +224,14 @@ pub fn peak(in a: Ast, in p: Proof, params: u32, x: Cost) -> Option[u64] {
     excess(in a, in p, params, x, constant(0))
 }
 
-pub fn term(in a: Ast, inout p: Proof, params: u32, id: u32, depth: u64) -> Option[Cost] {
+pub fn term_in_scope(
+    in a: Ast,
+    inout p: Proof,
+    params: u32,
+    first_binding: u64,
+    id: u32,
+    depth: u64
+) -> Option[Cost] {
     if depth >= MAX_DEPTH {
         return Option::None;
     }
@@ -217,6 +242,17 @@ pub fn term(in a: Ast, inout p: Proof, params: u32, id: u32, depth: u64) -> Opti
             return Option::Some(constant(value.bits));
         }
     } else if e.kind == EX_NAME {
+        let mut index = p.bindings.len();
+        while index > first_binding {
+            index = index -% 1;
+            let local = p.bindings.try_get(index)?;
+            if local.name == e.a {
+                if local.effect == none() && local.has_term {
+                    return Option::Some(local.value);
+                }
+                return Option::None;
+            }
+        }
         for i in 0..list_len(in a, params) {
             let param = a.params.at(w(list_at(in a, params, i)))?;
             if param.name == e.a && maximum(in a, param).is_some() {
@@ -224,13 +260,13 @@ pub fn term(in a: Ast, inout p: Proof, params: u32, id: u32, depth: u64) -> Opti
             }
         }
     } else if e.kind == EX_BINARY {
-        let x = term(in a, inout p, params, e.b, inc(depth))?;
-        let y = term(in a, inout p, params, e.c, inc(depth))?;
-        let v = if spells(in a, e.a, in "+") {
+        let x = term_in_scope(in a, inout p, params, first_binding, e.b, inc(depth))?;
+        let y = term_in_scope(in a, inout p, params, first_binding, e.c, inc(depth))?;
+        let v = if spells(in a, e.a, in ADD_OP) {
             add(inout p, x, y)?
-        } else if spells(in a, e.a, in "-") {
+        } else if spells(in a, e.a, in SUB_OP) {
             minus(inout p, x, y)?
-        } else if spells(in a, e.a, in "*") {
+        } else if spells(in a, e.a, in MUL_OP) {
             multiply(inout p, x, y)?
         } else {
             return Option::None;
@@ -239,4 +275,9 @@ pub fn term(in a: Ast, inout p: Proof, params: u32, id: u32, depth: u64) -> Opti
         return Option::Some(v);
     }
     Option::None
+}
+
+pub fn term(in a: Ast, inout p: Proof, params: u32, id: u32, depth: u64) -> Option[Cost] {
+    let top = p.bindings.len();
+    term_in_scope(in a, inout p, params, top, id, depth)
 }

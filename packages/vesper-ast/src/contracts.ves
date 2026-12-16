@@ -2,10 +2,11 @@
 // ordinary effect arity, nominal type inference and ownership checking.
 use self::{
     Ast, AdtNode, FieldNode, VariantNode, GenericNode, ItemNode, FnNode, ImplNode, TypeNode,
-    ExprNode, ListRef, list_at, list_len, expr_at, lit_at, type_at, type_name, none,
-    CLOCK_BOUND_TYPE_NAME, QUOTIENT_TYPE_NAME, LATER_TYPE_NAME, EXACT_EFFECT_GRADE_NAME,
-    BOUNDED_EFFECT_GRADE_NAME, EQUALITY_EFFECT_GRADE_NAME, TYPE_NAMED, TYPE_TUPLE, EX_BLOCK,
-    EX_NAME, EX_FIELD, EX_IF, TYPE_FUNCTION, FUNCTION_PARAM_TYPE, FUNCTION_PARAM_WORDS
+    EffectDeclNode, ExprNode, ListRef, ParamNode, list_at, list_len, expr_at, lit_at, type_at,
+    type_name, none, CLOCK_BOUND_TYPE_NAME, QUOTIENT_TYPE_NAME, LATER_TYPE_NAME,
+    EXACT_EFFECT_GRADE_NAME, BOUNDED_EFFECT_GRADE_NAME, EQUALITY_EFFECT_GRADE_NAME, TYPE_NAMED,
+    TYPE_TUPLE, EX_BLOCK, EX_NAME, EX_FIELD, EX_IF, TYPE_FUNCTION, FUNCTION_PARAM_TYPE,
+    FUNCTION_PARAM_WORDS
 };
 use self::generators::{
     ADT_ITEM, AFFINE_AST_MODE, LINEAR_AST_MODE, NO_AST_MODE, EX_STRUCT, STMT_LET, EX_CLOSURE
@@ -13,7 +14,9 @@ use self::generators::{
 use self::generator_types::{COPY_AST_MODE, generator_local_mode};
 use self::resource_grades::{grades};
 use self::clock_ops::{clock_calls, scope, PAYLOAD};
-use self::quotient_proofs::{equivalence, respects};
+use self::lower::{lower_source};
+use self::merge::{append_items};
+use self::quotient_proofs::{equivalence, respects, is_quotient_param};
 use @vesper/check-data::util::{n32, w, u32_at};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
@@ -390,7 +393,7 @@ fn quotients(inout a: Ast) -> Option[Problem] {
                     }
                 }
             }
-            if proofs != 1 || !respects(in a, projection, f, f.body, false) {
+            if proofs != 1 || !respects(in a, projection, name, repr, f, f.body, false) {
                 return failure(Reason::QuotientOperation, f.start, f.end);
             }
             for k in 0..a.exprs.len() {
@@ -401,7 +404,7 @@ fn quotients(inout a: Ast) -> Option[Problem] {
                     && spells(in a, e.b, in REPR_FIELD)
                 {
                     let receiver = expr_at(in a, e.a);
-                    if receiver.kind == EX_NAME && spells(in a, receiver.a, in RECEIVER) {
+                    if receiver.kind == EX_NAME && is_quotient_param(in a, f, name, receiver.a) {
                         e.b = field;
                         a.exprs.set(idx_from_raw[ExprNode](n32(k)), e);
                     }
@@ -457,11 +460,28 @@ fn has_clocks(in a: Ast) -> bool {
         || a.names.lookup(in LATER_TYPE_NAME).is_some()
 }
 
+// The name `elaborate` interns once it has accepted a module. No source can
+// spell it, and it survives `ast_clone_in_heap`, so a module that an earlier
+// pass elaborated (Stage 2's `check_contracts`, the checker's prepared clone)
+// is not elaborated a second time: the clock helpers and quotient rewrites it
+// installed would fail the source checks.
+const ELABORATED_MARK: Str = "$contracts_elaborated";
+
+fn elaborated(in a: Ast) -> bool {
+    a.names.lookup(in ELABORATED_MARK).is_some()
+}
+
 pub fn has_contracts(in a: Ast) -> bool {
+    if elaborated(in a) {
+        return false;
+    }
     has_grades(in a) || has_clocks(in a) || a.names.lookup(in QUOTIENT_TYPE_NAME).is_some()
 }
 
 pub fn elaborate(inout a: Ast) -> Option[Problem] {
+    if elaborated(in a) {
+        return Option::None;
+    }
     if has_clocks(in a) {
         let problem = clocks(inout a);
         if problem.is_some() {
@@ -475,7 +495,162 @@ pub fn elaborate(inout a: Ast) -> Option[Problem] {
         }
     }
     if has_grades(in a) {
-        return grades(inout a);
+        let problem = grades(inout a);
+        if problem.is_some() {
+            return problem;
+        }
     }
+    let _ = a.names.intern(in ELABORATED_MARK);
     Option::None
+}
+
+const EMIT_EFFECT_NAME: Str = "Emit";
+const EMIT_CALL_PREFIX: Str = "Emit::";
+const EMIT_PRELUDE_SOURCE: Str = "pub linear effect Emit[T] { fn emit(sink item: T) -> (); }";
+
+fn starts_with_prefix(in text: Str, in prefix: Str) -> bool {
+    if text.len() < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if text.as_bytes().try_get(i) != prefix.as_bytes().try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn needs_emit_effect(in a: Ast) -> bool {
+    for i in 0..a.effect_decls.len() {
+        if let Option::Some(decl) = a.effect_decls.at(i) {
+            if spells(in a, decl.name, in EMIT_EFFECT_NAME) {
+                return false;
+            }
+        }
+    }
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if spells(in a, adt.name, in EMIT_EFFECT_NAME) {
+                return false;
+            }
+        }
+    }
+    for i in 0..a.traits.len() {
+        if let Option::Some(tr) = a.traits.at(i) {
+            if spells(in a, tr.name, in EMIT_EFFECT_NAME) {
+                return false;
+            }
+        }
+    }
+    for i in 0..a.effect_nodes.len() {
+        if let Option::Some(eff) = a.effect_nodes.at(i) {
+            if spells(in a, eff.name, in EMIT_EFFECT_NAME) {
+                return true;
+            }
+        }
+    }
+    let mut text = String::new();
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if e.kind == EX_NAME && e.a != none() {
+            text.clear();
+            let _ = a.names.resolve_into(symbol_from_id(e.a), inout text);
+            if starts_with_prefix(in text.as_str(), in EMIT_CALL_PREFIX) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn ensure_emit_effect(inout a: Ast) {
+    if !needs_emit_effect(in a) {
+        return;
+    }
+    let mut extra = lower_source(in EMIT_PRELUDE_SOURCE).ast;
+    for i in 0..extra.effect_decls.len() {
+        if let Option::Some(decl) = extra.effect_decls.at(i) {
+            let mut zeroed = decl;
+            zeroed.start = 0;
+            zeroed.end = 0;
+            extra.effect_decls.set(idx_from_raw[EffectDeclNode](n32(i)), zeroed);
+        }
+    }
+    for i in 0..extra.fns.len() {
+        if let Option::Some(f) = extra.fns.at(i) {
+            let mut zeroed = f;
+            zeroed.start = 0;
+            zeroed.end = 0;
+            extra.fns.set(idx_from_raw[FnNode](n32(i)), zeroed);
+        }
+    }
+    for i in 0..extra.params.len() {
+        if let Option::Some(p) = extra.params.at(i) {
+            let mut zeroed = p;
+            zeroed.start = 0;
+            zeroed.end = 0;
+            extra.params.set(idx_from_raw[ParamNode](n32(i)), zeroed);
+        }
+    }
+    append_items(inout a, in extra);
+}
+
+test {
+    fn check_ok(in src: Str) -> bool {
+        let mut a = lower_source(in src).ast;
+        ensure_emit_effect(inout a);
+        elaborate(inout a).is_none()
+    }
+
+    fn same_code(in actual: Str, in expected: Str) -> bool {
+        actual == expected
+    }
+
+    fn check_code(in src: Str, in expected: Str) -> bool {
+        let mut a = lower_source(in src).ast;
+        ensure_emit_effect(inout a);
+        match elaborate(inout a) {
+            Option::Some(p) => same_code(in problem_code(p.reason), in expected),
+            Option::None => false,
+        }
+    }
+
+    fn test_region_and_const_time_grades() -> bool {
+        let region_ok = "fn alloc() -> u64 eff [Region @ <= 5] { region r(32) { let a = r.box(1u64); let s = r.slice(2u64, 3u64, 4u64); let b = r.ref(5u64); r.get(a) +% r.get(b) +% r.len(s) } }";
+        let region_bad = "fn alloc() -> u64 eff [Region @ <= 4] { region r(32) { let a = r.box(1u64); let s = r.slice(2u64, 3u64, 4u64); let b = r.ref(5u64); r.get(a) +% r.get(b) +% r.len(s) } }";
+        let labeled_region_ok = "fn put[r: Region](v: u64) -> RegionBox[r, u64] eff [r: Region @ <= 1] { r.box(v) }\nfn run() -> u64 eff [Region @ <= 3] { region a(16) { for i in 0..3 { let _ = put[a: Region](7u64); } a.used() } }";
+        let ct_ok = "fn choose(flag: bool, x: u64, y: u64) -> u64 eff [ConstTime @ == 1] { if flag { x +% 1 } else { y -% 1 } }";
+        let ct_bad = "fn choose(flag: bool, x: u64, y: u64) -> u64 eff [ConstTime @ == 1] { if flag { x +% 1 } else { y } }";
+        let exact_rec_ok = "fn count(n: u32) -> u64 eff [Fuel @ == 3 * n + 1] { if n == 0 { 0 } else { count(n -% 1) +% 1 } }";
+        let exact_rec_bad = "fn count(n: u32) -> u64 eff [Fuel @ == 3 * n + 2] { if n == 0 { 0 } else { count(n -% 1) +% 1 } }";
+        check_ok(in region_ok)
+            && check_code(in region_bad, in "E1594")
+            && check_ok(in labeled_region_ok)
+            && check_ok(in ct_ok)
+            && check_code(in ct_bad, in "E1594")
+            && check_ok(in exact_rec_ok)
+            && check_code(in exact_rec_bad, in "E1594")
+    }
+
+    fn test_affine_guarded_fix_and_fresh_ghost_clock() -> bool {
+        let affine_fix_ok = "affine struct Ticket { n: u64 }\nfn advance(sink t: Ticket) -> Ticket { Ticket { n: t.n +% 1 } }\nfn run[k: clock]() -> u64 { let fixed = guarded_fix[k](Ticket { n: 40 }, 2, |sink p: Later[k, Ticket]| advance(force_tick[k](sink p))); fixed.n }";
+        let linear_fix_bad = "linear struct Token { n: u64 }\nfn run[k: clock](sink s: Token) -> Token { guarded_fix[k](s, 1, |sink p: Later[k, Token]| force_tick[k](sink p)) }";
+        let fresh_ghost_ok = "fn step_stream[j: clock](x: u64) -> Later[j, u64] { delay[j](x +% 1) }\nfn closed[k: clock](seed: u64) -> u64 { let ghost v: u64 = force_tick[k](step_stream[k](seed)); seed }";
+        let ambient_ghost_bad = "fn bad[k: clock](value: Later[k, u64]) -> u64 { let ghost v: u64 = force_tick[k](value); 42 }";
+        check_ok(in affine_fix_ok)
+            && check_code(in linear_fix_bad, in "E1598")
+            && check_ok(in fresh_ghost_ok)
+            && check_code(in ambient_ghost_bad, in "E1598")
+    }
+
+    fn test_struct_and_let_quotients_and_emit_grade() -> bool {
+        let struct_quot_ok = "copy struct ListRepr { length: u64, capacity: u64 }\nfn same_len(in a: ListRepr, in b: ListRepr) -> bool { a.length == b.length }\ncopy quotient ListView = repr ListRepr modulo same_len {\n    @respects pub fn empty(cap: u64) -> ListView { ListView { repr: ListRepr { length: 0, capacity: cap } } }\n    @respects pub fn len(in self) -> u64 { let n = self.repr.length; n }\n    @respects pub fn push_one(inout self) { self.repr.length = self.repr.length +% 1; }\n    @respects pub fn reserve_double(inout self) { self.repr.capacity = self.repr.capacity *% 2; }\n}";
+        let struct_quot_leak = "copy struct ListRepr { length: u64, capacity: u64 }\nfn same_len(in a: ListRepr, in b: ListRepr) -> bool { a.length == b.length }\ncopy quotient ListView = repr ListRepr modulo same_len {\n    @respects pub fn cap(in self) -> u64 { self.repr.capacity }\n}";
+        let emit_grade_ok = "fn push_two() eff [Emit[u64] @ == 2] { Emit::emit(1u64); Emit::emit(2u64); }";
+        let emit_grade_bad = "fn push_two() eff [Emit[u64] @ <= 1] { Emit::emit(1u64); Emit::emit(2u64); }";
+        check_ok(in struct_quot_ok)
+            && check_code(in struct_quot_leak, in "E1598")
+            && check_ok(in emit_grade_ok)
+            && check_code(in emit_grade_bad, in "E1594")
+    }
 }

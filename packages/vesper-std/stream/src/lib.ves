@@ -722,6 +722,53 @@ pub fn collect_emitted[T: mod affine](producer: fn() -> () eff [Emit[T]]) -> Chu
     }
 }
 
+pub fn filter_map_emitted[T, U](
+    producer: fn() -> () eff [upstream: Emit[T]],
+    sink transform: copy fn(sink T) -> Option[U],
+) eff [Emit[U]] {
+    handle upstream: Emit[T] in {
+        producer();
+    } with {
+        emit(item, resume) => {
+            if let Option::Some(mapped) = transform(sink item) {
+                Emit::emit(sink mapped);
+            }
+            resume(())
+        },
+    }
+}
+
+pub fn for_each_emitted[T](
+    producer: fn() -> () eff [Emit[T]],
+    sink consumer: copy fn(sink T) -> (),
+) {
+    handle Emit[T] in {
+        producer();
+    } with {
+        emit(item, resume) => {
+            consumer(sink item);
+            resume(())
+        },
+    }
+}
+
+pub fn chain_emitted[T](
+    first: fn() -> () eff [Emit[T]],
+    second: fn() -> () eff [Emit[T]],
+) eff [Emit[T]] {
+    first();
+    second();
+}
+
+pub fn emit_stream[T, S: Stream[T]](inout source: S) eff [Emit[T]] {
+    loop {
+        match source.next() {
+            Option::Some(item) => Emit::emit(sink item),
+            Option::None => break,
+        }
+    }
+}
+
 test {
     fn test_sources_are_fused() -> bool {
         let mut zero = empty[i64]();
@@ -902,5 +949,54 @@ test {
 
     fn test_push_filter_map_and_fold() -> bool {
         fold_emitted[i64, i64](emit_mapped, 0, add) == 42
+    }
+
+    linear struct LinearReceipt {
+        amount: i64,
+    }
+
+    fn emit_linear_receipts() eff [Emit[LinearReceipt]] {
+        Emit::emit(LinearReceipt { amount: 19 });
+        Emit::emit(LinearReceipt { amount: 23 });
+    }
+
+    fn accrue_receipt(sink acc: i64, sink receipt: LinearReceipt) -> i64 {
+        let LinearReceipt { amount } = receipt;
+        wrapping_add(acc, amount)
+    }
+
+    fn halve_even(sink item: i64) -> Option[i64] {
+        if item == 42 {
+            Option::None
+        } else {
+            Option::Some(item / 2)
+        }
+    }
+
+    fn emit_filter_mapped() eff [Emit[i64]] {
+        filter_map_emitted[i64, i64](emit_items, halve_even);
+    }
+
+    fn emit_pull_counter() eff [Emit[i64]] {
+        let mut pull = take[i64, Counter](counter(20), 2);
+        emit_stream[i64, Take[i64, Counter]](inout pull);
+    }
+
+    fn emit_chained() eff [Emit[i64]] {
+        chain_emitted[i64](emit_filter_mapped, emit_pull_counter);
+    }
+
+    fn ignore_item(sink _item: i64) {}
+
+    fn test_linear_push_and_stream_bridge() -> bool {
+        let linear_sum = fold_emitted[LinearReceipt, i64](emit_linear_receipts, 0, accrue_receipt);
+        for_each_emitted[i64](emit_filter_mapped, ignore_item);
+        let combined = collect_emitted[i64](emit_chained);
+        linear_sum == 42
+            && combined.len() == 4
+            && combined.try_get(0) == Option::Some(20)
+            && combined.try_get(1) == Option::Some(22)
+            && combined.try_get(2) == Option::Some(20)
+            && combined.try_get(3) == Option::Some(21)
     }
 }

@@ -1,29 +1,68 @@
 // An equivalence is equality after a total projection. Both operands
-// must use exactly the same projection, including its constant.
+// must use exactly the same projection, including its constant or field set.
 use self::{
-    Ast, FnNode, ExprNode, lit_at, expr_at, type_name, list_at, list_len, none, LIT_INT, LIT_BOOL,
-    EX_BLOCK, EX_LITERAL, EX_NAME, EX_FIELD, EX_BINARY, EX_UNARY, EX_TUPLE, EX_IF
+    Ast, AdtNode, VariantNode, FnNode, ExprNode, lit_at, expr_at, pat_at, type_at, type_name,
+    list_at, list_len, none, LIT_INT, LIT_BOOL, TYPE_NAMED, EX_BLOCK, EX_LITERAL, EX_NAME, EX_FIELD,
+    EX_BINARY, EX_UNARY, EX_TUPLE, EX_IF, EX_CALL
 };
 use self::contracts::{spells, REPR_FIELD, SINGLE_FIELD_WORDS, RECEIVER};
-use self::generators::{EX_STRUCT, EX_ASSIGN, STMT_LET};
+use self::generators::{EX_STRUCT, EX_ASSIGN, PAT_BIND, STMT_LET};
 use self::generator_types::{same_generator_type};
 use self::lower::{integer_fold_bounds, IntegerFoldBounds};
 use @vesper/check-data::types::{TyPass};
-use @vesper/check-data::util::{w};
+use @vesper/check-data::util::{w, n32, inc};
 use @vesper-std/intern::{symbol_from_id};
 
 const RELATION_ARITY: u64 = 2;
 const BOOL_TYPE: Str = "bool";
+const EQ_OP: Str = "==";
+const NE_OP: Str = "!=";
+const AND_OP: Str = "&&";
+const BIT_AND_OP: Str = "&";
+const BIT_OR_OP: Str = "|";
+const BIT_XOR_OP: Str = "^";
+const OR_OP: Str = "||";
+const LT_OP: Str = "<";
+const LE_OP: Str = "<=";
+const GT_OP: Str = ">";
+const GE_OP: Str = ">=";
+const NOT_OP: Str = "!";
+const REM_OP: Str = "%";
+const PLAIN_ASSIGN: Str = "=";
+const WRAP_ADD_OP: Str = "+%";
+const WRAP_SUB_OP: Str = "-%";
+const WRAP_MUL_OP: Str = "*%";
+const WRAP_ADD_FN: Str = "wrapping_add";
+const WRAP_SUB_FN: Str = "wrapping_sub";
+const WRAP_MUL_FN: Str = "wrapping_mul";
+const WIDEN_PREFIX: Str = "widen_";
+const MAX_PROJECTED_FIELDS: u64 = 64;
+
 copy enum Project {
     ProjectIdentity,
     ProjectUniversal,
     ProjectMask,
-    ProjectRemainder
+    ProjectRemainder,
+    ProjectFields
 }
 
 pub copy struct Relation {
     kind: Project,
-    operand: u64
+    operand: u64,
+    repr_adt: u32
+}
+
+copy struct LocalCert {
+    name: u32,
+    independent: bool,
+    related_repr: bool
+}
+
+copy struct ProofCtx {
+    relation: Relation,
+    quotient_name: u32,
+    repr_ty: u32,
+    func: FnNode
 }
 
 fn natural(in a: Ast, id: u32) -> Option[u64] {
@@ -45,10 +84,84 @@ fn integer(in a: Ast, ty: u32) -> Option[IntegerFoldBounds] {
     integer_fold_bounds(in text.as_str())
 }
 
+fn is_public_scalar(in a: Ast, ty: u32) -> bool {
+    integer(in a, ty).is_some() || spells(in a, type_name(in a, ty), in BOOL_TYPE)
+}
+
+fn find_struct_adt(in a: Ast, ty: u32) -> Option[(u32, AdtNode, VariantNode)] {
+    let node = type_at(in a, ty);
+    if node.kind != TYPE_NAMED || node.b != 0 {
+        return Option::None;
+    }
+    for i in 0..a.adts.len() {
+        let adt = a.adts.at(i)?;
+        if adt.name == node.a
+            && !adt.is_enum
+            && adt.generics == 0
+            && list_len(in a, adt.variants) == 1
+        {
+            let variant = a.variants.at(w(list_at(in a, adt.variants, 0)))?;
+            if variant.named && list_len(in a, variant.fields) <= MAX_PROJECTED_FIELDS {
+                return Option::Some((n32(i), adt, variant));
+            }
+        }
+    }
+    Option::None
+}
+
+fn struct_field_bit(in a: Ast, variant: VariantNode, field_name: u32) -> Option[u64] {
+    for i in 0..list_len(in a, variant.fields) {
+        let field = a.fields.at(w(list_at(in a, variant.fields, i)))?;
+        if field.name == field_name && is_public_scalar(in a, field.ty) {
+            return Option::Some(wrapping_shl_u64(1, n32(i)));
+        }
+    }
+    Option::None
+}
+
+fn field_clause_mask(
+    in a: Ast,
+    variant: VariantNode,
+    x_name: u32,
+    y_name: u32,
+    id: u32
+) -> Option[u64] {
+    let e = expr_at(in a, id);
+    if e.kind != EX_BINARY {
+        return Option::None;
+    }
+    if spells(in a, e.a, in AND_OP) {
+        let lhs = field_clause_mask(in a, variant, x_name, y_name, e.b)?;
+        let rhs = field_clause_mask(in a, variant, x_name, y_name, e.c)?;
+        return Option::Some(lhs | rhs);
+    }
+    if !spells(in a, e.a, in EQ_OP) {
+        return Option::None;
+    }
+    let lhs = expr_at(in a, e.b);
+    let rhs = expr_at(in a, e.c);
+    if lhs.kind != EX_FIELD || rhs.kind != EX_FIELD || lhs.b != rhs.b {
+        return Option::None;
+    }
+    let left_base = expr_at(in a, lhs.a);
+    let right_base = expr_at(in a, rhs.a);
+    if left_base.kind != EX_NAME || right_base.kind != EX_NAME {
+        return Option::None;
+    }
+    let paired = (left_base.a == x_name && right_base.a == y_name)
+        || (left_base.a == y_name && right_base.a == x_name);
+    if !paired {
+        return Option::None;
+    }
+    struct_field_bit(in a, variant, lhs.b)
+}
+
 fn projection(in a: Ast, id: u32) -> Option[(u32, Relation)] {
     let e = expr_at(in a, id);
     if e.kind == EX_NAME {
-        return Option::Some((e.a, Relation { kind: Project::ProjectIdentity, operand: 0 }));
+        return Option::Some(
+            (e.a, Relation { kind: Project::ProjectIdentity, operand: 0, repr_adt: none() })
+        );
     }
     if e.kind != EX_BINARY {
         return Option::None;
@@ -58,22 +171,22 @@ fn projection(in a: Ast, id: u32) -> Option[(u32, Relation)] {
         return Option::None;
     }
     let operand = natural(in a, e.c)?;
-    let kind = if spells(in a, e.a, in "&") {
+    let kind = if spells(in a, e.a, in BIT_AND_OP) {
         Project::ProjectMask
-    } else if operand != 0 && spells(in a, e.a, in "%") {
+    } else if operand != 0 && spells(in a, e.a, in REM_OP) {
         Project::ProjectRemainder
     } else {
         return Option::None;
     };
-    Option::Some((arg.a, Relation { kind, operand }))
+    Option::Some((arg.a, Relation { kind, operand, repr_adt: none() }))
 }
 
-fn tail(in a: Ast, f: FnNode) -> ExprNode {
+fn tail(in a: Ast, f: FnNode) -> (u32, ExprNode) {
     let body = expr_at(in a, f.body);
     if body.kind == EX_BLOCK && body.a == 0 {
-        expr_at(in a, body.b)
+        (body.b, expr_at(in a, body.b))
     } else {
-        body
+        (f.body, body)
     }
 }
 
@@ -102,14 +215,32 @@ pub fn equivalence(in a: Ast, relation: u32, repr: u32) -> Option[Relation] {
         {
             return Option::None;
         }
-        let e = tail(in a, f);
+        let (tail_id, e) = tail(in a, f);
         if e.kind == EX_LITERAL {
             let lit = lit_at(in a, e.a);
-            if lit.kind == LIT_BOOL && lit.bits == 1 {
-                return Option::Some(Relation { kind: Project::ProjectUniversal, operand: 0 });
+            if lit.kind == LIT_BOOL
+                && lit.bits == 1
+                && (is_public_scalar(in a, repr) || find_struct_adt(in a, repr).is_some())
+            {
+                return Option::Some(Relation {
+                    kind: Project::ProjectUniversal,
+                    operand: 0,
+                    repr_adt: none()
+                });
             }
         }
-        if e.kind != EX_BINARY || !spells(in a, e.a, in "==") {
+        if let Option::Some((adt_index, _adt, variant)) = find_struct_adt(in a, repr) {
+            if let Option::Some(mask) = field_clause_mask(in a, variant, x.name, y.name, tail_id) {
+                if mask != 0 {
+                    return Option::Some(Relation {
+                        kind: Project::ProjectFields,
+                        operand: mask,
+                        repr_adt: adt_index
+                    });
+                }
+            }
+        }
+        if e.kind != EX_BINARY || !spells(in a, e.a, in EQ_OP) {
             return Option::None;
         }
         let (left, lhs) = projection(in a, e.b)?;
@@ -127,7 +258,10 @@ pub fn equivalence(in a: Ast, relation: u32, repr: u32) -> Option[Relation] {
         }
         let bounds = integer(in a, repr)?;
         if lhs.kind == Project::ProjectIdentity
-            || (!bounds.signed && lhs.operand <= bounds.maximum)
+            || (lhs.kind == Project::ProjectMask && lhs.operand <= bounds.maximum)
+            || (lhs.kind == Project::ProjectRemainder
+                && !bounds.signed
+                && lhs.operand <= bounds.maximum)
         {
             return Option::Some(lhs);
         }
@@ -135,34 +269,153 @@ pub fn equivalence(in a: Ast, relation: u32, repr: u32) -> Option[Relation] {
     Option::None
 }
 
-fn representative(in a: Ast, e: ExprNode) -> bool {
+pub fn is_quotient_param(in a: Ast, f: FnNode, quotient_name: u32, sym: u32) -> bool {
+    if spells(in a, sym, in RECEIVER) {
+        return true;
+    }
+    for i in 0..list_len(in a, f.params) {
+        if let Option::Some(param) = a.params.at(w(list_at(in a, f.params, i))) {
+            if param.name == sym && type_name(in a, param.ty) == quotient_name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn local_cert(in locals: ChunkSeq[LocalCert], sym: u32) -> Option[LocalCert] {
+    let mut index = locals.len();
+    while index > 0 {
+        index = index -% 1;
+        if let Option::Some(cert) = locals.try_get(index) {
+            if cert.name == sym {
+                return Option::Some(cert);
+            }
+        }
+    }
+    Option::None
+}
+
+fn representative(in a: Ast, ctx: ProofCtx, e: ExprNode, in locals: ChunkSeq[LocalCert]) -> bool {
     if e.kind != EX_FIELD || !spells(in a, e.b, in REPR_FIELD) {
         return false;
     }
     let base = expr_at(in a, e.a);
-    base.kind == EX_NAME && spells(in a, base.a, in RECEIVER)
+    base.kind == EX_NAME
+        && local_cert(in locals, base.a).is_none()
+        && is_quotient_param(in a, ctx.func, ctx.quotient_name, base.a)
 }
 
-fn congruent(in a: Ast, r: Relation, op: u32) -> bool {
-    let bits = spells(in a, op, in "&") || spells(in a, op, in "|") || spells(in a, op, in "^");
-    let wrapping = spells(in a, op, in "+%")
-        || spells(in a, op, in "-%")
-        || spells(in a, op, in "*%");
+fn self_representative(in a: Ast, e: ExprNode, in locals: ChunkSeq[LocalCert]) -> bool {
+    if e.kind != EX_FIELD || !spells(in a, e.b, in REPR_FIELD) {
+        return false;
+    }
+    let base = expr_at(in a, e.a);
+    base.kind == EX_NAME
+        && local_cert(in locals, base.a).is_none()
+        && spells(in a, base.a, in RECEIVER)
+}
+
+fn repr_variant(in a: Ast, r: Relation) -> Option[(AdtNode, VariantNode)] {
+    if r.kind != Project::ProjectFields || r.repr_adt == none() {
+        return Option::None;
+    }
+    let adt = a.adts.at(w(r.repr_adt))?;
+    let variant = a.variants.at(w(list_at(in a, adt.variants, 0)))?;
+    Option::Some((adt, variant))
+}
+
+fn projected_field(in a: Ast, r: Relation, field_name: u32) -> Option[bool] {
+    let (_adt, variant) = repr_variant(in a, r)?;
+    let bit = struct_field_bit(in a, variant, field_name)?;
+    Option::Some((r.operand & bit) != 0)
+}
+
+fn has_inout_receiver(in a: Ast, f: FnNode) -> bool {
+    for i in 0..list_len(in a, f.params) {
+        if let Option::Some(param) = a.params.at(w(list_at(in a, f.params, i))) {
+            if param.pass == TyPass::Inout && spells(in a, param.name, in RECEIVER) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn starts(in text: Str, in prefix: Str) -> bool {
+    if text.len() < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if text.as_bytes().try_get(i) != prefix.as_bytes().try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn congruent_op(in a: Ast, r: Relation, op: u32) -> bool {
+    let bits = spells(in a, op, in BIT_AND_OP)
+        || spells(in a, op, in BIT_OR_OP)
+        || spells(in a, op, in BIT_XOR_OP);
+    let wrapping = spells(in a, op, in WRAP_ADD_OP)
+        || spells(in a, op, in WRAP_SUB_OP)
+        || spells(in a, op, in WRAP_MUL_OP)
+        || spells(in a, op, in WRAP_ADD_FN)
+        || spells(in a, op, in WRAP_SUB_FN)
+        || spells(in a, op, in WRAP_MUL_FN);
     let n = r.operand;
     match r.kind {
         Project::ProjectIdentity => true,
         Project::ProjectUniversal => bits || wrapping,
         Project::ProjectMask => bits || (wrapping && (n & (n +% 1)) == 0),
         Project::ProjectRemainder => wrapping && (n & (n -% 1)) == 0,
+        Project::ProjectFields => false,
     }
 }
 
-// Public observations must agree. For an inout assignment it is enough
-// to prove that the new representatives agree under the projection.
-pub fn respects(in a: Ast, r: Relation, f: FnNode, id: u32, replacement: bool) -> bool {
+fn projected_observation_term(
+    in a: Ast,
+    ctx: ProofCtx,
+    id: u32,
+    in locals: ChunkSeq[LocalCert]
+) -> bool {
+    let e = expr_at(in a, id);
+    if e.kind != EX_BINARY {
+        return false;
+    }
+    let r = ctx.relation;
+    if representative(in a, ctx, expr_at(in a, e.b), in locals) {
+        if let Option::Some(n) = natural(in a, e.c) {
+            if r.kind == Project::ProjectMask
+                && spells(in a, e.a, in BIT_AND_OP)
+                && (n & r.operand) == n
+            {
+                return true;
+            }
+            if r.kind == Project::ProjectRemainder
+                && spells(in a, e.a, in REM_OP)
+                && n == r.operand
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn respects_in(
+    in a: Ast,
+    ctx: ProofCtx,
+    id: u32,
+    replacement: bool,
+    allow_hidden: bool,
+    in locals: ChunkSeq[LocalCert]
+) -> bool {
     if id == none() {
         return false;
     }
+    let r = ctx.relation;
     if r.kind == Project::ProjectIdentity {
         return true;
     }
@@ -170,90 +423,222 @@ pub fn respects(in a: Ast, r: Relation, f: FnNode, id: u32, replacement: bool) -
     if e.kind == EX_LITERAL {
         return true;
     }
-    if representative(in a, e) {
-        return replacement;
+    if representative(in a, ctx, e, in locals) {
+        return replacement || allow_hidden;
     }
-    if e.kind == EX_NAME {
-        if spells(in a, e.a, in RECEIVER) {
+    if e.kind == EX_FIELD {
+        let base = expr_at(in a, e.a);
+        if representative(in a, ctx, base, in locals) {
+            if let Option::Some(is_projected) = projected_field(in a, r, e.b) {
+                return is_projected || allow_hidden;
+            }
             return false;
         }
-        for i in 0..list_len(in a, f.params) {
-            if let Option::Some(param) = a.params.at(w(list_at(in a, f.params, i))) {
+        return false;
+    }
+    if e.kind == EX_NAME {
+        if let Option::Some(cert) = local_cert(in locals, e.a) {
+            return allow_hidden || cert.independent || (replacement && cert.related_repr);
+        }
+        if is_quotient_param(in a, ctx.func, ctx.quotient_name, e.a) {
+            return false;
+        }
+        for i in 0..list_len(in a, ctx.func.params) {
+            if let Option::Some(param) = a.params.at(w(list_at(in a, ctx.func.params, i))) {
                 if e.a == param.name {
-                    return integer(in a, param.ty).is_some()
-                        || spells(in a, type_name(in a, param.ty), in BOOL_TYPE);
+                    return is_public_scalar(in a, param.ty)
+                        || (replacement && same_generator_type(in a, ctx.repr_ty, param.ty));
                 }
             }
         }
         return false;
     }
-    if e.kind == EX_BLOCK || e.kind == EX_TUPLE {
+    if e.kind == EX_BLOCK {
+        let mut scoped = ChunkSeq::new[LocalCert]();
+        for i in 0..locals.len() {
+            if let Option::Some(cert) = locals.try_get(i) {
+                scoped.push(cert);
+            }
+        }
         for i in 0..list_len(in a, e.a) {
-            let mut item = list_at(in a, e.a, i);
-            if e.kind == EX_BLOCK {
-                let st = match a.stmts.at(w(item)) {
-                    Option::Some(v) => v,
-                    Option::None => return false,
-                };
-                if st.kind == STMT_LET {
+            let Option::Some(st) = a.stmts.at(w(list_at(in a, e.a, i))) else {
+                return false;
+            };
+            if st.kind == STMT_LET {
+                let pat = pat_at(in a, st.pat);
+                if st.mutable
+                    || pat.kind != PAT_BIND
+                    || is_quotient_param(in a, ctx.func, ctx.quotient_name, pat.a)
+                {
                     return false;
                 }
-                item = st.value;
-            }
-            if !respects(in a, r, f, item, false) {
+                let indep = respects_in(in a, ctx, st.value, false, false, in scoped);
+                let rel = indep || respects_in(in a, ctx, st.value, true, false, in scoped);
+                let hidden_ok = rel || respects_in(in a, ctx, st.value, false, true, in scoped);
+                if !hidden_ok {
+                    return false;
+                }
+                scoped.push(LocalCert { name: pat.a, independent: indep, related_repr: rel });
+            } else if !respects_in(in a, ctx, st.value, false, false, in scoped) {
                 return false;
             }
         }
-        return e.kind == EX_TUPLE || e.b == none() || respects(in a, r, f, e.b, false);
+        return e.b == none() || respects_in(in a, ctx, e.b, replacement, allow_hidden, in scoped);
+    }
+    if e.kind == EX_TUPLE {
+        for i in 0..list_len(in a, e.a) {
+            if !respects_in(in a, ctx, list_at(in a, e.a, i), false, allow_hidden, in locals) {
+                return false;
+            }
+        }
+        return true;
     }
     if e.kind == EX_STRUCT {
+        if e.a == ctx.quotient_name {
+            return list_len(in a, e.b) == SINGLE_FIELD_WORDS
+                && spells(in a, list_at(in a, e.b, 0), in REPR_FIELD)
+                && respects_in(in a, ctx, list_at(in a, e.b, 1), true, false, in locals);
+        }
+        if replacement {
+            if let Option::Some((adt, variant)) = repr_variant(in a, r) {
+                if e.a == adt.name
+                    && list_len(in a, e.b) == list_len(in a, variant.fields) *% SINGLE_FIELD_WORDS
+                {
+                    for i in 0..(list_len(in a, e.b) / SINGLE_FIELD_WORDS) {
+                        let fname = list_at(in a, e.b, i *% SINGLE_FIELD_WORDS);
+                        let fval = list_at(in a, e.b, inc(i *% SINGLE_FIELD_WORDS));
+                        let Option::Some(is_proj) = projected_field(in a, r, fname) else {
+                            return false;
+                        };
+                        if !respects_in(in a, ctx, fval, false, !is_proj, in locals) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
         for i in 0..(list_len(in a, e.b) / SINGLE_FIELD_WORDS) {
-            let item = list_at(in a, e.b, i *% SINGLE_FIELD_WORDS +% 1);
-            if !respects(in a, r, f, item, false) {
+            let item = list_at(in a, e.b, inc(i *% SINGLE_FIELD_WORDS));
+            if !respects_in(in a, ctx, item, false, allow_hidden, in locals) {
                 return false;
             }
         }
         return true;
     }
     if e.kind == EX_IF {
-        return respects(in a, r, f, e.a, false)
-            && respects(in a, r, f, e.b, false)
-            && (e.c == none() || respects(in a, r, f, e.c, false));
+        return respects_in(in a, ctx, e.a, false, allow_hidden, in locals)
+            && respects_in(in a, ctx, e.b, replacement, allow_hidden, in locals)
+            && (e.c == none() || respects_in(in a, ctx, e.c, replacement, allow_hidden, in locals));
     }
     if e.kind == EX_UNARY {
-        return respects(in a, r, f, e.b, false);
+        if allow_hidden && !spells(in a, e.a, in NOT_OP) {
+            return false;
+        }
+        return respects_in(in a, ctx, e.b, false, allow_hidden, in locals);
+    }
+    if e.kind == EX_CALL {
+        let callee = expr_at(in a, e.a);
+        if callee.kind != EX_NAME || local_cert(in locals, callee.a).is_some() {
+            return false;
+        }
+        let mut name = String::new();
+        let _ = a.names.resolve_into(symbol_from_id(callee.a), inout name);
+        if starts(in name.as_str(), in WIDEN_PREFIX) && list_len(in a, e.c) == 1 {
+            let arg = match a.args.at(w(list_at(in a, e.c, 0))) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            return respects_in(in a, ctx, arg.expr, false, allow_hidden, in locals);
+        }
+        if (spells(in a, callee.a, in WRAP_ADD_FN)
+            || spells(in a, callee.a, in WRAP_SUB_FN)
+            || spells(in a, callee.a, in WRAP_MUL_FN))
+            && list_len(in a, e.c) == RELATION_ARITY
+        {
+            let lhs = match a.args.at(w(list_at(in a, e.c, 0))) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let rhs = match a.args.at(w(list_at(in a, e.c, 1))) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let related = replacement && congruent_op(in a, r, callee.a);
+            return respects_in(in a, ctx, lhs.expr, related, allow_hidden, in locals)
+                && respects_in(in a, ctx, rhs.expr, related, allow_hidden, in locals);
+        }
+        return false;
     }
     if e.kind == EX_ASSIGN
-        && spells(in a, e.a, in "=")
-        && representative(in a, expr_at(in a, e.b))
+        && spells(in a, e.a, in PLAIN_ASSIGN)
+        && has_inout_receiver(in a, ctx.func)
     {
-        for i in 0..list_len(in a, f.params) {
-            if let Option::Some(param) = a.params.at(w(list_at(in a, f.params, i))) {
-                if param.pass == TyPass::Inout && spells(in a, param.name, in RECEIVER) {
-                    return respects(in a, r, f, e.c, true);
-                }
+        let target = expr_at(in a, e.b);
+        if self_representative(in a, target, in locals) {
+            return respects_in(in a, ctx, e.c, true, false, in locals);
+        }
+        if target.kind == EX_FIELD
+            && self_representative(in a, expr_at(in a, target.a), in locals)
+        {
+            if let Option::Some(is_projected) = projected_field(in a, r, target.b) {
+                return respects_in(in a, ctx, e.c, false, !is_projected, in locals);
             }
         }
+        return false;
     }
     if e.kind == EX_BINARY {
-        if representative(in a, expr_at(in a, e.b)) {
-            if let Option::Some(n) = natural(in a, e.c) {
-                if r.kind == Project::ProjectMask
-                    && spells(in a, e.a, in "&")
-                    && (n & r.operand) == n
-                {
-                    return true;
-                }
-                if r.kind == Project::ProjectRemainder
-                    && spells(in a, e.a, in "%")
-                    && n == r.operand
-                {
-                    return true;
-                }
-            }
+        if projected_observation_term(in a, ctx, id, in locals) {
+            return true;
         }
-        let related = replacement && congruent(in a, r, e.a);
-        return respects(in a, r, f, e.b, related) && respects(in a, r, f, e.c, related);
+        if (spells(in a, e.a, in EQ_OP) || spells(in a, e.a, in NE_OP))
+            && projected_observation_term(in a, ctx, e.b, in locals)
+            && projected_observation_term(in a, ctx, e.c, in locals)
+        {
+            return true;
+        }
+        if allow_hidden && !total_binary_op(in a, e.a) {
+            return false;
+        }
+        let related = replacement && congruent_op(in a, r, e.a);
+        return respects_in(in a, ctx, e.b, related, allow_hidden, in locals)
+            && respects_in(in a, ctx, e.c, related, allow_hidden, in locals);
     }
     false
+}
+
+// A computation that reads hidden representation state must not be able to
+// fail: equivalent representations could otherwise differ in whether a
+// discarded value traps, which callers observe through the effect row.
+fn total_binary_op(in a: Ast, op: u32) -> bool {
+    spells(in a, op, in WRAP_ADD_OP)
+        || spells(in a, op, in WRAP_SUB_OP)
+        || spells(in a, op, in WRAP_MUL_OP)
+        || spells(in a, op, in BIT_AND_OP)
+        || spells(in a, op, in BIT_OR_OP)
+        || spells(in a, op, in BIT_XOR_OP)
+        || spells(in a, op, in EQ_OP)
+        || spells(in a, op, in NE_OP)
+        || spells(in a, op, in LT_OP)
+        || spells(in a, op, in LE_OP)
+        || spells(in a, op, in GT_OP)
+        || spells(in a, op, in GE_OP)
+        || spells(in a, op, in AND_OP)
+        || spells(in a, op, in OR_OP)
+}
+
+// Public observations must agree. For an inout assignment or quotient
+// constructor it is enough to prove that the new representatives agree.
+pub fn respects(
+    in a: Ast,
+    r: Relation,
+    quotient_name: u32,
+    repr_ty: u32,
+    f: FnNode,
+    id: u32,
+    replacement: bool
+) -> bool {
+    let ctx = ProofCtx { relation: r, quotient_name, repr_ty, func: f };
+    let locals = ChunkSeq::new[LocalCert]();
+    respects_in(in a, ctx, id, replacement, false, in locals)
 }
