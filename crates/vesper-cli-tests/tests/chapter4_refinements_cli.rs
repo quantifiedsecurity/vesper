@@ -534,3 +534,68 @@ fn literal_pattern_refinements_pin_one_value() {
         fn main() -> u8 { f(5) }",
     );
 }
+
+#[test]
+fn assigning_a_refined_field_proves_its_predicate() {
+    let body = |statements: &str| {
+        format!("{CELL} fn main() -> u8 {{ let mut c = Cell {{ a: 3, b: 0 }}; {statements} c.a }}")
+    };
+    accept(&body("c.a = 5; c.b = 200;"));
+    reject(&body("c.a = 12;"));
+    let setter = |param: &str| {
+        format!(
+            "{CELL} fn set(inout c: Cell, n: {param}) {{ c.a = n; }}
+            fn main() -> u8 {{ let mut c = Cell {{ a: 3, b: 0 }}; set(inout c, 4); c.a }}"
+        )
+    };
+    accept(&setter("u8 is 1..=9"));
+    reject(&setter("u8"));
+    // The branch is what keeps the bumped value in range.
+    accept(
+        "struct Cell { a: u8 is 1..=9, b: u8 }
+        fn bump(inout c: Cell) { if c.a < 9 { c.a = c.a +% 1; } }
+        fn main() -> u8 { let mut c = Cell { a: 3, b: 0 }; bump(inout c); c.a }",
+    );
+    reject(
+        "struct Cell { a: u8 is 1..=9, b: u8 }
+        fn bump(inout c: Cell) { c.a = c.a +% 1; }
+        fn main() -> u8 { let mut c = Cell { a: 3, b: 0 }; bump(inout c); c.a }",
+    );
+    // A nested field reached through a path.
+    let nested = |value: &str| {
+        format!(
+            "struct Pair {{ lo: {{ v: u8 | v < 10 }}, hi: u8 is 10..=20 }}
+            struct Wide {{ p: Pair, k: u8 }}
+            fn main() -> u8 {{
+                let mut w = Wide {{ p: Pair {{ lo: 2, hi: 12 }}, k: 1 }};
+                w.p.hi = {value};
+                w.p.hi
+            }}"
+        )
+    };
+    accept(&nested("15"));
+    reject(&nested("30"));
+}
+
+#[test]
+fn field_names_shared_with_a_refined_field_are_declined_on_assignment() {
+    // The place's struct is told apart by the field name alone.
+    let source = "struct Cell { a: u8 is 1..=9, b: u8 }
+        struct Other { a: u8, c: u8 }
+        fn main() -> u8 { let mut c = Cell { a: 3, b: 0 }; c.a = 5; c.a }";
+    let (ok, codes) = Source::new(source).codes();
+    assert!(
+        !ok && !codes.iter().any(|code| code == REFINEMENT),
+        "{codes:?}"
+    );
+    // A predicate on a struct-valued field also covers the fields below it.
+    let source = "struct P { n: u8 }
+        struct S { p: { v: P | v.n < 10 } }
+        fn corrupt(inout s: S) { s.p.n = 100; }
+        fn main() -> u8 { 0 }";
+    let (ok, codes) = Source::new(source).codes();
+    assert!(
+        !ok && !codes.iter().any(|code| code == REFINEMENT),
+        "{codes:?}"
+    );
+}

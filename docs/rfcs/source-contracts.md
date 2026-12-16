@@ -221,9 +221,12 @@ ones above. `refine_surface.ves` runs on a clone before the refinement gate:
 - A struct field may carry a predicate (`struct Cell { a: u8 is 1..=9, b: u8 }`
   or `{ v: u8 | v < 10 }`). The predicate is the struct's invariant: a struct
   literal proves it for each field, and a parameter, `inout` argument or call
-  result of the struct type assumes it. Assigning to a field, or passing a
-  field as an `inout` argument, still declines in a module that has a refined
-  field, because the prover does not yet know the declared type of the place.
+  result of the struct type assumes it. Assigning to a field (`c.a = n`, also
+  through a path such as `w.p.hi = n`) proves the new value against the
+  field's predicate. The prover tracks no declared type for a place, so the
+  field is found by its name: a name that several structs share, one of them
+  with a predicate, declines. Passing a field as an `inout` argument still
+  declines in a module that has a refined field.
 - An integer literal pattern (`x: u8 is 5`, `i8 is -3`) is the predicate
   `v == 5`. Boolean, constructor and or-patterns stay unsupported.
 

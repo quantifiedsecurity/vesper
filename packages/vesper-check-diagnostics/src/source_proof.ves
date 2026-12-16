@@ -1601,11 +1601,6 @@ fn assign_value(
     if root == none() {
         return unknown();
     }
-    // A field's predicate is checked where the struct is built; assigning to
-    // a field would need the declared type of the place.
-    if steps.len() != 0 && module_refines_fields(in a) {
-        return unknown();
-    }
     let first = match fr.locals.try_get(lookup(in fr.locals, root)) {
         Option::Some(l) => project(in p, l.val, in steps),
         Option::None => return unknown(),
@@ -1644,6 +1639,9 @@ fn assign_value(
             return unknown();
         }
     }
+    if !keeps_field_invariant(in a, inout p, fr.reach, in steps, value, e) {
+        return unknown();
+    }
     let renewed = update(inout p, local.val, in steps, 0, value);
     if renewed.kind == V_UNKNOWN {
         return unknown();
@@ -1656,6 +1654,88 @@ fn assign_value(
         p.dirty = true;
     }
     unit()
+}
+
+// What the declared types say about a field spelled `label`.
+enum FieldDecl {
+    // No field of that name has a predicate.
+    FieldPlain,
+    // Exactly one field has that name, with this declared type.
+    FieldDeclared(u32),
+    // Several fields share the name and one has a predicate: the place's
+    // struct is unknown, so its predicate is too.
+    FieldAmbiguous
+}
+
+fn field_decl(in a: Ast, label: u32) -> FieldDecl {
+    let mut count: u64 = 0;
+    let mut refined: u64 = 0;
+    let mut declared = none();
+    for i in 0..a.fields.len() {
+        if let Option::Some(f) = a.fields.at(i) {
+            if f.name == label {
+                count = wrapping_add(count, 1);
+                declared = f.ty;
+                if refined_type(in a, f.ty) {
+                    refined = wrapping_add(refined, 1);
+                }
+            }
+        }
+    }
+    if refined == 0 {
+        return FieldDecl::FieldPlain;
+    }
+    if count == 1 {
+        return FieldDecl::FieldDeclared(declared);
+    }
+    FieldDecl::FieldAmbiguous
+}
+
+// An assignment to a field keeps the struct's invariant: the new value
+// satisfies the field's predicate (the place's struct is told apart by the
+// field name alone, so a name that several structs share declines).
+fn keeps_field_invariant(
+    in a: Ast,
+    inout p: Prover,
+    reach: u64,
+    in steps: ChunkSeq[Step],
+    value: Val,
+    e: ExprNode
+) -> bool {
+    if steps.len() == 0 {
+        return true;
+    }
+    // A predicate on a field that holds a struct (`{ v: P | v.n < 10 }`)
+    // covers the fields below it: assigning one of them is not checked here.
+    let ancestors = wrapping_sub(steps.len(), 1);
+    for i in 0..ancestors {
+        let step = steps.try_get(i).unwrap_or(Step { label: none(), index: 0 });
+        if step.label == none() {
+            continue;
+        }
+        match field_decl(in a, step.label) {
+            FieldDecl::FieldPlain => {},
+            _ => return false,
+        }
+    }
+    let last = steps.try_get(ancestors).unwrap_or(Step { label: none(), index: 0 });
+    if last.label == none() {
+        return true;
+    }
+    let ty = match field_decl(in a, last.label) {
+        FieldDecl::FieldPlain => return true,
+        FieldDecl::FieldAmbiguous => return false,
+        FieldDecl::FieldDeclared(ty) => ty,
+    };
+    let pred = pred_of(in a, ty);
+    if pred.state == PRED_BAD {
+        return false;
+    }
+    if pred.state != PRED_OK {
+        return true;
+    }
+    let no_names = ChunkSeq::new[Local]();
+    check(in a, inout p, reach, in pred, value, in no_names, e.start, e.end)
 }
 
 fn if_value(
