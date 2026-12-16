@@ -13,6 +13,8 @@ _BINARY_COUNT = 3
 _OK = 0
 _ERROR = 1
 _DECLINED = "not yet in the Rust-free vesper"
+# exit_code reports a process killed by signal N as 128 + N.
+_SIGNAL_EXIT_FLOOR = 128
 
 def _packages(ctx, root, directory):
     cases = []
@@ -54,10 +56,19 @@ def _valid_answer(answer):
         return bool(stdout.strip()) and not stderr
     return code == _ERROR and bool(stderr.strip())
 
+def _crashed(answer):
+    return answer[0] > _SIGNAL_EXIT_FLOOR
+
 def _compare(candidate, published, rust, invalid):
-    # Report a crash or a missing answer on any side as a failing case.
-    # Still run the rest of the corpus to expose independent differences.
-    if not all([_valid_answer(answer) for answer in [candidate, published, rust]]):
+    # Report a crash or a missing answer from the candidate or Rust as a
+    # failing case. Still run the rest of the corpus to expose independent
+    # differences. A crash of the published CLI is the old reference failing,
+    # not a difference: the candidate then only has to equal Rust's answer.
+    if not all([_valid_answer(answer) for answer in [candidate, rust]]):
+        return False
+    if _crashed(published):
+        published = rust
+    elif not _valid_answer(published):
         return False
     # Existing values must agree with both references. A newly supported
     # program must produce Rust's value. A front-end refusal is never a
@@ -181,13 +192,27 @@ def _test(ctx: TaskContext) -> int:
         _compare(diagnostic, declined, (_ERROR, "", "wrong"), True),
     ]):
         fail("accepted a JIT discrepancy")
-    for broken in [(_OK, "", ""), (_OK, "42\n", "error"), (_ERROR, "", ""), (139, "", "")]:
+    crash = (139, "", "")
+    for broken in [(_OK, "", ""), (_OK, "42\n", "error"), (_ERROR, "", ""), crash]:
         if any([
             _compare(broken, broken, broken, False),
-            _compare(value, broken, value, False),
+            _compare(broken, value, value, False),
+            _compare(value, value, broken, False),
             _compare(diagnostic, diagnostic, broken, True),
         ]):
-            fail("accepted a missing answer or crashed reference")
+            fail("accepted a missing answer or crashed candidate or Rust")
+    for broken in [(_OK, "", ""), (_OK, "42\n", "error"), (_ERROR, "", "")]:
+        if _compare(value, broken, value, False):
+            fail("accepted a missing answer from the published CLI")
+    if not _compare(value, crash, value, False) or not _compare(diagnostic, crash, diagnostic, True):
+        fail("rejected a crashed published CLI that SH7 and Rust agree against")
+    if any([
+        _compare(other, crash, value, False),
+        _compare(value, crash, value, True),
+        _compare(diagnostic, crash, value, True),
+        _compare(declined, crash, value, False),
+    ]):
+        fail("accepted a JIT discrepancy beside a crashed published CLI")
     return 0
 
 test_sh7_jit = task(
