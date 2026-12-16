@@ -16,14 +16,17 @@ mod reusable {
         BATCH_ACTIVE, BORROWED, CONFIG, FINISHED, LINK_ERROR, OK, OUT_OF_FUEL, POISONED, PREEMPTED,
         PluginHost, PluginRejection, PluginRequest, REJECT_CONSUME, REJECT_DROP, REJECT_PEEK_RAW,
         REJECT_UNLEND, RESOURCE, TENANT_BUSY, UNREACHABLE, wasm_admit, wasm_call,
-        wasm_component_text, wasm_destroy, wasm_dispatch, wasm_host, wasm_instantiate,
-        wasm_instantiate_component, wasm_progress, wasm_register_component, wasm_state,
-        wasm_take_rejections,
+        wasm_component_text, wasm_destroy, wasm_dispatch, wasm_drain, wasm_host, wasm_instantiate,
+        wasm_instantiate_component, wasm_progress, wasm_register_component, wasm_run_scoped,
+        wasm_state, wasm_take_rejections,
     };
     use vesper_nexus::table::{
         TABLE_STATUS_ACTIVE_BORROWS, TABLE_STATUS_INVALID_HANDLE, TABLE_STATUS_UNAUTHORIZED,
     };
     use vesper_nexus::{CompiledComponent, PluginInstance};
+
+    const RETURN_LEND: &str = "(return (call $lend (local.get $h)))";
+    const SPIN_WITH_LEND: &str = "(drop (call $lend (local.get $h))) (loop $forever (br $forever))";
 
     struct Hosts {
         engine: NexusEngine,
@@ -160,6 +163,166 @@ mod reusable {
     }
 
     #[test]
+    fn drain_matches_wasmtime_teardown_and_preserves_the_registry() {
+        let mut hosts = Hosts::new(BLOB_PLUGIN, 2);
+        let mut a = hosts.instantiate(A, FUEL);
+        let mut b = hosts.instantiate(B, FUEL);
+        hosts.run(&mut a, scenario::LEAK_LEND, 13);
+        let raw = hosts.run(&mut b, scenario::LEAK_RAW, 15);
+        hosts.run(&mut a, scenario::PEEK_RAW, raw);
+        let ids = [a.instance_id(), b.instance_id()];
+        let report = wasm_drain(&mut hosts.port);
+        assert_eq!((report.status, report.slices, report.cancelled), (OK, 0, 0));
+        assert_eq!((report.instances, report.poisoned), (2, 0));
+        let mut resources = 0;
+        let mut lends = 0;
+        for guest in [a, b] {
+            let state = hosts.engine.destroy_instance(guest);
+            resources += state.reclaimed_resources as u64;
+            lends += state.reclaimed_lends as u64;
+        }
+        assert_eq!((report.resources, report.lends), (resources, lends));
+        assert_eq!((resources, lends), (2, 1));
+        let mut records = [PluginRejection::vacant()];
+        assert_eq!(wasm_take_rejections(&mut hosts.port, &mut records), 1);
+        assert_eq!(records[0].operation, REJECT_PEEK_RAW);
+        assert_eq!(records[0].status.get(), TABLE_STATUS_UNAUTHORIZED);
+        let again = wasm_drain(&mut hosts.port);
+        assert_eq!((again.instances, again.resources, again.lends), (0, 0, 0));
+        let mut next = hosts.instantiate(A, FUEL);
+        for id in ids {
+            assert_ne!(id, next.instance_id());
+            assert_eq!(wasm_state(&hosts.port, id), Err(FINISHED));
+        }
+        hosts.run(&mut next, scenario::HAPPY, 17);
+        hosts.destroy(next);
+    }
+
+    #[test]
+    fn drain_reclaims_preempted_lends_and_cancels_unstarted_jobs() {
+        use vesper_nexus::interpreter::{PluginCall, PluginEvent};
+        const QUANTUM: u64 = 100;
+        let text = BLOB_PLUGIN.replace(RETURN_LEND, SPIN_WITH_LEND);
+        let calls = [A, B].map(|tenant| PluginCall {
+            tenant,
+            scenario: scenario::LEAK_LEND.into(),
+            arg: 0,
+            budget: FUEL,
+            quantum: QUANTUM,
+            deadline: u64::MAX,
+        });
+        let mut host = wasm_host(text.as_bytes(), 2).unwrap();
+        let requests = calls.map(|job| PluginRequest {
+            id: wasm_instantiate(&mut host, job.tenant, job.budget).unwrap(),
+            scenario: job.scenario,
+            arg: job.arg,
+            quantum: job.quantum,
+            deadline: job.deadline,
+        });
+        wasm_admit(&mut host, &requests).unwrap();
+        let first = wasm_dispatch(&mut host, 0).unwrap();
+        assert_eq!(first.status, PREEMPTED);
+        let report = wasm_drain(&mut host);
+        assert_eq!(
+            (report.instances, report.cancelled, report.poisoned),
+            (2, 2, 1)
+        );
+        assert_eq!((report.resources, report.lends), (1, 1));
+        let progress = wasm_progress(&host);
+        assert_eq!(
+            (progress.remaining, progress.admitted, progress.epoch),
+            (0, 0, 0)
+        );
+        assert_eq!(wasm_admit(&mut host, &requests), Err(FINISHED));
+        let mut trace = [PluginEvent {
+            status: OK,
+            ..first
+        }];
+        let scoped = wasm_run_scoped(text.as_bytes(), 2, &calls, &mut trace);
+        assert_eq!(trace[0], first);
+        assert_eq!((scoped.status, scoped.slices), (PREEMPTED, 1));
+        assert_eq!(
+            scoped,
+            vesper_nexus::interpreter::HostExit {
+                status: PREEMPTED,
+                slices: 1,
+                ..report
+            }
+        );
+        let fresh = wasm_instantiate(&mut host, A, FUEL).unwrap();
+        assert_eq!(wasm_call(&mut host, fresh, scenario::HAPPY, 9).status, OK);
+        wasm_destroy(&mut host, fresh).unwrap();
+    }
+
+    #[test]
+    fn scoped_batch_reclaims_on_trap_and_partial_admission() {
+        use vesper_nexus::interpreter::{PluginCall, PluginEvent};
+        let mut calls = [A, B].map(|tenant| PluginCall {
+            tenant,
+            scenario: scenario::LEAK_LEND.into(),
+            arg: 0,
+            budget: FUEL,
+            quantum: FUEL,
+            deadline: u64::MAX,
+        });
+        let untouched = PluginEvent {
+            job: 0,
+            tenant: 0,
+            slice: 0,
+            status: FINISHED,
+            consumed: 0,
+            value: 0,
+        };
+        let mut trace = [untouched; 3];
+        let bytes = wat::parse_str(BLOB_PLUGIN).unwrap();
+        for (guest, status) in [(CTOR_THEN_TRAP, UNREACHABLE), (CTOR_NO_RUN, LINK_ERROR)] {
+            let exit = wasm_run_scoped(guest.as_bytes(), 2, &calls, &mut trace);
+            assert_eq!((exit.status, exit.slices, exit.instances), (status, 0, 0));
+            assert_eq!((exit.resources, exit.lends), (0, 0));
+        }
+        let empty = wasm_run_scoped(&bytes, 2, &calls, &mut []);
+        assert_eq!((empty.status, empty.slices), (PREEMPTED, 0));
+        assert_eq!(
+            (empty.instances, empty.cancelled, empty.poisoned),
+            (2, 2, 0)
+        );
+        let duplicate = wasm_run_scoped(&bytes, 2, &[calls[0]; 2], &mut trace);
+        assert_eq!((duplicate.status, duplicate.instances), (TENANT_BUSY, 1));
+        calls[1].quantum = 0;
+        let refused = wasm_run_scoped(&bytes, 2, &calls, &mut trace);
+        assert_eq!(
+            (refused.status, refused.instances, refused.slices),
+            (CONFIG, 2, 0)
+        );
+        assert_eq!(trace, [untouched; 3]);
+        calls[1].quantum = FUEL;
+        calls[1].scenario = scenario::DROP_WHILE_LENT.into();
+        let completed = wasm_run_scoped(&bytes, 2, &calls, &mut trace);
+        assert_eq!(
+            (completed.status, completed.slices, completed.cancelled),
+            (OK, 2, 0)
+        );
+        assert_eq!((completed.instances, completed.poisoned), (2, 1));
+        assert_eq!((trace[0].status, trace[1].status), (OK, BORROWED));
+        assert_eq!(trace[2], untouched);
+        let mut hosts = Hosts::new(BLOB_PLUGIN, 2);
+        let mut resources = 0;
+        let mut lends = 0;
+        let mut guests = calls.map(|job| hosts.instantiate(job.tenant, job.budget));
+        for ((guest, job), event) in guests.iter_mut().zip(calls).zip(trace) {
+            hosts.run(guest, job.scenario as u32, job.arg);
+            assert_eq!(event.consumed, guest.fuel_consumed());
+            let state = wasm_state(&hosts.port, guest.instance_id()).unwrap();
+            resources += state.resources;
+            lends += state.lends;
+        }
+        for guest in guests {
+            hosts.destroy(guest);
+        }
+        assert_eq!((completed.resources, completed.lends), (resources, lends));
+    }
+
+    #[test]
     fn isolated_component_teardown_matches_the_live_host() {
         use vesper_nexus::interpreter::{PluginCall, wasm_run_isolated};
         const ARG: u64 = 30;
@@ -229,9 +392,6 @@ mod reusable {
     #[test]
     fn isolated_cancellation_returns_partial_fuel_and_reclaims_live_lends() {
         use vesper_nexus::interpreter::{EPOCH_DEADLINE, PluginCall, wasm_run_isolated};
-        const RETURN_LEND: &str = "(return (call $lend (local.get $h)))";
-        const SPIN_WITH_LEND: &str =
-            "(drop (call $lend (local.get $h))) (loop $forever (br $forever))";
         const QUANTUM: u64 = 100;
         let text = BLOB_PLUGIN.replace(RETURN_LEND, SPIN_WITH_LEND);
         let run = |quantum, deadline, limit| {
@@ -750,6 +910,21 @@ mod reusable {
             let result = wasm_schedule(input, &calls, 0, false, 0, &mut events);
             assert_eq!(result.status, OK);
             assert_eq!(result.count, calls.len() as u64 * slices);
+            let mut scoped_trace = events;
+            scoped_trace.fill(PluginEvent {
+                status: FINISHED,
+                ..events[0]
+            });
+            let scoped = wasm_run_scoped(input, 0, &calls, &mut scoped_trace);
+            assert_eq!((scoped.status, scoped.slices), (OK, result.count));
+            assert_eq!(
+                (scoped.instances, scoped.cancelled, scoped.poisoned),
+                (2, 0, 0)
+            );
+            assert_eq!(
+                &scoped_trace[..result.count as usize],
+                &events[..result.count as usize]
+            );
             for (event, tenant) in events[..result.count as usize].iter().rev().zip([B, A]) {
                 assert_eq!(event.tenant, tenant);
                 assert_eq!(

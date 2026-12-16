@@ -138,6 +138,13 @@
 //! `PluginCall::deadline` to disable the epoch limit.
 //! It returns the event count. A short trace buffer yields `BOUNDS`.
 //!
+//! `wasm_drain` cancels the active batch and reclaims all guest instances,
+//! including their active lends. It keeps the compiled components, rejection
+//! log and next instance ID. `wasm_run_scoped` creates a fresh host and runs
+//! calls in round-robin order. Trace length bounds the number of slices.
+//! Its `HostExit` reports admission failures or `PREEMPTED` for a full trace
+//! with unfinished jobs. Guest statuses remain in individual events.
+//!
 //! `wasm_run_isolated` runs one scheduled request in a fresh host. It
 //! cancels when `max_slices` is reached, destroys the instance and returns
 //! the execution outcome with the counts of reclaimed resources and
@@ -164,23 +171,23 @@ pub use crate::binding::{
     CoreInstance, CoreStore, FilterRing, HandleInstance, KvInstance, PluginHost, PluginJob,
     TenantRings,
     repr::{
-        BatchState, BlobSlot, FilterMetrics, HandleRun, JournalRun, KvRun, PluginCall, PluginEvent,
-        PluginExit, PluginRejection, PluginRequest, PluginState, RingLease, ScheduleResult,
-        WasmRun,
+        BatchState, BlobSlot, FilterMetrics, HandleRun, HostExit, JournalRun, KvRun, PluginCall,
+        PluginEvent, PluginExit, PluginRejection, PluginRequest, PluginState, RingLease,
+        ScheduleResult, WasmRun,
     },
     wasm_add_filter, wasm_admit, wasm_apply_filter, wasm_attach_core, wasm_attach_member,
     wasm_attach_pair, wasm_call, wasm_call_handles, wasm_call_kv, wasm_cancel, wasm_component_text,
-    wasm_core, wasm_core_text, wasm_destroy, wasm_dispatch, wasm_filter_metrics, wasm_filter_ring,
-    wasm_filter_text, wasm_host, wasm_import_storage, wasm_install_elements, wasm_instantiate,
-    wasm_instantiate_component, wasm_invoke, wasm_invoke_member, wasm_invoke_shared, wasm_job,
-    wasm_kv, wasm_kv_capacity, wasm_lease_slot, wasm_link_core, wasm_link_libraries,
-    wasm_open_core, wasm_open_handles, wasm_open_kv, wasm_play_journal, wasm_plugin, wasm_poll,
-    wasm_progress, wasm_read_global, wasm_read_member, wasm_record_journal,
-    wasm_register_component, wasm_release_slot, wasm_replay, wasm_run_isolated, wasm_schedule,
-    wasm_share_memory, wasm_share_table, wasm_start_kv, wasm_state, wasm_take_rejections,
-    wasm_tenant_add, wasm_tenant_apply, wasm_tenant_free, wasm_tenant_id, wasm_tenant_lease,
-    wasm_tenant_metrics, wasm_tenant_read, wasm_tenant_release, wasm_tenant_remove,
-    wasm_tenant_rings, wasm_tenant_write, wasm_validate_core, wasm_values,
+    wasm_core, wasm_core_text, wasm_destroy, wasm_dispatch, wasm_drain, wasm_filter_metrics,
+    wasm_filter_ring, wasm_filter_text, wasm_host, wasm_import_storage, wasm_install_elements,
+    wasm_instantiate, wasm_instantiate_component, wasm_invoke, wasm_invoke_member,
+    wasm_invoke_shared, wasm_job, wasm_kv, wasm_kv_capacity, wasm_lease_slot, wasm_link_core,
+    wasm_link_libraries, wasm_open_core, wasm_open_handles, wasm_open_kv, wasm_play_journal,
+    wasm_plugin, wasm_poll, wasm_progress, wasm_read_global, wasm_read_member, wasm_record_journal,
+    wasm_register_component, wasm_release_slot, wasm_replay, wasm_run_isolated, wasm_run_scoped,
+    wasm_schedule, wasm_share_memory, wasm_share_table, wasm_start_kv, wasm_state,
+    wasm_take_rejections, wasm_tenant_add, wasm_tenant_apply, wasm_tenant_free, wasm_tenant_id,
+    wasm_tenant_lease, wasm_tenant_metrics, wasm_tenant_read, wasm_tenant_release,
+    wasm_tenant_remove, wasm_tenant_rings, wasm_tenant_write, wasm_validate_core, wasm_values,
 };
 
 /// Blob host operations that can report table rejections.

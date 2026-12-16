@@ -2,14 +2,16 @@
 // instance is consumed only by successful destruction. The host chooses
 // a distinct issuer for each registry whose instances may overlap.
 use self::{
-    PluginHost, PluginState, PluginEvent, PluginRequest, PluginCall, PluginExit, BatchState,
-    WasmRun, wasm_host, wasm_register_component, wasm_instantiate_component, wasm_state,
-    wasm_destroy, wasm_admit, wasm_progress, wasm_dispatch, wasm_cancel, wasm_call
+    PluginHost, HostExit, wasm_drain, PluginState, PluginEvent, PluginRequest, PluginCall,
+    PluginExit, BatchState, WasmRun, wasm_host, wasm_register_component, wasm_instantiate_component,
+    wasm_state, wasm_destroy, wasm_admit, wasm_progress, wasm_dispatch, wasm_cancel, wasm_call
 };
 use self::binary::{CONFIG, PREEMPTED, BATCH_ACTIVE, FINISHED};
 use self::schedule::{MAX_JOBS};
+use self::batch::{round_robin};
 
 pub const FOREIGN_INSTANCE: u64 = 36;
+pub const INSTANCE_LIVE: u64 = 37;
 pub const PRIMARY: u64 = 0;
 
 pub struct Registry {
@@ -143,6 +145,98 @@ pub fn cancel(inout registry: Registry) -> u64 {
     wasm_cancel(inout registry.host)
 }
 
+pub fn drain(inout registry: Registry) -> HostExit {
+    wasm_drain(inout registry.host)
+}
+
+pub fn forget_revoked(in registry: Registry, sink live: Live) -> Result[(), DestroyRefused] {
+    let status = match inspect(in registry, in live) {
+        Result::Ok(_) => INSTANCE_LIVE,
+        Result::Err(status) => status,
+    };
+    if status != FINISHED {
+        return Result::Err(DestroyRefused { status, live });
+    }
+    let Live { issuer: _, id: _ } = live;
+    Result::Ok(())
+}
+
+fn execute_batch(
+    inout host: PluginHost,
+    in calls: Slice[PluginCall],
+    inout trace: Slice[PluginEvent]
+) -> u64 eff [Fail[u64]] {
+    if calls.len() > MAX_JOBS {
+        return Fail::raise(CONFIG);
+    }
+    let mut requests = ChunkSeq::with_capacity[PluginRequest](calls.len());
+    for i in 0..calls.len() {
+        if let Option::Some(job) = calls.try_get(i) {
+            let id = wasm_instantiate_component(inout host, PRIMARY, job.tenant, job.budget);
+            requests.push(PluginRequest {
+                id,
+                scenario: job.scenario,
+                arg: job.arg,
+                quantum: job.quantum,
+                deadline: job.deadline
+            });
+        }
+    }
+    let _ = wasm_admit(inout host, in requests.as_slice());
+    for i in 0..trace.len() {
+        if wasm_progress(in host).remaining == 0 {
+            break;
+        }
+        let event = round_robin(inout host.runtime, inout host.batch);
+        trace.try_set(i, event);
+    }
+    if wasm_progress(in host).remaining == 0 {
+        0
+    } else {
+        PREEMPTED
+    }
+}
+
+// A fresh host owns all guest ids. Drain on success, cancellation, failed
+// admission and startup failure, including guests created before a failure.
+pub fn run_scoped(
+    in bytes: Slice[u8],
+    capacity: u64,
+    in calls: Slice[PluginCall],
+    inout trace: Slice[PluginEvent]
+) -> HostExit {
+    let opened: Result[PluginHost, u64] = handle Fail[u64] in {
+        wasm_host(in bytes, capacity)
+    } with {
+        return host => Result::Ok(host),
+        raise(status, _) => Result::Err(status),
+    };
+    let mut host = match opened {
+        Result::Ok(host) => host,
+        Result::Err(status) =>
+            return HostExit {
+                status,
+                slices: 0,
+                cancelled: 0,
+                instances: 0,
+                poisoned: 0,
+                resources: 0,
+                lends: 0
+            },
+    };
+    let status = handle Fail[u64] in {
+        execute_batch(inout host, in calls, inout trace)
+    } with {
+        return code => code,
+        raise(code, _) => code,
+    };
+    let slices = wasm_progress(in host).epoch;
+    let mut result = wasm_drain(inout host);
+    result.status = status;
+    result.slices = slices;
+    result
+}
+
 fn empty(status: u64) -> PluginExit {
     PluginExit { status, value: 0, slices: 0, consumed: 0, poisoned: false, resources: 0, lends: 0 }
 }
@@ -260,6 +354,29 @@ test {
         foreign.status == FOREIGN_INSTANCE && blocked && status == FOREIGN_INSTANCE && released
     }
 
+    fn revoke(inout host: Registry, in other: Registry, sink live: Live) -> bool {
+        let refusal = match forget_revoked(in host, sink live) {
+            Result::Ok(_) => return false,
+            Result::Err(err) => err,
+        };
+        let DestroyRefused { status, live: active } = refusal;
+        let report = drain(inout host);
+        let foreign = match forget_revoked(in other, sink active) {
+            Result::Ok(_) => return false,
+            Result::Err(err) => err,
+        };
+        let DestroyRefused { status: denied, live: stale } = foreign;
+        let released = match forget_revoked(in host, sink stale) {
+            Result::Ok(_) => true,
+            Result::Err(err) => failed(sink err),
+        };
+        status == INSTANCE_LIVE
+            && report.instances == 1
+            && report.poisoned == 0
+            && denied == FOREIGN_INSTANCE
+            && released
+    }
+
     fn exercise() -> bool eff [Fail[u64]] {
         let text = "(component (core module $m (func (export \"run\") (param i32 i64) (result i64) (if (local.get 0) (then (loop $l (br $l)))) (local.get 1))) (core instance $i (instantiate $m)) (func (export \"run\") (param \"scenario\" u32) (param \"arg\" u64) (result s64) (canon lift (core func $i \"run\"))))";
         let mut a = open(1, in text.as_bytes(), 1);
@@ -282,12 +399,8 @@ test {
         let same = one.id == two.id;
         let isolated = collision(inout a, inout b, sink one);
         let outcome = call(inout b, in two, 0, 42);
-        match destroy(inout b, sink two) {
-            Result::Ok(state) => {
-                same && isolated && !state.poisoned && outcome.status == 0 && outcome.value == 42
-            },
-            Result::Err(err) => failed(sink err),
-        }
+        let revoked = revoke(inout b, in a, sink two);
+        same && isolated && outcome.status == 0 && outcome.value == 42 && revoked
     }
 
     fn test_live_ids_are_scoped_and_survive_refused_teardown() -> bool {

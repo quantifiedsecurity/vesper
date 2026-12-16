@@ -91,6 +91,25 @@ impl Abi for HandleRun {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HostExit { pub status: u64, pub slices: u64, pub cancelled: u64, pub instances: u64, pub poisoned: u64, pub resources: u64, pub lends: u64 }
+
+impl Abi for HostExit {
+    const WORDS: usize = 7;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.status, &mut out[0..]);
+        Abi::put(&self.slices, &mut out[1..]);
+        Abi::put(&self.cancelled, &mut out[2..]);
+        Abi::put(&self.instances, &mut out[3..]);
+        Abi::put(&self.poisoned, &mut out[4..]);
+        Abi::put(&self.resources, &mut out[5..]);
+        Abi::put(&self.lends, &mut out[6..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        HostExit { status: Abi::get(&words[0..]), slices: Abi::get(&words[1..]), cancelled: Abi::get(&words[2..]), instances: Abi::get(&words[3..]), poisoned: Abi::get(&words[4..]), resources: Abi::get(&words[5..]), lends: Abi::get(&words[6..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JournalInspection { pub count: u64, pub faults: u64, pub unconsumed: u64, pub steps: u64, pub complete: bool }
 
 impl Abi for JournalInspection {
@@ -3322,6 +3341,19 @@ pub mod repr {
         pub live: u64,
     }
 
+    /// Mirror of the Vesper copy struct `HostExit` (7 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct HostExit {
+        pub status: u64,
+        pub slices: u64,
+        pub cancelled: u64,
+        pub instances: u64,
+        pub poisoned: u64,
+        pub resources: u64,
+        pub lends: u64,
+    }
+
     /// Mirror of the Vesper copy struct `JournalInspection` (5 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3888,6 +3920,39 @@ impl repr::HandleRun {
     /// The Rust value of the mirror.
     pub fn to_value(&self) -> HandleRun {
         <HandleRun as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `HostExit` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::HostExit>() == 7 * 8);
+    assert!(core::mem::align_of::<repr::HostExit>() == 8);
+    assert!(core::mem::offset_of!(repr::HostExit, status) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::HostExit, slices) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::HostExit, cancelled) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::HostExit, instances) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::HostExit, poisoned) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::HostExit, resources) == 5 * 8);
+    assert!(core::mem::offset_of!(repr::HostExit, lends) == 6 * 8);
+};
+
+// SAFETY: `repr::HostExit` is `#[repr(C)]`, 7 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::HostExit {
+    const WORDS: usize = 7;
+}
+
+impl repr::HostExit {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &HostExit) -> Self {
+        let mut words = [0u64; 7];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> HostExit {
+        <HostExit as Abi>::get(vesper_port_abi::mirror_words(self))
     }
 }
 
@@ -5089,6 +5154,7 @@ const _: () = assert!(<BlobSlot as Abi>::WORDS == 6);
 const _: () = assert!(<FilterMetrics as Abi>::WORDS == 5);
 const _: () = assert!(<FuelChargeResult as Abi>::WORDS == 4);
 const _: () = assert!(<HandleRun as Abi>::WORDS == 6);
+const _: () = assert!(<HostExit as Abi>::WORDS == 7);
 const _: () = assert!(<JournalInspection as Abi>::WORDS == 5);
 const _: () = assert!(<JournalRun as Abi>::WORDS == 3);
 const _: () = assert!(<JournalStep as Abi>::WORDS == 12);
@@ -5190,6 +5256,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_core_text(text: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_destroy(result: *mut u64, h: *mut u64, id: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_dispatch(result: *mut u64, h: *mut u64, job: i64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wasm_drain(result: *mut u64, h: *mut u64) -> i64;
     fn vesper_nexus_wasm_filter_metrics(result: *mut u64, h: *mut u64, tenant: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_filter_ring(result: *mut u64, issuer: i64, slots: i64, slot_bytes: i64, shared: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_filter_text(text: *mut u64, fail: *mut u64) -> i64;
@@ -5224,6 +5291,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_release_slot(h: *mut u64, tenant: i64, lease: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_replay(h: *mut u64, choices: *mut u64, events: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_run_isolated(result: *mut u64, bytes: *mut u64, capacity: i64, job: *mut u64, max_slices: i64) -> i64;
+    fn vesper_nexus_wasm_run_scoped(result: *mut u64, bytes: *mut u64, capacity: i64, calls: *mut u64, trace: *mut u64) -> i64;
     fn vesper_nexus_wasm_schedule(result: *mut u64, bytes: *mut u64, calls: *mut u64, slots: i64, seeded: i64, seed: i64, trace: *mut u64) -> i64;
     fn vesper_nexus_wasm_share_memory(result: *mut u64, owner: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_share_table(result: *mut u64, owner: *mut u64, fail: *mut u64) -> i64;
@@ -5522,6 +5590,16 @@ pub fn wasm_dispatch(h: &mut PluginHost, job: u64) -> Result<repr::PluginEvent, 
         1 => Err(<u64 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_nexus_wasm_dispatch"),
     }
+}
+
+/// Calls `wasm_drain` of the Vesper library `nexus` (`vesper_nexus_wasm_drain`).
+pub fn wasm_drain(h: &mut PluginHost) -> repr::HostExit {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_nexus_wasm_drain` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wasm_drain(result.as_mut_ptr(), h.words.as_mut_ptr()) };
+    vesper_port_abi::mirror_from_words::<repr::HostExit>(&result[0..])
 }
 
 /// Calls `wasm_filter_metrics` of the Vesper library `nexus` (`vesper_nexus_wasm_filter_metrics`).
@@ -5981,6 +6059,16 @@ pub fn wasm_run_isolated(bytes: &[u8], capacity: u64, job: &repr::PluginCall, ma
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_nexus_wasm_run_isolated(result.as_mut_ptr(), view_bytes, capacity as i64, (job as *const repr::PluginCall).cast_mut().cast::<u64>(), max_slices as i64) });
     vesper_port_abi::mirror_from_words::<repr::PluginExit>(&result[0..])
+}
+
+/// Calls `wasm_run_scoped` of the Vesper library `nexus` (`vesper_nexus_wasm_run_scoped`).
+pub fn wasm_run_scoped(bytes: &[u8], capacity: u64, calls: &[repr::PluginCall], trace: &mut [repr::PluginEvent]) -> repr::HostExit {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_nexus_wasm_run_scoped` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_mirror_slice(calls, |view_calls| vesper_port_abi::with_mirror_slice_mut(trace, |view_trace| unsafe { vesper_nexus_wasm_run_scoped(result.as_mut_ptr(), view_bytes, capacity as i64, view_calls, view_trace) })));
+    vesper_port_abi::mirror_from_words::<repr::HostExit>(&result[0..])
 }
 
 /// Calls `wasm_schedule` of the Vesper library `nexus` (`vesper_nexus_wasm_schedule`).

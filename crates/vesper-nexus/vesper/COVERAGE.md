@@ -31,7 +31,7 @@ The counts are for the original suites. A row describes every original case in t
 
 ## Additional differential coverage
 
-The [checked instance lifecycle](src/lifecycle.ves) tests colliding live IDs in different hosts, rejection before admission, destruction while scheduled, cancellation, retry and stale requests. `wasm_run_isolated` uses that API in the native candidate. The component tests compare output, fuel, poison state and reclamation against the Wasmtime host and check cancellation while a lend is outstanding.
+The [checked instance lifecycle](src/lifecycle.ves) tests colliding live IDs in different hosts, rejection before admission, destruction while scheduled, cancellation, retry and stale requests. `wasm_run_isolated` uses that API in the native candidate. The component tests compare output, fuel, poison state and reclamation against the Wasmtime host and check cancellation while a lend is outstanding. `wasm_drain` cancels preempted and queued work, revokes all instances and retains the compiled registry and rejection log. The linear registry refuses to forget live IDs or IDs from another issuer. `wasm_run_scoped` checks the same cleanup across startup failure, partial admission, cancellation, trap and normal completion. The stateful guest compares the entire round-robin trace, including the host's initializer entry charge.
 
 The [linear lease tests](src/leases.ves) check a wrong-ring release, read and write through a borrowed private lease, filter execution, refusal to discard a live or foreign lease, and teardown followed by tenant and slot reuse. The Rust ABI still passes raw lease tokens.
 

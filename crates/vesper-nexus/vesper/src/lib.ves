@@ -10,7 +10,7 @@ use self::casts::{host_word};
 use self::attach::{attach, member_slot};
 use self::component::{link, plugin_memory};
 use self::component_text::{encode as encode_component, binary_input};
-use self::lifecycle::{run as run_isolated};
+use self::lifecycle::{run as run_isolated, run_scoped};
 use self::machine::{
     execute, arena, drain, check_entry, resume_guest, START_AND_CALL, START_ONLY, CALL_ONLY,
     Storage, empty_storage, prepare_storage, Tables, empty_tables
@@ -31,7 +31,7 @@ use self::wit_lookup::{lookup as missing_export};
 use self::wat::{compile as compile_wat};
 use self::wit_rust::{generate_bindings};
 use self::blob::{GEN_SHIFT, INITIAL_GENERATION, raw_id};
-use self::instances::{Runtime, compile, register, instantiate, call, inspect, destroy};
+use self::instances::{Runtime, compile, register, instantiate, call, inspect, destroy, release_all};
 use self::batch::{Queue, queue, admit, step, replay, cancel};
 use self::journal::{record, playback, inspect_replay};
 use self::ring::{
@@ -193,6 +193,33 @@ pub fn wasm_destroy(inout h: PluginHost, id: u64) -> PluginState eff [Fail[u64]]
         return Fail::raise(BATCH_ACTIVE);
     }
     destroy(inout h.runtime, id)
+}
+
+// A direct drain runs no additional slices. Scoped batches report their
+// admission status and the length of the written prefix of the trace.
+pub copy struct HostExit {
+    status: u64,
+    slices: u64,
+    cancelled: u64,
+    instances: u64,
+    poisoned: u64,
+    resources: u64,
+    lends: u64
+}
+
+pub fn wasm_drain(inout h: PluginHost) -> HostExit {
+    let cancelled = cancel(inout h.runtime, inout h.batch);
+    h.batch = queue();
+    release_all(inout h.runtime, cancelled)
+}
+
+pub fn wasm_run_scoped(
+    in bytes: Slice[u8],
+    capacity: u64,
+    in calls: Slice[PluginCall],
+    inout trace: Slice[PluginEvent]
+) -> HostExit {
+    run_scoped(in bytes, capacity, in calls, inout trace)
 }
 
 pub fn wasm_admit(inout h: PluginHost, in requests: Slice[PluginRequest]) -> u64 eff [Fail[u64]] {

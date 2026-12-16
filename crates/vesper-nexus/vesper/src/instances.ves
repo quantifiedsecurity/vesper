@@ -1,9 +1,9 @@
 // Shared compiled plugin and tenant-scoped resources. Each invocation
 // gets a fresh stack. A trap poisons just the calling instance.
 use self::component_text::{encode, binary_input};
-use self::{BlobSlot, WasmRun, PluginState};
+use self::{BlobSlot, WasmRun, PluginState, HostExit};
 use self::binary::{CONFIG, FINISHED, LINK_ERROR, POISONED, TENANT_BUSY};
-use self::blob::{reclaim, table, Handles, handles, Audit, audit};
+use self::blob::{reclaim, reclaim_all, table, Handles, handles, Audit, audit};
 use self::component::{link_host, RUN_PARAMS};
 use self::machine::{check_entry, START_ONLY, CALL_ONLY, Storage, empty_storage};
 use self::module::{Module, NO_START};
@@ -241,6 +241,25 @@ pub fn inspect(in h: Runtime, id: u64) -> PluginState eff [Fail[u64]] {
         }
     }
     Fail::raise(FINISHED)
+}
+
+// Cancellation has already drained every suspended stack. No tenant
+// survives this operation, so retire each table in one pass. Preserve
+// the compiled components, audit log and monotonically increasing ids.
+pub fn release_all(inout h: Runtime, cancelled: u64) -> HostExit {
+    let instances = h.live.len();
+    let mut poisoned: u64 = 0;
+    while h.live.len() > 0 {
+        if let Option::Some(inst) = h.live.pop() {
+            if inst.poisoned {
+                poisoned = poisoned +% 1;
+            }
+        }
+        let _ = h.local.pop();
+    }
+    let lends = reclaim_all(inout h.tickets.as_slice_mut());
+    let resources = reclaim_all(inout h.slots.as_slice_mut());
+    HostExit { status: 0, slices: 0, cancelled, instances, poisoned, resources, lends }
 }
 
 pub fn destroy(inout h: Runtime, id: u64) -> PluginState eff [Fail[u64]] {
