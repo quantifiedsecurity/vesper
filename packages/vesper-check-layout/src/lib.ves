@@ -28,6 +28,20 @@ const NO_ADT: u32 = 4294967295;
 pub const L_SCALAR: u8 = 0;
 pub const L_PRODUCT: u8 = 1;
 pub const L_ENUM: u8 = 2;
+// An enum packed into its payload's niche (#8153): `Option[NonZeroU64]` is
+// the payload's one word, `None` is 0 and `Some(x)` is `x`. Its variants and
+// fields are laid out as an enum's, except the payload sits at offset 0 and
+// the tag is not stored: it reads as `word != 0`. Every consumer that matches
+// `L_ENUM` is false for this kind, so one that has not learned the packing
+// declines instead of reading a tag word that is not there.
+pub const L_NICHE: u8 = 3;
+// Whether `Option[NonZeroU64]` is laid out as `L_NICHE`. Off until every
+// consumer of an enum layout (codegen-scalar, codegen-aggregates, the stage 2
+// native lowering, native-lib, export-build) reads the packing; the program
+// is then all packed or all not.
+const NICHE_PACKING: u64 = 0;
+// A word, which is a niche payload's size and an enum's tag size.
+const WORD_SIZE: u32 = 8;
 
 pub copy struct LNode {
     ty: u32,
@@ -272,6 +286,30 @@ fn retag(inout ls: Layouts, l: u32, ty: u32) -> u32 {
     l
 }
 
+// Whether the enum `ty` is `Option[NonZeroU64]` with a one-word payload: the
+// declaration's field is proved nonzero where it is built, so 0 is free to
+// mean `None`.
+fn packs_in_niche(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    ty: u32,
+    is_enum: bool
+) -> bool {
+    let n = t.node(ty);
+    if !is_enum || n.kind != TyKind::Named || n.name != wd.k.option || n.n != 1 {
+        return false;
+    }
+    let arg = u32_at(in t.items, w(n.a));
+    let an = t.node(arg);
+    if an.kind != TyKind::Named || an.n != 0 || an.name != wd.k.nonzero_u64 {
+        return false;
+    }
+    let l = build(inout ls, inout t, inout names, in wd, arg, 1);
+    l != NONE32 && ls.node(l).kind == L_PRODUCT && ls.node(l).size == WORD_SIZE && ls.node(l).n == 1
+}
+
 fn build(
     inout ls: Layouts,
     inout t: Types,
@@ -398,14 +436,20 @@ fn build(
             );
         }
     }
+    let niche = NICHE_PACKING != 0
+        && packs_in_niche(inout ls, inout t, inout names, in wd, ty, a.is_enum);
     ls.seen.push(ty);
     let vars = wd.vars_of(in t, a, ty);
-    let mut size: u32 = 8;
+    let mut size: u32 = WORD_SIZE;
     let mut vs: ChunkSeq[LVariant] = ChunkSeq::with_capacity[LVariant](w(a.vn));
     let mut all: ChunkSeq[LField] = ChunkSeq::new[LField]();
     for vi in 0..w(a.vn) {
         let v = wd.variant(add(w(a.va), vi));
-        let mut offset: i32 = if a.is_enum { 8 } else { 0 };
+        let mut offset: i32 = if a.is_enum && !niche {
+            wrapping_i32(WORD_SIZE)
+        } else {
+            0
+        };
         let fa = n32(all.len());
         for fi in 0..w(v.fc) {
             let f = wd.field(add(w(v.fa), fi));
@@ -445,7 +489,8 @@ fn build(
             }
         }
         let id = n32(ls.nodes.len());
-        ls.nodes.push(LNode { ty: ty, size: size, kind: L_ENUM, a: va, n: n32(vs.len()) });
+        let kind = if niche { L_NICHE } else { L_ENUM };
+        ls.nodes.push(LNode { ty: ty, size: size, kind: kind, a: va, n: n32(vs.len()) });
         id
     } else {
         let first = match vs.try_get(0) {
@@ -736,7 +781,7 @@ impl Out {
         if n.kind == L_PRODUCT {
             self.fields(in ls, in t, in names, w(n.a), w(n.n));
         }
-        if n.kind == L_ENUM {
+        if n.kind == L_ENUM || n.kind == L_NICHE {
             self.body.push(w(n.n));
             for i in 0..w(n.n) {
                 let v = ls.lvariant(add(w(n.a), i));
