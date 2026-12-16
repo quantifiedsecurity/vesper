@@ -1,0 +1,86 @@
+// Continuation fission follows a call by path (`Ring::submit`) and by method
+// (`log.begin()`) to the function that makes each ticket (manuscript §6.3).
+// The cancelled run reaps the read and the log entry; the reaper of the entry
+// writes the aborted log sequence number back through `inout log`.
+effect Checkpoint {
+    fn poll() -> u64;
+}
+
+linear struct Read {
+    id: u64,
+    reap(sink self, escrow page: u64) eff [IoReap @<= 1] {
+        let Read { id } = self;
+    }
+}
+
+struct Log {
+    opened: u64,
+    aborted: u64,
+}
+
+impl Log {
+    fn begin(inout self) -> Entry {
+        self.opened = self.opened +% 1;
+        Entry { lsn: self.opened }
+    }
+}
+
+linear struct Entry {
+    lsn: u64,
+    reap(sink self, inout log: Log) {
+        let Entry { lsn } = self;
+        log.aborted = log.aborted +% lsn;
+    }
+}
+
+impl Entry {
+    fn commit(sink self) -> u64 {
+        let Entry { lsn } = self;
+        lsn
+    }
+}
+
+struct Ring {}
+
+impl Ring {
+    fn submit(escrow page: u64) -> Read {
+        Read { id: 7 }
+    }
+
+    fn claim(sink read: Read, escrow page: u64) -> u64 {
+        let Read { id } = read;
+        id
+    }
+}
+
+fn example(cancel: bool, inout log: Log) -> u64 eff [IoReap @<= 1, EscrowMem @<= 8] {
+    handle Checkpoint in {
+        let page = 0u64;
+        let read = Ring::submit(escrow page);
+        let entry = log.begin();
+        let value = Checkpoint::poll();
+        Ring::claim(sink read, escrow page) +% entry.commit() +% value
+    } with {
+        return value => value,
+        poll(k) => if cancel {
+            k.reap();
+            0u64
+        } else {
+            k.resume(30u64)
+        },
+    }
+}
+
+fn main() -> u64 eff [IoReap @<= 1, EscrowMem @<= 8] {
+    let mut log = Log { opened: 0, aborted: 0 };
+    let resumed = example(false, inout log);
+    let reaped = example(true, inout log);
+    resumed +% reaped +% log.opened +% log.aborted
+}
+
+test {
+    @test
+    fn path_and_method_calls() -> bool eff [IoReap @<= 1, EscrowMem @<= 8] {
+        main() == 42
+    }
+}

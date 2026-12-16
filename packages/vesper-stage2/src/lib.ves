@@ -1,6 +1,9 @@
 // @vesper/stage2: pure-Vesper Stage 2 compiler driver (#1397).
 
 use @vesper/ast::{Ast, ast_clone_in_heap, ast_new};
+use @vesper/ast::generators::{EX_HANDLE};
+use @vesper/ast::merge::{copy_effect_decl_into};
+use @vesper-std/intern::{symbol_from_id};
 use @vesper/ast::contracts::{
     elaborate as elaborate_contracts, has_contracts, problem_code, problem_message
 };
@@ -1769,6 +1772,130 @@ pub fn normalize_effect_rows(inout low: L, first: u64) {
     }
 }
 
+// No declaration.
+const NONE64: u64 = 18446744073709551615;
+
+// The text of symbol `sym` of `a`.
+fn symbol_text(in a: Ast, sym: u32) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    let (from, to) = a.names.span(symbol_from_id(sym));
+    text.extend(in a.names.text[from..to]);
+    text
+}
+
+fn same_text(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The declaration of the effect named `text` in `a`, or NONE64.
+fn effect_declared(in a: Ast, in text: ChunkSeq[u8]) -> u64 {
+    for d in 0..a.effect_decls.len() {
+        if let Option::Some(decl) = a.effect_decls.at(d) {
+            if same_text(in symbol_text(in a, decl.name), in text) {
+                return d;
+            }
+        }
+    }
+    NONE64
+}
+
+// The names of the effects `a` handles that it does not declare.
+fn foreign_handled_effects(in a: Ast) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut found = ChunkSeq::new[ChunkSeq[u8]]();
+    for x in 0..a.exprs.len() {
+        let handle = match a.exprs.at(x) {
+            Option::Some(e) => e,
+            Option::None => continue,
+        };
+        if handle.kind != EX_HANDLE {
+            continue;
+        }
+        let effect = match a.effect_nodes.at(widen_u64(handle.a)) {
+            Option::Some(e) => e,
+            Option::None => continue,
+        };
+        let text = symbol_text(in a, effect.name);
+        if effect_declared(in a, in text) != NONE64 {
+            continue;
+        }
+        let mut seen = false;
+        for k in 0..found.len() {
+            if let Option::Some(known) = found.try_get(k) {
+                if same_text(in known, in text) {
+                    seen = true;
+                }
+            }
+        }
+        if !seen {
+            found.push(sink text);
+        }
+    }
+    found
+}
+
+// Continuation fission lowers a handler from its effect's declaration. A
+// module that handles a non-linear effect another module of the build
+// declares gets a copy of that declaration, which is not an item of the
+// module. An effect two other modules declare is left alone.
+fn import_handled_effects(inout mods: ChunkSeq[AssembledModule]) {
+    for i in 0..mods.len() {
+        let wanted = match mods.try_get(i) {
+            Option::Some(module) => foreign_handled_effects(in module.ast),
+            Option::None => continue,
+        };
+        for k in 0..wanted.len() {
+            let text = match wanted.try_get(k) {
+                Option::Some(t) => t,
+                Option::None => continue,
+            };
+            let mut owner = NONE64;
+            let mut decl = NONE64;
+            let mut ambiguous = false;
+            for j in 0..mods.len() {
+                if j == i {
+                    continue;
+                }
+                if let Option::Some(other) = mods.try_get(j) {
+                    let d = effect_declared(in other.ast, in text);
+                    if d == NONE64 {
+                        continue;
+                    }
+                    if owner != NONE64 {
+                        ambiguous = true;
+                    }
+                    owner = j;
+                    decl = d;
+                }
+            }
+            if owner == NONE64 || ambiguous {
+                continue;
+            }
+            let mut ast = match mods.try_get_mut(i) {
+                Option::Some(module) => replace(inout module.ast, sink ast_new()),
+                Option::None => continue,
+            };
+            if let Option::Some(other) = mods.try_get(owner) {
+                if let Option::Some(found) = other.ast.effect_decls.at(decl) {
+                    if !found.linear {
+                        let _ = copy_effect_decl_into(inout ast, in other.ast, wrapping_u32(decl));
+                    }
+                }
+            }
+            if let Option::Some(module) = mods.try_get_mut(i) {
+                module.ast = ast;
+            }
+        }
+    }
+}
+
 // Lowers the deferred generator shells of `mods` (`@vesper/ast::generators`).
 // The package is collected and type-checked once with its shells as ordinary
 // functions; the types of their expressions then drive the generator lowering,
@@ -1808,6 +1935,7 @@ fn prepare_modules(
             }
         }
     }
+    import_handled_effects(inout mods);
     for i in 0..mods.len() {
         if let Option::Some(module) = mods.try_get_mut(i) {
             if !lower_package_contracts(inout module.ast, inout err) {

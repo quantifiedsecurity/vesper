@@ -1,0 +1,274 @@
+// The verified replication pipeline of manuscript §6.5, checked by
+// continuation fission and run on Wasm. The kernel ring, the NIC and the
+// clock are effects that handlers model in memory. The handled block plays
+// `Pulse::timeout`, and the local `Halt` plays its `Cancel` checkpoint:
+// a lexical handler of a local effect is what fission lowers today.
+// `main` runs a commit, a malformed header that exits through `?`, and a
+// timeout, and answers 42 when each early exit reaped the disk read, the
+// memory window and the WAL transaction exactly once.
+use @vesper-std/core::pulse::{Clock};
+
+pub effect Halt {
+    fn poll();
+}
+
+const PAGE_BYTES: u64 = 4096;
+const TIMEOUT_MS: u64 = 5;
+const ANSWER: u64 = 42;
+const WRONG: u64 = 0;
+const FIRST_LSN: u64 = 1;
+const HEADER_LEN: u64 = 4;
+const FD: u64 = 3;
+const SQE_ID: u64 = 5;
+const MW_HANDLE: u64 = 11;
+const RKEY: u32 = 9;
+const QUORUM: u64 = 2;
+// The clock advances by this much per reading on the timed-out run.
+const SLOW_TICK: u64 = 10;
+// `run_once` folds the reaps a run made into its answer.
+const FAILED: u64 = 1000;
+const CANCEL_WEIGHT: u64 = 10;
+const INVALIDATE_WEIGHT: u64 = 100;
+
+pub copy enum ReplError {
+    BadHeader,
+    ShortRead,
+    NoQuorum,
+    Timeout,
+}
+
+pub copy struct RawFd {
+    fd: u64,
+}
+
+// The kernel ring and the NIC, as effects a handler models in memory.
+pub linear effect Ring {
+    fn submit(fd: u64, offset: u64) -> u64;
+    fn reap_cqe(sqe_id: u64) -> u64;
+    fn cancel(sqe_id: u64);
+    fn drain(sqe_id: u64);
+}
+
+pub linear effect Nic {
+    fn bind() -> u64;
+    fn ack(mw_handle: u64) -> u64;
+    fn invalidate(mw_handle: u64, rkey: u32);
+}
+
+pub struct WalJournal {
+    next_lsn: u64,
+    committed: u64,
+    aborted: u64,
+    staged: u64,
+}
+
+impl WalJournal {
+    pub fn begin_txn(inout self) -> WriteTxn {
+        let lsn = self.next_lsn;
+        self.next_lsn = lsn +% 1;
+        WriteTxn { lsn, staged_slots: ChunkSeq::new[u32]() }
+    }
+
+    pub fn abort_staged_lsn(inout self, lsn: u64, sink staged_slots: ChunkSeq[u32]) {
+        self.aborted = self.aborted +% 1;
+        self.staged = self.staged -% staged_slots.len();
+    }
+}
+
+impl WriteTxn {
+    pub fn commit(sink self, inout wal: WalJournal) -> u64 {
+        let WriteTxn { lsn, staged_slots } = self;
+        wal.committed = wal.committed +% 1;
+        lsn
+    }
+}
+
+pub linear struct WriteTxn {
+    lsn: u64,
+    staged_slots: ChunkSeq[u32],
+
+    reap(sink self, inout wal: WalJournal) eff [] {
+        let WriteTxn { lsn, staged_slots } = self;
+        wal.abort_staged_lsn(lsn, sink staged_slots);
+    }
+}
+
+pub copy struct FrameHeader {
+    length: u64,
+}
+
+impl FrameHeader {
+    pub fn decode_non_malleable(in raw: Slice[u8]) -> Result[FrameHeader, ReplError] {
+        if raw.len() == 0 {
+            Result::Err(ReplError::BadHeader)
+        } else {
+            Result::Ok(FrameHeader { length: raw.len() })
+        }
+    }
+}
+
+pub linear struct UringReadTicket {
+    sqe_id: u64,
+
+    reap(sink self, escrow dst: Slice[u8]) eff [Ring, IoReap @<= 1] {
+        let UringReadTicket { sqe_id } = self;
+        Ring::cancel(sqe_id);
+        Ring::drain(sqe_id);
+    }
+}
+
+pub linear struct RdmaWindowTicket {
+    mw_handle: u64,
+    rkey: u32,
+
+    reap(sink self, escrow wire_buf: Slice[u8]) eff [Nic, RdmaReap @<= 1] {
+        let RdmaWindowTicket { mw_handle, rkey } = self;
+        Nic::invalidate(mw_handle, rkey);
+    }
+}
+
+pub struct IoUring {}
+
+impl IoUring {
+    pub fn submit_pread(
+        fd: RawFd,
+        disk_off: u64,
+        escrow dst: Slice[u8]
+    ) -> UringReadTicket eff [Ring] {
+        UringReadTicket { sqe_id: Ring::submit(fd.fd, disk_off) }
+    }
+
+    pub fn await_pread(
+        sink ticket: UringReadTicket,
+        escrow dst: Slice[u8]
+    ) -> Result[u64, ReplError] eff [Ring] {
+        let UringReadTicket { sqe_id } = ticket;
+        let n = Ring::reap_cqe(sqe_id);
+        if n == 0 {
+            Result::Err(ReplError::ShortRead)
+        } else {
+            Result::Ok(n)
+        }
+    }
+}
+
+pub struct RdmaQp {}
+
+impl RdmaQp {
+    pub fn bind_mw2_recv(escrow wire_buf: Slice[u8]) -> RdmaWindowTicket eff [Nic] {
+        RdmaWindowTicket { mw_handle: Nic::bind(), rkey: RKEY }
+    }
+
+    pub fn await_mw2_ack(
+        sink ticket: RdmaWindowTicket,
+        escrow wire_buf: Slice[u8]
+    ) -> Result[u64, ReplError] eff [Nic] {
+        let RdmaWindowTicket { mw_handle, rkey } = ticket;
+        let quorum = Nic::ack(mw_handle);
+        if quorum == 0 {
+            Result::Err(ReplError::NoQuorum)
+        } else {
+            Result::Ok(quorum)
+        }
+    }
+}
+
+fn zeroed_page() -> ChunkSeq[u8] {
+    let mut page = ChunkSeq::new[u8]();
+    for i in 0..PAGE_BYTES {
+        page.push(0u8);
+    }
+    page
+}
+
+pub fn replicate_verified_page(
+    inout wal: WalJournal,
+    in hdr_bytes: Slice[u8],
+    fd: RawFd,
+    disk_off: u64
+) -> Result[u64, ReplError] eff [
+    Ring,
+    Nic,
+    Clock,
+    IoReap @<= 1,
+    RdmaReap @<= 1,
+    EscrowMem @<= 8192
+] {
+    let start = Clock::now();
+    handle Halt in {
+        // An escrowed range needs a literal extent: PAGE_BYTES bytes.
+        let mut disk_page = zeroed_page();
+        let mut rdma_ack = zeroed_page();
+        let disk_sqe = IoUring::submit_pread(fd, disk_off, escrow disk_page[0..4096]);
+        let rdma_mw = RdmaQp::bind_mw2_recv(escrow rdma_ack[0..4096]);
+        let tx = wal.begin_txn();
+        let meta = FrameHeader::decode_non_malleable(in hdr_bytes)?;
+        Halt::poll();
+        let n_read = IoUring::await_pread(sink disk_sqe, escrow disk_page[0..4096])?;
+        let quorum = RdmaQp::await_mw2_ack(sink rdma_mw, escrow rdma_ack[0..4096])?;
+        Result::Ok(tx.commit(inout wal) +% meta.length +% n_read +% quorum)
+    } with {
+        return value => value,
+        poll(k) => if wrapping_sub(Clock::now(), start) >= TIMEOUT_MS {
+            k.reap();
+            Result::Err(ReplError::Timeout)
+        } else {
+            k.resume(())
+        },
+    }
+}
+
+fn run_once(
+    header_len: u64,
+    delay: u64,
+    inout wal: WalJournal
+) -> u64 eff [IoReap @<= 1, RdmaReap @<= 1, EscrowMem @<= 8192] {
+    let mut header = ChunkSeq::new[u8]();
+    for i in 0..header_len {
+        header.push(1u8);
+    }
+    let fd = RawFd { fd: FD };
+    handle Nic state invalidated = 0u64 in {
+        handle Ring state cancelled = 0u64 in {
+            handle Clock state now = 0u64 in {
+                match replicate_verified_page(inout wal, in header[0..header_len], fd, 0) {
+                    Result::Ok(v) => v,
+                    Result::Err(e) => FAILED,
+                }
+            } with {
+                return (x, now) => x,
+                now(now, resume) => resume(now +% delay, now +% delay),
+            }
+        } with {
+            return (x, cancelled) => x +% CANCEL_WEIGHT *% cancelled,
+            submit(fd, off, cancelled, resume) => resume(SQE_ID, cancelled),
+            reap_cqe(sqe, cancelled, resume) => resume(PAGE_BYTES, cancelled),
+            cancel(sqe, cancelled, resume) => resume((), cancelled +% 1),
+            drain(sqe, cancelled, resume) => resume((), cancelled),
+        }
+    } with {
+        return (x, invalidated) => x +% INVALIDATE_WEIGHT *% invalidated,
+        bind(invalidated, resume) => resume(MW_HANDLE, invalidated),
+        ack(h, invalidated, resume) => resume(QUORUM, invalidated),
+        invalidate(h, rkey, invalidated, resume) => resume((), invalidated +% 1),
+    }
+}
+
+fn main() -> u64 eff [IoReap @<= 1, RdmaReap @<= 1, EscrowMem @<= 8192] {
+    let mut wal = WalJournal { next_lsn: FIRST_LSN, committed: 0, aborted: 0, staged: 0 };
+    let committed = run_once(HEADER_LEN, 0, inout wal);
+    let bad_header = run_once(0, 0, inout wal);
+    let timed_out = run_once(HEADER_LEN, SLOW_TICK, inout wal);
+    // Each early exit reaps the read, the window and the transaction once.
+    let reaped = FAILED +% CANCEL_WEIGHT +% INVALIDATE_WEIGHT;
+    if committed == FIRST_LSN +% HEADER_LEN +% PAGE_BYTES +% QUORUM
+        && bad_header == reaped
+        && timed_out == reaped
+        && wal.committed == 1
+        && wal.aborted == 2
+    {
+        ANSWER
+    } else {
+        WRONG
+    }
+}

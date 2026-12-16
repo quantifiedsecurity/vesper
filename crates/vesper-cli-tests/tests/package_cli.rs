@@ -141,6 +141,30 @@ fn reap_declarations_and_quarantine_grades_classify_by_semver_variance() {
         assert_eq!(report["classification"], classification, "{old} -> {new}");
     }
 }
+/// A grade that is not a literal has no ceiling to publish, so the function
+/// exports as unsupported rather than as an unbounded capability.
+#[test]
+fn nonliteral_quarantine_grades_export_as_unsupported() {
+    let f = Fixture::new();
+    f.write(
+        "sum.ves",
+        "fn run(x: u64) -> u64 eff [Fuel @ <= 1 + 1] { x }",
+    );
+    f.export("sum.ves", "sum.vhir");
+    let sum: Value = serde_json::from_slice(&fs::read(f.0.join("sum.vhir")).unwrap()).unwrap();
+    let run = &sum["exports"]["@example/lib::fn::run"];
+    assert_eq!(run["declaration"], "unsupported", "{run}");
+    assert_eq!(
+        run["description"],
+        "resource grades require a constant value"
+    );
+    let result = f.run(&["semver", "sum.vhir", "sum.vhir", "--json"]);
+    assert!(!result.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["classification"],
+        "unknown"
+    );
+}
 #[test]
 fn unsupported_and_malformed_interfaces_never_certify() {
     let f = Fixture::new();

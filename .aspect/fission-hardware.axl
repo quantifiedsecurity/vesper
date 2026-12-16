@@ -1,6 +1,7 @@
 """Exercise standalone continuation workers with real Linux io_uring."""
 
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "scratch_dir")
+load("./lib/strict-json.axl", "decode_object")
 
 _CLI = "bazel-bin/vesper-cli.wasm"
 _SUITE = "tests/vesper/continuation_fission"
@@ -11,7 +12,33 @@ _EXPECTED_MAIN = "42"
 _POOL_FITS = "tests/escrow_pool/fits"
 _POOL_UNDERSIZED = "tests/escrow_pool/undersized"
 _POOL_REJECTION = "E0406"
+# The verified replication pipeline of manuscript §6.5 on in-memory devices:
+# a commit, a `?` exit and a timeout, each reaping its live tickets.
+_SHOWCASE = "tests/fission_showcase"
+# A package that handles the `Cancel` effect @vesper-std/core declares: the
+# handler is lowered from the imported declaration and reaps a live lease.
+_IMPORTED_HANDLER = "tests/fission_packages/imported_handler"
+# A package whose `Pulse::timeout` task holds a lease across `Cancel::check()`.
+_ABORT_LIVE = "tests/fission_packages/abort_live"
+_ABORT_REJECTION = "E0402"
 _BUILD_FAILURE = 1
+# A `?` that returns `Err` while a reaped obligation is live: its Lean model
+# splits the `let` into an `.ok` and an `.error` arm, and the error arm runs
+# the reaper before it returns (manuscript §6.6).
+_EARLY_RETURN = _SUITE + "/early_return_reaps.ves"
+_EARLY_RETURN_LEAN = "early_return_reaps.lean"
+_LEAN_SPLIT = "«$block_step_0»"
+_LEAN_OK_ARM = "«Except».«ok»"
+_LEAN_ERROR_ARM = "«Except».«error»"
+_LEAN_REAP = "«$reap$Tx» "
+# A Stack ceiling beside a quarantine grade, with an attached postcondition.
+_STACK_CONTRACT = "tests/fission_contracts/stack_contract_with_quarantine_grades.ves"
+_STACK_CONTRACT_REFUTED = "tests/fission_contracts/stack_contract_refuted.ves"
+_VERIFY_SCHEMA = "vesper.native-verification/1"
+_VERIFY_HOLDS = ["verified", "uncertified"]
+_VERIFY_REFUTED = "refuted"
+_POSTCONDITION = "E0701"
+_POSTCONDITION_TEXT = "ensures result == 8"
 
 def _build_argv(work, source, component):
     return [
@@ -33,10 +60,51 @@ def _check_components(ctx, root, wasmtime):
     for example in _EXAMPLES:
         _check_answer(ctx, root, wasmtime, work, "examples/" + example + ".ves", example + ".wasm")
     _check_answer(ctx, root, wasmtime, work, _POOL_FITS, "pool_fits.wasm")
-    rejected = command(ctx, wasmtime, _build_argv(work, _POOL_UNDERSIZED, "pool_undersized.wasm"), root) \
+    _check_answer(ctx, root, wasmtime, work, _SHOWCASE, "fission_showcase.wasm")
+    _check_answer(ctx, root, wasmtime, work, _IMPORTED_HANDLER, "imported_handler.wasm")
+    _check_rejected(ctx, root, wasmtime, work, _POOL_UNDERSIZED, "pool_undersized.wasm", _POOL_REJECTION, "its escrow pool is too small")
+    _check_rejected(ctx, root, wasmtime, work, _ABORT_LIVE, "abort_live.wasm", _ABORT_REJECTION, "its lease is live across an abortable check")
+
+def _check_rejected(ctx, root, wasmtime, work, source, component, code, why):
+    rejected = command(ctx, wasmtime, _build_argv(work, source, component), root) \
         .stdout("piped").stderr("piped").spawn().wait_with_output()
-    if exit_code(rejected.status) != _BUILD_FAILURE or _POOL_REJECTION not in rejected.stderr + rejected.stdout:
-        fail("%s built, but its escrow pool is too small" % _POOL_UNDERSIZED)
+    if exit_code(rejected.status) != _BUILD_FAILURE or code not in rejected.stderr + rejected.stdout:
+        fail("%s built, but %s" % (source, why))
+
+def _check_lean(ctx, root, wasmtime):
+    work = scratch_dir(ctx, "vesper-fission-lean-")
+    check(ctx, wasmtime, [
+        "run", "--dir", ".::.", "--dir", work + "::/out",
+        "--env", "VESPER_BUILD_UI=simple", "--argv0", "vesper", _CLI,
+        "emit", "--emit", "lean", _EARLY_RETURN, "-o", "/out/" + _EARLY_RETURN_LEAN,
+    ], root)
+    lines = ctx.std.fs.read_to_string(work + "/" + _EARLY_RETURN_LEAN).split("\n")
+    split = [line for line in lines if line.startswith("@[simp] def " + _LEAN_SPLIT) and _LEAN_OK_ARM in line and _LEAN_ERROR_ARM in line]
+    reaped = [line for line in lines if _LEAN_REAP in line and _LEAN_ERROR_ARM in line]
+    if not split:
+        fail("%s: the Lean model has no .ok and .error arms for the `?`" % _EARLY_RETURN)
+    if not reaped:
+        fail("%s: the Lean model's .error arm does not run the reaper" % _EARLY_RETURN)
+
+def _verify(ctx, root, wasmtime, source):
+    result = command(ctx, wasmtime, [
+        "run", "--dir", ".::.", "--env", "VESPER_BUILD_UI=simple", "--argv0", "vesper", _CLI,
+        "verify", source, "--json",
+    ], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    report = decode_object(result.stdout)
+    if report.get("schema") != _VERIFY_SCHEMA:
+        ctx.std.io.stderr.write(result.stderr)
+        fail("%s: the verifier returned no report" % source)
+    return report
+
+def _check_stack_contract(ctx, root, wasmtime):
+    held = _verify(ctx, root, wasmtime, _STACK_CONTRACT)
+    if held.get("status") not in _VERIFY_HOLDS:
+        fail("%s: expected %s, got %s" % (_STACK_CONTRACT, " or ".join(_VERIFY_HOLDS), held.get("status")))
+    refuted = _verify(ctx, root, wasmtime, _STACK_CONTRACT_REFUTED)
+    start = ctx.std.fs.read_to_string(root + "/" + _STACK_CONTRACT_REFUTED).find(_POSTCONDITION_TEXT)
+    if refuted.get("status") != _VERIFY_REFUTED or refuted.get("code") != _POSTCONDITION or refuted.get("start") != start:
+        fail("%s: expected %s at the postcondition, got %s" % (_STACK_CONTRACT_REFUTED, _POSTCONDITION, refuted))
 
 def _run(ctx):
     if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
@@ -50,6 +118,8 @@ def _run(ctx):
     wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
     check(ctx, "bazel", ["build", "//:cli_wasm", "--remote_download_toplevel"], root)
     _check_components(ctx, root, wasmtime)
+    _check_lean(ctx, root, wasmtime)
+    _check_stack_contract(ctx, root, wasmtime)
     check(ctx, wasmtime, [
         "run", "--dir", ".::.", "--env", "VESPER_BUILD_UI=simple", "--argv0", "vesper", _CLI,
         "test", _SUITE, "--engines", "all", "--no-cache",

@@ -138,6 +138,8 @@ pub enum LinearCode: _ {
     OpaquePushGeneratorLoan = 16,
     BorrowedBox = 17,
     ScopeAbort = 18,
+    // E0402: an abortable checkpoint with an owned linear value live.
+    AbortLive = 19,
 }
 
 copy struct Lb {
@@ -218,6 +220,9 @@ copy struct LoanStep {
 copy struct CatchFrame {
     handler: Hd,
     first_clause: u64,
+    // The bindings bound before the handled body (env[..floor]) outlive an
+    // abort it catches.
+    floor: u64,
 }
 
 copy struct StreamSite {
@@ -2660,7 +2665,7 @@ fn observe_clause(inout c: Ctx, inout lc: Lc, in a: Ast, clause: Cl) -> bool {
 fn walk_handled_body(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd, expr: Ex) {
     let first = lc.reached_clauses.len();
     lc.reached_clauses.resize(add(first, handler.op_count), false);
-    lc.catches.push(CatchFrame { handler: handler, first_clause: first });
+    lc.catches.push(CatchFrame { handler: handler, first_clause: first, floor: lc.env.len() });
     walk(inout c, inout lc, in a, handler.body, true);
     let _ = lc.catches.pop();
     if !lc.dead && lc.catches.len() != 0 {
@@ -2815,6 +2820,106 @@ fn record_call_effects(in c: Ctx, inout lc: Lc, in a: Ast, callee: Ex, name: u32
     for i in 0..w(row.n) {
         let effect = c.types.effect_at(add(w(row.a), i));
         record_caught_operation(inout lc, in a, effect.name, effect.label, NONE32);
+    }
+}
+
+// Whether `effect` is an abortable checkpoint: an effect the world declares
+// non-linear, so its handler may drop the continuation. `Fail` is left to the
+// early-exit checks.
+fn abortable_effect(in c: Ctx, effect: u32) -> bool {
+    if effect == NONE32 || c.names.spells(effect, in FAIL_NAME.as_bytes()) {
+        return false;
+    }
+    let decl = c.world.effect_index(effect);
+    decl != NONE32 && !c.world.effect_row(decl).linear
+}
+
+// The first binding an abort of `effect` (or `label`) unwinds: the floor of
+// the innermost handled body that catches it, or 0 when none in this
+// function does.
+fn abort_floor(in lc: Lc, effect: u32, label: u32) -> u64 {
+    let mut i = lc.catches.len();
+    while i > 0 {
+        i = i -% 1;
+        if let Option::Some(frame) = lc.catches.try_get(i) {
+            if frame.handler.label == label && (label != 0 || frame.handler.eff_name == effect) {
+                return frame.floor;
+            }
+        }
+    }
+    0
+}
+
+// The first binding the abortable effects of `row` unwind, or NONE64 when
+// the row has none.
+fn row_abort_floor(in c: Ctx, in lc: Lc, row: u32) -> u64 {
+    let row = c.types.row(row);
+    let mut floor = NONE64;
+    for i in 0..w(row.n) {
+        let effect = c.types.effect_at(add(w(row.a), i));
+        if abortable_effect(in c, effect.name) {
+            let reached = abort_floor(in lc, effect.name, effect.label);
+            if reached < floor {
+                floor = reached;
+            }
+        }
+    }
+    floor
+}
+
+// An abortable checkpoint (E0402): an operation of a non-linear effect, or a
+// call whose row performs one. A handler that drops its continuation unwinds
+// every owned linear binding bound since the handled body that catches it
+// began, so none of them may be live across the call.
+fn check_call_abort(in c: Ctx, inout lc: Lc, in a: Ast, e: Ex, callee: Ex, name: u32) {
+    if lc.dead || lc.fault.code != LinearCode::None {
+        return;
+    }
+    let function = if name == NONE32 {
+        NONE64
+    } else {
+        a.fn_index(name)
+    };
+    let mut floor = NONE64;
+    if function != NONE64 {
+        floor = row_abort_floor(in c, in lc, a.function(function).effects);
+    } else {
+        let mut operation = false;
+        if name != NONE32 {
+            let (effect, _) = split_path(in c.names, name);
+            if effect != NONE32 && a.effect_index(effect) != NONE64 {
+                operation = true;
+                if abortable_effect(in c, effect) {
+                    floor = abort_floor(in lc, effect, 0);
+                }
+            }
+        }
+        if !operation {
+            let ty = c.world.expr_type(callee.s0, callee.s1);
+            if ty != NONE32 && c.types.kind(ty) == TyKind::Fn {
+                floor = row_abort_floor(in c, in lc, c.types.node(ty).r2);
+            }
+        }
+    }
+    if floor == NONE64 {
+        return;
+    }
+    if lc.handler_floor != NONE64 && lc.handler_floor > floor {
+        floor = lc.handler_floor;
+    }
+    for i in floor..lc.env.len() {
+        let mut b = binding(in lc, i);
+        if b.owned
+            && b.required
+            && !b.continuation
+            && b.state == Own::Live
+            && find(in lc, b.name) == i
+        {
+            b.s0 = e.s0;
+            b.s1 = e.s1;
+            report(inout lc, LinearCode::AbortLive, b);
+            return;
+        }
     }
 }
 
@@ -3063,6 +3168,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
     }
     if !handled_generator_call {
         record_call_effects(in c, inout lc, in a, callee, name);
+        check_call_abort(in c, inout lc, in a, e, callee, name);
     }
 }
 
@@ -4707,6 +4813,12 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: Chun
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::UnsafeStreamMove {
         r#out.extend(in "E0305: cannot move stream from an unverified owned binding '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::AbortLive {
+        r#out.extend(
+            in "E0402: an abortable operation may unwind the live linear value '".as_bytes()
+        );
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::ScopeAbort {
