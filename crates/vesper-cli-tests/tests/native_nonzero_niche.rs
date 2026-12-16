@@ -1,7 +1,9 @@
-//! `Option[NonZeroU64]` (#8153): packed into its payload's niche or not, a
-//! program that builds, passes, stores and matches one gives the same answer
-//! in the evaluator and as a native executable. The packed layout is behind a
-//! gate in `@vesper/check-layout`; this test holds both layouts to one result.
+//! `Option[NonZeroU64]` (#8153) packs into its payload's niche (8 bytes, `None`
+//! is the zero word). A program that builds, passes, stores and matches one
+//! gives the same answer in the evaluator and as a native executable. Each
+//! program declares the one `NonZeroU64` the checker accepts, and keeps its
+//! struct literals out of functions that use what the contract prover cannot
+//! model (a sequence), which the checker declines rather than erases.
 mod support;
 use std::{
     fs,
@@ -36,7 +38,7 @@ const MANIFEST: &str =
 /// Builds a value, passes it through calls, keeps it in a struct field and a
 /// loop-carried local, and matches it; the sum is 3330.
 const PROGRAM: &str = r#"
-copy struct NonZeroU64 { value: u64 }
+copy struct NonZeroU64 { value: { v: u64 | v != 0 } }
 copy struct Slot { id: u64, cur: Option[NonZeroU64] }
 
 fn make(x: u64) -> Option[NonZeroU64] {
@@ -88,7 +90,7 @@ const SUM: u64 = 3330;
 
 /// `==` between packed or unpacked values, and `if let` over one.
 const COMPARE: &str = r#"
-copy struct NonZeroU64 { value: u64 }
+copy struct NonZeroU64 { value: { v: u64 | v != 0 } }
 
 fn make(x: u64) -> Option[NonZeroU64] {
     if x == 0 { return None; }
@@ -113,7 +115,7 @@ const COMPARE_RESULT: u64 = 107;
 
 /// An `Option[NonZeroU64]` as the payload of another enum.
 const NESTED: &str = r#"
-copy struct NonZeroU64 { value: u64 }
+copy struct NonZeroU64 { value: { v: u64 | v != 0 } }
 copy enum Shape { A(Option[NonZeroU64]), B(u64) }
 
 fn make(x: u64) -> Option[NonZeroU64] {
@@ -138,12 +140,12 @@ const NESTED_RESULT: u64 = 511;
 /// The `Option`s a sequence hands out (`try_get`, `pop`), and a sequence of
 /// them.
 const SEQUENCES: &str = r#"
-copy struct NonZeroU64 { value: u64 }
+copy struct NonZeroU64 { value: { v: u64 | v != 0 } }
 fn make(x: u64) -> Option[NonZeroU64] { if x == 0 { return None; } Some(NonZeroU64 { value: x }) }
 fn main() -> u64 {
     let mut seq = ChunkSeq::new[NonZeroU64]();
-    seq.push(NonZeroU64 { value: 11 });
-    seq.push(NonZeroU64 { value: 22 });
+    match make(11) { Some(n) => seq.push(n), None => {} }
+    match make(22) { Some(n) => seq.push(n), None => {} }
     let mut t: u64 = 0;
     match seq.try_get(1) { Some(n) => t = t +% n.value, None => t = t +% 1000 }
     match seq.try_get(9) { Some(n) => t = t +% n.value, None => t = t +% 7 }
