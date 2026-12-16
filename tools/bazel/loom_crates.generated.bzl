@@ -767,6 +767,7 @@ LOOM_CRATES = {
             directory = "vesper",
             deps = [
                 "//packages/vesper-crypto:package",
+                "//packages/vesper-std/fs:package",
                 "//packages/vesper-std/unicode:package",
             ],
         ),

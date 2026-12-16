@@ -201,6 +201,17 @@ The OS wall clock and its integrity remain trust assumptions. Tough's accepted m
 
 ## Unix checkpoint store
 
+Enable `vesper-checkpoint-store` to read and publish checkpoints through
+`@vesper-std/fs`. Reads borrow the checked file descriptor and consume at
+most one byte beyond the checkpoint limit. During recovery, Vesper recognizes
+staging names with decimal process and counter fields. The host checks each
+entry before removing it. Vesper writes the private staging file, syncs its contents,
+renames it over the previous checkpoint and syncs the directory. The Unix
+host retains the exclusive lock, checks ownership and permissions, opens
+the private file and removes any staging file left by an error. A failure
+after rename can leave the new checkpoint visible. Reopen the store before
+continuing after any publication failure. Rust remains the default.
+
 `state::CheckpointStore` provides explicit `create` and `open`, bounded
 `load_checkpoint`, and `commit_checkpoint`. Keep its exclusive OS-lock guard
 through loading, verification and committing. State directories must belong to

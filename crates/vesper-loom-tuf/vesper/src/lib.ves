@@ -15,6 +15,7 @@ use self::fetch::{
 };
 use self::http::{http_feed, request_target};
 use self::scope::path_matches;
+use @vesper-std/fs::sys::{os_read, os_write, os_sync, os_rename, os_sync_dir};
 use self::timestamp::{
     INSTANT_WORDS, SECONDS_WORD, NANOS_WORD, canonical_time, clock_time, parse_time, root_time,
     unexpired
@@ -7696,6 +7697,94 @@ pub fn tuf_http_get(in path: Str, in host: Str, port: u64) -> ChunkSeq[u8] {
         );
     }
     request
+}
+
+const CHECKPOINT_READ_STEP: u64 = 8192;
+
+// The host lends the descriptor it checked under the lock. Never reopen a
+// path here. Read one byte past the budget at most, even at a chunk boundary.
+pub fn tuf_read_checkpoint(
+    fd: i32,
+    limit: u64,
+    inout bytes: ChunkSeq[u8],
+    inout exceeded: bool
+) -> u64 eff [Ffi[StdFs]] {
+    bytes.truncate(0);
+    exceeded = false;
+    let mut err: u64 = 0;
+    loop {
+        let at = bytes.len();
+        let room = limit -% at;
+        let step = if room < CHECKPOINT_READ_STEP {
+            room +% 1
+        } else {
+            CHECKPOINT_READ_STEP
+        };
+        bytes.resize(at +% step, 0);
+        let count = os_read(fd, inout bytes, at, inout err);
+        if err != 0 || count > room {
+            exceeded = count > room;
+            bytes.truncate(0);
+            break;
+        }
+        bytes.truncate(at +% count);
+        if count < step {
+            break;
+        }
+    }
+    err
+}
+
+// Cleanup recognizes only PID-counter pairs. Neither number needs to fit
+// in a machine word. Directory enumeration can yield arbitrary Unix bytes.
+pub fn tuf_staging_name(in name: Slice[u8], in prefix: Str) -> bool {
+    let start = prefix.len();
+    if name.len() <= start {
+        return false;
+    }
+    for i in 0..start {
+        if name.try_get(i).unwrap_or(0) != str_byte(in prefix, i) {
+            return false;
+        }
+    }
+    let mut separator = false;
+    let mut digits = false;
+    for i in start..name.len() {
+        let b = name.try_get(i).unwrap_or(0);
+        if canon_is_digit(b) {
+            digits = true;
+        } else if b == BYTE_DASH && digits && !separator {
+            separator = true;
+            digits = false;
+        } else {
+            return false;
+        }
+    }
+    separator && digits
+}
+
+// Borrow the private staging descriptor under the caller's exclusive lock.
+// Never publish unsynced data. A directory sync error after rename still
+// fails the transaction, so the host must reopen before reading again.
+pub fn tuf_publish_checkpoint(
+    fd: i32,
+    in data: Slice[u8],
+    in staging: Slice[u8],
+    in destination: Slice[u8],
+    in directory: Slice[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    if os_write(fd, in data, inout err) != 0 {
+        return err;
+    }
+    if os_sync(fd, inout err) != 0 {
+        return err;
+    }
+    if os_rename(in staging, in destination, inout err) != 0 {
+        return err;
+    }
+    let _ = os_sync_dir(in directory, inout err);
+    err
 }
 
 pub fn tuf_http_feed(
