@@ -248,15 +248,17 @@ for (const operator of ["as%", ":>", "as?", "as|"]) {
   assert(castScopes.slice(start, start + operator.length)
     .every((stack) => stack.includes("keyword.operator.cast.vesper")), operator);
 }
-const generatorProbe = "fn gen() {} fn yield() {}\ngen fn values() { yield 1; yield from items; let from = 0; }";
+const generatorProbe = "fn gen() {} fn yield() {}\ngen fn values() { yield; yield 1; yield from items; let from = 0; let x = yield; }";
 const generatorScopes = scopes(generatorProbe);
 const generatorScope = "keyword.control.generator.vesper";
-for (const phrase of ["gen fn", "yield 1", "yield from", "from items"]) {
+for (const phrase of ["gen fn", "yield;", "yield 1", "yield from", "from items"]) {
   assert(generatorScopes[generatorProbe.indexOf(phrase)].includes(generatorScope), phrase);
 }
 for (const phrase of ["gen()", "yield()", "from ="]) {
   assert(!generatorScopes[generatorProbe.indexOf(phrase)].includes(generatorScope), phrase);
 }
+const bareYieldIdent = generatorProbe.indexOf("= yield;") + 2;
+assert(!generatorScopes[bareYieldIdent].includes(generatorScope), "= yield;");
 
 // ---- run ----
 

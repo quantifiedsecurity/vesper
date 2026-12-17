@@ -11,6 +11,7 @@ use @vesper/check-data::util::{inc, inc32, n32, u32_at, u64_at, w};
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::input::{Reader};
 use @vesper-std/bytes::ascii::{DIGIT_NINE, DIGIT_ZERO};
+use self::plan::{PLAN_CONSTANTS_TAG};
 use self::text::{WORD_BYTES, WORD_ROUND_UP, text};
 
 // `AbiType` kinds (words.rs `K_*`).
@@ -184,6 +185,34 @@ pub copy struct FnRow {
     result_in_place: bool,
 }
 
+pub copy struct ConstRow {
+    name: u32,
+    symbol: u32,
+    ty: u32,
+    words: u64,
+    pointer: bool,
+    in_place: bool,
+}
+
+pub fn const_as_fn(c: ConstRow) -> FnRow {
+    FnRow {
+        name: c.name,
+        symbol: c.symbol,
+        p0: 0,
+        pn: 0,
+        result: c.ty,
+        result_words: c.words,
+        result_pointer: c.pointer,
+        e0: 0,
+        en: 0,
+        fail: 0,
+        instance_of: 0,
+        l0: 0,
+        ln: 0,
+        result_in_place: c.in_place,
+    }
+}
+
 pub copy struct LibRow {
     name: u32,
     handler: u32,
@@ -220,6 +249,7 @@ pub struct Iface {
     vars: ChunkSeq[VarRow],
     fields: ChunkSeq[FieldRow],
     fns: ChunkSeq[FnRow],
+    consts: ChunkSeq[ConstRow],
     params: ChunkSeq[ParamRow],
     errs: ChunkSeq[u32],
     fn_libs: ChunkSeq[u32],
@@ -428,6 +458,31 @@ pub fn read_iface(in b: Slice[u8]) -> Iface {
         let rust_path = osym(in nmap, r.word(in b));
         libs.push(LibRow { name, handler, s0, sn, rust_path });
     }
+    let mut consts = ChunkSeq::new[ConstRow]();
+    if r.pos < b.len() {
+        let tag = r.word(in b);
+        if tag == PLAN_CONSTANTS_TAG {
+            let ccount = r.word(in b);
+            for _ci in 0..ccount {
+                let cname = nsym(in nmap, r.word(in b));
+                let csym = nsym(in nmap, r.word(in b));
+                let cty = n32(r.word(in b));
+                let words = r.word(in b);
+                let pointer = r.word(in b) != 0;
+                let in_place = r.word(in b) != 0;
+                consts.push(ConstRow {
+                    name: cname,
+                    symbol: csym,
+                    ty: cty,
+                    words,
+                    pointer,
+                    in_place
+                });
+            }
+        }
+    }
+    // The constant table is the last reader of the name map; reuse its
+    // storage for the declaration index.
     nmap.clear();
     let mut by_name = nmap;
     by_name.resize(names.len(), 0);
@@ -444,6 +499,7 @@ pub fn read_iface(in b: Slice[u8]) -> Iface {
         vars,
         fields,
         fns,
+        consts,
         params,
         errs,
         fn_libs,
@@ -497,6 +553,14 @@ impl Iface {
 
     pub fn decl(in self, i: u64) -> DeclRow {
         decl_at(in self.decls.as_slice(), i)
+    }
+
+    pub fn const_row(in self, i: u64) -> ConstRow {
+        match self.consts.try_get(i) {
+            Option::Some(c) => c,
+            Option::None =>
+                ConstRow { name: 0, symbol: 0, ty: 0, words: 0, pointer: false, in_place: false },
+        }
     }
 
     // The declaration named `s`: its index + 1, 0 for none.

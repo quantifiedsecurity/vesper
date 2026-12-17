@@ -903,8 +903,13 @@ fn correct_pattern_range(inout tc.{types, world.k}: Tc, in a: Ast, p: Pt, ty: u3
     if !range_bound_ok(known, name, first) || !range_bound_ok(known, name, last) {
         return false;
     }
+    let inclusive = p.c != 0;
     if first.c == last.c {
-        return first.b <= last.b;
+        return if inclusive {
+            first.b <= last.b
+        } else {
+            first.b < last.b
+        };
     }
     if int_unsigned(known, name) {
         first.c < last.c
@@ -5846,22 +5851,47 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 lv
             }
         } else {
-            let dt = default_type(inout tc.types, expected);
-            let (adt, _vi, _vars) = ctor_info(inout tc, nm, dt);
-            if adt != NONE32 {
-                let record = tc.world.adt(adt);
-                let owner = record.name;
-                if tc.types.kind(dt) == TyKind::Named && tc.types.name(dt) == owner {
-                    dt
-                } else if record.gn != 0 {
-                    tc.scratch1.clear();
-                    tc.scratch1.resize(w(record.gn), tc.infer_ty);
-                    tc.types.named(owner, in tc.scratch1)
+            // A constant is looked up before a constructor: `ctor_info` falls
+            // back to a variant of that short name in any enum, so an
+            // integer-backed enum member such as `Ch::At` would otherwise be
+            // typed as whichever enum elsewhere has an `At` variant.
+            let constant = match find_fn(in a, nm) {
+                Option::Some(f) => if f.constant {
+                    Option::Some(f)
                 } else {
-                    tc.types.named0(owner)
-                }
-            } else {
-                inferred_function_item(inout tc, in a, nm, expected)
+                    Option::None
+                },
+                Option::None => Option::None,
+            };
+            match constant {
+                Option::Some(f) => if tc.types.kind(f.result) == TyKind::Infer {
+                    expected
+                } else {
+                    let goal = is_int_ty(in tc, expected);
+                    if goal && f.result != expected && is_int_ty(in tc, f.result) {
+                        tc.lit_mismatch = true;
+                    }
+                    f.result
+                },
+                Option::None => {
+                    let dt = default_type(inout tc.types, expected);
+                    let (adt, _vi, _vars) = ctor_info(inout tc, nm, dt);
+                    if adt != NONE32 {
+                        let record = tc.world.adt(adt);
+                        let owner = record.name;
+                        if tc.types.kind(dt) == TyKind::Named && tc.types.name(dt) == owner {
+                            dt
+                        } else if record.gn != 0 {
+                            tc.scratch1.clear();
+                            tc.scratch1.resize(w(record.gn), tc.infer_ty);
+                            tc.types.named(owner, in tc.scratch1)
+                        } else {
+                            tc.types.named0(owner)
+                        }
+                    } else {
+                        inferred_function_item(inout tc, in a, nm, expected)
+                    }
+                },
             }
         }
     } else if e.kind == X_TUPLE {
@@ -5999,7 +6029,8 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         let range = index.kind == X_RANGE;
         let is_rng = range || (index.kind == X_BINARY && is_op(in tc, n32(index.a), in ".."));
         let text_base = bt == tc.str_ty || tc.types.name(bt) == tc.world.k.string;
-        let index_goal = if seq_base || range || (is_rng && text_base) {
+        let array_base = tc.types.kind(bt) == TyKind::Tuple && tc.types.arity(bt) > 0;
+        let index_goal = if seq_base || range || (is_rng && (text_base || array_base)) {
             tc.u64_ty
         } else {
             tc.infer_ty
@@ -6207,7 +6238,11 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             if is_let != 0 {
                 match a.pts.try_get(pt) {
                     Option::Some(pv) => {
-                        if pv.kind != Pat::Literal && pv.kind != Pat::Constructor && pv.c > 0 {
+                        if pv.kind != Pat::Literal
+                            && pv.kind != Pat::Constructor
+                            && pv.kind != Pat::Range
+                            && pv.c > 0
+                        {
                             let ann = n32(pv.c -% 1);
                             if tc.types.kind(ann) != TyKind::Infer {
                                 exp = region_annotation(inout tc, ann);
@@ -7835,6 +7870,11 @@ fn invalid_constant_expr(
             if u32_at(in bindings, i) == n32(e.a) {
                 return Option::None;
             }
+        }
+        let target = a.fn_index(n32(e.a));
+        if target != NONE64 && a.function(target).constant {
+            edges.push(ConstantEdge { target: target, span: span });
+            return Option::None;
         }
         let (adt, _, _) = ctor_info(inout tc, n32(e.a), NONE32);
         return if adt == NONE32 {

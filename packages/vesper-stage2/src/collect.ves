@@ -43,6 +43,7 @@ const MODE_COPY: u8 = 0;
 // `Item` kinds (@vesper/ast `ItemNode`) of the trait frontend.
 const ITEM_TRAIT: u8 = 5;
 const ITEM_CONFORMANCE: u8 = 6;
+const ITEM_CONSTANT: u8 = 7;
 // The mode bound of a stub's `Self` parameter.
 const SELF_BOUND: u8 = 0;
 use @vesper/check-data::world::{
@@ -122,11 +123,24 @@ pub copy struct RegionDeclaration {
     end: u32,
 }
 
+pub copy struct ConstInfo {
+    name: u32,
+    mod_idx: u32,
+    ty: u32,
+    initializer: u32,
+    untyped: bool,
+    public: bool,
+    exported: bool,
+    start: u32,
+    end: u32,
+}
+
 pub struct CollectedProgram {
     names: Names,
     types: Types,
     world: World,
     fns: ChunkSeq[FnInfo],
+    constants: ChunkSeq[ConstInfo],
     params: ChunkSeq[ParamInfo],
     fn_generics: ChunkSeq[Generic],
     eff_decls: ChunkSeq[EffDeclInfo],
@@ -883,6 +897,7 @@ fn collect_program_with(
         previous_base = base;
     }
     let mut fns = ChunkSeq::new[FnInfo]();
+    let mut constants = ChunkSeq::new[ConstInfo]();
     let mut params = ChunkSeq::new[ParamInfo]();
     let mut fn_generics = ChunkSeq::new[Generic]();
     let mut eff_decls = ChunkSeq::new[EffDeclInfo]();
@@ -1127,6 +1142,35 @@ fn collect_program_with(
                             inout fns,
                             inout tr
                         );
+                    } else if item.kind == ITEM_CONSTANT {
+                        if let Option::Some(c) = m.ast.constants.try_get(w(item.node)) {
+                            let cname = translate_sym(
+                                in m.ast,
+                                c.name,
+                                inout names,
+                                inout cache,
+                                inout tmp
+                            );
+                            let cty = lower_ty(
+                                in m.ast,
+                                c.ty,
+                                inout names,
+                                inout types,
+                                inout cache,
+                                inout tmp
+                            );
+                            constants.push(ConstInfo {
+                                name: cname,
+                                mod_idx: n32(mi),
+                                ty: cty,
+                                initializer: c.initializer,
+                                untyped: c.untyped,
+                                public: c.public,
+                                exported: c.exported,
+                                start: c.start,
+                                end: c.end,
+                            });
+                        }
                     }
                 }
                 if traits {
@@ -1929,6 +1973,7 @@ fn collect_program_with(
         types,
         world,
         fns,
+        constants,
         params,
         fn_generics,
         eff_decls,
@@ -2051,23 +2096,44 @@ fn normalize_collected_aliases(
                         in bound,
                         inout program.alias_error
                     );
+                if conf.trait_type != NONE32 {
+                    normalized
+                        .trait_type = alias_type_or_mark(
+                            in program.aliases,
+                            inout program.types,
+                            conf.trait_type,
+                            in bound,
+                            inout program.alias_error
+                        );
+                }
                 let _ = program.tr.confs.try_set(ci, normalized);
             },
             Option::None => {},
         }
     }
-    // Concrete associated bindings have no conformance generic parameters.
-    let unbound = vars_new();
     for ai in 0..program.tr.associated.len() {
         match program.tr.associated.try_get(ai) {
             Option::Some(binding) => {
+                let mut bound = vars_new();
+                match program.tr.confs.try_get(binding.conf) {
+                    Option::Some(conf) => {
+                        for gi in 0..w(conf.gn) {
+                            let name = u32_at(
+                                in program.tr.conf_gens,
+                                wrapping_add(w(conf.g0), gi)
+                            );
+                            bound.set(name, program.types.infer);
+                        }
+                    },
+                    Option::None => {},
+                }
                 let mut normalized = binding;
                 normalized
                     .ty = alias_type_or_mark(
                         in program.aliases,
                         inout program.types,
                         binding.ty,
-                        in unbound,
+                        in bound,
                         inout program.alias_error
                     );
                 let _ = program.tr.associated.try_set(ai, normalized);
@@ -2439,9 +2505,7 @@ fn collect_conformance(
         }
     }
     let f0 = n32(tr.cf_fn.len());
-    let has_bindings = gn == 0
-        && list_len(in ast, tref.args) == 0
-        && list_len(in ast, c.assoc) != 0;
+    let has_bindings = list_len(in ast, c.assoc) != 0;
     // Keep `Self` in the raw signature until the owning conformance is known.
     let signature_self = if has_bindings { NONE32 } else { self_name };
     let wn = list_len(in ast, c.wheres);

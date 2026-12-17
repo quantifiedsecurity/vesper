@@ -1112,7 +1112,7 @@ fn mark_generator_pattern(pattern: &mut Pattern, origin: &Span, next: &mut usize
                 mark_generator_pattern(pattern, origin, next);
             }
         }
-        PatternKind::Range { first, last } => {
+        PatternKind::Range { first, last, .. } => {
             mark_generator_pattern(first, origin, next);
             mark_generator_pattern(last, origin, next);
         }

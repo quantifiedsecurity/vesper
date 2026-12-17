@@ -21,11 +21,11 @@
 // world.
 
 use @vesper/ast::{
-    Ast, AdtNode, EffectDeclNode, EffectNode, EffectsNode, FieldNode, FnNode, GenericNode, ImplNode,
-    ConfNode, ItemNode, ParamNode, TraitNode, TraitRefNode, TypeNode, VariantNode, EX_BLOCK,
-    EX_FIELD, EX_LITERAL, EX_NAME, LIT_INT, ast_clone_in_heap, expr_at, list_at, list_len, lit_at,
-    none, pat_at, type_at, type_name, BOUNDED_EFFECT_GRADE_NAME, EQUALITY_EFFECT_GRADE_NAME,
-    EXACT_EFFECT_GRADE_NAME, TYPE_PART_I_EXPR
+    Ast, AdtNode, ConstantDecl, EffectDeclNode, EffectNode, EffectsNode, FieldNode, FnNode,
+    GenericNode, ITEM_CONSTANT, ImplNode, ConfNode, ItemNode, ParamNode, TraitNode, TraitRefNode,
+    TypeNode, VariantNode, EX_BLOCK, EX_FIELD, EX_LITERAL, EX_NAME, LIT_INT, ast_clone_in_heap,
+    expr_at, list_at, list_len, lit_at, none, pat_at, type_at, type_name, BOUNDED_EFFECT_GRADE_NAME,
+    EQUALITY_EFFECT_GRADE_NAME, EXACT_EFFECT_GRADE_NAME, TYPE_PART_I_EXPR
 };
 use @vesper/ast::generators::{GeneratorShell, generator_shells};
 use @vesper/ast::lower::{lower_source};
@@ -282,6 +282,7 @@ pub struct Collect {
     adts: Table,
     effects: Table,
     functions: Table,
+    constants: Table,
     // The diagnostics' dump lines, in order.
     diags: ChunkSeq[u8],
     // The module brought in the region prelude.
@@ -422,6 +423,15 @@ fn collect_item(
         if insert(inout c.functions, in key, entry) {
             let m = prefixed("duplicate function ", in a, n.name);
             diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
+        }
+    } else if it.kind == ITEM_CONSTANT {
+        if let Option::Some(n) = a.constants.try_get(widen_u64(it.node)) {
+            let key = name_text(in a, n.name);
+            let entry = Entry { src, node: it.node, imp: none() };
+            if insert(inout c.constants, in key, entry) {
+                let m = prefixed("duplicate constant ", in a, n.name);
+                diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
+            }
         }
     } else if it.kind == I_IMPL {
         let b = impl_node(in a, it.node);
@@ -1272,6 +1282,7 @@ fn collected_ast(sink module: Ast, checked: bool) -> Collected {
         adts: table_new(),
         effects: table_new(),
         functions: table_new(),
+        constants: table_new(),
         diags: ChunkSeq::new[u8](),
         region_prelude: with_region
     };
@@ -3113,8 +3124,8 @@ fn text_at(in text: Slice[u8], at: u64, in part: Str) -> bool {
     true
 }
 
-// Group name of a module constant adapter. A loaded package prefixes its
-// function and its group with the same mangled module path.
+// Group name of a module constant (direct `E::M` / `pkg__E::M` or legacy
+// `const$E::M` adapter).
 pub fn member_group(in text: Slice[u8], inout group: ChunkSeq[u8]) -> bool {
     for at in 0..text.len() {
         if !text_at(in text, at, in CONST_PREFIX)
@@ -3134,20 +3145,52 @@ pub fn member_group(in text: Slice[u8], inout group: ChunkSeq[u8]) -> bool {
         }
         return true;
     }
+    for end in 0..text.len() {
+        if text_at(in text, end, in MEMBER_SEPARATOR) {
+            group.extend(in text[0..end]);
+            return true;
+        }
+    }
     false
 }
 
 // The parser and package loader inline integer members of `enum E: _` at
-// use sites. Their synthetic declarations are removed before collecting, as
+// use sites. Their declarations are removed before collecting, as
 // Rust's `untyped_members` does; a member that is a duplicate, named like a
 // type or effect, or not a literal still goes, its rows coming from
-// `untyped_member_findings`. Decline unresolved uses and members whose
-// declaration is not an untyped function of the group.
+// `untyped_member_findings`.
 fn literal_member_names(in a: Ast) -> Option[ChunkSeq[bool]] {
     let mut members = ChunkSeq::new[bool]();
     let mut literals = ChunkSeq::new[bool]();
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind == ITEM_CONSTANT {
+            let c = match a.constants.try_get(widen_u64(it.node)) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            if !c.untyped && c.ty != none() && type_at(in a, c.ty).kind != T_INFER {
+                continue;
+            }
+            let name = name_text(in a, c.name);
+            let mut group = ChunkSeq::new[u8]();
+            if !member_group(in name.as_bytes(), inout group) {
+                continue;
+            }
+            if c.ty == none() || group.is_empty() {
+                return Option::None;
+            }
+            if members.is_empty() {
+                members.resize(a.names.len(), false);
+                literals.resize(a.names.len(), false);
+            }
+            let _ = members.try_set(widen_u64(c.name), true);
+            let init = expr_at(in a, c.initializer);
+            if init.kind == EX_LITERAL && lit_at(in a, init.a).kind == LIT_INT {
+                let _ = literals.try_set(widen_u64(c.name), true);
+            }
+            continue;
+        }
         if it.kind != I_FN {
             continue;
         }
@@ -3183,7 +3226,16 @@ fn literal_member_names(in a: Ast) -> Option[ChunkSeq[bool]] {
     }
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
-        if it.kind == I_FN {
+        if it.kind == ITEM_CONSTANT {
+            if let Option::Some(c) = a.constants.try_get(widen_u64(it.node)) {
+                if members.try_get(widen_u64(c.name)).unwrap_or(false)
+                    && !c.untyped
+                    && (c.ty == none() || type_at(in a, c.ty).kind != T_INFER)
+                {
+                    return Option::None;
+                }
+            }
+        } else if it.kind == I_FN {
             let f = fn_node(in a, it.node);
             if members.try_get(widen_u64(f.name)).unwrap_or(false)
                 && (f.result == none() || type_at(in a, f.result).kind != T_INFER)
@@ -3194,8 +3246,7 @@ fn literal_member_names(in a: Ast) -> Option[ChunkSeq[bool]] {
     }
     for i in 0..a.exprs.len() {
         let e = expr_at(in a, wrapping_u32(i));
-        // A use of a non-literal member stays a call of a removed function
-        // (E0201, as Rust); a literal's must have been inlined.
+        // A use of a non-literal member stays unresolved; a literal's must have been inlined.
         if e.kind == EX_NAME && literals.try_get(widen_u64(e.a)).unwrap_or(false) {
             return Option::None;
         }
@@ -3239,6 +3290,35 @@ pub fn untyped_member_findings(in a: Ast) -> ChunkSeq[MemberFinding] {
     seen.resize(a.names.len(), false);
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind == ITEM_CONSTANT {
+            let c = match a.constants.try_get(widen_u64(it.node)) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            if !members.try_get(widen_u64(c.name)).unwrap_or(false) {
+                continue;
+            }
+            let name = name_text(in a, c.name);
+            let mut group = ChunkSeq::new[u8]();
+            let _ = member_group(in name.as_bytes(), inout group);
+            let clash = match a.names.lookup_view(in group.as_slice()) {
+                Option::Some(sym) => kinds.try_get(sym.index()).unwrap_or(false),
+                Option::None => false,
+            };
+            let init = expr_at(in a, c.initializer);
+            let not_literal = init.kind != EX_LITERAL || lit_at(in a, init.a).kind != LIT_INT;
+            let duplicate = seen.try_get(widen_u64(c.name)).unwrap_or(false);
+            let _ = seen.try_set(widen_u64(c.name), true);
+            found.push(MemberFinding {
+                name: c.name,
+                start: widen_u64(c.start),
+                end: widen_u64(c.end),
+                duplicate,
+                clash,
+                not_literal
+            });
+            continue;
+        }
         if it.kind != I_FN {
             continue;
         }

@@ -60,6 +60,10 @@ pub(super) fn expand(
                 }
             }
             Item::Function(function) => resolver.function(function)?,
+            Item::Constant(constant) => {
+                resolver.ty(&mut constant.ty, &constant.span)?;
+                resolver.walk_expr(&mut constant.value)?;
+            }
             Item::Effect(effect) => {
                 for operation in &mut effect.ops {
                     resolver.function(operation)?;
@@ -239,15 +243,19 @@ impl Resolver {
         self.ty(&mut function.result, &function.span)?;
         self.row(&mut function.effects, &function.span)?;
         if let Some(body) = &mut function.body {
-            let mut result = Ok(());
-            walk_exprs(body, &mut |expr| {
-                if result.is_ok() {
-                    result = self.expression(expr);
-                }
-            });
-            result?;
+            self.walk_expr(body)?;
         }
         Ok(())
+    }
+
+    fn walk_expr(&mut self, expr: &mut Expr) -> Result<(), Diagnostic> {
+        let mut result = Ok(());
+        walk_exprs(expr, &mut |node| {
+            if result.is_ok() {
+                result = self.expression(node);
+            }
+        });
+        result
     }
 
     fn expression(&mut self, expr: &mut Expr) -> Result<(), Diagnostic> {

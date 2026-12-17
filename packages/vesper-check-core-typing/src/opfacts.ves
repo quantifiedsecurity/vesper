@@ -24,7 +24,7 @@
 
 use @vesper/check-data::util::{add, copy_seq, n32, u32_at, u64_at, w, take_vector, return_vector};
 use @vesper/check-data::types::{TyKind};
-use self::exprs::{Arm, Arg, Ck, Ex, Stmt, put, put_u64};
+use self::exprs::{Arm, Arg, Ck, Ex, Stmt, fn_index, put, put_u64};
 use self::relations::{lit_of};
 use self::ints::{default_of};
 use self::callfacts::{CallRange, all_ranges, call_bounds};
@@ -841,6 +841,69 @@ fn const_value(in ck: Ck, sym: u32) -> OptV {
     no_v()
 }
 
+// How many module constants one constant's initializer may follow
+// through other constants before its value counts as unknown.
+const CONSTANT_CHAIN_LIMIT: u64 = 64;
+
+// The value of a module constant `sym` that no local shadows, folded
+// from its initializer (`constant_expr_value`).
+fn constant_name_value(in ck: Ck, sym: u32, depth: u64) -> OptV {
+    if depth >= CONSTANT_CHAIN_LIMIT {
+        return no_v();
+    }
+    let f = fn_index(in ck, sym);
+    if f == NONE32 || !ck.fsig(f).constant {
+        return no_v();
+    }
+    let body = function_body(in ck, sym);
+    if body == NONE32 {
+        return no_v();
+    }
+    constant_expr_value(in ck, body, depth)
+}
+
+// A constant initializer's integer value: literals, other constants and
+// checked arithmetic that stays in range.
+fn constant_expr_value(in ck: Ck, start: u32, depth: u64) -> OptV {
+    let mut id = start;
+    let mut e = ck.ex(id);
+    for _step in 0..ck.exs.len() {
+        if e.kind == E_BLOCK && e.n == 0 && e.x != NONE32 {
+            id = e.x;
+            e = ck.ex(id);
+        } else {
+            break;
+        }
+    }
+    if e.kind == E_INT {
+        let v = v_of_literal(e.neg, e.mag, e.hi);
+        return if v.big { no_v() } else { some_v(v) };
+    }
+    if e.kind == E_NAME {
+        return constant_name_value(in ck, e.x, depth +% 1);
+    }
+    if e.kind != E_BINARY {
+        return no_v();
+    }
+    let mut k = kind_of(in ck, e.x);
+    if k.bits == 0 {
+        k = kind_of(in ck, id);
+    }
+    if k.bits == 0 {
+        return no_v();
+    }
+    let l = constant_expr_value(in ck, e.x, depth +% 1);
+    let r = constant_expr_value(in ck, e.z, depth +% 1);
+    if !l.has || !r.has {
+        return no_v();
+    }
+    let folded = fact_checked(k, e.y, l.v, r.v);
+    if folded.st != R_OK || folded.v.big {
+        return no_v();
+    }
+    some_v(folded.v)
+}
+
 // The `+`, `-` or `*` of a wrapping intrinsic name, or 0.
 pub fn wrapping_op(in ck: Ck, sym: u32) -> u32 {
     if spells(in ck, sym, WRAPPING_ADD) {
@@ -871,7 +934,13 @@ fn integer_fact(in ck: Ck, in fw: Fw, id: u32) -> OptV {
                 }
                 b.int
             },
-            Option::None => return no_v(),
+            Option::None => {
+                let c = constant_name_value(in ck, e.x, 0);
+                if !c.has {
+                    return no_v();
+                }
+                c.v
+            },
         }
     } else if e.kind == E_UNARY && e.y == U_NEG {
         let mut k = kind_of(in ck, e.x);
@@ -2088,13 +2157,45 @@ fn forget_place(inout fw: Fw, root: u32) {
     }
 }
 
-// `array_assign` and `array_element_write`: `a[i] op= v` and
-// `a.set(i, v)`, lowered to the array place and the (index, value) pair.
+fn ev_nested_array_target(in ck: Ck, inout fw: Fw, target: u32, outer: Ex) -> u32 {
+    let mut steps: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut cur = target;
+    loop {
+        let cur_ex = ck.ex(cur);
+        if cur_ex.kind == E_FIELD || (cur_ex.kind == E_INDEX && cur_ex.y == 0) {
+            steps.push(cur);
+            cur = cur_ex.x;
+        } else {
+            break;
+        }
+    }
+    let root_ex = ck.ex(cur);
+    if root_ex.kind != E_NAME {
+        return NONE32;
+    }
+    let mut si = steps.len();
+    while si != 0 {
+        si = wrapping_sub(si, 1);
+        let step_ex = ck.ex(u32_at(in steps, si));
+        if step_ex.kind == E_INDEX && step_ex.y == 0 {
+            let base_ty = ty_of(in ck, step_ex.x);
+            let n = array_len(in ck, base_ty);
+            let _i = ev(in ck, inout fw, step_ex.z);
+            if n != 0 && !array_index_total(in ck, in fw, step_ex.z, n) {
+                primitive_failure(inout fw, outer);
+            }
+        }
+    }
+    root_ex.x
+}
+
+// `array_assign` and `array_element_write`: `a[i] op= v`, nested `a[i][j] = v`,
+// and `a.set(i, v)`, lowered to the array place and the (index, value) pair.
 fn ev_array_write(in ck: Ck, inout fw: Fw, e: Ex) {
     let pair = ck.ex(e.z);
     let index = kid(in ck, pair, 0);
     let value = kid(in ck, pair, 1);
-    let root = place_root(in ck, e.x);
+    let root = ev_nested_array_target(in ck, inout fw, e.x, e);
     let base_ty = ty_of(in ck, e.x);
     let n = array_len(in ck, base_ty);
     let _i = ev(in ck, inout fw, index);
@@ -2135,7 +2236,24 @@ fn ev_assign(in ck: Ck, inout fw: Fw, e: Ex) {
     let target = ck.ex(e.x);
     let root = place_root(in ck, e.x);
     if root == NONE32 {
-        let _v = ev(in ck, inout fw, e.z);
+        let nested_root = ev_nested_array_target(in ck, inout fw, e.x, e);
+        let k = kind_of(in ck, e.x);
+        if op == B_SHL || op == B_SHR {
+            ev_shift_amount(in ck, inout fw, e, e.z, k, true);
+        } else {
+            let _v = ev(in ck, inout fw, e.z);
+        }
+        if op != 0 {
+            if k.bits != 0 && may_overflow(op, k) {
+                overflow_failure(inout fw, e);
+            }
+            if k.bits != 0 && (op == B_DIV || op == B_REM) && !nonzero(in ck, in fw, e.z) {
+                primitive_failure(inout fw, e);
+            }
+        }
+        if nested_root != NONE32 {
+            forget_place(inout fw, nested_root);
+        }
         return;
     }
     let path_empty = target.kind == E_NAME;

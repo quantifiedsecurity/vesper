@@ -5,7 +5,7 @@
 use @vesper/ast::{
     Ast, ArgNode, FnNode, ItemNode, ParamNode, StmtNode, none, list_at, list_len, type_at, expr_at,
     TYPE_NAMED, TYPE_TUPLE, lit_at, LIT_INT, LIT_BOOL, LIT_WIDE_INT, EX_LITERAL, EX_NAME, EX_TUPLE,
-    EX_BLOCK, EX_CALL, EX_FIELD, EX_UNARY, EX_BINARY, EX_IF
+    EX_BLOCK, EX_CALL, EX_FIELD, EX_UNARY, EX_BINARY, EX_IF, ITEM_CONSTANT
 };
 use @vesper/ast::generators::{
     FN_ITEM, EX_STRUCT, EX_ASSIGN, EX_LOOP, EX_FOR, EX_RANGE, EX_BREAK, EX_RETURN, EX_CONTINUE,
@@ -45,15 +45,14 @@ fn scalar(in ast: Ast, ty: u32) -> bool {
         || named(in ast, t.a, in "f64")
 }
 
-// An untyped numeric enum lowers each constant to a zero-argument
-// function whose result is inferred at its use. Only such constants
-// may omit the scalar result annotation.
-fn numeric_constant(in ast: Ast, id: u32, ty: u32) -> bool {
+// An untyped numeric enum member has an inferred type that takes its
+// type at each use. Only such constants may omit the scalar annotation.
+fn numeric_constant(in ast: Ast, name: u32, ty: u32) -> bool {
     if type_at(in ast, ty).kind != INFERRED_TYPE {
         return false;
     }
     for decl in ast.constants.as_slice() {
-        if decl.function == id && decl.untyped {
+        if decl.name == name && decl.untyped {
             return true;
         }
     }
@@ -113,9 +112,33 @@ fn wire(in ast: Ast, in state: S, name: u32) -> bool {
 // needs no more work, including in a mutually recursive component.
 struct Walk {
     definitions: ChunkSeq[u32],
+    constants: ChunkSeq[u32],
     visited: ChunkSeq[bool],
     direct: ChunkSeq[bool],
     bodies: ChunkSeq[u32]
+}
+
+fn enqueue_constant(in ast: Ast, inout walk.{bodies, visited, constants}: Walk, name: u32) -> bool {
+    let index = widen_u64(name);
+    let cid = walk.constants.try_get(index).unwrap_or(none());
+    if cid == none() {
+        return false;
+    }
+    if walk.visited.try_get(index) == Option::Some(true) {
+        return true;
+    }
+    let c = match ast.constants.try_get(widen_u64(cid)) {
+        Option::Some(c) => c,
+        Option::None => return false,
+    };
+    if c.initializer == none()
+        || (!scalar(in ast, c.ty) && !(c.untyped && type_at(in ast, c.ty).kind == INFERRED_TYPE))
+    {
+        return false;
+    }
+    walk.visited.try_set(index, true);
+    walk.bodies.push(c.initializer);
+    true
 }
 
 fn enqueue(in ast: Ast, inout walk.{bodies, visited, definitions}: Walk, name: u32) -> bool {
@@ -133,7 +156,7 @@ fn enqueue(in ast: Ast, inout walk.{bodies, visited, definitions}: Walk, name: u
     };
     if f.body == none()
         || list_len(in ast, f.generics) != 0
-        || (!scalar(in ast, f.result) && !numeric_constant(in ast, id, f.result))
+        || (!scalar(in ast, f.result) && !numeric_constant(in ast, f.name, f.result))
     {
         return false;
     }
@@ -161,6 +184,9 @@ fn visit(in ast: Ast, in state: S, inout walk: Walk, id: u32) -> bool {
         return true;
     }
     if x.kind == EX_NAME {
+        if walk.constants.try_get(widen_u64(x.a)).unwrap_or(none()) != none() {
+            return enqueue_constant(in ast, inout walk, x.a);
+        }
         // Never follow a function through a local variable. Callees are
         // checked separately and never appear as ordinary values here.
         return walk.definitions.try_get(widen_u64(x.a)).unwrap_or(none()) == none();
@@ -245,11 +271,13 @@ pub fn callbacks_supported(
     }
     let mut walk = Walk {
         definitions: ChunkSeq::new[u32](),
+        constants: ChunkSeq::new[u32](),
         visited: ChunkSeq::new[bool](),
         direct: ChunkSeq::new[bool](),
         bodies: ChunkSeq::new[u32]()
     };
     walk.definitions.resize(ast.names.len(), none());
+    walk.constants.resize(ast.names.len(), none());
     walk.visited.resize(ast.names.len(), false);
     walk.direct.resize(ast.exprs.len(), false);
     for id in direct_calls.as_slice() {
@@ -266,6 +294,12 @@ pub fn callbacks_supported(
                 Option::None => return false,
             };
             walk.definitions.try_set(widen_u64(f.name), item.node);
+        } else if item.kind == ITEM_CONSTANT {
+            let c = match ast.constants.try_get(widen_u64(item.node)) {
+                Option::Some(c) => c,
+                Option::None => return false,
+            };
+            walk.constants.try_set(widen_u64(c.name), item.node);
         }
     }
     for name in roots.as_slice() {

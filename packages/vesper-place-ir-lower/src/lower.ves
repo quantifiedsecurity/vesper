@@ -1064,6 +1064,7 @@ fn pattern_with_slots(inout l: L, pattern_id: u64, ty: u32, rename: bool, reuse:
     } else if pat.kind == Pat::Literal {
         put_literal(inout l, pat.a, pat.b, pat.c);
     } else if pat.kind == Pat::Range {
+        put(inout l, pat.c, Tag::Raw);
         pattern(inout l, pat.a, ty, false);
         pattern(inout l, pat.b, ty, false);
     } else if pat.kind == Pat::Tuple {
@@ -1197,8 +1198,24 @@ fn argument_with(
         return Arg { pass, value, root: root +% 1, path };
     }
     return_vector[u32](inout l.ctx.types.work.ids, sink syms);
+    let ex = l.ast.ex(id);
+    if pass == TyPass::Inout && ex.kind == X_INDEX {
+        let index_ex = l.ast.ex(ex.b);
+        if index_ex.kind == X_BINARY && n32(index_ex.a) == l.dotdot_sym {
+            let value = emit_subslice(inout l, ex, index_ex, TyPass::Inout);
+            return Arg { pass, value, root: 0, path: 0 };
+        }
+    }
     let value = expr(inout l, id);
     Arg { pass, value, root: 0, path: 0 }
+}
+
+fn emit_subslice(inout l: L, ex: Ex, index_ex: Ex, base_pass: u8) -> u32 {
+    let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
+    args.push(argument(inout l, ex.a, base_pass, 0, 0));
+    args.push(argument(inout l, index_ex.b, TyPass::Sink, 0, 0));
+    args.push(argument(inout l, index_ex.c, TyPass::Sink, 0, 0));
+    emit_pool_args(inout l, Op::Seq, PoolKind::MakeSeq, l.seq_subslice_sym, in args, ex.s0, ex.s1)
 }
 
 // `Lower::argument`.
@@ -1359,6 +1376,23 @@ pub fn expr(inout l: L, id: u64) -> u32 {
             put(inout l, 0, Tag::Raw);
             return emit(inout l, Op::Data, ops_start, ex.s0, ex.s1);
         }
+        if !has_alias(in l, name_sym) {
+            let row = l.ast.fn_index(name_sym);
+            if row != NONE64 && l.ast.function(row).constant {
+                if let Option::Some(value) = scalar_constant(in l, l.ast.function(row)) {
+                    let ops_start = l.operands.len();
+                    put_literal(inout l, value.a, value.b, value.c);
+                    return emit(inout l, Op::Const, ops_start, ex.s0, ex.s1);
+                }
+                let args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
+                let ops_start = l.operands.len();
+                put(inout l, w(name_sym), Tag::Name);
+                put_args(inout l, in args);
+                put(inout l, 0, Tag::Raw);
+                put(inout l, 0, Tag::OptName);
+                return emit(inout l, Op::Call, ops_start, ex.s0, ex.s1);
+            }
+        }
         let mut root = alias_of(in l, name_sym);
         if root == NONE32 {
             root = name_sym;
@@ -1422,19 +1456,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     if kind == X_INDEX {
         let index_ex = l.ast.ex(ex.b);
         if index_ex.kind == X_BINARY && n32(index_ex.a) == l.dotdot_sym {
-            let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
-            args.push(argument(inout l, ex.a, TyPass::In, 0, 0));
-            args.push(argument(inout l, index_ex.b, TyPass::Sink, 0, 0));
-            args.push(argument(inout l, index_ex.c, TyPass::Sink, 0, 0));
-            return emit_pool_args(
-                inout l,
-                Op::Seq,
-                PoolKind::MakeSeq,
-                l.seq_subslice_sym,
-                in args,
-                ex.s0,
-                ex.s1
-            );
+            return emit_subslice(inout l, ex, index_ex, TyPass::In);
         }
         let target = l.ast.ex(ex.a);
         let target_ty = span_type(in l, target.s0, target.s1);
@@ -1514,11 +1536,21 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     if kind == X_ASSIGN {
         let target = l.ast.ex(ex.b);
         if target.kind == X_INDEX && array_type(in l, l.ast.ex(target.a)) != NONE32 {
+            let mut check_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            if place(inout l, target.a, inout check_syms, false) != NONE32 {
+                return array_index_assign(inout l, ex, target);
+            }
+            if is_nested_array_target(in l, ex.b) {
+                return nested_array_assign(inout l, ex);
+            }
             return array_index_assign(inout l, ex, target);
         }
         let (site, pass) = element_site(inout l, ex);
         if site != NONE64 {
             return lower_element_site(inout l, id, ex, site, pass);
+        }
+        if target.kind == X_FIELD && is_nested_array_target(in l, ex.b) {
+            return nested_array_assign(inout l, ex);
         }
         let value = expr(inout l, ex.c);
         let mut syms: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
@@ -2068,6 +2100,231 @@ fn array_len(inout l: L, ex: Ex, callee: Ex) -> u32 {
 
 // `a[i] = v` and `a[i] op= v` on an array: the element write `a.set(i, v)`
 // makes, with the operator spelled `[]` then the assignment's (`[]=`,
+const NESTED_ARRAY_TMP_PREFIX: Str = "$arrtmp";
+
+fn is_nested_array_target(in l: L, target_id: u64) -> bool {
+    let mut cur_id = target_id;
+    let mut has_array_index = false;
+    loop {
+        let cur = l.ast.ex(cur_id);
+        if cur.kind == X_FIELD {
+            cur_id = cur.a;
+        } else if cur.kind == X_INDEX {
+            let idx_ex = l.ast.ex(cur.b);
+            if idx_ex.kind == X_BINARY && n32(idx_ex.a) == l.dotdot_sym {
+                return false;
+            }
+            if array_type(in l, l.ast.ex(cur.a)) == NONE32 {
+                return false;
+            }
+            has_array_index = true;
+            cur_id = cur.a;
+        } else {
+            return has_array_index && cur.kind == X_NAME;
+        }
+    }
+}
+
+fn format_place_display(inout l: L, root: u32, in syms: ChunkSeq[u32]) -> u32 {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if root != NONE32 {
+        name_bytes(in l, root, inout text);
+        for i in 0..syms.len() {
+            text.push(FIELD_PATH_SEPARATOR);
+            name_bytes(in l, u32_at(in syms, i), inout text);
+        }
+    }
+    intern_bytes(inout l, in text)
+}
+
+fn emit_array_write_raw(
+    inout l: L,
+    root: u32,
+    in syms: ChunkSeq[u32],
+    idx_val: u32,
+    val: u32,
+    op_sym: u32,
+    pair_s0: u64,
+    pair_s1: u64,
+    write_s0: u64,
+    write_s1: u64
+) -> u32 {
+    let pair_start = l.operands.len();
+    put(inout l, ARRAY_SET_ARGS, Tag::Raw);
+    put(inout l, w(idx_val), Tag::Value);
+    put(inout l, w(val), Tag::Value);
+    let idx_ty = val_ty(in l, idx_val);
+    let v_ty = val_ty(in l, val);
+    let mut pair_items: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    pair_items.push(
+        if idx_ty == NONE32 {
+            l.ctx.types.infer
+        } else {
+            idx_ty
+        }
+    );
+    pair_items.push(
+        if v_ty == NONE32 {
+            l.ctx.types.infer
+        } else {
+            v_ty
+        }
+    );
+    let pair_ty = l.ctx.types.tuple(in pair_items);
+    let pair = emit_at(inout l, Op::Tuple, pair_start, pair_s0, pair_s1, pair_ty);
+    let display = format_place_display(inout l, root, in syms);
+    let ops_start = l.operands.len();
+    put(inout l, w(display), Tag::Name);
+    put(inout l, w(op_sym), Tag::Name);
+    put(inout l, w(pair), Tag::Value);
+    emit(inout l, Op::Write, ops_start, write_s0, write_s1)
+}
+
+fn rmw_nested_array(
+    inout l: L,
+    base_name: u32,
+    in base_syms: ChunkSeq[u32],
+    in steps: ChunkSeq[u64],
+    in eval_indices: ChunkSeq[u32],
+    step_idx: u64,
+    assign_op: u32,
+    rhs_val: u32,
+    ex: Ex
+) -> u32 {
+    let step_id = steps.try_get(step_idx).unwrap_or(NONE64);
+    let step_ex = l.ast.ex(step_id);
+    let idx_val = u32_at(in eval_indices, step_idx);
+    if step_idx == 0 {
+        let mut op_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        op_text.extend(in ARRAY_WRITE_PREFIX.as_bytes());
+        name_bytes(in l, assign_op, inout op_text);
+        let op = intern_bytes(inout l, in op_text);
+        return emit_array_write_raw(
+            inout l,
+            base_name,
+            in base_syms,
+            idx_val,
+            rhs_val,
+            op,
+            step_ex.s0,
+            step_ex.s1,
+            ex.s0,
+            ex.s1
+        );
+    }
+    let base_ex = l.ast.ex(step_ex.a);
+    let base_path = l.program.add_path(in base_syms);
+    let base_val = read(inout l, base_name, base_path, TyPass::In, 0, 0, base_ex.s0, base_ex.s1);
+    let elem_ty = span_type(in l, step_ex.s0, step_ex.s1);
+    let idx_ops = l.operands.len();
+    put(inout l, w(base_val), Tag::Value);
+    put(inout l, w(idx_val), Tag::Value);
+    let elem_val = emit_at(inout l, Op::Index, idx_ops, step_ex.s0, step_ex.s1, elem_ty);
+    let number = fresh(inout l);
+    let tmp_name = slot_name(inout l, NESTED_ARRAY_TMP_PREFIX, number, NONE32, "");
+    set_local(inout l, tmp_name, elem_ty);
+    bind_slot(inout l, tmp_name, elem_val, step_ex.s0, step_ex.s1, l.ctx.types.unit);
+    let mut next_idx = wrapping_sub(step_idx, 1);
+    let mut next_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut leaf_is_field = false;
+    loop {
+        let next_ex = l.ast.ex(steps.try_get(next_idx).unwrap_or(NONE64));
+        if next_ex.kind == X_FIELD {
+            next_syms.push(n32(next_ex.b));
+            if next_idx == 0 {
+                leaf_is_field = true;
+                break;
+            }
+            next_idx = wrapping_sub(next_idx, 1);
+        } else {
+            break;
+        }
+    }
+    if leaf_is_field {
+        let display = format_place_display(inout l, tmp_name, in next_syms);
+        let ops_start = l.operands.len();
+        put(inout l, w(display), Tag::Name);
+        put(inout l, w(assign_op), Tag::Name);
+        put(inout l, w(rhs_val), Tag::Value);
+        let _leaf = emit(inout l, Op::Write, ops_start, ex.s0, ex.s1);
+    } else {
+        let _inner = rmw_nested_array(
+            inout l,
+            tmp_name,
+            in next_syms,
+            in steps,
+            in eval_indices,
+            next_idx,
+            assign_op,
+            rhs_val,
+            ex
+        );
+    }
+    let empty_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let empty_path = l.program.add_path(in empty_syms);
+    let updated = read(inout l, tmp_name, empty_path, TyPass::In, 0, 0, step_ex.s0, step_ex.s1);
+    let mut plain_op_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    plain_op_text.extend(in ARRAY_WRITE_OP.as_bytes());
+    let plain_op = intern_bytes(inout l, in plain_op_text);
+    emit_array_write_raw(
+        inout l,
+        base_name,
+        in base_syms,
+        idx_val,
+        updated,
+        plain_op,
+        step_ex.s0,
+        step_ex.s1,
+        ex.s0,
+        ex.s1
+    )
+}
+
+fn nested_array_assign(inout l: L, ex: Ex) -> u32 {
+    let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut cur_id = ex.b;
+    let mut first_index_step = NONE64;
+    loop {
+        let cur = l.ast.ex(cur_id);
+        if cur.kind == X_FIELD {
+            steps.push(cur_id);
+            cur_id = cur.a;
+        } else if cur.kind == X_INDEX {
+            first_index_step = steps.len();
+            steps.push(cur_id);
+            cur_id = cur.a;
+        } else {
+            break;
+        }
+    }
+    let first_index_ex = l.ast.ex(steps.try_get(first_index_step).unwrap_or(NONE64));
+    let mut base_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let base_name = place(inout l, first_index_ex.a, inout base_syms, false);
+    let mut eval_indices: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    eval_indices.resize(steps.len(), NONE32);
+    let mut si = wrapping_add(first_index_step, 1);
+    while si != 0 {
+        si = wrapping_sub(si, 1);
+        let step_ex = l.ast.ex(steps.try_get(si).unwrap_or(NONE64));
+        if step_ex.kind == X_INDEX {
+            let idx_val = expr(inout l, step_ex.b);
+            let _ = eval_indices.try_set(si, idx_val);
+        }
+    }
+    let rhs_val = expr(inout l, ex.c);
+    rmw_nested_array(
+        inout l,
+        base_name,
+        in base_syms,
+        in steps,
+        in eval_indices,
+        first_index_step,
+        n32(ex.a),
+        rhs_val,
+        ex
+    )
+}
+
 // `[]+=`). The `(i, v)` pair spans `a[i]`; the index is evaluated first.
 fn array_index_assign(inout l: L, ex: Ex, target: Ex) -> u32 {
     let index = expr(inout l, target.b);

@@ -8,18 +8,19 @@
 
 use self::{Tokens, Diags, P, Ex};
 use self::kinds::{
-    TokenSentinel, k_upper, k_lower, k_float, k_int, k_string, k_struct, k_enum, k_effect, k_impl,
-    k_fn, k_let, k_copy, k_affine, k_linear, k_eff, k_in, k_inout, k_sink, k_escrow, k_reap,
-    k_self_kw, k_handle, k_state, k_with, k_return, k_match, k_if, k_else, k_true, k_false,
-    k_l_paren, k_r_paren, k_l_brace, k_r_brace, k_l_bracket, k_r_bracket, k_comma, k_semi, k_colon,
-    k_colon_colon, k_dot, k_question, k_at, k_at_at, k_arrow, k_fat_arrow, k_eq, k_plus_eq,
+    TokenSentinel, k_comment, k_upper, k_lower, k_float, k_int, k_string, k_struct, k_enum,
+    k_effect, k_impl, k_fn, k_let, k_copy, k_affine, k_linear, k_eff, k_in, k_inout, k_sink,
+    k_escrow, k_reap, k_self_kw, k_handle, k_state, k_with, k_return, k_match, k_if, k_else, k_true,
+    k_false, k_l_paren, k_r_paren, k_l_brace, k_r_brace, k_l_bracket, k_r_bracket, k_comma, k_semi,
+    k_colon, k_colon_colon, k_dot, k_question, k_at, k_at_at, k_arrow, k_fat_arrow, k_eq, k_plus_eq,
     k_star_eq, k_slash_eq, k_percent_eq, k_minus_eq, k_plus, k_minus, k_star, k_slash, k_percent,
     k_eq_eq, k_ne, k_lt, k_le, k_gt, k_ge, k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot,
     k_dot_dot_eq, k_amp, k_caret, k_shl, k_shr, k_amp_eq, k_backtick, k_dollar, k_pipe_eq,
-    kind_name, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul, k_wrap_add_eq,
-    k_wrap_sub_eq, k_wrap_mul_eq, k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr,
-    k_cast_widen, k_cast_wrap, k_cast_check, k_cast_saturating, k_character, k_byte, k_suffixed_int,
-    k_suffixed_float, k_byte_string, k_coalesce, k_require_some, k_out, k_strong_update
+    kind_name, k_caret_eq, k_shl_eq, k_shr_eq, k_bom, k_shebang, k_wrap_add, k_wrap_sub, k_wrap_mul,
+    k_wrap_add_eq, k_wrap_sub_eq, k_wrap_mul_eq, k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl,
+    k_wrap_shr, k_cast_widen, k_cast_wrap, k_cast_check, k_cast_saturating, k_character, k_byte,
+    k_suffixed_int, k_suffixed_float, k_byte_string, k_coalesce, k_require_some, k_out,
+    k_strong_update
 };
 use self::util::{integer_suffix_start};
 use self::words::{
@@ -659,18 +660,35 @@ pub fn integer_wide(in src: Slice[u8], s: u64, e: u64) -> Option[u128] {
     }
 }
 
-fn int_class(in p: P, i: u64) -> u8 {
-    let (ok, _) = int_value(in p, i);
-    if ok {
-        return M_U64;
-    }
-    match integer_wide(in p.src.as_slice(), tstart(in p, i), tend(in p, i)) {
+fn int_class_range(in p: P, start: u64, end: u64) -> u8 {
+    match integer_wide(in p.src.as_slice(), start, end) {
         Option::Some(v) => if v <= widen_u128(1) << 127 {
             M_I128
         } else {
             M_U128
         },
         Option::None => M_NONE,
+    }
+}
+
+fn int_class(in p: P, i: u64) -> u8 {
+    let (ok, _) = int_value(in p, i);
+    if ok {
+        return M_U64;
+    }
+    int_class_range(in p, tstart(in p, i), tend(in p, i))
+}
+
+fn negated_int_exceeds_i128(in p: P, i: u64) -> bool {
+    let k = tk(in p, i);
+    if k == k_int() {
+        int_class(in p, i) == M_U128
+    } else if k == k_suffixed_int() {
+        let start = tstart(in p, i);
+        let end = integer_suffix_start(in p.src.as_slice(), start, tend(in p, i));
+        int_class_range(in p, start, end) == M_U128
+    } else {
+        false
     }
 }
 
@@ -1274,7 +1292,8 @@ fn pub_item_follows(in p: P) -> bool {
                 || at_word(in p, 2, w_test())
                 || at_word(in p, 2, w_test_case())
                 || at_word(in p, 2, w_case())
-                || at_word(in p, 2, w_derive())))
+                || at_word(in p, 2, w_derive())
+                || (at_word(in p, 2, w_export()) && nth(in p, 3) != k_l_paren())))
 }
 
 // Keep inactive test declarations as lossless tokens in the ordinary CST.
@@ -1307,15 +1326,11 @@ fn declaration(inout p: P) -> bool {
         skip_test_block(inout p);
         return false;
     }
-    if at(in p, k_at()) && at_word(in p, 1, w_export()) {
+    if at(in p, k_at()) && at_word(in p, 1, w_export()) && nth(in p, 2) == k_l_paren() {
         bump(inout p);
         bump(inout p);
-        if at(in p, k_l_paren()) {
-            attr_paren_args(inout p);
-            eat(inout p, k_semi());
-        } else {
-            err(inout p, in "@export requires an argument list in parentheses");
-        }
+        attr_paren_args(inout p);
+        eat(inout p, k_semi());
         return false;
     }
     if p.surface
@@ -1372,6 +1387,7 @@ fn declaration(inout p: P) -> bool {
     let mut fip = false;
     let mut trusted = false;
     let mut has_test_attr = false;
+    let mut exported = false;
     let mut inspect = false;
     let mut derive_requests: u8 = 0;
     let mut public = false;
@@ -1398,6 +1414,15 @@ fn declaration(inout p: P) -> bool {
         }
         if test_attr(inout p) {
             has_test_attr = true;
+            continue;
+        }
+        if at(in p, k_at()) && at_word(in p, 1, w_export()) && nth(in p, 2) != k_l_paren() {
+            if exported {
+                err(inout p, in "duplicate @export attribute");
+            }
+            bump(inout p);
+            bump(inout p);
+            exported = true;
             continue;
         }
         if at(in p, k_at()) && at_word(in p, 1, w_derive()) {
@@ -1427,6 +1452,9 @@ fn declaration(inout p: P) -> bool {
     }
     if has_test_attr && !at(in p, k_fn()) {
         err(inout p, in "@test, @test_case and @case may only annotate a fn declaration");
+    }
+    if exported && !(at_word(in p, 0, w_const()) && nth(in p, 1) == k_upper()) {
+        err(inout p, in "@export without arguments may only annotate a const declaration");
     }
     if derive_requests != 0
         && !(at(in p, k_struct())
@@ -3668,7 +3696,8 @@ fn closure(inout p: P) -> Ex {
     } else if eat(inout p, k_at()) {
         mode(inout p);
     }
-    if eat(inout p, k_arrow()) {
+    let has_return_type = eat(inout p, k_arrow());
+    if has_return_type {
         ty(inout p);
     }
     // `Parser::closure`: after the head `eff [` opens an effect row; a body
@@ -3680,7 +3709,11 @@ fn closure(inout p: P) -> Ex {
     bind_values(inout p, mark);
     let saved = p.in_generator;
     p.in_generator = false;
-    let body = expr(inout p);
+    let body = if has_return_type {
+        block(inout p)
+    } else {
+        expr(inout p)
+    };
     p.in_generator = saved;
     vals_restore(inout p, outer);
     if modes {
@@ -3971,7 +4004,15 @@ fn binary_inner(inout p: P, min: u64, pipe: bool) -> Ex {
     let mut lhs = if k0 == k_minus() || k0 == k_bang() || k0 == k_tilde() || k0 == k_star() {
         let start = cur_start(in p);
         bump(inout p);
+        let neg_wide_end = if k0 == k_minus() && negated_int_exceeds_i128(in p, idx(in p, 0)) {
+            tend(in p, idx(in p, 0))
+        } else {
+            NO_TEXT
+        };
         let v = binary(inout p, 24);
+        if neg_wide_end != NO_TEXT && v.end == neg_wide_end {
+            err(inout p, in "integer literal exceeds i128 range when negated");
+        }
         let mut u = if k0 == k_minus() && v.k == x_int() {
             ex(x_int(), start, last_end(in p), 0)
         } else {
@@ -4693,7 +4734,7 @@ fn pattern_inner(inout p: P) {
 fn pattern_range(inout p: P) {
     let bindings = p.binds.len();
     pattern_atom(inout p);
-    if eat(inout p, k_dot_dot_eq()) {
+    if eat(inout p, k_dot_dot_eq()) || eat(inout p, k_dot_dot()) {
         pattern_atom(inout p);
         p.binds.truncate(bindings);
     }
@@ -4718,17 +4759,13 @@ fn pattern_atom(inout p: P) {
         pattern_phrase(inout p);
         return;
     }
-    let class = if at(in p, k_int()) {
-        int_class(in p, idx(in p, 0))
-    } else {
-        M_NONE
-    };
+    let exceeds_neg_i128 = negative && negated_int_exceeds_i128(in p, idx(in p, 0));
     let (lit, _) = literal(inout p);
     if lit != 0 {
         if negative && lit != l_int() && lit != l_float() {
             err(inout p, in "only numeric patterns can be negative");
         }
-        if negative && class == M_U128 {
+        if exceeds_neg_i128 {
             err(inout p, in "integer literal exceeds i128 range when negated");
         }
     } else {
@@ -4861,10 +4898,83 @@ fn parse_core_tokens(
     }
     trivia(inout p);
     finish_node(inout p);
+    check_misplaced_inner_docs(inout p);
     if !p.halted && has_aliases(in p) {
         report_alias_error(inout p);
     }
     p
+}
+
+const ASCII_LF: u8 = 10;
+const ASCII_CR: u8 = 13;
+const ASCII_BANG: u8 = 33;
+const ASCII_SLASH: u8 = 47;
+const CRLF_BYTES: u64 = 2;
+const INNER_DOC_BANG_OFFSET: u64 = 2;
+const INNER_DOC_PREFIX_LEN: u64 = 3;
+
+fn starts_with_inner_doc(in src: Slice[u8], pos: u64, limit: u64) -> bool {
+    add(pos, INNER_DOC_PREFIX_LEN) <= limit
+        && byte(in src, pos) == ASCII_SLASH
+        && byte(in src, add(pos, 1)) == ASCII_SLASH
+        && byte(in src, add(pos, INNER_DOC_BANG_OFFSET)) == ASCII_BANG
+}
+
+// End of the contiguous file header (`lexer::script_header_end`).
+fn script_header_end(in p: P) -> u64 {
+    let src = p.src.as_slice();
+    let n = src.len();
+    let mut end: u64 = 0;
+    let mut i: u64 = 0;
+    if i < p.ntok && tk(in p, i) == k_bom() {
+        end = tend(in p, i);
+        i = inc(i);
+    }
+    if i < p.ntok && tk(in p, i) == k_shebang() {
+        end = tend(in p, i);
+        if add(end, CRLF_BYTES) <= n
+            && byte(in src, end) == ASCII_CR
+            && byte(in src, add(end, 1)) == ASCII_LF
+        {
+            end = add(end, CRLF_BYTES);
+        } else if end < n && byte(in src, end) == ASCII_LF {
+            end = inc(end);
+        }
+    }
+    loop {
+        if !starts_with_inner_doc(in src, end, n) {
+            return end;
+        }
+        loop {
+            if end >= n {
+                return end;
+            }
+            let c = byte(in src, end);
+            end = inc(end);
+            if c == ASCII_LF {
+                break;
+            }
+        }
+    }
+}
+
+// `Parser::check_misplaced_inner_docs`: reject `//!` outside the file header.
+fn check_misplaced_inner_docs(inout p: P) {
+    let header_end = script_header_end(in p);
+    for i in 0..p.ntok {
+        if tk(in p, i) == k_comment() {
+            let s = tstart(in p, i);
+            let e = tend(in p, i);
+            if s >= header_end && starts_with_inner_doc(in p.src.as_slice(), s, e) {
+                if diag_open(inout p, s, e) {
+                    p.d.text.extend(
+                        in "inner doc comments (`//!`) are only allowed in the file header"
+                            .as_bytes()
+                    );
+                }
+            }
+        }
+    }
 }
 
 // The first effect-row alias error (`effect_aliases::expand`).
@@ -6164,6 +6274,7 @@ fn parse_profile_tokens(
     }
     trivia(inout p);
     finish_node(inout p);
+    check_misplaced_inner_docs(inout p);
     p
 }
 

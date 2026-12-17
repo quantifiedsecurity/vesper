@@ -69,6 +69,9 @@ use self::regions::{
 };
 
 const NONE32: u32 = 4294967295;
+const HOLDS_FN_DEPTH_LIMIT: u64 = 64;
+const E0300_ARRAY_PLACE: Str = "E0300 array element write requires a mutable place";
+const E1540_HOLDS_FN: Str = "E1540 cannot write array elements that hold a function value";
 // What a `break` or `continue` cannot leave (`ControlFrame` of
 // src/loops/check.rs): a closure or function body, a handled body or a
 // handler clause.
@@ -491,9 +494,13 @@ pub copy struct PatX {
     // Literal: a `LIT_*` kind.
     lit_kind: u8,
     neg: bool,
+    inclusive: bool,
     mag: u64,
     hi: u64,
 }
+
+const FN_SIG_EFFECTFUL: u64 = 1;
+const FN_SIG_CONSTANT: u64 = 2;
 
 pub copy struct FnSig {
     name: u32,
@@ -503,6 +510,7 @@ pub copy struct FnSig {
     param_count: u32,
     result: u32,
     effectful: bool,
+    constant: bool,
     // `world.function_results`, or the declared result
     inferred: u32,
     // The effect instances of the function's row (`Inst`s), or for an
@@ -1137,6 +1145,7 @@ fn pat_x_rows_clone(in rows: Slice[PatX]) -> ChunkSeq[PatX] {
                     qualifier: r.qualifier,
                     lit_kind: r.lit_kind,
                     neg: r.neg,
+                    inclusive: r.inclusive,
                     mag: r.mag,
                     hi: r.hi
                 }),
@@ -1242,6 +1251,7 @@ fn fn_sig_rows_clone(in rows: Slice[FnSig]) -> ChunkSeq[FnSig] {
                     param_count: r.param_count,
                     result: r.result,
                     effectful: r.effectful,
+                    constant: r.constant,
                     inferred: r.inferred,
                     inst_start: r.inst_start,
                     inst_count: r.inst_count,
@@ -1596,6 +1606,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         qualifier: 0,
         lit_kind: 0,
         neg: false,
+        inclusive: false,
         mag: 0,
         hi: 0
     });
@@ -1722,6 +1733,7 @@ impl Ck {
                 qualifier: 0,
                 lit_kind: 0,
                 neg: false,
+                inclusive: false,
                 mag: 0,
                 hi: 0
             },
@@ -1760,6 +1772,7 @@ impl Ck {
                 param_count: 0,
                 result: 0,
                 effectful: true,
+                constant: false,
                 inferred: 0,
                 inst_start: 0,
                 inst_count: 0,
@@ -1965,6 +1978,7 @@ fn read_xpat(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
         qualifier: 0,
         lit_kind: 0,
         neg: false,
+        inclusive: false,
         mag: 0,
         hi: 0
     };
@@ -1997,6 +2011,7 @@ fn read_xpat(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
             kids.push(kid);
         }
     } else if kind == P_RANGE {
+        extra.inclusive = reader.word(in bytes) != 0;
         kids.push(read_xpat(inout reader, in bytes, inout ck));
         kids.push(read_xpat(inout reader, in bytes, inout ck));
     } else if kind == P_CTOR {
@@ -2242,6 +2257,7 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
             param_count: n32(param_count),
             result,
             effectful: false,
+            constant: false,
             inferred: result,
             inst_start: 0,
             inst_count: 0,
@@ -2374,6 +2390,7 @@ fn read_sig(
         param_count: n32(param_count),
         result,
         effectful: false,
+        constant: false,
         inferred: result,
         inst_start: 0,
         inst_count: 0,
@@ -2442,7 +2459,9 @@ pub fn read_fns(
     for i in 0..fn_count {
         let name = sym(in ck.ctx, reader.word(in bytes));
         let mut sig = read_sig(inout reader, in bytes, inout ck, name);
-        sig.effectful = reader.word(in bytes) != 0;
+        let sig_flags = reader.word(in bytes);
+        sig.effectful = (sig_flags & FN_SIG_EFFECTFUL) != 0;
+        sig.constant = (sig_flags & FN_SIG_CONSTANT) != 0;
         read_row(inout reader, in bytes, inout ck, inout sig);
         sig.inferred = tyw(in ck.ctx, reader.word(in bytes));
         let id = n32(ck.fns.len());
@@ -3780,7 +3799,11 @@ fn name_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
     }
     let f_index = fn_index(in ck, ex.x);
     if f_index != NONE32 {
-        return function_value(inout ck, ck.fsig(f_index));
+        let sig = ck.fsig(f_index);
+        if sig.constant {
+            return sig.inferred;
+        }
+        return function_value(inout ck, sig);
     }
     let ctor = ctor_of(in ck, ex.y, ex.z);
     if ctor != NONE64 {
@@ -4905,6 +4928,7 @@ fn pattern_range_valid(in ck: Ck, pat_id: u32, ty: u32) -> bool {
     if integer == NONE32 {
         return false;
     }
+    let inclusive = ck.patx(pat_id).inclusive;
     let first = range_pattern_end(in ck, ck.pats.kid(w(pat.kid_start)), integer);
     let last = range_pattern_end(in ck, ck.pats.kid(inc(w(pat.kid_start))), integer);
     match (first, last) {
@@ -4912,9 +4936,15 @@ fn pattern_range_valid(in ck: Ck, pat_id: u32, ty: u32) -> bool {
             if lo.neg != hi.neg {
                 return lo.neg;
             }
-            let low_le = lo.hi < hi.hi || (lo.hi == hi.hi && lo.mag <= hi.mag);
-            let high_le = hi.hi < lo.hi || (hi.hi == lo.hi && hi.mag <= lo.mag);
-            if lo.neg { high_le } else { low_le }
+            if inclusive {
+                let low_le = lo.hi < hi.hi || (lo.hi == hi.hi && lo.mag <= hi.mag);
+                let high_le = hi.hi < lo.hi || (hi.hi == lo.hi && hi.mag <= lo.mag);
+                if lo.neg { high_le } else { low_le }
+            } else {
+                let low_lt = lo.hi < hi.hi || (lo.hi == hi.hi && lo.mag < hi.mag);
+                let high_lt = hi.hi < lo.hi || (hi.hi == lo.hi && hi.mag < lo.mag);
+                if lo.neg { high_lt } else { low_lt }
+            }
         },
         _ => false,
     }
@@ -7978,10 +8008,153 @@ fn element_assign(inout ck: Ck, ex: Ex) -> u32 {
     ck.ctx.types.unit
 }
 
-// `Checker::expr_expected`'s assignment arm for a binding or field place:
-// the place's type is recorded for the target, and the value is checked
-// against it. Array and sequence element writes, other places and
-// TiledSeq columns are not ported yet.
+fn holds_function(in ck: Ck, ty: u32) -> bool {
+    let mut visited: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    holds_function_depth(in ck, ty, 0, inout visited)
+}
+
+fn holds_function_depth(in ck: Ck, ty: u32, depth: u64, inout visited: ChunkSeq[u32]) -> bool {
+    if depth >= HOLDS_FN_DEPTH_LIMIT || ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Fn {
+        return true;
+    }
+    let next = add(depth, 1);
+    if node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            if holds_function_depth(
+                in ck,
+                item(in ck.ctx.types, add(w(node.a), i)),
+                next,
+                inout visited
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if node.kind == TyKind::Named {
+        for i in 0..w(node.n) {
+            if holds_function_depth(
+                in ck,
+                item(in ck.ctx.types, add(w(node.a), i)),
+                next,
+                inout visited
+            ) {
+                return true;
+            }
+        }
+        let adt_idx = ck.ctx.world.lookup(node.name);
+        if adt_idx != NONE32 {
+            let mut seen = false;
+            for si in 0..visited.len() {
+                if u32_at(in visited, si) == adt_idx {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                visited.push(adt_idx);
+                let adt = ck.ctx.world.adt(adt_idx);
+                for vi in 0..w(adt.vn) {
+                    let variant = ck.ctx.world.variant(add(w(adt.va), vi));
+                    for fi in 0..w(variant.fc) {
+                        let field = ck.ctx.world.field(add(w(variant.fa), fi));
+                        if holds_function_depth(in ck, field.ty, next, inout visited) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn nested_array_place(inout ck: Ck, target: u32, inout root_bind: u32) -> u32 {
+    let mut steps: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut cur = target;
+    let mut has_index = false;
+    loop {
+        let cur_ex = ck.ex(cur);
+        if cur_ex.kind == E_FIELD {
+            steps.push(cur);
+            cur = cur_ex.x;
+        } else if cur_ex.kind == E_INDEX && cur_ex.y == 0 {
+            has_index = true;
+            steps.push(cur);
+            cur = cur_ex.x;
+        } else {
+            break;
+        }
+    }
+    if !has_index {
+        return NONE32;
+    }
+    let root_ex = ck.ex(cur);
+    if root_ex.kind != E_NAME {
+        return NONE32;
+    }
+    let bind_index = lookup(in ck, root_ex.x);
+    if bind_index == NONE32 {
+        return NONE32;
+    }
+    root_bind = bind_index;
+    let mut cur_ty = binding(in ck, bind_index).ty;
+    note(inout ck, cur_ty);
+    record(inout ck, cur, cur_ty);
+    let mut si = steps.len();
+    while si != 0 {
+        si = wrapping_sub(si, 1);
+        let step_id = u32_at(in steps, si);
+        let step_ex = ck.ex(step_id);
+        if step_ex.kind == E_FIELD {
+            let mut fpath: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            fpath.push(step_ex.y);
+            let next_ty = field_path(inout ck, cur_ty, in fpath);
+            if ck.skip || next_ty == NONE32 {
+                return NONE32;
+            }
+            cur_ty = next_ty;
+            record(inout ck, step_id, cur_ty);
+        } else {
+            let elem_ty = array_element(in ck, cur_ty);
+            if elem_ty == NONE32 {
+                return NONE32;
+            }
+            let idx_ex = ck.ex(step_ex.z);
+            let idx_ty = expr(inout ck, step_ex.z);
+            if ck.skip {
+                return NONE32;
+            }
+            if !integer(in ck, idx_ty) {
+                error(inout ck, "E0200 index must be an integer", idx_ex.start, idx_ex.end);
+            }
+            if mode(in ck, elem_ty) != TyMode::Copy {
+                error(
+                    inout ck,
+                    "E0311 array element writes need copy elements",
+                    step_ex.start,
+                    step_ex.end
+                );
+            }
+            if holds_function(in ck, elem_ty) {
+                error(inout ck, E1540_HOLDS_FN, step_ex.start, step_ex.end);
+            }
+            cur_ty = elem_ty;
+            record(inout ck, step_id, cur_ty);
+        }
+    }
+    record_site(inout ck, target);
+    mark_mutable_place(inout ck, target, bind_index);
+    cur_ty
+}
+
+// `Checker::expr_expected`'s assignment arm for a binding, field, or nested
+// array place: the place's type is recorded for the target, and the value is
+// checked against it.
 fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
@@ -7990,8 +8163,39 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
         return element_assign(inout ck, ex);
     }
     if root == NONE32 {
-        ck.skip = true;
-        return hole;
+        let mut nested_bind = NONE32;
+        let nested_ty = nested_array_place(inout ck, ex.x, inout nested_bind);
+        if ck.skip || nested_ty == NONE32 {
+            ck.skip = true;
+            return hole;
+        }
+        let target_ex = ck.ex(ex.x);
+        let value_ex = ck.ex(ex.z);
+        if ex.y == B_SHL || ex.y == B_SHR {
+            shift_amount(inout ck, ex.z, ex.y, NONE32);
+        } else {
+            let actual = expr_expected(inout ck, ex.z, nested_ty);
+            if ck.skip {
+                return hole;
+            }
+            expect_type(inout ck, nested_ty, actual, value_ex.start, value_ex.end);
+        }
+        if ck.skip {
+            return hole;
+        }
+        if mode(in ck, nested_ty) != TyMode::Copy {
+            error(
+                inout ck,
+                "E0311 array element writes need copy elements",
+                value_ex.start,
+                value_ex.end
+            );
+        }
+        if holds_function(in ck, nested_ty) {
+            error(inout ck, E1540_HOLDS_FN, value_ex.start, value_ex.end);
+        }
+        check_compound_operands(inout ck, ex.y, nested_ty, target_ex.start, target_ex.end);
+        return ck.ctx.types.unit;
     }
     let bind_index = lookup(in ck, root);
     if bind_index == NONE32 {
@@ -8055,20 +8259,38 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
     let value = ck.kid(add(w(operands.a), 1));
     let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let root = place_of(in ck, ex.x, inout path);
-    let bind_index = if root == NONE32 {
+    let mut bind_index = if root == NONE32 {
         NONE32
     } else {
         lookup(in ck, root)
     };
-    if bind_index == NONE32 {
-        // E1540 (no array place): not ported.
+    if root != NONE32 && bind_index == NONE32 {
         ck.skip = true;
         return hole;
     }
-    let root_ty = binding(in ck, bind_index).ty;
-    note(inout ck, root_ty);
-    let array_ty = field_path(inout ck, root_ty, in path);
-    if ck.skip || array_ty == NONE32 || ck.ctx.types.kind(array_ty) != TyKind::Tuple {
+    let array_ty = if bind_index != NONE32 {
+        let root_ty = binding(in ck, bind_index).ty;
+        note(inout ck, root_ty);
+        let ty = field_path(inout ck, root_ty, in path);
+        if ck.skip || ty == NONE32 {
+            ck.skip = true;
+            return hole;
+        }
+        record(inout ck, ex.x, ty);
+        mark_mutable_place(inout ck, ex.x, bind_index);
+        ty
+    } else {
+        let nested_ty = nested_array_place(inout ck, ex.x, inout bind_index);
+        if ck.skip {
+            return hole;
+        }
+        if nested_ty == NONE32 {
+            error(inout ck, E0300_ARRAY_PLACE, ex.start, ex.end);
+            return ck.ctx.types.unit;
+        }
+        nested_ty
+    };
+    if ck.ctx.types.kind(array_ty) != TyKind::Tuple {
         ck.skip = true;
         return hole;
     }
@@ -8078,8 +8300,6 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
         return hole;
     }
     let element = item(in ck.ctx.types, w(array_node.a));
-    record(inout ck, ex.x, array_ty);
-    mark_mutable_place(inout ck, ex.x, bind_index);
     let index_ex = ck.ex(index);
     // `a.set(i, v)`: the pair spans the callee `a.set`, before `i`.
     let set_form = operands.end <= index_ex.start;
@@ -8117,6 +8337,9 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
             value_ex.start,
             value_ex.end
         );
+    }
+    if holds_function(in ck, element) {
+        error(inout ck, E1540_HOLDS_FN, value_ex.start, value_ex.end);
     }
     check_compound_operands(inout ck, ex.y, element, ex.start, ex.end);
     let recorded_index = u32_at(in ck.ex_types, w(index));
@@ -8219,6 +8442,7 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         param_count: node.n,
         result: node.r,
         effectful: false,
+        constant: false,
         inferred: node.r,
         inst_start: 0,
         inst_count: 0,
@@ -9358,19 +9582,15 @@ fn nullary_call_result(in ck: Ck, e: u32) -> u32 {
 // tuple of one element type) whose type is known before checking it
 // (`array_receiver_type` of a typed place).
 fn array_len_call(inout ck: Ck, callee: Ex) -> bool {
-    array_method_receiver(inout ck, callee, ARRAY_LEN, false)
+    array_method_receiver(inout ck, callee, ARRAY_LEN)
 }
 
 // `array_method_call`'s `set`: `a.set(i, v)` on an array place.
 fn array_set_call(inout ck: Ck, callee: Ex) -> bool {
-    array_method_receiver(inout ck, callee, ARRAY_SET, true)
+    array_method_receiver(inout ck, callee, ARRAY_SET)
 }
 
-// `scalar_only`: the element must be an integer, float or `bool`. Rust's
-// `array_element_write` rejects an element that can hold a function value
-// (`holds_function`, E1540), which is not ported, so a write of any other
-// element declines.
-fn array_method_receiver(inout ck: Ck, callee: Ex, method: Str, scalar_only: bool) -> bool {
+fn array_method_receiver(inout ck: Ck, callee: Ex, method: Str) -> bool {
     if callee.y != ck.ctx.names.lookup(in method.as_bytes()) {
         return false;
     }
@@ -9389,13 +9609,6 @@ fn array_method_receiver(inout ck: Ck, callee: Ex, method: Str, scalar_only: boo
         if item(in ck.ctx.types, add(w(node.a), i)) != first {
             return false;
         }
-    }
-    if scalar_only {
-        let known = ck.ctx.world.k;
-        return integer_named(in ck, first)
-            || is_named(in ck, first, known.f32_)
-            || is_named(in ck, first, known.f64_)
-            || is_named(in ck, first, known.bool_);
     }
     true
 }

@@ -21,9 +21,9 @@
 use @vesper/check-data::util::{take_vector, return_vector, WorkVectors, work_vectors};
 use @vesper/ast::{
     AdtNode, ArgNode, AssocBindNode, AssocDeclNode, Ast, BoundNode, ClauseNode, ConfNode,
-    EffectDeclNode, EffectNode, EffectsNode, ExprNode, FieldNode, FnNode, GenericNode, ImplNode,
-    ItemNode, Lit, ModelUseNode, ParamNode, StmtNode, TraitNode, TraitRefNode, VariantNode,
-    WhereNode, expr_at, list_at, list_len, lit_at, none, pat_at, type_at, MATCH_INOUT,
+    ConstantDecl, EffectDeclNode, EffectNode, EffectsNode, ExprNode, FieldNode, FnNode, GenericNode,
+    ImplNode, ItemNode, Lit, ModelUseNode, ParamNode, StmtNode, TraitNode, TraitRefNode,
+    VariantNode, WhereNode, expr_at, list_at, list_len, lit_at, none, pat_at, type_at, MATCH_INOUT,
     LIT_BYTE_STRING as AST_BYTE_STRING
 };
 use @vesper/ast::generators::{GENERATOR_BORROW_DELEGATE, GENERATOR_DELEGATE, GENERATOR_YIELD};
@@ -45,6 +45,8 @@ use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
 use self::closures::{closure_free};
 
 const NONE64: u64 = 18446744073709551615;
+// Bit flags on a function signature's effectful word in `tail_section`.
+const FN_SIG_CONSTANT: u64 = 2;
 
 // Expression kinds of the stream (`E_*` of check-core-typing's exprs.ves).
 const E_OTHER: u64 = 0;
@@ -88,6 +90,7 @@ const P_FALSE: u64 = 3;
 const P_LITERAL: u64 = 4;
 const P_TUPLE: u64 = 5;
 const P_CTOR: u64 = 6;
+const P_RANGE: u64 = 7;
 
 // Literal pattern classes (`LIT_*` of exprs.ves).
 const LIT_INT: u64 = 0;
@@ -143,6 +146,7 @@ const AP_BIND: u8 = 2;
 const AP_LITERAL: u8 = 3;
 const AP_TUPLE: u8 = 4;
 const AP_CTOR: u8 = 5;
+const AP_RANGE: u8 = 6;
 
 // @vesper/ast type kinds.
 const T_NAMED: u8 = 1;
@@ -872,6 +876,58 @@ fn fn_entry(
     }
 }
 
+fn const_decl_node(in a: Ast, id: u32) -> ConstantDecl {
+    match a.constants.try_get(widen_u64(id)) {
+        Option::Some(c) => c,
+        Option::None => ConstantDecl {
+            name: 0,
+            ty: none(),
+            initializer: none(),
+            literal: none(),
+            untyped: false,
+            public: false,
+            exported: false,
+            start: 0,
+            end: 0
+        },
+    }
+}
+
+fn const_fn_words(inout e: Enc, in a: Ast, x: Entry, in key: String, inout r#out: ChunkSeq[u64]) {
+    let c = const_decl_node(in a, x.node);
+    r#out.push(name_of(inout e, in key.as_str()));
+    r#out.push(0);
+    r#out.push(0);
+    let result = ty(inout e, in a, c.ty, in off());
+    r#out.push(result);
+    r#out.push(FN_SIG_CONSTANT);
+    r#out.push(0);
+    r#out.push(0);
+    r#out.push(result);
+}
+
+fn const_fn_entry(inout e: Enc, in s: Srcs, x: Entry, in key: String, inout r#out: ChunkSeq[u64]) {
+    if x.src == SRC_BASE {
+        const_fn_words(inout e, in s.base, x, in key, inout r#out);
+    } else if x.src == SRC_MODULE {
+        const_fn_words(inout e, in s.module, x, in key, inout r#out);
+    } else if x.src == SRC_STRINGS {
+        const_fn_words(inout e, in s.strings, x, in key, inout r#out);
+    } else if x.src == SRC_WIDTH {
+        const_fn_words(inout e, in s.width, x, in key, inout r#out);
+    } else if x.src == SRC_ATOMICS {
+        const_fn_words(inout e, in s.atomics, x, in key, inout r#out);
+    } else if x.src == SRC_FLOATS {
+        const_fn_words(inout e, in s.floats, x, in key, inout r#out);
+    } else if x.src == SRC_SECRET {
+        const_fn_words(inout e, in s.secret, x, in key, inout r#out);
+    } else if x.src == SRC_REGION {
+        const_fn_words(inout e, in s.region, x, in key, inout r#out);
+    } else {
+        const_fn_words(inout e, in s.option, x, in key, inout r#out);
+    }
+}
+
 // One effect declaration: name, generics, then each operation under its
 // `Eff::op` name.
 fn effect_words(
@@ -1060,6 +1116,13 @@ fn pattern(inout e: Enc, in a: Ast, p: u32, shift: u32, inout r#out: ChunkSeq[u6
         for i in 0..k {
             pattern(inout e, in a, list_at(in a, n.a, i), shift, inout r#out);
         }
+    } else if n.kind == AP_RANGE {
+        r#out.push(P_RANGE);
+        r#out.push(s);
+        r#out.push(t);
+        r#out.push(widen_u64(n.c));
+        pattern(inout e, in a, n.a, shift, inout r#out);
+        pattern(inout e, in a, n.b, shift, inout r#out);
     } else {
         r#out.push(P_CTOR);
         r#out.push(s);
@@ -1600,6 +1663,71 @@ fn body_entry(inout e: Enc, in s: Srcs, x: Entry, fip: bool, inout r#out: ChunkS
     }
 }
 
+fn const_span(in s: Srcs, x: Entry) -> (u64, u64) {
+    let sh = shift_of(in s, x.src);
+    let c = if x.src == SRC_BASE {
+        const_decl_node(in s.base, x.node)
+    } else if x.src == SRC_MODULE {
+        const_decl_node(in s.module, x.node)
+    } else if x.src == SRC_STRINGS {
+        const_decl_node(in s.strings, x.node)
+    } else if x.src == SRC_WIDTH {
+        const_decl_node(in s.width, x.node)
+    } else if x.src == SRC_ATOMICS {
+        const_decl_node(in s.atomics, x.node)
+    } else if x.src == SRC_FLOATS {
+        const_decl_node(in s.floats, x.node)
+    } else if x.src == SRC_SECRET {
+        const_decl_node(in s.secret, x.node)
+    } else if x.src == SRC_REGION {
+        const_decl_node(in s.region, x.node)
+    } else {
+        const_decl_node(in s.option, x.node)
+    };
+    if c.initializer == none() {
+        return (NONE64, NONE64);
+    }
+    if x.src == SRC_MODULE && c.start == c.end {
+        let init = expr_at(in s.module, c.initializer);
+        return (widen_u64(init.start +% sh), widen_u64(init.end +% sh +% 1));
+    }
+    (widen_u64(c.start +% sh), widen_u64(c.end +% sh))
+}
+
+fn const_body_words(
+    inout e: Enc,
+    in a: Ast,
+    x: Entry,
+    shift: u32,
+    fip: bool,
+    inout r#out: ChunkSeq[u64]
+) {
+    expr(inout e, in a, const_decl_node(in a, x.node).initializer, shift, fip, inout r#out);
+}
+
+fn const_body_entry(inout e: Enc, in s: Srcs, x: Entry, fip: bool, inout r#out: ChunkSeq[u64]) {
+    let sh = shift_of(in s, x.src);
+    if x.src == SRC_BASE {
+        const_body_words(inout e, in s.base, x, sh, fip, inout r#out);
+    } else if x.src == SRC_MODULE {
+        const_body_words(inout e, in s.module, x, sh, fip, inout r#out);
+    } else if x.src == SRC_STRINGS {
+        const_body_words(inout e, in s.strings, x, sh, fip, inout r#out);
+    } else if x.src == SRC_WIDTH {
+        const_body_words(inout e, in s.width, x, sh, fip, inout r#out);
+    } else if x.src == SRC_ATOMICS {
+        const_body_words(inout e, in s.atomics, x, sh, fip, inout r#out);
+    } else if x.src == SRC_FLOATS {
+        const_body_words(inout e, in s.floats, x, sh, fip, inout r#out);
+    } else if x.src == SRC_SECRET {
+        const_body_words(inout e, in s.secret, x, sh, fip, inout r#out);
+    } else if x.src == SRC_REGION {
+        const_body_words(inout e, in s.region, x, sh, fip, inout r#out);
+    } else {
+        const_body_words(inout e, in s.option, x, sh, fip, inout r#out);
+    }
+}
+
 // Whether `key` names the `next` of a lowered generator's frame, which holds the
 // generator's body (the constructor and the stream conformances keep its span
 // too, but nothing of the program is in them).
@@ -1683,8 +1811,9 @@ pub fn without_generated_bodies(inout module: Ast) -> bool {
 // with a body and a non-empty span no other function shares.
 fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
     let functions = sorted_keys(in w.c.functions);
+    let constants = sorted_keys(in w.c.constants);
     let active = region_active(in w.c, in w.s);
-    r#out.push(functions.len());
+    r#out.push(functions.len() +% constants.len());
     let mut starts = take_vector[u64](inout e.vectors.words);
     let mut ends = take_vector[u64](inout e.vectors.words);
     for i in 0..functions.len() {
@@ -1695,6 +1824,17 @@ fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
         let (s, t) = fn_span(in w.s, x);
         starts.push(s);
         ends.push(t);
+    }
+    let mut const_starts = ChunkSeq::new[u64]();
+    let mut const_ends = ChunkSeq::new[u64]();
+    for i in 0..constants.len() {
+        let id = word32(in constants, i);
+        let x = entry_at(in w.c.constants, id);
+        let key = key_text(in w.c.constants, id);
+        const_fn_entry(inout e, in w.s, x, in key, inout r#out);
+        let (s, t) = const_span(in w.s, x);
+        const_starts.push(s);
+        const_ends.push(t);
     }
     let effects = sorted_keys(in w.c.effects);
     r#out.push(effects.len());
@@ -1733,7 +1873,16 @@ fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
             checked.push(i);
         }
     }
-    r#out.push(checked.len());
+    let mut checked_consts = ChunkSeq::new[u64]();
+    for i in 0..constants.len() {
+        let s = u64_of(in const_starts.as_slice(), i);
+        let t = u64_of(in const_ends.as_slice(), i);
+        if s == NONE64 || s >= t {
+            continue;
+        }
+        checked_consts.push(i);
+    }
+    r#out.push(checked.len() +% checked_consts.len());
     let fip = fip_active(in w);
     for k in 0..checked.len() {
         let i = u64_of(in checked.as_slice(), k);
@@ -1743,6 +1892,15 @@ fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
         r#out.push(u64_of(in starts.as_slice(), i));
         r#out.push(u64_of(in ends.as_slice(), i));
         body_entry(inout e, in w.s, entry_at(in w.c.functions, id), fip, inout r#out);
+    }
+    for k in 0..checked_consts.len() {
+        let i = u64_of(in checked_consts.as_slice(), k);
+        let id = word32(in constants, i);
+        let key = key_text(in w.c.constants, id);
+        r#out.push(name_of(inout e, in key.as_str()));
+        r#out.push(u64_of(in const_starts.as_slice(), i));
+        r#out.push(u64_of(in const_ends.as_slice(), i));
+        const_body_entry(inout e, in w.s, entry_at(in w.c.constants, id), fip, inout r#out);
     }
     return_vector[u64](inout e.vectors.words, sink starts);
     return_vector[u64](inout e.vectors.words, sink ends);

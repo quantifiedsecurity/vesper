@@ -17,7 +17,7 @@ const MAX_FIXPOINT_ITERS: usize = 2048;
 pub const EOF_TERMINAL: &str = "$";
 
 /// Start nonterminal of the Vesper surface grammar.
-pub const START_SYMBOL: &str = "Module";
+pub const START_SYMBOL: &str = "ScriptFile";
 
 /// A grammar symbol: either a terminal token class/literal or a nonterminal.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -362,11 +362,26 @@ fn p(lhs: &'static str, rhs: Vec<Symbol>) -> Production {
 /// 7. `HeaderExpr` excludes struct literals (`Path { ... }`) in `if`/`while`/`match`/`for` headers.
 /// 8. `LetInitExpr` excludes bare `if` without `else` before `let ... else { ... }` to prevent dangling-else.
 /// 9. `MatchArmList` and `OpClauseList` require `,` between arms/clauses (optional trailing `,` before `}`).
-/// 10. `PatAtom` left-factors range patterns (`..=`) and LL(2)-disambiguates `PatternSugar`.
+/// 10. `PatAtom` left-factors range patterns (`..=` and `..`) and LL(2)-disambiguates `PatternSugar`.
 /// 11. `@0` is modeled as a single quantitative-zero presence terminal (matched as `@` + `0` in the parsers), disjoint from `@Attr` and `@index`.
 pub fn normative_ll2_grammar() -> Grammar {
     let productions = vec![
         // ==================== 1. MODULES & TOP-LEVEL DECLARATIONS ==============
+        p(
+            "ScriptFile",
+            vec![
+                n("Utf8BomOpt"),
+                n("ShebangLineOpt"),
+                n("InnerDocLines"),
+                n("Module"),
+            ],
+        ),
+        p("Utf8BomOpt", vec![t("UTF8BOM")]),
+        p("Utf8BomOpt", vec![]),
+        p("ShebangLineOpt", vec![t("ShebangLine")]),
+        p("ShebangLineOpt", vec![]),
+        p("InnerDocLines", vec![t("InnerDocLine"), n("InnerDocLines")]),
+        p("InnerDocLines", vec![]),
         p("Module", vec![n("ModuleItem"), n("Module")]),
         p("Module", vec![]),
         p("ModuleItem", vec![n("TestBlock")]),
@@ -1669,10 +1684,12 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("LowerPatTail", vec![]),
         p("PathPatTail", vec![t("("), n("PatListOpt"), t(")")]),
         p("PathPatTail", vec![t("{"), n("FieldPatListOpt"), t("}")]),
-        p("PathPatTail", vec![t("..="), n("RangeBound")]),
+        p("PathPatTail", vec![n("RangePatOp"), n("RangeBound")]),
         p("PathPatTail", vec![]),
-        p("RangePatTailOpt", vec![t("..="), n("RangeBound")]),
+        p("RangePatTailOpt", vec![n("RangePatOp"), n("RangeBound")]),
         p("RangePatTailOpt", vec![]),
+        p("RangePatOp", vec![t("..=")]),
+        p("RangePatOp", vec![t("..")]),
         p("RangeBound", vec![t("-"), t("IntLit")]),
         p("RangeBound", vec![t("IntLit")]),
         p("RangeBound", vec![t("CharacterLit")]),

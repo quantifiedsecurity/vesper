@@ -781,6 +781,7 @@ fn pattern_with_buffers(
         w.push(t);
         w.push(first);
         w.push(last);
+        w.push(widen_u64(n.c));
     } else if n.kind == AP_TUPLE {
         let k = list_len(in a, n.a);
         kids.clear();
@@ -1480,8 +1481,11 @@ fn generics(inout ctx.{names}: Ctx, in a: Ast, list: u32, inout r#out: ChunkSeq[
     }
 }
 
-// One function of the table (`Lw::section`): key, name, has body, body,
-// parameters, result, effects, generics (an `impl` block's first) and the
+const FN_FLAG_HAS_BODY: u64 = 1;
+const FN_FLAG_CONSTANT: u64 = 2;
+
+// One function of the table (`Lw::section`): key, name, flags (has_body | constant),
+// body, parameters, result, effects, generics (an `impl` block's first) and the
 // labeled effect instances.
 fn fn_words(
     inout lw: Lw,
@@ -1517,7 +1521,13 @@ fn fn_words_with_buffers(
     let key_sym = widen_u64(name_str(inout ctx, in key.as_str()));
     r#out.push(key_sym);
     r#out.push(key_sym);
-    r#out.push(flag(n.body != none()));
+    r#out.push(
+        if n.body != none() {
+            FN_FLAG_HAS_BODY
+        } else {
+            0
+        }
+    );
     r#out.push(body);
     let mut self_ty = none();
     let mut gcount = list_len(in a, n.generics);
@@ -1672,6 +1682,73 @@ pub struct Section {
     bodies: u64
 }
 
+fn const_words(
+    inout lw: Lw,
+    inout ctx: Ctx,
+    in a: Ast,
+    x: Entry,
+    in key: String,
+    shift: u32,
+    inout r#out: ChunkSeq[u64]
+) {
+    let c = match a.constants.try_get(widen_u64(x.node)) {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    let body = if c.initializer == none() {
+        NONE64
+    } else {
+        lw.bodies = lw.bodies +% 1;
+        expr(inout lw, inout ctx, in a, c.initializer, shift)
+    };
+    let key_sym = widen_u64(name_str(inout ctx, in key.as_str()));
+    r#out.push(key_sym);
+    r#out.push(key_sym);
+    let has_body = if c.initializer != none() {
+        FN_FLAG_HAS_BODY
+    } else {
+        0
+    };
+    r#out.push(has_body | FN_FLAG_CONSTANT);
+    r#out.push(body);
+    r#out.push(0);
+    let nm = norm_of(in a, none(), in key, false);
+    r#out.push(widen_u64(signature_ty(inout ctx, in a, c.ty, in nm)));
+    r#out.push(widen_u64(ctx.types.row_type(ctx.types.empty_row)));
+    r#out.push(0);
+    r#out.push(0);
+}
+
+fn const_entry(
+    inout lw: Lw,
+    inout ctx: Ctx,
+    in w: Collected,
+    x: Entry,
+    in key: String,
+    inout r#out: ChunkSeq[u64]
+) {
+    let sh = shift_of(in w.s, x.src);
+    if x.src == SRC_BASE {
+        const_words(inout lw, inout ctx, in w.s.base, x, in key, sh, inout r#out);
+    } else if x.src == SRC_MODULE {
+        const_words(inout lw, inout ctx, in w.s.module, x, in key, sh, inout r#out);
+    } else if x.src == SRC_STRINGS {
+        const_words(inout lw, inout ctx, in w.s.strings, x, in key, sh, inout r#out);
+    } else if x.src == SRC_WIDTH {
+        const_words(inout lw, inout ctx, in w.s.width, x, in key, sh, inout r#out);
+    } else if x.src == SRC_ATOMICS {
+        const_words(inout lw, inout ctx, in w.s.atomics, x, in key, sh, inout r#out);
+    } else if x.src == SRC_FLOATS {
+        const_words(inout lw, inout ctx, in w.s.floats, x, in key, sh, inout r#out);
+    } else if x.src == SRC_SECRET {
+        const_words(inout lw, inout ctx, in w.s.secret, x, in key, sh, inout r#out);
+    } else if x.src == SRC_REGION {
+        const_words(inout lw, inout ctx, in w.s.region, x, in key, sh, inout r#out);
+    } else {
+        const_words(inout lw, inout ctx, in w.s.option, x, in key, sh, inout r#out);
+    }
+}
+
 pub fn lowering_section(inout ctx: Ctx, in w: Collected, sink facts: Facts) -> Section {
     let mut fns = take_vector[u64](inout ctx.types.work.words);
     let mut effs = take_vector[u64](inout ctx.types.work.words);
@@ -1691,11 +1768,17 @@ fn lowering_section_with_buffers(
     let mut lw = lw_new(sink facts);
     lw.regions = region_active(in w.c, in w.s);
     let functions = sorted_keys(in w.c.functions);
-    fns.push(functions.len());
+    let constants = sorted_keys(in w.c.constants);
+    fns.push(functions.len() +% constants.len());
     for i in 0..functions.len() {
         let id = word32(in functions, i);
         let key = key_text(in w.c.functions, id);
         fn_entry(inout lw, inout ctx, in w, entry_at(in w.c.functions, id), in key, inout fns);
+    }
+    for i in 0..constants.len() {
+        let id = word32(in constants, i);
+        let key = key_text(in w.c.constants, id);
+        const_entry(inout lw, inout ctx, in w, entry_at(in w.c.constants, id), in key, inout fns);
     }
     let effects = sorted_keys(in w.c.effects);
     effs.push(effects.len());

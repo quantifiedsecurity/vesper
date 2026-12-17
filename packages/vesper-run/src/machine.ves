@@ -325,6 +325,17 @@ pub copy struct Sl {
     len: u64,
 }
 
+// Write-back link for an `inout` slice view over a fixed-size array (`T_TUPLE`):
+// writes to sequence `seq` propagate to `cell` at path `arr_back_segs[seg_start..]`
+// plus element index `base_lo + view.start + i`.
+copy struct ArrBack {
+    seq: u64,
+    cell: u64,
+    seg_start: u64,
+    seg_count: u64,
+    base_lo: u64,
+}
+
 // A string (`Value::String`, also a view): bytes `str_bytes[at..at + len]`,
 // never changed (an update makes a new string).
 pub copy struct Sr {
@@ -472,6 +483,8 @@ pub struct M {
     // Reused for generic substitution at region sequence constructors.
     sequence_keys: ChunkSeq[u32],
     slices: ChunkSeq[Sl],
+    arr_backs: ChunkSeq[ArrBack],
+    arr_back_segs: ChunkSeq[u32],
     // Strings and their bytes; per literal symbol its string + 1, or 0.
     strs: ChunkSeq[Sr],
     str_bytes: ChunkSeq[u8],
@@ -647,6 +660,8 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         region_buffers: ChunkSeq::new[RegionBuffer](),
         sequence_keys: ChunkSeq::new[u32](),
         slices: ChunkSeq::new[Sl](),
+        arr_backs: ChunkSeq::new[ArrBack](),
+        arr_back_segs: ChunkSeq::new[u32](),
         strs: ChunkSeq::new[Sr](),
         str_bytes: ChunkSeq::new[u8](),
         lit_strs: ChunkSeq::new[u64](),
@@ -5211,10 +5226,41 @@ fn is_constant(inout machine: M, func_index: u64) -> bool {
     if known != CONST_UNKNOWN {
         return known == CONST_YES;
     }
-    let name = func(in machine, func_index).name;
-    let found = has_prefix(in machine, name, CONST_NAME_MARK);
+    let info = func(in machine, func_index);
+    let found = has_prefix(in machine, info.name, CONST_NAME_MARK)
+        || (info.param_count == 0 && upper_case_item(in machine, info.name));
     let ok = machine.const_state.try_set(func_index, if found { CONST_YES } else { CONST_NO });
     found
+}
+
+// The bytes around a module constant's name: its path separators (`::`,
+// and the `__` after a package prefix) and the upper-case first letter
+// that sets a constant (`const C: T`) apart from a function (`fn f`).
+const PATH_COLON: u8 = b':';
+const PACKAGE_UNDERSCORE: u8 = b'_';
+const UPPER_FIRST: u8 = b'A';
+const UPPER_LAST: u8 = b'Z';
+
+// Whether the last segment of `sym` starts with an upper-case letter: a
+// module constant, whose zero-argument function memoizes like a `const$`
+// one.
+fn upper_case_item(in machine: M, sym: u32) -> bool {
+    let n = machine.ctx.names.size(sym);
+    let mut start = 0;
+    for i in 1..n {
+        let prev = machine.ctx.names.byte(sym, i -% 1);
+        let here = machine.ctx.names.byte(sym, i);
+        if (prev == PATH_COLON && here == PATH_COLON)
+            || (prev == PACKAGE_UNDERSCORE && here == PACKAGE_UNDERSCORE)
+        {
+            start = inc(i);
+        }
+    }
+    if start >= n {
+        return false;
+    }
+    let first = machine.ctx.names.byte(sym, start);
+    first >= UPPER_FIRST && first <= UPPER_LAST
 }
 
 // A call of a constant with no arguments: true when its memoized value
@@ -6740,6 +6786,37 @@ pub fn item(in machine: M, view: Sl, i: u64) -> Val {
 pub fn set_item(inout machine: M, view: Sl, i: u64, value: Val) {
     let at = add(add(sq_at(in machine, view.seq).at, view.start), i);
     let ok = machine.seq_items.try_set(at, value);
+    let mut bi = machine.arr_backs.len();
+    while bi != 0 {
+        bi = wrapping_sub(bi, 1);
+        match machine.arr_backs.try_get(bi) {
+            Option::Some(back) => {
+                if back.seq == view.seq {
+                    let mut saved_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                    for pi in 0..machine.path.len() {
+                        saved_path.push(u32_at(in machine.path, pi));
+                    }
+                    machine.path.clear();
+                    for si in 0..back.seg_count {
+                        machine
+                            .path
+                            .push(u32_at(in machine.arr_back_segs, add(back.seg_start, si)));
+                    }
+                    let elem_idx = add(add(back.base_lo, view.start), i);
+                    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    push_decimal(inout text, elem_idx);
+                    machine.path.push(machine.ctx.names.intern(in text[0..text.len()]));
+                    write_path(inout machine, back.cell, value);
+                    machine.path.clear();
+                    for pi in 0..saved_path.len() {
+                        machine.path.push(u32_at(in saved_path, pi));
+                    }
+                    break;
+                }
+            },
+            Option::None => {},
+        }
+    }
 }
 
 // Room for `extra` more elements of sequence `id`, moving it to the end of
@@ -7335,6 +7412,62 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
     if code == SQ_SUB_SLICE {
         if arg0.tag == T_STR {
             return str_op(inout machine, SQ_STR_SUB_STR, inout oob);
+        }
+        if arg0.tag == T_TUPLE {
+            let aggregate = agg(in machine, arg0);
+            let lo = seq_index(inout machine, arg1);
+            let hi = seq_index(inout machine, arg2);
+            if machine.failed {
+                return unit();
+            }
+            if lo <= hi && hi <= aggregate.kid_count {
+                let seq_val = new_seq(inout machine);
+                let sid = seq_val.payload;
+                for i in lo..hi {
+                    push_item(inout machine, sid, kid(in machine, add(aggregate.kid_start, i)));
+                }
+                if machine.arg_passes.len() != 0
+                    && u64_at(in machine.arg_passes, 0) == PASS_INOUT
+                    && machine.arg_roots.len() != 0
+                {
+                    let root = u64_at(in machine.arg_roots, 0);
+                    if root != 0 {
+                        let bound_index = binding(in machine, n32(wrapping_sub(root, 1)));
+                        if bound_index != NONE64 {
+                            let env_entry = entry(in machine, bound_index);
+                            let seg_start = machine.arr_back_segs.len();
+                            for j in 0..env_entry.seg_count {
+                                machine
+                                    .arr_back_segs
+                                    .push(u32_at(in machine.segs, add(env_entry.seg_start, j)));
+                            }
+                            let path = u64_at(in machine.arg_paths, 0);
+                            let path_row = machine.program.path(path);
+                            for j in 0..path_row.n {
+                                machine.arr_back_segs.push(machine.program.path_name(path, j));
+                            }
+                            machine.arr_backs.push(ArrBack {
+                                seq: sid,
+                                cell: env_entry.cell,
+                                seg_start: seg_start,
+                                seg_count: wrapping_sub(machine.arr_back_segs.len(), seg_start),
+                                base_lo: lo,
+                            });
+                        }
+                    }
+                }
+                return new_slice(
+                    inout machine,
+                    Sl { seq: sid, start: 0, len: wrapping_sub(hi, lo) }
+                );
+            }
+            fail(inout machine, "ChunkSeq fault: slice interval ");
+            push_decimal(inout machine.message, lo);
+            put(inout machine.message, "..");
+            push_decimal(inout machine.message, hi);
+            put(inout machine.message, " is out of bounds of length ");
+            push_decimal(inout machine.message, aggregate.kid_count);
+            return unit();
         }
         let view = seq_view(inout machine, arg0);
         let lo = seq_index(inout machine, arg1);

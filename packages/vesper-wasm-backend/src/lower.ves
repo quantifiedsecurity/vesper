@@ -56,6 +56,8 @@ pub const OP_END: u8 = 11;
 const OP_BR: u8 = 12;
 const OP_BR_IF: u8 = 13;
 const OP_RETURN: u8 = 15;
+const ARRAY_WORD_STRIDE: u64 = 8;
+const ARRAY_BYTE_STRIDE: u64 = 1;
 const OP_CALL: u8 = 16;
 const OP_CALL_INDIRECT: u8 = 17;
 const OP_RETURN_CALL: u8 = 18;
@@ -260,6 +262,7 @@ const F_ARGS: u64 = 24;
 const CALL_FIRST_VALUE: u64 = 3;
 
 const PATTERN_HEADER_WORDS: u64 = 3;
+const RANGE_PATTERN_FIRST: u64 = PATTERN_HEADER_WORDS + 1;
 const CONSTRUCTOR_FIELD_COUNT: u64 = 5;
 const PATTERN_LITERAL_LOW: u64 = 4;
 const PATTERN_LITERAL_HIGH: u64 = 5;
@@ -408,6 +411,10 @@ pub struct Em {
     // (`s[i]` read for `swap(inout s[i], ..)`)
     elems: ChunkSeq[u64],
     elem_names: ChunkSeq[u64],
+    // Packed `u8` fixed-size array sub-slices (`SQ_SUB_SLICE`) that copied
+    // word-strided array elements into a contiguous byte buffer and need
+    // post-call write-back when passed `inout`.
+    packed_slices: ChunkSeq[PackedSlice],
     // An operation clause: its continuation's name (NONE32: none), the
     // values that read it, its handler and frame local (NONE: none).
     resume: u32,
@@ -469,6 +476,7 @@ fn em_new(inst: Inst, info: FnInfo, wide: bool) -> Em {
         structured: false,
         elems: ChunkSeq::new[u64](),
         elem_names: ChunkSeq::new[u64](),
+        packed_slices: ChunkSeq::new[PackedSlice](),
         resume: NONE32,
         resume_reads: ChunkSeq::new[u64](),
         clause_handler: NONE64,
@@ -507,6 +515,7 @@ fn em_reset(
         lent_captures,
         locals,
         names,
+        packed_slices,
         param_count,
         resume,
         resume_reads,
@@ -541,6 +550,7 @@ fn em_reset(
     em.structured = false;
     em.elems.clear();
     em.elem_names.clear();
+    em.packed_slices.clear();
     em.resume = NONE32;
     em.resume_reads.clear();
     em.clause_handler = NONE64;
@@ -569,6 +579,14 @@ struct LabelBindings {
     targets: ChunkSeq[u32],
 }
 
+pub copy struct PackedSlice {
+    vid: u64,
+    recv: u32,
+    buf: u32,
+    lo: u32,
+    len: u32,
+}
+
 pub copy struct Cell {
     cell: u32,
     root: u32,
@@ -577,6 +595,8 @@ pub copy struct Cell {
     index_local: u32,
     // Encoded sequence element `(addr | (stride << 32)) + 1` from `elems`, or 0.
     elem_entry: u64,
+    // Index + 1 into `cur_fn.packed_slices` for a packed `u8` array slice view, or 0.
+    packed_slice: u64,
     // Wasm local holding the place's value when the call started. A call
     // that leaves the cell as it found it (a `push` that fit the buffer)
     // needs no writeback: writing an unchanged value copies every record on
@@ -3493,13 +3513,14 @@ impl L {
     }
 
     fn range_condition(inout self, at: u64, value: u32, ty: u32) eff [Fail[WErr]] {
-        let first = add(at, PATTERN_HEADER_WORDS);
+        let inclusive = self.ctx.ir.word(add(at, PATTERN_HEADER_WORDS)) != 0;
+        let first = add(at, RANGE_PATTERN_FIRST);
         let last = pattern_end(in self.ctx.ir.program.ops, first, 0);
         let (low, low_hi) = self.range_endpoint(first);
         let (high, high_hi) = self.range_endpoint(last);
         if self.is_u128(ty) {
             let signed = self.is_i128(ty);
-            self.wide_range(value, low, low_hi, high, high_hi, signed);
+            self.wide_range(value, low, low_hi, high, high_hi, signed, inclusive);
             return;
         }
         let scalar = self.scalar_of(ty);
@@ -3520,10 +3541,16 @@ impl L {
         self.cur_fn.code.get(value);
         self.cur_fn.code.i64_const(high_word);
         self.cur_fn.code.op(
-            if ik_signed(scalar) {
-                OP_I64_LE_S
+            if inclusive {
+                if ik_signed(scalar) {
+                    OP_I64_LE_S
+                } else {
+                    OP_I64_LE_U
+                }
+            } else if ik_signed(scalar) {
+                OP_I64_LT_S
             } else {
-                OP_I64_LE_U
+                OP_I64_LT_U
             }
         );
         self.cur_fn.code.op(OP_I32_AND);
@@ -5041,6 +5068,7 @@ impl L {
                 path: 0,
                 index_local: NONE32,
                 elem_entry,
+                packed_slice: 0,
                 orig: val,
             });
             return Option::Some(cell);
@@ -5076,6 +5104,7 @@ impl L {
             path,
             index_local: index,
             elem_entry: 0,
+            packed_slice: 0,
             orig: val,
         });
         Option::Some(cell)
@@ -5119,6 +5148,7 @@ impl L {
                 path: NONE64,
                 index_local: NONE32,
                 elem_entry: 0,
+                packed_slice: 0,
                 orig: val,
             });
         }
@@ -5185,6 +5215,18 @@ impl L {
                 let cell = self.cell_alloc();
                 self.store(cell, 0, val);
                 r#out.push(cell);
+                let ps = self.find_packed_slice(vid);
+                if ps != 0 {
+                    cells.push(Cell {
+                        cell: cell,
+                        root: NONE32,
+                        path: 0,
+                        index_local: NONE32,
+                        elem_entry: 0,
+                        packed_slice: ps,
+                        orig: val,
+                    });
+                }
                 continue;
             }
             let root_sym = n32(root -% 1);
@@ -5209,16 +5251,61 @@ impl L {
                 path,
                 index_local: NONE32,
                 elem_entry: 0,
+                packed_slice: 0,
                 orig: val,
             });
         }
         r#out
     }
 
+    fn find_packed_slice(in self, vid: u64) -> u64 {
+        let mut i = self.cur_fn.packed_slices.len();
+        while i != 0 {
+            i = wrapping_sub(i, 1);
+            match self.cur_fn.packed_slices.try_get(i) {
+                Option::Some(ps) => {
+                    if ps.vid == vid {
+                        return inc(i);
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        0
+    }
+
     pub fn writeback(inout self, in cells: ChunkSeq[Cell]) eff [Fail[WErr]] {
         for i in 0..cells.len() {
             match cells.try_get(i) {
                 Option::Some(cell) => {
+                    if cell.packed_slice != 0 {
+                        match self.cur_fn
+                            .packed_slices
+                            .try_get(wrapping_sub(cell.packed_slice, 1))
+                        {
+                            Option::Some(ps) => {
+                                let idx = self.const_local(0);
+                                let one = self.const_local(1);
+                                self.cur_fn.code.open(OP_BLOCK);
+                                self.cur_fn.code.open(OP_LOOP);
+                                self.cur_fn.code.get(idx);
+                                self.cur_fn.code.get(ps.len);
+                                self.cur_fn.code.op(OP_I64_GE_U);
+                                self.cur_fn.code.br_if(1);
+                                let elem = self.elem_load(ps.buf, idx, ARRAY_BYTE_STRIDE);
+                                let dst_idx = self.add_locals(ps.lo, idx);
+                                self.elem_store(ps.recv, dst_idx, ARRAY_WORD_STRIDE, elem);
+                                let next = self.add_locals(idx, one);
+                                self.cur_fn.code.get(next);
+                                self.cur_fn.code.set(idx);
+                                self.cur_fn.code.br(0);
+                                self.cur_fn.code.op(OP_END);
+                                self.cur_fn.code.op(OP_END);
+                            },
+                            Option::None => {},
+                        }
+                        continue;
+                    }
                     let val = self.local();
                     self.load(cell.cell, 0);
                     self.cur_fn.code.set(val);
@@ -5665,10 +5752,23 @@ impl L {
             };
             let root = self.ctx.ir.word(add(arg_at, 2));
             if (self.ctx.ir.word(arg_at) == 1 || pinout) && root == 0 {
-                let val = self.value(self.ctx.ir.word(inc(arg_at)));
+                let vid = self.ctx.ir.word(inc(arg_at));
+                let val = self.value(vid);
                 let cell = self.alloc_block(ABI_SLOT_BYTES);
                 self.store(cell, 0, val);
                 temps.push(cell);
+                let ps = self.find_packed_slice(vid);
+                if ps != 0 {
+                    cells.push(Cell {
+                        cell: cell,
+                        root: NONE32,
+                        path: 0,
+                        index_local: NONE32,
+                        elem_entry: 0,
+                        packed_slice: ps,
+                        orig: val,
+                    });
+                }
                 any = true;
             } else {
                 temps.push(NONE32);
@@ -5723,6 +5823,7 @@ impl L {
                 path,
                 index_local: NONE32,
                 elem_entry: 0,
+                packed_slice: 0,
                 orig: val,
             });
         }
@@ -7109,9 +7210,12 @@ impl L {
             return;
         }
         self.cur_fn.code.get(i);
-        if stride == 8 {
+        if stride == ARRAY_WORD_STRIDE {
             self.cur_fn.code.i64_const(3);
             self.cur_fn.code.op(OP_I64_SHL);
+        } else if stride != ARRAY_BYTE_STRIDE {
+            self.cur_fn.code.u64_const(stride);
+            self.cur_fn.code.op(OP_I64_MUL);
         }
         self.cur_fn.code.op(OP_I64_ADD);
         self.cur_fn.code.addr();
@@ -7523,6 +7627,62 @@ impl L {
             && (recv_name == self.ctx.syms.string || recv_name == self.ctx.syms.str_)
         {
             self.sub_str(args_at, recv, recv_ty, dest_val);
+            return;
+        }
+        if seq_op == SQ_SUB_SLICE
+            && self.ctx.types.node(recv_dty).kind == TyKind::Tuple
+            && self.ctx.types.arity(recv_dty) > 0
+        {
+            let arr_len = self.ctx.types.arity(recv_dty);
+            let n = self.const_local(arr_len);
+            let lo = self.seq_val(args_at, 1);
+            let hi = self.seq_val(args_at, 2);
+            self.check_interval(lo, hi, n);
+            let len = self.local();
+            self.cur_fn.code.get(hi);
+            self.cur_fn.code.get(lo);
+            self.cur_fn.code.op(OP_I64_SUB);
+            self.cur_fn.code.set(len);
+            let stride = self.stride(recv_ty);
+            if stride == ARRAY_BYTE_STRIDE {
+                let buf = self.alloc_block(arr_len);
+                let idx = self.const_local(0);
+                let one = self.const_local(1);
+                self.cur_fn.code.open(OP_BLOCK);
+                self.cur_fn.code.open(OP_LOOP);
+                self.cur_fn.code.get(idx);
+                self.cur_fn.code.get(len);
+                self.cur_fn.code.op(OP_I64_GE_U);
+                self.cur_fn.code.br_if(1);
+                let src_idx = self.add_locals(lo, idx);
+                let elem = self.elem_load(recv, src_idx, ARRAY_WORD_STRIDE);
+                self.elem_store(buf, idx, ARRAY_BYTE_STRIDE, elem);
+                let next = self.add_locals(idx, one);
+                self.cur_fn.code.get(next);
+                self.cur_fn.code.set(idx);
+                self.cur_fn.code.br(0);
+                self.cur_fn.code.op(OP_END);
+                self.cur_fn.code.op(OP_END);
+                let val = self.pack(buf, len);
+                self.set_value(dest_val, val);
+                self.cur_fn.packed_slices.push(PackedSlice {
+                    vid: dest_val,
+                    recv: recv,
+                    buf: buf,
+                    lo: lo,
+                    len: len,
+                });
+            } else {
+                // Every non-`u8` element in Wasm `Op::Tuple` and `Slice[T]`
+                // occupies one `ABI_SLOT_BYTES` (8-byte) `i64` word (scalars
+                // directly, aggregates as heap pointers), matching `stride`.
+                let start = self.local();
+                self.elem_addr(recv, lo, stride);
+                self.cur_fn.code.addr_value();
+                self.cur_fn.code.set(start);
+                let val = self.pack(start, len);
+                self.set_value(dest_val, val);
+            }
             return;
         }
         let stride = self.stride(recv_ty);

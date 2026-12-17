@@ -7,15 +7,15 @@
 // as in Rust.
 
 use @vesper/ast::contracts::{QUOTIENT_ATTRIBUTES};
-use @vesper/ast::lower::{fold_constant_body};
+use @vesper/ast::lower::{fold_constant_body, fold_constant_value};
 use @vesper/ast::{
     Ast, Lit, AdtNode, ArgNode, AssocBindNode, AssocDeclNode, ClauseNode, ConfNode, EffectDeclNode,
-    EffectNode, EffectsNode, ExprNode, FieldNode, FnNode, GenericNode, ImplNode, ParamNode, PatNode,
-    ListRef, LIT_INT, LIT_UNRESOLVED, StmtNode, TraitNode, TraitRefNode, TypeAliasNode, TypeNode,
-    VariantNode, WhereNode, expr_at, list_at, list_len, lit_at, none as ast_none, pat_at, type_at,
-    TYPE_INT_LITERAL, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, TYPE_ROW, FUNCTION_PARAM_WORDS,
-    FUNCTION_PARAM_TYPE, PAT_RANGE, PROJECTION_TYPE_NAME, PROJECTION_ARITY, PROJECTION_SUBJECT,
-    PROJECTION_TRAIT, DYN_TYPE_NAME, QUOTIENT_TYPE_NAME
+    EffectNode, EffectsNode, ExprNode, FieldNode, FnNode, GenericNode, ITEM_CONSTANT, ImplNode,
+    ParamNode, PatNode, ListRef, LIT_INT, LIT_UNRESOLVED, StmtNode, TraitNode, TraitRefNode,
+    TypeAliasNode, TypeNode, VariantNode, WhereNode, expr_at, list_at, list_len, lit_at,
+    none as ast_none, pat_at, type_at, TYPE_INT_LITERAL, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION,
+    TYPE_ROW, FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, PAT_RANGE, PROJECTION_TYPE_NAME,
+    PROJECTION_ARITY, PROJECTION_SUBJECT, PROJECTION_TRAIT, DYN_TYPE_NAME, QUOTIENT_TYPE_NAME
 };
 use @vesper/ast::lower::{type_leaves};
 use @vesper/check-data::names::{ARRAY_LENGTH_MARKER, GENERATOR_STREAM_PACKAGE};
@@ -24,7 +24,8 @@ use @vesper-std/arena::{idx_from_raw};
 use self::state::{
     St, CONST_FLAG_CONTAINS_PREFIX, CONST_FLAG_FUNCTION, at32, at64, at8, const_flags, const_of,
     emit, err, hi, inc, intern_str, kind_has, kind_associated, kind_type, kind_trait, kind_value,
-    n32, none, pair, push_sym, sym_byte, sym_len, sym_path_split, sym_slice, sym_starts, w
+    mark_const_symbol, n32, none, pair, push_sym, sym_byte, sym_len, sym_path_split, sym_slice,
+    sym_starts, w
 };
 use self::load::{adt_at, back, effect_decl_at, fn_at, tr};
 use self::resolve::{
@@ -441,11 +442,15 @@ const ARRAY_LENGTH_ERROR: u32 = 221;
 
 fn symbolic_length(inout loader: St, source: u32, start: u32, end: u32) -> Option[u64] {
     let resolved = if sym_path_split(in loader, source) < sym_len(in loader, source) {
-        let local = const_of(inout loader, source);
-        if loader.names.contains_key(local) {
-            resolve(inout loader, local, start, end, kind_value())
+        if loader.names.contains_key(source) {
+            resolve(inout loader, source, start, end, kind_value())
         } else {
-            type_name(inout loader, source, start, end)
+            let local = const_of(inout loader, source);
+            if loader.names.contains_key(local) {
+                resolve(inout loader, local, start, end, kind_value())
+            } else {
+                type_name(inout loader, source, start, end)
+            }
         }
     } else {
         let local = resolve(inout loader, source, start, end, kind_value());
@@ -705,20 +710,23 @@ fn generics(inout loader.{ast_to_global, interner, types}: St, in ast: Ast, list
 // constant becomes the literal (kind 3). Kept out of `pattern`'s frame.
 fn constant_name(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
     let scope = definition(in loader, start, end);
-    let prefixed = const_of(inout loader, name);
     if scope != none() {
-        let owned = sugar_name(inout loader, scope, prefixed, kind_value());
-        if owned == none() {
-            sugar_name(inout loader, scope, name, kind_value())
-        } else {
+        let owned = sugar_name(inout loader, scope, name, kind_value());
+        if owned != none() {
             owned
+        } else {
+            let prefixed = const_of(inout loader, name);
+            sugar_name(inout loader, scope, prefixed, kind_value())
         }
     } else {
-        match loader.names.get(prefixed) {
+        match loader.names.get(name) {
             Option::Some(binding) => binding.lowered,
-            Option::None => match loader.names.get(name) {
-                Option::Some(binding) => binding.lowered,
-                Option::None => none(),
+            Option::None => {
+                let prefixed = const_of(inout loader, name);
+                match loader.names.get(prefixed) {
+                    Option::Some(binding) => binding.lowered,
+                    Option::None => none(),
+                }
             },
         }
     }
@@ -897,9 +905,8 @@ fn name_expr(inout loader: St, inout ast: Ast, node: ExprNode) -> ExprNode {
     if new_name != name {
         result.a = back(inout loader, inout ast, new_name);
     }
-    // An imported constant or a path to one is a call of its function,
-    // as the lowering makes a module's own (empty callee span); an
-    // untyped value enum member is its literal.
+    // An untyped value enum member becomes its literal. Typed constant reads
+    // remain direct `EX_NAME` references with their renamed symbol.
     if written || (const_flags(inout loader, new_name) & CONST_FLAG_FUNCTION) == 0 {
         return result;
     }
@@ -913,24 +920,6 @@ fn name_expr(inout loader: St, inout ast: Ast, node: ExprNode) -> ExprNode {
         result.a = literal;
         result.b = ast_none();
         result.c = ast_none();
-    } else {
-        let pos = sh(in loader, result.start);
-        let callee = ast.exprs
-            .alloc(ExprNode {
-                kind: 2,
-                start: pos,
-                end: pos,
-                a: result.a,
-                b: ast_none(),
-                c: ast_none(),
-                d: ast_none(),
-                e: ast_none()
-            })
-            .raw();
-        result.kind = 6;
-        result.a = callee;
-        result.b = 0;
-        result.c = 0;
     }
     result
 }
@@ -1217,6 +1206,24 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
         let literal = literal_of(in loader, inout ast, resolved);
         if literal != ast_none() {
             fold_constant_body(inout ast, func.body, func.result, literal);
+        }
+    } else if kind == ITEM_CONSTANT {
+        if let Option::Some(found) = ast.constants.try_get(w(node)) {
+            let mut decl = found;
+            let name = own_name(inout loader, inout ast, decl.name);
+            let resolved = tr(inout loader, in ast, name);
+            mark_const_symbol(inout loader, resolved);
+            ty(inout loader, inout ast, decl.ty, decl.start, decl.end);
+            expr(inout loader, inout ast, decl.initializer);
+            let literal = literal_of(in loader, inout ast, resolved);
+            if literal != ast_none() {
+                fold_constant_value(inout ast, decl.initializer, decl.ty, literal);
+                decl.literal = literal;
+            }
+            decl.name = name;
+            decl.start = sh(in loader, decl.start);
+            decl.end = sh(in loader, decl.end);
+            ast.constants.try_set(w(node), decl);
         }
     } else if kind == 3 {
         let mut decl = effect_decl_at(in ast, node);

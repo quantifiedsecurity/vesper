@@ -37,7 +37,7 @@ use @vesper/check-names-packages::{
 use @vesper/codegen-export::{export_plan_bytes, render_export_files};
 use @vesper/codegen-export::handoff::{binding_input_of_plan, refusal_text};
 use @vesper/codegen-export::directives::{directives_text};
-use @vesper/stage2::collect::{CollectedProgram, FnInfo, ParamInfo, collect_program};
+use @vesper/stage2::collect::{CollectedProgram, ConstInfo, FnInfo, ParamInfo, collect_program};
 use @vesper/vsys::{parse_and_encode};
 use @vesper/vsys::lexer::{VsysError};
 use @vesper/stage2::{
@@ -53,6 +53,7 @@ use @vesper-std/fs::{IoError, is_file_path, read_path};
 pub use @vesper/stage2::loader::{PackageGraph, discover_package_graph};
 
 const NONE32: u32 = 4294967295;
+const PLAN_CONSTANTS_TAG: u64 = 18446744073709551613;
 const NO_ADT: u32 = 4294967295;
 
 // Why the input was not built (`PlanInput.declined`).
@@ -269,6 +270,7 @@ struct ExportDeclarations {
     types: Types,
     world: World,
     fns: ChunkSeq[FnInfo],
+    constants: ChunkSeq[ConstInfo],
     params: ChunkSeq[ParamInfo],
     fn_generics: ChunkSeq[Generic],
 }
@@ -279,6 +281,7 @@ fn export_declarations(sink cp: CollectedProgram) -> ExportDeclarations {
         types: cp.types,
         world: cp.world,
         fns: cp.fns,
+        constants: cp.constants,
         params: cp.params,
         fn_generics: cp.fn_generics
     }
@@ -287,6 +290,8 @@ fn export_declarations(sink cp: CollectedProgram) -> ExportDeclarations {
 fn copy_export_declarations(in cp: CollectedProgram) -> ExportDeclarations {
     let mut fns = ChunkSeq::new[FnInfo]();
     fns.extend(in cp.fns.as_slice());
+    let mut constants = ChunkSeq::new[ConstInfo]();
+    constants.extend(in cp.constants.as_slice());
     let mut params = ChunkSeq::new[ParamInfo]();
     params.extend(in cp.params.as_slice());
     let mut fn_generics = ChunkSeq::new[Generic]();
@@ -296,6 +301,7 @@ fn copy_export_declarations(in cp: CollectedProgram) -> ExportDeclarations {
         types: cp.types.deep_clone_in_heap(),
         world: cp.world.deep_clone_in_heap(),
         fns,
+        constants,
         params,
         fn_generics
     }
@@ -519,6 +525,22 @@ impl Enc {
 
 // Whether name `a` sorts before name `b` (byte order, as Rust's
 // `BTreeMap<String, _>`).
+const COLON_BYTE: u8 = b':';
+
+fn has_path_separator(in names: Names, sym: u32) -> bool {
+    let n = names.size(sym);
+    if n < 2 {
+        return false;
+    }
+    let last = n -% 1;
+    for i in 0..last {
+        if names.byte(sym, i) == COLON_BYTE && names.byte(sym, i +% 1) == COLON_BYTE {
+            return true;
+        }
+    }
+    false
+}
+
 fn name_before(in names: Names, a: u32, b: u32) -> bool {
     let la = names.size(a);
     let lb = names.size(b);
@@ -2411,6 +2433,31 @@ pub fn export_plan_input(
     plan
 }
 
+// Byte order of two symbols' texts: negative, zero or positive, as
+// `String` orders them.
+fn name_cmp(in names: Names, a: u32, b: u32) -> i64 {
+    if a == b {
+        return 0;
+    }
+    let a_len = names.size(a);
+    let b_len = names.size(b);
+    let shared = if a_len < b_len { a_len } else { b_len };
+    for i in 0..shared {
+        let a_byte = names.byte(a, i);
+        let b_byte = names.byte(b, i);
+        if a_byte != b_byte {
+            return if a_byte < b_byte { -1 } else { 1 };
+        }
+    }
+    if a_len < b_len {
+        -1
+    } else if a_len > b_len {
+        1
+    } else {
+        0
+    }
+}
+
 fn export_plan_input_discovered(
     in root_dir: Slice[u8],
     in library: Slice[u8],
@@ -2601,15 +2648,6 @@ fn export_plan_input_discovered(
         if public.try_get(w(f.name)) != Option::Some(true) {
             continue;
         }
-        // A scalar constant is read as its value: no lowered body, no export
-        // (`native_export::plan_with`).
-        if cp.names.is_constant(f.name) && f.pn == 0 && f.gn == 0 {
-            if let Option::Some(m) = front.modules.try_get(w(f.mod_idx)) {
-                if module_body_is_literal(in m, f.body) {
-                    continue;
-                }
-            }
-        }
         let mut dup = false;
         for j in 0..exported.len() {
             match cp.fns.try_get(u64_at(in exported, j)) {
@@ -2649,6 +2687,51 @@ fn export_plan_input_discovered(
         }
         insert_by_name(inout exported, in cp.fns.as_slice(), in cp.names, fi);
     }
+    let mut exported_consts = ChunkSeq::new[u64]();
+    for ci in 0..cp.constants.len() {
+        let c = match cp.constants.try_get(ci) {
+            Option::Some(c) => c,
+            Option::None => continue,
+        };
+        if c.untyped || has_path_separator(in cp.names, c.name) {
+            continue;
+        }
+        if public.try_get(w(c.name)) != Option::Some(true) && !(c.exported && c.mod_idx == 0) {
+            continue;
+        }
+        let mut dup = false;
+        for j in 0..exported_consts.len() {
+            match cp.constants.try_get(u64_at(in exported_consts, j)) {
+                Option::Some(g) => {
+                    if g.name == c.name {
+                        dup = true;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        if dup {
+            continue;
+        }
+        exported_consts.push(ci);
+        let mut at = exported_consts.len() -% 1;
+        loop {
+            if at == 0 {
+                break;
+            }
+            let prev_idx = u64_at(in exported_consts, at -% 1);
+            let prev_name = match cp.constants.try_get(prev_idx) {
+                Option::Some(p) => p.name,
+                Option::None => 0,
+            };
+            if name_cmp(in cp.names, prev_name, c.name) <= 0 {
+                break;
+            }
+            let _ = exported_consts.try_set(at, prev_idx);
+            let _ = exported_consts.try_set(at -% 1, ci);
+            at = at -% 1;
+        }
+    }
     // Each instance is a generated monomorphic `pub fn <alias>` calling the
     // generic at its type arguments (Rust `instance_wrappers`).
     let mut wrappers: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -2668,6 +2751,7 @@ fn export_plan_input_discovered(
         }
     }
     let fns = cp.fns;
+    let constants = cp.constants;
     let params = cp.params;
     let names = cp.names;
     let types = cp.types;
@@ -2778,6 +2862,19 @@ fn export_plan_input_discovered(
         }
         let id = e.ty(f.result);
         funcs.push(id);
+    }
+    if exported_consts.len() > 0 {
+        funcs.push(PLAN_CONSTANTS_TAG);
+        funcs.push(exported_consts.len());
+        for x in 0..exported_consts.len() {
+            let c = match constants.try_get(u64_at(in exported_consts, x)) {
+                Option::Some(c) => c,
+                Option::None => continue,
+            };
+            e.put_name(c.name, inout funcs);
+            let id = e.ty(c.ty);
+            funcs.push(id);
+        }
     }
     if e.declined != DECLINE_NONE {
         return declined(e.declined);

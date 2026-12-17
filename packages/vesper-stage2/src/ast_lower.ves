@@ -17,7 +17,7 @@ use @vesper/check-data::names::{
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-data::world::{
-    Bounds, Generic, SOURCE_OFFSET_BITS, Variant, World, bounds_new, constructor, profile_bits,
+    Bounds, Generic, SOURCE_OFFSET_BITS, World, bounds_new, constructor, profile_bits, read_mode,
     scalable_profile, SVE_SLOT, RVV_SLOT, set_by_symbol, vector_lanes
 };
 use @vesper/check-names-packages::{AssembledModule};
@@ -51,11 +51,12 @@ const NONE64: u64 = 18446744073709551615;
 pub const I128_SIGN_WORD: u64 = 0x8000_0000_0000_0000;
 const NONE32: u32 = 4294967295;
 const PATTERN_FIELD_WORDS: u64 = 2;
-const COPY_FIELD_FLOOR: u8 = 1;
+const CONSTRUCTOR_ADT_SHIFT: u64 = 32;
 const CONSTRUCTOR_VARIANT_MASK: u64 = 4294967295;
 const REST_FIELD_WORK_LIMIT: u64 = 1048576;
 const TYPE_DEPTH_LIMIT: u64 = 128;
 const PROFILE_TYPE_WORK_LIMIT: u64 = 1048576;
+const FIELD_MODALITY_LINEAR: u8 = 3;
 
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
@@ -103,10 +104,12 @@ pub fn contains_pattern_rests(in ast: IrAst, in names: Names) -> bool {
     first_pattern_rest(in ast, names.lookup(in PATTERN_REST.as_bytes())) < ast.pts.len()
 }
 
-// An explicit Copy floor cannot make an intrinsically owned component
-// disposable. Check the fields against their actual type arguments.
-fn rest_type_copy(
+// An explicit field floor cannot make an intrinsically Linear component
+// disposable. Look through each field's own type, against the actual type
+// arguments, rather than its declared floor.
+fn rest_conceals_linear(
     in types: Types,
+    in names: Names,
     in world: World,
     ty: u32,
     in bounds: Bounds,
@@ -114,44 +117,52 @@ fn rest_type_copy(
     inout remaining: u64
 ) -> bool {
     if remaining == 0 || depth == TYPE_DEPTH_LIMIT {
-        return false;
+        return true;
     }
     remaining = remaining -% 1;
+    if read_mode(in types, in names, in world, ty, in bounds) == TyMode::Linear {
+        return true;
+    }
     let node = types.node(ty);
     let next = depth +% 1;
     if node.kind == TyKind::Tuple {
         for i in 0..w(node.n) {
-            if !rest_type_copy(
+            if rest_conceals_linear(
                 in types,
+                in names,
                 in world,
                 types.arg(ty, i),
                 in bounds,
                 next,
                 inout remaining
             ) {
-                return false;
+                return true;
             }
         }
-        return true;
+        return false;
     }
     if node.kind != TyKind::Named {
         return false;
-    }
-    if node.n == 0 && (world.k.is_scalar(node.name) || bounds.get(node.name) == TyMode::Copy) {
-        return true;
     }
     let index = world.lookup(node.name);
     if index == NONE32 {
         return false;
     }
     let adt = world.adt(index);
-    if adt.mode != TyMode::Copy || adt.gn != node.n {
-        return false;
-    }
     let mut component = bounds_new();
     for i in 0..w(adt.gn) {
-        if !rest_type_copy(in types, in world, types.arg(ty, i), in bounds, next, inout remaining) {
-            return false;
+        if i < w(node.n)
+            && rest_conceals_linear(
+                in types,
+                in names,
+                in world,
+                types.arg(ty, i),
+                in bounds,
+                next,
+                inout remaining
+            )
+        {
+            return true;
         }
         let param = world.generic(w(adt.ga) +% i);
         component.set(param.name, TyMode::Copy);
@@ -160,25 +171,24 @@ fn rest_type_copy(
         let variant = world.variant(w(adt.va) +% i);
         for j in 0..w(variant.fc) {
             let field = world.field(w(variant.fa) +% j);
-            if field.modality > COPY_FIELD_FLOOR
-                || !rest_type_copy(
-                    in types,
-                    in world,
-                    field.ty,
-                    in component,
-                    next,
-                    inout remaining
-                )
-            {
-                return false;
+            if rest_conceals_linear(
+                in types,
+                in names,
+                in world,
+                field.ty,
+                in component,
+                next,
+                inout remaining
+            ) {
+                return true;
             }
         }
     }
-    true
+    false
 }
 
-// The wildcard lowering can discard Copy fields. A borrowed match can
-// leave other omitted fields untouched if it only reads Copy fields.
+// An owned rest may discard Copy or Affine omitted fields, rejecting Linear
+// ones. A borrowed rest leaves all omitted fields with the borrowed value.
 fn expand_pattern_rests(inout lc: LowerCtx) {
     let rest_name = lc.names.lookup(in PATTERN_REST.as_bytes());
     let first_rest = first_pattern_rest(in lc.ir, rest_name);
@@ -228,13 +238,24 @@ fn expand_pattern_rests(inout lc: LowerCtx) {
         if !valid {
             continue;
         }
-        let bounds = bounds_new();
+        if borrowed.try_get(i).unwrap_or(false) {
+            p.n = p.n -% 1;
+            lc.ir.pts.try_set(i, p);
+            continue;
+        }
+        let adt = lc.world.adt(n32(ctor >> CONSTRUCTOR_ADT_SHIFT));
+        let mut bounds = bounds_new();
+        for gi in 0..w(adt.gn) {
+            let param = lc.world.generic(w(adt.ga) +% gi);
+            bounds.set(param.name, param.bound);
+        }
         for j in 0..fields {
             if present.try_get(j).unwrap_or(1) == 0 {
                 let field = lc.world.field(w(variant.fa) +% j);
-                if field.modality > COPY_FIELD_FLOOR
-                    || !rest_type_copy(
+                if field.modality == FIELD_MODALITY_LINEAR
+                    || rest_conceals_linear(
                         in lc.types,
+                        in lc.names,
                         in lc.world,
                         field.ty,
                         in bounds,
@@ -248,20 +269,6 @@ fn expand_pattern_rests(inout lc: LowerCtx) {
             }
         }
         if !valid {
-            if borrowed.try_get(i).unwrap_or(false)
-                && copy_pattern_reads(
-                    in lc,
-                    in lc.world,
-                    variant,
-                    p.b,
-                    rest,
-                    in bounds,
-                    inout remaining
-                )
-            {
-                p.n = p.n -% 1;
-                lc.ir.pts.try_set(i, p);
-            }
             continue;
         }
         let first = lc.ir.pxs.len();
@@ -281,32 +288,6 @@ fn expand_pattern_rests(inout lc: LowerCtx) {
         p.n = fields;
         lc.ir.pts.try_set(i, p);
     }
-}
-
-fn copy_pattern_reads(
-    in lc: LowerCtx,
-    in world: World,
-    variant: Variant,
-    first: u64,
-    rest: u64,
-    in bounds: Bounds,
-    inout remaining: u64
-) -> bool {
-    let mut index = first;
-    while index < rest {
-        let child = lc.ir.pt(lc.ir.px(index +% 1));
-        if child.kind != Pat::Wild {
-            let field_index = world.find_field(variant, n32(lc.ir.px(index)));
-            let field = world.field(w(field_index));
-            if field.modality > COPY_FIELD_FLOOR
-                || !rest_type_copy(in lc.types, in world, field.ty, in bounds, 0, inout remaining)
-            {
-                return false;
-            }
-        }
-        index = index +% PATTERN_FIELD_WORDS;
-    }
-    true
 }
 
 const X_STRUCT: u8 = 4;
@@ -802,7 +783,7 @@ fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> 
         let first = lower_range_bound(inout lc, in ast, mod_idx, p.a);
         let last = lower_range_bound(inout lc, in ast, mod_idx, p.b);
         let idx = lc.ir.pts.len();
-        lc.ir.pts.push(Pt { kind: Pat::Range, s0, s1, a: first, b: last, c: 0, n: 0 });
+        lc.ir.pts.push(Pt { kind: Pat::Range, s0, s1, a: first, b: last, c: widen_u64(p.c), n: 0 });
         return idx;
     }
     // Pat::Constructor (kind 5)
@@ -1540,7 +1521,10 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                             let lty = inst_ty(inout lc, lty, mod_idx, pat_at(in ast, st.pat).start);
                             match lc.ir.pts.try_get(p0) {
                                 Option::Some(pv) => {
-                                    if pv.kind != Pat::Literal && pv.kind != Pat::Constructor {
+                                    if pv.kind != Pat::Literal
+                                        && pv.kind != Pat::Constructor
+                                        && pv.kind != Pat::Range
+                                    {
                                         let mut p2 = pv;
                                         p2.c = widen_u64(lty) +% 1;
                                         let _ok = lc.ir.pts.try_set(p0, p2);
@@ -2327,6 +2311,7 @@ fn lower_ir_ast_traits(
         types: prog_types,
         world: prog_world,
         fns: prog_fns,
+        constants: prog_constants,
         params: prog_params,
         fn_generics: prog_fn_generics,
         eff_decls: prog_eff_decls,
@@ -2404,25 +2389,11 @@ fn lower_ir_ast_traits(
         plain_methods: plain
     };
     let mut constant_names = ChunkSeq::new[u32]();
-    for i in 0..mods.len() {
-        match mods.try_get(i) {
-            Option::Some(module) => {
-                for j in 0..module.ast.constants.len() {
-                    let Option::Some(decl) = module.ast.constants.try_get(j) else {
-                        continue;
-                    };
-                    let Option::Some(adapter) = module
-                        .ast
-                        .fns
-                        .get(idx_from_raw[FnNode](decl.function)) else {
-                        continue;
-                    };
-                    let name = sym(inout lc, in module.ast, i, adapter.name);
-                    set_by_symbol(inout constant_names, name, 1);
-                }
-            },
-            Option::None => {},
-        }
+    for ci in 0..prog_constants.len() {
+        let Option::Some(c) = prog_constants.try_get(ci) else {
+            continue;
+        };
+        set_by_symbol(inout constant_names, c.name, 1);
     }
     profile_heap(profile, in "lower_ir_effect_declarations");
     // Handler groups use the declared operation names while lowering bodies.
@@ -2619,6 +2590,55 @@ fn lower_ir_ast_traits(
             ext_count: 0
         });
         set_by_symbol(inout lc.ir.fn_by_key, f.name, n32(fidx +% 1));
+    }
+    for ci in 0..prog_constants.len() {
+        let Option::Some(c) = prog_constants.try_get(ci) else {
+            continue;
+        };
+        if c.untyped {
+            continue;
+        }
+        let ex0 = lc.ir.exs.len();
+        let has_b = c.initializer != ast_none();
+        let body_id = if !has_b {
+            NONE64
+        } else {
+            match mods.try_get(w(c.mod_idx)) {
+                Option::Some(m) => lower_expr(inout lc, in m.ast, w(c.mod_idx), c.initializer),
+                Option::None => NONE64,
+            }
+        };
+        let off = if c.end == 0 {
+            0
+        } else {
+            span_off(in lc, w(c.mod_idx))
+        };
+        lc.ir.fn_spans.push(FnSpan { start: off | w(c.start), end: off | w(c.end) });
+        let ex1 = lc.ir.exs.len();
+        ex_start.push(ex0);
+        ex_end.push(ex1);
+        let fidx = lc.ir.fns.len();
+        let result = profile_type(inout lc, c.ty);
+        lc.ir.fns.push(FnR {
+            key: c.name,
+            name: c.name,
+            has_body: has_b,
+            constant: true,
+            fip: false,
+            body: body_id,
+            param_start: lc.ir.pms.len(),
+            param_count: 0,
+            result: result,
+            effects: lc.types.empty_row,
+            generic_start: lc.ir.gens.len(),
+            generic_count: 0,
+            cap_start: lc.ir.caps.len(),
+            cap_count: 0,
+            owner: c.name,
+            ext_start: 0,
+            ext_count: 0
+        });
+        set_by_symbol(inout lc.ir.fn_by_key, c.name, n32(wrapping_add(fidx, 1)));
     }
     profile_heap(profile, in "finish_ir_ast");
     if entry_name.len() > 0 {

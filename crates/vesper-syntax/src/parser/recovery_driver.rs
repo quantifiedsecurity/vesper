@@ -95,6 +95,7 @@ fn parser<'a>(source: &'a str, tokens: Vec<Token>, limits: Limits) -> Parser<'a>
         site_exhausted: false,
         sites: vec![],
         headers: vec![],
+        deferred_suffixed_int: None,
     }
 }
 fn next(tokens: &[Token], mut i: usize) -> usize {
@@ -462,17 +463,27 @@ fn parse_item(source: &str, tokens: Vec<Token>, limits: Limits) -> Result<Parsed
     })
 }
 /// The source span of a declaration's item. A value enum member
-/// (`const$E::M`) spans only its member, not the whole declaration, so it
-/// has none here.
+/// (`E::M`, or legacy `const$E::M`) spans only its member, not the whole
+/// declaration, so it has none here.
 fn item_span(item: &Item) -> Option<Span> {
+    if is_value_enum_item(item) {
+        return None;
+    }
     match item {
-        Item::Function(f) if is_value_enum_member(f) => None,
         Item::Function(f) => Some(f.span.clone()),
+        Item::Constant(c) => Some(c.span.clone()),
         Item::Adt(a) => Some(a.span.clone()),
         Item::Effect(e) => Some(e.span.clone()),
         Item::Trait(t) => Some(t.span.clone()),
         Item::Conformance(c) => Some(c.span.clone()),
         Item::Impl { .. } => None,
+    }
+}
+fn is_value_enum_item(item: &Item) -> bool {
+    match item {
+        Item::Constant(c) => c.name.contains("::"),
+        Item::Function(f) => is_value_enum_member(f),
+        _ => false,
     }
 }
 fn is_value_enum_member(f: &crate::ast::Function) -> bool {
@@ -795,7 +806,7 @@ pub fn parse_complete_items(
             return Err(Error::Unsupported);
         }
         if let Some(item) = parsed.item {
-            let member = matches!(&item, Item::Function(f) if is_value_enum_member(f));
+            let member = is_value_enum_item(&item);
             if !member && item_span(&item).ok_or(Error::Unsupported)? != declaration.span {
                 return Err(Error::InvalidInventory);
             }

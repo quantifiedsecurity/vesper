@@ -737,6 +737,45 @@ pub fn conf_fn(in tr: TraitInfo, ci: u64, method: u32) -> u32 {
     NONE32
 }
 
+fn bind_conf_vars(
+    in tr: TraitInfo,
+    inout types: Types,
+    ci: u64,
+    trait_type: u32,
+    recv: u32,
+    inout vars: Vars
+) -> bool {
+    let c = conf_at(in tr, ci);
+    if !bind_type_parameters(
+        inout types,
+        c.self_ty,
+        recv,
+        in tr.conf_gens,
+        w(c.g0),
+        w(c.gn),
+        inout vars
+    ) {
+        return false;
+    }
+    if trait_type == NONE32 {
+        return true;
+    }
+    if c.trait_type == NONE32 {
+        return false;
+    }
+    let _ = bind_type_parameters(
+        inout types,
+        c.trait_type,
+        trait_type,
+        in tr.conf_gens,
+        w(c.g0),
+        w(c.gn),
+        inout vars
+    );
+    let applied = substitute(inout types, c.trait_type, in vars);
+    evidence_matches(in tr, in types, applied, trait_type)
+}
+
 // Whether conformance `ci` is of trait `trait_name` (any when NONE32),
 // implements `method` (any when NONE32) and covers `recv`.
 fn conf_covers(
@@ -764,22 +803,7 @@ fn conf_covers(
                 || evidence_matches(in tr, in types, c.trait_type, trait_type));
     }
     let mut vars = vars_new();
-    if !bind_type_parameters(
-        inout types,
-        c.self_ty,
-        recv,
-        in tr.conf_gens,
-        w(c.g0),
-        w(c.gn),
-        inout vars
-    ) {
-        return false;
-    }
-    if trait_type == NONE32 {
-        return true;
-    }
-    let applied = substitute(inout types, c.trait_type, in vars);
-    evidence_matches(in tr, in types, applied, trait_type)
+    bind_conf_vars(in tr, inout types, ci, trait_type, recv, inout vars)
 }
 
 // The conformance whose generated function implements `method` for
@@ -917,6 +941,37 @@ fn associated_binding(in tr: TraitInfo, conf: u64, assoc: u32) -> u32 {
     result
 }
 
+fn instantiate_associated(
+    in tr: TraitInfo,
+    in names: Names,
+    inout types: Types,
+    conf: u64,
+    assoc: u32,
+    owner: u32,
+    trait_type: u32
+) -> u32 {
+    if conf == NONE64 {
+        return NONE32;
+    }
+    let raw = associated_binding(in tr, conf, assoc);
+    if raw == NONE32 {
+        return NONE32;
+    }
+    let c = conf_at(in tr, conf);
+    if c.gn == 0 {
+        return raw;
+    }
+    let mut vars = vars_new();
+    if !bind_conf_vars(in tr, inout types, conf, trait_type, owner, inout vars) {
+        return NONE32;
+    }
+    let self_sym = names.lookup(in "Self".as_bytes());
+    if self_sym != NONE32 {
+        vars.set(self_sym, owner);
+    }
+    substitute(inout types, raw, in vars)
+}
+
 fn concrete_projection(
     in tr: TraitInfo,
     in names: Names,
@@ -929,14 +984,51 @@ fn concrete_projection(
 ) -> (u32, u64) {
     let requested = types.name(trait_ty);
     let assoc = types.name(assoc_ty);
-    if types.arity(trait_ty) != 0 {
-        return (NONE32, NONE64);
-    }
+    let trait_arity = types.arity(trait_ty);
     let any = names.spells(requested, in ANY_TRAIT.as_bytes());
+    let requested_trait_type = if any || trait_arity == 0 {
+        NONE32
+    } else {
+        trait_ty
+    };
+    if !any {
+        let ti = trait_index(in tr, requested);
+        if ti == NONE64 || w(trait_at(in tr, ti).gn) != trait_arity {
+            return (NONE32, NONE64);
+        }
+    }
     if from_self && site.conf != NONE64 {
         let conf = conf_at(in tr, site.conf);
-        if any || conf.trait_name == requested {
-            let binding = associated_binding(in tr, site.conf, assoc);
+        let trait_matches = any
+            || (
+                conf.trait_name == requested
+                    && (
+                        if requested_trait_type == NONE32 {
+                            conf.trait_type == NONE32
+                        } else {
+                            conf.trait_type != NONE32
+                                && conf_covers(
+                                    in tr,
+                                    inout types,
+                                    site.conf,
+                                    requested,
+                                    requested_trait_type,
+                                    NONE32,
+                                    owner
+                                )
+                        }
+                    )
+            );
+        if trait_matches {
+            let binding = instantiate_associated(
+                in tr,
+                in names,
+                inout types,
+                site.conf,
+                assoc,
+                owner,
+                requested_trait_type
+            );
             if binding != NONE32 {
                 return (binding, site.conf);
             }
@@ -959,8 +1051,33 @@ fn concrete_projection(
     if trait_name == NONE32 {
         return (NONE32, NONE64);
     }
-    let selected = select_conf(in tr, inout types, trait_name, NONE32, owner, site.span);
-    (associated_binding(in tr, selected, assoc), selected)
+    if any {
+        let ti = trait_index(in tr, trait_name);
+        if ti == NONE64 || trait_at(in tr, ti).gn != 0 {
+            return (NONE32, NONE64);
+        }
+    }
+    let selected = select_conf_application(
+        in tr,
+        inout types,
+        trait_name,
+        requested_trait_type,
+        NONE32,
+        owner,
+        site.span
+    );
+    (
+        instantiate_associated(
+            in tr,
+            in names,
+            inout types,
+            selected,
+            assoc,
+            owner,
+            requested_trait_type
+        ),
+        selected
+    )
 }
 
 pub fn normalize_associated(
@@ -1000,7 +1117,7 @@ fn normalize_associated_type(
         && names.spells(node.name, in PROJECTION_TYPE_NAME.as_bytes())
     {
         let raw_owner = types.arg(ty, PROJECTION_SUBJECT);
-        let trait_ty = types.arg(ty, PROJECTION_TRAIT);
+        let raw_trait_ty = types.arg(ty, PROJECTION_TRAIT);
         let assoc_ty = types.arg(ty, PROJECTION_MEMBER);
         let from_self = is_projection_self(in names, in types, raw_owner);
         let owner = normalize_associated_type(
@@ -1008,6 +1125,15 @@ fn normalize_associated_type(
             in names,
             inout types,
             raw_owner,
+            site,
+            next,
+            inout budget
+        );
+        let trait_ty = normalize_associated_type(
+            in tr,
+            in names,
+            inout types,
+            raw_trait_ty,
             site,
             next,
             inout budget

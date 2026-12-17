@@ -285,9 +285,21 @@ pub struct EffectDecl {
     pub span: Span,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConstantDecl {
+    pub name: String,
+    pub ty: Type,
+    pub value: Expr,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub public: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exported: bool,
+    pub span: Span,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Item {
     Adt(Adt),
     Function(Box<Function>),
+    Constant(Box<ConstantDecl>),
     Effect(EffectDecl),
     Impl {
         ty: Type,
@@ -1054,7 +1066,13 @@ pub enum PatternKind {
     Range {
         first: Box<Pattern>,
         last: Box<Pattern>,
+        #[serde(default = "default_range_pattern_inclusive")]
+        inclusive: bool,
     },
+}
+
+fn default_range_pattern_inclusive() -> bool {
+    true
 }
 
 pub fn pattern_names(p: &Pattern) -> BTreeSet<String> {

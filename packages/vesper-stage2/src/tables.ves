@@ -18,12 +18,13 @@ use @vesper/ast::lower::{
 };
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types};
-use @vesper/check-data::util::{n32, u32_at, u64_at, w};
-use @vesper/check-data::world::{World};
+use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
+use @vesper/check-data::world::{World, set_by_symbol};
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{
     Ast, BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS,
-    CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, Ex, X_CALL
+    CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, Ex, LET_STATEMENT, X_ASSIGN, X_BREAK, X_CALL, X_CLOSURE,
+    X_FOR, X_HANDLE, X_IF, X_LOOP, X_MATCH, X_RANGE, X_RETURN, X_TRY
 };
 use @vesper/place-ir-lower::lower::{
     WRAPPING_ADD_OPERATOR, WRAPPING_MUL_OPERATOR, WRAPPING_SUB_OPERATOR
@@ -47,6 +48,8 @@ const X_BLOCK: u8 = 10;
 
 const CONSTANT_FIELD_WORDS: u64 = 2;
 const CONSTANT_FIELD_VALUE_OFFSET: u64 = 1;
+const PATTERN_FIELD_WORDS: u64 = 2;
+const PATTERN_FIELD_VALUE_OFFSET: u64 = 1;
 
 // `arrays::TABLE_PREFIX`.
 const TABLE_PREFIX: Str = "$table$";
@@ -507,6 +510,10 @@ fn encodes(
     if e.kind == X_BLOCK {
         return e.n == 0 && encodes(in a, in names, in types, in world, e.b, ty, next);
     }
+    if e.kind == X_NAME && a.is_constant(n32(e.a)) {
+        let body = body_of(in a, n32(e.a));
+        return body != NONE64 && encodes(in a, in names, in types, in world, body, ty, next);
+    }
     if e.kind == X_CALL {
         let callee = match ex(in a, e.a) {
             Option::Some(c) => c,
@@ -694,6 +701,10 @@ fn constant_tree(in a: Ast, id: u64, depth: u64) -> u64 {
     let mut current = id;
     for _ in depth..MAX_CONST_DEPTH {
         let value = a.ex(current);
+        if value.kind == X_NAME && a.is_constant(n32(value.a)) {
+            current = body_of(in a, n32(value.a));
+            continue;
+        }
         if value.kind != X_CALL || value.n != 0 {
             return current;
         }
@@ -778,6 +789,18 @@ impl ConstantNormalizer {
                     if binding.name == e.a {
                         return binding.value;
                     }
+                }
+            }
+            if a.is_constant(n32(e.a)) {
+                let declaration = a.fn_index(n32(e.a));
+                if declaration == NONE64
+                    || !self.normalize(inout a, in names, in types, in world, declaration, next)
+                {
+                    return NONE64;
+                }
+                let body = a.function(declaration).body;
+                if a.ex(body).kind == X_LITERAL {
+                    return body;
                 }
             }
         } else if e.kind == X_BLOCK {
@@ -1029,25 +1052,223 @@ pub fn lower_constants(
     if !any {
         return;
     }
-    for id in 0..a.exs.len() {
-        let e = match a.exs.try_get(id) {
-            Option::Some(e) => e,
+    let mut scope = table_scope_new();
+    for fi in 0..a.fns.len() {
+        let f = match a.fns.try_get(fi) {
+            Option::Some(f) => f,
             Option::None => continue,
         };
-        if e.kind != X_CALL || e.n != 0 {
+        if !f.has_body {
             continue;
         }
-        let mut callee = match a.exs.try_get(e.a) {
-            Option::Some(c) => c,
-            Option::None => continue,
-        };
-        if callee.kind != X_NAME {
-            continue;
+        let mark = scope.bound_trail.len();
+        for pi in 0..f.param_count {
+            let param_name = a.param(add(f.param_start, pi)).name;
+            table_scope_bind(inout scope, param_name);
         }
-        let table = u32_at(in tables, callee.a);
+        rewrite_table_reads(inout a, in tables, inout scope, f.body);
+        table_scope_unbind(inout scope, mark);
+    }
+}
+
+struct TableReadScope {
+    bound: ChunkSeq[u32],
+    bound_trail: ChunkSeq[u32],
+}
+
+fn table_scope_new() -> TableReadScope {
+    TableReadScope { bound: ChunkSeq::new[u32](), bound_trail: ChunkSeq::new[u32]() }
+}
+
+fn table_scope_bind(inout scope: TableReadScope, sym: u32) {
+    set_by_symbol(inout scope.bound, sym, u32_at(in scope.bound, w(sym)) +% 1);
+    scope.bound_trail.push(sym);
+}
+
+fn table_scope_unbind(inout scope: TableReadScope, mark: u64) {
+    loop {
+        let n = scope.bound_trail.len();
+        if n <= mark {
+            break;
+        }
+        let sym = u32_at(in scope.bound_trail, n -% 1);
+        set_by_symbol(inout scope.bound, sym, u32_at(in scope.bound, w(sym)) -% 1);
+        scope.bound_trail.truncate(n -% 1);
+    }
+}
+
+fn table_scope_is_bound(in scope: TableReadScope, sym: u32) -> bool {
+    u32_at(in scope.bound, w(sym)) != 0
+}
+
+fn table_scope_bind_pattern(in a: Ast, inout scope: TableReadScope, pattern_id: u64) {
+    if pattern_id == NONE64 {
+        return;
+    }
+    let pat = a.pt(pattern_id);
+    if pat.kind == Pat::Bind {
+        table_scope_bind(inout scope, n32(pat.a));
+    } else if pat.kind == Pat::Tuple {
+        for i in 0..pat.n {
+            let elem = a.px(add(pat.b, i));
+            table_scope_bind_pattern(in a, inout scope, elem);
+        }
+    } else if pat.kind == Pat::Constructor {
+        for i in 0..pat.n {
+            let field_pat = a.px(add(
+                pat.b,
+                add(i *% PATTERN_FIELD_WORDS, PATTERN_FIELD_VALUE_OFFSET)
+            ));
+            table_scope_bind_pattern(in a, inout scope, field_pat);
+        }
+    }
+}
+
+fn rewrite_table_reads(
+    inout a: Ast,
+    in tables: ChunkSeq[u32],
+    inout scope: TableReadScope,
+    id: u64
+) {
+    if id == NONE64 {
+        return;
+    }
+    let e = match a.exs.try_get(id) {
+        Option::Some(e) => e,
+        Option::None => return,
+    };
+    let kind = e.kind;
+    if kind == X_NAME {
+        let sym = n32(e.a);
+        if table_scope_is_bound(in scope, sym) {
+            return;
+        }
+        let table = u32_at(in tables, e.a);
         if table != 0 {
-            callee.a = w(table -% 1);
-            let _ = a.exs.try_set(e.a, callee);
+            let callee_id = a.exs.len();
+            a.exs.push(Ex {
+                kind: X_NAME,
+                s0: e.s0,
+                s1: e.s1,
+                a: w(table -% 1),
+                b: 0,
+                c: 0,
+                n: 0,
+                m: 0,
+                x: 0
+            });
+            let _ = a.exs.try_set(
+                id,
+                Ex { kind: X_CALL, s0: e.s0, s1: e.s1, a: callee_id, b: 0, c: 0, n: 0, m: 0, x: 0 }
+            );
+        }
+    } else if kind == X_CALL {
+        if e.n == 0 {
+            let mut callee = match a.exs.try_get(e.a) {
+                Option::Some(c) => c,
+                Option::None => return,
+            };
+            if callee.kind == X_NAME && !table_scope_is_bound(in scope, n32(callee.a)) {
+                let table = u32_at(in tables, callee.a);
+                if table != 0 {
+                    callee.a = w(table -% 1);
+                    let _ = a.exs.try_set(e.a, callee);
+                    return;
+                }
+            }
+        }
+        rewrite_table_reads(inout a, in tables, inout scope, e.a);
+        for i in 0..e.n {
+            let arg = a.x(add(e.b, add(i *% CALL_ARG_WORDS, CALL_ARG_VALUE_OFFSET)));
+            rewrite_table_reads(inout a, in tables, inout scope, arg);
+        }
+    } else if kind == X_TUPLE {
+        for i in 0..e.n {
+            let elem = a.x(add(e.a, i));
+            rewrite_table_reads(inout a, in tables, inout scope, elem);
+        }
+    } else if kind == X_STRUCT {
+        for i in 0..e.n {
+            let val = a.x(add(e.b, add(i *% CONSTANT_FIELD_WORDS, CONSTANT_FIELD_VALUE_OFFSET)));
+            rewrite_table_reads(inout a, in tables, inout scope, val);
+        }
+    } else if kind == X_BLOCK {
+        let mark = scope.bound_trail.len();
+        for i in 0..e.n {
+            let item_at = add(e.a, i *% BLOCK_STATEMENT_WORDS);
+            let stmt_val = a.x(add(item_at, BLOCK_STATEMENT_VALUE_OFFSET));
+            rewrite_table_reads(inout a, in tables, inout scope, stmt_val);
+            if a.x(item_at) == LET_STATEMENT {
+                let stmt_pat = a.x(add(item_at, BLOCK_STATEMENT_PATTERN_OFFSET));
+                table_scope_bind_pattern(in a, inout scope, stmt_pat);
+            }
+        }
+        rewrite_table_reads(inout a, in tables, inout scope, e.b);
+        table_scope_unbind(inout scope, mark);
+    } else if kind == X_FIELD
+        || kind == X_TRY
+        || kind == X_LOOP
+        || kind == X_BREAK
+        || kind == X_RETURN
+    {
+        rewrite_table_reads(inout a, in tables, inout scope, e.a);
+    } else if kind == X_UNARY {
+        rewrite_table_reads(inout a, in tables, inout scope, e.b);
+    } else if kind == X_INDEX || kind == X_RANGE {
+        rewrite_table_reads(inout a, in tables, inout scope, e.a);
+        rewrite_table_reads(inout a, in tables, inout scope, e.b);
+    } else if kind == X_BINARY || kind == X_ASSIGN {
+        rewrite_table_reads(inout a, in tables, inout scope, e.b);
+        rewrite_table_reads(inout a, in tables, inout scope, e.c);
+    } else if kind == X_IF {
+        rewrite_table_reads(inout a, in tables, inout scope, e.a);
+        rewrite_table_reads(inout a, in tables, inout scope, e.b);
+        rewrite_table_reads(inout a, in tables, inout scope, e.c);
+    } else if kind == X_MATCH {
+        rewrite_table_reads(inout a, in tables, inout scope, e.a);
+        for i in 0..e.n {
+            if !a.first_match_row(e, i) {
+                continue;
+            }
+            let mark = scope.bound_trail.len();
+            let arm_pat = a.match_pattern(e, i);
+            let arm_body = a.match_body(e, i);
+            table_scope_bind_pattern(in a, inout scope, arm_pat);
+            rewrite_table_reads(inout a, in tables, inout scope, arm_body);
+            table_scope_unbind(inout scope, mark);
+        }
+    } else if kind == X_FOR {
+        rewrite_table_reads(inout a, in tables, inout scope, e.b);
+        let mark = scope.bound_trail.len();
+        table_scope_bind_pattern(in a, inout scope, e.a);
+        rewrite_table_reads(inout a, in tables, inout scope, e.c);
+        table_scope_unbind(inout scope, mark);
+    } else if kind == X_CLOSURE {
+        let mark = scope.bound_trail.len();
+        for i in 0..e.n {
+            let param_name = a.param(add(e.b, i)).name;
+            table_scope_bind(inout scope, param_name);
+        }
+        rewrite_table_reads(inout a, in tables, inout scope, e.c);
+        table_scope_unbind(inout scope, mark);
+    } else if kind == X_HANDLE {
+        let h = a.handler(e.a);
+        if h.has_state {
+            rewrite_table_reads(inout a, in tables, inout scope, h.state_expr);
+        }
+        rewrite_table_reads(inout a, in tables, inout scope, h.body);
+        for ci in 0..inc(h.op_count) {
+            let cl = a.clause(add(h.return_clause, ci));
+            let mark = scope.bound_trail.len();
+            if h.has_state {
+                table_scope_bind_pattern(in a, inout scope, h.state_pattern);
+            }
+            for pi in 0..cl.pattern_count {
+                let clause_pat = a.x(add(cl.pattern_start, pi));
+                table_scope_bind_pattern(in a, inout scope, clause_pat);
+            }
+            rewrite_table_reads(inout a, in tables, inout scope, cl.body);
+            table_scope_unbind(inout scope, mark);
         }
     }
 }

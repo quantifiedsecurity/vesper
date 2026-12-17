@@ -96,11 +96,14 @@ impl VisitSpans for SugarEffectRegion {
     }
 }
 
+visit_fields!(ConstantDecl, span, ty, value);
+
 impl VisitSpans for Item {
     fn visit_spans(&mut self, visit: &mut impl FnMut(&mut Span)) {
         match self {
             Self::Adt(adt) => adt.visit_spans(visit),
             Self::Function(function) => function.visit_spans(visit),
+            Self::Constant(constant) => constant.visit_spans(visit),
             Self::Effect(effect) => effect.visit_spans(visit),
             Self::Impl { ty, methods, .. } => {
                 ty.visit_spans(visit);
@@ -143,7 +146,7 @@ impl VisitSpans for Pattern {
         visit(&mut self.span);
         match &mut self.kind {
             PatternKind::Tuple(patterns) => patterns.visit_spans(visit),
-            PatternKind::Range { first, last } => {
+            PatternKind::Range { first, last, .. } => {
                 first.visit_spans(visit);
                 last.visit_spans(visit);
             }

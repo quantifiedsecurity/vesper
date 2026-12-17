@@ -15,6 +15,13 @@ pub struct ConstantDefinition<'a> {
 }
 
 impl<'a> ConstantDefinition<'a> {
+    pub fn from_constant(constant: &'a crate::ast::ConstantDecl) -> Self {
+        Self {
+            declared_type: &constant.ty,
+            initializer: &constant.value,
+        }
+    }
+
     pub fn from_function(function: &'a Function) -> Option<Self> {
         Some(Self {
             declared_type: &function.result,
@@ -25,29 +32,33 @@ impl<'a> ConstantDefinition<'a> {
 
 /// Resolves every foldable local constant in a syntax module.
 ///
-/// Both the source name and the parser's synthetic function name may still
-/// appear in the initializer, depending on whether name lowering has run.
+/// Direct `Item::Constant` declarations are indexed by their source name;
+/// legacy `CONST_PREFIX` function adapters remain supported as a fallback.
 pub fn local_constant_values(items: &[Item]) -> BTreeMap<String, Literal> {
     let definitions: BTreeMap<_, _> = items
         .iter()
-        .filter_map(|item| {
-            let Item::Function(f) = item else {
-                return None;
-            };
-            if f.name.starts_with(CONST_PREFIX) {
+        .filter_map(|item| match item {
+            Item::Constant(constant) => Some((
+                constant.name.clone(),
+                ConstantDefinition::from_constant(constant),
+            )),
+            Item::Function(f) if f.name.starts_with(CONST_PREFIX) => {
                 Some((f.name.clone(), ConstantDefinition::from_function(f)?))
-            } else {
-                None
             }
+            _ => None,
         })
         .collect();
     constant_values(&definitions, |_, written, _| {
-        let target = if written.starts_with(CONST_PREFIX) {
-            written.to_owned()
-        } else {
-            format!("{CONST_PREFIX}{written}")
-        };
-        definitions.contains_key(&target).then_some(target)
+        if definitions.contains_key(written) {
+            return Some(written.to_owned());
+        }
+        if let Some(stripped) = written.strip_prefix(CONST_PREFIX)
+            && definitions.contains_key(stripped)
+        {
+            return Some(stripped.to_owned());
+        }
+        let prefixed = format!("{CONST_PREFIX}{written}");
+        definitions.contains_key(&prefixed).then_some(prefixed)
     })
 }
 

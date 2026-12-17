@@ -47,6 +47,7 @@ const POS_ERROR: u8 = 4;
 // `ExportError` kinds (plan_words.rs `Dec::error`).
 const E_LIBRARY_NAME: u8 = 0;
 const E_NO_EXPORTS: u8 = 1;
+pub const PLAN_CONSTANTS_TAG: u64 = 18446744073709551613;
 const E_GENERIC: u8 = 2;
 const E_EFFECT: u8 = 3;
 const E_TYPE: u8 = 4;
@@ -241,6 +242,20 @@ copy struct Refusal {
     c: u32,
 }
 
+copy struct ConstIn {
+    name: u32,
+    ty: u32,
+}
+
+copy struct ConstOut {
+    name: u32,
+    symbol: u32,
+    ty: u32,
+    words: u64,
+    pointer: bool,
+    in_place: bool,
+}
+
 struct Planner {
     names: Names,
     library: u32,
@@ -256,6 +271,7 @@ struct Planner {
     lvars: ChunkSeq[LVar],
     lfields: ChunkSeq[LField],
     fns: ChunkSeq[FnIn],
+    const_ins: ChunkSeq[ConstIn],
     effs: ChunkSeq[EffIn],
     eff_args: ChunkSeq[u32],
     params_in: ChunkSeq[ParamIn],
@@ -268,6 +284,7 @@ struct Planner {
     dvars: ChunkSeq[DVar],
     dfields: ChunkSeq[DField],
     outs: ChunkSeq[FnOut],
+    const_outs: ChunkSeq[ConstOut],
     pouts: ChunkSeq[POut],
     errs: ChunkSeq[u32],
     fn_libs: ChunkSeq[u32],
@@ -533,6 +550,18 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
             result
         });
     }
+    let mut const_ins = ChunkSeq::new[ConstIn]();
+    if r.pos < b.len() {
+        let tag = r.word(in b);
+        if tag == PLAN_CONSTANTS_TAG {
+            let nconsts = r.word(in b);
+            for _ci in 0..nconsts {
+                let cname = read_str(inout r, in b, inout names);
+                let cty = n32(r.word(in b));
+                const_ins.push(ConstIn { name: cname, ty: cty });
+            }
+        }
+    }
     let s_unit = intern_text(inout names, "Unit");
     let s_fail = intern_text(inout names, "Fail");
     let s_in = intern_text(inout names, "in");
@@ -558,6 +587,7 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
         lvars,
         lfields,
         fns,
+        const_ins,
         effs,
         eff_args,
         params_in,
@@ -568,6 +598,7 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
         dvars: ChunkSeq::new[DVar](),
         dfields: ChunkSeq::new[DField](),
         outs: ChunkSeq::new[FnOut](),
+        const_outs: ChunkSeq::new[ConstOut](),
         pouts: ChunkSeq::new[POut](),
         errs: ChunkSeq::new[u32](),
         fn_libs: ChunkSeq::new[u32](),
@@ -1392,6 +1423,49 @@ impl Planner {
         id
     }
 
+    fn constant(inout self, ci: u64) -> u32 {
+        let c = match self.const_ins.try_get(ci) {
+            Option::Some(c) => c,
+            Option::None => return FAIL,
+        };
+        let result = self.ty(c.name, c.ty);
+        if result == FAIL {
+            return FAIL;
+        }
+        if self.position(c.name, c.ty, result, POS_RESULT) == FAIL {
+            return FAIL;
+        }
+        let wide_result = self.wide_by_pointer(result);
+        let rn = self.node(c.ty);
+        if !rn.lok {
+            return self.no_layout(c.name, c.ty);
+        }
+        let mut o = ChunkSeq::new[u8]();
+        put(inout o, "vesper_");
+        put_sym(inout o, in self.names, self.library);
+        put(inout o, "_");
+        put_sym(inout o, in self.names, c.name);
+        let symbol = intern_buf(inout self.names, in o);
+        let id = n32(self.const_outs.len());
+        self.const_outs.push(ConstOut {
+            name: c.name,
+            symbol,
+            ty: result,
+            words: rn.size / WORD_BYTES,
+            pointer: rn.aggregate || wide_result,
+            in_place: false
+        });
+        id
+    }
+
+    fn const_out(in self, i: u64) -> ConstOut {
+        match self.const_outs.try_get(i) {
+            Option::Some(c) => c,
+            Option::None =>
+                ConstOut { name: 0, symbol: 0, ty: 0, words: 0, pointer: false, in_place: false },
+        }
+    }
+
     fn push_refusal(inout self.{refusals, pending}) {
         let r = self.pending;
         self.refusals.push(r);
@@ -1618,7 +1692,13 @@ pub fn plan(inout p: Planner) {
             }
         }
     }
-    if p.outs.is_empty() && p.refusals.is_empty() {
+    for ci in 0..p.const_ins.len() {
+        let id = p.constant(ci);
+        if id == FAIL {
+            p.push_refusal();
+        }
+    }
+    if p.outs.is_empty() && p.const_outs.is_empty() && p.refusals.is_empty() {
         let x = p.refuse3(E_NO_EXPORTS, 0, 0, 0);
         p.push_refusal();
     }
@@ -1642,10 +1722,37 @@ pub fn plan(inout p: Planner) {
             }
         }
     }
+    for k in 0..p.const_outs.len() {
+        let c = p.const_out(k);
+        let mut dup = false;
+        for j in 0..p.outs.len() {
+            if p.r#out(j).symbol == c.symbol {
+                dup = true;
+                break;
+            }
+        }
+        if !dup {
+            for j in 0..k {
+                if p.const_out(j).symbol == c.symbol {
+                    dup = true;
+                    break;
+                }
+            }
+        }
+        if dup {
+            let mut o = ChunkSeq::new[u8]();
+            put(inout o, "symbol ");
+            put_sym(inout o, in p.names, c.symbol);
+            put(inout o, " is exported twice");
+            let reason = intern_buf(inout p.names, in o);
+            let x = p.refuse3(E_INSTANCE, c.name, reason, 0);
+            p.push_refusal();
+        }
+    }
     if p.refusals.len() > 0 {
         return;
     }
-    // Sort by name (insertion sort of the rows; names are distinct).
+    // Sort functions by name (insertion sort of the rows; names are distinct).
     let n = p.outs.len();
     for i in 1..n {
         let x = p.r#out(i);
@@ -1662,6 +1769,23 @@ pub fn plan(inout p: Planner) {
             j = j -% 1;
         }
         let ok2 = p.outs.try_set(j, x);
+    }
+    let nc = p.const_outs.len();
+    for i in 1..nc {
+        let x = p.const_out(i);
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let prev = p.const_out(j -% 1);
+            if p.cmp(prev.name, x.name) <= 0 {
+                break;
+            }
+            let ok = p.const_outs.try_set(j, prev);
+            j = j -% 1;
+        }
+        let ok2 = p.const_outs.try_set(j, x);
     }
     p.mark_owned_sequences();
     for k in 0..n {
@@ -1996,6 +2120,19 @@ pub fn write_plan(in p: Planner) -> ChunkSeq[u64] {
             put_str(inout r#out, in p.names, u32_at(in p.vsys_syms, v.sa +% j));
         }
         put_opt(inout r#out, in p.names, v.rust_path);
+    }
+    if p.const_outs.len() > 0 {
+        r#out.push(PLAN_CONSTANTS_TAG);
+        r#out.push(p.const_outs.len());
+        for k in 0..p.const_outs.len() {
+            let c = p.const_out(k);
+            put_str(inout r#out, in p.names, c.name);
+            put_str(inout r#out, in p.names, c.symbol);
+            put_type(inout r#out, in p, c.ty);
+            r#out.push(c.words);
+            put_flag(inout r#out, c.pointer);
+            put_flag(inout r#out, c.in_place);
+        }
     }
     r#out
 }

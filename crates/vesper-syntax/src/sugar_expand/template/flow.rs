@@ -654,7 +654,7 @@ pub(super) fn render(mut sk: Skeleton<'_>) -> Result<Rendered, String> {
                 Item::Impl { methods, .. } => methods,
                 Item::Trait(t) => &t.methods,
                 Item::Conformance(c) => &c.methods,
-                Item::Adt(_) | Item::Effect(_) => continue,
+                Item::Adt(_) | Item::Effect(_) | Item::Constant(_) => continue,
             };
             for function in methods {
                 flow.function(function, wrapped)?;

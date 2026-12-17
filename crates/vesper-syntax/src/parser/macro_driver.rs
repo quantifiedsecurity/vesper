@@ -70,6 +70,7 @@ fn parser<'a>(
         site_exhausted: false,
         sites: vec![],
         headers: vec![],
+        deferred_suffixed_int: None,
     })
 }
 fn failure(p: &Parser<'_>) -> Error {

@@ -7,7 +7,7 @@ use @vesper/check-data::names::{CHECKED_INDEX, Names};
 use @vesper/check-data::types::{TyKind, TyPass, Types};
 use @vesper/check-data::util::{n32};
 use @vesper/place-ir::codes::{Lit, Pat};
-use @vesper/place-ir-lower::ast::{Ast, Ex, Pt, PT_MUTABLE};
+use @vesper/place-ir-lower::ast::{Ast, Ex, FnR, Pt, PT_MUTABLE};
 use self::facts::{children};
 
 const NONE64: u64 = 18446744073709551615;
@@ -30,6 +30,8 @@ copy struct ViewBinding {
 
 struct ViewCheck {
     env: ChunkSeq[ViewBinding],
+    readonly_params: ChunkSeq[bool],
+    changed: bool,
     closure_env: u64,
     depth: u64,
 }
@@ -128,6 +130,30 @@ fn byte_slice(in names: Names, in types: Types, ty: u32) -> bool {
         && names.spells(types.name(element), in "u8".as_bytes())
 }
 
+fn is_fn_type_param(in a: Ast, f: FnR, name: u32) -> bool {
+    for g in 0..f.generic_count {
+        let gen = a.generic(f.generic_start +% g);
+        if !gen.is_row && gen.name == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn accepts_byte_slice(in a: Ast, in names: Names, in types: Types, f: FnR, ty: u32) -> bool {
+    if types.kind(ty) != TyKind::Named
+        || types.arity(ty) != 1
+        || !names.spells(types.name(ty), in "Slice".as_bytes())
+    {
+        return false;
+    }
+    let element = types.arg(ty, 0);
+    types.kind(element) == TyKind::Named
+        && types.arity(element) == 0
+        && (names.spells(types.name(element), in "u8".as_bytes())
+            || is_fn_type_param(in a, f, types.name(element)))
+}
+
 fn check_expr(
     inout check: ViewCheck,
     in a: Ast,
@@ -157,7 +183,7 @@ fn check_node(inout check: ViewCheck, in a: Ast, in names: Names, in types: Type
             let index = a.fn_index(n32(callee.a));
             if index != NONE64 {
                 let f = a.function(index);
-                if f.has_body && f.generic_count == 0 && e.m == 0 {
+                if f.has_body {
                     for i in 0..e.n {
                         let at = e.b +% (i *% PAIR_WORDS);
                         let value = a.x(at +% 1);
@@ -170,11 +196,16 @@ fn check_node(inout check: ViewCheck, in a: Ast, in names: Names, in types: Type
                             {
                                 return false;
                             }
-                            let param = a.param(f.param_start +% i);
+                            let param_idx = f.param_start +% i;
+                            let param = a.param(param_idx);
                             if param.pass != TyPass::In
-                                || !byte_slice(in names, in types, param.ty)
+                                || !accepts_byte_slice(in a, in names, in types, f, param.ty)
                             {
                                 return false;
+                            }
+                            if !check.readonly_params.try_get(param_idx).unwrap_or(false) {
+                                let _ = check.readonly_params.try_set(param_idx, true);
+                                check.changed = true;
                             }
                         } else if !check_expr(inout check, in a, in names, in types, value) {
                             return false;
@@ -282,22 +313,36 @@ pub fn byte_views_valid(in a: Ast, in names: Names, in types: Types) -> bool {
             return false;
         }
     }
-    let mut check = ViewCheck { env: ChunkSeq::new[ViewBinding](), closure_env: 0, depth: 0 };
-    for i in 0..a.fns.len() {
-        let f = a.function(i);
-        if f.has_body {
-            for pi in 0..f.param_count {
-                let param = a.param(f.param_start +% pi);
-                let readonly = f.generic_count == 0
-                    && param.pass == TyPass::In
-                    && byte_slice(in names, in types, param.ty);
-                check.env.push(ViewBinding { name: param.name, readonly });
+    let mut readonly_params = ChunkSeq::new[bool]();
+    readonly_params.resize(a.pms.len(), false);
+    let mut check = ViewCheck {
+        env: ChunkSeq::new[ViewBinding](),
+        readonly_params,
+        changed: false,
+        closure_env: 0,
+        depth: 0,
+    };
+    let max_passes = a.pms.len() +% 1;
+    for _pass in 0..max_passes {
+        check.changed = false;
+        for i in 0..a.fns.len() {
+            let f = a.function(i);
+            if f.has_body {
+                for pi in 0..f.param_count {
+                    let param_idx = f.param_start +% pi;
+                    let param = a.param(param_idx);
+                    let readonly = check.readonly_params.try_get(param_idx).unwrap_or(false);
+                    check.env.push(ViewBinding { name: param.name, readonly });
+                }
+                if !check_expr(inout check, in a, in names, in types, f.body) {
+                    return false;
+                }
             }
-            if !check_expr(inout check, in a, in names, in types, f.body) {
-                return false;
-            }
+            check.env.clear();
         }
-        check.env.clear();
+        if !check.changed {
+            break;
+        }
     }
     true
 }

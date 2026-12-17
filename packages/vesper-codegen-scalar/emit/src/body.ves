@@ -510,6 +510,7 @@ const SEQ_COMPARE_BYTES: u64 = 49;
 // `s[lo..hi]` of a slice or `ChunkSeq` (#2653): the form and whether the
 // receiver is a `ChunkSeq`.
 const SEQ_SUB_SLICE: u64 = 50;
+const SEQ_ARRAY_SUB_SLICE: u64 = 80;
 // `seq::Wide::int_type`'s widths in bytes below a word.
 const WIDE_HALF: u64 = 2;
 const WIDE_QUARTER: u64 = 4;
@@ -2048,6 +2049,14 @@ fn emit_write_op(inout b.{raw}: Builder, wop: u64, old: Value, rhs: Value) -> Va
 }
 
 // The function's emission state.
+copy struct PackedArraySlice {
+    dest: u64,
+    arr_ptr: u32,
+    buf_ptr: u32,
+    arr_len: u64,
+    elem_stride: u64,
+}
+
 pub struct Body {
     // Leaf calls and returns finish encoding before the next use.
     call_args: ChunkSeq[u32],
@@ -2136,6 +2145,9 @@ pub struct Body {
     // repeated read, for the call that follows (its arguments after the
     // receiver).
     early_temps: ChunkSeq[u32],
+    // Narrow-scalar fixed-size array sub-slices (`SEQ_ARRAY_SUB_SLICE`) packed
+    // into a temporary stack buffer that need post-call unpack when passed `inout`.
+    packed_slices: ChunkSeq[PackedArraySlice],
     // The closure ids made so far in the body (function tags, closures and
     // bound continuations): the next one's id less one.
     tags: u64,
@@ -5835,6 +5847,56 @@ impl Body {
             };
             return sub_slice(inout b, inout m, handle, start, len, y, z);
         }
+        if form == SEQ_ARRAY_SUB_SLICE {
+            let arr_len = w.next();
+            let elem_stride = w.next();
+            self.ensure_runtime(inout m);
+            let ptr_ty = module_pointer_type(in m);
+            let hdr_slot = create_stack_slot(inout b, VIEW_BYTES, SLOT_ALIGN_SHIFT);
+            let hdr = ins_stack_addr(inout b, ptr_ty, hdr_slot, 0);
+            let arr_len_val = ins_iconst(inout b, ty_i64(), wrapping_i64(arr_len));
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            let data_ptr = if elem_stride >= STRIDE_WORD {
+                x
+            } else {
+                let raw_bytes = wrapping_mul(arr_len, elem_stride);
+                let buf_bytes = wrapping_u32(
+                    if raw_bytes < STRIDE_WORD {
+                        STRIDE_WORD
+                    } else {
+                        raw_bytes
+                    }
+                );
+                let buf_slot = create_stack_slot(inout b, buf_bytes, SLOT_ALIGN_SHIFT);
+                let buf = ins_stack_addr(inout b, ptr_ty, buf_slot, 0);
+                let narrow_ty = if elem_stride == STRIDE_BYTE {
+                    ty_i8()
+                } else if elem_stride == STRIDE_HALF {
+                    ty_i16()
+                } else {
+                    ty_i32()
+                };
+                for k in 0..arr_len {
+                    let word_off = wrapping_i32(wrapping_mul(k, STRIDE_WORD));
+                    let packed_off = wrapping_i32(wrapping_mul(k, elem_stride));
+                    let word = ins_load(inout b, ty_i64(), PLAIN, x, word_off);
+                    let narrowed = ins_ireduce(inout b, narrow_ty, word);
+                    ins_store(inout b, PLAIN, narrowed, buf, packed_off);
+                }
+                self.packed_slices.push(PackedArraySlice {
+                    dest: dest,
+                    arr_ptr: x.id,
+                    buf_ptr: buf.id,
+                    arr_len: arr_len,
+                    elem_stride: elem_stride,
+                });
+                buf
+            };
+            ins_store(inout b, PLAIN, arr_len_val, hdr, HEADER_LEN);
+            ins_store(inout b, PLAIN, arr_len_val, hdr, STR_CAP);
+            ins_store(inout b, PLAIN, data_ptr, hdr, HEADER_DATA);
+            return sub_slice(inout b, inout m, hdr, zero, arr_len_val, y, z);
+        }
         if form == SEQ_COMPARE_BYTES {
             let chunk = w.next() != 0;
             let src_chunk = w.next() != 0;
@@ -8087,6 +8149,7 @@ impl Body {
             let nargs = w.next();
             let mut args = checkout(inout self.free_ids);
             let mut loans = checkout(inout self.free_words);
+            let mut packed_back = checkout(inout self.free_words);
             let mut ti: u64 = 0;
             for k in 0..nargs {
                 let tag = w.next();
@@ -8109,6 +8172,12 @@ impl Body {
                     continue;
                 }
                 loans.push(NONE64);
+                if tag == ARG_COPY && ti < n {
+                    let ps = self.find_packed_slice(at64(in ops.as_slice(), ti));
+                    if ps != 0 {
+                        packed_back.push(ps -% 1);
+                    }
+                }
                 if !self.lend_arg(inout b, in m, inout w, tag, in temps, n, inout ti, inout args) {
                     return false;
                 }
@@ -8148,6 +8217,8 @@ impl Body {
             if is_invalid(result) {
                 return false;
             }
+            self.unpack_packed_slices(inout b, in packed_back);
+            recycle(inout self.free_words, sink packed_back);
             // Unlike an ordinary sret call the nested graph does not
             // receive the destination pointer. Publish its joined value
             // before the caller treats its home as initialized.
@@ -8400,6 +8471,7 @@ impl Body {
             let mut lent = checkout(inout self.free_words);
             let mut lent_ptrs = checkout(inout self.free_ids);
             let mut lent_lanes = checkout(inout self.free_words);
+            let mut packed_back = checkout(inout self.free_words);
             let mut ti: u64 = 0;
             for k in 0..nargs {
                 let tag = w.next();
@@ -8430,10 +8502,18 @@ impl Body {
                     lent_ptrs.push(ptr.id);
                     lent_lanes.push(lane);
                     args.push(ptr.id);
-                } else if !self
-                    .lend_arg(inout b, in m, inout w, tag, in temps, n, inout ti, inout args)
-                {
-                    return false;
+                } else {
+                    if tag == ARG_COPY && ti < n {
+                        let ps = self.find_packed_slice(at64(in ops.as_slice(), ti));
+                        if ps != 0 {
+                            packed_back.push(ps -% 1);
+                        }
+                    }
+                    if !self
+                        .lend_arg(inout b, in m, inout w, tag, in temps, n, inout ti, inout args)
+                    {
+                        return false;
+                    }
                 }
             }
             if ti != n {
@@ -8561,6 +8641,8 @@ impl Body {
                     ins_store(inout b, PLAIN, value, destination, 0);
                 }
             }
+            self.unpack_packed_slices(inout b, in packed_back);
+            recycle(inout self.free_words, sink packed_back);
             if !kept_results.is_empty() {
                 for k in 0..kept_results.len() {
                     let raw = Value { id: at32(in kept_results.as_slice(), k) };
@@ -10409,6 +10491,48 @@ impl Body {
         false
     }
 
+    fn find_packed_slice(in self, dest: u64) -> u64 {
+        let mut i = self.packed_slices.len();
+        while i != 0 {
+            i = wrapping_sub(i, 1);
+            match self.packed_slices.try_get(i) {
+                Option::Some(ps) => {
+                    if ps.dest == dest {
+                        return wrapping_add(i, 1);
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        0
+    }
+
+    fn unpack_packed_slices(in self, inout b: Builder, in packed_back: ChunkSeq[u64]) {
+        for i in 0..packed_back.len() {
+            match self.packed_slices.try_get(at64(in packed_back, i)) {
+                Option::Some(ps) => {
+                    let narrow_ty = if ps.elem_stride == STRIDE_BYTE {
+                        ty_i8()
+                    } else if ps.elem_stride == STRIDE_HALF {
+                        ty_i16()
+                    } else {
+                        ty_i32()
+                    };
+                    let buf = Value { id: ps.buf_ptr };
+                    let arr = Value { id: ps.arr_ptr };
+                    for k in 0..ps.arr_len {
+                        let packed_off = wrapping_i32(wrapping_mul(k, ps.elem_stride));
+                        let word_off = wrapping_i32(wrapping_mul(k, STRIDE_WORD));
+                        let narrowed = ins_load(inout b, narrow_ty, PLAIN, buf, packed_off);
+                        let widened = ins_uextend(inout b, ty_i64(), narrowed);
+                        ins_store(inout b, PLAIN, widened, arr, word_off);
+                    }
+                },
+                Option::None => {},
+            }
+        }
+    }
+
     // `call_function_into`'s binding of an inlined callee's parameter (#5717):
     // `bind_name` of `v` under `name`, the slot marked as a bound parameter.
     fn bind_param(inout self, inout b.{raw}: Builder, name: u64, v: Value) {
@@ -10479,6 +10603,7 @@ impl Body {
         let mut registers: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut params: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut values: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut packed_slices: ChunkSeq[PackedArraySlice] = ChunkSeq::new[PackedArraySlice]();
         // The function's entry reads name its own graph's values.
         let mut entry_reads: ChunkSeq[u32] = ChunkSeq::new[u32]();
         // Its preheaders' header words are its own (`Codegen::exits`).
@@ -10502,6 +10627,7 @@ impl Body {
         swap(inout registers, inout self.registers);
         swap(inout params, inout self.params);
         swap(inout values, inout self.values);
+        swap(inout packed_slices, inout self.packed_slices);
         swap(inout homes, inout self.homes);
         swap(inout fhomes, inout self.fhomes);
         swap(inout phomes, inout self.phomes);
@@ -10640,6 +10766,7 @@ impl Body {
         swap(inout registers, inout self.registers);
         swap(inout params, inout self.params);
         swap(inout values, inout self.values);
+        swap(inout packed_slices, inout self.packed_slices);
         swap(inout homes, inout self.homes);
         swap(inout fhomes, inout self.fhomes);
         swap(inout phomes, inout self.phomes);
@@ -12039,6 +12166,7 @@ pub fn emit_session_body_words_why(
         drop_base: 0,
         field_slots: ChunkSeq::new[u64](),
         early_temps: ChunkSeq::new[u32](),
+        packed_slices: ChunkSeq::new[PackedArraySlice](),
         tags: 0,
         closures: ChunkSeq::new[u64](),
         closure_homes: ChunkSeq::new[u64](),
